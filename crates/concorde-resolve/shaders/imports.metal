@@ -130,7 +130,6 @@ kernel void res_import_round(
     if (load_u32(&istate[ik]) != 0u) return;
     if ((imp0[ik].x & IMP_INACTIVE) != 0u) { atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed); return; }
     device atomic_uint* pool = &status[P.pool];
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, ROUND));
     Tab t = MAKE_TAB(P);
     if (process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, false, ovf))

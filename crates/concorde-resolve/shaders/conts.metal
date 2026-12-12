@@ -18,7 +18,6 @@ kernel void res_def_module(
     uint2 pr = part_range(n, P.part, P.parts);
     uint d = pr.x + dt;
     if (d >= pr.y) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, DEF_MODULE));
     uint4 info = d0[d];
     uint kd = def_kind_of(info);
@@ -57,7 +56,6 @@ kernel void res_croot(
     uint c [[thread_position_in_grid]]
 ) {
     if (c >= P.n_crates) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, CROOT));
     uint d = def_of_node(dnode, n_defs, crates[c].x, ovf);
     croot_def[c] = d;

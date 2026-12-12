@@ -48,8 +48,9 @@ kernel void res_init(
     counts[1] = (counts[0] + 1023u) / 1024u;
 }
 
-// Arms the pool of the next command buffer (`to` = `value`) if this one's (`from`) is still alive: a buffer committed
-// right after one whose thread ran out of fuel stops at once too (`fuel_alive`), instead of running on partial tables.
+// Arms the pool of the next command buffer (`to` = `value`) if this one's (`from`) is still alive: in a buffer committed
+// right after one whose thread ran out of fuel every loop ends at its first step too, instead of running on partial
+// tables.
 kernel void res_arm(
     device atomic_uint* from  [[buffer(0)]],
     device atomic_uint* to    [[buffer(1)]],

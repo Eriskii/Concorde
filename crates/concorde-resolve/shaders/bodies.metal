@@ -88,7 +88,6 @@ kernel void res_body_count(
     uint2 pr = part_range(n, np.y, np.z);
     uint tid = pr.x + tid0;
     if (tid >= pr.y) return;
-    if (!fuel_alive(&cstat[1])) return;
     RFuel ovf = rfuel(&cstat[1], RES_CAP_BODY_COUNT);
     uint t = bodies[n + tid];
     uint b = bodies[t];
@@ -286,7 +285,6 @@ kernel void res_body_paths(
     uint tid = pr.x + tid0;
     if (tid >= pr.y) return;
     device atomic_uint* pool = &tstatus[P.pool];
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RES_CAP_BODY_PATHS);
     uint out_cap = P.out_cap;
     Arena a = { head, parent, size, tok_lo, payload };

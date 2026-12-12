@@ -262,7 +262,8 @@ pub mod fuel {
 /// together, where every step of every loop it runs, in the kernel or a helper, binary searches included, takes one on
 /// top of that loop's own budget (`fuel`). All threads of a command buffer prepay their steps from the buffer's pool
 /// (runs that double up to `CHUNK`), with no free steps, so together they take at most the pool. A thread that runs out
-/// empties the pool, every thread that starts after that stops at once, and the stage is redone (`pipeline.rs`: the
+/// empties the pool; the threads after it run with no fuel (every loop ends at its first step, as a spent budget ends
+/// it, and every thread writes its outputs: nothing reads a slot nobody wrote), and the stage is redone (`pipeline.rs`: the
 /// header resolution once more with the wide caps, the body resolver and the header pass on their CPU twin); only a run
 /// that runs out with the wide caps, or a twin that runs out of a loop's budget, fails. The host checks every command
 /// buffer against `safety::TARGET_MS` in the conservative class (`safety::branchy_buffer_ms`) before committing it

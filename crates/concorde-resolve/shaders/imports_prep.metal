@@ -53,7 +53,6 @@ kernel void res_imp_count(
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RES_CAP_IMP_COUNT);
     Arena a = { head, parent, size, head, payload };
     uint drop; bool rg;
@@ -101,7 +100,6 @@ kernel void res_imp_emit(
     if (j >= pr.y) return;
     // Its own pool (it has no buffer slot left for the status words): explicit_pre[n_crates + 1].
     device atomic_uint* pool = &explicit_pre[P.n_crates + 1u];
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, IMP_EMIT));
     Arena a = { head, parent, size, tok_lo, payload };
     uint k = imp_item[j];

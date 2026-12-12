@@ -36,7 +36,6 @@ kernel void res_ent_items(
     uint f = iflags[k];
     uint nent = (f >> IF_NENT_SHIFT) & 3u;
     if ((f & IF_DEF) == 0u || nent == 0u) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, ENT_ITEMS));
     Arena a = { head, parent, size, head, payload };
     uint d = s_def[k];
@@ -168,7 +167,6 @@ kernel void res_synth_entries(
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0u) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, SYNTH));
     uint e = counts[SLOT_ENTRIES];
     for (uint c = 0; c < P.n_crates; c++) {

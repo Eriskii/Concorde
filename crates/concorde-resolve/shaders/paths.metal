@@ -242,7 +242,6 @@ kernel void res_paths(
     uint p = pr.x + tid;
     if (p >= pr.y) return;
     device atomic_uint* pool = &tstatus[P.pool];
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, PATHS));
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
@@ -327,7 +326,6 @@ kernel void res_query(
 ) {
     if (q >= n) return;
     device atomic_uint* pool = &tstatus[P.pool];
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RES_CAP_QUERY);
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);

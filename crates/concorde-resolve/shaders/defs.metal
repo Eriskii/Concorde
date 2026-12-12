@@ -23,7 +23,6 @@ kernel void res_classify(
     uint2 pr = part_range(n, P.part, P.parts);
     uint k = pr.x + kt;
     if (k >= pr.y) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, CLASSIFY));
     Arena a = { head, parent, size, head, payload };
     uint i = inode[k];
@@ -112,7 +111,6 @@ kernel void res_def_scatter(
     if ((f & IF_DEF) == 0u) return;
     uint d = s_def[k];
     if (d >= P.defs_cap) { atomic_fetch_or_explicit(&status[ST_OVERFLOW], 4u, memory_order_relaxed); return; }
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, DEF_SCATTER));
     Arena a = { head, parent, size, head, payload };
     uint i = inode[k];
@@ -181,7 +179,6 @@ kernel void res_def_parent(
     uint2 pr = part_range(n, P.part, P.parts);
     uint d = pr.x + dt;
     if (d >= pr.y) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RCAP(P, DEF_PARENT));
     Arena a = { head, parent, size, head, head };
     uint4 in = dinfo[d];

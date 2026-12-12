@@ -276,6 +276,11 @@ impl Solver<'_> {
         }
     }
 
+    /// Whether `t` is a projection whose arguments still hold inference variables (it may normalize once they are known).
+    fn open_alias(&self, t: u32) -> bool {
+        t != UNSET && t & CONST_TAG == 0 && self.tcx.kind(t) == tk::ALIAS_PROJ && self.tcx.flags(t) & tf::HAS_INFER != 0
+    }
+
     /// `norm_in_obl` of each of `elems`; `None` while one is not done.
     fn norm_all_in_obl(&mut self, g: u32, w: &mut CandWork, i: usize, elems: &mut [u32]) -> Option<()> {
         for e in elems.iter_mut() {
@@ -296,7 +301,9 @@ impl Solver<'_> {
                 if self.norm_all_in_obl(g, w, i, &mut elems).is_none() {
                     return OblRes::Wait;
                 }
-                if self.tcx.as_infer(elems[0]).is_some() {
+                // A projection that cannot normalize yet (`<?B as ToOwned>::Owned: Default`) is undecided, as rustc's
+                // ambiguous projection, not false.
+                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                     return OblRes::Stuck;
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
@@ -352,7 +359,7 @@ impl Solver<'_> {
                 {
                     return OblRes::Wait;
                 }
-                if self.tcx.as_infer(elems[0]).is_some() {
+                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                     return OblRes::Stuck;
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);

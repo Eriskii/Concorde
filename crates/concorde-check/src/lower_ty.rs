@@ -264,6 +264,8 @@ impl Chk<'_> {
                             t
                         }
                     }
+                    // An `extern` type (`VTable` behind `DynMetadata`): the foreign type, as the header lowering makes it.
+                    dk::FOREIGN_TY => self.mk(tk::FOREIGN, d, 0),
                     _ => {
                         self.unsupported(bi, "type path to a non-type");
                         ty::ERROR

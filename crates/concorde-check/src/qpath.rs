@@ -42,6 +42,9 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.unsupported(bi, "qualified path") };
+        if segs.len() == nt + 2 && nt > 0 {
+            return self.gen_qself_assoc_item(bi, n, ty_node, &segs, nt);
+        }
         if segs.len() != nt + 1 {
             return self.unsupported(bi, "qualified path with several item segments");
         }
@@ -78,6 +81,31 @@ impl Chk<'_> {
             return self.unsupported(bi, "qualified path: item not found");
         };
         self.use_item_with(bi, g, item, Some((NONE, self_ty)), last, &given);
+    }
+
+    /// `<B as ToOwned>::Owned::default()` (`Cow`'s `Default`): the associated type of the trait, normalized, then the
+    /// last segment as a type-relative item on it (`pathrel_on`, as `<T>::name`).
+    fn gen_qself_assoc_item(&mut self, bi: usize, n: u32, ty_node: u32, segs: &[u32], nt: usize) {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
+        let self_ty = self.lower_ty(bi, ty_node);
+        let r = b.res[n as usize];
+        if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
+            return self.unsupported(bi, "qualified path: trait not resolved");
+        }
+        let tr = res::payload(r);
+        let given = self.seg_args(bi, segs[nt - 1]).unwrap_or_default();
+        let mut full = vec![Some(self_ty)];
+        full.extend(given.iter().copied());
+        let targs = self.complete_args(tr, &full, false);
+        let aname = b.payload[segs[nt] as usize];
+        let Some((aitem, iargs)) = self.trait_item(tr, &targs, aname, NS_TYPE, 0) else {
+            return self.unsupported(bi, "qualified path: associated type not found");
+        };
+        let alias = self.s.tcx.alias(aitem, &iargs);
+        let at = self.norm_aliases(bi, alias);
+        self.push(Pending { kind: pk::PATHREL, body: bi as u32, node: g, a: at, b: 1, c: NONE, seen: 0, alive: true });
+        self.stats.created[pk::PATHREL as usize] += 1;
     }
 
     /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.

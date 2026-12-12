@@ -616,6 +616,16 @@ Since complete's third round ("complete2", 2026-12-12):
    M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
    does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
 
+54. **A struct literal through a type alias** (`gen_misc.rs`, `gen_struct`): `os_unfair_lock { .. }` with `type
+   os_unfair_lock = os_unfair_lock_s` is the aliased struct with the alias's arguments (was "struct literal path").
+55. **An `extern` type in a body's type** (`lower_ty.rs`): `*const VTable` is the foreign type, as the header lowering
+   makes it (`DynMetadata`'s `vtable_ptr`, `eq`, `cmp`, `hash` were "type path to a non-type").
+56. **A qualified path with an associated type, then an item** (`qpath.rs`, `gen_qself_assoc_item`):
+   `<B as ToOwned>::Owned::default()` is a type-relative path on the (normalized) projection (`Cow`'s `Default`).
+57. Solver: **an obligation on a projection that cannot normalize yet is undecided** (`step_cand.rs`, `open_alias`):
+   `<?B as ToOwned>::Owned: Default` (rule 47's bound of `Cow`'s `Default` impl, while `?B` is unknown) is ambiguous,
+   as in rustc, not false (`Cow::default()` found no item).
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

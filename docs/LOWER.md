@@ -498,6 +498,12 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   before. A block without a tail is `from_output(())`. (It used to resolve `from_residual` against the function's
   return type: `FlattenCompat::size_hint`'s `try { fhi?.checked_add(bhi?)? .. }` was a stub, so `flatten().rev()`
   and friends trapped.)
+- **Overloaded `-` and `!`** (`expr_ops.rs`, `unary`; "complete2"): an operand that is a struct, an enum or a
+  reference calls `Neg::neg` / `Not::not` (`-vector`, `!ip`, `-&x`); they were "neg of a non-number".
+- **`vtable_size`, `vtable_align`** (`intrinsics.rs`): words 1 and 2 of the vtable (`DynMetadata::size_of`).
+- **`#[rustc_comptime]` fns are not lowering roots** (driver `pipeline.rs`): they run only in const evaluation, and
+  rustc emits no code for them (the `type_info` reflection intrinsics have none). **`__rust_abort`** (declared by
+  panic_abort) is std's `rt::__rust_abort`, unwinding or not (`unwind.rs`, `internal_symbol`).
 - **core_arch's LLVM intrinsics** (`llvm.rs`, `arch_table.rs`; 2026-12-12): every fn of an `extern "unadjusted"`
   block (NEON, SVE and SVE2, CRC32, AES/SHA/SM, `rndr`, MTE, `llvm.prefetch`, `llvm.vector.insert`) is the machine code
   rustc 1.99.1 emits for it. `tools/archgen.py` parses core_arch's declarations (link name, types; `archgen_parse.py`),

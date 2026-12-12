@@ -20,8 +20,8 @@ use std::collections::HashMap;
 
 /// The early batch: what it holds and the parse in flight.
 pub struct Early {
-    /// Leaf -> its piece in the batch, and the token range the piece copies.
-    pieces: HashMap<u32, (u32, (u32, u32))>,
+    /// `(leaf, its piece in the batch, the token range the piece copies)`, by leaf.
+    pieces: Vec<(u32, u32, (u32, u32))>,
     /// First token of each piece in the batch, and the end.
     at: Vec<u32>,
     pending: PendingFrags,
@@ -47,13 +47,17 @@ impl Early {
         }
         let t0 = std::time::Instant::now();
         let _span = concorde_cpu::trace::span("early body batch: gather + commit");
-        let (mut ranges, mut entries, mut pieces) = (vec![], vec![], HashMap::new());
+        let (mut ranges, mut entries, mut pieces) = (vec![], vec![], vec![]);
         for leaf in unparsed_leaves(ex, 0) {
             let Some(entry) = entry_of(ex, leaf) else { continue };
             let (a, b) = (ex.arena.tok_lo[leaf as usize], ex.arena.tok_hi[leaf as usize]);
-            pieces.insert(leaf, (ranges.len() as u32, (a, b)));
+            pieces.push((leaf, ranges.len() as u32, (a, b)));
             ranges.push((a, b));
             entries.push(entry);
+        }
+        // In arena order already (`unparsed_leaves`).
+        if !pieces.is_sorted_by_key(|p| p.0) {
+            pieces.sort_by_key(|p| p.0);
         }
         if ranges.iter().map(|r| (r.1 - r.0) as usize).sum::<usize>() < GPU_MIN_TOKENS {
             return Ok(None);
@@ -83,9 +87,20 @@ impl Early {
         // Which piece comes from where: `(0, early piece)`, `(1, late piece on the GPU)` or `(2, late piece on the CPU)`.
         let mut src: Vec<(usize, usize)> = Vec::with_capacity(n);
         let mut late = vec![];
+        // The batch's leaves and the staged ones both come in arena order: a cursor finds them, a search the others.
+        let ep = &self.pieces;
+        let mut cur = 0;
         for (i, &(leaf, copy)) in copies.iter().enumerate() {
-            match self.pieces.get(&leaf) {
-                Some(&(p, range)) if copy == Some(range) && st.order[i] == leaf => src.push((0, p as usize)),
+            while cur < ep.len() && ep[cur].0 < leaf {
+                cur += 1;
+            }
+            let hit = if cur < ep.len() && ep[cur].0 == leaf {
+                Some(cur)
+            } else {
+                ep.binary_search_by_key(&leaf, |p| p.0).ok()
+            };
+            match hit.map(|h| ep[h]) {
+                Some((_, p, range)) if copy == Some(range) && st.order[i] == leaf => src.push((0, p as usize)),
                 _ => {
                     src.push((1, late.len()));
                     late.push(i);
@@ -166,14 +181,17 @@ fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize) -> Vec<
     if total < GPU_MIN_TOKENS {
         return vec![true; late.len()];
     }
-    let mut by_len: Vec<usize> = (0..late.len()).collect();
-    by_len.sort_by_key(|&k| (std::cmp::Reverse(len(late[k])), k));
+    // Longest first, ties in list order: one key per piece, sorted as integers.
+    let mut by_len: Vec<u64> =
+        late.iter().enumerate().map(|(k, &i)| (!(len(i) as u32) as u64) << 32 | k as u64).collect();
+    by_len.sort_unstable();
     let (mut out, mut taken) = (vec![false; late.len()], 0usize);
-    for k in by_len {
-        if (taken + len(late[k])) * 100 > total * pct {
+    for key in by_len {
+        let (k, l) = ((key & 0xFFFF_FFFF) as usize, !(key >> 32) as u32 as usize);
+        if (taken + l) * 100 > total * pct {
             break;
         }
-        taken += len(late[k]);
+        taken += l;
         out[k] = true;
     }
     out

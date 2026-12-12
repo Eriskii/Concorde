@@ -524,16 +524,17 @@ Steps 1 and 2 of the order of work, in this form (`concorde-lower/src/flat/`):
   metadata), so it stops where the lowerer fails on a value and the function stays the lowerer's stub. Covered: literals,
   locals, fn items and consts, direct, method and virtual calls, constructors and unit variants, the `Clone` shim, the
   common intrinsics (`intr.rs`), `#[track_caller]` (both sides), unary and binary operators with their checks and panic
-  blocks, `&&`/`||`, numeric and pointer casts, fields, `&` with promotion, `if`, blocks, `let` of a plain binding,
+  blocks, `&&`/`||`, numeric and pointer casts, fields, `&` with promotion, `if`, `loop`/`while` with `break` and
+  `continue`, `return`, assignments to plain places, tuples, arrays, string literals, blocks, `let` of a plain binding,
   without drops.
 - **Emission** (`twin/`, `shaders/flat*.metal`): one thread per function runs its program twice, a count pass (ops,
   blocks, code-size bound, far-area base) and, after a scan of the counts, an emit pass; it allocates slots and blocks
   as `FuncBuilder` does and makes the helpers' choices on the actual descriptors, so the ops are the lowerer's. The
   Metal kernels are the twin line by line. Fuel: one step per loop iteration (instructions, parameters, arguments), at
   most two per program word; the walk keeps a program under 8,192 words, so a thread's cap is 16,384 steps (std hello's
-  largest: 174), and a batch is cut so its worst case (`safety::worst_ms`, 1.4 us a step) stays under 25 ms. Measured:
-  1,024 threads of 8,192 instructions in 14.5-20 ms wall, an empty pool stops them in 8.5-12.6 ms; the library compiles
-  cold in 0.45-0.78 s (two kernels).
+  largest: 209; 206 instructions, 810 words), and a batch is cut so its worst case (`safety::worst_ms`, 1.4 us a step)
+  stays under 25 ms. Measured: 1,024 threads of 8,192 instructions in 14.5-20 ms wall, an empty pool stops them in
+  8.5-12.6 ms. One kernel (`fl_run`) does both passes; the library compiles cold in 0.40 s.
 - **The rounds** (`emit.rs`): each shard seals what it walked at the end of a round; a thread of its own emits it while
   the next round runs, into one output for the build whose op indices and block ids continue from batch to batch; the
   merge copies a flat function from there (`FnRec::flat`) where the lowerer would have put it. For the GPU, rounds are
@@ -543,19 +544,21 @@ Steps 1 and 2 of the order of work, in this form (`concorde-lower/src/flat/`):
   (`CONCORDE_FLAT_CHECK_LOG`); `twin`; `gpu`; `gpucheck` (both, compared batch by batch). `CONCORDE_FLAT_TIME=1` prints
   the walk's and the lowerer's time, the maxima, the batches and where walks stopped.
 
-Std hello (2026-12-12): 37,009 of 60,892 functions (61%) and 762,271 of 2,167,316 ops (35%) through the flat path; in
-`gpu` mode 31,684 functions and 654,584 ops are emitted on the GPU (3 batches, 1.15 ms of GPU time), the last 5,325
-functions by the twin. Check mode: 37,009 of 37,009 equal; the executable is byte-identical in `twin`, `gpu` and
-`gpucheck` modes (GPU == twin in every batch); M1-M4 pass with `gpu`; `tests/flat_gpu.rs` compares the GPU and the
-twin on hand-made programs using every instruction.
+Std hello (2026-12-12): 38,986 of 60,892 functions (64%) and 832,173 of 2,167,316 ops (38%) through the flat path; in
+`gpu` mode 33,482 functions and 715,496 ops are emitted on the GPU (2 batches, 1.5 ms of GPU time), the last 5,504
+functions by the twin. Check mode: 38,986 of 38,986 equal; the executable is byte-identical in `twin`, `gpu` and
+`gpucheck` modes (`gpucheck` with `CONCORDE_FLAT_GPU_ALL=1`: GPU == twin on all 832,173 ops); M1-M4 pass with `gpu`;
+`tests/flat_gpu.rs` compares the GPU and the twin on hand-made programs using every instruction.
 
-**It does not win yet.** Interleaved runs (load 7-12, medians of 7): lower stage 39.6 / 39.1 / 39.7 ms and total
-253.6 / 251.1 / 258.0 ms for off / `twin` / `gpu`, and 36.1 / 37.6 ms, 243.2 / 240.9 ms off / `gpu` in another set:
-within the noise. Why: on the functions the walk covers, the lowerer spends ~100 ms (summed over the shards) and the
-walk ~86 ms, plus ~12 ms in walks that stop. The walk must make every world query the lowerer makes, and those (layouts
-met for the first time in a shard, substitution and normalization, instance resolution, `Location`s, cache misses on
-the bodies and maps) are most of lowering's time; emission, the part the GPU took, is 10-15% (the twin emits round 0's
-26,318 functions in 6 ms on one thread). What would make it win:
+**It does not win yet.** Interleaved runs, medians of 7, lower stage and total for off / `twin` / `gpu`: 40.1 / 42.6 /
+42.5 ms and 255.3 / 257.6 / 264.5 ms at the final coverage (load 8-10); 39.6 / 39.1 / 39.7 ms and 253.6 / 251.1 /
+258.0 ms at 61% (load 7-12). Why: on the functions the walk covers, the lowerer spends ~122 ms (summed over the shards,
+median of 3 interleaved) and the walk ~101 ms, plus ~18 ms in walks that stop, so the shards come out even and the
+emitter's thread and its last batch (the rounds wait ~1.5 ms for it) are on top. The walk must make every world query
+the lowerer makes, and those (layouts met for the first time in a shard, substitution and normalization, instance
+resolution, `Location`s, cache misses on the bodies and maps) are most of lowering's time; emission, the part the GPU
+took, is 10-15% (the twin emits round 0's 27,894 functions in 6 ms on one thread, the GPU in under 1.5 ms). What would
+make it win:
 
 1. The per-node type work on the GPU: the node types of non-generic bodies are already concrete, so a layout table
    built once per build (type id to size, alignment, scalar class; today every shard computes the layouts it meets) can

@@ -121,7 +121,160 @@ pub fn facts(d: &Dump<'_>) -> Facts {
             *pos += 1;
         }
     }
+    stability(d, &mut f);
     f
+}
+
+/// Whether token text `s` is a comment (doc comments are tokens).
+fn is_comment(s: &str) -> bool {
+    s.starts_with("//") || s.starts_with("/*")
+}
+
+/// The token texts of the attribute group `#[ .. ]` / `#![ .. ]` that starts at token `t` (at `#`; an inner one starts
+/// with `!`), and the token after it; `None` when `t` does not start one. At most 256 tokens.
+fn attr_at(p: &concorde_resolve::harness::Parsed, t: usize, end: usize) -> Option<(Vec<String>, usize)> {
+    if t >= end || p.tok_text(t) != "#" {
+        return None;
+    }
+    let (mut i, mut out) = (t + 1, vec![]);
+    if i < end && p.tok_text(i) == "!" {
+        out.push("!".to_string());
+        i += 1;
+    }
+    if i >= end || p.tok_text(i) != "[" {
+        return None;
+    }
+    let mut depth = 0i32;
+    while i < end && out.len() < 257 {
+        let s = p.tok_text(i);
+        match s.as_str() {
+            "[" | "(" | "{" => depth += 1,
+            "]" | ")" | "}" => depth -= 1,
+            _ => {}
+        }
+        out.push(s);
+        i += 1;
+        if depth == 0 {
+            return Some((out, i));
+        }
+    }
+    None
+}
+
+/// The feature of an outer `#[unstable(feature = "..", ..)]` group (`toks` from `attr_at`).
+fn unstable_feature(toks: &[String]) -> Option<String> {
+    if toks.first().is_none_or(|x| x != "[") || toks.get(1).is_none_or(|x| x != "unstable") {
+        return None;
+    }
+    let k = toks.iter().position(|x| x == "feature")?;
+    (toks.get(k + 1).is_some_and(|x| x == "=")).then(|| toks.get(k + 2).map(|l| l.trim_matches('"').to_string()))?
+}
+
+/// rustc picks a stable method over an unstable one whose feature the calling crate does not enable (`u32::widen`,
+/// `integer_widen_truncate`, against libm's `HInt::widen`). The inherent methods marked `#[unstable(feature = ..)]`
+/// (read from the tokens around the item: the attribute is inert, so it is not in the arena) and each crate's
+/// `#![feature(..)]` lists (also inside `cfg_attr`), from the tokens at the start of its root file.
+fn stability(d: &Dump<'_>, f: &mut Facts) {
+    let p = &d.c.parsed;
+    let n_tok = p.n_tokens();
+    let n_nodes = p.ast.tok_lo.as_slice().len();
+    for def in &d.defs {
+        if def.kind != dk::ASSOC_FN || def.node == NONE || def.parent == NONE || def.node as usize >= n_nodes {
+            continue;
+        }
+        if d.defs[def.parent as usize].kind != dk::IMPL {
+            continue;
+        }
+        let t0 = (p.ast.tok_lo.as_slice()[def.node as usize] as usize).min(n_tok);
+        // Forward from the item's first token over its attribute groups and doc comments.
+        let mut t = t0;
+        for _ in 0..32 {
+            if t < n_tok && is_comment(&p.tok_text(t)) {
+                t += 1;
+                continue;
+            }
+            let Some((toks, next)) = attr_at(p, t, n_tok) else { break };
+            if let Some(ft) = unstable_feature(&toks) {
+                f.unstable.insert(def.id, ft);
+            }
+            t = next;
+        }
+        // Backward from it, in case the item starts after its attributes.
+        let mut end = t0;
+        for _ in 0..32 {
+            if end == 0 {
+                break;
+            }
+            let prev = p.tok_text(end - 1);
+            if is_comment(&prev) {
+                end -= 1;
+                continue;
+            }
+            if prev != "]" {
+                break;
+            }
+            let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
+            for _ in 0..256 {
+                match p.tok_text(j).as_str() {
+                    "]" | ")" | "}" => depth += 1,
+                    "[" | "(" | "{" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if j == 0 {
+                    break;
+                }
+                j -= 1;
+            }
+            let Some(o) = open.filter(|&o| o > 0 && p.tok_text(o - 1) == "#") else { break };
+            if let Some((toks, _)) = attr_at(p, o - 1, n_tok)
+                && let Some(ft) = unstable_feature(&toks)
+            {
+                f.unstable.insert(def.id, ft);
+            }
+            end = o - 1;
+        }
+    }
+    // Crate roots: the top modules (no parent); their node starts at the root file's first token.
+    let n_crates = d.defs.iter().map(|x| x.krate as usize + 1).max().unwrap_or(0);
+    f.crate_features = vec![vec![]; n_crates];
+    for root in d.defs.iter().filter(|x| x.parent == NONE && x.kind == dk::MOD && x.node != NONE) {
+        if root.node as usize >= n_nodes || root.krate as usize >= n_crates {
+            continue;
+        }
+        let k = root.krate as usize;
+        let mut t = p.ast.tok_lo.as_slice()[root.node as usize] as usize;
+        let hi = n_tok;
+        for _ in 0..8192 {
+            if t < hi && is_comment(&p.tok_text(t)) {
+                t += 1;
+                continue;
+            }
+            let Some((toks, next)) = attr_at(p, t, hi) else { break };
+            if toks.first().is_some_and(|x| x == "!") {
+                let mut i = 0;
+                while i < toks.len() {
+                    if toks[i] == "feature" && toks.get(i + 1).is_some_and(|x| x == "(") {
+                        let mut j = i + 2;
+                        while j < toks.len() && toks[j] != ")" {
+                            if toks[j] != "," {
+                                f.crate_features[k].push(toks[j].clone());
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                    }
+                    i += 1;
+                }
+            }
+            t = next;
+        }
+    }
 }
 
 /// The tables that need the solver world: generics counts, inherent impls and the method indices.

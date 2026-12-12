@@ -211,14 +211,20 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
     };
     if records_late {
-        let _s = trace::span("bodies prep: wait for every body's paths");
+        let span = trace::span("bodies prep: wait for every body's paths");
         if let Some(b) = world.body_paths()? {
             world.bodies = Some(b);
         }
-        tables.add_body_records(&dump, sw, world.bodies.as_ref());
-        if let Some(b) = &world.bodies {
-            src.leaf_rec = concorde_check::prep::records::leaf_index(b, &world.merged_old);
-        }
+        drop(span);
+        // The records indexed by leaf on a thread of their own while this one adds the block traits.
+        let (br, old) = (world.bodies.as_ref(), &world.merged_old);
+        std::thread::scope(|s| {
+            let ix = s.spawn(|| br.map(|b| concorde_check::prep::records::leaf_index(b, old)));
+            tables.add_body_records(&dump, sw, br);
+            if let Some(ix) = ix.join().expect("leaf index thread") {
+                src.leaf_rec = ix;
+            }
+        });
     }
     let refs = WorldRefs {
         corpus: &world.corpus,

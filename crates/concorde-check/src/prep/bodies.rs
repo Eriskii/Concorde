@@ -35,7 +35,7 @@ pub struct BodySrc {
     pub n_file_toks: u32,
     pub base_len: u32,
     /// The index of each body leaf (expander node) in the front's body path records.
-    pub leaf_rec: HashMap<u32, u32>,
+    pub leaf_rec: concorde_cpu::FxMap<u32, u32>,
     /// Bodies flattened while the front's last stages ran (`preflat.rs`), taken by `prepare_batch`.
     pub pre: Option<super::preflat::PreFlat>,
 }

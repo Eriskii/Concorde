@@ -55,9 +55,8 @@ a dispatch of a million threads. The model every crate converts to:
   side). With no free steps (`fuel_begin_chunk(pool, cap, 0, chunk)`) all threads of a buffer together take at most
   the pool, whatever their number. The runs double from 1 up to the chunk (`fuel_refill`, `safety::prepaid`): a thread
   that takes s steps prepays fewer than 2s, and exactly s for one or two (the type stage's preparation took 12.1M of its
-  pool with chunks of 4, 9.6M with doubling runs). The resolver prepays whole chunks of 16 instead (`FUEL_FIXED_RUNS`):
-  with the doubling its kernels were not deterministic (see its section). Same-address
-  atomics are cheap on this GPU: one charge per thread costs within 1% of none (`examples/pool_cost.rs`);
+  pool with chunks of 4, 9.6M with doubling runs). Same-address atomics are cheap on this GPU: one charge per thread
+  costs within 1% of none (`examples/pool_cost.rs`);
 - a thread that runs out **empties the pool**: every later charge fails at once. The threads after it **still run, with
   no fuel**: every loop ends at its first step, as a spent per-loop budget ends it, and every thread writes its outputs
   (2026-12-12, caps2; the resolver's and the type stage's kernels used to return at once, which left table entries
@@ -124,6 +123,56 @@ each within 50 ms in the conservative class (2026-12-12, caps2), so under a seco
 work on the GPU (other processes, the user's jobs) or a buffer beyond its bound, and the watchdog's report now says
 which. The guard caps buffers committed with `commit_notify` at `MAX_IN_FLIGHT` (2) per context, and every command
 buffer of the process at `flight::MAX_LIVE` (16).
+
+## Out-of-line calls (2026-12-12, agent resfix)
+
+**An out-of-line function (`__attribute__((noinline))`) must not write through a `thread` pointer or reference into
+its caller's memory.** On this machine (M5 Pro, macOS 26.4, the Metal compiler of the OS) a kernel that makes such
+calls gets values wrong now and then: a word it loaded from device memory as all ones (`PUBLIC`) reads 0, or one of
+its 16-bit halves does. Which thread and whether at all depends on timing: the same dispatch on the same input goes
+wrong in some runs and not in others, more often when more threads compete for memory. It is not undefined behaviour
+of ours: a twenty-line kernel with no other content shows it (`crates/concorde-gpu/tests/call_conv.rs`), and all its
+other forms equal their CPU twin on every thread.
+
+The same lookup (a chain of containers walked depth first with a stack of 8, a binary search in each, every step
+charged to a `GpuFuel` whose refill is a function of its own), 64k threads a dispatch, three lookups a thread:
+
+| form | dispatches with a wrong thread |
+| --- | --- |
+| every function inline | 0 of 1,264 |
+| refill and lookup out of line, fuel by value, tables by `thread const` reference (the resolver's convention) | 0 of about 12,000, in all the variants tried: the key in a struct the caller rewrites before each call, the lookups two calls deep, 32 more values live across the calls, a 144-byte return value, no device atomic in the refill |
+| refill out of line taking the fuel by `thread` reference | 108 of 600, 22 of 300 |
+| refill out of line by reference, no device atomic in it | 35 of 600 |
+| lookup out of line taking the fuel by reference, refill inline | 6 of 300, 10 of 600, 4 of 300 |
+| both out of line by reference | 46 of 300 |
+
+In the resolver the out-of-line helpers (`look_in`, `lex_lookup`, `resolve_segs`, ..., and the refill `rtake_slow`)
+took the thread's fuel as `thread RFuel&`. On the std graph `res_paths` returned a `Look` whose `vis` was 0 or half of
+it instead of `PUBLIC` (instrumented: the entry table held `PUBLIC`), and a `read::private::Sealed` path came out
+PRIVATE: in 0 to 8 of 59 resolutions per process with runs doubling up to 16 (9 of 10 runs of `tests/determinism.rs`
+failed), none of 2,990 with whole runs (which only changed the code around the calls; caps2 kept whole runs for that
+reason). Inlining any one helper did not help; inlining all of
+them but the refill did (0 of 2,990), so did inlining the refill alone (1 of 2,990: the hazard was still there,
+rarer). The body resolver had it too: a record flagged PRIVATE in 1 of 20 body passes with doubling runs.
+
+Now every out-of-line helper takes its inputs by value or by `thread const` reference and returns its outputs, the
+fuel included, in a small struct; an inline wrapper with the old signature copies the fuel in and out
+(`concorde-resolve/shaders/common.metal`). What writes the caller's own state stays inline: the lookup cache of
+`resolve_words` and the segment words of `node_words`. With doubling runs again: header resolution 0 of 2,990 runs
+differ, the body pass 0 of 2,000 differ from the twin (and none ran out of fuel), the header pass 0 of 2,000.
+
+One by-value form still went wrong, so keep returned structs small: `resolve_words` out of line, returning 96 bytes
+(its path, a cache entry for the caller to store, the fuel) and reading the 384-byte cache through a `thread const`
+reference, made the body pass run out of fuel in 8 of 2,000 runs (whole runs; 4 of 2,000 more with
+`maxCallStackDepth` 32) and 11 of 3,250 (doubling): the pool of `res_body_paths` came back emptied although no body
+takes half its cap, and the CPU twin redid those passes with the same records. Inline, none of 4,000.
+
+`call_conv.rs` checks every crate's shader sources: no out-of-line function has a `thread` or `threadgroup` pointer or
+reference parameter that is not `const` (the resolver's old helpers fail it). Its GPU test runs the allowed forms
+(exact on every thread), and `--ignored` probes the forbidden ones (and fails if they stop going wrong: then the
+platform changed). Elsewhere: the GPU lexer and expander (gated) have out-of-line functions taking only `thread const`
+references and returning up to 20 bytes; the type stage, parser, checker, flat lowering and codegen have none.
+`maxCallStackDepth` (8, 16, 32 instead of the default 1) changed nothing.
 
 ## Unbounded paths (`CONCORDE_GPU_UNBOUNDED=1`)
 
@@ -279,19 +328,11 @@ the std graph (`--ignored`): the stage fails fast.
 
 ### concorde-resolve (resolve, header pass, body paths, queries: default)
 
-Every looping kernel gives each thread one `GpuFuel` (its cap `RCAP`, no free steps, whole runs of 16, the command
-buffer's pool) that travels with the `ovf` word the helpers already took (`RFuel`); every step of every loop, binary
-searches included, takes one on top of the loop's own `FUEL_*` budget (2026-12-12, caps2).
-
-Whole runs, not the doubling runs of the other stages (`FUEL_FIXED_RUNS`, `consts::cap::CHUNK`): with the doubling,
-`res_paths` flagged one `read::private::Sealed` path of the std graph (object's sealed traits) PRIVATE in about 1 run
-of 25, a different path each time, on tables and fuel equal to the other runs'. It is not the doubling itself: the
-one statement that doubles the run in `fuel_refill`, with runs that start whole (nothing computed differs), made it
-399 runs of 400; with `rtake_slow` inline instead of out of line, none of 200; main's code, none of 400. So a fault in
-the resolver's out-of-line helpers (they take `thread` references; their calls use a stack) that shows or hides with
-the code the compiler makes, and that reads something timing-dependent. Not found; `tests/determinism.rs` (60 runs of
-the std graph in one process, 1 s) catches it.
-
+Every looping kernel gives each thread one `GpuFuel` (its cap `RCAP`, no free steps, runs doubling up to 16, the
+command buffer's pool) that travels with the `ovf` word the helpers already took (`RFuel`); every step of every loop,
+binary searches included, takes one on top of the loop's own `FUEL_*` budget (2026-12-12, caps2). The out-of-line
+helpers take it by value and return it (see "Out-of-line calls": through `thread` references it made results wrong
+now and then; for a few hours the resolver prepaid whole runs of 16 instead, which hid that in `res_paths`).
 
 - **Caps** (`consts::cap`): about 4x the most steps one thread took on the std graph (`twin::steps`,
   `concorde-front/examples/resolve_fuel.rs`, CPU only): classify 128 (23), def scatter 256 (33), def parents 256 (49),
@@ -312,11 +353,11 @@ the std graph in one process, 1 s) catches it.
 
 | command buffer (std graph, 2.5M nodes) | worst case | pool taken |
 | --- | --- | --- |
-| select, classify, defs, containers, visibility, entries | 48.2 ms | 11.2M of 44.7M (4.0x) |
-| import records, globs, the import rounds | 29.1 ms | 1.6M of 11.7M (7.4x) |
-| header paths, part 1 and 2 | 41.3 ms each | 8.4M and 11.0M of 38.8M (4.6x, 3.5x) |
-| header pass (count, paths, merge; the paths armed from the count's pool) | 34.9 ms | 4.6M of 16.7M (3.7x) |
-| body count | 17.4 ms | 2.2M of 8.8M (4.0x) |
+| select, classify, defs, containers, visibility, entries, import records, globs, import rounds 1-4 | 47.7 ms | 8.8M of 35.9M (4.1x) |
+| import rounds 5-8 | 13.1 ms | 0 of 4.7M (std's imports are all resolved after 4 rounds) |
+| header paths, part 1 and 2 | 40.8 ms each | 8.3M and 10.8M of 38.2M (4.6x, 3.5x) |
+| header pass (count, paths, merge; the paths armed from the count's pool) | 31.5 ms | 3.7M of 13.5M (3.6x) |
+| body count | 16.8 ms | 2.1M of 8.3M (4.0x) |
 | body paths, 2 parts of the dispatch order | 48.0 ms each | 7.8M and 6.8M of 14.6M (1.9x, 2.2x) |
 | queries (942 on std hello; 2,048 steps a query, at most what fits beside the cap) | 10.2 ms (43 ms for 2^16) | 0.22M of 1.9M |
 | lenient pass (one thread, resumable) | 32.8 ms (cap 2^16) | - |
@@ -344,6 +385,10 @@ the front digest is identical.
   fast in both runs. `tests/heads.rs` (tiny, first run at `CONCORDE_GPU_MAX_MS=100`).
 - `crates/concorde-front/tests/deep_nesting.rs`: the 6,000-term chain resolves and collects (the wide runs, the CPU twin
   of the parser), and `Deep` resolves.
+- `crates/concorde-gpu/tests/call_conv.rs`: no out-of-line function of any crate's shaders writes its caller's memory
+  through a `thread` reference (no GPU), the allowed call forms equal their twin on every thread (GPU, about 1 s), and
+  `--ignored` probes the forbidden ones ("Out-of-line calls"). `crates/concorde-resolve/tests/determinism.rs`: 60 header
+  resolutions of the std graph in one process give the same tables (1.4 s).
 - `crates/concorde-gpu/examples/branch_cost.rs`, `pool_cost.rs`, `step_cost.rs`: the cost model's measurements.
 
 ## Other kernels (agents gpulower, gpucheck, complete), in the conservative class
@@ -373,11 +418,11 @@ measured** (std hello, `CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCOR
 | parser, per deep batch | token trees | 36.7 ms (load class, 942,686 tokens) | 20.8 ms of GPU for the early batch's three buffers |
 | | units pass | 49.1 ms | path 15,086 of 32,768 (2.2x), pool 7.5M of 31.5M (4.2x; runs up to 64) |
 | | body passes, final count, relocation | 43.3 ms | path 6,973 (4.7x), pool 0.80M of 8.4M (10x) |
-| resolver | select, defs, containers, visibility, entries | 48.2 ms | 11.2M of 44.7M (4.0x); per-thread maxima 4-15x under the caps |
-| | import records, globs, import rounds | 29.1 ms | 1.6M of 11.7M (7.4x) |
-| | header paths x 2 | 41.3 ms each | 8.4M, 11.0M of 38.8M (4.6x, 3.5x); 394 of 2,048 per thread (5.2x) |
-| | header pass | 34.9 ms | 4.6M of 16.7M (3.7x); 8,823 of 32,768 (3.7x) |
-| | body count | 17.4 ms | 2.2M of 8.8M (4.0x); 4,466 of 16,384 (3.7x) |
+| resolver | select, defs, containers, visibility, entries, imports, import rounds 1-4 | 47.7 ms | 8.8M of 35.9M (4.1x); per-thread maxima 4-15x under the caps |
+| | import rounds 5-8 | 13.1 ms | 0 of 4.7M |
+| | header paths x 2 | 40.8 ms each | 8.3M, 10.8M of 38.2M (4.6x, 3.5x); 394 of 2,048 per thread (5.2x) |
+| | header pass | 31.5 ms | 3.7M of 13.5M (3.6x); 8,823 of 32,768 (3.7x) |
+| | body count | 16.8 ms | 2.1M of 8.3M (4.0x); 4,466 of 16,384 (3.7x) |
 | | body paths x 2 | 48.0 ms each | 7.8M, 6.8M of 14.6M (1.9x, 2.2x); 31,896 of 65,536 (2.1x) |
 | | queries | 10.2 ms (43.1 ms at most) | 0.22M of 1.9M |
 | type stage | preparation, W nodes, instances | 49.5 ms | 10.7M of 43.6M (4.1x); per-thread maxima 4-21x under |
@@ -385,7 +430,7 @@ measured** (std hello, `CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCOR
 | after a fuel redo | every wide-run buffer of the resolver and the type stage | within 50 ms (checked before each commit) | 6,000-term chain: 31 + 12 buffers |
 
 **Every default-path command buffer is now within 50 ms of GPU time by construction in the conservative model** (the
-largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's first buffer 48.2 ms),
+largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms),
 on any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a
 type-stage group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default
 path: the parser's `run_pass` (test harnesses, 200+ ms), the flat lowering (123 ms at its batch limit), codegen (load

@@ -73,6 +73,11 @@ impl Fx<'_, '_, '_> {
 
     pub fn unary(&mut self, n: u32) -> R<V> {
         let op = self.fl(n) & 3;
+        if op == k::U_NEG
+            && let Some(v) = self.neg_lit(self.kids(n)[0])?
+        {
+            return Ok(v);
+        }
         let (v, t) = self.expr_t(self.kids(n)[0])?;
         if op == k::U_NEG {
             if let Some(fty) = self.tfloat(t) {
@@ -104,6 +109,27 @@ impl Fx<'_, '_, '_> {
         Ok(V::Sc(d, ty))
     }
 
+    /// `-<integer literal>` (through parentheses) is one negative constant, as rustc folds it (THIR's `Literal { neg:
+    /// true }`): no overflow check, so `-2147483648i32` and `-128i8` are their type's minimum.
+    fn neg_lit(&mut self, op: u32) -> R<Option<V>> {
+        let mut c = op;
+        while self.nk(c) == k::E_PAREN {
+            c = self.kids(c)[0];
+        }
+        if self.nk(c) != k::E_LIT || self.tb.body.lit[c as usize] != concorde_check::ast::lit::INT {
+            return Ok(None);
+        }
+        let t = self.nty(c)?;
+        let Some((ty, _)) = self.tint(t) else { return Ok(None) };
+        let val = self.tb.body.litval[c as usize];
+        if ty == TY_I128 {
+            let v = self.lit128(c).unwrap_or(val as u128);
+            return Ok(Some(V::Sc(self.konst128(v.wrapping_neg()), ty)));
+        }
+        let mask = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
+        Ok(Some(V::Sc(self.konst(ty, val.wrapping_neg() & mask), ty)))
+    }
+
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
     pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
         if let Some(fty) = self.tfloat(lt) {
@@ -112,7 +138,17 @@ impl Fx<'_, '_, '_> {
                 k::B_SUB => OP_FSUB,
                 k::B_MUL => OP_FMUL,
                 k::B_DIV => OP_FDIV,
-                _ => return Err("float remainder is not supported yet".into()),
+                // `%` is C's `fmod` (LLVM's `frem`).
+                k::B_REM => {
+                    let imp = self.b.m.import(if fty == TY_F32 { "_fmodf" } else { "_fmod" });
+                    self.b.op(OP_ARGF, fty, 0, 0, l, 0);
+                    self.b.op(OP_ARGF, fty, 1, 0, r, 0);
+                    self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                    let d = self.tmp(fty);
+                    self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+                    return Ok(V::Sc(d, fty));
+                }
+                _ => return Err("float operator".into()),
             };
             let d = self.tmp(fty);
             self.b.bin(code, fty, d, l, r);

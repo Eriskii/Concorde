@@ -187,15 +187,24 @@ impl Chk<'_> {
                     let ft = self.s.tcx.subst(self.w.ty_of[fd as usize], &args);
                     let ft = self.norm_aliases(bi, ft);
                     let gc = self.g(bi, c);
-                    self.unify(self.ty[gc as usize], ft);
                     let vt = if b.fl(c) & k::F_FI_SHORTHAND != 0 {
                         let r = b.res[c as usize];
+                        if res::class(r) == res::DEF {
+                            // `S { decode_error_kind }`: a fn item, const or static typed like the path `E_PATH`
+                            // (the node's type is the item's; the coercion to the field records its adjustments).
+                            self.gen_path(bi, c);
+                            let vt = self.ty[gc as usize];
+                            self.coerce_site(bi, gc, vt, ft);
+                            continue;
+                        }
+                        self.unify(self.ty[gc as usize], ft);
                         if res::class(r) != res::LOCAL {
                             self.unsupported(bi, "shorthand field init");
                             continue;
                         }
                         self.ty[self.g(bi, res::payload(r)) as usize]
                     } else {
+                        self.unify(self.ty[gc as usize], ft);
                         let v = b.kids(c)[0];
                         self.ty[self.g(bi, v) as usize]
                     };

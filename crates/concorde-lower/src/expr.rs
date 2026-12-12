@@ -132,8 +132,9 @@ impl Fx<'_, '_, '_> {
 
     pub fn is_place(&self, n: u32) -> bool {
         match self.nk(n) {
-            k::E_FIELD_INIT => self.kids(n).is_empty(),
-            k::E_PATH => {
+            // A shorthand field init names a local (or an item: below, as `E_PATH`).
+            k::E_FIELD_INIT if !self.kids(n).is_empty() => false,
+            k::E_PATH | k::E_FIELD_INIT => {
                 let r = self.tb.body.res[n as usize];
                 match res::class(r) {
                     res::LOCAL => true,
@@ -383,6 +384,7 @@ impl Fx<'_, '_, '_> {
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
         match self.nk(n) {
             k::E_LIT => self.lit(n),
+            k::E_FIELD_INIT if self.kids(n).is_empty() => self.path_value(n),
             k::E_PAREN | k::E_FIELD_INIT => self.expr(self.kids(n)[0]),
             k::E_PATH => self.path_value(n),
             k::E_UNARY => self.unary(n),

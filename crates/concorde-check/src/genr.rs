@@ -201,14 +201,16 @@ impl Chk<'_> {
             k::STMT_LET => self.gen_let(bi, n),
             k::STMT_EXPR | k::STMT_SEMI => {}
             k::E_TUPLE => {
-                // With an expected type (a `return`, a tail coerced to the return type, an annotated `let`), a borrow
+                // With an expected type (a `return`, a tail coerced to the return type, an annotated `let`), an
                 // element is a coercion site to the expected element type (`return (s, &[], &[])` against
-                // `(&[T], &[U], &[T])`), as in rustc's `check_expr_tuple`; it waits for that type in the first phase.
+                // `(&[T], &[U], &[T])`, `(argc, argv.cast())` against `(isize, *const *const c_char)`), as in rustc's
+                // `check_expr_tuple`; one that may coerce (a pointer, a fn item, a box) waits for that type in the
+                // first phase, others unify at once (`fire_coerce`). Literals unify at once.
                 let expected = self.tuple_expected(bi, n);
                 let mut es = vec![];
                 for &c in &kids {
                     let ct = tk_(self, c);
-                    if expected && b.kind[c as usize] == k::E_REF {
+                    if expected && b.kind[c as usize] != k::E_LIT {
                         let e = self.fresh();
                         self.push(Pending {
                             kind: pk::COERCE,

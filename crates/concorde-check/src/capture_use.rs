@@ -63,6 +63,18 @@ impl<'a, 'w> Vis<'a, 'w> {
         Some(p.with(PK::Deref, pt))
     }
 
+    /// A builtin deref adjustment: an array receiver's pseudo-step towards its slice (`fds.as_mut_ptr()`; the
+    /// `Unsize` after the borrow does the work) keeps the place.
+    fn deref_adj(&mut self, p: Option<Place>) -> Option<Place> {
+        let p = p?;
+        if self.c.kind(p.ty()) == tk::ARRAY { Some(p) } else { self.deref_place(&p) }
+    }
+
+    /// An array place unsized to its slice (a receiver's `Unsize` before its borrow) is the same place.
+    fn unsize_adj(&mut self, p: Option<Place>) -> Option<Place> {
+        p.filter(|x| self.c.kind(x.ty()) == tk::ARRAY)
+    }
+
     fn local_place(&mut self, n: u32) -> Option<Place> {
         let b = self.b;
         let r = b.res[n as usize];
@@ -116,7 +128,8 @@ impl<'a, 'w> Vis<'a, 'w> {
         let mut p = self.cat_un(n);
         for a in self.adjs(n) {
             p = match a {
-                Adj::Deref { overloaded: false } => p.and_then(|p| self.deref_place(&p)),
+                Adj::Deref { overloaded: false } => self.deref_adj(p),
+                Adj::Unsize => self.unsize_adj(p),
                 _ => None,
             };
         }
@@ -132,7 +145,8 @@ impl<'a, 'w> Vis<'a, 'w> {
         let mut p = self.cat_un(n);
         for a in adjs {
             match a {
-                Adj::Deref { overloaded: false } => p = p.and_then(|p| self.deref_place(&p)),
+                Adj::Deref { overloaded: false } => p = self.deref_adj(p),
+                Adj::Unsize if p.as_ref().is_some_and(|x| self.c.kind(x.ty()) == tk::ARRAY) => {}
                 Adj::Deref { overloaded: true } => {
                     if let Some(pl) = &p {
                         self.borrow(pl, if mc || last_mut { MUT } else { IMM });

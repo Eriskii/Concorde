@@ -3,7 +3,7 @@
 use crate::ast::{Body, NONE, k};
 use crate::facts::Facts;
 use concorde_resolve::Resolved;
-use concorde_resolve::consts::{ABSENT, NS_TYPE, dk, imp, res};
+use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res};
 use concorde_resolve::harness::Corpus;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
@@ -28,6 +28,12 @@ pub fn facts(d: &Dump<'_>) -> Facts {
     f.parents = d.defs.iter().map(|x| x.parent).collect();
     f.names = d.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
+    let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
+    for x in d.defs.iter().filter(|x| x.kind == dk::FIELD && x.vis != PUBLIC) {
+        if let Some(&m) = cont_def.get(&x.vis) {
+            f.field_vis.insert(x.id, m);
+        }
+    }
     f.krate = d.defs.iter().map(|x| x.krate).collect();
     f.ctor = vec![0; n];
     f.has_self = vec![false; n];

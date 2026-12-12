@@ -38,6 +38,9 @@ pub struct Facts {
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
     pub module_of: Vec<u32>,
+    /// Field def -> the module def its visibility is restricted to (private fields, `pub(crate)`, `pub(in ..)`);
+    /// public fields are absent.
+    pub field_vis: FxMap<u32, u32>,
     /// Per def: crate index.
     pub krate: Vec<u32>,
     /// Symbol texts that are printed (type parameter names).

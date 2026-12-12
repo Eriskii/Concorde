@@ -19,6 +19,9 @@ impl Fx<'_, '_, '_> {
         if let Some(op) = name.strip_prefix("atomic_") {
             return self.atomic(op, &vals, ret);
         }
+        if let Some(v) = self.float_libcall(name, &vals)? {
+            return Ok(v);
+        }
         let rtl = self.tl(ret)?;
         let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
             let (v, t) = vals[i];
@@ -133,12 +136,15 @@ impl Fx<'_, '_, '_> {
                 self.st(out.at(off1), TY_I8, f);
                 Ok(V::Mem(out))
             }
-            "copy_nonoverlapping" | "copy" | "volatile_copy_memory" => {
+            // `copy_nonoverlapping(src, dst, n)` and `copy` (may overlap); the volatile pair takes `(dst, src, n)`.
+            "copy_nonoverlapping" | "copy" | "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory" => {
                 let tl = self.tl(targs[0])?;
-                let (s, d, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (s, d) = if name.starts_with("volatile") { (b, a) } else { (a, b) };
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
-                let imp = self.b.m.import(if name == "copy" { "_memmove" } else { "_memcpy" });
+                let overlap = matches!(name, "copy" | "volatile_copy_memory");
+                let imp = self.b.m.import(if overlap { "_memmove" } else { "_memcpy" });
                 self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
                 self.b.op(OP_ARG, TY_PTR, 1, 0, s, 0);
                 self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
@@ -167,7 +173,7 @@ impl Fx<'_, '_, '_> {
                 self.b.bin(OP_ICMP_EQ, TY_I32, d, r, z);
                 Ok(V::Sc(d, TY_I8))
             }
-            "write_bytes" => {
+            "write_bytes" | "volatile_set_memory" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let sz = self.konst(TY_I64, tl.size as u64);
@@ -243,27 +249,9 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(self.konst(TY_I64, v as u64), TY_I64));
                 }
                 let (_, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
-                let m = m.unwrap();
-                match self.cx.kind_of(t) {
-                    concorde_layout::tycx::Kind::Slice(e) => {
-                        let etl = self.tl(e)?;
-                        if name == "size_of_val" {
-                            let sz = self.konst(TY_I64, etl.size as u64);
-                            Ok(V::Sc(self.b.bin_new(OP_MUL, TY_I64, m, sz), TY_I64))
-                        } else {
-                            Ok(V::Sc(self.konst(TY_I64, etl.align as u64), TY_I64))
-                        }
-                    }
-                    concorde_layout::tycx::Kind::Str => {
-                        Ok(V::Sc(if name == "size_of_val" { m } else { self.konst(TY_I64, 1) }, TY_I64))
-                    }
-                    _ => {
-                        let slot = if name == "size_of_val" { 1 } else { 2 };
-                        let d = self.tmp(TY_I64);
-                        self.b.load(TY_I64, d, m, slot * 8);
-                        Ok(V::Sc(d, TY_I64))
-                    }
-                }
+                let m = m.ok_or("size_of_val of an unsized type through a thin pointer")?;
+                let (sz, al) = self.size_align_of_val(t, m)?;
+                Ok(V::Sc(if name == "size_of_val" { sz } else { al }, TY_I64))
             }
             // `ptr & mask`, keeping the pointer's metadata.
             "ptr_mask" => {
@@ -426,6 +414,50 @@ impl Fx<'_, '_, '_> {
                 Err(format!("intrinsic `{name}` is not supported yet"))
             }
         }
+    }
+
+    /// The `f32`/`f64` intrinsics without a fallback body, as the libSystem calls LLVM makes of them on this target:
+    /// libm's `sqrt`, `fma`, `floor`, `ceil`, `trunc`, `round`, `rint` (ties to even, the default rounding mode) and
+    /// compiler-rt's `__powidf2`/`__powisf2` (in libSystem).
+    fn float_libcall(&mut self, name: &str, vals: &[(V, u32)]) -> R<Option<V>> {
+        let (base, fty) = match name.strip_suffix("f64") {
+            Some(b) => (b, TY_F64),
+            None => match name.strip_suffix("f32") {
+                Some(b) => (b, TY_F32),
+                None => return Ok(None),
+            },
+        };
+        let c = match base.trim_end_matches('_') {
+            "sqrt" => "sqrt",
+            "fma" => "fma",
+            "floor" => "floor",
+            "ceil" => "ceil",
+            "trunc" => "trunc",
+            "round" => "round",
+            "round_ties_even" => "rint",
+            "powi" => {
+                let imp = self.b.m.import(if fty == TY_F64 { "___powidf2" } else { "___powisf2" });
+                let x = self.sc(vals[0].0, fty)?;
+                let n = self.sc(vals[1].0, TY_I32)?;
+                self.b.op(OP_ARGF, fty, 0, 0, x, 0);
+                self.b.op(OP_ARG, TY_I32, 0, 0, n, 0);
+                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                let d = self.tmp(fty);
+                self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+                return Ok(Some(V::Sc(d, fty)));
+            }
+            _ => return Ok(None),
+        };
+        let sym = format!("_{c}{}", if fty == TY_F32 { "f" } else { "" });
+        let imp = self.b.m.import(&sym);
+        for (i, &(v, _)) in vals.iter().enumerate() {
+            let s = self.sc(v, fty)?;
+            self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);
+        }
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        let d = self.tmp(fty);
+        self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+        Ok(Some(V::Sc(d, fty)))
     }
 
     /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the

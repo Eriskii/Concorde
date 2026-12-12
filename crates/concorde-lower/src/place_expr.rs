@@ -34,15 +34,10 @@ impl Fx<'_, '_, '_> {
                 let (bp, bt) = self.into_place(st)?;
                 let ft = self.nty(n)?;
                 let fi = self.field_index(n, bt)?;
-                let tl = self.tl(bt)?;
-                let off = self.field_off(&tl, 0, fi)?;
+                // (`field_pl`: a `dyn` tail's offset is rounded up to the vtable's alignment.)
+                let p = self.field_pl(bp, bt, 0, fi)?;
                 // A field of a (possibly unsized) tail keeps the metadata.
-                let p = Pl { meta: if self.cx.is_unsized(ft) { bp.meta } else { None }, ..bp.at(off) };
-                let p = if p.meta.is_none() && bp.meta.is_some() && self.cx.is_unsized(ft) {
-                    Pl { meta: bp.meta, ..p }
-                } else {
-                    p
-                };
+                let p = if self.cx.is_unsized(ft) { Pl { meta: bp.meta, ..p } } else { p };
                 Ok((p, ft))
             }
             k::E_INDEX => self.index_place(n),
@@ -278,6 +273,10 @@ impl Fx<'_, '_, '_> {
             // A fn item through a type-relative path (`T::lt`): a zero-sized value.
             if matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN) {
                 return Ok(V::Zst);
+            }
+            // A variant through a type-relative path (`Self::A`, `Alias::B`): a unit value or a constructor fn item.
+            if matches!(self.cx.w.kind(d), dk::VARIANT | dk::STRUCT) {
+                return self.unit_ctor_or_fn(d, t);
             }
         }
         match res::class(r) {

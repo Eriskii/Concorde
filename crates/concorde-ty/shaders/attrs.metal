@@ -18,7 +18,6 @@ kernel void ty_attrs(
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n || kind_of(head[i]) != K_ATTR || (flags_of(head[i]) & 1u) != 0u) return;
-    if (!ty_fuel_alive(fu_buf)) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_attrs, TY_CAP_ty_attrs);
     thread TyFuel* fu = &tf;
     uint sym = payload[i];

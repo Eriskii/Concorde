@@ -126,7 +126,7 @@ kernel void ty_leaf_info(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    if (w >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_leaf_info, TY_CAP_ty_leaf_info);
     thread TyFuel* fu = &tf;
     uint4 r = wrec[w];

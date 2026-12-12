@@ -65,8 +65,12 @@ pub struct Interner {
 struct Meter {
     /// Command buffers begun; the current one uses region `(buffers - 1) % fuel::REGIONS` of the fuel buffer.
     buffers: usize,
-    /// Per-thread caps of the looping dispatches of the current one.
+    /// Per-thread caps of the looping dispatches of the current one, and the shares of its groups (its pool).
     caps: Vec<u64>,
+    shares: u64,
+    /// The run's caps are the wide ones (`fuel::KERNELS`); the run's arena size (the shares scale with it).
+    wide: bool,
+    nodes: u64,
 }
 
 fn slots_for(cap: usize) -> usize {
@@ -110,47 +114,91 @@ impl Interner {
         })
     }
 
-    /// Starts the fuel of command buffer `b` in the next region of the fuel buffer: one dispatch fills its pool on the
-    /// GPU (`ty_fuel_init`; it stays empty when the buffer before it ran out). Every command buffer that runs a kernel
-    /// of this crate that loops, the interning rounds included, begins with this, and is checked with `end_buffer`
-    /// before it is committed.
+    /// Sets the run's mode: the wide caps and pools (`fuel.rs`) or not, and the arena size the shares scale with.
+    pub fn set_run(&self, wide: bool, nodes: usize) {
+        let mut m = self.meter();
+        (m.wide, m.nodes) = (wide, nodes as u64);
+    }
+
+    /// Whether the run's caps are the wide ones, and its arena size.
+    pub fn run_mode(&self) -> (bool, u64) {
+        let m = self.meter();
+        (m.wide, m.nodes)
+    }
+
+    /// Starts the fuel of command buffer `b` in the next region of the fuel buffer: the run's caps written into the
+    /// region, one dispatch that fills its pool on the GPU (`ty_fuel_init`, with the value `end_buffer` writes; it stays
+    /// empty when the buffer before it ran out). Every command buffer that runs a kernel of this crate that loops, the
+    /// interning rounds included, begins with this, and is checked with `end_buffer` before it is committed.
     pub fn begin_buffer(&self, ctx: &MetalContext, b: &CommandBatch) {
         let mut m = self.meter();
         let k = m.buffers;
         m.buffers += 1;
         m.caps.clear();
+        m.shares = 0;
+        let at = k % fuel::REGIONS * fuel::REGION;
+        // The region was last used `REGIONS` command buffers ago, long complete (concorde-gpu keeps at most 16 of the
+        // process's command buffers in flight).
+        let mut words = self.fuel.reinterpret::<u32>();
+        for (i, kd) in fuel::KERNELS.iter().enumerate() {
+            words.as_mut_slice()[at + fuel::W_CAPS + i] = if m.wide { kd.2 } else { kd.1 };
+        }
+        // The pool until `end_buffer` writes the one of its groups (a command buffer committed without it, as the
+        // interner's own tests do, gets this one).
+        words.as_mut_slice()[at + fuel::W_POOLV] = fuel::DEFAULT_POOL as u32;
         let prev = if k == 0 { u32::MAX } else { ((k - 1) % fuel::REGIONS * fuel::REGION) as u32 };
         b.bind_pipeline(ctx.pipeline("ty_fuel_init"));
         b.set_buffer(0, &self.fuel);
-        b.set_bytes(1, &[(k % fuel::REGIONS * fuel::REGION) as u32, prev]);
+        b.set_bytes(1, &[at as u32, prev]);
         b.dispatch_threads(1, 1);
+    }
+
+    /// The worst case in ms of the command buffer being encoded with `group` added, and whether it has a looping
+    /// dispatch yet (`Submit::fit`).
+    pub fn with_group(&self, group: &fuel::Group) -> (f64, bool) {
+        let m = self.meter();
+        let mut caps = m.caps.clone();
+        caps.extend(group.caps(m.wide));
+        let pool = (m.shares + group.share(m.nodes, m.wide)).min(fuel::POOL_MAX);
+        (fuel::buffer_ms(&caps, pool), !m.caps.is_empty())
+    }
+
+    /// Adds `group`'s share to the pool of the command buffer being encoded (`Submit::fit`).
+    pub fn add_share(&self, group: &fuel::Group) {
+        let mut m = self.meter();
+        let s = group.share(m.nodes, m.wide);
+        m.shares += s;
     }
 
     /// Binds the current command buffer's region of the fuel buffer at `fuel::BUF` for a dispatch of `kernel`, a kernel
     /// that loops (`fuel::KERNELS`), and counts its cap toward the command buffer's worst case.
     pub fn bind_fuel(&self, b: &CommandBatch, kernel: &str) {
         let mut m = self.meter();
-        m.caps.push(fuel::cap(kernel) as u64);
+        let c = fuel::cap(kernel, m.wide) as u64;
+        m.caps.push(c);
         let region = m.buffers.saturating_sub(1) % fuel::REGIONS;
         b.set_buffer_offset(fuel::BUF, &self.fuel, region * fuel::REGION * 4);
     }
 
-    /// The worst case in ms of the command buffer begun last (`fuel::buffer_ms` of its looping dispatches); `Err` if it
-    /// is over `safety::TARGET_MS` (GPU safety rule 2): the buffer must not be committed.
+    /// The worst case in ms of the command buffer begun last (`fuel::buffer_ms` of its looping dispatches and its pool,
+    /// the shares of its groups, which this writes into its region for `ty_fuel_init`); `Err` if it is over
+    /// `safety::TARGET_MS` (GPU safety rule 2): the buffer must not be committed.
     pub fn end_buffer(&self) -> Result<f64, String> {
         let m = self.meter();
-        let ms = fuel::buffer_ms(&m.caps);
+        let pool = m.shares.min(fuel::room(&m.caps)).max(1);
+        let ms = fuel::buffer_ms(&m.caps, pool);
         if ms > safety::TARGET_MS {
             return Err(format!(
                 "concorde-ty: command buffer {} could take {ms:.1} ms of GPU time ({} looping dispatches, caps \
-                 {:?}, pool {}), over safety::TARGET_MS ({} ms): split it",
+                 {:?}, pool {pool}), over safety::TARGET_MS ({} ms): split it",
                 m.buffers.saturating_sub(1),
                 m.caps.len(),
                 m.caps,
-                fuel::POOL,
                 safety::TARGET_MS
             ));
         }
+        let at = m.buffers.saturating_sub(1) % fuel::REGIONS * fuel::REGION;
+        self.fuel.reinterpret::<u32>().as_mut_slice()[at + fuel::W_POOLV] = pool as u32;
         Ok(ms)
     }
 

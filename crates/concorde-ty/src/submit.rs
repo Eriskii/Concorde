@@ -34,6 +34,27 @@ impl Submit {
         Ok(())
     }
 
+    /// Makes room in `b` for the next group of dispatches (`fuel::Group`): commits `b` and begins a new command buffer
+    /// in its place if its worst case with the group would be over `safety::TARGET_MS` (or, with `CONCORDE_TY_SPLIT=1`,
+    /// whenever it has a looping dispatch: every group a command buffer of its own, to measure their pools), then adds
+    /// the group's share to its pool. No scratch buffer of `b` may be alive across this.
+    pub fn fit(
+        &mut self,
+        ctx: &MetalContext,
+        it: &Interner,
+        b: &mut CommandBatch,
+        group: &crate::fuel::Group,
+    ) -> Result<(), String> {
+        let (ms, loops) = it.with_group(group);
+        if loops && (ms > concorde_gpu::safety::TARGET_MS || split_every_group()) {
+            self.bound_ms.push(it.end_buffer()?);
+            let full = std::mem::replace(b, self.begin(ctx, it)?);
+            self.pending.push(full.commit());
+        }
+        it.add_share(group);
+        Ok(())
+    }
+
     /// Waits for every committed command buffer, in order.
     pub fn wait(&mut self, it: &Interner) -> Result<(), String> {
         let mut err = None;
@@ -54,6 +75,12 @@ impl Drop for Submit {
             let _ = p.wait();
         }
     }
+}
+
+/// `CONCORDE_TY_SPLIT=1`: every group of dispatches in a command buffer of its own (measurements).
+fn split_every_group() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var_os("CONCORDE_TY_SPLIT").is_some_and(|v| v == "1"))
 }
 
 /// Waits for `p`. A run that ran out of fuel reports that first: its kernels returned early, so a GPU error after it

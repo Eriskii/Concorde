@@ -156,7 +156,7 @@ kernel void ty_inst_size(
     device const uint* cw [[buffer(13)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0] || !ty_fuel_alive(fu_buf)) return;
+    if (w >= cw[0]) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_size, TY_CAP_ty_inst_size);
     thread TyFuel* fu = &tf;
     uint4 st = stp[0];
@@ -186,7 +186,7 @@ kernel void ty_inst_copy(
     device uint* wkaux        [[buffer(24)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0] || isz[w] == 0u || !ty_fuel_alive(fu_buf)) return;
+    if (w >= cw[0] || isz[w] == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_copy, TY_CAP_ty_inst_copy);
     thread TyFuel* fu = &tf;
     uint4 st = stp[0];

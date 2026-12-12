@@ -63,7 +63,7 @@ kernel void ty_insert(
     if (i >= n) return;
     uint4 r = req[i];
     rslot[i] = EMPTY_REF;
-    if (r.x == 0u || !ty_fuel_alive(fu_buf)) return;
+    if (r.x == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_insert, TY_CAP_ty_insert);
     thread TyFuel* fu = &tf;
     uint s = hash_ty(r) & p.ty_mask;
@@ -177,7 +177,7 @@ kernel void ls_insert(
     if (i >= n) return;
     uint2 r = lreq[i];
     rslot[i] = EMPTY_REF;
-    if (r.y == NO_REQ || r.y == 0u || !ty_fuel_alive(fu_buf)) return;
+    if (r.y == NO_REQ || r.y == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ls_insert, TY_CAP_ls_insert);
     thread TyFuel* fu = &tf;
     device const uint* mine = lsc + r.x;
@@ -252,7 +252,7 @@ kernel void ls_assign(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n || size[i] == 0u || !ty_fuel_alive(fu_buf)) return;
+    if (i >= n || size[i] == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ls_assign, TY_CAP_ls_assign);
     thread TyFuel* fu = &tf;
     uint at = ctl[1] + offs[i];

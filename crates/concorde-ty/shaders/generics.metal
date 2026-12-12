@@ -77,7 +77,7 @@ kernel void ty_ident_req(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint o [[thread_position_in_grid]]
 ) {
-    if (o >= n || !ty_fuel_alive(fu_buf)) return;
+    if (o >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_ident_req, TY_CAP_ty_ident_req);
     thread TyFuel* fu = &tf;
     uint node = olist[o];

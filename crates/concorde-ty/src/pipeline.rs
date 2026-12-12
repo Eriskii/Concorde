@@ -2,12 +2,16 @@
 //! lists), and the lowering rounds. Everything is encoded into command buffers with GPU-resident counts; the host
 //! only decides capacities and whether to run more rounds.
 //!
-//! The command buffers are cut so that each one's worst case stays within `safety::TARGET_MS` (`fuel.rs`): the
-//! preparation; the instances and the generics stage; the lowering rounds, `fuel::rounds_per_buffer()` per buffer;
-//! the predicates; the impl index and the count of W nodes without a result. They are committed one behind the other
-//! (`submit.rs`); the host waits for all of them only to decide whether the rounds have converged.
-//! `lower_headers_begin` commits the first batch of them and returns, for a caller that queues more work behind them
-//! (`concorde-front`'s chain).
+//! The dispatches come in groups (`fuel::GROUPS`: the preparation, the W nodes and kids, each instance round, the
+//! generics stage, four lowering rounds at a time, the predicates, the impl index), and a command buffer holds groups
+//! while its worst case in the conservative class stays within `safety::TARGET_MS` (`Submit::fit`; on the std graph two
+//! command buffers: the preparation, then everything else). They are committed one behind the other (`submit.rs`); the
+//! host waits for all of them only to decide whether the rounds have converged. `lower_headers_begin` commits the first
+//! batch of them and returns, for a caller that queues more work behind them (`concorde-front`'s chain).
+//!
+//! A run whose threads run out of fuel (`fuel::FUEL_ERR`) is done again from the start with the wide caps and pools
+//! (`Limits::widened`): legal input that nests deep (a walk to the root as long as its longest expression chain) or is
+//! denser than std's. The same kernels on the same input give the same tables; only a wide run that runs out fails.
 
 use crate::consts::NONE;
 use crate::fuel;
@@ -64,23 +68,42 @@ fn lower_from(
     mut caps: Caps,
     first: usize,
 ) -> Result<Lowered, String> {
-    for retry in first..4 {
+    let mut retry = first;
+    while retry < 4 {
         let mut al = match reserve.take() {
             Some(r) => r.into_alloc(ctx),
             None => TyAlloc::Fresh(ctx),
         };
-        let mut l = run_in(ctx, input, lim, caps, &mut al)?;
-        if let TyAlloc::Reserved { misses, .. } = al {
-            l.stats.reserve_misses = misses;
+        let l = run_in(ctx, input, lim, caps, &mut al).and_then(|l| verdict(&l, lim).map(|fits| (l, fits)));
+        match l {
+            Ok((mut l, fits)) => {
+                if let TyAlloc::Reserved { misses, .. } = al {
+                    l.stats.reserve_misses = misses;
+                }
+                l.stats.retries = retry;
+                if fits {
+                    return Ok(l);
+                }
+                lim = lim.doubled();
+                caps = caps.doubled();
+                retry += 1;
+            }
+            Err(e) => lim = widen(lim, e)?,
         }
-        l.stats.retries = retry;
-        if verdict(&l, lim)? {
-            return Ok(l);
-        }
-        lim = lim.doubled();
-        caps = caps.doubled();
     }
     Err("lowering tables still overflow after 4 retries".into())
+}
+
+/// The limits to run again with after the error `e`: the wide caps and pools after a tight run ran out of fuel; else
+/// `e`.
+fn widen(lim: Limits, e: String) -> Result<Limits, String> {
+    if e.starts_with(fuel::FUEL_ERR) && !lim.wide {
+        if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
+            eprintln!("{e}; again with the wide caps");
+        }
+        return Ok(lim.widened());
+    }
+    Err(e)
 }
 
 /// Whether a finished run fits its tables (`false`: run again with larger ones); an error if a loop or a command
@@ -132,11 +155,11 @@ impl LowerBegun {
     /// `input`, which must read the same buffers as the one `lower_headers_begin` was given.
     pub fn finish(self, ctx: &MetalContext, input: &TyInput) -> Result<Lowered, String> {
         let LowerBegun { l, run, lim, caps } = self;
-        let l = finish_run(ctx, input, l, run)?;
-        if verdict(&l, lim)? {
-            return Ok(l);
+        match finish_run(ctx, input, l, run).and_then(|l| verdict(&l, lim).map(|fits| (l, fits))) {
+            Ok((l, true)) => Ok(l),
+            Ok((_, false)) => lower_from(ctx, input, None, lim.doubled(), caps.doubled(), 1),
+            Err(e) => lower_from(ctx, input, None, widen(lim, e)?, caps, 0),
         }
-        lower_from(ctx, input, None, lim.doubled(), caps.doubled(), 1)
     }
 
     /// Waits for what was committed, for a caller that fails or drops the results.
@@ -198,36 +221,82 @@ fn begin_run(
     let mut l = crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?;
     let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
-    let r = input.res;
-    let a = input.arena;
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
     let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
     let mut sub = Submit::new();
     let it = &l.interner;
-    // ---- command buffer 1: preparation ----
-    let b = sub.begin(ctx, it)?;
-    {
-        l.interner.encode_init(ctx, &b)?;
-        ops::encode_fill_u32(ctx, &b, &l.wpos, n, NONE)?;
-        ops::encode_fill_u32(ctx, &b, &l.ppos, n, NONE)?;
-        ops::encode_fill_u32(ctx, &b, &l.pout, n, NONE)?;
-        ops::encode_fill_u32(ctx, &b, &l.gident, n, NONE)?;
-        ops::encode_fill_u32(ctx, &b, &l.dof, n, NONE)?;
-        ops::encode_fill_u32(ctx, &b, &l.lang_tok, n, NONE)?;
+    it.set_run(lim.wide, n);
+    let mut b = sub.begin(ctx, it)?;
+    let g = Prep { input, l: &l, lim, pp, dead };
+    sub.fit(ctx, it, &mut b, &fuel::PREP_A)?;
+    g.prep_a(ctx, &b)?;
+    sub.fit(ctx, it, &mut b, &fuel::PREP_B)?;
+    g.prep_b(ctx, &b)?;
+    for round in 0..INST_ROUNDS {
+        sub.fit(ctx, it, &mut b, if round == 0 { &fuel::INST } else { &fuel::INST_LATER })?;
+        g.inst_round(ctx, &b, round == 0)?;
+    }
+    sub.fit(ctx, it, &mut b, &fuel::GENERICS)?;
+    g.generics(ctx, &b)?;
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+    let t0 = Instant::now();
+    if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
+        sub.commit(it, b)?;
+        sub.wait(it)?;
+        eprintln!(
+            "prep done: gpu {:.2?} ms, nw {} np {} no {} kids {}",
+            sub.gpu_ms,
+            l.cw.as_slice()[0],
+            l.cp.as_slice()[0],
+            l.co.as_slice()[0],
+            l.ck.as_slice()[0]
+        );
+        b = sub.begin(ctx, it)?;
+    }
+    // ---- the first batch of lowering rounds, followed by the predicates and the impl index, in the same chain ----
+    let rounds =
+        std::env::var("CONCORDE_TY_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS).min(MAX_ROUNDS);
+    let mut run = Run { sub, t0, alloc_ms, encode_ms, rounds, batches: 0, rounds_encode_ms: vec![] };
+    encode_batch(ctx, input, &l, &mut run, Some(b))?;
+    Ok((l, run))
+}
+
+/// What the preparation, the instances and the generics stage read: the groups of the first command buffers.
+struct Prep<'a> {
+    input: &'a TyInput<'a>,
+    l: &'a Lowered,
+    lim: Limits,
+    pp: PrepParams,
+    dead: &'a GpuBuffer<u32>,
+}
+
+impl Prep<'_> {
+    /// The preparation (`fuel::PREP_A`): the interner's tables, the maps of paths and defs, attributes, generics
+    /// info, and the W, parameter and owner nodes.
+    fn prep_a(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
+        let (r, a, n, it) = (input.res, input.arena, input.n_nodes, &l.interner);
+        l.interner.encode_init(ctx, b)?;
+        ops::encode_fill_u32(ctx, b, &l.wpos, n, NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.ppos, n, NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.pout, n, NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.gident, n, NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.dof, n, NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.lang_tok, n, NONE)?;
         let paths = Len::device_at(&r.counts, slot::PATHS, r.limits.paths);
-        let launch = Launch::plan(ctx, &b, paths)?;
-        launch.run(ctx, &b, "ty_pathmap", 2, |b| {
+        let launch = Launch::plan(ctx, b, paths)?;
+        launch.run(ctx, b, "ty_pathmap", 2, |b| {
             b.set_buffer(0, &r.pnode);
             b.set_buffer(1, &l.ppos);
         });
         let defs = Len::device_at(&r.counts, slot::DEFS, r.limits.defs);
-        let dl = Launch::plan(ctx, &b, defs)?;
-        dl.run(ctx, &b, "ty_defmap", 2, |b| {
+        let dl = Launch::plan(ctx, b, defs)?;
+        dl.run(ctx, b, "ty_defmap", 2, |b| {
             b.set_buffer(0, &r.d0);
             b.set_buffer(1, &l.dof);
         });
-        thr(ctx, &b, "ty_attrs", n, |b| {
+        thr(ctx, b, "ty_attrs", n, |b| {
             b.set_buffer(0, a.head);
             b.set_buffer(1, a.parent);
             b.set_buffer(2, a.payload);
@@ -240,7 +309,7 @@ fn begin_run(
             b.set_bytes(9, &(n as u32));
             it.bind_fuel(b, "ty_attrs");
         });
-        thr(ctx, &b, "ty_gen_info", n, |b| {
+        thr(ctx, b, "ty_gen_info", n, |b| {
             b.set_buffer(0, a.head);
             b.set_buffer(1, a.parent);
             b.set_buffer(2, a.size);
@@ -250,10 +319,10 @@ fn begin_run(
             it.bind_fuel(b, "ty_gen_info");
         });
         // ---- W nodes, parameter nodes, owner nodes ----
-        let wflag = ctx.scratch::<u32>(&b, n)?;
-        let pflag = ctx.scratch::<u32>(&b, n)?;
-        let oflag = ctx.scratch::<u32>(&b, n)?;
-        thr(ctx, &b, "ty_classify", n, |b| {
+        let wflag = ctx.scratch::<u32>(b, n)?;
+        let pflag = ctx.scratch::<u32>(b, n)?;
+        let oflag = ctx.scratch::<u32>(b, n)?;
+        thr(ctx, b, "ty_classify", n, |b| {
             b.set_buffer(0, a.head);
             b.set_buffer(1, a.parent);
             b.set_buffer(2, a.size);
@@ -264,19 +333,26 @@ fn begin_run(
             b.set_bytes(7, &pp);
             it.bind_fuel(b, "ty_classify");
         });
-        compact::encode_select_indices(ctx, &b, &wflag, &l.wlist, &l.cw, n)?;
-        compact::encode_select_indices(ctx, &b, &pflag, &l.plist, &l.cp, n)?;
-        compact::encode_select_indices(ctx, &b, &oflag, &l.olist, &l.co, n)?;
-        thr(ctx, &b, "ty_clamp", 1, |b| {
+        compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
+        compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
+        compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
+        thr(ctx, b, "ty_clamp", 1, |b| {
             b.set_buffer(0, &l.cw);
             b.set_buffer(1, &l.cp);
             b.set_buffer(2, &l.co);
             b.set_buffer(3, &l.status);
             b.set_bytes(4, &[lim.nw as u32, lim.np as u32, lim.no as u32, lim.kids as u32]);
         });
+        Ok(())
+    }
+
+    /// The W nodes and their kids (`fuel::PREP_B`).
+    fn prep_b(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, lim) = (self.input, self.l, self.lim);
+        let (r, a, it) = (input.res, input.arena, &l.interner);
         let nw = Len::device(&l.cw, lim.nw);
-        let wl = Launch::plan(ctx, &b, nw)?;
-        wl.run(ctx, &b, "ty_wscatter", 6, |b| {
+        let wl = Launch::plan(ctx, b, nw)?;
+        wl.run(ctx, b, "ty_wscatter", 6, |b| {
             b.set_buffer(0, &l.wlist);
             b.set_buffer(1, a.head);
             b.set_buffer(2, a.parent);
@@ -305,7 +381,7 @@ fn begin_run(
             b.set_buffer(13, &r.d0);
             b.set_bytes(14, &sb);
         };
-        wl.run(ctx, &b, "ty_kids_count", 18, |b| {
+        wl.run(ctx, b, "ty_kids_count", 18, |b| {
             bind_kids(b);
             it.bind_fuel(b, "ty_kids_count");
             b.set_buffer(15, &l.wrec);
@@ -313,13 +389,13 @@ fn begin_run(
             b.set_buffer(17, kcount);
             b.set_bytes(21, &input.wk.attrs[crate::consts::attr::SYM_OUTPUT]);
         });
-        scan::encode_scan_u32_total(ctx, &b, kcount, koff, &l.ck, nw)?;
-        thr(ctx, &b, "ty_clamp_kids", 1, |b| {
+        scan::encode_scan_u32_total(ctx, b, kcount, koff, &l.ck, nw)?;
+        thr(ctx, b, "ty_clamp_kids", 1, |b| {
             b.set_buffer(0, &l.ck);
             b.set_buffer(1, &l.status);
             b.set_bytes(2, &(lim.kids as u32));
         });
-        wl.run(ctx, &b, "ty_kids_emit", 18, |b| {
+        wl.run(ctx, b, "ty_kids_emit", 18, |b| {
             bind_kids(b);
             it.bind_fuel(b, "ty_kids_emit");
             b.set_buffer(15, &l.wrec);
@@ -330,7 +406,7 @@ fn begin_run(
             b.set_bytes(21, &input.wk.attrs[crate::consts::attr::SYM_OUTPUT]);
         });
         let tk = input.tokens;
-        wl.run(ctx, &b, "ty_leaf_info", 13, |b| {
+        wl.run(ctx, b, "ty_leaf_info", 13, |b| {
             b.set_buffer(0, &l.wrec);
             b.set_buffer(1, a.head);
             b.set_buffer(2, a.parent);
@@ -347,86 +423,96 @@ fn begin_run(
             b.set_buffer(14, &l.abits);
             it.bind_fuel(b, "ty_leaf_info");
         });
+        Ok(())
     }
-    sub.commit(it, b)?;
-    // ---- command buffer 2: instances and the generics stage ----
-    let b = sub.begin(ctx, it)?;
-    {
-        // ---- instances: copies of alias bodies and of defaults per use (a few rounds for nested uses) ----
-        thr(ctx, &b, "ty_inst_init", 1, |b| {
-            b.set_buffer(0, &l.cw);
-            b.set_buffer(1, &l.ck);
-            b.set_buffer(2, &l.inst_st);
-        });
-        ops::encode_fill_u32(ctx, &b, &l.wenv, lim.nwt(), 0)?;
-        ops::encode_fill_u32(ctx, &b, &l.winst.reinterpret::<u32>(), 2 * lim.nwt(), NONE)?;
-        let nwt = lim.nwt();
-        for _ in 0..INST_ROUNDS {
-            let all = Len::device(&l.cw, nwt);
-            let al = Launch::plan(ctx, &b, all)?;
-            let (isz, ik) = (ctx.scratch::<u32>(&b, nwt)?, ctx.scratch::<u32>(&b, nwt)?);
-            let (ioff_s, ioff_k) = (ctx.scratch::<u32>(&b, nwt)?, ctx.scratch::<u32>(&b, nwt)?);
-            let (ts, tk_) = (ctx.scratch::<u32>(&b, 1)?, ctx.scratch::<u32>(&b, 1)?);
-            let bind_inst = |b: &CommandBatch| {
-                b.set_buffer(0, a.head);
-                b.set_buffer(1, a.size);
-                b.set_buffer(2, &l.wpos);
-                b.set_buffer(3, &l.ppos);
-                b.set_buffer(4, &r.pres);
-                b.set_buffer(5, &r.d0);
-                b.set_buffer(6, &l.wlist);
-                b.set_buffer(7, &l.koff);
-                b.set_buffer(8, &l.wrec);
-                b.set_buffer(9, &l.winfo);
-                b.set_buffer(10, &l.inst_st);
-                b.set_buffer(25, a.parent);
-            };
-            al.run(ctx, &b, "ty_inst_size", 14, |b| {
-                bind_inst(b);
-                it.bind_fuel(b, "ty_inst_size");
-                b.set_buffer(11, &isz);
-                b.set_buffer(12, &ik);
-                b.set_buffer(13, &l.cw);
-            });
-            scan::encode_scan_u32_total(ctx, &b, &isz, &ioff_s, &ts, all)?;
-            scan::encode_scan_u32_total(ctx, &b, &ik, &ioff_k, &tk_, all)?;
-            al.run(ctx, &b, "ty_inst_copy", 25, |b| {
-                bind_inst(b);
-                it.bind_fuel(b, "ty_inst_copy");
-                b.set_buffer(11, &ioff_s);
-                b.set_buffer(12, &ioff_k);
-                b.set_buffer(13, &l.cw);
-                b.set_buffer(14, &l.ck);
-                b.set_buffer(15, &l.wrec);
-                b.set_buffer(16, &l.winfo);
-                b.set_buffer(17, &l.wleaf);
-                b.set_buffer(18, &l.wkids);
-                b.set_buffer(19, &l.wenv);
-                b.set_buffer(20, &l.winst);
-                b.set_buffer(21, &isz);
-                b.set_bytes(22, &[nwt as u32, lim.kt() as u32, 0, 0]);
-                b.set_buffer(23, &l.status);
-                b.set_buffer(24, &l.wkaux);
-            });
-            thr(ctx, &b, "ty_inst_commit", 1, |b| {
+
+    /// One instance round (`fuel::INST`): copies of alias bodies and of defaults per use (a few rounds for nested
+    /// uses); the first one starts the instance tables.
+    fn inst_round(&self, ctx: &MetalContext, b: &CommandBatch, first: bool) -> Result<(), String> {
+        let (input, l, lim) = (self.input, self.l, self.lim);
+        let (r, a, it) = (input.res, input.arena, &l.interner);
+        if first {
+            // ---- instances: copies of alias bodies and of defaults per use (a few rounds for nested uses) ----
+            thr(ctx, b, "ty_inst_init", 1, |b| {
                 b.set_buffer(0, &l.cw);
                 b.set_buffer(1, &l.ck);
                 b.set_buffer(2, &l.inst_st);
-                b.set_buffer(3, &ts);
-                b.set_buffer(4, &tk_);
-                b.set_bytes(5, &[nwt as u32, lim.kt() as u32, 0, 0]);
             });
+            ops::encode_fill_u32(ctx, b, &l.wenv, lim.nwt(), 0)?;
+            ops::encode_fill_u32(ctx, b, &l.winst.reinterpret::<u32>(), 2 * lim.nwt(), NONE)?;
         }
+        let nwt = lim.nwt();
+        let all = Len::device(&l.cw, nwt);
+        let al = Launch::plan(ctx, b, all)?;
+        let (isz, ik) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
+        let (ioff_s, ioff_k) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
+        let (ts, tk_) = (ctx.scratch::<u32>(b, 1)?, ctx.scratch::<u32>(b, 1)?);
+        let bind_inst = |b: &CommandBatch| {
+            b.set_buffer(0, a.head);
+            b.set_buffer(1, a.size);
+            b.set_buffer(2, &l.wpos);
+            b.set_buffer(3, &l.ppos);
+            b.set_buffer(4, &r.pres);
+            b.set_buffer(5, &r.d0);
+            b.set_buffer(6, &l.wlist);
+            b.set_buffer(7, &l.koff);
+            b.set_buffer(8, &l.wrec);
+            b.set_buffer(9, &l.winfo);
+            b.set_buffer(10, &l.inst_st);
+            b.set_buffer(25, a.parent);
+        };
+        al.run(ctx, b, "ty_inst_size", 14, |b| {
+            bind_inst(b);
+            it.bind_fuel(b, "ty_inst_size");
+            b.set_buffer(11, &isz);
+            b.set_buffer(12, &ik);
+            b.set_buffer(13, &l.cw);
+        });
+        scan::encode_scan_u32_total(ctx, b, &isz, &ioff_s, &ts, all)?;
+        scan::encode_scan_u32_total(ctx, b, &ik, &ioff_k, &tk_, all)?;
+        al.run(ctx, b, "ty_inst_copy", 25, |b| {
+            bind_inst(b);
+            it.bind_fuel(b, "ty_inst_copy");
+            b.set_buffer(11, &ioff_s);
+            b.set_buffer(12, &ioff_k);
+            b.set_buffer(13, &l.cw);
+            b.set_buffer(14, &l.ck);
+            b.set_buffer(15, &l.wrec);
+            b.set_buffer(16, &l.winfo);
+            b.set_buffer(17, &l.wleaf);
+            b.set_buffer(18, &l.wkids);
+            b.set_buffer(19, &l.wenv);
+            b.set_buffer(20, &l.winst);
+            b.set_buffer(21, &isz);
+            b.set_bytes(22, &[nwt as u32, lim.kt() as u32, 0, 0]);
+            b.set_buffer(23, &l.status);
+            b.set_buffer(24, &l.wkaux);
+        });
+        thr(ctx, b, "ty_inst_commit", 1, |b| {
+            b.set_buffer(0, &l.cw);
+            b.set_buffer(1, &l.ck);
+            b.set_buffer(2, &l.inst_st);
+            b.set_buffer(3, &ts);
+            b.set_buffer(4, &tk_);
+            b.set_bytes(5, &[nwt as u32, lim.kt() as u32, 0, 0]);
+        });
+        Ok(())
+    }
+
+    /// The generics stage (`fuel::GENERICS`): parameter types, then identity argument lists.
+    fn generics(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, lim) = (self.input, self.l, self.lim);
+        let (a, it) = (input.arena, &l.interner);
         // ---- generics stage: parameter types, then identity argument lists ----
         {
             let np = Len::device(&l.cp, lim.np);
-            let pl = Launch::plan(ctx, &b, np)?;
-            let lsc = ctx.scratch::<u32>(&b, lim.np * 4)?;
-            let treq = ctx.scratch::<[u32; 4]>(&b, lim.np)?;
-            let lreq = ctx.scratch::<[u32; 2]>(&b, lim.np)?;
-            let tres = ctx.scratch::<u32>(&b, lim.np)?;
-            let lres = ctx.scratch::<u32>(&b, lim.np)?;
-            pl.run(ctx, &b, "ty_param_req", 7, |b| {
+            let pl = Launch::plan(ctx, b, np)?;
+            let lsc = ctx.scratch::<u32>(b, lim.np * 4)?;
+            let treq = ctx.scratch::<[u32; 4]>(b, lim.np)?;
+            let lreq = ctx.scratch::<[u32; 2]>(b, lim.np)?;
+            let tres = ctx.scratch::<u32>(b, lim.np)?;
+            let lres = ctx.scratch::<u32>(b, lim.np)?;
+            pl.run(ctx, b, "ty_param_req", 7, |b| {
                 b.set_buffer(0, &l.plist);
                 b.set_buffer(1, a.head);
                 b.set_buffer(2, a.payload);
@@ -435,9 +521,9 @@ fn begin_run(
                 b.set_buffer(5, &lreq);
                 b.set_buffer(6, &lsc);
             });
-            l.interner.encode_lists(ctx, &b, &lsc, &lreq, &lres, np)?;
-            l.interner.encode_types(ctx, &b, &treq, &tres, np)?;
-            pl.run(ctx, &b, "ty_param_fin", 5, |b| {
+            l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, np)?;
+            l.interner.encode_types(ctx, b, &treq, &tres, np)?;
+            pl.run(ctx, b, "ty_param_fin", 5, |b| {
                 b.set_buffer(0, &l.plist);
                 b.set_buffer(1, a.head);
                 b.set_buffer(2, &tres);
@@ -447,11 +533,11 @@ fn begin_run(
         }
         {
             let no = Len::device(&l.co, lim.no);
-            let ol = Launch::plan(ctx, &b, no)?;
-            let lsc = ctx.scratch::<u32>(&b, lim.no * crate::LK)?;
-            let lreq = ctx.scratch::<[u32; 2]>(&b, lim.no)?;
-            let lres = ctx.scratch::<u32>(&b, lim.no)?;
-            ol.run(ctx, &b, "ty_ident_req", 9, |b| {
+            let ol = Launch::plan(ctx, b, no)?;
+            let lsc = ctx.scratch::<u32>(b, lim.no * crate::LK)?;
+            let lreq = ctx.scratch::<[u32; 2]>(b, lim.no)?;
+            let lres = ctx.scratch::<u32>(b, lim.no)?;
+            ol.run(ctx, b, "ty_ident_req", 9, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, a.head);
                 b.set_buffer(2, a.parent);
@@ -463,56 +549,51 @@ fn begin_run(
                 b.set_buffer(8, &l.status);
                 it.bind_fuel(b, "ty_ident_req");
             });
-            l.interner.encode_lists(ctx, &b, &lsc, &lreq, &lres, no)?;
-            ol.run(ctx, &b, "ty_ident_fin", 3, |b| {
+            l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, no)?;
+            ol.run(ctx, b, "ty_ident_fin", 3, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, &lres);
                 b.set_buffer(2, &l.gident);
             });
         }
-        ops::encode_fill_u32(ctx, &b, &l.out, lim.nwt(), NONE)?;
+        ops::encode_fill_u32(ctx, b, &l.out, lim.nwt(), NONE)?;
+        Ok(())
     }
-    let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
-    let t0 = Instant::now();
-    sub.commit(it, b)?;
-    if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
-        sub.wait(it)?;
-        eprintln!(
-            "prep done: gpu {:.2?} ms, nw {} np {} no {} kids {}",
-            sub.gpu_ms,
-            l.cw.as_slice()[0],
-            l.cp.as_slice()[0],
-            l.co.as_slice()[0],
-            l.ck.as_slice()[0]
-        );
-    }
-    // ---- the first batch of lowering rounds, followed by the predicates and the impl index ----
-    let rounds =
-        std::env::var("CONCORDE_TY_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS).min(MAX_ROUNDS);
-    let mut run = Run { sub, t0, alloc_ms, encode_ms, rounds, batches: 0, rounds_encode_ms: vec![] };
-    encode_batch(ctx, input, &l, &mut run)?;
-    Ok((l, run))
 }
 
-/// One batch of command buffers: `run.rounds` lowering rounds (`fuel::rounds_per_buffer()` per buffer), the predicates,
-/// the impl index and the count of W nodes left without a result, committed back to back.
-fn encode_batch(ctx: &MetalContext, input: &TyInput, l: &Lowered, run: &mut Run) -> Result<(), String> {
+/// One batch of command buffers: `run.rounds` lowering rounds (`fuel::ROUNDS_PER_GROUP` at a time), the predicates, the
+/// impl index and the count of W nodes left without a result, packed into command buffers (`Submit::fit`) from `open`
+/// (the command buffer the preparation left open) or a new one, and committed back to back.
+fn encode_batch(
+    ctx: &MetalContext,
+    input: &TyInput,
+    l: &Lowered,
+    run: &mut Run,
+    open: Option<CommandBatch>,
+) -> Result<(), String> {
     let (it, sub, rounds) = (&l.interner, &mut run.sub, run.rounds);
-    let per = fuel::rounds_per_buffer();
+    let per = fuel::ROUNDS_PER_GROUP;
     run.batches += 1;
     let mut enc_ms = 0.0;
+    let mut b = match open {
+        Some(b) => b,
+        None => sub.begin(ctx, it)?,
+    };
     for first in (0..rounds).step_by(per) {
-        let b = sub.begin(ctx, it)?;
+        let g = if first == 0 && run.batches == 1 { &fuel::ROUND_GROUP } else { &fuel::ROUND_LATER };
+        sub.fit(ctx, it, &mut b, g)?;
         let te = Instant::now();
         encode_rounds(ctx, &b, input, l, per.min(rounds - first))?;
         enc_ms += te.elapsed().as_secs_f64() * 1e3;
-        sub.commit(it, b)?;
     }
     run.rounds_encode_ms.push(enc_ms);
-    let b = sub.begin(ctx, it)?;
+    sub.fit(ctx, it, &mut b, &fuel::PRED_FLAGS)?;
+    crate::preds::encode_pred_flags(ctx, &b, input, l)?;
+    sub.fit(ctx, it, &mut b, &fuel::PREDS)?;
     crate::preds::encode_preds(ctx, &b, input, l)?;
-    sub.commit(it, b)?;
-    let b = sub.begin(ctx, it)?;
+    sub.fit(ctx, it, &mut b, &fuel::IMPL_FLAGS)?;
+    crate::index::encode_impl_flags(ctx, &b, input, l)?;
+    sub.fit(ctx, it, &mut b, &fuel::INDEX)?;
     crate::index::encode_index(ctx, &b, input, l)?;
     encode_unset(ctx, &b, l)?;
     sub.commit(it, b)
@@ -532,7 +613,7 @@ fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run)
         if run.batches >= MAX_BATCHES {
             break;
         }
-        encode_batch(ctx, input, &l, &mut run)?;
+        encode_batch(ctx, input, &l, &mut run, None)?;
     }
     let (gpu_ms, bound_ms) = (std::mem::take(&mut run.sub.gpu_ms), std::mem::take(&mut run.sub.bound_ms));
     let Run { alloc_ms, encode_ms, rounds, batches, rounds_encode_ms, .. } = run;

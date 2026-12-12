@@ -130,7 +130,7 @@ kernel void ty_step_a(
     tmode[w] = 0u;
     treq[w] = uint4(0u, 0u, 0u, 0u);
     lreq[w] = uint2(0u, NO_REQ);
-    if (out[w] != UNSET || !ty_fuel_alive(fu_buf)) return;
+    if (out[w] != UNSET) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_step_a, TY_CAP_ty_step_a);
     thread TyFuel* fu = &tf;
     uint4 r = wrec[w];

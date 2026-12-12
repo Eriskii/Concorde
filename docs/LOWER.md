@@ -523,6 +523,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   and flt2dec's dragon ran off its buffer). A discriminant may name a const item of the enum's module
   (`header_adt.rs`). **Pattern-typed fields** (`adt.rs`, `field_tys`) read as their base type; the niche types of
   `core::num::niche_types` come from their own pattern-typed fields (only `NonNull`'s `!null` stays in `known.rs`).
+  A 128-bit tag or niche (`repr(u128)`, `Option<NonZero<u128>>`) is read, compared and written at its full width, and
+  `discr_value` gives a 128-bit discriminant type's value as `I128`.
 - **`f16`** (`half.rs`): values are their 16 bits (`prim_ir` maps `f16` to `I16`, not `F64`, which silently computed
   garbage). Arithmetic and comparisons widen to `f32` and round back (correctly rounded for `+ - * / %`), casts use
   `fcvt` through machine instructions (one rounding from `f64`), literals are rounded from the flat body's `f64`

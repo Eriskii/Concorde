@@ -37,7 +37,8 @@ match, `bindings.rs` turns the log into tables (iteration ranges per repetition,
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The
 plan is written by `write_plan` / `exp_write`, one thread per op of at most 64 tokens: *count -> scan -> write*.
 Junctions: the last token of each copied run loses its `JOINT` flag (a glued pair is one token in rustc and must not
-re-glue); `expr` fragments are wrapped in invisible parens unless atomic; `ty` fragments before `::` become
+re-glue); `expr` fragments are wrapped in invisible parens unless atomic (one token, one delimited group, or a path
+whose identifiers alternate with `::`: `x as f32` is three identifiers, not a path); `ty` fragments before `::` become
 `<T>::`.
 
 ## Builtins and derives

@@ -94,6 +94,7 @@ pub fn metal_defines() -> String {
         ("K_PAGEOFF0", K_PAGEOFF0),
         ("K_PAGEOFF3", K_PAGEOFF3),
         ("K_MOVW0_CHK", K_MOVW0_CHK),
+        ("K_WORD", K_WORD),
         ("S_D", S_D),
         ("S_A", S_A),
         ("S_B", S_B),

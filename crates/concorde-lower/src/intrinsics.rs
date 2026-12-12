@@ -8,9 +8,15 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        if let Some(v) = self.sve_intrinsic(name, targs, &vals, ret)? {
+            return Ok(v);
+        }
         if let Some(op) = name.strip_prefix("simd::")
             && let Some(v) = self.simd_intrinsic(op, &vals, ret)?
         {
+            return Ok(v);
+        }
+        if let Some(v) = self.intrinsic128(name, &vals, ret)? {
             return Ok(v);
         }
         if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
@@ -20,6 +26,9 @@ impl Fx<'_, '_, '_> {
             return self.atomic(op, &vals, ret);
         }
         if let Some(v) = self.float_libcall(name, &vals)? {
+            return Ok(v);
+        }
+        if let Some(v) = self.intrinsic_f128(name, &vals)? {
             return Ok(v);
         }
         let rtl = self.tl(ret)?;
@@ -69,6 +78,24 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(self.konst(TY_I8, 0), TY_I8));
                 }
                 Ok(vals.first().map(|x| x.0).unwrap_or(V::Zst))
+            }
+            // `as` without its range checks: the same instructions saturate, which is one of the allowed results.
+            "float_to_int_unchecked" => {
+                let (v, t) = vals[0];
+                self.scalar_cast(v, t, ret)
+            }
+            // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
+            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {
+                let op = match &name[..4] {
+                    "fadd" => concorde_check::ast::k::B_ADD,
+                    "fsub" => concorde_check::ast::k::B_SUB,
+                    "fmul" => concorde_check::ast::k::B_MUL,
+                    "fdiv" => concorde_check::ast::k::B_DIV,
+                    _ => concorde_check::ast::k::B_REM,
+                };
+                let (t, f) = (vals[0].1, self.tl(vals[0].1)?.sc.ok_or("float operand")?);
+                let (a, b) = (self.sc(vals[0].0, f)?, self.sc(vals[1].0, f)?);
+                self.arith(op, t, a, t, b)
             }
             "transmute" | "transmute_unchecked" => {
                 let (v, t) = vals[0];

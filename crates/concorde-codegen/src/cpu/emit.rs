@@ -98,6 +98,7 @@ fn patch_word(w: u32, kind: u32, v: u64, pc: u64, bad: &mut bool) -> u32 {
         }
         K_PAGEOFF0 => w | ((v & 0xFFF) as u32) << 10,
         K_PAGEOFF3 => w | (((v & 0xFFF) >> 3) as u32) << 10,
+        K_WORD => w | v as u32,
         _ => w,
     }
 }
@@ -164,9 +165,17 @@ pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
             out[0] = 0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9;
             out[1] = 0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10;
         }
-        let (mut k, mut o) = (2usize, 0u32);
+        // 32 bytes at a time with `ldp q0, q1, [x10], #32; stp q0, q1, [x9], #32` (the bases advance), then the rest
+        // (under 32 bytes) at small offsets.
+        let mut k = 2usize;
+        for _ in 0..n >> 5 {
+            out[k] = 0xACC1_0540;
+            out[k + 1] = 0xAC81_0520;
+            k += 2;
+        }
+        let mut o = 0u32;
         for s in (0..=3u32).rev() {
-            let cnt = if s == 3 { n >> 3 } else { (n >> s) & 1 };
+            let cnt = if s == 3 { (n >> 3) & 3 } else { (n >> s) & 1 };
             for _ in 0..cnt {
                 let imm = (o >> s) & 0xFFF;
                 if (o >> s) >= 4096 {

@@ -403,6 +403,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
         }
     }
+    if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
+        let v: Vec<String> = (shared.ordered.iter().zip(&tr.verdicts))
+            .filter(|(_, v)| !matches!(v, Verdict::Clean))
+            .map(|(tb, v)| format!("check\t{}\t{v:?}", p.facts.paths.get(tb.def as usize).map_or("", |s| s.as_str())))
+            .collect();
+        crate::score::fail_list(&v, true);
+    }
     let Shared { ordered, by_def, closures } = shared;
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {

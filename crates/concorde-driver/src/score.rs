@@ -121,6 +121,19 @@ pub fn cause_key(r: &str) -> String {
     out
 }
 
+/// `CONCORDE_FAIL_LIST=<file>` (a dev aid): every failure, one line each, `stage<TAB>name<TAB>reason`, unnormalized.
+/// The check's lines create the file, lowering's are appended.
+pub fn fail_list(lines: &[String], create: bool) {
+    let Some(path) = std::env::var_os("CONCORDE_FAIL_LIST") else { return };
+    use std::io::Write;
+    let f = std::fs::OpenOptions::new().create(true).write(true).append(!create).truncate(create).open(path);
+    if let Ok(mut f) = f {
+        for l in lines {
+            let _ = writeln!(f, "{l}");
+        }
+    }
+}
+
 fn pct(a: usize, b: usize) -> String {
     if b == 0 { "-".into() } else { format!("{:.1}%", a as f64 * 100.0 / b as f64) }
 }
@@ -175,6 +188,10 @@ impl Score {
         self.reach_funcs = ls.reach_funcs;
         self.reach_statics = ls.reach_statics;
         self.all_statics = ls.all_statics;
+        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
+            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
+            fail_list(&v, false);
+        }
         for s in &ls.stubs {
             self.fail(3, s.reason.clone());
             if let Some(&c) = self.root_kind.get(&s.fid) {
@@ -194,6 +211,11 @@ impl Score {
 
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
     pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
+        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
+            let v: Vec<String> =
+                rj.iter().map(|r| format!("codegen\t{}\t{}", ls.name(r.func, paths), r.reason)).collect();
+            fail_list(&v, false);
+        }
         for r in rj {
             self.fail(3, r.reason.clone());
             if let Some(&c) = self.root_kind.get(&(r.func as u32)) {

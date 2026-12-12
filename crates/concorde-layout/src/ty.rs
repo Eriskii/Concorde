@@ -4,7 +4,7 @@
 use crate::abi::*;
 use crate::calc::{StructKind, univariant};
 use crate::calc_enum::{Input, layout_of_struct_or_enum};
-use crate::calc_union::{layout_of_union, simd_type};
+use crate::calc_union::{layout_of_union, scalable_type, simd_type};
 use crate::data::*;
 use crate::repr::*;
 use crate::tycx::*;
@@ -157,8 +157,8 @@ impl<C: TyCx> LayoutCx<C> {
             variants.push(self.layouts(v)?);
         }
         let repr = &adt.repr;
-        if repr.scalable {
-            return Err(LayoutError::Unsupported("scalable vector".into()));
+        if repr.scalable && adt.kind == AdtKind::Struct {
+            return scalable_type(&variants[0]);
         }
         if repr.simd && adt.kind == AdtKind::Struct {
             let [field] = variants[0].as_slice() else { return Err(LayoutError::InvalidSimd("not one field")) };

@@ -19,7 +19,7 @@ impl Fx<'_, '_, '_> {
         d
     }
 
-    fn libcall128(&mut self, name: &str, args: &[(u8, Slot)]) -> Slot {
+    pub fn libcall128(&mut self, name: &str, args: &[(u8, Slot)]) -> Slot {
         let imp = self.b.m.import(name);
         self.b.call_ext(imp, args, Some(TY_I128)).unwrap()
     }
@@ -122,7 +122,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// `(|x|, x < 0)` of a signed 128-bit value (`z` is a zero).
-    fn abs128(&mut self, x: Slot, z: Slot) -> (Slot, Slot) {
+    pub fn abs128(&mut self, x: Slot, z: Slot) -> (Slot, Slot) {
         let neg = self.b.cmp_new(OP_ICMP_SLT, TY_I128, x, z);
         let u = self.b.slot(TY_I128);
         self.b.copy(TY_I128, u, x);
@@ -238,5 +238,72 @@ impl Fx<'_, '_, '_> {
         };
         let (r0, r1, r2, r3) = (w(self, s0), w(self, s1), w(self, s2), w(self, s3));
         (self.join(r0, r1), self.join(r2, r3))
+    }
+}
+
+impl Fx<'_, '_, '_> {
+    /// `x as f32/f64` for a 128-bit integer: compiler-rt's `__floattisf` & co in libSystem (round to nearest, ties to
+    /// even, as `as` does).
+    pub fn wide_to_float(&mut self, x: Slot, signed: bool, f: u8) -> Slot {
+        let name = match (signed, f == TY_F32) {
+            (true, true) => "___floattisf",
+            (true, false) => "___floattidf",
+            (false, true) => "___floatuntisf",
+            (false, false) => "___floatuntidf",
+        };
+        let imp = self.b.m.import(name);
+        self.b.op(OP_ARG, TY_I128, 0, 0, x, 0);
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        let d = self.tmp(f);
+        self.b.op(OP_RETVALF, f, 0, d, 0, 0);
+        d
+    }
+
+    /// `x as i128/u128` for a float: Rust's saturating cast (NaN is 0, out-of-range values the nearest bound), with
+    /// `__fixdfti` & co for the values in range (they truncate toward zero).
+    pub fn float_to_wide(&mut self, x: Slot, f: u8, signed: bool) -> Slot {
+        let d = self.tmp(TY_I128);
+        let lim = |v: f64| if f == TY_F32 { (v as f32).to_bits() as u64 } else { v.to_bits() };
+        let (hi_bound, lo_bound) =
+            if signed { (lim(2f64.powi(127)), lim(-(2f64.powi(127)))) } else { (lim(2f64.powi(128)), lim(-1.0)) };
+        let (hb, lb) = (self.konst(f, hi_bound), self.konst(f, lo_bound));
+        let (nan, high, low, call, done) =
+            (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
+        let unord = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_NE, f, unord, x, x);
+        self.b.jmp_nz(unord, nan);
+        let ge = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_GE, f, ge, x, hb);
+        self.b.jmp_nz(ge, high);
+        let le = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_LE, f, le, x, lb);
+        self.b.jmp_nz(le, low);
+        self.goto(call);
+        self.b.place(nan);
+        let z = self.konst128(0);
+        self.b.copy(TY_I128, d, z);
+        self.goto(done);
+        self.b.place(high);
+        let mx = self.konst128(if signed { i128::MAX as u128 } else { u128::MAX });
+        self.b.copy(TY_I128, d, mx);
+        self.goto(done);
+        self.b.place(low);
+        let mn = self.konst128(if signed { i128::MIN as u128 } else { 0 });
+        self.b.copy(TY_I128, d, mn);
+        self.goto(done);
+        self.b.place(call);
+        let name = match (signed, f == TY_F32) {
+            (true, true) => "___fixsfti",
+            (true, false) => "___fixdfti",
+            (false, true) => "___fixunssfti",
+            (false, false) => "___fixunsdfti",
+        };
+        let imp = self.b.m.import(name);
+        self.b.op(OP_ARGF, f, 0, 0, x, 0);
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        self.b.op(OP_RETVAL, TY_I128, 0, d, 0, 0);
+        self.goto(done);
+        self.b.place(done);
+        d
     }
 }

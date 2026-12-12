@@ -200,7 +200,7 @@ impl ModuleBuf {
 }
 
 pub fn copy_chunks(n: u32) -> u32 {
-    (n >> 3) + ((n >> 2) & 1) + ((n >> 1) & 1) + (n & 1)
+    (n >> 5) + ((n >> 3) & 3) + ((n >> 2) & 1) + ((n >> 1) & 1) + (n & 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

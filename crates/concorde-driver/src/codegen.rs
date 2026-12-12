@@ -152,8 +152,10 @@ pub fn compile(
             if ls.user.get(f) == Some(&true) && !keep_going {
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }
+            let op = m.ops()[n as usize];
             stub_in_place(m, f, end);
-            rejected.push(Rejected { func: f, reason: format!("codegen: {why}") });
+            let at = format!("op code {} type {} variant {}", op.code, op.ty, op.flags & 7);
+            rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))

@@ -30,9 +30,9 @@ inline uint stencil_words(device const uint* blob, uint id) {
     return (blob[blob[3] + 2u * id] >> 16) & 0xFFu;
 }
 
-// Bytes copied by CopyN / Memcpy in 8/4/2/1-byte chunks.
+// Bytes copied by CopyN / Memcpy in 32-byte (q-register pair) and then 8/4/2/1-byte chunks.
 inline uint copy_chunks(uint n) {
-    return (n >> 3) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u);
+    return (n >> 5) + ((n >> 3) & 3u) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u);
 }
 
 inline ulong const_value(Op op) {

@@ -288,6 +288,8 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
+    let sizedness =
+        ["core::marker::Sized", "core::marker::MetaSized", "core::marker::PointeeSized"].map(|p| f.lookup(p));
     for (d, impls, ret_impls) in sites {
         let d = *d;
         let sig = w.ty_of[d as usize];
@@ -306,6 +308,31 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in impls.iter().enumerate() {
             rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
+            // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
+            // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
+            // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
+            // the adapter was found.
+            let (mut relaxed, mut explicit) = (false, false);
+            for b in dump.children(im) {
+                if dump.kind(b) != k::TRAIT_BOUND {
+                    continue;
+                }
+                let Some(rs) = paths.get(b) else { continue };
+                if res::class(rs) == res::DEF && sizedness.contains(&res::payload(rs)) {
+                    if dump.flags(b) & k::F_MAYBE != 0 {
+                        relaxed = true;
+                    } else {
+                        explicit = true;
+                    }
+                }
+            }
+            if !explicit {
+                let tr = sizedness[relaxed as usize];
+                if tr != u32::MAX {
+                    let la = tcx.intern_list(&[repl[j]]);
+                    rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+                }
+            }
         }
         // The def's own rows first (relocated to the end of the table, new ones appended), then the opaque defs.
         let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);

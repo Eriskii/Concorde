@@ -43,11 +43,31 @@ impl Chk<'_> {
                 match self.w.kind(d) {
                     dk::FN | dk::ASSOC_FN => {
                         let args = self.fresh_args(d);
-                        let given = self.path_args(bi, n, false);
                         let own = self.w.gen_own[d as usize] as usize;
                         let off = args.len().saturating_sub(own);
-                        for (i, a) in given.into_iter().enumerate() {
-                            if let (Some(a), Some(&v)) = (a, args.get(off + i)) {
+                        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+                        // The fn's own arguments are the last segment's; `Trait::<A>::method` gives the trait's
+                        // (after `Self`) on the segment before (they were taken for the method's: `Extend::<(K,
+                        // V)>::extend_reserve(self, n)` left the trait's argument to inference, which nothing decides).
+                        let mut given: Vec<(usize, Option<u32>)> = vec![];
+                        if let Some(&last) = segs.last()
+                            && b.fl(last) & k::F_ANGLE != 0
+                        {
+                            let la = self.seg_args(bi, last).unwrap_or_default();
+                            given.extend(la.into_iter().enumerate().map(|(i, a)| (off + i, a)));
+                        }
+                        if self.w.kind(d) == dk::ASSOC_FN
+                            && self.w.kind(self.w.parent(d)) == dk::TRAIT
+                            && segs.len() >= 2
+                            && b.fl(segs[segs.len() - 2]) & k::F_ANGLE != 0
+                        {
+                            let ta = self.seg_args(bi, segs[segs.len() - 2]).unwrap_or_default();
+                            given.extend(
+                                ta.into_iter().enumerate().filter(|&(i, _)| 1 + i < off).map(|(i, a)| (1 + i, a)),
+                            );
+                        }
+                        for (j, a) in given {
+                            if let (Some(a), Some(&v)) = (a, args.get(j)) {
                                 self.unify(v, a);
                             }
                         }

@@ -4,7 +4,7 @@ use crate::ast::NONE;
 use crate::cx::{Chk, pk};
 use crate::gpu::prof::{self, sp};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
-use concorde_ty::solve_cpu::Status;
+use concorde_ty::solve_cpu::{Answer, Status};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fire {
@@ -87,6 +87,11 @@ impl Chk<'_> {
 
     /// `args[0]: trait_def<args[1..]>`: the status and the variables the selection binds (already applied as equalities).
     pub fn solve_trait(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Status {
+        self.solve_trait_ans(bi, trait_def, args, apply).status
+    }
+
+    /// `solve_trait` with the whole answer (why an `Err` is one).
+    pub fn solve_trait_ans(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Answer {
         let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
@@ -107,7 +112,7 @@ impl Chk<'_> {
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
             self.bind_consts(&sol, &r, env);
         }
-        sol.ans.status
+        sol.ans
     }
 
     /// Whether `a` is or holds a const inference variable (`a` resolved: `resolve` follows the bound ones). The walk

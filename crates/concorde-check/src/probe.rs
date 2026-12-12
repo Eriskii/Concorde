@@ -90,12 +90,24 @@ impl Chk<'_> {
         let mut args = vec![];
         for i in 0..ng {
             let t = pbind.get(i).copied().unwrap_or(UNSET);
-            args.push(if t == UNSET { self.fresh() } else { t });
+            // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
+            // variable there matched no impl.
+            args.push(match t {
+                UNSET if self.is_const_arg(tr, i) => {
+                    self.const_seen = true;
+                    self.fresh_const()
+                }
+                UNSET => self.fresh(),
+                _ => t,
+            });
         }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         self.use_eval = true;
         let st = self.solve_trait(bi, tr, &args, false);
         self.use_eval = false;
+        if crate::dbg::on(crate::dbg::DEBUG) {
+            eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
+        }
         matches!(st, Status::Ok | Status::Ambig)
     }
 

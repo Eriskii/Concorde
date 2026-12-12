@@ -647,6 +647,38 @@ From agent drops' reports (tests/ui sweep):
    coercion site and reifies (it stayed a zero-sized fn item, and calling it crashed).
    M4 `f15_fnref_rest_tuples`.
 
+From agent "complete3" (2026-12-12):
+
+63. **An obligation whose selection leaves impl parameters unbound stays pending** (`fire_oblig.rs`; the answer through
+   `fire.rs`, `solve_trait_ans`): `&?X: PartialEq<[{integer}; 2]>` selects `impl PartialEq<[U; N]> for &[T]`, whose
+   `T` only `?X` determines (the solver answers `Err(Unbound)`); rustc keeps the obligation, and its nested `T:
+   PartialEq<U>` makes the literals `u32` once `?X` (an index output still to normalize) is `[u32]`. It was dropped,
+   the literals fell back to `i32`, and `assert_eq!(&log.borrow()[..], [50000001, ..])` called a stub
+   `SpecArrayEq::spec_eq::<u32, i32>` (tests/ui `drop/issue-23611-enum-swap-in-drop`). It waits while an argument
+   holds an inference variable, retried when one changes. `String::from_utf16le` / `be` check now.
+64. **`Trait::<A>::method` takes the trait's arguments from the path** (`gen_misc.rs`, `gen_path`): the segment before
+   the method's gives the trait's parameters after `Self`, the last one the method's own (the trait segment's were
+   taken for the method's and dropped). `Extend::<(K, V)>::extend_reserve(self, n)` in the `(&K, &V)` impls of
+   `HashMap` / `HashSet` (std's and hashbrown's, 5 bodies) left `A` to inference.
+65. Solver: **among several where-clauses that match, rustc's preferences** (`assemble.rs`): a clause that matches only
+   by taking an unnormalized projection for the goal's type (`clause_matches` assumes such pairs equal) loses to one
+   that matches exactly, and a where-clause beats an associated type's item bound (the env holds both, `env.rs`;
+   rustc keeps alias bounds apart and prefers the where-clause). `Iterator::try_collect`'s `<I::Item as
+   Try>::Residual: Residual<?U>` matched `..: Residual<B>` (the where-clause) and `..: Residual<<I::Item as
+   Try>::Output>` (`type Residual: Residual<Self::Output>`): ambiguous, so `?U` stayed open. `try_collect`,
+   `try_find`, `try_reduce` check now.
+66. **An `impl Trait` parameter is `Sized`** (`prep/synth.rs`, `synth_params`): the implicit sizedness bound of a type
+   parameter, `MetaSized` with `?Sized`, none with an explicit one (as `sizedness_of_bounds` in `preds.metal`). It had
+   none, so `Enumerate<impl Iterator>: Iterator` (`I: Sized` in the impl) failed and no adapter method over an
+   `impl Trait` parameter was found (`VecDeque::write_iter`, `resize_with`).
+67. **A method probe gives a trait's const parameters const variables** (`probe.rs`, `trait_applicable`): a type
+   variable there matched no impl (`iter.spec_next_chunk()` in `core::array::iter_next_chunk`, `SpecNextChunk<T,
+   const N: usize>`).
+
+   Oracle after 63-67: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
+   bodies clean (54,472), check failures 45 -> 31, lowering failures 34 -> 30, stubs 60 -> 56. M4
+   `f16_pending_obligations`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

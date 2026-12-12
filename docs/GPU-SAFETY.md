@@ -132,10 +132,12 @@ Lengths are at most 2^31 - 1 (`Len::validate`); these run inside their callers' 
 
 ### concorde-lex (GPU lexer: opt-in)
 
-Not on the build path: the loader lexes on the CPU (`concorde-load`, `CpuLexer`). Reached from the resolve / ty test
-harness (`concorde_resolve::harness::Stack`, which lexes the std files on the GPU), concorde-syntax's test support,
-concorde-lex's own tests and `lex_bench`, all on known inputs. **Not bounded by construction yet**, and not gated
-(gating it would turn off those tests' harness; switching the harness to the CPU lexer is the way to gate it):
+Not on the build path: the loader lexes on the CPU (`concorde-load`, `CpuLexer`). The resolve / ty test harness
+(`concorde_resolve::harness::Stack`) lexed every input on the GPU; it now uses the CPU lexer (the twin: same tokens and
+symbol ids) and the GPU lexer only with `CONCORDE_GPU_UNBOUNDED=1`, because concorde-resolve's `fuel_bound` test (a
+300 KB line of 4,096 structs) put **151 ms** into one lexer command buffer. Still reached without the opt-in: the
+GPU lexer's own tests (concorde-lex), concorde-syntax's test support and `lex_bench`, on known inputs. **Not bounded
+by construction:**
 
 | kernel | loops and bounds | worst |
 | --- | --- | --- |
@@ -313,7 +315,7 @@ copy, paths, merge); counted as the sum of its parts with these caps that is abo
 | concorde-resolve | yes | 7.7-48 ms per buffer (load), up to 135 ms (branchy) |
 | concorde-ty | yes | 37.5-48 ms per buffer (load), 113-136 ms (branchy) |
 | concorde-codegen (GPU) | no | checked per module against `TARGET_MS` before submitting |
-| concorde-lex (GPU) | no (test harnesses) | **not bounded**: per-thread work grows with file length and identifier length |
+| concorde-lex (GPU) | no; its own tests and syntax's test support | **not bounded**: per-thread work grows with file length and identifier length (151 ms measured on one 300 KB line) |
 | concorde-expand (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
 | concorde-check (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
 
@@ -322,4 +324,5 @@ run (it was seconds to astronomically long before), with measured margins over t
 stage within one buffer and stops the buffers after it. What is not done: in the branchy class (the honest one for
 `syn_parse` and probably for parts of the type stage and the body walk) the larger buffers are 100-250 ms, not well
 under 100 ms; the next step is to cut caps and pools to about 4x the measured maxima (the tables above have them) and
-to split the parser's deep batch at its body passes. The GPU lexer is reachable from test harnesses without an opt-in.
+to split the parser's deep batch at its body passes. The GPU lexer is still reachable from its own tests and
+concorde-syntax's test support without an opt-in.

@@ -8,7 +8,9 @@ whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD progra
 intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors during a panic, `catch_unwind`, thread
 panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
 panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out.
-Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
+Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
+run in this directory and get the program by its relative path (`m4/x.rs`), as tests/ui is built: `file!` and panic
+locations show the path as given.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
 execute. A reference that times out fails the program instead of comparing two timeouts.
 """
@@ -18,12 +20,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
-def run(cmd, timeout=20, env=None):
+def run(cmd, timeout=20, env=None, cwd=None):
     # `close_fds=False` makes subprocess use posix_spawn instead of fork + exec: a forked Python child can be hit by a
     # thread an external injector starts in it just as it execs (crashes before `main`; codegen IR.md, "Launch
     # reliability").
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env, cwd=cwd)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
@@ -44,6 +46,7 @@ def main():
         i = args.index("--out"); out = args[i + 1]; del args[i:i + 2]
     if out is None:
         out = tempfile.mkdtemp(prefix="concorde_%s_" % pset)
+    out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
     progs = sorted(f for f in os.listdir(os.path.join(HERE, pset)) if f.endswith(".rs"))
     if args:
@@ -51,17 +54,17 @@ def main():
     passed, rows, fails = 0, [], []
     for p in progs:
         name = p[:-3]
-        src = os.path.join(HERE, pset, p)
+        src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
         flags = [] if pset in ("m3", "m4", "m5", "m6") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # A program may name its edition (`//@ edition: 2024`, as tests/ui does); both compilers get it.
-        m = re.search(r"^//@ edition: (\d+)", open(src).read(), re.M)
+        m = re.search(r"^//@ edition: (\d+)", open(os.path.join(HERE, src)).read(), re.M)
         edition = m.group(1) if m else "2021"
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
             rc, _, err = run(["rustc", "--edition", edition] + flags + [src, "-o", ref], 120,
-                             dict(os.environ, RUSTC_BOOTSTRAP="1"))
+                             dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=HERE)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
@@ -72,7 +75,7 @@ def main():
             fails.append((name, "rustc's build timed out")); continue
         if os.path.exists(mine): os.remove(mine)
         t = time.time()
-        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition], 120)
+        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition], 120, cwd=HERE)
         wall = (time.time() - t) * 1e3
         cerr = cerr.decode(errors="replace")
         if crc != 0 or not os.path.exists(mine):

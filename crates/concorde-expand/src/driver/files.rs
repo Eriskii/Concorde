@@ -146,8 +146,21 @@ impl Expander {
         }
     }
 
-    /// A path as `file!` shows it: relative to the library root when under it.
+    /// A path as `file!` shows it: relative to the library root when under it; the user crate's root file as it was
+    /// named on the command line, and its other files under that name's directory (`user_root`; the lowerer's
+    /// `Location`s name them the same way).
     pub fn display_path(&self, p: &std::path::Path) -> String {
+        if let Some((root, given)) = &self.user_root {
+            if p == root {
+                return given.clone();
+            }
+            let given = std::path::Path::new(given);
+            if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
+                && let Ok(rel) = p.strip_prefix(dir)
+            {
+                return gdir.join(rel).to_string_lossy().to_string();
+            }
+        }
         let s = p.to_string_lossy().to_string();
         match s.find("/library/") {
             Some(i) => s[i + 1..].to_string(),

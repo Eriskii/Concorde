@@ -106,7 +106,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
-    let name = abs.file_stem().unwrap().to_string_lossy().to_string();
+    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it).
+    let name = abs.file_stem().unwrap().to_string_lossy().replace('-', "_");
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -124,6 +125,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         features: vec![],
         cfgs: cfg.cfgs.clone(),
     });
+    opts.user_given = Some(cfg.file.clone());
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).

@@ -2,24 +2,35 @@
 //! expanding every call on its own, in node order, gives: each call allocates hygiene contexts and appends its output
 //! tokens as it goes, and builtins also intern symbols and add source text. So:
 //!
-//! 1. The `macro_rules!` calls are *planned* on the pool (match and transcribe, `jobs.rs`; nothing is written), each
-//!    with the context base it will get, predicted from the calls before it: a `macro_rules!` call takes one context
-//!    per class of its macro, a builtin one (`Emit::new`), `cfg_select!`, `include!` and the `asm!`s none.
-//! 2. Every call is then committed in node order on this thread: a builtin runs as before; a `macro_rules!` call takes
-//!    its contexts and its plan is written. A call whose real base is not the predicted one (a builtin that failed
-//!    before taking its context) is expanded on this thread, and the calls after it are planned again from there;
-//!    the calls the planner hands back (`${concat(..)}`, failures) are expanded on this thread too.
+//! 1. The calls are *planned* on the pool (nothing is written), each with the context base it will get, predicted from
+//!    the calls before it: a `macro_rules!` call takes one context per class of its macro (match and transcribe,
+//!    `jobs.rs`), a builtin one (`Emit::new`; `builtins::plan_builtin` records its tokens, the symbols it interns, the
+//!    text it adds to the source and its format record), `cfg_select!`, `include!` and the `asm!`s none (they are
+//!    not planned).
+//! 2. Every call is then committed in node order on this thread: a `macro_rules!` call takes its contexts, a builtin
+//!    applies its effects (`Expander::apply_effects`: contexts, symbols, source text, format record), and each output
+//!    gets its place at the end of the token buffer. A call whose real base is not the predicted one (a builtin that
+//!    failed before taking its context) is expanded on this thread, and the calls after it are planned again from
+//!    there; the calls the planner hands back (`${concat(..)}`, failures) and the item-position builtins are expanded
+//!    on this thread too, after the outputs placed before them are written.
+//! 3. The outputs placed are written in parallel (`flush`).
 //!
-//! Plans depend only on the macro, the argument tokens (all older than the round's output) and the context base, so
-//! the tokens, contexts, symbols and source come out byte-identical to the serial order.
+//! Plans depend only on the macro, the argument tokens (all older than the round's output) and the context base, and
+//! the effects are applied in call order, so the tokens, contexts, symbols and source come out byte-identical to the
+//! serial order.
 
 use super::jobs::{Planned, RuleJob};
 use super::*;
-use crate::builtins::{self, Call};
+use crate::builtins::{self, BuiltinPlan, Call};
 use crate::parse::FragParser;
+use crate::plan::{Cols, PlanOut, write_plan_raw};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Calls planned in one pass: a failed prediction plans at most this many again.
 const PLAN_CHUNK: usize = 4096;
+
+/// Outputs of fewer tokens than this are written on the calling thread (`flush`).
+const FLUSH_PAR_TOKENS: usize = 1 << 15;
 
 /// One macro call of a round: its node, macro, arguments and the parser entry of its output.
 struct BodyCall {
@@ -40,6 +51,20 @@ fn builtin_ctxs(id: u32) -> u32 {
         | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS | BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => 1,
         _ => 0,
     }
+}
+
+/// The plan of one call of a round (`plan_calls`).
+enum CallPlan {
+    Rules(Planned),
+    /// A builtin's plan, and whether it failed (its effects up to the failure are applied all the same).
+    Builtin(Box<BuiltinPlan>, Result<(), String>),
+}
+
+/// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
+/// builtin's plan with what its texts became).
+enum Placed {
+    Rules(PlanOut),
+    Builtin(Box<BuiltinPlan>, Vec<(u32, u32)>),
 }
 
 /// What a macro node of a round is: dead or expanded already, a call whose macro is not defined yet, or a call.
@@ -114,9 +139,12 @@ impl Expander {
         let mut starts: Vec<u32> = vec![];
         let mut entries: Vec<u32> = vec![];
         let mut jobs: Vec<(u32, u32, u32, Option<u32>)> = vec![]; // (node, macro, arm, format record)
+        // Builtins look symbols up while they are planned.
+        self.syms.prepare(&self.src);
         let mut k = 0;
         // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits them until a prediction fails; every pass
-        // commits at least one call.
+        // commits at least one call. Outputs are placed at `end` and written by `flush` (before a call expanded in
+        // place, and at the end of the pass).
         while k < calls.len() {
             let t = std::time::Instant::now();
             let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
@@ -124,33 +152,56 @@ impl Expander {
             drop(span);
             st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
             st.planned_passes += 1;
-            let _span = concorde_cpu::trace::span("bodies: commit macro calls");
+            let t = std::time::Instant::now();
+            let span = concorde_cpu::trace::span("bodies: commit macro calls");
+            let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(plans.len());
+            let mut end = self.toks.len();
             let from = k;
             for (i, c) in calls[from..from + plans.len()].iter().enumerate() {
                 k += 1;
-                let start = self.toks.len();
+                let start = end;
                 self.last_format = None;
-                let t = std::time::Instant::now();
                 let mut replan = false;
                 let r = if self.macros[c.m as usize].builtin != 0 {
-                    let r = self.expand_call(c.m, &c.call, None, false);
-                    st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
-                    r
+                    match plans[i].take() {
+                        Some(CallPlan::Builtin(mut p, r))
+                            if p.begin.is_none() || p.base == self.hyg.ctx.len() as u32 =>
+                        {
+                            let res = self.apply_effects(&mut p);
+                            // A failed call's tokens are dropped (as an expansion in place truncates them).
+                            r.map(|()| {
+                                end += p.n_tok as usize;
+                                placed.push((start, Placed::Builtin(p, res)));
+                                0
+                            })
+                        }
+                        other => {
+                            // Planned for another context base (the calls after it are planned again), or not
+                            // planned (`cfg_select!`, `include!`, the `asm!`s): in place.
+                            replan = other.is_some();
+                            self.flush(&mut placed, end);
+                            let r = self.expand_call(c.m, &c.call, None, false);
+                            end = self.toks.len();
+                            r
+                        }
+                    }
                 } else {
                     let base = self.begin_rules(c.m, &c.call);
-                    let r = match plans[i].take() {
-                        Some(Planned::Done { arm, plan }) if base == bases[i] => {
-                            self.write_planned(&[Planned::Done { arm, plan }]);
+                    match plans[i].take() {
+                        Some(CallPlan::Rules(Planned::Done { arm, plan })) if base == bases[i] => {
+                            end += plan.n_tok as usize;
+                            placed.push((start, Placed::Rules(plan)));
                             Ok(arm)
                         }
                         _ => {
                             replan = base != bases[i];
                             st.serial_rules += 1;
-                            self.expand_call(c.m, &c.call, Some(base), false)
+                            self.flush(&mut placed, end);
+                            let r = self.expand_call(c.m, &c.call, Some(base), false);
+                            end = self.toks.len();
+                            r
                         }
-                    };
-                    st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
-                    r
+                    }
                 };
                 match r {
                     Ok(arm) => {
@@ -160,7 +211,11 @@ impl Expander {
                         st.invocations += 1;
                     }
                     Err(msg) => {
-                        self.truncate_toks(start);
+                        // Only a call expanded in place has tokens out (`end` then is the buffer's end).
+                        if self.toks.len() > start {
+                            self.truncate_toks(start);
+                        }
+                        end = start;
                         self.diags.push(Diag { node: c.node, msg });
                         st.failed += 1;
                     }
@@ -170,6 +225,11 @@ impl Expander {
                     break;
                 }
             }
+            drop(span);
+            let span = concorde_cpu::trace::span("bodies: write macro outputs");
+            self.flush(&mut placed, end);
+            drop(span);
+            st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
         }
         if jobs.is_empty() {
             return Ok(());
@@ -220,17 +280,21 @@ impl Expander {
         Ok(())
     }
 
-    /// The plans of the `macro_rules!` calls among `calls` (`None` for the builtins), made on the pool with the
-    /// context base each is predicted to get (see the module comment), and those bases.
-    fn plan_calls(&self, calls: &[BodyCall]) -> (Vec<Option<Planned>>, Vec<u32>) {
+    /// The plans of `calls` (`None` for the item-position builtins), made on the pool with the context base each is
+    /// predicted to get (see the module comment), and those bases.
+    fn plan_calls(&self, calls: &[BodyCall]) -> (Vec<Option<CallPlan>>, Vec<u32>) {
         let mut next = self.hyg.ctx.len() as u32;
         let mut bases = Vec::with_capacity(calls.len());
         let mut jobs: Vec<RuleJob> = vec![];
         let mut which: Vec<usize> = vec![];
+        let mut built: Vec<usize> = vec![];
         for (i, c) in calls.iter().enumerate() {
             bases.push(next);
             let info = &self.macros[c.m as usize];
             if info.builtin != 0 {
+                if !builtins::is_item(info.builtin) {
+                    built.push(i);
+                }
                 next += builtin_ctxs(info.builtin);
                 continue;
             }
@@ -238,11 +302,77 @@ impl Expander {
             which.push(i);
             next += self.prog.macro_classes(c.m).len() as u32;
         }
-        let mut plans: Vec<Option<Planned>> = (0..calls.len()).map(|_| None).collect();
+        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
         for (p, i) in self.plan_jobs(&jobs, false).into_iter().zip(which) {
+            plans[i] = Some(CallPlan::Rules(p));
+        }
+        // The builtins on the pool too, blocks of them claimed as workers go.
+        const BLOCK: usize = 64;
+        let slots: Vec<std::sync::Mutex<Vec<CallPlan>>> =
+            (0..built.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+        let claim = AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let b = claim.fetch_add(1, Ordering::Relaxed);
+                if b >= slots.len() {
+                    break;
+                }
+                let out: Vec<CallPlan> = built[b * BLOCK..((b + 1) * BLOCK).min(built.len())]
+                    .iter()
+                    .map(|&i| {
+                        let c = &calls[i];
+                        let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                        let r = builtins::plan_builtin(self, c.m, self.macros[c.m as usize].builtin, &c.call, &mut p);
+                        CallPlan::Builtin(p, r)
+                    })
+                    .collect();
+                *slots[b].lock().unwrap() = out;
+            }
+        };
+        self.par(built.len(), &work);
+        for (p, &i) in slots.into_iter().flat_map(|m| m.into_inner().unwrap()).zip(&built) {
             plans[i] = Some(p);
         }
         (plans, bases)
+    }
+
+    /// Writes the outputs `placed` (each at its first token; together the buffer's tokens up to `end`) in parallel,
+    /// and empties it.
+    fn flush(&mut self, placed: &mut Vec<(usize, Placed)>, end: usize) {
+        if placed.is_empty() {
+            return;
+        }
+        let base = self.toks.len();
+        debug_assert_eq!(placed[0].0, base, "outputs placed from the buffer's end");
+        let cols: Cols = Cols::spare(&mut self.toks, end - base);
+        let (src, list) = (&self.toks, &*placed);
+        let claim = AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let j = claim.fetch_add(1, Ordering::Relaxed);
+                if j >= list.len() {
+                    break;
+                }
+                let (at, w) = &list[j];
+                // SAFETY: output `j` owns `at..` its size of the spare range (the places come from a running sum of
+                // the sizes, ending at `end`); the copied tokens are older than `base`.
+                unsafe {
+                    match w {
+                        Placed::Rules(plan) => write_plan_raw(&plan.ops, src, &cols, at - base),
+                        Placed::Builtin(p, res) => p.write_raw(res, src, &cols, at - base),
+                    }
+                }
+            }
+        };
+        // Waking the pool costs tens of microseconds: small rounds are written here.
+        if end - base >= FLUSH_PAR_TOKENS {
+            self.par(list.len(), &work);
+        } else {
+            work(0);
+        }
+        // SAFETY: every token of `base..end` was written by exactly one output.
+        unsafe { self.toks.set_len(end) };
+        placed.clear();
     }
 
     pub(super) fn call_of_node(&self, node: u32) -> Option<Call> {

@@ -51,8 +51,9 @@ pub struct BodyStats {
     pub rounds: usize,
     pub failed: usize,
     /// Wall ms of the parts: staging the bodies' tokens, parsing them, linking the parse into the arena (set by the
-    /// caller that does these), the item rounds of blocks (`run`), and the macro calls in bodies: expanding the
-    /// `macro_rules!` ones and the builtins, parsing the outputs, linking them.
+    /// caller that does these), the item rounds of blocks (`run`), and the macro calls in bodies: planning them on
+    /// the pool (`rules_ms`), committing them in order and writing their outputs (`builtin_ms`), parsing the outputs,
+    /// linking them.
     pub stage_ms: f64,
     pub parse_ms: f64,
     pub attach_ms: f64,
@@ -89,7 +90,7 @@ impl BodyStats {
     /// One line of the times, for reports.
     pub fn times(&self) -> String {
         format!(
-            "stage {:.1} | parse {:.1} | attach {:.1} | items {:.1} | rules {:.1} | builtins {:.1} | parse outputs {:.1} \
+            "stage {:.1} | parse {:.1} | attach {:.1} | items {:.1} | plan {:.1} | commit {:.1} | parse outputs {:.1} \
              | link {:.1} ({} planning passes, {} rules calls on one thread)",
             self.stage_ms,
             self.parse_ms,

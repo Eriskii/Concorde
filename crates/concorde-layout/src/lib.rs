@@ -6,7 +6,7 @@ mod calc;
 mod calc_enum;
 mod calc_union;
 pub mod compare;
-mod const_expr;
+use concorde_ty::const_expr;
 pub mod data;
 pub mod fed;
 pub mod header;

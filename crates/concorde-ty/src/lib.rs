@@ -4,6 +4,7 @@
 //! `docs/TYPES.md` for the design.
 
 pub mod classify;
+pub mod const_expr;
 pub mod consts;
 pub mod dump;
 pub mod fuel;

@@ -515,8 +515,9 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
 38. **Qualified paths take defaults** (`qpath.rs`; `complete_args` finds a default by the parameter's index):
    `<Path as PartialEq>::eq` is `PartialEq<Path>`.
 39. **Casts that are coercions** (`fire_basic.rs`, `fire_cast`): `&mut x as *mut _` gives `_` the pointee.
-   **Reference to raw slice pointer** (`fire_coerce`): `&mut []` to `*mut [T]` unsizes. **An assignment's value
-   waits for its place's type** (`genr.rs`, `E_ASSIGN`, coercion code 1).
+   **Reference to raw slice pointer** (`fire_coerce`): `&mut []` to `*mut [T]` unsizes; raw pointers unsize to
+   `dyn` and slices and wait for their source (`Box::into_raw(Box::new(s))` as `*mut dyn Any` had made `Box::new`'s
+   `T` the `dyn`). **An assignment's value waits for its place's type** (`genr.rs`, `E_ASSIGN`, coercion code 1).
 40. **Try blocks** (`genr_ctl.rs`): a `?` inside returns its residual into the block (`try_target_of`), a block
    without a tail has the value `()`. Lifetime bounds in body types are not expressions (`genr.rs`).
 41. **Body array lengths** (`lower_ty.rs`): `[i16; { 4 * 3 }]` in a body type is an anonymous const of the body, a

@@ -52,13 +52,15 @@ impl Fx<'_, '_, '_> {
                     let (pl, t) = self.into_place(st)?;
                     return self.box_deref(pl, t);
                 }
-                let (v, t) = self.state_value(st, Some(op))?;
                 if let Some(pt) = self.cx.pointee(t) {
+                    let (v, t) = self.state_value(st, Some(op))?;
                     let (d, m) = self.ptr_parts(v, t)?;
                     return Ok((Pl { b: Base::Ptr(d), off: 0, meta: m }, pt));
                 }
-                let tl = self.tl(t)?;
-                let pl = self.v_place(v, &tl);
+                // `Deref::deref(&op)`: a place is borrowed where it is (`*guard` leaves the guard in its local), a value
+                // becomes a temporary that is dropped with the statement's (`match *LOCK.read().unwrap()` releases the
+                // lock: it leaked, and std's `set_hook` after a caught panic waited for it forever).
+                let (pl, t) = self.into_place(st)?;
                 let (target, p2) = self.overloaded_deref(pl, t, false)?;
                 Ok((p2, target))
             }

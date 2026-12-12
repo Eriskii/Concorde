@@ -3,7 +3,7 @@
 use crate::R;
 use crate::abi::Abi;
 use crate::expr::V;
-use crate::fx::{Fx, LoopCx, Pl};
+use crate::fx::{Fx, Pl};
 use crate::ty::TL;
 use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::Block;
@@ -53,13 +53,16 @@ impl Fx<'_, '_, '_> {
         let end = self.b.new_block();
         if labeled {
             let label = self.tb.body.payload[kids[0] as usize];
-            self.loops.push(LoopCx { label, brk: end, cont: None, res: dst, depth: self.scopes.len(), node: n });
+            let l = self.loop_cx(label, end, None, dst, self.scopes.len(), n);
+            self.loops.push(l);
         }
         self.push_scope();
         let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
+        // A `let` initializer's extension reaches through the tail, not into the statements.
+        let ext = std::mem::replace(&mut self.extending, false);
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
@@ -68,7 +71,9 @@ impl Fx<'_, '_, '_> {
                 if late {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
+                self.extending = ext;
                 let r = self.expr_t(e);
+                self.extending = false;
                 if late {
                     self.tail_level = None;
                 }
@@ -86,6 +91,7 @@ impl Fx<'_, '_, '_> {
                 self.stmt(c)?;
             }
         }
+        self.extending = ext;
         self.pop_scope()?;
         // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
         // order; a terminating scope (`term_into`) drops them here.
@@ -166,19 +172,19 @@ impl Fx<'_, '_, '_> {
             k::E_LET => {
                 let kids = self.kids(c);
                 let (pat, scr) = (kids[0], kids[1]);
-                let origin = self.scrutinee_origin(scr);
-                let mark = self.temps.len();
-                let st = self.adjusted(scr)?;
-                let (pl, ty) = self.into_place(st)?;
-                let origin = origin.or_else(|| self.temp_origin(mark));
+                let (pl, ty, origin) = self.scrutinee(scr, false)?;
                 self.test_pat(pat, pl, ty, f)?;
                 self.bind_pat(pat, pl, ty, origin)?;
                 self.goto(t);
                 Ok(())
             }
+            // A condition that binds nothing is a terminating scope (the whole condition, or an operand of `&&` / `||`):
+            // its temporaries are dropped before it branches.
             _ => {
+                let mark = self.temps.len();
                 let (v, _) = self.expr_t(c)?;
                 let s = self.sc(v, TY_I8)?;
+                self.flush_temps(mark)?;
                 self.branch(s, t, f);
                 Ok(())
             }
@@ -204,7 +210,10 @@ impl Fx<'_, '_, '_> {
             if is_let {
                 self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
             }
+            // The condition is not an extending context; the branches are.
+            let ext = std::mem::replace(&mut self.extending, false);
             let r = self.cond_jump(cond, then, next);
+            self.extending = ext;
             self.tail_level = None;
             r?;
             let ents = self.temps[mark..].to_vec();
@@ -247,13 +256,15 @@ impl Fx<'_, '_, '_> {
         let mut exit_ents = vec![];
         match self.nk(n) {
             k::E_LOOP => {
-                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: dst, depth, node: n });
+                let l = self.loop_cx(label, done, Some(head), dst, depth, n);
+                self.loops.push(l);
                 self.enter(head);
                 self.term_into(kids[0], None)?;
                 self.goto(head);
             }
             k::E_WHILE => {
-                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: None, depth, node: n });
+                let l = self.loop_cx(label, done, Some(head), None, depth, n);
+                self.loops.push(l);
                 self.enter(head);
                 let body = self.b.new_block();
                 self.push_scope();
@@ -314,8 +325,8 @@ impl Fx<'_, '_, '_> {
             let res = self.loops[li].res;
             self.expr_into(v, res)?;
         }
-        let (depth, brk) = (self.loops[li].depth, self.loops[li].brk);
-        self.drop_to(depth)?;
+        let (depth, brk, marks) = (self.loops[li].depth, self.loops[li].brk, self.loops[li].marks);
+        self.drop_exit(depth, marks)?;
         self.goto(brk);
         Ok(V::Zst)
     }
@@ -326,7 +337,8 @@ impl Fx<'_, '_, '_> {
         let label = if labeled { self.tb.body.payload[kids[0] as usize] } else { NONE };
         let li = self.find_loop(label, labeled)?;
         let (depth, cont) = (self.loops[li].depth, self.loops[li].cont.ok_or("continue to a block")?);
-        self.drop_to(depth)?;
+        let marks = self.loops[li].marks;
+        self.drop_exit(depth, marks)?;
         self.goto(cont);
         Ok(V::Zst)
     }

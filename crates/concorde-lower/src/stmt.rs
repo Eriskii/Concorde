@@ -2,7 +2,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Fx, LoopCx};
+use crate::fx::Fx;
 use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::Block;
 use concorde_codegen::opcodes::*;
@@ -43,16 +43,18 @@ impl Fx<'_, '_, '_> {
             && self.tb.body.res[pat as usize] == 0
             && self.fl(pat) & k::F_HAS_SUB == 0
             && self.binding_mode(pat, ty)? == 0;
+        // The initializer is an extending context (`expr_raw`): temporaries under `&` reached through extending
+        // expressions live to the end of the `let`'s scope, dropped after its bindings.
+        let si = self.scopes.len() - 1;
+        let saved = (self.extending, self.extend_to, self.ext_at);
         if simple {
+            let at = self.scopes[si].len();
             let pl = self.declare_local(pat, ty)?;
             if let Some(e) = init {
-                let ext = matches!(
-                    self.nk(e),
-                    k::E_REF | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_CAST | k::E_BLOCK | k::E_PAREN
-                );
-                self.extending = ext;
+                self.extending = self.extending_expr(e)?;
+                (self.extend_to, self.ext_at) = (si, Some((si, at)));
                 let r = self.expr_to(e, pl);
-                self.extending = false;
+                (self.extending, self.extend_to, self.ext_at) = saved;
                 r?;
                 self.set_local_flag(pat);
             }
@@ -62,25 +64,46 @@ impl Fx<'_, '_, '_> {
             // `let (a, b);`: the bindings are declared, each assigned later.
             return self.declare_uninit(pat);
         };
-        let origin = self.scrutinee_origin(e);
         let mark = self.temps.len();
-        self.extending = true;
-        let st = self.adjusted(e);
-        self.extending = false;
-        let (pl, t) = self.into_place(st?)?;
-        let origin = origin.or_else(|| self.temp_origin(mark));
+        self.extending = self.extending_expr(e)?;
+        (self.extend_to, self.ext_at) = (si, None);
+        // The initializer's value is a temporary of the statement, or of the scope when the pattern binds by `ref`
+        // (rustc's `is_binding_pat`); bindings by value move parts out of it.
+        let r = self.scrutinee(e, self.is_binding_pat(pat));
+        (self.extending, self.extend_to, self.ext_at) = saved;
+        let (pl, t, origin) = r?;
         if let Some(eb) = else_blk {
             let fail = self.b.new_block();
             let ok = self.b.new_block();
             self.test_pat(pat, pl, t, fail)?;
             self.goto(ok);
             self.b.place(fail);
+            // The initializer's temporaries are dropped before the `else` block runs.
+            let ents = self.temps[mark..].to_vec();
+            self.drop_ents(&ents)?;
             self.expr_into(eb, None)?;
             self.b.trap();
             self.b.block();
             self.b.place(ok);
         }
         self.bind_pat(pat, pl, t, origin)
+    }
+
+    /// rustc's `is_binding_pat`: the pattern binds by explicit `ref` somewhere (not below a by-value `x @`).
+    fn is_binding_pat(&self, p: u32) -> bool {
+        match self.nk(p) {
+            k::PAT_IDENT => self.tb.body.res[p as usize] == 0 && self.fl(p) & k::F_PAT_REF != 0,
+            k::PAT_FIELD if self.fl(p) & k::F_SHORTHAND != 0 => self.fl(p) & k::F_PAT_REF != 0,
+            k::PAT_FIELD
+            | k::PAT_STRUCT
+            | k::PAT_SLICE
+            | k::PAT_OR
+            | k::PAT_TUPLE_STRUCT
+            | k::PAT_TUPLE
+            | k::PAT_BOX
+            | k::PAT_PAREN => self.kids(p).into_iter().any(|c| self.is_binding_pat(c)),
+            _ => false,
+        }
     }
 
     /// Declares the bindings of a `let` pattern without an initializer (identifiers inside tuples and parentheses).
@@ -101,11 +124,11 @@ impl Fx<'_, '_, '_> {
         let (dst, tl) = self.result_dst(t)?;
         let kids = self.kids(n);
         let scr = kids[0];
-        let origin = self.scrutinee_origin(scr);
-        let mark = self.temps.len();
-        let st = self.adjusted(scr)?;
-        let (pl, sty) = self.into_place(st)?;
-        let origin = origin.or_else(|| self.temp_origin(mark));
+        // The scrutinee is not an extending context; the arms are.
+        let ext = std::mem::replace(&mut self.extending, false);
+        let r = self.scrutinee(scr, false);
+        self.extending = ext;
+        let (pl, sty, origin) = r?;
         let end = self.b.new_block();
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {
@@ -114,12 +137,10 @@ impl Fx<'_, '_, '_> {
             let next = self.b.new_block();
             self.test_pat(pat, pl, sty, next)?;
             self.push_scope();
-            self.bind_pat(pat, pl, sty, origin)?;
             if self.fl(arm) & k::F_HAS_GUARD != 0 {
-                let ok = self.b.new_block();
-                self.cond_jump(ak[1], ok, next)?;
-                self.b.place(ok);
+                self.guard(pat, pl, sty, ak[1], next)?;
             }
+            self.bind_pat(pat, pl, sty, origin.clone())?;
             self.term_into(body, dst)?;
             self.pop_scope()?;
             self.goto(end);
@@ -129,6 +150,32 @@ impl Fx<'_, '_, '_> {
         self.b.block();
         self.b.place(end);
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// A match arm's guard `g` (to `next` when false). As in rustc, the arm's by-value bindings name the matched place
+    /// while it runs (`guard_bind`: nothing is moved before the guard succeeds), and it is a terminating scope: its
+    /// temporaries are dropped on both outcomes.
+    fn guard(&mut self, pat: u32, pl: crate::fx::Pl, ty: u32, g: u32, next: Block) -> R<()> {
+        self.guard_bind = true;
+        let r = self.bind_pat(pat, pl, ty, None);
+        self.guard_bind = false;
+        r?;
+        let mark = self.temps.len();
+        let (ok, no) = (self.b.new_block(), self.b.new_block());
+        let ext = std::mem::replace(&mut self.extending, false);
+        let r = self.cond_jump(g, ok, no);
+        self.extending = ext;
+        r?;
+        let ents = self.temps[mark..].to_vec();
+        self.temps.truncate(mark);
+        for root in std::mem::take(&mut self.guard_aliased) {
+            self.locals.remove(&root);
+        }
+        self.b.place(no);
+        self.drop_ents(&ents)?;
+        self.goto(next);
+        self.b.place(ok);
+        self.drop_ents(&ents)
     }
 
     /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.
@@ -182,17 +229,37 @@ impl Fx<'_, '_, '_> {
         let ivv = self.call_def(into_iter, vec![it], vec![(iv, it)], iter_ty)?;
         let itl = self.tl(iter_ty)?;
         let ip = self.v_place(ivv, &itl);
+        // rustc's desugaring: `match into_iter(head) { mut iter => loop { match next(&mut iter) { None => break,
+        // Some(pat) => body }; } }`. The iterator is a binding of the outer match, dropped after the loop however it
+        // ends (a `return` or `?` in the body drops it too); `next`'s result is a temporary of the inner match's
+        // statement, dropped at the end of each iteration (an item bound to `_` is dropped there).
+        self.push_scope();
+        if self.cx.needs_drop(iter_ty) {
+            let flag = self.flag_slot();
+            let on = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, on);
+            let e = self.new_ent(ip, iter_ty, flag);
+            self.scopes.last_mut().unwrap().push(e);
+        }
         let next = self.cx.trait_fn(lang.iterator, "next")?;
         let ialias = self.cx.tcx().alias(lang.iter_item, &[iter_ty]);
         let item_ty = self.cx.norm(ialias)?;
         let opt_ty = self.cx.tcx().adt(lang.option, &[item_ty]);
         let mref = self.cx.tcx().mk(tk::REF_MUT, iter_ty, 0);
-        self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: None, depth, node: n });
+        let l = self.loop_cx(label, done, Some(head), None, depth + 1, n);
+        self.loops.push(l);
         self.enter(head);
+        let mark = self.temps.len();
         let ia = self.addr(ip);
         let ov = self.call_def(next, vec![iter_ty], vec![(V::Sc(ia, TY_PTR), mref)], opt_ty)?;
         let otl = self.tl(opt_ty)?;
         let op = self.v_place(ov, &otl);
+        let origin = if self.cx.needs_drop(opt_ty) {
+            self.reg_temp(op, opt_ty);
+            Some(crate::pat::Origin::Temp(self.reg_temp_flag, Some(vec![crate::moves::VAR_STEP | 1, 0])))
+        } else {
+            None
+        };
         let vi = self.variant_index(op, opt_ty)?;
         let one = self.konst(TY_I64, 1);
         self.b.jmp_cmp(OP_JMP_NE, TY_I64, vi, one, done);
@@ -200,19 +267,19 @@ impl Fx<'_, '_, '_> {
         self.push_scope();
         let fail = self.b.new_block();
         self.test_pat(pat, payload, item_ty, fail)?;
-        self.bind_pat(pat, payload, item_ty, None)?;
+        self.bind_pat(pat, payload, item_ty, origin)?;
         self.term_into(body, None)?;
         self.pop_scope()?;
+        self.flush_temps(mark)?;
         self.goto(head);
         self.b.place(fail);
         self.b.trap();
         self.b.block();
         self.loops.pop();
+        self.temps.truncate(mark);
         self.b.place(done);
         // The iterator is dropped after the loop.
-        if self.cx.needs_drop(iter_ty) {
-            self.drop_value(ip, iter_ty)?;
-        }
+        self.pop_scope()?;
         Ok(self.finish_result(dst, &tl))
     }
 
@@ -238,7 +305,8 @@ impl Fx<'_, '_, '_> {
         let hi_s = self.b.slot(ir);
         self.b.copy(ir, hi_s, hs);
         let cont = self.b.new_block();
-        self.loops.push(LoopCx { label, brk: done, cont: Some(cont), res: None, depth, node: n });
+        let l = self.loop_cx(label, done, Some(cont), None, depth, n);
+        self.loops.push(l);
         let ipl = self.obj(crate::place::tsize(ir), crate::place::tsize(ir));
         let (lt, le) = if signed { (OP_JMP_SLT, OP_JMP_SLE) } else { (OP_JMP_ULT, OP_JMP_ULE) };
         let body_blk = self.b.new_block();

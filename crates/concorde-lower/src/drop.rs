@@ -164,13 +164,24 @@ impl Fx<'_, '_, '_> {
         self.drop_value(pl, ty)
     }
 
+    /// Registers a temporary at `pl` that needs drop: dropped by its statement (`temps`), or, while a `let`
+    /// initializer extends it (`extending`), at the end of the `let`'s scope (`extend_to`), after its bindings (`ext_at`
+    /// keeps the extended temporaries before the bindings' entries). Its flag is left in `reg_temp_flag`.
     pub fn reg_temp(&mut self, pl: Pl, ty: u32) {
         let flag = self.flag_slot();
         let one = self.konst(TY_I8, 1);
         self.b.copy(TY_I8, flag, one);
         let e = self.new_ent(pl, ty, flag);
+        self.reg_temp_flag = flag;
         if self.extending {
-            self.scopes.last_mut().unwrap().push(e);
+            let si = self.extend_to.min(self.scopes.len() - 1);
+            match self.ext_at {
+                Some((s, ref mut at)) if s == si => {
+                    self.scopes[si].insert(*at, e);
+                    *at += 1;
+                }
+                _ => self.scopes[si].push(e),
+            }
         } else {
             self.temps.push(e);
         }

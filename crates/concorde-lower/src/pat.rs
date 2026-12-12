@@ -8,11 +8,16 @@ use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
-/// What owns the matched value: moving a droppable binding out of it clears its drop flag.
-#[derive(Clone, Copy, Debug)]
+/// What owns the matched value: a binding that moves a droppable value out of it moves that part (or all of it).
+#[derive(Clone, Debug)]
 pub enum Origin {
-    Local(u32),
-    Flag(Slot),
+    /// A local (its binding root) and the path of the matched place in it (`moves.rs`); `None`: a place the part
+    /// paths do not reach, whose moves clear the whole local's flag.
+    Local(u32, Option<Vec<u32>>),
+    /// A temporary by its drop flag, and the path of the matched place in it, which holds all of its droppable
+    /// contents (`Some(Option)`'s payload in a `for` loop); `None`: a place the paths do not reach. A move of the matched
+    /// place clears the temporary's flag, a move of a part of it sets a flag of that part.
+    Temp(Slot, Option<Vec<u32>>),
 }
 
 impl Fx<'_, '_, '_> {
@@ -23,27 +28,83 @@ impl Fx<'_, '_, '_> {
                 k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD => c = self.kids(c)[0],
                 k::E_PATH => {
                     let r = self.tb.body.res[c as usize];
-                    return (res::class(r) == res::LOCAL && self.lflag.contains_key(&res::payload(r)))
-                        .then(|| Origin::Local(res::payload(r)));
+                    if !(res::class(r) == res::LOCAL && self.lflag.contains_key(&res::payload(r))) {
+                        return None;
+                    }
+                    let v = res::payload(r);
+                    let path = self.move_path(n).filter(|(root, _)| *root == v).map(|(_, p)| p);
+                    return Some(Origin::Local(v, path));
                 }
                 _ => return None,
             }
         }
     }
 
-    pub fn temp_origin(&self, mark: usize) -> Option<Origin> {
-        (self.temps.len() > mark).then(|| Origin::Flag(self.temps[mark].flag))
+    /// The place of the scrutinee `scr` of a `let`, `match`, `if let` or `while let`, its type, and what owns it: a
+    /// local, or the temporary its value is put in (in the enclosing scope when `extend`: a `let` whose pattern binds
+    /// by `ref`), or the temporary a place of it lies in.
+    pub fn scrutinee(&mut self, scr: u32, extend: bool) -> R<(Pl, u32, Option<Origin>)> {
+        let origin = self.scrutinee_origin(scr);
+        let mark = self.temps.len();
+        let st = self.adjusted(scr)?;
+        match st {
+            crate::expr::St::Vl(v, t) => {
+                let tl = self.tl(t)?;
+                let p = self.v_place(v, &tl);
+                let mut own = None;
+                if self.cx.needs_drop(t) {
+                    let saved = std::mem::replace(&mut self.extending, extend);
+                    let ext_to = self.extend_to;
+                    if extend {
+                        self.extend_to = self.scopes.len() - 1;
+                    }
+                    self.reg_temp(p, t);
+                    (self.extending, self.extend_to) = (saved, ext_to);
+                    own = Some(Origin::Temp(self.reg_temp_flag, Some(vec![])));
+                }
+                Ok((p, t, origin.or(own)))
+            }
+            crate::expr::St::P(p, t) => {
+                let origin = origin.or_else(|| {
+                    self.temps[mark..]
+                        .iter()
+                        .rev()
+                        .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
+                        .map(|e| Origin::Temp(e.flag, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
+                });
+                Ok((p, t, origin))
+            }
+        }
     }
 
-    pub fn clear_origin(&mut self, o: Option<Origin>) {
-        let f = match o {
-            Some(Origin::Local(v)) => self.lflag.get(&v).copied(),
-            Some(Origin::Flag(f)) => Some(f),
-            None => None,
+    /// A binding moved the value at path `path` of `origin` (`bind_pat`): a part of a local sets the part's flag (the
+    /// scan of `moves.rs` gave it one), a part of a temporary a flag made for it; a whole value clears its owner's flag.
+    pub fn note_pat_move(&mut self, origin: Option<&Origin>, path: &[u32]) {
+        let (flag, set) = match origin {
+            None => return,
+            Some(Origin::Local(v, p)) => {
+                let Some(&whole) = self.lflag.get(v) else { return };
+                match (p, self.part_flag(*v, path)) {
+                    (Some(_), Some(f)) if !path.is_empty() => (f, 1),
+                    _ => (whole, 0),
+                }
+            }
+            Some(Origin::Temp(whole, pre)) => match pre {
+                Some(pre) if path.len() > pre.len() => (self.temp_part_flag(*whole, path), 1),
+                _ => (*whole, 0),
+            },
         };
-        if let Some(f) = f {
-            let z = self.konst(TY_I8, 0);
-            self.b.copy(TY_I8, f, z);
+        let c = self.konst(TY_I8, set);
+        self.b.copy(TY_I8, flag, c);
+    }
+
+    /// Whether pattern `pat` binds a variable.
+    pub fn pat_binds(&self, pat: u32) -> bool {
+        match self.nk(pat) {
+            k::PAT_IDENT => self.tb.body.res[pat as usize] == 0 || self.kids(pat).iter().any(|&c| self.pat_binds(c)),
+            k::PAT_FIELD if self.fl(pat) & k::F_SHORTHAND != 0 => true,
+            k::PAT_WILD | k::PAT_REST | k::PAT_LIT | k::PAT_RANGE | k::PAT_PATH => false,
+            _ => self.kids(pat).iter().any(|&c| self.pat_binds(c)),
         }
     }
 
@@ -188,21 +249,27 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_SLICE => self.test_slice(pat, pl, ty, fail),
             k::PAT_OR => {
+                // Which alternative matched, for `bind_pat` (only when one binds something).
+                let sel = self.pat_binds(pat).then(|| self.b.slot(TY_I64));
                 let alts = self.kids(pat);
                 let ok = self.b.new_block();
                 for (i, &a) in alts.iter().enumerate() {
-                    if i + 1 == alts.len() {
-                        self.test_pat(a, pl, ty, fail)?;
-                        self.bind_pat(a, pl, ty, None)?;
+                    let last = i + 1 == alts.len();
+                    let next = if last { fail } else { self.b.new_block() };
+                    self.test_pat(a, pl, ty, next)?;
+                    if let Some(s) = sel {
+                        self.b.konst(TY_I64, s, i as u64);
+                    }
+                    if last {
                         break;
                     }
-                    let next = self.b.new_block();
-                    self.test_pat(a, pl, ty, next)?;
-                    self.bind_pat(a, pl, ty, None)?;
                     self.goto(ok);
                     self.b.place(next);
                 }
                 self.enter(ok);
+                if let Some(s) = sel {
+                    self.or_sel.insert(pat, s);
+                }
                 Ok(())
             }
             kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),

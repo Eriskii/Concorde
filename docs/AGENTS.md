@@ -92,14 +92,14 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, M4 9/9, M6 10/12 (unwinding; u05 and u11 need backtrace symbolization), hello identical,
-  oracle 10694 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, M4 9/9, M5 10/10 (SIMD, f16, f128, i128), M6 17/17 (unwinding), hello identical,
+  oracle 10702 / 99.31% / semantic 328, digest b2edfc6552e09ce2):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
     and two builds of it by the same compiler are byte-identical (determinism).
-  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12, after body-local
-    check results): 10,684 compared, 99.27% exact, 401 semantic. These must not get worse. The dumps live in
+  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12 evening): 10,702
+    compared, 99.31% exact, 328 semantic. These must not get worse. The dumps live in
     `target/oracle/check-*` of the main checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
     ```
     O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle

@@ -92,8 +92,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, hello identical,
-  oracle 10684 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, M4 9/9, M6 10/12 (unwinding; u05 and u11 need backtrace symbolization), hello identical,
+  oracle 10694 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,

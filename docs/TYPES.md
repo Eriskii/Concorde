@@ -541,6 +541,11 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    to 600 clauses); two projections rooted at type parameters are equal only for one item and equal arguments
    (`unify.rs`, `clause_matches`).
 
+43. **Unstable methods lose to stable ones** (`probe.rs`, `unstable_here`; `Facts::unstable`, `crate_features` from
+   the tokens: the stability attributes are inert, not in the arena): a method of another crate marked
+   `#[unstable(feature = ..)]` that the calling crate's `#![feature(..)]` lists do not enable is taken only when no
+   stable candidate fits (core's `u32::widen` against libm's `HInt::widen`).
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

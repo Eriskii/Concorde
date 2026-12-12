@@ -6,6 +6,7 @@
 use crate::ir::ModuleBuf;
 use crate::macho_fixups::{DataPlan, ImportTable, PAGE, import_table, plan_data};
 use crate::opcodes::*;
+use crate::strip::Funcs;
 
 pub const IDENT_MAX: usize = 48;
 
@@ -375,7 +376,14 @@ fn codedir(ident: &str, hash_off: u32, w: &mut W) {
     w.cstr_padded(ident, (hash_off - 88) as usize);
 }
 
+/// The image template of `m`, every function kept.
 pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
+    build_image_of(m, ident, None)
+}
+
+/// The image template of `m` for the functions `funcs` keeps (`strip.rs`; every function when `None`). Only the unwind
+/// tables depend on which functions the image keeps.
+pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Image {
     assert!(ident.len() < IDENT_MAX);
     let mut blob = Vec::new();
     let mut regions = Vec::new();
@@ -395,7 +403,10 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
 
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
-    let uplan = m.personality.map(|(_, at)| crate::unwind::plan(m, ubase, at));
+    let uplan = m.personality.map(|(_, at)| match funcs {
+        Some(f) => crate::unwind::plan(m, ubase, at, f),
+        None => crate::unwind::plan(m, ubase, at, &Funcs::all(m)),
+    });
     let usects = uplan.as_ref().map(|p| UnwindSects {
         base: ubase,
         info_len: p.info_len,

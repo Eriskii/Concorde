@@ -256,7 +256,7 @@ pub fn merge(
         })
         .collect();
     let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
-    let (data, relocs) = (&mut out.data, &mut out.relocs);
+    let (data, relocs, items) = (&mut out.data, &mut out.relocs, &mut out.data_items);
     let (statics, misses, ext_calls) = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..shards.len())
             .map(|s| {
@@ -274,7 +274,7 @@ pub fn merge(
             .collect();
         // (A panic here must still release the copy threads, which wait for the maps.)
         let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::merge_data::layout(data, relocs, &base, shards, &shifts, ro)
+            crate::merge_data::layout(data, relocs, items, &base, shards, &shifts, ro)
         }))
         .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
         let (laid, statics) = match laid {

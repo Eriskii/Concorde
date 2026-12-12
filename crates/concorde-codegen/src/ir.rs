@@ -84,6 +84,10 @@ pub struct ModuleBuf {
     /// The personality routine of the landing pads (`set_personality`) and the data offset of the pointer to it; a
     /// module with one gets `__unwind_info` and LSDAs.
     pub personality: Option<(FuncId, u32)>,
+    /// Items of the data image as `(offset, length)`, in offset order, where a frontend lists them (lowering's merge
+    /// does). A dead-stripping back end (`strip.rs`) then keeps a function a relocation points at only when kept code
+    /// addresses that relocation's item; relocations outside every listed item always count.
+    pub data_items: Vec<(u32, u32)>,
 }
 
 impl ModuleBuf {
@@ -105,6 +109,7 @@ impl ModuleBuf {
             tdata: Vec::new(),
             tbss_len: 0,
             personality: None,
+            data_items: Vec::new(),
         })
     }
 

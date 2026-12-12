@@ -15,6 +15,12 @@ pub fn on_gpu() -> bool {
     std::env::var("CONCORDE_CG").is_ok_and(|v| v == "gpu")
 }
 
+/// Whether the CPU back end leaves out of the executable the functions nothing in it refers to, as `ld -dead_strip`
+/// (every function is still generated and checked; `CONCORDE_STRIP=0` writes them all).
+pub fn strip() -> bool {
+    std::env::var_os("CONCORDE_STRIP").is_none_or(|v| v != "0")
+}
+
 /// Threads that look the imports up in libSystem.
 const IMPORT_THREADS: usize = 8;
 
@@ -185,7 +191,7 @@ pub fn compile(
         }
     }
     let mut rejected = vec![];
-    let be = CpuBackend::new();
+    let be = CpuBackend::new().dead_strip(strip());
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
@@ -198,7 +204,8 @@ pub fn compile(
             && let Ok(tm) = &r
         {
             eprintln!(
-                "[cg] image {:.2} measure+scan {:.2} layout+copy {:.2} emit(+reloc+unwind) {:.2} sha {:.2} write {:.2} total {:.2} ms; file {} B text {} B, {} ops",
+                "[cg] strip {:.2} image {:.2} measure+scan {:.2} layout+copy {:.2} emit(+reloc+unwind) {:.2} sha {:.2} write {:.2} total {:.2} ms; file {} B text {} B, {} ops, {} of {} functions kept",
+                tm.strip_ms,
                 tm.image_ms,
                 tm.measure_scan_ms,
                 tm.layout_image_ms,
@@ -208,14 +215,19 @@ pub fn compile(
                 tm.total_ms,
                 tm.file_bytes,
                 tm.text_bytes,
-                m.n_ops
+                m.n_ops,
+                tm.kept_funcs,
+                tm.funcs
             );
         }
         runs.push(t.elapsed().as_secs_f64() * 1e3);
-        let bad = match r {
-            Ok(_) => return Ok(rejected),
+        // Ops it could not emit in functions the executable leaves out do not need another run: their functions are
+        // stubbed below like the others, which changes nothing in the executable already written.
+        let (bad, written) = match r {
+            Ok(tm) if tm.dead_rejects.is_empty() => return Ok(rejected),
+            Ok(tm) => (tm.dead_rejects, true),
             Err(CompileError::Other(e)) => return Err(e),
-            Err(CompileError::Ops(v)) => v,
+            Err(CompileError::Ops(v)) => (v, false),
         };
         let mut done = std::collections::HashSet::new();
         let funcs = ByFirstOp::new(m);
@@ -229,15 +241,19 @@ pub fn compile(
             }
             let name = ls.name(f, paths);
             if ls.user.get(f) == Some(&true) && !keep_going {
+                let _ = std::fs::remove_file(out);
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }
             let op = m.ops()[n as usize];
             stub_in_place(m, f, end);
             let at = format!("op code {} type {} variant {}", op.code, op.ty, op.flags & 7);
             if std::env::var_os("CONCORDE_REJECT_OPS").is_some() {
-                eprintln!("rejected {name}: {op:?}");
+                eprintln!("rejected {name}{}: {op:?}", if written { " (not in the executable)" } else { "" });
             }
             rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
+        }
+        if written {
+            return Ok(rejected);
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))

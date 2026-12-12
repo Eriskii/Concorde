@@ -65,8 +65,10 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
         if (!atomic && is_open_k(kind[lo]) && kind[lo] != K_OPEN_BRACE && group_end(rec, lo, hi) == hi - 1) atomic = true;
         if (!atomic) {
             atomic = true;
-            for (uint i = lo; i < hi; i++) {
-                if (!(kind[i] == K_IDENT || (kind[i] == K_PUNCT && aux[i] == ':'))) {
+            // A path: identifiers joined by `::` (two identifiers in a row, `x as f32`, are not one).
+            for (uint i = lo; i < hi; i++) {  // fuel: bounded (hi - lo)
+                if (!(kind[i] == K_IDENT || (kind[i] == K_PUNCT && aux[i] == ':')) ||
+                    (i > lo && kind[i] == K_IDENT && kind[i - 1u] == K_IDENT)) {
                     atomic = false;
                     break;
                 }

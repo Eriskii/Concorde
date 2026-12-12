@@ -114,7 +114,7 @@ pub struct Stats {
     pub spans: Vec<Span>,
     /// Whether `main` reaches each function (merged ids): phase A's functions, or the replay of the shards' logs.
     pub reachable: Vec<bool>,
-    /// Sharded lowering: instances claimed, claims and root blocks a shard took from another.
+    /// Sharded lowering: instances claimed, claims a shard took from another, runs of roots taken.
     pub claims: [usize; 3],
     /// Sharded lowering: each shard's time lowering (not waiting for work).
     pub shard_ms: Vec<f64>,

@@ -48,6 +48,13 @@ pub struct Scratch {
     generic: FxMap<(u32, u32), bool>,
 }
 
+impl Scratch {
+    /// Whether it holds no scratch module or stack.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty() && self.stacks.is_empty()
+    }
+}
+
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
 fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.ops.as_mut_slice()[..m.n_ops].fill(Op::default());

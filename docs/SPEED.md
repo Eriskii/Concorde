@@ -336,7 +336,8 @@ asked as soon as the merge has the imports (`Opts::import_check`, on a thread of
 folded into the merge's copy, which reads every op: about 1.5 ms), emit 2.3, hashes 0.6, and the write, 2.3 ms for
 24 MB through the page cache (parallel `pwrite`s and a mapped file were not faster: the mapping's page faults cost
 7.5 ms). Writing only what `main` can reach would shrink the file about 20 times, but that is the user's call
-("compile everything").
+("compile everything"). (Done since, as `ld -dead_strip` does, everything still compiled: the file shrinks about 5
+times, since `main` now reaches 10.8k functions; "Dead-stripping" below.)
 
 ### Dead-stripping, and code generation from the merge's measure (2026-12-12, agent "strip", load 9-15)
 
@@ -368,22 +369,35 @@ Everything is still compiled; only the image written to disk leaves out what not
   output is what the twin writes without stripping (`tests/cpu_twin.rs` compares those), and a zero-size rule there
   would need new kernels and their bounds for no gain.
 
-Interleaved runs of std hello, main (88a6aca) against this branch, medians of 21 (min in parentheses), load 9 (other
-agents' builds ran throughout and held the GPU, so totals vary by hundreds of ms and say nothing here):
+Interleaved runs of std hello, main (88a6aca) against this branch, medians of 21 (min in parentheses), load 6-7 (a
+quiet spell; at load 9-15 with other agents' builds holding the GPU the stage numbers moved the same way, the totals
+by hundreds of ms):
 
 | | main | this branch |
 | --- | ---: | ---: |
-| codegen + link + sign (stage) | 21.3 (18.1) | 8.0 (6.0) |
+| codegen + link + sign (stage) | 17.6 (13.1) | 5.8 (4.5) |
 | back-end runs | 2 | 1 |
-| import check | 1.27 | 0.09 |
-| back end, one run: what is kept | - | 1.13 |
-| image template (beside) | 2.94 | 0.80 |
-| measure + scan (+ placing) | 2.45 | 0.34 |
-| layout + copy | 0.09 | 0.46 |
-| emit (+ relocations, unwind) | 3.52 | 3.90 |
-| page hashes | 0.81 | 0.23 |
-| write | 5.19 (1.86) | 0.75 (0.49) |
-| merge (lowering) | 3.54 | 3.92 |
+| import check | 0.61 | 0.05 |
+| back end, one run: what is kept | - | 0.72 |
+| image template (beside) | 1.62 | 0.54 |
+| measure + scan (+ placing) | 1.30 | 0.20 |
+| layout + copy | 0.15 | 0.33 |
+| emit (+ relocations, unwind) | 2.28 | 2.47 |
+| page hashes | 0.56 | 0.16 |
+| write | 6.47 (2.02) | 0.49 (0.40) |
+| merge (lowering) | 2.42 | 2.76 |
+| type check: after the last worker | 1.16 | 0.80 |
+| total (the compiler's) | 235.4 (213.3) | 213.2 (203.7) |
+| external wall, exit included | 250.7 (229.7) | 238.7 (228.1) |
+
+**The exit took part of it back.** The external wall gained less than the total because the kernel's teardown grew:
+split from outside (`CONCORDE_EXIT_STAMP`, medians of 21-25, load 13-17), the teardown went 16.1 -> 23.3 ms and the
+wall did not move (266.0 -> 266.3). The threads that free the front's world, the shards' graves and the large blocks'
+reservations beside codegen (at `Background`, 10-20 ms each) used to end inside main's 24 ms of codegen (two back-end
+runs); now codegen ends first and the kernel tears down what they had not freed (with all three off, the teardown is the
+same for both, 43 ms). The driver's two of them now run at `Utility`: two rounds, wall 266.3 -> 264.4 and 257.5 ->
+251.1 (main: 266.0 and 259.3), teardown 23.3 -> 20.1 and 23.2 -> 18.6. The rest belongs to the exit's design: free
+earlier (the world's parts lowering does not read, during lowering) or less.
 
 With `CONCORDE_STRIP=0` the same binary writes every function and needs two runs again (stage 21.4 ms). The merge's
 measure costs 0.4 ms (its copy threads, 3-4 ms more CPU in all, now end after the data layout); the shards could record

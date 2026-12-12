@@ -37,7 +37,7 @@ inline bool is_path_node(uint head) {
 
 // Fuel in time (docs/GPU-SAFETY.md, `GpuFuel` of FUEL_MSL, `consts::cap`): every looping kernel gives each thread one
 // `GpuFuel` with its cap (`RCAP`, the steps it may take in all its loops together) and the command buffer's pool, from
-// which it prepays in runs doubling up to RES_CHUNK (no free steps: all threads of the buffer take at most the pool).
+// which it prepays RES_CHUNK steps at a time (no free steps: all threads of the buffer take at most the pool).
 // Every step of every loop the thread runs, in the kernel or a helper, binary searches included, takes one on top of
 // the loop's own budget (`rtake`); loops with a small constant bound (a path's 16 segment words, the lookup's glob
 // stack of 8, the 19 primitive names, ...) are part of the step that runs them. `RFuel` carries it with the OVF_*

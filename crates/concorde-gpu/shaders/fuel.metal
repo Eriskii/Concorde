@@ -4,9 +4,10 @@
 // - its first `free` steps are its own; after that it prepays steps from `pool`, a word of device memory shared by the
 //   command buffer (the steps all threads take beyond their free ones: the throughput), in runs that double from 1 up
 //   to its chunk (GPU_FUEL_CHUNK, or its own with `fuel_begin_chunk`): a thread that takes s steps beyond its free ones
-//   prepays fewer than 2s (and s exactly for one or two), with about log2(s) atomics until runs reach the chunk. With
-//   no free steps every step is prepaid, so all the threads of a command buffer together take at most the pool, however
-//   many there are;
+//   prepays fewer than 2s (and s exactly for one or two), with about log2(s) atomics until runs reach the chunk. A
+//   library that defines FUEL_FIXED_RUNS prepays the whole chunk every time instead (the resolver: its `cap::CHUNK`
+//   says why). With no free steps every step is prepaid, so all the threads of a command buffer together take at most
+//   the pool, however many there are;
 // - a thread that runs out empties the pool, so every later charge stops at once, and so does every thread that
 //   checks `fuel_alive` when it starts: one command buffer holds at most one dispatch of runaway threads.
 // Running out always fails the stage (the host reads the pool and the stage's status words).
@@ -29,7 +30,11 @@ inline GpuFuel fuel_begin_chunk(device atomic_uint* pool, uint cap, uint free_st
     f.pool = pool;
     f.run = min(cap, free_steps);
     f.left = cap - f.run;
+#ifdef FUEL_FIXED_RUNS
+    f.chunk = max(chunk, 1u);
+#else
     f.chunk = 1u;
+#endif
     f.cmax = max(chunk, 1u);
     return f;
 }
@@ -66,7 +71,9 @@ inline bool fuel_refill(thread GpuFuel& f) {
     }
     f.left -= c;
     f.run = c - 1u;
+#ifndef FUEL_FIXED_RUNS
     f.chunk = min(f.chunk * 2u, f.cmax);
+#endif
     return true;
 }
 

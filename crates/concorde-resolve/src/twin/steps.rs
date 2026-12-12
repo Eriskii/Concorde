@@ -18,7 +18,7 @@ use concorde_gpu::Len;
 use concorde_syntax::ast as k;
 
 /// The steps of one kernel's threads: the most one took, all together, and what they took of the pool (each thread
-/// prepays in runs that double up to `cap::CHUNK`, `safety::prepaid`).
+/// prepays `cap::CHUNK` steps at a time).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Steps {
     pub threads: u64,
@@ -36,7 +36,7 @@ impl Steps {
         }
         self.threads += 1;
         self.total += s;
-        self.pool += concorde_gpu::safety::prepaid(s, cap::CHUNK, u64::MAX);
+        self.pool += s.div_ceil(cap::CHUNK as u64) * cap::CHUNK as u64;
     }
 }
 

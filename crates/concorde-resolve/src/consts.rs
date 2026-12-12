@@ -260,7 +260,7 @@ pub mod fuel {
 /// whatever the input. Each thread of a looping kernel has a cap (`RES_CAP_*`): the steps it may take in all its loops
 /// together, where every step of every loop it runs, in the kernel or a helper, binary searches included, takes one on
 /// top of that loop's own budget (`fuel`). All threads of a command buffer prepay their steps from the buffer's pool
-/// (runs that double up to `CHUNK`), with no free steps, so together they take at most the pool. A thread that runs out
+/// (`CHUNK` at a time), with no free steps, so together they take at most the pool. A thread that runs out
 /// empties the pool; the threads after it run with no fuel (every loop ends at its first step, as a spent budget ends
 /// it, and every thread writes its outputs: nothing reads a slot nobody wrote), and the stage is redone (`pipeline.rs`: the
 /// header resolution once more with the wide caps, the body resolver and the header pass on their CPU twin); only a run
@@ -274,7 +274,14 @@ pub mod fuel {
 /// `Limits::wide`): as many steps as the loops' own budgets let a thread of legal input take (a walk to the root of
 /// `fuel::UP`), each such dispatch in a command buffer of its own.
 pub mod cap {
-    /// The largest run a thread prepays from the pool at a time (runs double from 1 up to it).
+    /// Steps a thread prepays from the pool at a time: whole chunks (`FUEL_FIXED_RUNS`), not the doubling runs of
+    /// the other stages. The resolver's kernels are not deterministic with those: with runs doubling from 1 (or from
+    /// a quarter chunk) `res_paths` flagged a `read::private::Sealed` path of the std graph PRIVATE in about 1 run of
+    /// 25, a different path each time, on the same tables and fuel; the one statement that doubles the run in
+    /// `fuel_refill`, with runs that start whole (nothing computed differs), made it 399 runs of 400; with
+    /// `rtake_slow` inline instead of out of line, none of 200; whole runs (main's code), none of 800. A fault in the
+    /// resolver's out-of-line helpers (they take `thread` references; their calls use a stack) that shows or hides
+    /// with the code the compiler makes, not found yet (`tests/determinism.rs` catches it).
     pub const CHUNK: u32 = 16;
     /// Four walks to the root per thread, only with dead nodes (the front has none: 0 steps); with them 56 deep on
     /// std's harness arena.
@@ -361,9 +368,9 @@ pub mod cap {
     }
 }
 
-/// Pools: what each dispatch adds to the pool of the command buffer it lands in (`crate::gpu::Chain`), from what its
-/// threads took on the std graph with every body (`twin::steps`, each thread prepaying in doubling runs: `safety::
-/// prepaid`) times `MARGIN`, scaled by the arena's size (`share`). A dispatch whose share does not fit beside the
+/// Pools: what each dispatch adds to the pool of the command buffer it lands in (`crate::gpu::Gpu`), from what its
+/// threads took on the std graph with every body (`twin::steps`, each thread prepaying `cap::CHUNK` at a time) times
+/// `MARGIN`, scaled by the arena's size (`share`). A dispatch whose share does not fit beside the
 /// others starts a command buffer of its own; `res_paths` and the body resolver's paths are cut into parts so that
 /// each part's share fits.
 pub mod pool {
@@ -374,29 +381,29 @@ pub mod pool {
     pub const STD_NODES: u64 = 2_506_513;
     /// Steps the threads of each kernel took on the std graph (prepaid).
     pub const SEL: u64 = 0;
-    pub const CLASSIFY: u64 = 337_180;
-    pub const DEF_SCATTER: u64 = 841_055;
-    pub const DEF_PARENT: u64 = 5_103_304;
-    pub const DEF_MODULE: u64 = 863_633;
-    pub const CROOT: u64 = 651;
-    pub const DEF_VIS: u64 = 1_035;
-    pub const ENT_ITEMS: u64 = 4_234;
-    pub const IMP_COUNT: u64 = 72_038;
-    pub const IMP_EMIT: u64 = 572_166;
-    pub const SYNTH: u64 = 127;
+    pub const CLASSIFY: u64 = 2_064_816;
+    pub const DEF_SCATTER: u64 = 1_896_656;
+    pub const DEF_PARENT: u64 = 5_180_784;
+    pub const DEF_MODULE: u64 = 1_893_824;
+    pub const CROOT: u64 = 640;
+    pub const DEF_VIS: u64 = 1_104;
+    pub const ENT_ITEMS: u64 = 9_088;
+    pub const IMP_COUNT: u64 = 134_480;
+    pub const IMP_EMIT: u64 = 571_280;
+    pub const SYNTH: u64 = 128;
     /// One round with every import pending (a bound: std's rounds take a sixth of it).
-    pub const ROUND: u64 = 783_389;
-    pub const PATHS: u64 = 19_120_754;
-    /// The body resolver: its counting pass 2.06M and its paths 14.6M for the 1.46M body nodes of the std graph (per
-    /// body node, `BODY_NODES`), the merge 0.83M; the header pass 0.16M and 3.19M.
+    pub const ROUND: u64 = 785_184;
+    pub const PATHS: u64 = 19_374_256;
+    /// The body resolver: its counting pass 2.2M and its paths 14.6M for the 1.46M body nodes of the std graph (per
+    /// body node, `BODY_NODES`), the merge 0.86M; the header pass 0.92M and 3.24M.
     pub const BODY_NODES: u64 = 1_459_743;
-    pub const BODY_COUNT: u64 = 2_062_833;
-    pub const BODY_PATHS: u64 = 14_615_665;
-    pub const MERGE: u64 = 832_846;
+    pub const BODY_COUNT: u64 = 2_206_688;
+    pub const BODY_PATHS: u64 = 14_623_680;
+    pub const MERGE: u64 = 859_712;
     /// The body records of the std graph (what the merge's steps are over).
     pub const BODY_RECS: u64 = 387_594;
-    pub const HEAD_COUNT: u64 = 159_825;
-    pub const HEAD_PATHS: u64 = 3_187_937;
+    pub const HEAD_COUNT: u64 = 919_872;
+    pub const HEAD_PATHS: u64 = 3_238_784;
     /// The smallest share of a dispatch (a tiny input's).
     pub const MIN: u64 = 1 << 12;
     /// The largest pool of one command buffer: with a dispatch of the widest cap (2^16 steps, 32.8 ms) it stays under

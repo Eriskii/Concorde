@@ -151,8 +151,14 @@ impl Fx<'_, '_, '_> {
 
     pub fn test_variant(&mut self, pl: Pl, ty: u32, vi: usize, fail: Block) -> R<()> {
         let tl = self.tl(ty)?;
-        if !matches!(tl.l.variants, concorde_layout::data::Variants::Multiple { .. }) {
-            return Ok(());
+        // One variant laid out: the others are absent (uninhabited, `Err(_)` of a `Result<(), Infallible>`), and a
+        // pattern naming one of them never matches (the comparison of two constants below). It used to match always,
+        // so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first arm and trapped (`array::from_fn`'s
+        // `ControlFlow<NeverShortCircuitResidual, ()>`).
+        match tl.l.variants {
+            concorde_layout::data::Variants::Single { index } if index == vi => return Ok(()),
+            concorde_layout::data::Variants::Single { .. } | concorde_layout::data::Variants::Multiple { .. } => {}
+            concorde_layout::data::Variants::Empty => return Ok(()),
         }
         let idx = self.variant_index(pl, ty)?;
         let c = self.konst(TY_I64, vi as u64);

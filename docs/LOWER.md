@@ -601,6 +601,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   packs the lanes' top bits. Float `reduce_max`/`min` use `fmax`/`fmin` (they compared float bits as integers).
   `maximum_number_nsz`/`minimum_number_nsz`, the libm lane functions (`fsin` .. `flog10`, `rem`), `select_bitmask`,
   `gather`/`scatter`, `masked_load`/`masked_store` and the pointer-lane casts are lane loops too (`simd_memory`).
+- **Patterns naming an absent variant** (`pat.rs`, `test_variant`; "complete3"): an enum laid out with one variant
+  (the others uninhabited: `Result<(), Infallible>`, `ControlFlow<NeverShortCircuitResidual, ()>`) matches a pattern
+  of another variant never. It used to match always, so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first
+  arm and trapped: every `std::array::from_fn` (through `try_from_fn`'s `ControlFlow`) trapped.
 - **Discriminants** (`expr_cast.rs`, `discr_value`): the ADT table keeps each discriminant truncated to its type;
   a signed one is sign-extended (`Ordering::Less` of `repr(i8)` was 255, so derived comparisons of `Ordering` failed
   and flt2dec's dragon ran off its buffer). A discriminant may name a const item of the enum's module

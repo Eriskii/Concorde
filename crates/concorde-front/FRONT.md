@@ -340,6 +340,29 @@ parser's results are read in place, the bodies flattened ahead are taken on thre
 `World::into_ctx` lets the driver free the front's world beside codegen (exit 27 -> 20 ms). Measured and dropped: more
 loader workers, the big files' walk split across workers, the body counting pass committed after collect.
 
+**Status (2026-12-12, agent "front3").** The splice's heap corruption (tests/ui `binding/pat-ranges.rs`: 4.29M rows
+written into columns of 2.95M) came from a parse error the front never reported. `::NUM1 ... ::m::NUM2` is a range
+pattern whose lower bound is a global path; the parser's `Look::Range` (CPU twin and `parse_look.metal`) did not
+accept a leading `::`, so the bound was read as a lone path and the `...` was an error. A unit that fails to parse
+leaves the nodes it had open with `tok_hi` unset, and the relocation's sizes `S[tok_hi] - (S[tok_lo] + j)` come out 0
+and -1; the splice took a node of size -1 as a run. With one such statement the body was an `E_BLOCK` of size 0: `main`
+ran empty and "passed". The other GPU trip of the sweep (`pattern/match-struct-var-having-boxed-field.rs`, fixed in
+the grammar earlier) was the same class. Now:
+- `Look::Range` accepts `::` (GPU equal to the twin on a snippet with global, qualified and half-open bounds,
+  `concorde-syntax/tests/cpu_bodies.rs`; `fragments.rs`, m4 `f24_range_patterns`, `tests/replay.rs`).
+- **Any parse error fails the front** (`run.rs`): the loader's (`Loaded::diags`, right after the load) and the
+  expander's (`Expander::syntax_errors`: bodies, and the outputs of item and body macros, after the item rounds and
+  after the bodies), with `file:line:col` (an output's error names the macro call). Before, the driver never looked at
+  them: a header error lost the items after it ("no `main`"), a body error ran an empty body, an output error ended in
+  a solver panic. `tests/syntax_errors.rs`. A unit's error at its end (the input ended too early) is counted in the
+  unit's own file, not the next one (`concorde-syntax` `cpu::errors::at_unit`, GPU path the same).
+- **The splice checks what it placed** (`splice::nested`, per file on the pass-2 workers): every node lies in the
+  file, has a subtree of at least itself, and its parent is the innermost subtree that holds it. A mismatch, and more
+  rows than columns, are errors (`splice` returns `Result`), not a panic or corruption; resolve, collect and the body
+  resolver index the GPU columns with these parents and sizes. Cost not measurable (splice 8.1 vs 8.7 ms, medians of
+  11 interleaved std hello builds at load 9-10, the check on in the first). The expander's `scan` steps at least one
+  node past a dead one and its cfg kills are clamped, so a broken arena cannot spin it before the front's check.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

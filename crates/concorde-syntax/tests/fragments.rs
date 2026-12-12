@@ -63,3 +63,24 @@ fn a_fragment_must_consume_all_its_tokens() {
     let (_, errors) = parse(&[("a + b c", ENTRY_EXPR), ("u8 u8", ENTRY_TYPE)]);
     assert!(errors > 0);
 }
+
+/// A range pattern whose bounds are paths, also global (`::A`) and qualified ones: one `PAT_RANGE` (tests/ui
+/// `binding/pat-ranges.rs`; a global lower bound was taken for a lone path, and the `...` after it was a parse error
+/// that left the body's arena inconsistent).
+#[test]
+fn range_patterns_with_path_bounds() {
+    let (roots, errors) = parse(&[
+        ("NUM1 ... m::NUM2", ENTRY_PAT),
+        ("::NUM1 ... ::m::NUM2", ENTRY_PAT),
+        ("::NUM1 ..= ::m::NUM2", ENTRY_PAT),
+        ("::NUM1 ..", ENTRY_PAT),
+        ("<T>::MIN ..= <T as Tr>::MAX", ENTRY_PAT),
+        ("-13 ... -10", ENTRY_PAT),
+        ("::A | ::B", ENTRY_PAT),
+    ]);
+    assert_eq!(errors, 0);
+    for r in &roots[..6] {
+        assert_eq!(r, &vec![PAT_RANGE]);
+    }
+    assert_eq!(roots[6], vec![PAT_OR]);
+}

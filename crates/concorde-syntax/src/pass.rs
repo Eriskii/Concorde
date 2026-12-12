@@ -470,7 +470,8 @@ impl Parser {
                 pc => self.program.describe(pc),
             };
             let q = pass.uq.as_slice()[unit];
-            errors.push(ParseError { unit, unit_range: (q[0], q[1]), file: file_of(pos), token: pos, message });
+            let file = file_of(crate::cpu::errors::at_unit(pos, q[0], q[1]));
+            errors.push(ParseError { unit, unit_range: (q[0], q[1]), file, token: pos, message });
         }
         errors.sort_by_key(|e| (e.file, e.token));
         errors

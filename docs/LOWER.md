@@ -550,8 +550,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   below); `binding/pat-ranges.rs` crashed the compiler after 0.09 s with SIGSEGV in `concorde_front::splice`. The
   splice wrote 4,285,536 rows into columns of 2,947,420 (the arena's subtree sizes of that file overlap, so a run copies
   nodes twice): heap corruption, which explains the earlier "build failed without an error line" and plausibly the
-  5 s GPU wait. The splice now stops with an internal error at that check (the cause in the front is open). The skip
-  list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
+  5 s GPU wait. The splice now stops with an internal error at that check. The cause (agent "front3"): a parse error
+  the front never reported (`::NUM1 ... ::m::NUM2`, a range pattern with a global bound), whose unclosed nodes have
+  sizes 0 and -1; fixed in the grammar, every parse error now fails the build, and the splice checks that its rows
+  nest (`concorde-front/FRONT.md`, "front3"). The skip list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
 - **Sweep changes** (`concorde-testkit`): unwinding cases are attempted (`needs-unwind`, `catch_unwind`: 104 cases, 87
   attempted, 44 passed in round 1); `-C panic=abort` goes to the driver (it has the flag now); the standard
   library's source directory is masked in compared output (`/rustc/<commit>/library/` and the `rust-src` copy are

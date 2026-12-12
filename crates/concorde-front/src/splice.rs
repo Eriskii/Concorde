@@ -326,10 +326,14 @@ fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
 /// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
 /// files (their order and crates). Two parallel passes over the files: the first counts the nodes of each file's
 /// subtree, the second emits them again straight into their final place (so no big intermediate arrays are made and
-/// faulted in), applying `cfg_attr` to each row on the way.
-pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Merged, Cols) {
+/// faulted in), applying `cfg_attr` to each row on the way, and checks that every file's nodes nest (`nested`): the
+/// later stages, GPU kernels among them, index with these sizes and parents. An expander arena whose subtree sizes are
+/// not consistent (a parse error, which the front stops at before this) fails here instead of reaching them.
+pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Result<(Merged, Cols), String> {
     let n_old = ex.arena.len();
-    assert!(cols.cap() >= n_old, "splice: columns smaller than the expander's arena");
+    if cols.cap() < n_old {
+        return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
+    }
     // The expansion order on a thread of its own while this one fills the flat table (about 2 and 1 ms).
     let (rank, exp_at) = std::thread::scope(|s| {
         let h = s.spawn(|| ranks(ex));
@@ -401,11 +405,15 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     }
     // Pass 2 writes `total` rows through raw pointers: more than the columns hold (an arena whose subtree sizes
     // overlap, so a run copies nodes twice) must stop here, not overwrite the heap.
-    assert!(total as usize <= cols.cap(), "splice: {total} nodes for columns of {}", cols.cap());
+    if total as usize > cols.cap() {
+        return Err(format!("splice: {total} nodes for columns of {} (subtree sizes overlap)", cols.cap()));
+    }
     // Pass 2: every file's rows and runs written in place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);
+    // The first node (lowest) of a file whose nodes do not nest.
+    let bad = AtomicUsize::new(usize::MAX);
     {
         let dst: [Dst<u32>; 8] = [
             Dst(cols.head.as_mut_slice().as_mut_ptr()),
@@ -421,17 +429,21 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
             .iter()
             .map(|&j| {
                 let (c, b, w) = (order[j].0, base[j], &walked[j]);
-                let (cfg_attr, head_cap) = (&cfg_attr, &head_cap);
+                let (cfg_attr, head_cap, bad) = (&cfg_attr, &head_cap, &bad);
                 Box::new(move || {
                     let dst = dst;
                     // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
                     let st = unsafe { place(ex, c, w, b, &dst) };
                     cfg_attr.lock().unwrap().add(&st);
                     // SAFETY: as above; the range was just written.
-                    let (head, size, flags) = unsafe {
+                    let (head, parent, size, flags) = unsafe {
                         let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
-                        (at(0), at(2), at(7))
+                        (at(0), at(1), at(2), at(7))
                     };
+                    if let Err(at) = nested(parent, size, b) {
+                        bad.fetch_min(b as usize + at, Ordering::Relaxed);
+                        return;
+                    }
                     head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
                 }) as upload::Task
             })
@@ -439,6 +451,13 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         upload::par(tasks);
         // SAFETY: every element below `total` was written (`par` returned).
         unsafe { old.set_len(total as usize) };
+    }
+    let bad = bad.into_inner();
+    if bad != usize::MAX {
+        let o = old[bad] as usize;
+        let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
+        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
+        return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{at}", ex.arena.kind(o)));
     }
     let deads: Vec<usize> = walked.iter().map(|w| w.dead).collect();
     let decls: Vec<Vec<(u32, u32)>> =
@@ -496,9 +515,58 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         }
         m.range.push((lo, end));
     }
-    (m, cols)
+    Ok((m, cols))
+}
+
+/// Checks one file's placed nodes (`parent`, `size` of its range, which starts at node `b`): the root is a root, every
+/// node covers itself and lies inside the file, and its parent is the innermost node whose subtree holds it (so
+/// subtrees nest and children tile them). The first node that does not, local to the file.
+fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> {
+    let n = size.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if parent[0] != NONE || size[0] as usize != n {
+        return Err(0);
+    }
+    // The ends of the open subtrees, innermost last, with their nodes.
+    let mut open: Vec<(usize, usize)> = vec![(0, n)];
+    for j in 1..n {
+        let end = j + size[j] as usize;
+        while open.last().is_some_and(|&(_, e)| e <= j) {
+            open.pop();
+        }
+        match open.last() {
+            Some(&(p, e)) if size[j] != 0 && end <= e && parent[j] == b + p as u32 => open.push((j, end)),
+            _ => return Err(j),
+        }
+    }
+    Ok(())
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {
     ld.files[fi as usize].kind == FileKind::Root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NONE, nested};
+
+    #[test]
+    fn nesting_is_checked() {
+        // FILE(a(b, c), d) at node 10: parents are global, sizes local.
+        let (parent, size) = ([NONE, 10, 11, 11, 10], [5, 3, 1, 1, 1]);
+        assert_eq!(nested(&parent, &size, 10), Ok(()));
+        // A root that is not one, or does not cover the file.
+        assert_eq!(nested(&[0, 10, 11, 11, 10], &size, 10), Err(0));
+        assert_eq!(nested(&parent, &[4, 3, 1, 1, 1], 10), Err(0));
+        // An empty subtree (a node a failed parse left open), one past its parent's end, a child that names the
+        // wrong one of its ancestors, and a parent after the node.
+        assert_eq!(nested(&parent, &[5, 3, 0, 1, 1], 10), Err(2));
+        assert_eq!(nested(&parent, &[5, 3, 1, 2, 1], 10), Err(3));
+        assert_eq!(nested(&[NONE, 10, 11, 10, 10], &size, 10), Err(3));
+        assert_eq!(nested(&[NONE, 10, 13, 11, 10], &size, 10), Err(2));
+        // A size of -1 (u32::MAX).
+        assert_eq!(nested(&parent, &[5, 3, 1, u32::MAX, 1], 10), Err(3));
+    }
 }

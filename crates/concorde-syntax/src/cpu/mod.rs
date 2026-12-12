@@ -43,7 +43,7 @@ mod classify;
 #[cfg(target_arch = "aarch64")]
 mod classify_neon;
 mod env;
-mod errors;
+pub(crate) mod errors;
 pub use errors::NO_PROGRESS;
 mod exec;
 mod file;

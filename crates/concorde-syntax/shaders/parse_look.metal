@@ -130,7 +130,7 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
             uint c = c0;
             if (c == C_MINUS) { p++; c = cls_at(cls, p, end); }
             if (c >= C_LIT_INT && c <= C_LIT_OTHER) p++;
-            else if (c == C_LT || in_set(sets, SETID_PATHSEG, c)) {
+            else if (c == C_LT || c == C_COLONCOLON || in_set(sets, SETID_PATHSEG, c)) {
                 uint q = path_end(cls, tm, sets, p, end, gf);
                 if (q == p) return false;
                 p = q;

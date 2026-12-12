@@ -49,6 +49,13 @@ starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output i
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
+Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
+and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
+or tokens whose symbol or source text is still to be made), the texts it interns or adds to the source in order, the
+expansion it begins (one context, at the base the plan was made for) and its `format_args` record. `apply_effects`
+applies those in call order and `write_raw` writes the tokens; `expand_builtin` is plan + apply, so the serial path
+and the planned one are the same code. A round plans its builtins on the pool and applies them in node order
+(`driver/calls.rs`, `Expander::builtins_planned`).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parsed like any output.
 
@@ -99,6 +106,13 @@ call, their text and new symbols are added in leaf order as the one-at-a-time pa
 source and symbols come out byte-identical (`tests/defer.rs`); for the std graph 81 ms serial becomes 11-12 ms.
 `ExpandOptions::strip_inert_attrs` (off, not exact) also leaves `#[doc]`, `#[stable]`, `#[unstable]`,
 `#[rustc_const_stable]` and `#[rustc_const_unstable]` out of item-level template text.
+
+A body round's macro calls (`driver/calls.rs`) are planned on the pool in one job, `macro_rules!` calls and builtins
+alike, each for the context base predicted from the calls before it; the serial commit then only begins expansions and
+applies builtin effects in node order and gives each output its place, and the outputs are written afterwards (in
+parallel from 32k tokens on). A call whose base was predicted wrong is expanded in place after the outputs placed
+before it are written, and the calls after it are planned again. The CPU parser's result is read in place by
+`append_parsed` (`ParsedArena::Cpu`, columns borrowed through `arena::Seg`), not copied into vectors first.
 
 `expand_bodies(leaves)` parses bodies (a block unit over the body's tokens, no wrapper) and expands the macro nodes
 in them in rounds, parsing each output with the entry point of its position (`driver/body.rs`: expression, statement

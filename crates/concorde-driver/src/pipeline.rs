@@ -112,14 +112,20 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
     let threads = cfg.threads;
+    // The item nodes by token on a thread of their own beside the flattening (the side job must end before collect:
+    // the two one after the other ended 3-7 ms before it).
     let (front, (pre, items)) = run_with(&opts, t0, |ex| {
-        let s = trace::span("item nodes by token (beside the front)");
-        let items = concorde_check::prep::items_by_tok(ex);
-        drop(s);
-        let _s = trace::span("flatten ahead (beside the front)");
-        let pre = concorde_check::prep::preflat::enabled()
-            .then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads));
-        (pre, items)
+        std::thread::scope(|s| {
+            let items = s.spawn(|| {
+                let _s = trace::span("item nodes by token (beside the front)");
+                concorde_check::prep::items_by_tok(ex)
+            });
+            let s = trace::span("flatten ahead (beside the front)");
+            let pre = concorde_check::prep::preflat::enabled()
+                .then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads));
+            drop(s);
+            (pre, items.join().expect("item nodes thread"))
+        })
     })?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));

@@ -187,7 +187,7 @@ error instead of parsing (principle 6: an error naming the limit).
 
 ### concorde-codegen (GPU back end: opt-in)
 
-Not on the build path (the driver uses `CpuBackend`); tests and examples only. One command buffer per module:
+Not on the build path by default (the driver uses `CpuBackend`; `CONCORDE_CG=gpu` selects it, with the CPU twin as the fallback); tests and examples. One command buffer per module:
 `cg_measure`, a scan, `cg_layout`, `cg_image_patch`, `cg_image_copy`, `cg_emit`, `cg_reloc`, `cg_unwind` (2026-12-12: the
 unwind tables' code offsets, one thread per record, at most 4 or 8 byte stores, 12 steps each in the worst case),
 `cg_sha_pages`. Every loop is bounded by a constant (at most 4, 6, 8, 16, 64) or by the stencil table's largest stencil, except `cg_emit`'s

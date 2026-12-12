@@ -44,7 +44,9 @@ impl Base {
 pub struct Delta {
     pub base: Option<Base>,
     tys: Vec<[u32; 3]>,
-    lists: Vec<(Lk, Vec<u32>)>,
+    /// Per list: how its elements are read, and where they are in `words` (start, length).
+    lists: Vec<(Lk, u32, u32)>,
+    words: Vec<u32>,
     /// Closure stand-in defs of the chunk, in body order.
     pub closures: Vec<u32>,
     /// After each body: how many types and lists the delta held. The import goes body by body (a body's lists that
@@ -52,11 +54,51 @@ pub struct Delta {
     pub body_ends: Vec<(u32, u32)>,
 }
 
+impl Delta {
+    fn list(&self, i: usize) -> (Lk, &[u32]) {
+        let (lk, at, n) = self.lists[i];
+        (lk, &self.words[at as usize..(at + n) as usize])
+    }
+}
+
+/// The memo of an `Export` (worker type or list -> virtual id), kept by each thread across its chunks: dense tables
+/// indexed from the prefix on, whose entries count only with the current export's stamp (nothing is cleared between
+/// chunks). Lookups were hash map lookups, about one per node of every result.
+#[derive(Default)]
+struct Memo {
+    stamp: u32,
+    tys: Vec<(u32, u32)>,
+    lists: Vec<(u32, u32)>,
+    /// Elements of the lists being exported (nested lists push above their parent's).
+    stack: Vec<u32>,
+}
+
+impl Memo {
+    #[inline]
+    fn get(tab: &[(u32, u32)], stamp: u32, i: usize) -> Option<u32> {
+        match tab.get(i) {
+            Some(&(s, v)) if s == stamp => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn put(tab: &mut Vec<(u32, u32)>, stamp: u32, i: usize, v: u32) {
+        if tab.len() <= i {
+            tab.resize((i + 1).max(2 * tab.len()), (0, 0));
+        }
+        tab[i] = (stamp, v);
+    }
+}
+
+thread_local! {
+    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::default();
+}
+
 pub struct Export<'a> {
     tcx: &'a Tcx,
     base: Base,
-    tmap: FxMap<u32, u32>,
-    lmap: FxMap<u32, u32>,
+    memo: Memo,
     pub d: Delta,
     /// Closure stand-in defs (those from this number on) met in the exported types, in order: a body's closures that
     /// its result does not list (it gave up before capture analysis) are numbered right after its listed ones.
@@ -70,16 +112,19 @@ pub struct Export<'a> {
 impl<'a> Export<'a> {
     pub fn new(tcx: &'a Tcx, base: Base) -> Export<'a> {
         let d = Delta { base: Some(base), ..Default::default() };
-        Export {
-            tcx,
-            base,
-            tmap: FxMap::default(),
-            lmap: FxMap::default(),
-            d,
-            closure_min: u32::MAX,
-            seen: vec![],
-            vars: FxMap::default(),
+        let mut memo = MEMO.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        if memo.stamp == u32::MAX {
+            memo = Memo::default();
         }
+        memo.stamp += 1;
+        Export { tcx, base, memo, d, closure_min: u32::MAX, seen: vec![], vars: FxMap::default() }
+    }
+
+    /// The delta; the memo goes back to the thread for its next export.
+    pub fn finish(self) -> Delta {
+        let Export { memo, d, .. } = self;
+        MEMO.with(|m| *m.borrow_mut() = memo);
+        d
     }
 
     /// A type or tagged const of the worker's interner, as a virtual id.
@@ -93,7 +138,8 @@ impl<'a> Export<'a> {
         if t < self.base.n_types {
             return t;
         }
-        if let Some(&v) = self.tmap.get(&t) {
+        let i = (t - self.base.n_types) as usize;
+        if let Some(v) = Memo::get(&self.memo.tys, self.memo.stamp, i) {
             return v;
         }
         let [k, a, b, _] = self.tcx.ent(t);
@@ -121,7 +167,7 @@ impl<'a> Export<'a> {
         }
         let v = self.base.n_types + self.d.tys.len() as u32;
         self.d.tys.push([k, a, b]);
-        self.tmap.insert(t, v);
+        Memo::put(&mut self.memo.tys, self.memo.stamp, i, v);
         v
     }
 
@@ -129,41 +175,61 @@ impl<'a> Export<'a> {
         if l == 0 || l == UNSET || l <= self.base.pool {
             return l;
         }
-        if let Some(&v) = self.lmap.get(&l) {
+        let i = (l - self.base.pool - 1) as usize;
+        if let Some(v) = Memo::get(&self.memo.lists, self.memo.stamp, i) {
             return v;
         }
-        let src = self.tcx.list(l).to_vec();
-        let out = match lk {
-            Lk::Args => src.iter().map(|&e| self.ty(e)).collect(),
+        let tcx: &'a Tcx = self.tcx;
+        let src = tcx.list(l);
+        // The elements go on the stack (lists nested in them push above and pop again), then into the delta.
+        let at = self.memo.stack.len();
+        match lk {
+            Lk::Args => {
+                for &e in src {
+                    let v = self.ty(e);
+                    self.memo.stack.push(v);
+                }
+            }
             Lk::FnPtr => {
-                let mut o = vec![src[0]];
-                o.extend(src[1..].iter().map(|&e| self.ty(e)));
-                o
+                self.memo.stack.push(src[0]);
+                for &e in &src[1..] {
+                    let v = self.ty(e);
+                    self.memo.stack.push(v);
+                }
             }
             Lk::Dyn => {
-                let p = dyn_parts(&src);
-                let mut o = src.clone();
+                let p = dyn_parts(src);
+                self.memo.stack.extend_from_slice(src);
                 for i in p.args.clone() {
-                    o[i] = self.ty(src[i]);
+                    let v = self.ty(src[i]);
+                    self.memo.stack[at + i] = v;
                 }
                 for i in p.binds.clone().step_by(2) {
-                    o[i + 1] = self.ty(src[i + 1]);
+                    let v = self.ty(src[i + 1]);
+                    self.memo.stack[at + i + 1] = v;
                 }
-                o
             }
             Lk::Const => {
-                let mut o = src.clone();
+                self.memo.stack.extend_from_slice(src);
                 match src.first().copied() {
-                    Some(ck::VALUE) if o.len() > 1 => o[1] = self.ty(src[1]),
-                    Some(ck::UNEVAL) if o.len() > 2 => o[2] = self.list(src[2], Lk::Args),
+                    Some(ck::VALUE) if src.len() > 1 => {
+                        let v = self.ty(src[1]);
+                        self.memo.stack[at + 1] = v;
+                    }
+                    Some(ck::UNEVAL) if src.len() > 2 => {
+                        let v = self.list(src[2], Lk::Args);
+                        self.memo.stack[at + 2] = v;
+                    }
                     _ => {}
                 }
-                o
             }
-        };
+        }
         let v = self.base.pool + 1 + self.d.lists.len() as u32;
-        self.d.lists.push((lk, out));
-        self.lmap.insert(l, v);
+        let w0 = self.d.words.len() as u32;
+        self.d.words.extend_from_slice(&self.memo.stack[at..]);
+        self.d.lists.push((lk, w0, (self.memo.stack.len() - at) as u32));
+        self.memo.stack.truncate(at);
+        Memo::put(&mut self.memo.lists, self.memo.stamp, i, v);
         v
     }
 
@@ -184,7 +250,7 @@ impl<'a> Export<'a> {
 }
 
 /// Applies `f` to every type id a typed body holds.
-fn rewrite(tb: &mut TypedBody, f: &mut dyn FnMut(u32) -> u32) {
+fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
         *t = f(*t);
     }
@@ -202,7 +268,7 @@ fn rewrite(tb: &mut TypedBody, f: &mut dyn FnMut(u32) -> u32) {
     }
 }
 
-fn closure(c: &mut ClosT, f: &mut dyn FnMut(u32) -> u32) {
+fn closure(c: &mut ClosT, f: &mut impl FnMut(u32) -> u32) {
     c.ty = f(c.ty);
     c.ret = f(c.ret);
     for p in c.params.iter_mut() {
@@ -262,17 +328,25 @@ pub struct Import<'a> {
     base: Base,
     next_closure: u32,
     closure_base: u32,
+    /// Elements of the lists being imported (nested lists push above their parent's).
+    stack: Vec<u32>,
 }
 
 impl<'a> Import<'a> {
     /// `closure_base`: the first def number renumbered closures get (past every real def).
     pub fn new(dst: &'a mut Tcx, base: Base, closure_base: u32) -> Import<'a> {
-        Import { dst, base, next_closure: closure_base, closure_base }
+        Import { dst, base, next_closure: closure_base, closure_base, stack: vec![] }
     }
 
     /// An import into `dst` that goes on where an earlier one over the same destination stopped (`state`).
     pub fn resume(dst: &'a mut Tcx, state: ImportState) -> Import<'a> {
-        Import { dst, base: state.base, next_closure: state.next_closure, closure_base: state.closure_base }
+        Import {
+            dst,
+            base: state.base,
+            next_closure: state.next_closure,
+            closure_base: state.closure_base,
+            stack: vec![],
+        }
     }
 
     /// Where this import is, to `resume` it.
@@ -363,37 +437,52 @@ impl<'a> Import<'a> {
         if m.lists[i] != UNSET {
             return m.lists[i];
         }
-        let (lk, src) = (d.lists[i].0, &d.lists[i].1);
-        let out: Vec<u32> = match lk {
-            Lk::Args => src.iter().map(|&e| self.ty(d, m, e)).collect(),
+        let (lk, src) = d.list(i);
+        let at = self.stack.len();
+        match lk {
+            Lk::Args => {
+                for &e in src {
+                    let v = self.ty(d, m, e);
+                    self.stack.push(v);
+                }
+            }
             Lk::FnPtr => {
-                let mut o = vec![src[0]];
-                o.extend(src[1..].iter().map(|&e| self.ty(d, m, e)));
-                o
+                self.stack.push(src[0]);
+                for &e in &src[1..] {
+                    let v = self.ty(d, m, e);
+                    self.stack.push(v);
+                }
             }
             Lk::Dyn => {
                 let p = dyn_parts(src);
-                let mut o = src.clone();
+                self.stack.extend_from_slice(src);
                 for j in p.args.clone() {
-                    o[j] = self.ty(d, m, src[j]);
+                    let v = self.ty(d, m, src[j]);
+                    self.stack[at + j] = v;
                 }
                 for j in p.binds.clone().step_by(2) {
-                    o[j + 1] = self.ty(d, m, src[j + 1]);
+                    let v = self.ty(d, m, src[j + 1]);
+                    self.stack[at + j + 1] = v;
                 }
-                o
             }
             Lk::Const => {
-                let mut o = src.clone();
+                self.stack.extend_from_slice(src);
                 match src.first().copied() {
-                    Some(ck::VALUE) if o.len() > 1 => o[1] = self.ty(d, m, src[1]),
-                    Some(ck::UNEVAL) if o.len() > 2 => o[2] = self.list(d, m, src[2]),
+                    Some(ck::VALUE) if src.len() > 1 => {
+                        let v = self.ty(d, m, src[1]);
+                        self.stack[at + 1] = v;
+                    }
+                    Some(ck::UNEVAL) if src.len() > 2 => {
+                        let v = self.list(d, m, src[2]);
+                        self.stack[at + 2] = v;
+                    }
                     _ => {}
                 }
-                o
             }
-        };
+        }
         // A tuple's list may be empty only for `()`, which is in the prefix; `intern_list` maps empty to `EMPTY_LIST`.
-        let r = self.dst.intern_list(&out);
+        let r = self.dst.intern_list(&self.stack[at..]);
+        self.stack.truncate(at);
         m.lists[i] = r;
         r
     }

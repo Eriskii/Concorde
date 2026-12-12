@@ -264,7 +264,7 @@ pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base, pre: Option<&cra
     for tb in typed.iter_mut() {
         ex.body(tb);
     }
-    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.d, body_later: true }
+    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.finish(), body_later: true }
 }
 
 /// A body whose solver panicked even when checked alone.

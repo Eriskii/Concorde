@@ -150,7 +150,8 @@ pub fn merge(
     order: &Order<'_>,
     ro: Vec<crate::merge_data::Spots>,
     flat: Option<&crate::flat::FlatOut>,
-) -> Result<(Vec<Shift>, FxMap<u32, u32>), String> {
+    import_check: Option<crate::worklist::ImportCheck>,
+) -> Result<Merged, String> {
     let span = concorde_cpu::trace::span("merge: places");
     let n_claims = order.claims.len();
     let mut slots: Vec<(u32, u32)> = vec![(u32::MAX, 0); order.n_roots + n_claims];
@@ -229,6 +230,14 @@ pub fn merge(
         }
     }
     let imports = crate::merge_data::imports(&mut out.imports, &base, shards);
+    // The imports are final: whether the system has them is asked now, beside the rest of the merge.
+    let missing = import_check.map(|f| {
+        let names = out.imports.clone();
+        std::thread::spawn(move || {
+            let _span = concorde_cpu::trace::span("lower: imports the system lacks");
+            f(&names)
+        })
+    });
     // The ops are copied on one thread per shard while this one lays out the data; then each copy thread points its
     // functions' data addresses at the merged data.
     let span = concorde_cpu::trace::span("merge: data and ops");
@@ -248,17 +257,18 @@ pub fn merge(
         .collect();
     let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
     let (data, relocs) = (&mut out.data, &mut out.relocs);
-    let (statics, misses) = std::thread::scope(|sc| {
+    let (statics, misses, ext_calls) = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..shards.len())
             .map(|s| {
                 let (funcs, pl, sf, im) = (&shards[s].funcs[..], &place[s], &shifts[s], &imports[s]);
                 let (src, ffo, maps, base) = (&srcs[s].0, srcs[s].1, &maps, &base);
                 sc.spawn(move || {
-                    let addrs = copy_ops(cols, base, funcs, pl, sf, im, src, ffo);
-                    match maps.wait() {
+                    let (addrs, exts) = copy_ops(cols, base, funcs, pl, sf, im, src, ffo);
+                    let misses = match maps.wait() {
                         Some(maps) => point_data(cols, base, &maps[s], &addrs),
                         None => 0,
-                    }
+                    };
+                    (misses, exts)
                 })
             })
             .collect();
@@ -272,8 +282,18 @@ pub fn merge(
             Err(e) => (None, Err(e)),
         };
         let _ = maps.set(laid);
-        let misses: usize = hs.into_iter().map(|h| h.join().unwrap_or(1)).sum();
-        (statics, misses)
+        let (mut misses, mut exts) = (0, vec![]);
+        for h in hs {
+            match h.join() {
+                Ok((n, e)) => {
+                    misses += n;
+                    exts.extend(e);
+                }
+                Err(_) => misses += 1,
+            }
+        }
+        exts.sort_unstable();
+        (statics, misses, exts)
     });
     drop(span);
     let statics = statics?;
@@ -284,7 +304,16 @@ pub fn merge(
     out.n_funcs = n_funcs;
     out.n_blocks = b as usize;
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
-    Ok((shifts, statics))
+    Ok(Merged { shifts, statics, missing, ext_calls })
+}
+
+/// What `merge` gives back: where each shard's functions went, the merged data offset of each static the shards gave
+/// room to, the import check under way (`Opts::import_check`) and the positions of the `CallExt` ops, in order.
+pub struct Merged {
+    pub shifts: Vec<Shift>,
+    pub statics: FxMap<u32, u32>,
+    pub missing: Option<std::thread::JoinHandle<Vec<bool>>>,
+    pub ext_calls: Vec<u32>,
 }
 
 /// The merged module's columns, written by several threads at once at disjoint places.
@@ -305,7 +334,7 @@ unsafe impl Sync for Cols {}
 type Src<'s> = [(&'s [Op], &'s [u32]); 2];
 
 /// Copies and rewrites one shard's lowered functions' ops, function and block starts to their places (`pl`), but for
-/// the data addresses; returns where its `GlobalAddr` ops went, for `point_data`.
+/// the data addresses; returns where its `GlobalAddr` ops went, for `point_data`, and where its `CallExt` ops went.
 #[allow(clippy::too_many_arguments)]
 fn copy_ops(
     cols: Cols,
@@ -316,8 +345,8 @@ fn copy_ops(
     imports: &[u32],
     src: &Src<'_>,
     ffo: &[u32],
-) -> Vec<u32> {
-    let mut addrs = vec![];
+) -> (Vec<u32>, Vec<u32>) {
+    let (mut addrs, mut exts) = (vec![], vec![]);
     // Each lowered function by its blocks, for references to a block outside the function being copied.
     let mut by_block: Vec<(bool, u32, u32)> =
         funcs.iter().enumerate().map(|(r, f)| (f.flat, f.blocks.0, r as u32)).collect();
@@ -353,7 +382,10 @@ fn copy_ops(
                 OP_JMPNZ | OP_JMPZ => op.b = block(op.b),
                 OP_JMP_EQ..=OP_JMP_SLE => op.d = block(op.d),
                 OP_GLOBALADDR => addrs.push(new_op + k as u32),
-                OP_CALLEXT => op.a = imports[op.a as usize],
+                OP_CALLEXT => {
+                    op.a = imports[op.a as usize];
+                    exts.push(new_op + k as u32);
+                }
                 _ => {}
             }
             // SAFETY: see `Cols`.
@@ -366,7 +398,7 @@ fn copy_ops(
         // SAFETY: see `Cols`.
         unsafe { *cols.funcs.add(mf as usize) = shift(ffo[rec.fid as usize]) };
     }
-    addrs
+    (addrs, exts)
 }
 
 /// Points the shard's `GlobalAddr` ops (at `addrs` in the merged ops) at the merged rodata or data; returns how many

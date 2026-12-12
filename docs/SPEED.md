@@ -305,6 +305,39 @@ What is left in lowering (one traced run, 31.6 ms): 1.3 ms before the shards sta
 at once on 6 P and 12 E cores), 0.2 ms keys, 0.5 order, 2.0 merge write, 0.4 replay, 0.7-1.4 the entry wrapper
 (`build_entry`, on the merged module; its cost was there before).
 
+### Code generation, measured (2026-12-12, load 6-9)
+
+Std hello's module: 2,392,315 ops, 23.2 MB of text, a 24.0 MB executable. At main (4c454e2) the stage was 14.7 ms
+(median of 21): the import check 1.5 ms (dlsym of 279 imports, then a serial scan of all ops for calls of the 30
+missing ones), 2 ms unlinking the previous output (`remove_file` of 24 MB), then the CPU twin: image template 0.9,
+measure + scan 1.7-2.5, layout + copy 0.4-1.0, emit (with relocations and unwind offsets) 2.5-3.5, page hashes
+0.6-1.2, `write` 2.2-2.5 (`CONCORDE_CG_TIME=1` prints these).
+
+The GPU back end on the same module (`CONCORDE_CG=gpu`; its libraries are then built at boot; the world now gives its
+Metal context back, `World::into_parts`): worst case 25.3 ms by construction (under the 50 ms limit), 2.2-2.7 ms of
+GPU time, byte-identical to the twin. Warm, the whole call is 8.6 ms (template 0.8, file 0.5, buffers 0.3, encode 1.4,
+GPU wall 3.7-4.0, touching the written pages 1.5); the first command buffer of a process that binds the module's
+buffers waits about 16 ms more, with no GPU time: the merged module's buffers are 512 MB of ops, 32 MB of block
+starts and 4 MB of function starts in capacity, and binding them makes them resident (measured: a no-op dispatch that
+only binds them costs those 16 ms, after which the compile's GPU wall is 3.7 ms). So the GPU path does not beat the
+twin after the merge, and it stays off by default.
+
+Overlapping code generation with lowering: lowering keeps all 16 threads busy to its end, so emitting functions on the
+CPU while it runs moves the same CPU work onto the same cores (measure and emit are about 60-70 ms of CPU). The GPU is
+idle then, but its share of the whole back end is 2.2 ms; emitting functions before they are placed needs a
+position-independent `cg_emit` (calls and `adrp`s left as records to patch), batch buffers small enough to bind
+cheaply (the shards' modules are 128 MB of capacity each), and still a copy, patch, hash and write after the merge
+(about 4-5 ms). The most it could save is about 2.5 ms, for new kernels and their twin; not built.
+
+Built instead (the same bytes): the image template on a thread of its own beside the measure pass; the import check
+asked as soon as the merge has the imports (`Opts::import_check`, on a thread of its own), and the merge's list of
+`CallExt` ops instead of a scan of all ops; the previous output renamed away and unlinked in the background. Codegen
+14.7 -> 10.3 ms, total 255.6 -> 247.1 ms (interleaved, medians of 21, load 6-7). What is left: measure + scan (could be
+folded into the merge's copy, which reads every op: about 1.5 ms), emit 2.3, hashes 0.6, and the write, 2.3 ms for
+24 MB through the page cache (parallel `pwrite`s and a mapped file were not faster: the mapping's page faults cost
+7.5 ms). Writing only what `main` can reach would shrink the file about 20 times, but that is the user's call
+("compile everything").
+
 ## The plan: under 51 ms
 
 ### The floor of the current design

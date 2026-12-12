@@ -37,6 +37,28 @@ struct LayoutParams {
     got_size: u32, // __DATA_CONST bytes (whole pages)
 }
 
+/// The back end's libraries (three small ones; concorde-gpu's scan is registered by `Backend::new`), for a context to
+/// build early (the driver's boot).
+pub fn specs() -> Vec<LibrarySpec<'static>> {
+    vec![
+        LibrarySpec {
+            label: "concorde-codegen/measure",
+            sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_measure", MEASURE)],
+            kernels: &["cg_measure"],
+        },
+        LibrarySpec {
+            label: "concorde-codegen/emit",
+            sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_emit", EMIT)],
+            kernels: &["cg_emit"],
+        },
+        LibrarySpec {
+            label: "concorde-codegen/link",
+            sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
+            kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"],
+        },
+    ]
+}
+
 pub struct Backend {
     stencils: GpuBuffer<u8>,
     /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
@@ -90,23 +112,7 @@ impl Backend {
         if let Some(salt) = salt {
             ctx.set_source_salt(Some(salt.to_string()));
         }
-        ctx.declare_libraries(&[
-            LibrarySpec {
-                label: "concorde-codegen/measure",
-                sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_measure", MEASURE)],
-                kernels: &["cg_measure"],
-            },
-            LibrarySpec {
-                label: "concorde-codegen/emit",
-                sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_emit", EMIT)],
-                kernels: &["cg_emit"],
-            },
-            LibrarySpec {
-                label: "concorde-codegen/link",
-                sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
-                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"],
-            },
-        ])?;
+        ctx.declare_libraries(&specs())?;
         concorde_gpu::scan::register(ctx)?;
         let mut all: Vec<&str> = MY_KERNELS.to_vec();
         all.extend(["scan_u32_blocks", "scan_u32_add_offsets"]);

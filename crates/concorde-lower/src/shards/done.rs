@@ -196,7 +196,9 @@ pub(super) fn merged(
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
     let flat_out = flat_done.as_ref().map(|d| &d.0);
-    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = merge::merge(m, base, &apps, &order, ro, flat_out)?;
+    let merged = merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check)?;
+    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
+    st.missing_imports = merged.missing.map(|h| (h, merged.ext_calls, m.n_ops));
     drop(span);
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
     // What `main` reaches.

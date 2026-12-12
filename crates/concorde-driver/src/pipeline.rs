@@ -56,7 +56,7 @@ fn wave_sizes() -> (usize, usize) {
 }
 
 /// The front's world, handed to the thread that frees it.
-struct SendWorld(concorde_front::World);
+struct SendWorld(concorde_front::WorldRest);
 // SAFETY: only the freeing thread touches the world after the hand-over: the build thread keeps no reference to it or
 // to its Metal context (the dump that borrowed it is forgotten first, the module's buffers hold Metal's own atomic
 // reference counts, not the context's `Rc`s, and no batch of the context is in flight), and Metal objects may be
@@ -64,9 +64,9 @@ struct SendWorld(concorde_front::World);
 unsafe impl Send for SendWorld {}
 
 impl SendWorld {
-    /// Frees all of the world but its Metal context, which is forgotten (the process ends soon).
+    /// Frees the world but its Metal context.
     fn free(self) {
-        std::mem::forget(self.0.into_ctx());
+        drop(self.0);
     }
 }
 
@@ -504,9 +504,16 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
-    let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going, shards, threads: cfg.threads };
+    let lo = concorde_lower::Opts {
+        roots,
+        keep_going: cfg.keep_going,
+        shards,
+        threads: cfg.threads,
+        import_check: Some(crate::codegen::missing_of),
+    };
     let span = trace::span("lower");
-    let (m, ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    let missing = ls.missing_imports.take();
     drop(span);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if shards > 1 {
@@ -540,7 +547,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // a thread of its own while codegen runs, all but the Metal context, so that the kernel's teardown at exit has
     // about 1 GB less to walk (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves it to the exit.
     std::mem::forget(dump);
-    let world = (std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")).then_some(SendWorld(world));
+    // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
+    let (mut gpu, rest) = world.into_parts();
+    let world = if std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0") {
+        Some(SendWorld(rest))
+    } else {
+        std::mem::forget(rest);
+        None
+    };
     // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
     // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
     // `CONCORDE_TRIM=0` leaves them.
@@ -577,11 +591,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             let _s = trace::span("scoreboard: lowering's stubs");
             Score::of_lowering(&ls, root_const)
         });
-        let mut cg = || {
-            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
+        let cg = || {
+            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing)?;
             let t_imports = ms(t);
             let mut runs = vec![];
-            rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+            rejected.extend(crate::codegen::compile(
+                &mut m,
+                &cfg.out,
+                &ls,
+                paths,
+                cfg.keep_going,
+                &mut runs,
+                &mut gpu,
+            )?);
             Ok::<_, String>((rejected, t_imports, runs))
         };
         (cg(), h.join().expect("scoreboard thread"))
@@ -597,7 +619,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     }
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
-    std::mem::forget((m, p.facts, p.sworld));
+    std::mem::forget((m, p.facts, p.sworld, gpu));
     Ok(())
 }
 

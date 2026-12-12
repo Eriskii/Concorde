@@ -33,7 +33,13 @@ pub struct Opts {
     pub shards: usize,
     /// Threads that run the shards.
     pub threads: usize,
+    /// Which imports the system lacks (the code generator's question), asked on a thread of its own as soon as the
+    /// merged module's imports are known (`Stats::missing_imports`).
+    pub import_check: Option<ImportCheck>,
 }
+
+/// Which of the named imports the system lacks (`Opts::import_check`).
+pub type ImportCheck = fn(&[String]) -> Vec<bool>;
 
 /// What a lowered function is, for the counts.
 pub mod class {
@@ -93,6 +99,9 @@ impl What {
 
 #[derive(Default)]
 pub struct Stats {
+    /// `Opts::import_check` of the merged module's imports, under way (sharded lowering), with the merged module's
+    /// `CallExt` ops (positions, in order) and its op count then.
+    pub missing_imports: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
     pub stages: Vec<(&'static str, f64)>,
     pub bodies: usize,
     /// Function id -> what it is (named on demand for diagnostics, `Stats::name`), and whether it comes from the user

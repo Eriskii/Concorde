@@ -5,8 +5,8 @@
 // chk_drain_lanes: the drain, one lane per thread. A lane is one body's equality pairs of one chunk, in the CPU's
 // order; inference variables never cross bodies, so lanes of one chunk bind disjoint variables of the chunk's table
 // and no lane reads another's. Every loop step (pairs popped, variable chain links, const chain links, occurs-check
-// pops, dyn auto-trait comparisons) takes one unit of the lane's fuel: LANE_FUEL at most, the first LANE_FREE its own,
-// the rest prepaid from the command buffer's pool. Running out, a full buffer or an out-of-range read sets a status
+// pops, dyn auto-trait comparisons) takes one unit of the lane's fuel: `lim.x` at most, the first `lim.y` its own, the
+// rest prepaid from the command buffer's pool (resident_metal::Limits). Running out, a full buffer or an out-of-range read sets a status
 // bit and stops the lane; its body is then drained on the CPU.
 
 #define L_FUEL 1u
@@ -328,6 +328,7 @@ kernel void chk_drain_lanes(device const uint4* eb [[buffer(0)]],
                             device const LaneD* lanes [[buffer(10)]],
                             device uint* out [[buffer(11)]],
                             constant uint& n_lanes [[buffer(12)]],
+                            constant uint2& lim [[buffer(13)]],
                             device atomic_uint* pool [[buffer(30)]],
                             uint tid [[thread_position_in_grid]]) {
     if (tid >= n_lanes) return;
@@ -353,7 +354,7 @@ kernel void chk_drain_lanes(device const uint4* eb [[buffer(0)]],
     d.occ = occ + ln.occ_off;
     d.def = defer + 2u * ln.def_off;
     d.ndef = 0u;
-    d.f = fuel_begin(pool, LANE_FUEL, LANE_FREE);
+    d.f = fuel_begin(pool, lim.x, lim.y);
     d.status = ln.n > ln.cap ? L_STACK : 0u;
     d.fuel = 0u;
     d.steps = 0u;

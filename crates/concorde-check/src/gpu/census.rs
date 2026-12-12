@@ -97,11 +97,12 @@ pub(crate) fn flush_gpu(ents: &[[u32; 4]], pool: &[u32]) {
         for (k, lane) in d.lanes.iter().enumerate() {
             let (mut stack, mut occ, mut defer) = (lane.clone(), vec![], vec![]);
             let mut l = resident::Lane { stack: &mut stack, occ: &mut occ, defer: &mut defer };
-            let t = resident::drain_lane(&tys, &mut iv, &mut l, resident_metal::lane_caps(lane.len()));
+            let lim = resident_metal::Limits::from_env();
+            let t = resident::drain_lane(&tys, &mut iv, &mut l, lim.caps(lane.len()));
             let g = &r.lanes[k];
             lanes += 1;
             all &= g.out.status == 0 && t.status == 0;
-            if g.out.status == resident::st::FUEL && t.fuel > resident_metal::LANE_FREE {
+            if g.out.status == resident::st::FUEL && t.fuel > lim.free {
                 // It prepaid from a pool another lane emptied: drained on the CPU instead.
                 stops += 1;
                 continue;
@@ -648,7 +649,7 @@ pub fn report() -> String {
                 t.gpu_ms,
                 t.gpu_batches,
                 t.gpu_max_ms,
-                resident_metal::worst_case_ms(),
+                resident_metal::Limits::from_env().worst_case_ms(),
                 t.gpu_errors
             )
         } else {

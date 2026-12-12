@@ -708,6 +708,16 @@ from (pairs, chain links, const links, occurs pops).
   for every pair, which path compression in `shallow` would remove, on the CPU too, at the price of variable tables
   that are equivalent but no longer equal to `Infer::drain`'s), and lanes sorted by size so a SIMD group's lanes take
   similar time.
+- *Measured with all three* (`ECHK_DRAIN_GPU_FAST=1`, `resident_metal::Limits::FAST`: 1,024 steps per lane, 64 free,
+  up to 65,536 lanes in one dispatch sorted longest first; 10.9 ms by construction): the whole build's first drain in
+  6.0 ms, the second 3.7, the fifth 3.1, in one dispatch each; 0 lanes differ from the twin, and 44-148 lanes (0.1-0.3%)
+  leave for the CPU. **This is the decisive number for the design.** A chunk's check is a chain of about 3 drains per
+  round over up to 29 rounds: some 90 dependent drains, each 3-6 ms on the GPU, where the whole CPU check takes about
+  31 ms of wall. A GPU step of this branchy code costs about 0.5-3 us against about 16 ns on a CPU core, so the round
+  structure cannot be carried over drain for drain. A resident check that wins needs a drain of about 0.1 ms (a
+  parallel unification over all pairs in a few passes, binding by smallest id with path compression, so typed results
+  equal but variable tables only equivalent; long chains gone) and fewer dependent steps per chunk, before any of the
+  other pieces (items, calls, methods, solver) are worth moving.
 
 **The lockstep path is not equal to the CPU path any more.** `tests/gpu_twin.rs` fails on main (e44ddbd) as on this
 branch: 90 of core's 4,963 selected bodies differ between the hybrid twin and `exec::run` (the item rules lag "Rules

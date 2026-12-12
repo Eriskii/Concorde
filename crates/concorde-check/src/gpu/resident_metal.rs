@@ -41,17 +41,56 @@ pub const LANE_STEP_NS: f64 = 1500.0;
 /// How much slower than `safety::STEPS_PER_US` a full buffer of this kernel completes steps (see above).
 pub const THROUGHPUT_DERATE: f64 = 8.0;
 
-/// The worst case of one command buffer of `chk_drain_lanes` (every lane out of fuel), in milliseconds.
-pub fn worst_case_ms() -> f64 {
-    let latency = LANE_FUEL as f64 * LANE_STEP_NS / 1e6;
-    let steps = (MAX_LANES as u64 * LANE_FREE as u64 + POOL as u64).min(MAX_LANES as u64 * LANE_FUEL as u64);
-    let throughput = steps as f64 * THROUGHPUT_DERATE / safety::STEPS_PER_US / 1e3;
-    latency.max(throughput)
+/// The limits of a run of `chk_drain_lanes`: a lane's fuel and free steps, lanes per command buffer, and whether lanes
+/// are given to threads longest first (a SIMD group then holds lanes of similar length).
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub fuel: u32,
+    pub free: u32,
+    pub max_lanes: usize,
+    pub sort: bool,
 }
 
-/// The caps the twin must use to match a lane of `n` pairs on the GPU.
+impl Limits {
+    pub const DEFAULT: Limits = Limits { fuel: LANE_FUEL, free: LANE_FREE, max_lanes: MAX_LANES, sort: false };
+    /// A whole round of drains in one dispatch (`ECHK_DRAIN_GPU_FAST=1`): a low cap (the few longer lanes drain on
+    /// the CPU), few free steps, many lanes per buffer, sorted.
+    pub const FAST: Limits = Limits { fuel: 1 << 10, free: 64, max_lanes: 1 << 16, sort: true };
+
+    pub fn from_env() -> Limits {
+        static L: OnceLock<Limits> = OnceLock::new();
+        *L.get_or_init(|| {
+            if std::env::var_os("ECHK_DRAIN_GPU_FAST").is_some_and(|v| v == "1") {
+                Limits::FAST
+            } else {
+                Limits::DEFAULT
+            }
+        })
+    }
+
+    /// The worst case of one command buffer (every lane out of fuel), in milliseconds.
+    pub fn worst_case_ms(&self) -> f64 {
+        let (n, free, fuel) = (self.max_lanes as u64, self.free as u64, self.fuel as u64);
+        let latency = fuel as f64 * LANE_STEP_NS / 1e6;
+        let steps = (n * free + POOL as u64).min(n * fuel);
+        let throughput = steps as f64 * THROUGHPUT_DERATE / safety::STEPS_PER_US / 1e3;
+        latency.max(throughput)
+    }
+
+    /// The caps the twin must use to match a lane of `n` pairs on the GPU.
+    pub fn caps(&self, n: usize) -> Caps {
+        Caps { fuel: self.fuel, stack: n as u32 + LANE_GROW, occurs: LANE_OCC, defer: LANE_DEFER }
+    }
+}
+
+/// `Limits::DEFAULT.worst_case_ms()`.
+pub fn worst_case_ms() -> f64 {
+    Limits::DEFAULT.worst_case_ms()
+}
+
+/// The caps the twin must use to match a lane of `n` pairs on the GPU (default limits).
 pub fn lane_caps(n: usize) -> Caps {
-    Caps { fuel: LANE_FUEL, stack: n as u32 + LANE_GROW, occurs: LANE_OCC, defer: LANE_DEFER }
+    Limits::DEFAULT.caps(n)
 }
 
 /// Mirrors `struct LaneD` in `check_resident.metal`.
@@ -94,8 +133,6 @@ pub fn header() -> String {
     h.push_str(safety::FUEL_MSL);
     let mut d = |name: &str, v: u32| h.push_str(&format!("#define {name} {v}u\n"));
     d("CK_INFER", ck::INFER);
-    d("LANE_FUEL", LANE_FUEL);
-    d("LANE_FREE", LANE_FREE);
     d("LANE_OCC", LANE_OCC);
     d("LANE_DEFER", LANE_DEFER);
     d("LANE_OUT", LANE_OUT as u32);
@@ -112,6 +149,7 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
 }
 
 pub struct DrainGpu {
+    pub limits: Limits,
     ctx: MetalContext,
     eb: GpuBuffer<[u32; 4]>,
     pb: GpuBuffer<u32>,
@@ -137,10 +175,16 @@ fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Resul
 
 impl DrainGpu {
     pub fn new() -> Result<DrainGpu, String> {
-        assert!(worst_case_ms() < safety::TARGET_MS, "chk_drain_lanes: worst case {:.1} ms", worst_case_ms());
+        DrainGpu::with_limits(Limits::DEFAULT)
+    }
+
+    pub fn with_limits(limits: Limits) -> Result<DrainGpu, String> {
+        let w = limits.worst_case_ms();
+        assert!(w < safety::TARGET_MS, "chk_drain_lanes: worst case {w:.1} ms");
         let mut ctx = MetalContext::empty()?;
         ctx.add_libraries(&specs())?;
         Ok(DrainGpu {
+            limits,
             eb: ctx.alloc_buffer(1)?,
             pb: ctx.alloc_buffer(1)?,
             ed: ctx.alloc_buffer(1)?,
@@ -175,12 +219,13 @@ impl DrainGpu {
         while i < drains.len() {
             let mut j = i;
             let mut nl = 0;
-            while j < drains.len() && (j == i || nl + drains[j].lanes.len() <= MAX_LANES) {
+            let max = self.limits.max_lanes;
+            while j < drains.len() && (j == i || nl + drains[j].lanes.len() <= max) {
                 nl += drains[j].lanes.len();
                 j += 1;
             }
-            if nl > MAX_LANES {
-                return Err(format!("chk_drain_lanes: a drain of {nl} lanes (at most {MAX_LANES})"));
+            if nl > max {
+                return Err(format!("chk_drain_lanes: a drain of {nl} lanes (at most {max})"));
             }
             let (r, t) = self.batch(&drains[i..j])?;
             res.extend(r);
@@ -203,35 +248,46 @@ impl DrainGpu {
         grow(ctx, &mut self.chunks, drains.len().max(1))?;
         grow(ctx, &mut self.lanes, n_lanes.max(1))?;
         grow(ctx, &mut self.out, n_lanes.max(1) * LANE_OUT)?;
-        let (mut var_off, mut stack_off, mut lane) = (0usize, 0usize, 0usize);
+        // Threads in order of `order` (drain, lane): longest lanes first when sorting.
+        let mut order: Vec<(usize, usize)> =
+            drains.iter().enumerate().flat_map(|(c, d)| (0..d.lanes.len()).map(move |l| (c, l))).collect();
+        if self.limits.sort {
+            order.sort_by_key(|&(c, l)| std::cmp::Reverse(drains[c].lanes[l].len()));
+        }
+        let mut first: Vec<usize> = Vec::with_capacity(drains.len());
+        let mut acc = 0;
+        for d in drains {
+            first.push(acc);
+            acc += d.lanes.len();
+        }
+        let mut thread_of = vec![0usize; n_lanes];
+        let mut var_off = 0usize;
         {
-            let (iv, st, ch, ln) = (
-                self.ivar.as_mut_slice(),
-                self.stack.as_mut_slice(),
-                self.chunks.as_mut_slice(),
-                self.lanes.as_mut_slice(),
-            );
+            let (iv, ch) = (self.ivar.as_mut_slice(), self.chunks.as_mut_slice());
             for (c, d) in drains.iter().enumerate() {
                 iv[var_off..var_off + d.ivar.len()].copy_from_slice(&d.ivar);
                 ch[c] = ChunkD { var_off: var_off as u32, n_vars: d.ivar.len() as u32, ..Default::default() };
-                for l in &d.lanes {
-                    for (k, &(a, b)) in l.iter().enumerate() {
-                        st[2 * (stack_off + k)] = a;
-                        st[2 * (stack_off + k) + 1] = b;
-                    }
-                    ln[lane] = LaneD {
-                        chunk: c as u32,
-                        stack_off: stack_off as u32,
-                        n: l.len() as u32,
-                        cap: l.len() as u32 + LANE_GROW,
-                        occ_off: (lane * LANE_OCC as usize) as u32,
-                        def_off: (lane * LANE_DEFER as usize) as u32,
-                        ..Default::default()
-                    };
-                    stack_off += l.len() + LANE_GROW as usize;
-                    lane += 1;
-                }
                 var_off += d.ivar.len();
+            }
+            let (st, ln) = (self.stack.as_mut_slice(), self.lanes.as_mut_slice());
+            let mut stack_off = 0usize;
+            for (lane, &(c, li)) in order.iter().enumerate() {
+                let l = &drains[c].lanes[li];
+                thread_of[first[c] + li] = lane;
+                for (k, &(a, b)) in l.iter().enumerate() {
+                    st[2 * (stack_off + k)] = a;
+                    st[2 * (stack_off + k) + 1] = b;
+                }
+                ln[lane] = LaneD {
+                    chunk: c as u32,
+                    stack_off: stack_off as u32,
+                    n: l.len() as u32,
+                    cap: l.len() as u32 + LANE_GROW,
+                    occ_off: (lane * LANE_OCC as usize) as u32,
+                    def_off: (lane * LANE_DEFER as usize) as u32,
+                    ..Default::default()
+                };
+                stack_off += l.len() + LANE_GROW as usize;
             }
         }
         self.pool.as_mut_slice()[0] = POOL;
@@ -251,15 +307,17 @@ impl DrainGpu {
         b.set_buffer(10, &self.lanes);
         b.set_buffer(11, &self.out);
         b.set_bytes(12, &nl);
+        b.set_bytes(13, &[self.limits.fuel, self.limits.free]);
         b.set_buffer(30, &self.pool);
         b.dispatch_threads(n_lanes, 64);
         let ms = b.commit_and_wait()?;
         let (iv, out, def) = (self.ivar.as_slice(), self.out.as_slice(), self.defer.as_slice());
         let mut res = Vec::with_capacity(drains.len());
-        let (mut var_off, mut lane) = (0usize, 0usize);
-        for d in drains {
+        let mut var_off = 0usize;
+        for (c, d) in drains.iter().enumerate() {
             let mut r = DrainRes { ivar: iv[var_off..var_off + d.ivar.len()].to_vec(), lanes: vec![] };
-            for _ in &d.lanes {
+            for li in 0..d.lanes.len() {
+                let lane = thread_of[first[c] + li];
                 let o = &out[lane * LANE_OUT..(lane + 1) * LANE_OUT];
                 let lo = LaneOut {
                     status: o[0],
@@ -274,7 +332,6 @@ impl DrainGpu {
                 let nd = (o[7] as usize).min(LANE_DEFER as usize);
                 let defer = (0..nd).map(|k| (def[base + 2 * k], def[base + 2 * k + 1])).collect();
                 r.lanes.push(LaneRes { out: lo, defer });
-                lane += 1;
             }
             var_off += d.ivar.len();
             res.push(r);
@@ -296,7 +353,7 @@ pub fn verify_drains(ents: Vec<[u32; 4]>, pool: Vec<u32>, drains: Vec<DrainIn>) 
             .spawn(move || {
                 let mut gpu: Option<Result<DrainGpu, String>> = None;
                 for (ents, pool, drains, reply) in rx {
-                    let g = gpu.get_or_insert_with(DrainGpu::new);
+                    let g = gpu.get_or_insert_with(|| DrainGpu::with_limits(Limits::from_env()));
                     let r = match g {
                         Ok(g) => g.set_types(&ents, &pool).and_then(|_| g.run(&drains)),
                         Err(e) => Err(e.clone()),

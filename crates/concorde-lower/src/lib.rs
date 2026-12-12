@@ -24,6 +24,7 @@ pub mod expr;
 pub mod expr_cast;
 pub mod expr_ctl;
 pub mod expr_ops;
+pub mod flat;
 pub mod fmt;
 pub mod fx;
 pub mod inst;

@@ -159,6 +159,8 @@ struct Out {
     ms: f64,
     /// What of the shard's context is dead once it finished and big enough to free (`Grave`).
     grave: Grave,
+    /// `CONCORDE_FLAT=check`: what the comparison found.
+    flat_check: Option<crate::flat::CheckStats>,
 }
 
 /// The large owned parts of a finished shard's context, freed on a thread of their own after the merge
@@ -298,6 +300,10 @@ impl<'a> Shard<'a> {
             statics_done: cx.static_list.len(),
             phase_a: false,
             stencils: StencilCheck::new(),
+            flat: match crate::flat::Mode::from_env() {
+                crate::flat::Mode::Off => None,
+                mode => Some(Box::new(crate::flat::Shard::new(mode))),
+            },
         };
         let mut st = Stats::default();
         for &d in &j.roots {
@@ -408,8 +414,10 @@ impl<'a> Shard<'a> {
 
     /// The shard's module and what the merge and the replay need: its functions in the order it lowered them (then
     /// those it only declared), with their canonical keys.
-    fn finish(mut self) -> Out {
+    fn finish(mut self) -> R<Out> {
         let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
+        let flat_out = self.finish_flat()?;
+        let flat_check = self.dr.flat.as_ref().filter(|f| f.mode == crate::flat::Mode::Check).map(|f| f.check.clone());
         let (base, mut st) = (self.base, std::mem::take(&mut self.st));
         let list: Vec<(u32, u32, u32)> = self.cx.static_list[self.base_statics..].to_vec();
         let mut statics = vec![];
@@ -446,12 +454,19 @@ impl<'a> Shard<'a> {
         let mut funcs = Vec::with_capacity(m.n_funcs - base.funcs + 1);
         for sp in &st.spans {
             let key = free_keys.remove(&sp.fid).flatten();
-            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key, ext: false });
+            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key, ext: false, flat: sp.flat });
         }
         let end = (m.n_ops as u32, m.n_blocks as u32);
         for (f, _) in lowered.iter().enumerate().skip(base.funcs).filter(|(_, l)| !**l) {
             let f = f as u32;
-            funcs.push(FnRec { fid: f, ops: (end.0, end.0), blocks: (end.1, end.1), key: None, ext: true });
+            funcs.push(FnRec {
+                fid: f,
+                ops: (end.0, end.0),
+                blocks: (end.1, end.1),
+                key: None,
+                ext: true,
+                flat: false,
+            });
         }
         if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
             for (r, (ms, n, sms, sname)) in self.trace.iter().enumerate() {
@@ -476,7 +491,25 @@ impl<'a> Shard<'a> {
             Grave { tcx: std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare), ceval: std::mem::take(&mut cx.ceval) };
         // The process ends soon: freeing the rest of the shard's caches would only cost time.
         std::mem::forget(cx);
-        Out { app: Appendix { m, statics, funcs }, st, names, refs, inits, ext_roots, free_ext, ms, grave }
+        let app = Appendix { m, statics, funcs, flat: flat_out };
+        Ok(Out { app, st, names, refs, inits, ext_roots, free_ext, ms, grave, flat_check })
+    }
+
+    /// Emits the shard's flat functions (`flat`) and points their records at the output.
+    fn finish_flat(&mut self) -> R<crate::flat::FlatOut> {
+        let Some(fl) = self.dr.flat.as_mut().filter(|f| f.mode.emits()) else { return Ok(Default::default()) };
+        let _span = trace::span_with(|| format!("lower: shard {} flat emission", self.index));
+        let (recs, out, bound) = fl.finish()?;
+        for sp in self.st.spans.iter_mut().filter(|sp| sp.flat) {
+            let (fid, ops, blocks) = recs[sp.ops.0 as usize];
+            if fid != sp.fid {
+                return Err("flat lowering: the batch and the shard's records disagree".into());
+            }
+            (sp.ops, sp.blocks) = (ops, blocks);
+            self.m.func_first_op.as_mut_slice()[fid as usize] = ops.0;
+        }
+        self.m.bound_words += bound;
+        Ok(out)
     }
 }
 
@@ -762,6 +795,7 @@ pub(crate) fn rounds<'a>(
     let mut ext_roots: Vec<FxMap<u32, u32>> = vec![];
     let mut free_ext: Vec<FxMap<u32, u32>> = vec![];
     let mut t_rounds = 0.0;
+    let mut flat_checks = vec![];
     std::thread::scope(|s| {
         // The merge writes `m`'s ops and blocks past the base after the rounds; their pages (fresh memory) are faulted in
         // meanwhile, on a thread of its own, up to what the shards hold so far (the merge keeps at most that).
@@ -818,7 +852,8 @@ pub(crate) fn rounds<'a>(
                             Task::Finish => {
                                 let r = match slot.take() {
                                     Some(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.0.finish()))
-                                        .map_err(|_| "lowering shard panicked".to_string()),
+                                        .map_err(|_| "lowering shard panicked".to_string())
+                                        .and_then(|r| r),
                                     None => Err("lowering shard was not started".into()),
                                 };
                                 drop(slot);
@@ -918,11 +953,15 @@ pub(crate) fn rounds<'a>(
             apps.push(o.app);
             graves.push(o.grave);
             rest.push((o.st, o.names, o.refs, o.inits, o.ms));
+            flat_checks.extend(o.flat_check);
         }
         drop(span);
     });
     if let Some(e) = err {
         return Err(e);
+    }
+    if !flat_checks.is_empty() {
+        crate::flat::report_check(&flat_checks);
     }
     let led = ledger.into_inner().unwrap();
     let resolve = |s: usize, f: u32| {
@@ -984,6 +1023,8 @@ pub(crate) fn rounds<'a>(
     let mut names = vec![];
     let mut dropped = 0;
     st.shard_ms = rest.iter().map(|r| r.4).collect();
+    let flat_fns = rest.iter().map(|r| r.0.spans.iter().filter(|sp| sp.flat).count()).sum();
+    st.flat = (flat_fns, apps.iter().map(|a| a.flat.ops.len()).sum(), crate::flat::Mode::from_env().name());
     for ((s, n, ..), sh) in rest.into_iter().zip(&shifts) {
         // A function left out of the merge (an earlier shard has the same instance) is counted once, there.
         let mut ok = s.ok;

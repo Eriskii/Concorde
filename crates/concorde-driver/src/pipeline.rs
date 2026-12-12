@@ -428,6 +428,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
+    if ls.flat.0 > 0 {
+        let (f, o, mode) = ls.flat;
+        sc.notes.push(format!("lowering: flat path ({mode}) lowered {f} functions, {o} ops"));
+    }
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
     sc.blocks = m.n_blocks;

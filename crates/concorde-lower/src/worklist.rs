@@ -120,6 +120,8 @@ pub struct Stats {
     pub rounds: Vec<(usize, f64)>,
     /// Sharded lowering: each shard's time in its rounds.
     pub shard_ms: Vec<f64>,
+    /// Functions and ops the flat path lowered (`flat`; kept and left-out copies both), and its mode.
+    pub flat: (usize, usize, &'static str),
 }
 
 /// One lowered function: its id, its ops and blocks (`lo..hi` each), its class, whether it was stubbed, and the
@@ -132,6 +134,8 @@ pub struct Span {
     pub class: u8,
     pub stubbed: bool,
     pub log: (u32, u32),
+    /// Lowered by the flat path (`flat`): `ops` and `blocks` are in the shard's flat output.
+    pub flat: bool,
 }
 
 fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
@@ -196,6 +200,8 @@ pub(crate) struct Drain {
     pub statics_done: usize,
     pub phase_a: bool,
     pub stencils: StencilCheck,
+    /// The flat path of a shard of the rounds (`flat`), when `CONCORDE_FLAT` asks for it.
+    pub flat: Option<Box<crate::flat::Shard>>,
 }
 
 impl Drain {
@@ -209,6 +215,16 @@ impl Drain {
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
                 let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
                 let log0 = log_at(cx);
+                if let Some(fl) = self.flat.as_mut().filter(|f| f.mode.emits())
+                    && let Some(i) = fl.try_build(cx, m, &key, fid.0)
+                {
+                    let c = class_of(cx, &key);
+                    st.ok[c] += 1;
+                    let (ops, blocks) = ((i, i), (0, 0));
+                    let log = (log0, log_at(cx));
+                    st.spans.push(Span { fid: fid.0, ops, blocks, class: c as u8, stubbed: false, log, flat: true });
+                    continue;
+                }
                 let t_fn = Instant::now();
                 let r =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
@@ -239,8 +255,12 @@ impl Drain {
                     class: c as u8,
                     stubbed,
                     log,
+                    flat: false,
                 };
                 let Some(e) = err else {
+                    if let Some(fl) = self.flat.as_mut().filter(|f| f.mode == crate::flat::Mode::Check) {
+                        fl.check(cx, m, &key, saved.0, saved.1, saved.2);
+                    }
                     st.ok[c] += 1;
                     st.spans.push(span(m, false));
                     continue;
@@ -377,6 +397,7 @@ pub fn lower_all<'a>(
                 statics_done: 0,
                 phase_a: true,
                 stencils: StencilCheck::new(),
+                flat: None,
             };
             dr.run(&mut cx, &mut m, opts, &mut st)?;
             let t_a = t0.elapsed().as_secs_f64() * 1e3;

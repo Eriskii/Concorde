@@ -219,12 +219,13 @@ struct Uniq {
     at: (u32, u32),
 }
 
-/// Lays out the shards' data and relocations after the base in `data` and `relocs` (which hold the base's); `ro` is
-/// where each shard's rodata strings went (`rodata`). Returns where each shard's items went and the merged offset of
-/// each static the shards gave room to.
+/// Lays out the shards' data and relocations after the base in `data` and `relocs` (which hold the base's), and lists
+/// the items placed in `items` (`ModuleBuf::data_items`); `ro` is where each shard's rodata strings went (`rodata`).
+/// Returns where each shard's items went and the merged offset of each static the shards gave room to.
 pub fn layout(
     data: &mut Vec<u8>,
     relocs: &mut Vec<Reloc>,
+    items: &mut Vec<(u32, u32)>,
     base: &Base,
     shards: &[Appendix],
     shifts: &[Shift],
@@ -336,6 +337,7 @@ pub fn layout(
         }
         let o = data.len() as u32;
         data.extend_from_slice(bytes_of(s, it));
+        items.push((o, it.len));
         for &(r, t, a) in rels_of(s, *r) {
             new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
         }
@@ -344,8 +346,8 @@ pub fn layout(
         }
         off[u as usize] = o;
     }
-    for ((mp, (items, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
-        mp.data = items.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();
+    for ((mp, (its, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
+        mp.data = its.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();
     }
     new_relocs.sort_unstable_by_key(|r| r.at);
     relocs.extend(new_relocs);

@@ -24,6 +24,7 @@ use concorde_cpu::shared_pool;
 use crate::cpu::par_chunks;
 use crate::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::opcodes::*;
+use crate::strip::Funcs;
 
 /// `UNWIND_ARM64_MODE_FRAME`, `UNWIND_HAS_LSDA`, personality index 1 (`UNWIND_PERSONALITY_MASK`).
 pub const ENC_FRAME: u32 = 0x0400_0000;
@@ -86,7 +87,7 @@ type Lsda = (Vec<u8>, Vec<[u32; 4]>);
 
 /// The function starts (op indices of `Prologue`s, in order) and, per function, whether a call in it has a landing pad:
 /// pieces of the ops scanned in parallel, then joined in order.
-fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
+pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
     let pieces = ops.len().div_ceil(CHUNK);
     let out: Vec<Mutex<Piece>> = (0..pieces).map(|_| Mutex::default()).collect();
     par_chunks(shared_pool(), pieces, 1, &|lo, hi| {
@@ -119,8 +120,9 @@ fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
     (starts, lsda)
 }
 
-/// One function's LSDA, at offset 0 (record positions relative to it).
-fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> Lsda {
+/// The LSDA of the function of ops `s..e`, at offset 0 (record positions relative to it). Its last call site ends at op
+/// `end`, where the function ends in the image (the next function the image keeps, `strip.rs`).
+fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
     // Call sites: (first op, landing pad word of `Op::b`).
     let mut sites: Vec<(u32, u32)> = Vec::new();
     let mut bound = 0u64;
@@ -138,7 +140,7 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> Lsda {
     let mut recs = Vec::with_capacity(3 * sites.len());
     uleb(&mut lsda, (sites.len() * (3 * w + 1)) as u64);
     for (k, &(op0, v)) in sites.iter().enumerate() {
-        let end = sites.get(k + 1).map_or(e, |x| x.0);
+        let end = sites.get(k + 1).map_or(end, |x| x.0);
         let pos = lsda.len();
         lsda.resize(pos + 3 * w + 1, 0);
         let width = (w as u32) << 8;
@@ -158,24 +160,35 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> Lsda {
     (lsda, recs)
 }
 
-/// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it).
-pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32) -> Plan {
+/// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it), for the functions
+/// `funcs` keeps (`strip.rs`).
+pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
     let ops = m.ops();
     let n = ops.len() as u32;
     let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-    let (starts, has) = functions(ops);
+    let (starts, has, live) = (&funcs.starts, &funcs.pads, &funcs.live);
     let end_of = |i: usize| starts.get(i + 1).copied().unwrap_or(n);
+    // Where each function ends in the image: the first op of the next function it keeps.
+    let mut kept_end = vec![n; starts.len()];
+    let mut next = n;
+    for i in (0..starts.len()).rev() {
+        kept_end[i] = next;
+        if live[i] {
+            next = starts[i];
+        }
+    }
 
-    // Second-level entries: (first op, encoding); runs of functions without an LSDA share one.
+    // Second-level entries: (first op, encoding); runs of functions without an LSDA share one. Functions the image
+    // leaves out have none.
     let mut ents: Vec<(u32, u32)> = Vec::new();
-    for (i, &s) in starts.iter().enumerate() {
+    for (i, &s) in starts.iter().enumerate().filter(|&(i, _)| live[i]) {
         if has[i] {
             ents.push((s, ENC_FRAME | ENC_LSDA | ENC_PERSONALITY1));
         } else if ents.last().is_none_or(|e| e.1 != ENC_FRAME) {
             ents.push((s, ENC_FRAME));
         }
     }
-    let lsda_funcs: Vec<usize> = (0..starts.len()).filter(|&i| has[i]).collect();
+    let lsda_funcs: Vec<usize> = (0..starts.len()).filter(|&i| has[i] && live[i]).collect();
     let n_pages = ents.len().div_ceil(PAGE_ENTRIES);
 
     // __unwind_info: header, personalities, first-level index (+ sentinel), LSDA index, pages.
@@ -195,7 +208,7 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32) -> Plan {
     let built: Vec<Mutex<Lsda>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
     par_chunks(shared_pool(), lsda_funcs.len(), 64, &|lo, hi| {
         for (slot, &fi) in built[lo..hi].iter().zip(&lsda_funcs[lo..hi]) {
-            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi));
+            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi), kept_end[fi]);
         }
     });
     let mut lsda = Vec::new();
@@ -253,9 +266,10 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32) -> Plan {
     Plan { bytes: b, info_len, patches, recs }
 }
 
-/// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the scan.
-pub(crate) fn apply(recs: &[[u32; 4]], op_off: &[u32], total: u32, l: &[u64], out: *mut u8) {
-    let off = |i: u32| if (i as usize) < op_off.len() { op_off[i as usize] } else { total } as u64;
+/// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the emit;
+/// `off(i)` is op `i`'s word offset (the code's total for `i == n_ops`).
+pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out: *mut u8) {
+    let off = |i: u32| off(i) as u64;
     let ro = l[LF_RO_OFF as usize];
     for r in recs {
         let dest = (ro + r[0] as u64) as usize;

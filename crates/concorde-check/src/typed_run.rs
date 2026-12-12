@@ -1,6 +1,7 @@
-//! `run_typed` with the import pipelined: chunks are checked on worker threads, and the calling thread imports each
-//! chunk's new types into a copy of the caller's interner, in chunk order, as soon as the chunk and every earlier one
-//! are done. Each imported chunk is then finished by whichever thread is free (`Finish`: the workers take such jobs
+//! `run_typed` with the import pipelined: chunks are checked on worker threads, and each chunk's new types are imported
+//! into a copy of the caller's interner, in chunk order, as soon as the chunk and every earlier one are done, by the
+//! thread that finds it next in order (`Imports`: the worker that checked it or an earlier one, or the calling thread
+//! once the copy is made). Each imported chunk is then finished by whichever thread is free (`Finish`: the workers take such jobs
 //! before their next chunk): its results rewritten into the caller's ids, their bodies moved in, each put in an `Arc`,
 //! and added in chunk order to the maps lowering's session takes (`Shared`). The workers read the caller's interner,
 //! which stays as it was until they are all done; the copy then takes its place. The ids are those of
@@ -21,15 +22,15 @@ use crate::ast::Body;
 use crate::cx::Lang;
 use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks};
 use crate::facts::Facts;
-use crate::merge::{Base, Import, Map};
+use crate::merge::{Base, Import, ImportState, Map};
 use crate::stats::WaveStats;
 use crate::typed::TypedBody;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 /// A param env table built beside the check: its interner (the caller's plus the envs' types) and the table, or
@@ -141,9 +142,19 @@ struct Finish<'a> {
     ranges: &'a [Range<usize>],
     /// Time spent finishing, summed over threads (ns).
     ns: AtomicU64,
+    /// A thread panicked while importing: the chunks will not all be finished.
+    failed: AtomicBool,
 }
 
 impl Finish<'_> {
+    /// Gives up after a panic of a thread that imports: nobody waits for jobs or for the chunks any more.
+    fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.close();
+        let _g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        self.all_done.notify_all();
+    }
+
     fn push(&self, j: Job) {
         let mut g = self.queue.lock().unwrap();
         g.0.push_back(j);
@@ -227,10 +238,101 @@ impl Finish<'_> {
         }
         let _span = concorde_cpu::trace::span("check: wait for the last chunks to finish");
         let mut g = self.done.lock().unwrap();
-        while g.next < g.waiting.len() {
+        while g.next < g.waiting.len() && !self.failed.load(Ordering::SeqCst) {
             g = self.all_done.wait(g).unwrap();
         }
         std::mem::take(&mut g.out)
+    }
+}
+
+/// The import of the checked chunks into the destination interner, in chunk order.
+struct Imports {
+    dst: Tcx,
+    imp: ImportState,
+    /// The next chunk to import.
+    next: usize,
+    verdicts: Vec<Verdict>,
+    stats: WaveStats,
+    ms: f64,
+    /// Type and list words the work after the middle chunk added (`AfterImport`).
+    sig_words: usize,
+}
+
+/// The import, done by whichever thread finds the next chunk in order checked: a worker right after it checked a chunk,
+/// or the calling thread once it made the destination (a copy of the interner the workers read, or of the env table's).
+/// No thread has to be scheduled for it (an import thread of its own lagged 3-6 ms behind the workers under load).
+struct ImportCx<'a, 'w> {
+    /// `None` until the calling thread made the destination.
+    state: Mutex<Option<Imports>>,
+    /// `Imports::next`, read without the lock.
+    next: AtomicUsize,
+    slots: &'a Mutex<Vec<Option<ChunkOut>>>,
+    ranges: &'a [Range<usize>],
+    fin: &'a Finish<'a>,
+    after: Option<&'a AfterImport<'w>>,
+    later: Option<&'w EnvLater>,
+}
+
+impl ImportCx<'_, '_> {
+    /// Imports every chunk that is checked and next in order, unless another thread is at it: that one looks for this
+    /// thread's chunk itself after it lets go.
+    fn run(&self) {
+        // A panic here leaves chunks unimported: the threads waiting for them are let go.
+        struct Guard<'g>(&'g Finish<'g>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.fail();
+                }
+            }
+        }
+        let _guard = Guard(self.fin);
+        let n = self.ranges.len();
+        loop {
+            let mut g = match self.state.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return,
+            };
+            let Some(st) = g.as_mut() else { return };
+            while st.next < n {
+                let Some(out) = self.slots.lock().unwrap()[st.next].take() else { break };
+                self.import(st, out);
+                st.next += 1;
+                self.next.store(st.next, Ordering::SeqCst);
+                if st.next == n {
+                    self.fin.close();
+                }
+            }
+            drop(g);
+            let c = self.next.load(Ordering::SeqCst);
+            if c >= n || self.slots.lock().unwrap()[c].is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Imports chunk `st.next` (checked: `out`) and queues its finishing; after the middle chunk, runs `after`.
+    fn import(&self, st: &mut Imports, (parts, stats): ChunkOut) {
+        let _span = concorde_cpu::trace::span("check: import a chunk");
+        let c = st.next;
+        st.stats.merge(&stats);
+        let t = Instant::now();
+        let lo = self.ranges[c].start;
+        let mut job = Job { c, parts: Vec::with_capacity(parts.len()) };
+        let mut imp = Import::resume(&mut st.dst, st.imp);
+        for p in parts {
+            let m = imp.chunk(&p.delta);
+            for (&k, v) in p.idx.iter().zip(p.verdicts) {
+                st.verdicts[lo + k] = v;
+            }
+            job.parts.push((m, p.idx, p.typed, p.body_later));
+        }
+        st.imp = imp.state();
+        self.fin.push(job);
+        st.ms += t.elapsed().as_secs_f64() * 1e3;
+        if c == self.ranges.len() / 2 {
+            st.sig_words = after_import(self.after, &mut st.dst, self.later);
+        }
     }
 }
 
@@ -306,13 +408,9 @@ pub fn run_typed_shared<'w>(
     let threads = threads.clamp(1, n_chunks.max(1));
     let n = bodies.len();
     let slots: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..n_chunks).map(|_| None).collect());
-    let ready = Condvar::new();
     let setup = Mutex::new(0f64);
     let panics = AtomicUsize::new(0);
     let base = Base::of(tcx);
-    let mut verdicts: Vec<Verdict> = vec![Verdict::Clean; n];
-    let mut stats = WaveStats::default();
-    let (mut import_ms, mut check_ms) = (0.0, 0.0);
     let fin = Finish {
         queue: Mutex::new((VecDeque::new(), false)),
         more: Condvar::new(),
@@ -326,14 +424,26 @@ pub fn run_typed_shared<'w>(
         bodies: Bodies(bodies.as_mut_ptr()),
         ranges: &ranges,
         ns: AtomicU64::new(0),
+        failed: AtomicBool::new(false),
+    };
+    let icx = ImportCx {
+        state: Mutex::new(None),
+        next: AtomicUsize::new(0),
+        slots: &slots,
+        ranges: &ranges,
+        fin: &fin,
+        after,
+        later,
     };
     let t0 = Instant::now();
-    let (dst, new_types, shared) = {
+    // When the last worker stopped checking (ns after `t0`).
+    let check_ns = AtomicU64::new(0);
+    let (n_before, shared) = {
         let shared: &Tcx = tcx;
-        let (lang, ranges, fin) = (&lang, &ranges, &fin);
+        let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
         let next = AtomicUsize::new(0);
         let left = AtomicUsize::new(threads);
-        let (slots, ready, setup, panics, next, left) = (&slots, &ready, &setup, &panics, &next, &left);
+        let (slots, setup, panics, next, left, check_ns) = (&slots, &setup, &panics, &next, &left, &check_ns);
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 let b = std::thread::Builder::new().stack_size(256 << 20);
@@ -383,15 +493,17 @@ pub fn run_typed_shared<'w>(
                         let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
                         drop(span);
                         slots.lock().unwrap()[c] = Some(out);
-                        ready.notify_all();
+                        // The chunk, and those after it already checked, if it is the next to import.
+                        icx.run();
                     }
                     if let Some(s) = solver.as_mut() {
                         crate::gpu::t3probe::collect(s);
                     }
                     crate::gpu::prof::flush();
                     crate::gpu::census::flush();
-                    left.fetch_sub(1, Ordering::Release);
-                    ready.notify_all();
+                    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                     drop(span);
                     // The chunks still to finish.
                     while let Some(j) = fin.pop_wait() {
@@ -400,8 +512,10 @@ pub fn run_typed_shared<'w>(
                 })
                 .expect("checker thread");
             }
-            // This thread: the import, chunk by chunk in order, into a copy of the interner the workers read (of the
-            // env table's, once it is filled).
+            // This thread: the import's destination, a copy of the interner the workers read (of the env table's, once
+            // it is filled); then the chunks checked meanwhile, and finishing chunks with the workers.
+            // The queue is closed however this ends (the workers then stop waiting for jobs).
+            let close = Closer(fin);
             let from = match later {
                 Some(l) => {
                     let _span = concorde_cpu::trace::span("check: wait for the env table");
@@ -414,54 +528,33 @@ pub fn run_typed_shared<'w>(
                 from.clone()
             };
             let n_before = dst.ents.len() + dst.pool.len();
-            let mut imp = Import::new(&mut dst, base, w.defs.len() as u32);
-            let mut sig_words = 0;
-            // The queue is closed however this loop ends (the workers then stop waiting for jobs).
-            let close = Closer(fin);
-            for c in 0..n_chunks {
-                let (parts, st) = {
-                    let _span = concorde_cpu::trace::span("check: wait for the next chunk");
-                    let mut g = slots.lock().unwrap();
-                    loop {
-                        match g[c].take() {
-                            Some(out) => break out,
-                            None => g = ready.wait(g).unwrap(),
-                        }
-                    }
-                };
-                if left.load(Ordering::Acquire) == 0 && check_ms == 0.0 {
-                    check_ms = t0.elapsed().as_secs_f64() * 1e3;
-                }
-                let _span = concorde_cpu::trace::span("check: import a chunk");
-                stats.merge(&st);
-                let t = Instant::now();
-                let lo = ranges[c].start;
-                let mut job = Job { c, parts: Vec::with_capacity(parts.len()) };
-                for p in parts {
-                    let m = imp.chunk(&p.delta);
-                    for (&k, v) in p.idx.iter().zip(p.verdicts) {
-                        verdicts[lo + k] = v;
-                    }
-                    job.parts.push((m, p.idx, p.typed, p.body_later));
-                }
-                fin.push(job);
-                import_ms += t.elapsed().as_secs_f64() * 1e3;
-                drop(_span);
-                if c == n_chunks / 2 {
-                    sig_words = after_import(after, imp.dst, later);
-                }
-            }
+            let imp = Import::new(&mut dst, base, w.defs.len() as u32).state();
+            let mut st = Imports {
+                dst,
+                imp,
+                next: 0,
+                verdicts: vec![Verdict::Clean; n],
+                stats: WaveStats::default(),
+                ms: 0.0,
+                sig_words: 0,
+            };
             if n_chunks == 0 {
-                sig_words = after_import(after, imp.dst, later);
+                st.sig_words = after_import(after, &mut st.dst, later);
+                fin.close();
             }
-            drop(close);
-            if check_ms == 0.0 {
-                check_ms = t0.elapsed().as_secs_f64() * 1e3;
-            }
-            let new_types = dst.ents.len() + dst.pool.len() - n_before - sig_words;
+            *icx.state.lock().unwrap() = Some(st);
+            icx.run();
             let shared = fin.drain();
-            (dst, new_types, shared)
+            drop(close);
+            (n_before, shared)
         })
+    };
+    let Imports { dst, verdicts, stats, ms: import_ms, sig_words, .. } =
+        icx.state.into_inner().unwrap().expect("the import's destination");
+    let new_types = dst.ents.len() + dst.pool.len() - n_before - sig_words;
+    let check_ms = match check_ns.load(Ordering::Relaxed) {
+        0 => t0.elapsed().as_secs_f64() * 1e3,
+        ns => ns as f64 / 1e6,
     };
     // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
     // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).

@@ -561,15 +561,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let trim = std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
     if trim {
         std::thread::spawn(|| {
-            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
-            concorde_cpu::Qos::Background.set_current();
+            // At the pool workers' class (`Utility`): codegen is short (about 6 ms for std hello since dead-stripping),
+            // and what this and the world's freeing have not done by the exit is left to the kernel's teardown (at
+            // `Background` they ended after codegen and the teardown grew by 7 ms; docs/SPEED.md, "Dead-stripping").
+            concorde_cpu::Qos::Utility.set_current();
             let _s = trace::span("trim the large blocks' reservations");
             concorde_cpu::big::trim()
         });
     }
     if let Some(w) = world {
         std::thread::spawn(move || {
-            concorde_cpu::Qos::Background.set_current();
+            concorde_cpu::Qos::Utility.set_current();
             let s = trace::span("free the front's world");
             w.free();
             drop(s);

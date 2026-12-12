@@ -62,8 +62,12 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    (`Location`s, vtables) are kept once per content (relocation targets in merged terms) and laid out by a hash of
    their content, statics once per def in def order, promoted constants by the function that made them and their
    place in it; imports by name. The data is laid out while the ops are copied; then each copy thread points its
-   functions' data addresses at it. The output is the same for any shard count above one and any thread count, on
-   every run (std hello's executable is identical for 2, 3, 5, 7, 16 and 32 shards and 4, 9 and 16 threads); against
+   functions' data addresses at it. For code generation the merge also lists the data items it places
+   (`ModuleBuf::data_items`) and, as it copies them, measures the functions: each one's instruction words, whether it
+   has landing pads, and the functions and data items it refers to (`ModuleBuf::measured`), so the back end dead-strips
+   and places them without reading their ops first (codegen `IR.md`, "Dead-stripping"). The output is the same for any
+   shard count above one and any thread count, on every run (std hello's executable is identical for 2, 3, 5, 7, 16 and
+   32 shards and 4, 9 and 16 threads); against
    the rounds it replaces, every function's ops are the same (61,538 functions, op codes, types and flags compared by
    name), in a different order, and the images are smaller (rodata 285 -> 168 KB, data 349 -> 247 KB, 11,803 -> 8,721
    relocations: the shards' copies are merged).

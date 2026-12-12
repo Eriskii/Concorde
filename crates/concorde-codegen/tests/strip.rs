@@ -1,0 +1,306 @@
+//! Dead-stripping (`strip.rs`): a stripped executable behaves like the full one, the image keeps what its code (and the
+//! data items that code addresses) refers to, and a function left out is still emitted and checked. CPU path only.
+
+use std::process::Command;
+
+use concorde_codegen::builder::FuncBuilder;
+use concorde_codegen::cpu::CpuBackend;
+use concorde_codegen::ir::{Caps, FuncId, ModuleBuf, RelocTarget};
+use concorde_codegen::opcodes::*;
+use concorde_codegen::{demos, demos_call, demos_dyn, demos_mt, opcheck};
+use concorde_gpu::MetalContext;
+
+fn dir() -> String {
+    let d = format!("{}/concorde-codegen-strip", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(path: &str) -> (i32, String) {
+    let out = Command::new(path).output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Every runnable demo, built whole and stripped: the same exit status and output (but for the statics demo's last line,
+/// a runtime address), a valid signature, and no larger a file.
+#[test]
+fn stripped_programs_behave_the_same() {
+    let ctx = MetalContext::empty().unwrap();
+    let (full, strip) = (CpuBackend::new(), CpuBackend::new().dead_strip(true));
+    type Mk = Box<dyn Fn(&MetalContext) -> Result<ModuleBuf, String>>;
+    let progs: Vec<(&str, Mk)> = vec![
+        ("hello", Box::new(demos::hello)),
+        ("fib_sum", Box::new(demos::fib_sum)),
+        ("tree300", Box::new(|g| demos::tree(g, 300))),
+        ("landing_pads", Box::new(demos::landing_pads)),
+        ("statics", Box::new(demos_dyn::statics)),
+        ("tls", Box::new(demos_dyn::tls)),
+        ("atomics", Box::new(demos_mt::atomics)),
+        ("calls", Box::new(demos_call::program)),
+        ("opcheck", Box::new(|g| opcheck::build(g).map(|r| r.0))),
+    ];
+    for (name, mk) in progs {
+        let m = mk(&ctx).unwrap();
+        let (a, b) = (format!("{}/{name}-full", dir()), format!("{}/{name}-strip", dir()));
+        full.compile(&m, &a).unwrap();
+        let tm = strip.compile(&m, &b).unwrap();
+        let ok = Command::new("codesign").args(["-v", "--strict", &b]).output().unwrap().status.success();
+        assert!(ok, "{name}: codesign");
+        let (ra, rb) = (run(&a), run(&b));
+        let cut =
+            |s: &str| if name == "statics" { s.trim_end().rsplit_once('\n').unwrap().0.to_string() } else { s.into() };
+        assert_eq!((ra.0, cut(&ra.1)), (rb.0, cut(&rb.1)), "{name}: behavior");
+        let (la, lb) = (std::fs::metadata(&a).unwrap().len(), std::fs::metadata(&b).unwrap().len());
+        assert!(lb <= la, "{name}: stripped {lb} > full {la}");
+        eprintln!("{name}: {} of {} functions kept, {la} -> {lb} bytes", tm.kept_funcs, tm.funcs);
+    }
+}
+
+/// Writes the single byte `c` to stdout.
+fn put(b: &mut FuncBuilder, write: concorde_codegen::ir::Import, msg: u32) {
+    let fd = b.konst_new(TY_I32, 1);
+    let p = b.slot(TY_PTR);
+    b.global_addr(p, true, msg);
+    let n = b.konst_new(TY_I64, 1);
+    b.call_ext(write, &[(TY_I32, fd), (TY_PTR, p), (TY_I64, n)], None);
+}
+
+/// `main` calls `a`, calls through a function pointer in data item `x` (which it addresses) and returns 0. `y` is a
+/// listed data item nobody addresses, holding a pointer to `via_y`; a relocation outside every listed item points at
+/// `rooted`; `orphan` is referenced by nothing and holds an op whose value does not fit its field.
+fn module(ctx: &MetalContext, bad_in_main: bool) -> (ModuleBuf, [FuncId; 6], u32) {
+    let mut m = ModuleBuf::new(ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msgs: Vec<u32> = [b"a", b"x", b"y", b"r", b"o"].iter().map(|s| m.add_rodata(*s, 1)).collect();
+    let f: Vec<FuncId> = (0..6).map(|_| m.declare_func()).collect();
+    let [main, a, via_x, via_y, rooted, orphan] = [f[0], f[1], f[2], f[3], f[4], f[5]];
+    m.entry_func = main.0;
+    let root = m.add_data(&[0; 8], 8);
+    let x = m.add_data(&[0; 16], 8);
+    let y = m.add_data(&[0; 16], 8);
+    m.add_reloc(root, RelocTarget::Func(rooted), 0);
+    m.add_reloc(x + 8, RelocTarget::Func(via_x), 0);
+    m.add_reloc(y + 8, RelocTarget::Func(via_y), 0);
+    m.data_items = vec![(x, 16), (y, 16)];
+    for (g, k) in [(a, 0), (via_x, 1), (via_y, 2), (rooted, 3)] {
+        let mut b = FuncBuilder::new(&mut m, g, 0);
+        put(&mut b, write, msgs[k]);
+        b.ret();
+        b.finish();
+    }
+    let mut b = FuncBuilder::new(&mut m, orphan, 0);
+    put(&mut b, write, msgs[4]);
+    let orphan_block = b.block().0;
+    let (p, v) = (b.slot(TY_PTR), b.slot(TY_I64));
+    // A load at an offset that is not a multiple of its size: the back end cannot emit it.
+    b.load(TY_I64, v, p, 5);
+    b.ret();
+    b.finish();
+    let mut b = FuncBuilder::new(&mut m, main, 0);
+    b.call(a, &[], None);
+    let (t, fp) = (b.slot(TY_PTR), b.slot(TY_PTR));
+    b.global_addr(t, false, x);
+    b.load(TY_PTR, fp, t, 8);
+    b.call_ind(fp, &[], None);
+    if bad_in_main {
+        b.load(TY_I64, fp, t, 3);
+    }
+    let rc = b.konst_new(TY_I32, 0);
+    b.ret_val(TY_I32, rc);
+    b.finish();
+    (m, [main, a, via_x, via_y, rooted, orphan], orphan_block)
+}
+
+#[test]
+fn keeps_what_code_and_its_data_refer_to() {
+    let ctx = MetalContext::empty().unwrap();
+    let (m, ..) = module(&ctx, false);
+    // Which function ids the image keeps (`Funcs` lists functions in op order).
+    let kept = |m: &ModuleBuf| {
+        let fs = concorde_codegen::strip::Funcs::reachable(m);
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        ffo.iter().map(|&o| fs.live[fs.holder(o).unwrap()]).collect::<Vec<bool>>()
+    };
+    // main, a, via_x (through x), rooted (a relocation outside the listed items); not via_y (y is never addressed) nor
+    // orphan.
+    assert_eq!(kept(&m), vec![true, true, true, false, true, false]);
+    // Every relocation counts when the module lists no items.
+    let mut m2 = module(&ctx, false).0;
+    m2.data_items.clear();
+    assert_eq!(kept(&m2), vec![true, true, true, true, true, false]);
+
+    // The orphan's bad op is still found: `compile` fails on it, `compile_collect` writes the image and names it.
+    let path = format!("{}/refs", dir());
+    let strip = CpuBackend::new().dead_strip(true);
+    let e = strip.compile(&m, &path).unwrap_err();
+    assert!(e.contains("value does not fit its field"), "{e}");
+    assert!(!std::path::Path::new(&path).exists());
+    let tm = strip.compile_collect(&m, &path).unwrap();
+    assert_eq!(tm.dead_rejects.len(), 1, "{:?}", tm.dead_rejects);
+    let bad = tm.dead_rejects[0].0 as usize;
+    assert_eq!(m.ops()[bad].code, OP_LOAD);
+    assert_eq!((tm.kept_funcs, tm.funcs), (4, 6));
+    assert_eq!(run(&path), (0, "ax".into()));
+    // The same op in a kept function fails the run itself.
+    let (m3, ..) = module(&ctx, true);
+    let r = strip.compile_collect(&m3, &path);
+    assert!(matches!(r, Err(concorde_codegen::cpu::CompileError::Ops(ref v)) if v.len() == 2), "{:?}", r.err());
+}
+
+/// An op that names a block of another function is rejected when stripping (lowering never makes one), whether that
+/// function is kept or not.
+#[test]
+fn a_block_of_another_function_is_rejected() {
+    let ctx = MetalContext::empty().unwrap();
+    for into_kept in [false, true] {
+        let (mut m, [main, a, ..], orphan_block) = module(&ctx, false);
+        // A kept function's block: give `a` one.
+        let target = if into_kept {
+            let b = m.new_block();
+            let first = m.func_first_op.as_slice()[a.0 as usize];
+            m.block_first_op.as_mut_slice()[b.0 as usize] = first + 1;
+            b.0
+        } else {
+            orphan_block
+        };
+        // main returns through a branch into the other function instead.
+        let first = m.func_first_op.as_slice()[main.0 as usize] as usize;
+        let k = (first..m.n_ops).find(|&i| m.ops()[i].code == OP_RETI).unwrap();
+        m.ops.as_mut_slice()[k] = concorde_codegen::ir::Op { code: OP_BR, ty: 0, flags: 0, d: 0, a: target, b: 0 };
+        let r = CpuBackend::new().dead_strip(true).compile_collect(&m, &format!("{}/branch", dir()));
+        match r {
+            Err(concorde_codegen::cpu::CompileError::Ops(v)) => {
+                assert!(v.iter().any(|&(i, why)| i as usize == k && why.contains("another function")), "{v:?}")
+            }
+            r => panic!("into_kept {into_kept}: expected a rejection, got ok={}", r.is_ok()),
+        }
+    }
+}
+
+/// The unwind tables of a stripped image: entries only for kept functions, and a kept function's last call site ends
+/// where the next kept function starts, across a function left out with landing pads of its own.
+#[test]
+fn unwind_tables_skip_functions_left_out() {
+    let ctx = MetalContext::empty().unwrap();
+    let mut m = demos::landing_pads(&ctx).unwrap();
+    // A function nothing calls, with a landing pad, placed last: left out.
+    let (dead, leaf) = (m.declare_func(), FuncId(1));
+    let mut b = FuncBuilder::new(&mut m, dead, 0);
+    let pad = b.new_block();
+    b.unwind = pad.0 + 1;
+    b.call(leaf, &[], None);
+    b.unwind = 0;
+    b.ret();
+    b.place(pad);
+    b.trap();
+    b.block();
+    b.finish();
+    let (full, _) = CpuBackend::new().compile_bytes(&m, "uw").unwrap();
+    let (strip, tm) = CpuBackend::new().dead_strip(true).compile_bytes(&m, "uw").unwrap();
+    // pers, leaf and main kept; plain and the new function left out.
+    assert_eq!((tm.kept_funcs, tm.funcs), (3, 5));
+    let lsdas = |b: &[u8]| {
+        let sect = |name: &str| {
+            let ncmds = u32::from_le_bytes(b[16..20].try_into().unwrap());
+            let mut o = 32;
+            for _ in 0..ncmds {
+                let (cmd, size) = (
+                    u32::from_le_bytes(b[o..o + 4].try_into().unwrap()),
+                    u32::from_le_bytes(b[o + 4..o + 8].try_into().unwrap()) as usize,
+                );
+                if cmd == 0x19 {
+                    let ns = u32::from_le_bytes(b[o + 64..o + 68].try_into().unwrap()) as usize;
+                    for k in 0..ns {
+                        let s = o + 72 + 80 * k;
+                        let mut want = [0u8; 16];
+                        want[..name.len()].copy_from_slice(name.as_bytes());
+                        if b[s..s + 16] == want {
+                            let size = u64::from_le_bytes(b[s + 40..s + 48].try_into().unwrap()) as usize;
+                            return Some(size);
+                        }
+                    }
+                }
+                o += size;
+            }
+            None
+        };
+        (sect("__text").unwrap(), sect("__gcc_except_tab").unwrap())
+    };
+    let ((ft, fl), (st, sl)) = (lsdas(full.bytes()), lsdas(strip.bytes()));
+    assert!(st < ft, "text {st} vs {ft}");
+    // One LSDA (main's) instead of two.
+    assert!(sl < fl, "LSDAs {sl} vs {fl}");
+    // Both programs run alike (main's calls return normally).
+    let (a, b) = (format!("{}/uw-full", dir()), format!("{}/uw-strip", dir()));
+    CpuBackend::new().compile(&m, &a).unwrap();
+    CpuBackend::new().dead_strip(true).compile(&m, &b).unwrap();
+    assert_eq!(run(&a), run(&b));
+}
+
+/// What lowering's merge records (`ModuleBuf::measured`), worked out from the ops of a module whose functions all start
+/// at a `Prologue` (the ops before `lo` are left to the back end).
+fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
+    use concorde_codegen::ir::{LPAD_CATCH, MeasuredFn, REF_DATA};
+    let sc = concorde_codegen::cpu::StencilCheck::new();
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut starts: Vec<(u32, u32)> = ffo.iter().enumerate().map(|(f, &o)| (o, f as u32)).collect();
+    starts.sort_unstable();
+    starts.retain(|&(o, _)| o as usize >= lo);
+    let (mut funcs, mut refs) = (vec![], vec![]);
+    for (k, &(first, id)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map_or(ops.len(), |x| x.0 as usize);
+        let r0 = refs.len() as u32;
+        let mut pads = false;
+        for op in &ops[first as usize..end] {
+            match op.code {
+                OP_CALL | OP_FUNCADDR => refs.push(op.a),
+                OP_GLOBALADDR if op.flags & 1 == 0 => refs.push(REF_DATA | op.a),
+                _ => {}
+            }
+            pads |= matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0;
+        }
+        let words = ops[first as usize..end].iter().map(|op| sc.op_words(op)).sum();
+        funcs.push(MeasuredFn { first, id, words, pads, refs: (0, r0, refs.len() as u32) });
+    }
+    concorde_codegen::ir::Measured { lo: lo as u32, hi: ops.len() as u32, funcs, refs: vec![refs] }
+}
+
+/// The back end with what the frontend measured gives the bytes it gives measuring everything itself, also after a
+/// function changed and was forgotten, and with ops left to it before the measured ones.
+#[test]
+fn measured_by_the_frontend_gives_the_same_bytes() {
+    let ctx = MetalContext::empty().unwrap();
+    let strip = CpuBackend::new().dead_strip(true);
+    type Mk = Box<dyn Fn(&MetalContext) -> Result<ModuleBuf, String>>;
+    let progs: Vec<(&str, Mk)> = vec![
+        ("statics", Box::new(demos_dyn::statics)),
+        ("landing_pads", Box::new(demos::landing_pads)),
+        ("tree300", Box::new(|g| demos::tree(g, 300))),
+        ("refs", Box::new(|g| Ok(module(g, false).0))),
+    ];
+    for (name, mk) in progs {
+        let mut m = mk(&ctx).unwrap();
+        let own = strip.compile_collect(&m, &format!("{}/own-{name}", dir())).unwrap();
+        let own_bytes = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+        for lo in [0, m.func_first_op.as_slice()[..m.n_funcs].iter().copied().min().unwrap() as usize + 1] {
+            // (`lo` inside the first function: its ops are not all measured, so the back end measures it.)
+            let lo =
+                if lo == 0 { 0 } else { m.ops().iter().skip(lo).position(|op| op.code == OP_PROLOGUE).unwrap() + lo };
+            m.measured = Some(Box::new(measure(&m, lo)));
+            let by = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+            assert_eq!(own_bytes, by, "{name}: measured from op {lo}");
+        }
+        // A function changed (its ops become traps but the prologue) and forgotten.
+        let fs = concorde_codegen::strip::Funcs::reachable(&m);
+        let i = fs.live.iter().rposition(|&l| l).unwrap();
+        let (s, e) = (fs.starts[i] as usize, fs.end(i, m.n_ops) as usize);
+        let trap = concorde_codegen::ir::Op { code: OP_TRAP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
+        m.ops.as_mut_slice()[s + 1..e].fill(trap);
+        m.measured.as_mut().unwrap().forget(s as u32);
+        let by = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+        m.measured = None;
+        assert_eq!(strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec()), by, "{name}: forgotten");
+        eprintln!("{name}: {} of {} functions kept", own.kept_funcs, own.funcs);
+    }
+}

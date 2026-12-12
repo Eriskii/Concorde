@@ -54,14 +54,21 @@ impl Tables {
     }
 
     pub fn op_words(&self, op: &Op) -> u32 {
+        self.op_id_words(op).1
+    }
+
+    /// The op's stencil id (`NO_STENCIL` for `Const`, `CopyN` and `Memcpy`, emitted without one, and for an op that has
+    /// none) and its words (`op_words`).
+    #[inline]
+    pub fn op_id_words(&self, op: &Op) -> (u32, u32) {
         if op.code == OP_CONST {
-            return const_plan(op).0 + 1;
+            return (NO_STENCIL, const_plan(op).0 + 1);
         }
         if op.code == OP_COPYN || op.code == OP_MEMCPY {
-            return 2 + 2 * copy_chunks(op.b);
+            return (NO_STENCIL, 2 + 2 * copy_chunks(op.b));
         }
         let id = self.stencil_id(op);
-        if id == NO_STENCIL { 0 } else { self.stencil_words(id) }
+        (id, if id == NO_STENCIL { 0 } else { self.stencil_words(id) })
     }
 }
 

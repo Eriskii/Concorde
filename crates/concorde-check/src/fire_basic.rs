@@ -520,7 +520,15 @@ impl Chk<'_> {
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
-        match self.solve_proj(bi, e[1], &args) {
+        let res = self.solve_proj(bi, e[1], &args);
+        if crate::dbg::on(crate::dbg::OBL) {
+            let rs: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+            let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+            let t: Vec<String> = rs.iter().map(|&a| pr.ty(a)).collect();
+            let got = res.map(|t| pr.ty(t));
+            eprintln!("proj {} {:?} phase {} -> {got:?}", self.f.paths[e[1] as usize], t, self.phase);
+        }
+        match res {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
                 // rigid one (the alias itself) is the answer.

@@ -109,6 +109,42 @@ impl Cx<'_> {
         Ok(self.tcx().rebuild(t, &new))
     }
 
+    /// Field types that hold an opaque type (only a type alias `impl Trait` can: `Inner::Captured(LazyLock<Capture,
+    /// LazyResolve>)` in `std::backtrace`) get its hidden type in the ADT table, which the layout reads without the
+    /// typed bodies. Before the lowering shards share the table.
+    pub fn reveal_field_opaques(&mut self) -> R<()> {
+        let mut todo: Vec<(u32, usize, usize, u32)> = vec![];
+        for (&def, info) in self.lc.tcx.table().adts.iter() {
+            for (vi, v) in info.variants.iter().enumerate() {
+                for (fi, f) in v.iter().enumerate() {
+                    if let concorde_layout::Field::Ty(t) = *f
+                        && t != 0
+                        && t & CONST_TAG == 0
+                        && self.lc.tcx.solver.tcx.arg_flags(t) & tf::HAS_OPAQUE != 0
+                    {
+                        todo.push((def, vi, fi, t));
+                    }
+                }
+            }
+        }
+        // In def order: the types the reveal interns do not depend on the table's hash order.
+        todo.sort_unstable();
+        let mut done = vec![];
+        for (def, vi, fi, t) in todo {
+            // A field whose defining body does not check keeps the opaque (its layout fails as before).
+            if let Ok(r) = self.reveal(t) {
+                done.push((def, vi, fi, r));
+            }
+        }
+        let Some(table) = self.lc.tcx.table_mut() else { return Err("the ADT table is shared already".into()) };
+        for (def, vi, fi, r) in done {
+            if let Some(f) = table.adts.get_mut(&def).and_then(|a| a.variants.get_mut(vi)).and_then(|v| v.get_mut(fi)) {
+                *f = concorde_layout::Field::Ty(r);
+            }
+        }
+        Ok(())
+    }
+
     /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).
     fn opaque_at(&mut self, decl: u32, body: u32, op: u32) -> Option<u32> {
         if decl == 0 || decl & CONST_TAG != 0 || self.tcx().arg_flags(decl) & tf::HAS_OPAQUE == 0 {

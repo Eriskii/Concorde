@@ -161,6 +161,65 @@ fn attr_at(p: &concorde_resolve::harness::Parsed, t: usize, end: usize) -> Optio
     None
 }
 
+/// The token texts of the outer attribute groups of the item at `node` (`attr_at`'s), found forward from its first
+/// token and backward from it (an item may start after its attributes), at most 32 each way.
+pub(super) fn outer_attrs(p: &concorde_resolve::harness::Parsed, node: u32) -> Vec<Vec<String>> {
+    let n_tok = p.n_tokens();
+    let mut out = vec![];
+    if node as usize >= p.ast.tok_lo.as_slice().len() {
+        return out;
+    }
+    let t0 = (p.ast.tok_lo.as_slice()[node as usize] as usize).min(n_tok);
+    let mut t = t0;
+    for _ in 0..32 {
+        if t < n_tok && is_comment(&p.tok_text(t)) {
+            t += 1;
+            continue;
+        }
+        let Some((toks, next)) = attr_at(p, t, n_tok) else { break };
+        out.push(toks);
+        t = next;
+    }
+    let mut end = t0;
+    for _ in 0..32 {
+        if end == 0 {
+            break;
+        }
+        let prev = p.tok_text(end - 1);
+        if is_comment(&prev) {
+            end -= 1;
+            continue;
+        }
+        if prev != "]" {
+            break;
+        }
+        let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
+        for _ in 0..256 {
+            match p.tok_text(j).as_str() {
+                "]" | ")" | "}" => depth += 1,
+                "[" | "(" | "{" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if j == 0 {
+                break;
+            }
+            j -= 1;
+        }
+        let Some(o) = open.filter(|&o| o > 0 && p.tok_text(o - 1) == "#") else { break };
+        if let Some((toks, _)) = attr_at(p, o - 1, n_tok) {
+            out.push(toks);
+        }
+        end = o - 1;
+    }
+    out
+}
+
 /// The feature of an outer `#[unstable(feature = "..", ..)]` group (`toks` from `attr_at`).
 fn unstable_feature(toks: &[String]) -> Option<String> {
     if toks.first().is_none_or(|x| x != "[") || toks.get(1).is_none_or(|x| x != "unstable") {

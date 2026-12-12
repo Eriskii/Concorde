@@ -81,6 +81,15 @@ impl Chk<'_> {
                 let t = self.s.term(&sol);
                 if t == UNSET || t == 0 { Err(Status::Err) } else { Ok(t) }
             }
+            // The selected impl's parameters are not determined yet (`<&mut Drain<?T, ?F> as FnOnce<(usize,)>>::Output`
+            // through `impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`): undecided while the
+            // arguments hold variables, as rule 67's obligations (the projection was dropped as a mismatch).
+            Status::Err
+                if sol.ans.why == concorde_ty::solve_cpu::Why::Unbound
+                    && r.iter().any(|&a| a & CONST_TAG == 0 && self.s.tcx.flags(a) & tf::HAS_INFER != 0) =>
+            {
+                Err(Status::Ambig)
+            }
             st => Err(st),
         }
     }

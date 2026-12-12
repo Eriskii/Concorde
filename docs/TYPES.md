@@ -613,7 +613,9 @@ Since complete's third round ("complete2", 2026-12-12):
    Oracle after 47-53: 10,712 compared, 99.36% exact, 252 semantic (from 10,705 / 99.32% / 310). Std hello: 54,098
    bodies clean (54,074), stubs 104 -> 84 (rules 45-53, with the lowering's `try` blocks and `FnPtr::addr`, LOWER.md).
    M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
-   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
+   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites), but coercion records
+   are on `driver::STALE` (since 9853d80, before rule 49): `Stepper::end` has the CPU rule decide every coercion, so
+   the kernel's verdict is never used ("complete3", from the code; the lockstep path was not run).
 
 54. **A struct literal through a type alias** (`gen_misc.rs`, `gen_struct`): `os_unfair_lock { .. }` with `type
    os_unfair_lock = os_unfair_lock_s` is the aliased struct with the alias's arguments (was "struct literal path").
@@ -702,6 +704,36 @@ From agent "complete3" (2026-12-12):
    Oracle after 67-71: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
    bodies clean (54,472), check failures 45 -> 31, lowering failures 34 -> 30, stubs 60 -> 56. M4
    `f16_pending_obligations`.
+72. **A projection whose selected impl leaves parameters unbound is undecided, not a mismatch** (`fire.rs`,
+   `solve_proj`; the solver's `step_proj` passes the selection's `Unbound` on): `<&mut Drain<?T, ?F> as
+   FnOnce<(usize,)>>::Output` (`impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`) waits while its
+   arguments hold variables, as rule 67's obligations. It was dropped as a mismatch, so `try_from_fn`'s `R` in
+   `[T; N]::try_map` stayed open (and with it every `[T; N]::map`, a stub).
+73. Solver: **a rigid projection does not equal a type of another head** (`step_cand.rs`, `Obl::Eq`,
+   `rigid_against_other`): of the alias pairs an impl header's match leaves, one whose projection the normalization
+   kept (rooted at a type parameter, no variable in it) against an ADT, a reference, a parameter.. fails the
+   candidate, as rustc's rigid aliases do. `VecDeque<T>: SpecFromIter<?U, <I as IntoIterator>::IntoIter>` matched the
+   specializing impls for `vec::IntoIter<T>` and `vec_deque::IntoIter<T>`, which left the generic one ambiguous
+   (`VecDeque`'s `from_iter`).
+74. Solver: **a projection on a concrete type may match a type parameter in a where-clause** (`unify.rs`,
+   `clause_matches`; narrows rule 18 to projections rooted at type parameters): env clauses are not normalized, and
+   `F: FnMut(B, Self::Item) -> R` in `impl Iterator for vec_deque::IntoIter<T, A>` is `<F as FnOnce<(B,
+   <IntoIter<T, A> as Iterator>::Item)>>::Output == R`, which answers the goal `<F as FnOnce<(B, T)>>::Output`
+   (`try_fold`, `try_rfold`). Rule 69's exact matches still win over it.
+75. **Type alias `impl Trait`** (`prep/tait.rs`, before the constructor signatures): an alias whose type has `impl Trait`
+   leaves, defined by a fn of its module with `#[define_opaque(Alias)]` (read from the tokens around the fn, as the
+   stability attributes are), gets one opaque def per leaf, parented to that fn like its own return-position `impl
+   Trait` (`opaque_body` opens it in that body, the solver knows it through its bounds elsewhere); the leaves are
+   replaced in the alias's type and in the types of the defs that name it in their header (fields, fn signatures,
+   found through the resolver's header paths; a fn's own `impl Trait` leaves are kept for `synth`). The header
+   lowering is untouched: its `ERROR(impl-trait)` leaves are replaced in pre-order. Scope: the alias and the fn
+   without type or const parameters (std's two: `backtrace::helper::LazyResolve`, `sys::paths::unix::SplitPaths`);
+   others keep the error. An opaque's path is the alias's (`LazyResolve::{opaque#0}`, as rustc names it; its parent
+   def is the fn). Lowering reveals the opaques in ADT field types before the shards start (LOWER.md).
+   `std::env::split_paths`, `Backtrace::capture` and the like were stubs (15 lowering and 9 check failures).
+
+   Oracle after 72-75: 10,724 compared, 99.41% exact, 190 semantic (from 10,722 / 99.39% / 193 after merging main).
+   Std hello: check failures 31 -> 13, lowering failures 30 -> 11. M4 `f24_tait_array_map`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

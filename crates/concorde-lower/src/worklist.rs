@@ -365,6 +365,7 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
     };
+    cx.reveal_field_opaques()?;
     let mut st = Stats::default();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;

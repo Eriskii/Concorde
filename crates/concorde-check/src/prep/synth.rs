@@ -14,7 +14,7 @@ use concorde_ty::solve_cpu::world::Pred;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// The outermost `TY_IMPL` nodes strictly inside `n`, in pre-order (one pass over the subtree's node range).
-fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
+pub(super) fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     let (mut i, end) = (n + 1, n + size[n as usize]);
     while i < end {
@@ -41,7 +41,7 @@ impl PathRes<'_> {
 }
 
 /// Replaces the `ERROR(impl-trait)` leaves of `t` in occurrence order by `repl` (no memoization: equal leaves differ).
-fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
+pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
     let _ = leaf;
     if tcx.kind(t) == tk::ERROR && tcx.ent(t)[1] == err::IMPL_TRAIT {
         let r = repl.get(*next).copied().unwrap_or(t);
@@ -102,7 +102,7 @@ fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Ve
 /// Predicate rows of the bounds that are children of `holder` (an `impl Trait` node, or an associated-type bound
 /// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
 #[allow(clippy::too_many_arguments)]
-fn bound_rows(
+pub(super) fn bound_rows(
     dump: &Dump<'_>,
     paths: &PathRes<'_>,
     w: &World,
@@ -189,7 +189,21 @@ fn assoc_bound_rows(
 }
 
 /// A stand-in def for an opaque type (like the checker's closure defs: kind 0, no node), appended to every per-def table.
-fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+pub(super) fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+    new_opaque_def_named(f, w, parent, parent, k, node, rows)
+}
+
+/// `new_opaque_def` with its path under `path_parent` (a type alias `impl Trait`'s is the alias's, as rustc names it,
+/// while its parent def is the defining fn).
+pub(super) fn new_opaque_def_named(
+    f: &mut Facts,
+    w: &mut World,
+    parent: u32,
+    path_parent: u32,
+    k: usize,
+    node: u32,
+    rows: Vec<Pred>,
+) -> u32 {
     use concorde_ty::solve_cpu::world::DefInfo;
     let id = w.defs.len() as u32;
     w.defs.push(DefInfo { kind: 0, parent, name: NONE, node });
@@ -201,7 +215,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
     w.pred_first.push(w.preds.len() as u32);
     w.pred_count.push(rows.len() as u32);
     w.preds.extend(rows);
-    f.paths.push_child(parent, &format!("{{opaque#{k}}}"));
+    f.paths.push_child(path_parent, &format!("{{opaque#{k}}}"));
     f.gen_total.push(w.gen_total[parent as usize]);
     f.parents.push(parent);
     f.names.push(NONE);

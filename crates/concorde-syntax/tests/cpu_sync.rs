@@ -24,7 +24,7 @@ const SHADERS: [(&str, &str, u64); 5] = [
     ("parse.metal", include_str!("../shaders/parse.metal"), 0xc2197c7580bb5a66),
     ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x27e8b9f1f925fdfb),
     ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0x38b65523573ed84c),
-    ("arena.metal", include_str!("../shaders/arena.metal"), 0x7f81f73effbc3345),
+    ("arena.metal", include_str!("../shaders/arena.metal"), 0x54dd8a6633e69a11),
     ("tokens.metal", include_str!("../shaders/tokens.metal"), 0xab8e7c42339ca97a),
 ];
 

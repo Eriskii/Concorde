@@ -40,6 +40,7 @@ mod classify;
 mod classify_neon;
 mod env;
 mod errors;
+pub use errors::NO_PROGRESS;
 mod exec;
 mod file;
 mod look;

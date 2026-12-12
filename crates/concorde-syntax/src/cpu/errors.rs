@@ -43,6 +43,9 @@ pub fn collect_errors(
     errors
 }
 
+/// How the message of a unit out of its instruction budget (`ERR_FUEL`) starts.
+pub const NO_PROGRESS: &str = "internal: parser made no progress";
+
 /// The message of a unit that failed with `code` (what `collect_errors` reports for it).
 pub fn unit_error_message(program: &Program, code: u32, stack_words: u32) -> String {
     match code {
@@ -53,9 +56,7 @@ pub fn unit_error_message(program: &Program, code: u32, stack_words: u32) -> Str
         ERR_SKIPG | ERR_ENTER | ERR_EXIT => "unbalanced or unexpected delimiter".to_string(),
         ERR_SKIPX => "expected an expression".to_string(),
         ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
-        f if f & 0xFFF0_0000 == ERR_FUEL => {
-            format!("internal: parser made no progress {}", program.describe(f & 0xF_FFFF))
-        }
+        f if f & 0xFFF0_0000 == ERR_FUEL => format!("{NO_PROGRESS} {}", program.describe(f & 0xF_FFFF)),
         pc => program.describe(pc),
     }
 }

@@ -70,8 +70,10 @@ pub(crate) struct Inputs<'a> {
 
 /// Buffers of one parse attempt.
 pub(crate) struct Pass {
-    /// The command buffer's path budget (at most `isa::PATH_MAX`; `isa::DEEP_PATH` for a deep batch).
+    /// The command buffer's path budget (at most `isa::PATH_MAX`; `isa::DEEP_PATH` for a deep batch) and pool
+    /// (`isa::POOL`; `isa::DEEP_POOL` for each command buffer of a deep batch).
     pub path_budget: u32,
+    pub pool_budget: u32,
     pub uq: GpuBuffer<[u32; 4]>,
     pub ctl: GpuBuffer<u32>,
     pub lvl: GpuBuffer<u32>,
@@ -90,12 +92,13 @@ pub(crate) struct Pass {
 
 impl Pass {
     /// Fills the command buffer's pool (`ctl[CTL_POOL]`) and its path budget (`CTL_LVLMAX`, `CTL_PATH`, which starts
-    /// at what the budget leaves of `PATH_MAX`; docs/GPU-SAFETY.md). Called while encoding the first level and the
-    /// relocation: the values written before the commit are the ones the command buffer starts with.
-    fn arm_fuel(&self) {
+    /// at what the budget leaves of `PATH_MAX`; docs/GPU-SAFETY.md). Called while encoding the first level and, in a
+    /// pass of one command buffer, the relocation: the values written before the commit are the ones the command buffer
+    /// starts with. The later command buffers of a deep batch arm theirs on the GPU (`syn_fuel_arm`).
+    pub(crate) fn arm_fuel(&self) {
         let mut c = self.ctl.reinterpret::<u32>();
         let path0 = crate::isa::PATH_MAX - self.path_budget.min(crate::isa::PATH_MAX);
-        c.as_mut_slice()[5..9].copy_from_slice(&[crate::isa::POOL, 0, path0, 0]);
+        c.as_mut_slice()[5..9].copy_from_slice(&[self.pool_budget, 0, path0, 0]);
     }
 }
 
@@ -114,8 +117,9 @@ impl Parser {
     ) -> Result<Pass, String> {
         Ok(Pass {
             path_budget: crate::isa::PATH_MAX,
+            pool_budget: crate::isa::POOL,
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
-            ctl: ctx.alloc_zeroed::<u32>(9)?,
+            ctl: ctx.alloc_zeroed::<u32>(crate::isa::CTL_WORDS)?,
             lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
             args: ctx.alloc_buffer::<u32>(3 * (levels + 1))?,
             uerr: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
@@ -255,7 +259,6 @@ impl Parser {
         ast: &Ast,
         nodes_cap: usize,
     ) {
-        p.arm_fuel();
         let pcap = pool.cap as u32;
         let caps = [pcap, nodes_cap as u32];
         batch.bind_pipeline(ctx.pipeline("syn_rec_pos"));
@@ -314,6 +317,7 @@ impl Parser {
                 let b = ctx.begin_batch()?;
                 self.encode_levels(ctx, &b, pass, pool, inp, lim.levels..=lim.levels);
                 self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;
+                pass.arm_fuel();
                 self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
                 b.commit_and_wait()?
             };
@@ -341,11 +345,23 @@ impl Parser {
         let budget = pass.path_budget.min(crate::isa::PATH_MAX);
         let path = (ctl[7] as u64 + ctl[6] as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
         if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
+            // The command buffers of a deep batch before the last (`syn_fuel_arm`).
+            let used0 = crate::isa::CTL_USED0 as usize;
+            for k in 0..crate::isa::CTL_SLOTS as usize {
+                let (p, left) = (ctl[used0 + 2 * k], ctl[used0 + 2 * k + 1]);
+                if p == 0 && left == 0 {
+                    break;
+                }
+                let p = (p as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
+                eprintln!(
+                    "[syntax fuel] command buffer {k}: path {p} of {budget} steps, {left} steps of its pool left"
+                );
+            }
             eprintln!(
                 "[syntax fuel] path {path} of {budget} steps (the longest unit of each level, added up), pool {} of {} \
                  steps taken, longest record chain {} of {} links, {}",
-                crate::isa::POOL - ctl[5].min(crate::isa::POOL),
-                crate::isa::POOL,
+                pass.pool_budget - ctl[5].min(pass.pool_budget),
+                pass.pool_budget,
                 ctl[8],
                 crate::isa::REC_WALK_MAX,
                 gpu_ms.map_or(String::new(), |ms| format!(
@@ -356,7 +372,8 @@ impl Parser {
         }
         if ctl[4] != 0 {
             return Err(format!(
-                "concorde-syntax: {} record chain walks ran out of fuel (syn_rec_pos, syn_deep_queue)",
+                "{} {} record chain walks ran out of fuel (syn_rec_pos, syn_deep_queue)",
+                crate::deep::FUEL_ERR,
                 ctl[4]
             ));
         }
@@ -364,11 +381,12 @@ impl Parser {
         let out = pass.uerr.as_slice()[..units].iter().filter(|e| e[0] != NONE && e[1] & !0xFFF == ERR_FUEL).count();
         if out != 0 || ctl[5] == 0 {
             return Err(format!(
-                "concorde-syntax: the parser ran out of fuel ({out} units out of their budget of at most {} \
-                 instructions; command buffer pool {} of {} steps left; path budget {path} of {budget} steps used)",
+                "{} the parser ran out of fuel ({out} units out of their budget of at most {} instructions; command \
+                 buffer pool {} of {} steps left; path budget {path} of {budget} steps used)",
+                crate::deep::FUEL_ERR,
                 crate::isa::UNIT_FUEL_MAX,
                 ctl[5],
-                crate::isa::POOL,
+                pass.pool_budget,
             ));
         }
         Ok(())
@@ -405,6 +423,7 @@ impl Parser {
             pool_used: chunks * CHUNK as usize,
             retries,
             limits: Some(lim),
+            on_cpu: false,
         };
         let counts = pass.counts;
         Ok(ParseResult { ast, errors, stats, state: Some(ParseState { pool, counts, chunks }) })
@@ -446,7 +465,7 @@ impl Parser {
                 ERR_SKIPX => "expected an expression".to_string(),
                 ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
                 f if f & 0xFFF0_0000 == ERR_FUEL => {
-                    format!("internal: parser made no progress {}", self.program.describe(f & 0xF_FFFF))
+                    format!("{} {}", crate::cpu::NO_PROGRESS, self.program.describe(f & 0xF_FFFF))
                 }
                 pc => self.program.describe(pc),
             };

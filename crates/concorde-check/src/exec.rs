@@ -143,6 +143,10 @@ pub fn run(
     if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {threads} threads {}", crate::gpu::census::report());
     }
+    if crate::dbg::on(crate::dbg::PAR_DRAIN) {
+        eprint!("[check] {threads} threads {}", crate::gpu::punify::report());
+        eprint!("{}", crate::gpu::punify_metal::report());
+    }
     let mut all = out.into_inner().unwrap();
     all.sort_by_key(|x| x.0);
     let mut results: Vec<BodyResult> = (0..bodies.len()).map(|_| BodyResult::default()).collect();

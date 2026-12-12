@@ -42,6 +42,8 @@ pub struct Infer {
     pub own_drains: u64,
     /// The kids of the two sides of a step (reused by every drain).
     kids: (Vec<u32>, Vec<u32>),
+    /// Drains of this chunk so far.
+    pub n_drains: u32,
     /// Alias pairs whose equality waits for normalization (`(a, b)`).
     pub deferred: Vec<(u32, u32)>,
     pub st: InferStats,
@@ -63,6 +65,7 @@ impl Infer {
             cur_body: UNSET,
             own_drains: 0,
             kids: (vec![], vec![]),
+            n_drains: 0,
             deferred: vec![],
             st: InferStats::default(),
             last_fail: None,
@@ -260,9 +263,21 @@ impl Infer {
 
     /// Processes `eqs` until empty (one "pass" per drain). Failures are counted and recorded, processing continues.
     pub fn drain(&mut self, tcx: &mut Tcx) -> bool {
+        self.n_drains += 1;
         if self.census.is_some() {
             return self.drain_census(tcx);
         }
+        if !self.eqs.is_empty()
+            && crate::dbg::on(crate::dbg::PAR_DRAIN)
+            && let Some(ok) = self.drain_parallel(tcx)
+        {
+            return ok;
+        }
+        self.drain_seq(tcx)
+    }
+
+    /// The sequential drain (the stack, last pair first).
+    pub(crate) fn drain_seq(&mut self, tcx: &mut Tcx) -> bool {
         self.st.passes += 1;
         let mut ok = true;
         let (mut kp, mut kt) = std::mem::take(&mut self.kids);
@@ -287,6 +302,81 @@ impl Infer {
         self.kids = (kp, kt);
         self.st.max_pass_len = self.st.max_pass_len.max(n);
         ok
+    }
+
+    /// The drain as parallel unification (`gpu::punify`, `ECHK_PAR_DRAIN=1`): `None` when a body met a mismatch or the
+    /// passes ran out, after restoring the table (the sequential drain then runs, exactly as without the switch).
+    fn drain_parallel(&mut self, tcx: &mut Tcx) -> Option<bool> {
+        use crate::gpu::punify;
+        let pairs: Vec<(u32, u32, u32)> = self
+            .eqs
+            .iter()
+            .enumerate()
+            .map(|(k, &(a, b))| (a, b, self.eq_body.get(k).copied().unwrap_or(self.cur_body)))
+            .collect();
+        let snap = self.ivar.clone();
+        crate::gpu::punify_metal::note_drain(self.n_drains - 1, &snap, &pairs);
+        let tys = crate::gpu::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
+        let o = punify::drain_par(&tys, &mut self.ivar, &pairs, punify::PCaps::DEFAULT);
+        let redo = o.status != 0 || !o.marked.is_empty();
+        punify::note(&o, redo);
+        if redo {
+            self.ivar = snap;
+            return None;
+        }
+        if std::env::var_os("ECHK_PAR_CHECK").is_some() {
+            // The sequential drain on a copy: every variable must resolve to the same type.
+            let mut seq = Infer::new(0);
+            seq.ivar = snap;
+            seq.eqs = self.eqs.clone();
+            let seq_pairs = self.eqs.clone();
+            seq.drain_seq(tcx);
+            let mut bad = 0;
+            for v in 0..self.ivar.len() as u32 {
+                let t = tcx.infer(v, 0);
+                let (a, b) = (tcx.resolve_all(t, &self.ivar), tcx.resolve_all(t, &seq.ivar));
+                if a != b {
+                    bad += 1;
+                    if bad <= 3 {
+                        let pr = |x: u32| format!("{x} {:?}", tcx.ent(x));
+                        eprintln!("par drain differs at variable {v}: parallel {} sequential {}", pr(a), pr(b));
+                        if bad == 1 && std::env::var_os("ECHK_PAR_TRACE").is_some() {
+                            let desc = |tcx: &Tcx, x: u32| -> String {
+                                let e = tcx.ent(x);
+                                let mut s = format!("{x}{e:?}");
+                                if matches!(e[0], tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF) && e[2] != 0 {
+                                    let l = tcx.list(e[2]).to_vec();
+                                    s += &format!(" args {:?}", l.iter().map(|&k| (k, tcx.ent(k))).collect::<Vec<_>>());
+                                }
+                                if e[0] == tk::TUPLE {
+                                    s += &format!(" elems {:?}", tcx.list(e[1]).to_vec());
+                                }
+                                s
+                            };
+                            for (i, &(p, t)) in seq_pairs.iter().enumerate() {
+                                eprintln!("  pair {i}: {} = {}", desc(tcx, p), desc(tcx, t));
+                            }
+                            for w in 0..self.ivar.len() {
+                                if self.ivar[w] != seq.ivar[w] {
+                                    eprintln!(
+                                        "  var {w}: par {} seq {}",
+                                        desc(tcx, self.ivar[w]),
+                                        desc(tcx, seq.ivar[w])
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            punify::note_check(bad);
+        }
+        self.eqs.clear();
+        self.queue_drained();
+        self.deferred.extend(o.deferred.iter().map(|d| (d.0, d.1)));
+        self.st.passes += 1;
+        self.st.steps += o.steps;
+        Some(true)
     }
 
     pub(crate) fn step(&mut self, tcx: &mut Tcx, p: u32, t: u32, kp: &mut Vec<u32>, kt: &mut Vec<u32>) -> bool {

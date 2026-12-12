@@ -276,6 +276,21 @@ impl Solver<'_> {
         }
     }
 
+    /// Whether `a` is a rigid projection (rooted at a type parameter, no inference variable) and `b` a type of another
+    /// head (not an alias, a variable or an error).
+    fn rigid_against_other(&self, a: u32, b: u32) -> bool {
+        if a == UNSET || b == UNSET || a == 0 || b == 0 || (a | b) & CONST_TAG != 0 {
+            return false;
+        }
+        self.tcx.kind(a) == tk::ALIAS_PROJ
+            && self.tcx.flags(a) & tf::HAS_INFER == 0
+            && self.rooted_at_param(a)
+            && !matches!(
+                self.tcx.kind(b),
+                tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE | tk::INFER | tk::ERROR
+            )
+    }
+
     /// Whether `t` is a projection whose arguments still hold inference variables (it may normalize once they are known).
     fn open_alias(&self, t: u32) -> bool {
         t != UNSET && t & CONST_TAG == 0 && self.tcx.kind(t) == tk::ALIAS_PROJ && self.tcx.flags(t) & tf::HAS_INFER != 0
@@ -401,7 +416,23 @@ impl Solver<'_> {
                     }
                 }
                 let (a, b) = (self.resolved(w, side[0]), self.resolved(w, side[1]));
-                if unify_tgt(&self.tcx, a, b, &mut w.st) { OblRes::Done } else { OblRes::Fail(Answer::of(Status::No)) }
+                let before = w.st.deferred.len();
+                if !unify_tgt(&self.tcx, a, b, &mut w.st) {
+                    return OblRes::Fail(Answer::of(Status::No));
+                }
+                // The unification leaves alias pairs to the caller. A projection the normalization above kept (rooted
+                // at a type parameter, no inference variable in it) is a rigid type, as in rustc: against a type of
+                // another head it is a mismatch. `VecDeque<T>: SpecFromIter<?U, <I as IntoIterator>::IntoIter>` matched
+                // the specializing `impl SpecFromIter<T, vec::IntoIter<T>>` and `..<T, vec_deque::IntoIter<T>>` through
+                // that pair, and the two left the generic impl ambiguous.
+                for k in before..w.st.deferred.len() {
+                    let (x, y, _) = w.st.deferred[k];
+                    let (x, y) = (self.resolved(w, x), self.resolved(w, y));
+                    if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
+                        return OblRes::Fail(Answer::of(Status::No));
+                    }
+                }
+                OblRes::Done
             }
         }
     }

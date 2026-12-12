@@ -14,7 +14,7 @@ use concorde_ty::solve_cpu::world::Pred;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// The outermost `TY_IMPL` nodes strictly inside `n`, in pre-order (one pass over the subtree's node range).
-fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
+pub(super) fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     let (mut i, end) = (n + 1, n + size[n as usize]);
     while i < end {
@@ -41,7 +41,7 @@ impl PathRes<'_> {
 }
 
 /// Replaces the `ERROR(impl-trait)` leaves of `t` in occurrence order by `repl` (no memoization: equal leaves differ).
-fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
+pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
     let _ = leaf;
     if tcx.kind(t) == tk::ERROR && tcx.ent(t)[1] == err::IMPL_TRAIT {
         let r = repl.get(*next).copied().unwrap_or(t);
@@ -102,7 +102,7 @@ fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Ve
 /// Predicate rows of the bounds that are children of `holder` (an `impl Trait` node, or an associated-type bound
 /// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
 #[allow(clippy::too_many_arguments)]
-fn bound_rows(
+pub(super) fn bound_rows(
     dump: &Dump<'_>,
     paths: &PathRes<'_>,
     w: &World,
@@ -189,7 +189,21 @@ fn assoc_bound_rows(
 }
 
 /// A stand-in def for an opaque type (like the checker's closure defs: kind 0, no node), appended to every per-def table.
-fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+pub(super) fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+    new_opaque_def_named(f, w, parent, parent, k, node, rows)
+}
+
+/// `new_opaque_def` with its path under `path_parent` (a type alias `impl Trait`'s is the alias's, as rustc names it,
+/// while its parent def is the defining fn).
+pub(super) fn new_opaque_def_named(
+    f: &mut Facts,
+    w: &mut World,
+    parent: u32,
+    path_parent: u32,
+    k: usize,
+    node: u32,
+    rows: Vec<Pred>,
+) -> u32 {
     use concorde_ty::solve_cpu::world::DefInfo;
     let id = w.defs.len() as u32;
     w.defs.push(DefInfo { kind: 0, parent, name: NONE, node });
@@ -201,7 +215,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
     w.pred_first.push(w.preds.len() as u32);
     w.pred_count.push(rows.len() as u32);
     w.preds.extend(rows);
-    f.paths.push_child(parent, &format!("{{opaque#{k}}}"));
+    f.paths.push_child(path_parent, &format!("{{opaque#{k}}}"));
     f.gen_total.push(w.gen_total[parent as usize]);
     f.parents.push(parent);
     f.names.push(NONE);
@@ -288,6 +302,8 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
+    let sizedness =
+        ["core::marker::Sized", "core::marker::MetaSized", "core::marker::PointeeSized"].map(|p| f.lookup(p));
     for (d, impls, ret_impls) in sites {
         let d = *d;
         let sig = w.ty_of[d as usize];
@@ -306,6 +322,31 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in impls.iter().enumerate() {
             rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
+            // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
+            // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
+            // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
+            // the adapter was found.
+            let (mut relaxed, mut explicit) = (false, false);
+            for b in dump.children(im) {
+                if dump.kind(b) != k::TRAIT_BOUND {
+                    continue;
+                }
+                let Some(rs) = paths.get(b) else { continue };
+                if res::class(rs) == res::DEF && sizedness.contains(&res::payload(rs)) {
+                    if dump.flags(b) & k::F_MAYBE != 0 {
+                        relaxed = true;
+                    } else {
+                        explicit = true;
+                    }
+                }
+            }
+            if !explicit {
+                let tr = sizedness[relaxed as usize];
+                if tr != u32::MAX {
+                    let la = tcx.intern_list(&[repl[j]]);
+                    rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+                }
+            }
         }
         // The def's own rows first (relocated to the end of the table, new ones appended), then the opaque defs.
         let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);

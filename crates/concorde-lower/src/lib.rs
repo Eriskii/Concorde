@@ -39,6 +39,7 @@ pub mod llvm;
 pub mod merge;
 pub mod merge_data;
 pub mod moves;
+pub mod offset_of;
 pub mod panic;
 pub mod pat;
 pub mod pat_bind;

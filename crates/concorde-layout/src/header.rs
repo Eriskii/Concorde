@@ -79,6 +79,11 @@ impl<'a> HeaderCx<'a> {
         &self.table
     }
 
+    /// The ADT table to change, while no other context shares it (before the lowering shards start).
+    pub fn table_mut(&mut self) -> Option<&mut AdtTable> {
+        Arc::get_mut(&mut self.table)
+    }
+
     /// Forgets the ADT instances and the solver's goals (a cold start; the interner keeps its types).
     pub fn forget(&mut self) {
         self.shapes.clear();

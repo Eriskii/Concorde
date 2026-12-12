@@ -662,7 +662,9 @@ Since complete's third round ("complete2", 2026-12-12):
    Oracle after 47-53: 10,712 compared, 99.36% exact, 252 semantic (from 10,705 / 99.32% / 310). Std hello: 54,098
    bodies clean (54,074), stubs 104 -> 84 (rules 45-53, with the lowering's `try` blocks and `FnPtr::addr`, LOWER.md).
    M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
-   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
+   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites), but coercion records
+   are on `driver::STALE` (since 9853d80, before rule 49): `Stepper::end` has the CPU rule decide every coercion, so
+   the kernel's verdict is never used ("complete3", from the code; the lockstep path was not run).
 
 54. **A struct literal through a type alias** (`gen_misc.rs`, `gen_struct`): `os_unfair_lock { .. }` with `type
    os_unfair_lock = os_unfair_lock_s` is the aliased struct with the alias's arguments (was "struct literal path").
@@ -719,6 +721,68 @@ Since the tests/ui sweep's fixes ("sweep", 2026-12-12; M4 `f18`-`f20`):
    relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
    contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move
    by a pattern.
+
+From agent "complete3" (2026-12-12):
+
+67. **An obligation whose selection leaves impl parameters unbound stays pending** (`fire_oblig.rs`; the answer through
+   `fire.rs`, `solve_trait_ans`): `&?X: PartialEq<[{integer}; 2]>` selects `impl PartialEq<[U; N]> for &[T]`, whose
+   `T` only `?X` determines (the solver answers `Err(Unbound)`); rustc keeps the obligation, and its nested `T:
+   PartialEq<U>` makes the literals `u32` once `?X` (an index output still to normalize) is `[u32]`. It was dropped,
+   the literals fell back to `i32`, and `assert_eq!(&log.borrow()[..], [50000001, ..])` called a stub
+   `SpecArrayEq::spec_eq::<u32, i32>` (tests/ui `drop/issue-23611-enum-swap-in-drop`). It waits while an argument
+   holds an inference variable, retried when one changes. `String::from_utf16le` / `be` check now.
+68. **`Trait::<A>::method` takes the trait's arguments from the path** (`gen_misc.rs`, `gen_path`): the segment before
+   the method's gives the trait's parameters after `Self`, the last one the method's own (the trait segment's were
+   taken for the method's and dropped). `Extend::<(K, V)>::extend_reserve(self, n)` in the `(&K, &V)` impls of
+   `HashMap` / `HashSet` (std's and hashbrown's, 5 bodies) left `A` to inference.
+69. Solver: **among several where-clauses that match, rustc's preferences** (`assemble.rs`): a clause that matches only
+   by taking an unnormalized projection for the goal's type (`clause_matches` assumes such pairs equal) loses to one
+   that matches exactly, and a where-clause beats an associated type's item bound (the env holds both, `env.rs`;
+   rustc keeps alias bounds apart and prefers the where-clause). `Iterator::try_collect`'s `<I::Item as
+   Try>::Residual: Residual<?U>` matched `..: Residual<B>` (the where-clause) and `..: Residual<<I::Item as
+   Try>::Output>` (`type Residual: Residual<Self::Output>`): ambiguous, so `?U` stayed open. `try_collect`,
+   `try_find`, `try_reduce` check now.
+70. **An `impl Trait` parameter is `Sized`** (`prep/synth.rs`, `synth_params`): the implicit sizedness bound of a type
+   parameter, `MetaSized` with `?Sized`, none with an explicit one (as `sizedness_of_bounds` in `preds.metal`). It had
+   none, so `Enumerate<impl Iterator>: Iterator` (`I: Sized` in the impl) failed and no adapter method over an
+   `impl Trait` parameter was found (`VecDeque::write_iter`, `resize_with`).
+71. **A method probe gives a trait's const parameters const variables** (`probe.rs`, `trait_applicable`): a type
+   variable there matched no impl (`iter.spec_next_chunk()` in `core::array::iter_next_chunk`, `SpecNextChunk<T,
+   const N: usize>`).
+
+   Oracle after 67-71: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
+   bodies clean (54,472), check failures 45 -> 31, lowering failures 34 -> 30, stubs 60 -> 56. M4
+   `f16_pending_obligations`.
+72. **A projection whose selected impl leaves parameters unbound is undecided, not a mismatch** (`fire.rs`,
+   `solve_proj`; the solver's `step_proj` passes the selection's `Unbound` on): `<&mut Drain<?T, ?F> as
+   FnOnce<(usize,)>>::Output` (`impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`) waits while its
+   arguments hold variables, as rule 67's obligations. It was dropped as a mismatch, so `try_from_fn`'s `R` in
+   `[T; N]::try_map` stayed open (and with it every `[T; N]::map`, a stub).
+73. Solver: **a rigid projection does not equal a type of another head** (`step_cand.rs`, `Obl::Eq`,
+   `rigid_against_other`): of the alias pairs an impl header's match leaves, one whose projection the normalization
+   kept (rooted at a type parameter, no variable in it) against an ADT, a reference, a parameter.. fails the
+   candidate, as rustc's rigid aliases do. `VecDeque<T>: SpecFromIter<?U, <I as IntoIterator>::IntoIter>` matched the
+   specializing impls for `vec::IntoIter<T>` and `vec_deque::IntoIter<T>`, which left the generic one ambiguous
+   (`VecDeque`'s `from_iter`).
+74. Solver: **a projection on a concrete type may match a type parameter in a where-clause** (`unify.rs`,
+   `clause_matches`; narrows rule 18 to projections rooted at type parameters): env clauses are not normalized, and
+   `F: FnMut(B, Self::Item) -> R` in `impl Iterator for vec_deque::IntoIter<T, A>` is `<F as FnOnce<(B,
+   <IntoIter<T, A> as Iterator>::Item)>>::Output == R`, which answers the goal `<F as FnOnce<(B, T)>>::Output`
+   (`try_fold`, `try_rfold`). Rule 69's exact matches still win over it.
+75. **Type alias `impl Trait`** (`prep/tait.rs`, before the constructor signatures): an alias whose type has `impl Trait`
+   leaves, defined by a fn of its module with `#[define_opaque(Alias)]` (read from the tokens around the fn, as the
+   stability attributes are), gets one opaque def per leaf, parented to that fn like its own return-position `impl
+   Trait` (`opaque_body` opens it in that body, the solver knows it through its bounds elsewhere); the leaves are
+   replaced in the alias's type and in the types of the defs that name it in their header (fields, fn signatures,
+   found through the resolver's header paths; a fn's own `impl Trait` leaves are kept for `synth`). The header
+   lowering is untouched: its `ERROR(impl-trait)` leaves are replaced in pre-order. Scope: the alias and the fn
+   without type or const parameters (std's two: `backtrace::helper::LazyResolve`, `sys::paths::unix::SplitPaths`);
+   others keep the error. An opaque's path is the alias's (`LazyResolve::{opaque#0}`, as rustc names it; its parent
+   def is the fn). Lowering reveals the opaques in ADT field types before the shards start (LOWER.md).
+   `std::env::split_paths`, `Backtrace::capture` and the like were stubs (15 lowering and 9 check failures).
+
+   Oracle after 72-75: 10,724 compared, 99.41% exact, 190 semantic (from 10,722 / 99.39% / 193 after merging main).
+   Std hello: check failures 31 -> 13, lowering failures 30 -> 11. M4 `f24_tait_array_map`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

@@ -111,7 +111,8 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
 }
 
 /// A where-clause against a goal (`unify_args`, rigid). Of the alias pairs the unification left (assumed equal), a
-/// projection against a type parameter, or two projections of different items on type parameters, are not a match:
+/// projection rooted at a type parameter against a type parameter, or two projections of different items on type
+/// parameters, are not a match:
 /// `<<I as IntoIterator>::IntoIter as Iterator>::Item == I::Item` (elaborated from `I: IntoIterator`) answered
 /// `<Self as Iterator>::Item` with `I::Item`, and made `Self::Item: Iterator` hold. (A projection against another type
 /// still matches: the clauses are not normalized, `<Iter<'a, T> as Iterator>::Item` is `&'a T`.)
@@ -121,25 +122,29 @@ pub fn clause_matches(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState) 
 
 /// `clause_matches`, at a nesting `depth` of projection arguments compared (bounded: past 8 the pair is assumed equal).
 fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, depth: u32) -> bool {
+    let on_param = |e: [u32; 4]| {
+        let mut s = tcx.list(e[2]).first().copied().unwrap_or(0);
+        for _ in 0..16 {
+            if s == 0 || s & crate::consts::CONST_TAG != 0 || tcx.kind(s) != tk::ALIAS_PROJ {
+                break;
+            }
+            s = tcx.list(tcx.ent(s)[2]).first().copied().unwrap_or(0);
+        }
+        s != 0 && s & crate::consts::CONST_TAG == 0 && tcx.kind(s) == tk::PARAM
+    };
     unify_args(tcx, clause, goal, st, true)
         && st.deferred.iter().all(|&(a, b, _)| {
             let (ea, eb) = (tcx.ent(a), tcx.ent(b));
             match (ea[0], eb[0]) {
-                (tk::PARAM, tk::ALIAS_PROJ) | (tk::ALIAS_PROJ, tk::PARAM) => false,
+                // A projection rooted at a type parameter is rigid; one on a concrete type may normalize to the
+                // parameter (`<vec_deque::IntoIter<T, A> as Iterator>::Item` is `T`: `F: FnMut(B, Self::Item) -> R` in
+                // that impl's `try_fold` answers `<F as FnOnce<(B, T)>>::Output`).
+                (tk::PARAM, tk::ALIAS_PROJ) => !on_param(eb),
+                (tk::ALIAS_PROJ, tk::PARAM) => !on_param(ea),
                 // Two projections of different items rooted at type parameters (`<F as Float>::Int`,
                 // `<<F as HFloat>::D as DFloat>::H`) are different rigid types; of one item, they are equal when
                 // their arguments are (`<F::Int as HInt>::D` is not `<<<F::Int as HInt>::D as DInt>::H as HInt>::D`).
                 (tk::ALIAS_PROJ, tk::ALIAS_PROJ) => {
-                    let on_param = |e: [u32; 4]| {
-                        let mut s = tcx.list(e[2]).first().copied().unwrap_or(0);
-                        for _ in 0..16 {
-                            if s == 0 || s & crate::consts::CONST_TAG != 0 || tcx.kind(s) != tk::ALIAS_PROJ {
-                                break;
-                            }
-                            s = tcx.list(tcx.ent(s)[2]).first().copied().unwrap_or(0);
-                        }
-                        s != 0 && s & crate::consts::CONST_TAG == 0 && tcx.kind(s) == tk::PARAM
-                    };
                     if !(on_param(ea) && on_param(eb)) {
                         return true;
                     }

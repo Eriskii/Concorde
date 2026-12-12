@@ -671,6 +671,24 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   packs the lanes' top bits. Float `reduce_max`/`min` use `fmax`/`fmin` (they compared float bits as integers).
   `maximum_number_nsz`/`minimum_number_nsz`, the libm lane functions (`fsin` .. `flog10`, `rem`), `select_bitmask`,
   `gather`/`scatter`, `masked_load`/`masked_store` and the pointer-lane casts are lane loops too (`simd_memory`).
+- **`offset_of!`** (`offset_of.rs`; "complete3"): `builtin # offset_of(Type, f.g)` keeps its arguments as an unparsed
+  delimiter group (the checker types the node `usize`), so the lowering reads the tokens (`::` comes as two `:`
+  tokens, a macro fragment's invisible delimiters as empty ones): the container is a non-generic struct or union
+  found by its name (with a first segment that starts its def path, `libc::sockaddr_un`; else the body's crate, then
+  module, decides among several), the fields named or tuple indices, nested; the offsets are the layout's. A generic
+  container is still an error. std's `SUN_PATH_OFFSET` (every Unix socket address) was a stub. M4 `f25_offset_of`.
+- **Calls through a reference with its own `Fn*` impl** (`call.rs`, `call_callable`; "complete3"): when the checker
+  names the call on the reference itself (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, `generator(i)` in
+  `try_from_fn_erased`), the callee is not peeled to its pointee (which has no impl: `[T; N]::map` failed to
+  resolve `<Drain<..> as FnMut>::call_mut`); it goes the way of an ADT with its own impls.
+- **Opaque types in field types** (`ty.rs`, `reveal_field_opaques`, called once in `lower_all`; "complete3"): a type
+  alias `impl Trait` (TYPES.md rule 75) can put an opaque type into a field (`LazyLock<Capture, LazyResolve>` in
+  `Backtrace`); the layout reads field types from the ADT table without the typed bodies, so before the shards share
+  the table, every field type with an opaque gets its hidden type (`reveal`, the defining fn's return type).
+- **Patterns naming an absent variant** (`pat.rs`, `test_variant`; "complete3"): an enum laid out with one variant
+  (the others uninhabited: `Result<(), Infallible>`, `ControlFlow<NeverShortCircuitResidual, ()>`) matches a pattern
+  of another variant never. It used to match always, so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first
+  arm and trapped: every `std::array::from_fn` (through `try_from_fn`'s `ControlFlow`) trapped.
 - **Discriminants** (`expr_cast.rs`, `discr_value`): the ADT table keeps each discriminant truncated to its type;
   a signed one is sign-extended (`Ordering::Less` of `repr(i8)` was 255, so derived comparisons of `Ordering` failed
   and flt2dec's dragon ran off its buffer). A discriminant may name a const item of the enum's module

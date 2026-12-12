@@ -449,6 +449,11 @@ impl Fx<'_, '_, '_> {
             k::E_CLOSURE => self.closure_expr(n),
             k::E_TRY => self.try_expr(n),
             k::E_FORMAT_ARGS => self.format_args(n),
+            k::E_BUILTIN
+                if self.cx.f.syms.get(self.tb.body.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") =>
+            {
+                self.offset_of_expr(n)
+            }
             k::E_LET => Err("`let` outside a condition".into()),
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }

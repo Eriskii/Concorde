@@ -241,6 +241,9 @@ pub struct Chk<'w> {
     pub probe_ambiguous: bool,
     /// `solve_trait` evaluates nested obligations too (index and operator goals).
     pub use_eval: bool,
+    /// `solve_trait` registers the where-clauses of the impl it selected that still hold inference variables as
+    /// obligations of the body (`nested_obligations`; registered obligations set it).
+    pub register_nested: bool,
     /// Distinguishes closure def ids of different chunks run by one worker.
     pub closure_salt: u32,
     /// Closure node -> its return type variable; fake closure defs and their printed paths.

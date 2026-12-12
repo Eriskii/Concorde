@@ -52,7 +52,9 @@ impl Chk<'_> {
         let sh = self.shallow(args[0]);
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
+        self.register_nested = true;
         let st = self.solve_trait(bi, p.a, &args, true);
+        self.register_nested = false;
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::OBL) {
             eprintln!("  -> {st:?}");

@@ -399,6 +399,9 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         base.push(total);
         total += w.n;
     }
+    // Pass 2 writes `total` rows through raw pointers: more than the columns hold (an arena whose subtree sizes
+    // overlap, so a run copies nodes twice) must stop here, not overwrite the heap.
+    assert!(total as usize <= cols.cap(), "splice: {total} nodes for columns of {}", cols.cap());
     // Pass 2: every file's rows and runs written in place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());

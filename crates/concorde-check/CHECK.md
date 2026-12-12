@@ -130,6 +130,8 @@ cargo run --release -p concorde-check --example check -- --oracle core=DIR_CORE 
     --limit 100000 --max-nodes 400 --threads 16 [--only SUBSTR --dump]
 cargo run --release -p concorde-check --example check -- --oracle prog=DIR --prog path/to/prog.rs --max-nodes 100000
 CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test oracle -- --test-threads=1
+# std hello's check alone, N runs per thread count, with a hash of every result (docs/SPEED.md, "How to measure")
+CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=7,1,16 target/release/concorde build examples/hello_m3.rs -o /tmp/h
 ```
 `ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,

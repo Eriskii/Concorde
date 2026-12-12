@@ -3,6 +3,7 @@
 //! See `FORMAT.md` for the input and output contracts and `docs/MIDDLE.md` ("concorde-resolve") for the design.
 
 pub mod bodies;
+pub mod chained;
 pub mod consts;
 pub mod cpu;
 mod gpu;
@@ -18,7 +19,7 @@ pub mod twin;
 use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
-pub use pipeline::resolve_headers;
+pub use pipeline::{ResolveBegun, resolve_headers, resolve_headers_begin};
 pub use tables::{Limits, Params, ResolveStats, Resolved};
 
 const COMMON: &str = include_str!("../shaders/common.metal");

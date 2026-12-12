@@ -9,6 +9,7 @@
 //!
 //! One GPU thread per body (`res_body_count`, a scan, `res_body_paths`), with a CPU twin in kernel shape
 //! (`crate::twin`) that gives the same records; every kernel loop has fuel and each body a status word (`consts::bst`).
+//! `chained.rs` commits the same passes without waiting, for a caller that queues them behind other work.
 
 use crate::consts::{bst, slot};
 use crate::input::{ArenaView, Hygiene};
@@ -41,6 +42,23 @@ pub struct BodyRes {
 }
 
 impl BodyRes {
+    /// Fails if a kernel loop ran out of fuel (`count_fuel`: the counting pass's), wrote more records than it counted
+    /// or more locals than it bounded.
+    pub(crate) fn check(&self, count_fuel: u32) -> Result<(), String> {
+        let fatal = self.count(bst::FUEL | bst::OUT | bst::LOCALS);
+        if fatal != 0 || count_fuel != 0 {
+            return Err(format!(
+                "body resolver: {} bodies ran out of loop fuel (consts::fuel; counting pass: {}), {} wrote more records \
+                 than counted, {} more locals than bounded",
+                self.count(bst::FUEL),
+                count_fuel != 0,
+                self.count(bst::OUT),
+                self.count(bst::LOCALS)
+            ));
+        }
+        Ok(())
+    }
+
     /// The records of body `t`.
     pub fn of(&self, t: usize) -> &[[u32; 3]] {
         &self.recs[self.off[t] as usize..self.off[t + 1] as usize]
@@ -65,7 +83,11 @@ const CHUNK: usize = 1 << 17;
 /// each group holds one body of every size class. Each group takes as long as its longest thread, and threads of
 /// similar size diverge on every branch: on the std graph this order takes 13.8 ms of GPU time, the arena order 20
 /// ms and largest-first 52 ms.
-fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
+pub(crate) fn chunk() -> usize {
+    std::env::var("CONCORDE_BODY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(1)
+}
+
+pub(crate) fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
     // Sizes read once (the comparisons of a sort by a key read the arena column 2 million times: 2 to 3 ms), ties
     // in list order as in a stable sort.
     let mut keyed: Vec<(std::cmp::Reverse<u32>, u32)> =
@@ -99,10 +121,9 @@ impl Resolved {
         merge: bool,
     ) -> Result<BodyRes, String> {
         let t0 = Instant::now();
-        let chunk = std::env::var("CONCORDE_BODY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(1);
         let mut out = BodyRes { bodies: bodies.to_vec(), off: vec![0], ..Default::default() };
         let mut count_fuel = 0;
-        for part in bodies.chunks(chunk) {
+        for part in bodies.chunks(chunk()) {
             let (recs, off, status, cf) = self.run_bodies(ctx, arena, hyg, part, merge, None, &mut out)?;
             count_fuel |= cf;
             let base = out.recs.len() as u32;
@@ -116,17 +137,7 @@ impl Resolved {
             out.status.extend(status);
         }
         out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let fatal = out.count(bst::FUEL | bst::OUT | bst::LOCALS);
-        if fatal != 0 || count_fuel != 0 {
-            return Err(format!(
-                "body resolver: {} bodies ran out of loop fuel (consts::fuel; counting pass: {}), {} wrote more records \
-                 than counted, {} more locals than bounded",
-                out.count(bst::FUEL),
-                count_fuel != 0,
-                out.count(bst::OUT),
-                out.count(bst::LOCALS)
-            ));
-        }
+        out.check(count_fuel)?;
         Ok(out)
     }
 
@@ -175,10 +186,25 @@ impl Resolved {
         heads: Option<&GpuBuffer<u32>>,
         out: &mut BodyRes,
     ) -> Result<(Vec<[u32; 3]>, Vec<u32>, Vec<u32>, u32), String> {
-        let nb = bodies.len();
-        if nb == 0 {
+        if bodies.is_empty() {
             return Ok((vec![], vec![0], vec![], 0));
         }
+        let count = Resolved::count_begin(ctx, arena, bodies, heads)?;
+        let paths = self.paths_begin(ctx, arena, hyg, count, merge, heads, None)?;
+        let (parts, gpu_ms) = paths.wait()?;
+        out.gpu_ms.extend(gpu_ms);
+        Ok(parts)
+    }
+
+    /// The counting pass of `bodies` (`res_body_count`, or `res_head_count` with `heads`) and the scan of its counts,
+    /// committed. It reads the arena only, so it can run before or beside the resolver.
+    pub(crate) fn count_begin(
+        ctx: &MetalContext,
+        arena: &ArenaView,
+        bodies: &[u32],
+        heads: Option<&GpuBuffer<u32>>,
+    ) -> Result<BodyCount, String> {
+        let nb = bodies.len();
         // The leaves, then the body each thread takes.
         let mut list = Vec::with_capacity(2 * nb);
         list.extend_from_slice(bodies);
@@ -203,7 +229,25 @@ impl Resolved {
         batch.set_bytes(30, &n);
         batch.dispatch_threads(nb, 64);
         scan::encode_scan_u32_total(ctx, &batch, &counts, &counts, &total, 2 * nb + 2)?;
-        out.gpu_ms.push(batch.commit_and_wait()?);
+        Ok(BodyCount { nb, leaves, counts, cstat, pending: batch.commit() })
+    }
+
+    /// Waits for the counting pass and commits the paths pass (and the merge) into buffers of the counted sizes. With
+    /// `after`, the command buffer first reads a word of that buffer (into a scratch word): Metal then starts the pass
+    /// after the command buffers committed before it that write `after`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paths_begin(
+        &self,
+        ctx: &MetalContext,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        count: BodyCount,
+        merge: bool,
+        heads: Option<&GpuBuffer<u32>>,
+        after: Option<&GpuBuffer<u32>>,
+    ) -> Result<PathsBegun, String> {
+        let BodyCount { nb, leaves, counts, cstat, pending } = count;
+        let gpu_ms = vec![pending.wait()?];
         let c = counts.as_slice();
         let n_recs = c[nb] as usize;
         let n_locals = (c[2 * nb + 1] - c[nb + 1]) as usize;
@@ -217,11 +261,15 @@ impl Resolved {
         };
         let mut params = self.params;
         params.n_defs = self.n(slot::DEFS) as u32;
-        params.n_bodies = n;
+        params.n_bodies = nb as u32;
         params.out_cap = n_recs as u32;
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
         let batch = ctx.begin_batch()?;
+        if let Some(a) = after {
+            let word = ctx.alloc_buffer::<u32>(1)?;
+            concorde_gpu::ops::encode_copy_u32(ctx, &batch, a, &word, 1usize)?;
+        }
         batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_paths" } else { "res_body_paths" }));
         bind_tab(&batch, self);
         batch.set_buffer(17, arena.head);
@@ -246,12 +294,7 @@ impl Resolved {
             let nr = n_recs as u32;
             self.encode_merge(ctx, &batch, arena, &bout, &nr, n_recs);
         }
-        out.gpu_ms.push(batch.commit_and_wait()?);
-        let off: Vec<u32> = c[..nb + 1].to_vec();
-        let b = bout.as_slice();
-        let recs = b[..n_recs].iter().map(|r| [r[0], r[1], r[2]]).collect();
-        let status = b[n_recs..n_recs + nb].iter().map(|r| r[0]).collect();
-        Ok((recs, off, status, cstat.as_slice()[0]))
+        Ok(PathsBegun { nb, n_recs, counts, cstat, bout, gpu_ms, pending: batch.commit() })
     }
 
     /// `res_body_merge` over the first `n` records of `recs` (`total` holds `n`).
@@ -264,6 +307,19 @@ impl Resolved {
         total: &u32,
         n: usize,
     ) {
+        self.bind_merge(ctx, batch, arena, recs);
+        batch.set_bytes(6, total);
+        batch.dispatch_threads(n, 64);
+    }
+
+    /// `res_body_merge` and its buffers but the record count (buffer 6).
+    pub(crate) fn bind_merge(
+        &self,
+        ctx: &MetalContext,
+        batch: &concorde_gpu::CommandBatch,
+        arena: &ArenaView,
+        recs: &concorde_gpu::GpuBuffer<[u32; 4]>,
+    ) {
         batch.bind_pipeline(ctx.pipeline("res_body_merge"));
         batch.set_buffer(0, arena.head);
         batch.set_buffer(1, recs);
@@ -271,8 +327,6 @@ impl Resolved {
         batch.set_buffer(3, &self.pres);
         batch.set_buffer(4, &self.pflags);
         batch.set_buffer(5, &self.counts);
-        batch.set_bytes(6, total);
-        batch.dispatch_threads(n, 64);
     }
 
     /// Writes the records of type paths and trait bounds into the header path table (`pres`, `pflags`), in place of
@@ -288,5 +342,49 @@ impl Resolved {
         let batch = ctx.begin_batch()?;
         self.encode_merge(ctx, &batch, arena, &bout, &(n as u32), n);
         batch.commit_and_wait()
+    }
+}
+
+/// A counting pass committed by `Resolved::body_count_begin`.
+#[must_use = "a committed counting pass must be used by `body_paths_begin` (or abandoned)"]
+pub struct BodyCount {
+    pub(crate) nb: usize,
+    /// The leaves, then the body each thread takes.
+    pub(crate) leaves: GpuBuffer<u32>,
+    pub(crate) counts: GpuBuffer<u32>,
+    pub(crate) cstat: GpuBuffer<u32>,
+    pub(crate) pending: concorde_gpu::PendingBatch,
+}
+
+impl BodyCount {
+    /// Waits for what was committed, for a caller that drops it.
+    pub fn abandon(self) {
+        let _ = self.pending.wait();
+    }
+}
+
+/// A paths pass committed by `paths_begin`.
+pub(crate) struct PathsBegun {
+    pub(crate) nb: usize,
+    n_recs: usize,
+    counts: GpuBuffer<u32>,
+    cstat: GpuBuffer<u32>,
+    bout: GpuBuffer<[u32; 4]>,
+    gpu_ms: Vec<f64>,
+    pub(crate) pending: concorde_gpu::PendingBatch,
+}
+
+impl PathsBegun {
+    /// Waits; the records, their offsets, the status words, the counting pass's status, and the GPU times.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn wait(self) -> Result<((Vec<[u32; 3]>, Vec<u32>, Vec<u32>, u32), Vec<f64>), String> {
+        let mut gpu_ms = self.gpu_ms;
+        gpu_ms.push(self.pending.wait()?);
+        let (nb, n_recs) = (self.nb, self.n_recs);
+        let off: Vec<u32> = self.counts.as_slice()[..nb + 1].to_vec();
+        let b = self.bout.as_slice();
+        let recs = b[..n_recs].iter().map(|r| [r[0], r[1], r[2]]).collect();
+        let status = b[n_recs..n_recs + nb].iter().map(|r| r[0]).collect();
+        Ok(((recs, off, status, self.cstat.as_slice()[0]), gpu_ms))
     }
 }

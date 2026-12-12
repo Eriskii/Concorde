@@ -6,7 +6,7 @@
 mod common;
 use common::tmp_dir;
 use concorde_resolve::harness::{Corpus, Stack, write_crate};
-use concorde_resolve::{resolve_headers, twin};
+use concorde_resolve::{resolve_headers, resolve_headers_begin, twin};
 use concorde_syntax::ast as k;
 
 const PRELUDE: &str = "pub mod m { pub fn free() {} }";
@@ -51,9 +51,8 @@ fn not_header(head: &[u32], parent: &[u32], size: &[u32], leaves: &[u32]) -> Vec
     flags
 }
 
-#[test]
-fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
-    let src = format!(
+fn small_crate_src() -> String {
+    format!(
         "{PRELUDE} pub struct Spec; pub mod u {{ pub trait W {{}} }}
         fn f(x: u8) -> u8 {{
             use crate::u::W;
@@ -66,7 +65,24 @@ fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
             y
         }}
         fn h() {{ let z: Spec = Spec; }}"
-    );
+    )
+}
+
+/// What `concorde-front`'s splice bounds the header pass's records by (`Merged::head_cap`): the type paths and trait
+/// bounds under a leaf that are not flagged.
+fn head_cap(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u32]) -> usize {
+    let mut under = vec![false; head.len()];
+    for &b in leaves {
+        under[b as usize + 1..(b + size[b as usize]) as usize].fill(true);
+    }
+    (0..head.len())
+        .filter(|&i| under[i] && flags[i] & 1 == 0 && matches!(k::kind_of(head[i]), k::TY_PATH | k::TRAIT_BOUND))
+        .count()
+}
+
+#[test]
+fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
+    let src = small_crate_src();
     let stack = Stack::new().unwrap();
     let dir = tmp_dir("heads");
     let corpus =
@@ -102,4 +118,46 @@ fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
     assert_eq!(got.iter().filter(|t| *t == "Local").count(), 4);
     assert!(got.contains(&"Inner".to_string()) && got.contains(&"T".to_string()));
     assert!(!g.recs.iter().any(|r| text(r[0]) == "Spec" && r[0] > nodes[nodes.len() - 1]), "h's local type");
+}
+
+/// The header pass in one command buffer committed right behind the resolver's first (`body_heads_begin`, as
+/// `concorde-front`'s chain does) gives the records, status words and merged header path table of the two-buffer pass
+/// after a finished resolution.
+#[test]
+fn the_chained_header_pass_equals_the_two_buffer_one() {
+    let src = small_crate_src();
+    let stack = Stack::new().unwrap();
+    let dir = tmp_dir("heads-chained");
+    let corpus =
+        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let nodes = corpus.body_nodes();
+    let input = corpus.input();
+    let a = &corpus.parsed.ast;
+    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
+    let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
+    let cap = head_cap(head, size, &flags, &nodes);
+    let fbuf = stack.ctx.upload_slice(&flags).unwrap();
+
+    let (r1, begun) = resolve_headers_begin(&stack.ctx, &input).unwrap();
+    let hb = r1.body_heads_begin(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes, cap).unwrap();
+    let (r1, valid) = begun.finish(&stack.ctx, &input, r1).unwrap();
+    assert!(valid, "the small crate needs one resolver command buffer");
+    let g1 = hb.finish().unwrap();
+
+    let r2 = resolve_headers(&stack.ctx, &input).unwrap();
+    let g2 = r2.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
+    assert!(!g2.recs.is_empty() && g2.recs.len() <= cap, "{} records, bound {cap}", g2.recs.len());
+    assert_eq!(g1.off, g2.off);
+    assert_eq!(g1.recs, g2.recs);
+    assert_eq!(g1.status, g2.status);
+    let np = r2.n(concorde_resolve::consts::slot::PATHS);
+    assert_eq!(r1.n(concorde_resolve::consts::slot::PATHS), np);
+    assert_eq!(r1.pres.as_slice()[..np], r2.pres.as_slice()[..np]);
+    assert_eq!(r1.pflags.as_slice()[..np], r2.pflags.as_slice()[..np]);
+    // A bound of exactly the record count is enough.
+    let (r3, begun) = resolve_headers_begin(&stack.ctx, &input).unwrap();
+    let hb = r3.body_heads_begin(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes, g2.recs.len()).unwrap();
+    let (_, valid) = begun.finish(&stack.ctx, &input, r3).unwrap();
+    assert!(valid);
+    assert_eq!(hb.finish().unwrap().recs, g2.recs);
 }

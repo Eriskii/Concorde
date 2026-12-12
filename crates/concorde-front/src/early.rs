@@ -73,6 +73,7 @@ impl Early {
     /// now (on the GPU if there are enough). The nodes are what `append_parsed` of one `parse_fragments` over the staged
     /// range gives; returns their first index and the parse errors (relative to `st.lo`), for `Expander::link_bodies`.
     /// `room` (faulting in the arena's next pages) is joined before the nodes are appended.
+    #[allow(clippy::too_many_arguments)]
     pub fn parse_staged(
         self,
         ex: &mut Expander,

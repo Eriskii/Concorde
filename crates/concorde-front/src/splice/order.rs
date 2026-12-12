@@ -1,0 +1,113 @@
+//! The order rustc expands in: each expansion's rank in its queue (`ranks`), which orders the items expansions make
+//! among their siblings (`Cx::children`).
+
+use concorde_expand::arena::NONE;
+use concorde_expand::driver::Expander;
+
+/// The order rustc creates the defs of expansion outputs in. `fully_expand_fragment` keeps its invocations on a stack
+/// (the collected ones pushed in reverse, the next one popped from the end), and an expansion's output is integrated
+/// (its defs numbered) when it is expanded: a depth-first walk in document order. So: the first call of the source,
+/// then the calls its output made (each with its own, recursively), then the next call of the source, and so on;
+/// derives follow the item they are on like any call there. (libc's `cfg_if!` recurses once per arm, so an extern
+/// block of a late arm is numbered before the blocks of the next `cfg_if!`, and a macro's derived impls before the
+/// next call's impls.)
+pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
+    let n = ex.expansions.len();
+    let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
+    let root_exp = RootMap::new(roots);
+    // Parent expansion (the one whose output holds the call); NONE for a call in a source file.
+    let parent: Vec<u32> = ex
+        .expansions
+        .iter()
+        .map(|e| {
+            let mut x = e.node;
+            while x != NONE {
+                let p = ex.arena.parent[x as usize];
+                if p != NONE
+                    && let Some(pe) = root_exp.get(x)
+                {
+                    return pe;
+                }
+                x = p;
+            }
+            NONE
+        })
+        .collect();
+    // Children of each expansion (slot n: the calls in source files), in document order, as one CSR table.
+    let slot = |i: usize| if parent[i] == NONE { n } else { parent[i] as usize };
+    let mut start = vec![0u32; n + 3];
+    for i in 0..n {
+        start[slot(i) + 2] += 1;
+    }
+    for i in 2..n + 3 {
+        start[i] += start[i - 1];
+    }
+    let mut kids = vec![0u32; n];
+    for i in 0..n {
+        let c = &mut start[slot(i) + 1];
+        kids[*c as usize] = i as u32;
+        *c += 1;
+    }
+    for p in 0..=n {
+        kids[start[p] as usize..start[p + 1] as usize].sort_by_key(|&i| ex.expansions[i as usize].node);
+    }
+    // Pre-order walk with an explicit stack of (parent slot, next child position).
+    let mut rank = vec![NONE; n];
+    let mut next = 0u32;
+    let mut stack = vec![(n, start[n])];
+    while let Some(top) = stack.last_mut() {
+        let (p, at) = *top;
+        if at == start[p + 1] {
+            stack.pop();
+            continue;
+        }
+        top.1 += 1;
+        let c = kids[at as usize] as usize;
+        rank[c] = next;
+        next += 1;
+        stack.push((c, start[c]));
+    }
+    // Every expansion is reached: parents were made before their children, so the parent links form a forest.
+    debug_assert!(rank.iter().all(|&r| r != NONE));
+    rank
+}
+
+/// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
+/// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).
+struct RootMap {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+    mask: usize,
+}
+
+impl RootMap {
+    fn new(items: impl Iterator<Item = (u32, u32)>) -> RootMap {
+        let items: Vec<(u32, u32)> = items.collect();
+        let cap = (items.len() * 2).next_power_of_two().max(16);
+        let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1 };
+        for (k, v) in items {
+            let mut s = m.slot(k);
+            while m.keys[s] != NONE && m.keys[s] != k {
+                s = (s + 1) & m.mask;
+            }
+            // A later expansion with the same root wins, as with `HashMap::insert`.
+            (m.keys[s], m.vals[s]) = (k, v);
+        }
+        m
+    }
+
+    fn slot(&self, k: u32) -> usize {
+        (k.wrapping_mul(0x9E37_79B1) >> 7) as usize & self.mask
+    }
+
+    fn get(&self, k: u32) -> Option<u32> {
+        let mut s = self.slot(k);
+        while self.keys[s] != NONE {
+            if self.keys[s] == k {
+                return Some(self.vals[s]);
+            }
+            s = (s + 1) & self.mask;
+        }
+        None
+    }
+}

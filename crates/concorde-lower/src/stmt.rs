@@ -120,7 +120,7 @@ impl Fx<'_, '_, '_> {
                 self.cond_jump(ak[1], ok, next)?;
                 self.b.place(ok);
             }
-            self.expr_into(body, dst)?;
+            self.term_into(body, dst)?;
             self.pop_scope()?;
             self.goto(end);
             self.b.place(next);
@@ -201,7 +201,7 @@ impl Fx<'_, '_, '_> {
         let fail = self.b.new_block();
         self.test_pat(pat, payload, item_ty, fail)?;
         self.bind_pat(pat, payload, item_ty, None)?;
-        self.expr_into(body, None)?;
+        self.term_into(body, None)?;
         self.pop_scope()?;
         self.goto(head);
         self.b.place(fail);
@@ -252,7 +252,7 @@ impl Fx<'_, '_, '_> {
         let fail = self.b.new_block();
         self.test_pat(pat, ipl, et, fail)?;
         self.bind_pat(pat, ipl, et, None)?;
-        self.expr_into(body, None)?;
+        self.term_into(body, None)?;
         self.pop_scope()?;
         self.goto(cont);
         self.b.place(fail);

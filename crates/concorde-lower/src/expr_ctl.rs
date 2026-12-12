@@ -46,6 +46,7 @@ impl Fx<'_, '_, '_> {
         if self.fl(n) & k::F_CONST != 0 && self.tl(t)?.size == 0 {
             return Ok(V::Zst);
         }
+        let term = std::mem::take(&mut self.term_block);
         let (dst, tl) = self.result_dst(t)?;
         let kids = self.kids(n);
         let labeled = self.fl(n) & k::F_BLOCK_LABEL != 0;
@@ -86,7 +87,11 @@ impl Fx<'_, '_, '_> {
             }
         }
         self.pop_scope()?;
-        if let Some(mark) = tail {
+        // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
+        // order; a terminating scope (`term_into`) drops them here.
+        if let Some(mark) = tail
+            && term
+        {
             self.flush_temps(mark)?;
         }
         if labeled {
@@ -94,6 +99,14 @@ impl Fx<'_, '_, '_> {
             self.enter(end);
         }
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// `expr_into` of a block that is a terminating scope (a branch, a loop body, a match arm): see `term_block`.
+    pub fn term_into(&mut self, n: u32, dst: Option<Pl>) -> R<()> {
+        self.term_block = self.nk(n) == k::E_BLOCK;
+        let r = self.expr_into(n, dst);
+        self.term_block = false;
+        r
     }
 
     /// `try { stmts; value }`: `<R as Try>::from_output(value)` (the checker admits no `?` inside).
@@ -200,7 +213,7 @@ impl Fx<'_, '_, '_> {
                 self.temps.truncate(mark);
                 self.drop_ents(&ents)?;
             }
-            self.expr_into(blk, dst)?;
+            self.term_into(blk, dst)?;
             self.pop_scope()?;
             let late = is_let && self.edition < 2024;
             if is_let && !late {
@@ -214,7 +227,7 @@ impl Fx<'_, '_, '_> {
             }
         }
         if has_else {
-            self.expr_into(*kids.last().unwrap(), dst)?;
+            self.term_into(*kids.last().unwrap(), dst)?;
         } else if let Some(d) = dst {
             // `if` without `else` has type `()`: nothing to store.
             let _ = d;
@@ -236,7 +249,7 @@ impl Fx<'_, '_, '_> {
             k::E_LOOP => {
                 self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: dst, depth, node: n });
                 self.enter(head);
-                self.expr_into(kids[0], None)?;
+                self.term_into(kids[0], None)?;
                 self.goto(head);
             }
             k::E_WHILE => {
@@ -260,7 +273,7 @@ impl Fx<'_, '_, '_> {
                     self.temps.truncate(mark);
                     self.drop_ents(&ents)?;
                 }
-                self.expr_into(kids[1], None)?;
+                self.term_into(kids[1], None)?;
                 self.pop_scope()?;
                 if is_let {
                     self.temps.truncate(mark);

@@ -21,11 +21,18 @@ pub trait Names {
 pub struct Printer<'a> {
     pub view: TyView<'a>,
     pub names: &'a dyn Names,
+    /// Nesting of the type being printed (`MAX_DEPTH` bounds it).
+    depth: std::cell::Cell<u32>,
 }
+
+/// Bounds of one printed type: its text and its nesting. A type that shares subterms (a DAG) prints in exponential
+/// space; past these it ends in `…` instead of taking the machine's memory.
+pub const MAX_TEXT: usize = 1 << 16;
+const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names }
+        Printer { view, names, depth: std::cell::Cell::new(0) }
     }
 
     pub fn ty(&self, id: u32) -> String {
@@ -68,7 +75,27 @@ impl<'a> Printer<'a> {
         self.arg_list(self.view.list(list), "<", ">", out);
     }
 
+    /// Whether `out` reached the printing bounds (it then ends in `…`).
+    fn over(&self, out: &mut String) -> bool {
+        if out.len() < MAX_TEXT && self.depth.get() < MAX_DEPTH {
+            return false;
+        }
+        if !out.ends_with('…') {
+            out.push('…');
+        }
+        true
+    }
+
     pub fn ty_into(&self, id: u32, out: &mut String) {
+        if self.over(out) {
+            return;
+        }
+        self.depth.set(self.depth.get() + 1);
+        self.ty_inner(id, out);
+        self.depth.set(self.depth.get() - 1);
+    }
+
+    fn ty_inner(&self, id: u32, out: &mut String) {
         if id == 0 || id as usize >= self.view.n_types {
             out.push_str("{invalid}");
             return;
@@ -247,6 +274,9 @@ impl<'a> Printer<'a> {
     }
 
     pub fn konst_into(&self, c: u32, out: &mut String) {
+        if self.over(out) {
+            return;
+        }
         let l = self.view.list(c);
         match l[0] {
             ck::VALUE => {

@@ -11,15 +11,17 @@
 
 struct GpuFuel {
     device atomic_uint* pool;
+    // Steps still to take after the current run (of the cap), and steps left in the current run (free or prepaid):
+    // the common step is one decrement and one test.
     uint left;
-    uint free;
+    uint run;
 };
 
 inline GpuFuel fuel_begin(device atomic_uint* pool, uint cap, uint free_steps) {
     GpuFuel f;
     f.pool = pool;
-    f.left = cap;
-    f.free = free_steps;
+    f.run = min(cap, free_steps);
+    f.left = cap - f.run;
     return f;
 }
 
@@ -32,24 +34,32 @@ inline bool fuel_alive(device atomic_uint* pool) {
 inline void fuel_drain(thread GpuFuel& f) {
     atomic_store_explicit(f.pool, 0u, memory_order_relaxed);
     f.left = 0u;
+    f.run = 0u;
 }
 
-// One more loop step: true while the thread may take it. Pools stay below 2^31, so an old value above that is a pool
-// that some thread drained below zero just before it was emptied.
-inline bool fuel_take(thread GpuFuel& f) {
-    if (f.left == 0u) {
+// The current run is spent: prepay the next chunk from the pool (at most what the cap leaves). Pools stay below 2^31,
+// so an old value above that is a pool that some thread drained below zero just before it was emptied.
+inline bool fuel_refill(thread GpuFuel& f) {
+    uint c = min(f.left, GPU_FUEL_CHUNK);
+    if (c == 0u) {
         fuel_drain(f);
         return false;
     }
-    if (f.free == 0u) {
-        uint old = atomic_fetch_sub_explicit(f.pool, GPU_FUEL_CHUNK, memory_order_relaxed);
-        if (old < GPU_FUEL_CHUNK || old >= 0x80000000u) {
-            fuel_drain(f);
-            return false;
-        }
-        f.free = GPU_FUEL_CHUNK;
+    uint old = atomic_fetch_sub_explicit(f.pool, c, memory_order_relaxed);
+    if (old < c || old >= 0x80000000u) {
+        fuel_drain(f);
+        return false;
     }
-    f.left--;
-    f.free--;
+    f.left -= c;
+    f.run = c - 1u;
     return true;
+}
+
+// One more loop step: true while the thread may take it.
+inline bool fuel_take(thread GpuFuel& f) {
+    if (f.run != 0u) {
+        f.run--;
+        return true;
+    }
+    return fuel_refill(f);
 }

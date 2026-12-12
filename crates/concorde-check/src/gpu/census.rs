@@ -151,7 +151,6 @@ pub struct ChunkCensus {
 pub struct InferCensus {
     /// Body of every variable (`NONE`: made outside any body's generation or item).
     pub owner: Vec<u32>,
-    pub cur_body: u32,
     /// Drains of the chunk so far.
     pub drains: u32,
 }
@@ -431,6 +430,7 @@ impl Infer {
             if n > self.step_budget {
                 self.st.budget_hits += 1;
                 self.eqs.clear();
+                self.queue_drained();
                 self.census = Some(c);
                 return false;
             }
@@ -454,6 +454,7 @@ impl Infer {
             }
         }
         self.st.max_pass_len = self.st.max_pass_len.max(n);
+        self.queue_drained();
         self.census = Some(c);
         if let Some((mut iv, lanes, d0, m0)) = twin {
             let tys = super::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };

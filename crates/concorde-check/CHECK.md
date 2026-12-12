@@ -37,6 +37,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 
 ## Decisions (semantic equivalence is the criterion, not rustc's internals)
 
+* A body's results never depend on the other bodies of its chunk (rustc checks every body on its own): queued
+  equalities carry their body, `unify_now` and the coercion-site drain apply only their own body's (`Infer::drain_own`),
+  and the export numbers leftover variables and closures per body (`docs/TYPES.md`, rules 31-35). Chunk sizes are a
+  performance choice only (`CONCORDE_CHECK_CHUNK=nodes,bodies` in the driver).
 * Coercion at a site: the source decides. Source unknown and target a scalar/tuple/array/slice: unify. Source and target
   unknown: wait, then unify in phase 1. Target unknown, source known: unify (rustc does the same). Reference targets
   with unknown source wait (deref coercion, unsize).

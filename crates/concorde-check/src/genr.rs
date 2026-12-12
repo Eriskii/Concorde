@@ -20,7 +20,7 @@ impl Chk<'_> {
         for bi in 0..self.bodies.len() {
             let b = self.bodies[bi];
             let base = self.bi[bi].base;
-            self.inf.census_body(bi as u32);
+            self.inf.set_body(bi as u32);
             for n in 0..b.len() as u32 {
                 let g = base + n;
                 let kd = b.kind[n as usize];
@@ -49,10 +49,10 @@ impl Chk<'_> {
             }
         }
         for bi in 0..self.bodies.len() {
-            self.inf.census_body(bi as u32);
+            self.inf.set_body(bi as u32);
             self.gen_body(bi);
         }
-        self.inf.census_body(crate::ast::NONE);
+        self.inf.set_body(crate::ast::NONE);
     }
 
     /// For `break`/`continue`: the loop or labeled block they leave.

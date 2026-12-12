@@ -473,6 +473,46 @@ Since the M4 sweep ("prog", 2026-12-11):
    `env::args`, every program that reads its arguments). An element that may coerce waits for its target in phase 0;
    others unify at once.
 
+Body-local results (2026-12-12, agent "gpucheck"; the lead's decision: rustc checks every body on its own, so a
+result that depends on its chunk-mates deviates from rustc, and the mismatches that showed up were treated as bugs):
+
+31. **Every queued equality belongs to the body that queued it; `unify_now` drains only its own body's** (`infer.rs`:
+   `Infer::push`, `eq_body`, `unify_in`, `drain_own`; `cur_body` is set by `Chk::fire` and generation). A full drain is
+   unchanged. With this alone, every body checked as a chunk of its own equals the 64-body chunks (`check --per-body`:
+   0 of 10,724 differ), and the oracle is the one-body-per-chunk one (99.18% / 430). Rules 32-34 fix what leaned on a
+   chunk-mate's early drain.
+32. **A coercion with a known source and an unknown target drains its body's queue before taking the source's type**
+   (`fire_basic.rs`, `fire_coerce`, then decides again if the target became known): rustc has unified everything
+   checked before the site, so the expected type is there (`Ok(&[])` against `io::Result<&[u8]>` unsizes, `Some(&self)`
+   into an `Option<&Path>` field derefs, `LazyCell::new(T::default)` against `LazyCell<T, fn() -> T>` reifies). Only
+   at that unification: draining before every coercion lost a cast target (`join_generic_copy`'s closure; M3's
+   `s03_strings` and `s06_generics` trapped).
+33. **A block without a tail whose type is unknown waits for its own item before coercing to a known plain target**
+   (`fire_coerce`): it is `!` or `()`, and `!` coerces to anything. It used to unify with the target (an `if` without
+   `else` made its `{ return x; }` block `()`), and only the drain's last-in-first-out order let the block's own `!`
+   win. Never-vs-unit mismatches 205 -> 89.
+34. **An argument whose input is a variable an earlier input also holds waits for it in phase 0 when its source may
+   coerce** (`fire_call.rs`, `decided_earlier`, `c = 3`): rustc checks arguments in order, so in
+   `mem::replace(&mut target.inner, Box::new([0]))` the first decides `T = Box<[u8]>` and the box unsizes (`CStr::
+   clone_into`, unsupported before, is compared now).
+35. **Typed results do not depend on the chunk either** (`merge.rs`): variables left in a result are exported as the
+   body's own, numbered by first appearance (node variables were chunk-relative); a body's closures that its result
+   does not list (it gave up) are numbered right after its listed ones (they were numbered at the chunk's end); and the
+   import goes body by body (a body's lists that no type holds went in at the chunk's end). Std hello: the type-check
+   hashes (interner, pool, typed results) and the executable are identical for 64, 16 and 1 bodies per chunk, a
+   1,000-node cap, and the lockstep path (`CONCORDE_CHECK_CHUNK=nodes,bodies`).
+
+Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
+10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
+27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462
+lowered (36,459), 3,650 stubs (3,653); M1-M4 pass. The executables differ from main's: about 700 lowered functions,
+mostly closure renumbering and generic instances of the bodies that now check. The lockstep path re-decides the later
+items of a body whose queue a CPU fire drained mid-round (`driver::Stepper::end`, like the pattern re-decision), and
+stays equal to the CPU path. Cost: about 1-2% more CPU work in a single-thread profile of the selection (`fire coerce`
++3 ms of 204, the body drains moved there); `drain_own` scans only the top of the stack down to the body's lowest
+pair. Per-body scheduling on the CPU does not pay with today's per-chunk costs: 1 body per chunk 253 ms against 45
+for 64 (std hello, load 12), 16 and 128 no better than 64.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified
@@ -631,10 +671,10 @@ reach `drive` (69% hit a worker's root cache). No category dominates: a GPU chec
 body's coercion fires. Results depend on which bodies share a chunk. Oracle (exact / semantic): 64-body chunks (today)
 99.19% / 420; one body per chunk 99.18% / 430; `unify_now` draining only its own pair (bodies independent) 99.18% / 440;
 an eager drain after every fire (bodies independent, closer to rustc's immediate unification) semantic 398 but 98.82%
-exact (never-vs-unit 205 -> 806). None passes the gate, so the rule stays and the unit of exact equality is the
-chunk. Making results body-local is a typing-rule decision for the checker's owners; it would let a body, not a whole
-chunk, leave the GPU when one of its items cannot be decided there (body-level routing: 22.5% of bodies today against
-10.7% of chunks).
+exact (never-vs-unit 205 -> 806). None passed the gate as it was. **Made body-local since (2026-12-12, the lead's
+decision; rules 31-35 of "Rules changed since the lockstep kernels"):** a body's results no longer depend on its chunk-mates, and the oracle improved instead
+(99.27% / 401). So the unit of exact equality is the body: a body, not a whole chunk, can leave the GPU when one of its
+items cannot be decided there (body-level routing: 22.5% of bodies today against 10.7% of chunks).
 
 **Design.** Start fresh (`gpu::resident`, `shaders/check_resident.metal`) and reuse the item rules (`gpu::rules`,
 `rules_pat` and their kernels). The lockstep path is the host applying records every round; 59% of rounds have a `CPU`

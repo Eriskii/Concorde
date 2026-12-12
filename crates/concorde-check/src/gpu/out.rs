@@ -147,7 +147,7 @@ pub fn apply(chk: &mut Chk, i: usize, o: &Out) {
     }
     chk.stats.mismatches += ((s >> st::MISMATCH_SHIFT) & 15) as u64;
     for j in 0..o.count(st::EQ_SHIFT) {
-        chk.inf.eqs.push((o.w[3 + 2 * j], o.w[4 + 2 * j]));
+        chk.inf.push_for(o.w[3 + 2 * j], o.w[4 + 2 * j], p.body);
     }
     for j in 0..o.count(st::BM_SHIFT) {
         let (node, mode) = (o.w[3 + 2 * K_EQ + 2 * j], o.w[4 + 2 * K_EQ + 2 * j]);

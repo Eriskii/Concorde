@@ -346,6 +346,7 @@ pub fn lower_all<'a>(
         bodies: 0,
         check_ms: 0.0,
         global_alloc: None,
+        nounwind: FxMap::default(),
         owners: None,
         ext_funcs: vec![],
         deferred: None,

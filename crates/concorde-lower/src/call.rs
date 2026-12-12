@@ -388,6 +388,7 @@ impl Fx<'_, '_, '_> {
                     vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
                 let f = self.cx.func_id(self.b.m, Key::item(d, a));
+                self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
             Instance::Virtual { slot, .. } => {

@@ -120,6 +120,8 @@ pub struct Fx<'c, 'a, 'm> {
     /// scope's); `push_scope` saves and clears it, `pop_scope` restores it.
     pub tail_level: Option<u32>,
     pub level_stack: Vec<Option<u32>>,
+    /// The next call's callee cannot unwind (`Cx::cannot_unwind`): it gets no landing pad (`with_pad` clears it).
+    pub callee_nounwind: bool,
     /// The fn's ABI cannot unwind (`Cx::nounwind_abi`): its landing pads end in `panic_cannot_unwind` instead of
     /// `_Unwind_Resume`, and a call without one gets that abort as its pad.
     pub nounwind: bool,
@@ -181,6 +183,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             pending_pads: vec![],
             unwind_override: None,
             arg_ents: vec![],
+            callee_nounwind: false,
             edition: 2024,
             tail_level: None,
             level_stack: vec![],

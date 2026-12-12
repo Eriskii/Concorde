@@ -268,7 +268,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
         // A fn whose ABI cannot unwind gives every call the terminate landing pad (`Fx::lower_item`), when the program
         // unwinds.
-        if m.personality.is_some() && cx.nounwind_abi(key.def) {
+        if m.personality.is_some() && cx.cannot_unwind(key.def) {
             return Err(bail!());
         }
         // The body as `Cx::body_of` gives it, without its checks on demand (the lowerer takes such a body) or a reference

@@ -109,7 +109,9 @@ impl<'m> Fx<'_, '_, 'm> {
 
     /// Runs `f` (which emits one call) with the landing pad of a call emitted now.
     pub fn with_pad<T>(&mut self, f: impl FnOnce(&mut FuncBuilder<'m>) -> T) -> T {
-        self.b.unwind = self.unwind_pad();
+        // A callee that cannot unwind needs no pad (rustc's `UnwindAction::Unreachable`).
+        let nu = std::mem::take(&mut self.callee_nounwind);
+        self.b.unwind = if nu { 0 } else { self.unwind_pad() };
         let r = f(&mut self.b);
         self.b.unwind = 0;
         r

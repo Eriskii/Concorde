@@ -54,6 +54,8 @@ pub struct Cx<'a> {
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
     pub global_alloc: Option<Option<u32>>,
+    /// Per fn def, whether it cannot unwind (`cannot_unwind`).
+    pub nounwind: FxMap<u32, bool>,
     /// In a phase-B shard (`shards.rs`): the shard of every root (def -> shard index) and this shard's index. Another
     /// shard's root is declared here but not lowered (`ext_funcs`); the merge sends its references to the owner's copy.
     pub owners: Option<(&'a FxMap<u32, u32>, u32)>,
@@ -144,6 +146,17 @@ impl<'a> Cx<'a> {
         let hl = self.ent(sig)[1];
         let hdr = self.list(hl)[0];
         concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
+    }
+
+    /// A fn that cannot unwind, as rustc's `fn_can_unwind` decides: an ABI without unwinding (`nounwind_abi`) or
+    /// `#[rustc_nounwind]`. Cached.
+    pub fn cannot_unwind(&mut self, def: u32) -> bool {
+        if let Some(&x) = self.nounwind.get(&def) {
+            return x;
+        }
+        let x = self.nounwind_abi(def) || self.item_attr(def, "rustc_nounwind");
+        self.nounwind.insert(def, x);
+        x
     }
 
     /// A fn whose ABI cannot unwind (`extern "C"` and the other foreign ABIs without `-unwind`): a panic that reaches

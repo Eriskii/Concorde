@@ -84,13 +84,13 @@ non-negotiable.
   keep clippy clean for the crates you touch.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
   [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, hello identical,
-  oracle 10664 / 99.18% / semantic 428, digest b2edfc6552e09ce2):
+  oracle 10682 / 99.19% / semantic 420, digest b2edfc6552e09ce2):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
     and two builds are byte-identical.
-  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12): 10,664 compared,
-    99.18% exact, 428 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
+  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12): 10,682 compared,
+    99.19% exact, 420 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
     checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
     ```
     O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle

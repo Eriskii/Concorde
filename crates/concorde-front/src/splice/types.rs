@@ -8,12 +8,23 @@
 
 use super::Cx;
 use concorde_expand::arena::{NONE, k};
-use concorde_expand::builtins::BI_PATTERN_TYPE;
+use concorde_expand::builtins::{BI_FIELD_OF, BI_PATTERN_TYPE};
 
 impl Cx<'_> {
     pub(super) fn is_pattern_type(&self, exp: u32) -> bool {
         let m = self.ex.expansions[exp as usize].macro_id;
         self.ex.macros.get(m as usize).is_some_and(|mi| mi.builtin == BI_PATTERN_TYPE)
+    }
+
+    /// Whether expansion `exp` (`NONE`: none) is a `field_of!` (its `TY_MACRO` stays, over the container type:
+    /// `body.rs`).
+    pub(super) fn is_field_of(&self, exp: u32) -> bool {
+        exp != NONE
+            && self
+                .ex
+                .macros
+                .get(self.ex.expansions[exp as usize].macro_id as usize)
+                .is_some_and(|mi| mi.builtin == BI_FIELD_OF)
     }
 
     /// Whether the row `parent` (local) lies in the header of an `impl` (its generics, trait or self type), not in

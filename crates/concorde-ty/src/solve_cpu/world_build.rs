@@ -325,7 +325,8 @@ fn lang_and_preds(i: &In) -> LangPart {
 type Maps =
     (FxMap<(u32, u32), u32>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>);
 
-/// Associated items, struct fields, trait fns, types and parameters by parent.
+/// Associated items, fields (of structs, unions and variants; an enum's are its variants), trait fns, types and
+/// parameters by parent.
 fn maps(i: &In) -> Maps {
     let gi = i.gi;
     let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
@@ -350,7 +351,10 @@ fn maps(i: &In) -> Maps {
         if def.kind == dk::ASSOC_TY && pk_ == dk::TRAIT && own == 0 {
             trait_tys.entry(def.parent).or_default().push(def.id);
         }
-        if def.kind == dk::FIELD && matches!(pk_, dk::STRUCT | dk::UNION) {
+        // Enum variants too, and an enum's variants (a field representing type's `Field` impl, `builtin.rs`).
+        if (def.kind == dk::FIELD && matches!(pk_, dk::STRUCT | dk::UNION | dk::VARIANT))
+            || (def.kind == dk::VARIANT && pk_ == dk::ENUM)
+        {
             fields.entry(def.parent).or_default().push(def.id);
         }
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && pk_ == dk::TRAIT {

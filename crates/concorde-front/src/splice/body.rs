@@ -97,6 +97,20 @@ impl Cx<'_> {
             }
             return;
         }
+        // `field_of!(T, f)`: the `TY_MACRO` stays, over the container type `T` (the checker reads the field path from
+        // the call's tokens and makes the field representing type).
+        if kd == k::TY_MACRO
+            && self.is_field_of(self.exp_at[iu])
+            && let Some(roots) = self.exp_roots(i)
+        {
+            let (ri, new) = self.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0, 1]);
+            for r in roots {
+                self.body(r, new);
+            }
+            self.rows[ri][2] = self.n - new;
+            self.rows[ri][7] |= flag::NOT_HEADER;
+            return;
+        }
         if matches!(kd, k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO)
             && let Some(roots) = self.exp_roots(i)
         {

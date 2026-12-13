@@ -218,8 +218,15 @@ impl Expander {
         }
     }
 
-    /// The builtin id of a definition carrying `#[rustc_builtin_macro]` (0 if it has none).
+    /// The builtin id of a definition carrying `#[rustc_builtin_macro]` (0 if it has none), or of core's `macro
+    /// field_of` (its body is `builtin # field_of(..)`, builtin syntax in type position: `builtins::types::field_of`).
     fn builtin_of(&self, node: usize) -> u32 {
+        if self.arena.kind(node) == k::MACRO2
+            && self.sym_text(self.arena.payload[node]) == "field_of"
+            && self.crates[self.crate_of(node as u32) as usize].name == "core"
+        {
+            return crate::builtins::BI_FIELD_OF;
+        }
         for c in self.arena.children(node) {
             if self.arena.kind(c) == k::ATTR && self.arena.payload[c] == self.names.builtin_macro {
                 let (lo, hi) = self.attr_content(c);

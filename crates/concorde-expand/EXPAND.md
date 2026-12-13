@@ -66,7 +66,10 @@ comma allowed; every cfg predicate looks through the invisible parentheses of an
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
 starting there ends, `emit::split_exprs`), `view_type!(T.{ fields })` (its output is the base type `T`: a view only
 restricts borrows), `pattern_type!(T is P)` (its output is
-the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
+the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs), `field_of!(T, f)`
+(core's `macro field_of`, whose body is builtin syntax, is this builtin by its name and crate: its output is the
+container type `T`; the `TY_MACRO` stays over it in bodies, the field path in the call's tokens, `field_of_path`, and
+the checker makes the field representing type, `docs/TYPES.md` rules 520-521). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current

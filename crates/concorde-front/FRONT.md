@@ -33,8 +33,9 @@ collect 15.2 -> 8.9 ms (interleaved medians under load).
 a round stages its leaves' tokens on the pool, and one GPU batch parse (`syntax_glue::GpuSyn`, buffers made resident
 while the tokens are written) parses a round of at least 64k tokens; smaller rounds and `CONCORDE_BODY_PARSE=cpu` use
 the CPU twin, with the same result), the splice emits each
-body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots, items inside bodies emitted as in
-headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
+body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots (a `field_of!` `TY_MACRO` stays,
+over its container type), attribute macros and custom derives on items among statements expanded to statements put in
+the item's place or after it, items inside bodies emitted as in headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
 `resolve_headers` gives the items inside bodies DefIds; then `Resolved::resolve_bodies` resolves every path of every
 body on the GPU (one thread per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and
 `merge_body_paths` writes the records of type paths into `pres`/`pflags` before collect, so the headers of items inside

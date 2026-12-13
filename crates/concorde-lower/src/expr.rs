@@ -162,6 +162,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn adjusted(&mut self, n: u32) -> R<St> {
+        let _p = crate::prof::span(crate::prof::sp::ADJ);
         // Calls and checks emitted for `n` itself (after its operands) have `n` as their site.
         let outer = std::mem::replace(&mut self.site, n);
         let r = self.adjusted_at(n);
@@ -443,6 +444,7 @@ impl Fx<'_, '_, '_> {
     }
 
     fn expr_kind(&mut self, n: u32) -> R<V> {
+        let _p = crate::prof::span(crate::prof::sp::EXPR + crate::prof::expr_slot(self.nk(n)));
         match self.nk(n) {
             k::E_LIT => self.lit(n),
             k::E_FIELD_INIT if self.kids(n).is_empty() => self.path_value(n),

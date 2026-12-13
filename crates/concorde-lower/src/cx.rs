@@ -120,6 +120,7 @@ impl<'a> Cx<'a> {
     /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
     /// it is a root, see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, mut key: Key) -> FuncId {
+        let _p = crate::prof::span(crate::prof::sp::FUNC_ID);
         // A use of an implemented EII declaration is a use of its implementation.
         if key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
@@ -149,6 +150,7 @@ impl<'a> Cx<'a> {
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
+        let _p = crate::prof::span(crate::prof::sp::BODY_OF);
         if !self.sess.typed.contains_key(&def) {
             let t = std::time::Instant::now();
             let tcx = &mut self.lc.tcx.solver.tcx;

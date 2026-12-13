@@ -435,6 +435,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // check.
     let mut sig = None;
     let beside = SigBeside::default();
+    let mut ahead = Ahead::default();
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -462,6 +463,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
+                ahead = Ahead::make(&world.ctx);
                 h.join().expect("type check thread")
             });
             drop(span);
@@ -666,7 +668,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         });
     }
     let t = Instant::now();
-    let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
+    let m = match ahead.module.take() {
+        Some(m) => m,
+        None => ModuleBuf::new(&world.ctx, LOWER_CAPS)?,
+    };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
@@ -692,6 +697,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         threads: cfg.threads,
         import_check: Some(crate::codegen::missing_of),
     };
+    crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();
@@ -947,8 +953,25 @@ fn check_repeat(
     }
 }
 
+/// The capacity of the module lowering merges into.
+pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
+
+/// Lowering's module, made on the driver thread (which holds the Metal context) while the check runs on its own.
+/// Empty when the check did not run beside.
+#[derive(Default)]
+struct Ahead {
+    module: Option<ModuleBuf>,
+}
+
+impl Ahead {
+    fn make(ctx: &concorde_gpu::MetalContext) -> Ahead {
+        let _span = trace::span("lowering's module (beside the check)");
+        Ahead { module: ModuleBuf::new(ctx, LOWER_CAPS).ok() }
+    }
+}
+
 /// User and system time of the process so far (ms).
-fn cpu_ms() -> f64 {
+pub(crate) fn cpu_ms() -> f64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage` fills the struct it is given.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };

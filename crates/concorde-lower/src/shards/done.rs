@@ -205,30 +205,36 @@ pub(super) fn merged(
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
     let flat_out = flat_done.as_ref().map(|d| &d.0);
-    let merged = merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check)?;
+    // What `main` reaches, replayed from the shards' logs beside the merge's copy and data layout (it needs only where
+    // each shard's functions went).
+    let rest_ref = &rest;
+    let replay = move |shifts: &[Shift], n_funcs: usize| {
+        let _span = trace::span("lower: what main reaches (replay, beside the merge)");
+        let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; n_funcs];
+        for (s, (r, sh)) in rest_ref.iter().zip(shifts).enumerate() {
+            for sp in &r.0.spans {
+                lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
+            }
+        }
+        let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> =
+            shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
+        let logs: Vec<ShardLog> =
+            rest_ref.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
+        let mut init_of: FxMap<u32, u32> = FxMap::default();
+        for (r, sh) in rest_ref.iter().zip(shifts) {
+            for &(def, f) in &r.3 {
+                init_of.entry(def).or_insert(sh.func(f));
+            }
+        }
+        let (reached, statics) = crate::refs::replay(n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
+        (reached, statics, init_of)
+    };
+    let (merged, (reached, statics, init_of)) =
+        merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
     st.missing_imports = merged.missing.map(|h| (h, merged.ext_calls, m.n_ops));
     drop(span);
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
-    // What `main` reaches.
-    let span = trace::span("lower: what main reaches (replay)");
-    let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; m.n_funcs];
-    for (s, (r, sh)) in rest.iter().zip(&shifts).enumerate() {
-        for sp in &r.0.spans {
-            lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
-        }
-    }
-    let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> = shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
-    let logs: Vec<ShardLog> = rest.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
-    let mut init_of: FxMap<u32, u32> = FxMap::default();
-    for (r, sh) in rest.iter().zip(&shifts) {
-        for &(def, f) in &r.3 {
-            init_of.entry(def).or_insert(sh.func(f));
-        }
-    }
-    let (reached, statics) = crate::refs::replay(m.n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
-    drop(logs);
-    drop(span);
     let mut inits = vec![];
     for &def in &statics {
         let off = cx.statics.get(&def).or_else(|| merged_statics.get(&def)).copied();

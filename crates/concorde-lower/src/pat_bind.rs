@@ -12,6 +12,7 @@ impl Fx<'_, '_, '_> {
     /// Binds the variables of `pat`, matched (`test_pat`) against the place `pl` of type `ty`. A binding that moves a
     /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::BIND_PAT);
         let mut path = match &origin {
             Some(Origin::Local(_, Some(p)) | Origin::Temp(_, _, Some(p))) => p.clone(),
             _ => vec![],

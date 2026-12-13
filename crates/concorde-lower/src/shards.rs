@@ -339,8 +339,10 @@ pub(crate) fn run<'a>(
             let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
             let mut sh = Shard::new(j)?;
             let span = trace::span_with(|| format!("lower: shard {i} work"));
+            crate::prof::enabled();
             sh.claim_work(pool, i, opts, fault)?;
             drop(span);
+            crate::prof::flush();
             let (placed, bound) = if flat_mode.emits() {
                 let sealed = sh.dr.flat.as_mut().and_then(|f| f.seal());
                 sent = true;
@@ -448,6 +450,9 @@ pub(crate) fn run<'a>(
         return Err(e);
     }
     drop(jobs);
+    if crate::prof::enabled() {
+        eprint!("{}", crate::prof::report());
+    }
     done::merged(cx, m, base, opts, st, outs, pool, claim_order, bm, flat_done, &start, t0, t_work)
 }
 

@@ -62,7 +62,9 @@ above codegen.
 - **Few round trips.** A CPU round trip costs ~0.2 ms; a dependent dispatch ~1 us. Stages encode into one
   command buffer, with counts kept on the GPU (`Len::device` + indirect dispatch, ~4.5 us per op). Read sizes
   back only when unavoidable; prefer worst-case-bounded allocation plus a GPU overflow flag.
-- **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation).
+- **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation). The profile-guided
+  build (`crates/concorde-driver/tools/pgo.sh`, trained on std builds) takes 4-10% off the CPU stages' work with the
+  same output (`SPEED.md`, "Speed round four").
 - **Measure every stage** in a per-run timing breakdown, so the critical path is always visible. `concorde build
   --timings` prints it as a scoreboard: wall ms per stage (marked cpu or gpu), how many bodies got through each stage,
   the most common failure causes per stage, and what was emitted; `concorde scoreboard [file.rs]` prints the same for a

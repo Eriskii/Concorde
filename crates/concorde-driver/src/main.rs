@@ -21,6 +21,7 @@ mod codegen;
 mod libs;
 mod native;
 mod pipeline;
+mod repeat;
 mod rss;
 mod score;
 mod sig;

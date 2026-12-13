@@ -241,6 +241,98 @@ pub fn run_shared<R: Send>(
     run_impl(opts, t0, &side, Some(host))
 }
 
+/// Loads the crates `opts` names.
+fn load(opts: &Options) -> Result<Loaded, String> {
+    let loader = Loader::new(opts.threads)?;
+    let mut lo = LoadOptions::new(&opts.library);
+    lo.user = opts.user.clone();
+    lo.libs = opts.libs.clone();
+    lo.user_externs = opts.user_externs.clone();
+    lo.lazy = opts.lazy;
+    lo.test = opts.test;
+    lo.proc_macro = opts.proc_macro;
+    loader.load(lo)
+}
+
+/// What the expander takes from `opts` besides the loaded crates: the names the user's and the libraries' roots were
+/// given, the libraries' sealed environments and the proc macros; beside a macro host's build (`beside`), a pool of its
+/// own.
+fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
+    if beside {
+        // Not the shared pool, which the host's build uses (one job at a time).
+        let threads = opts.threads;
+        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
+        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
+    }
+    ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
+    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
+    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
+    ex.env_sealed = (0..opts.libs.len()).filter_map(|i| map.lib(i)).collect();
+    // Proc macros: the stub crates' macros go to the host.
+    if let Some(pm) = &opts.pm {
+        let crates = pm.crates.iter().filter_map(|(i, d)| Some((map.lib(*i)?, d.clone()))).collect();
+        ex.pm_setup(pm.host.clone(), crates);
+    }
+}
+
+/// The macro lists of the proc-macro crates of a host build (`Options::pm_host_crates`).
+fn host_decls(
+    opts: &Options,
+    map: &CrateMap,
+    ex: &mut Expander,
+    syn: &mut Syn,
+) -> Result<Vec<(u32, concorde_expand::procmacro::PmDecl)>, String> {
+    let krates: Vec<u16> = opts.pm_host_crates.iter().filter_map(|&i| map.lib(i)).collect();
+    ex.expand_proc_macro_decls(syn, &krates)
+}
+
+/// A shared world (`run_shared`) once the host's crates are expanded: their macro lists fill the stub crates
+/// (`Expander::pm_fill`), the program's files (crates from `lo` on) are scanned again for attribute macros, whose
+/// names are known now, and the lists go to `Options::pm_decls`.
+fn fill_stubs(
+    opts: &Options,
+    sh: &ShareOpts,
+    ld: &Loaded,
+    map: &CrateMap,
+    ex: &mut Expander,
+    syn: &mut Syn,
+    lo: u16,
+) -> Result<(), String> {
+    let decls = host_decls(opts, map, ex, syn)?;
+    let fills: Vec<(u16, Vec<concorde_expand::procmacro::PmDecl>)> = sh
+        .stubs
+        .iter()
+        .filter_map(|&(lib, j)| {
+            Some((map.lib(lib)?, decls.iter().filter(|d| d.0 == j as u32).map(|d| d.1.clone()).collect()))
+        })
+        .collect();
+    let scan: Vec<(usize, usize)> = ld
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| map.to_ex.get(f.crate_id as usize).is_some_and(|&c| c != u32::MAX && c >= lo as u32))
+        .map(|(i, _)| ld.file_node[i])
+        .filter(|&r| r != u32::MAX && (r as usize) < ex.arena.len())
+        .map(|r| (r as usize, ex.arena.end(r as usize)))
+        .collect();
+    ex.pm_fill(syn, fills, &scan)?;
+    if let Some(tx) = &opts.pm_decls {
+        let _ = tx.send(decls);
+    }
+    Ok(())
+}
+
+/// `--test`: the harness of the crate under test, the user crate (the last one loaded; the libraries before it are user
+/// crates too, and an empty root file has a `FILE` node of its own, `adapt::empty_user_root`). Returns its expander id.
+fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: &mut Syn, abort: bool) -> Result<u16, String> {
+    let _span = trace::span("front: test harness");
+    let user =
+        ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+    let krate = user.ok_or("--test: no crate under test")? as u16;
+    ex.expand_test_harness(syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
+    Ok(krate)
+}
+
 fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front, R) -> Result<HostBack, String>>(
     opts: &Options,
     t0: Instant,
@@ -267,15 +359,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
 
     let t = Instant::now();
     let span = trace::span("front: load");
-    let loader = Loader::new(opts.threads)?;
-    let mut lo = LoadOptions::new(&opts.library);
-    lo.user = opts.user.clone();
-    lo.libs = opts.libs.clone();
-    lo.user_externs = opts.user_externs.clone();
-    lo.lazy = opts.lazy;
-    lo.test = opts.test;
-    lo.proc_macro = opts.proc_macro;
-    let mut ld = loader.load(lo)?;
+    let mut ld = load(opts)?;
     tm.load = ms(t);
     drop(span);
     load_syntax_errors(&ld)?;
@@ -304,20 +388,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
     adapt::link_empty_roots(&mut ld, &map, &ex);
-    if beside {
-        // Not the shared pool, which the host's build uses (one job at a time).
-        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
-        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
-    }
-    ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
-    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
-    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
-    ex.env_sealed = (0..opts.libs.len()).filter_map(|i| map.lib(i)).collect();
-    // Proc macros: the stub crates' macros go to the host.
-    if let Some(pm) = &opts.pm {
-        let crates = pm.crates.iter().filter_map(|(i, d)| Some((map.lib(*i)?, d.clone()))).collect();
-        ex.pm_setup(pm.host.clone(), crates);
-    }
+    configure(opts, &map, &mut ex, beside);
     // A world shared with the host: the program's crates start after the host's root (expander ids).
     let program_lo: Option<u16> = match &opts.share {
         Some(s) => match map.lib(s.host_root) {
@@ -428,29 +499,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         // The host's crates are expanded: their macro lists (as a host build's front makes them) fill the stub crates,
         // and the program's crates expand but their proc macros.
         let _span = trace::span("front: proc-macro declarations, stub crates, the program's item rounds");
-        let krates: Vec<u16> = opts.pm_host_crates.iter().filter_map(|&i| map.lib(i)).collect();
-        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
-        let fills: Vec<(u16, Vec<concorde_expand::procmacro::PmDecl>)> = sh
-            .stubs
-            .iter()
-            .filter_map(|&(lib, j)| {
-                Some((map.lib(lib)?, decls.iter().filter(|d| d.0 == j as u32).map(|d| d.1.clone()).collect()))
-            })
-            .collect();
-        // The program's files, scanned again for attribute macros (their names are known now).
-        let scan: Vec<(usize, usize)> = ld
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| map.to_ex.get(f.crate_id as usize).is_some_and(|&c| c != u32::MAX && c >= lo as u32))
-            .map(|(i, _)| ld.file_node[i])
-            .filter(|&r| r != u32::MAX && (r as usize) < ex.arena.len())
-            .map(|r| (r as usize, ex.arena.end(r as usize)))
-            .collect();
-        ex.pm_fill(&mut syn, fills, &scan)?;
-        if let Some(tx) = &opts.pm_decls {
-            let _ = tx.send(decls);
-        }
+        fill_stubs(opts, sh, &ld, &map, &mut ex, &mut syn, lo)?;
         decls_made = true;
         ex.pm_hold_crates(None);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
@@ -515,23 +564,15 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     drop(span);
     if !opts.pm_host_crates.is_empty() && !decls_made {
         let _span = trace::span("front: proc-macro declarations");
-        let krates: Vec<u16> = opts.pm_host_crates.iter().filter_map(|&i| map.lib(i)).collect();
-        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
+        let decls = host_decls(opts, &map, &mut ex, &mut syn)?;
         if let Some(tx) = &opts.pm_decls {
             let _ = tx.send(decls);
         }
     }
-    let mut harness_crate = None;
-    if let Some(abort) = opts.harness {
-        let _span = trace::span("front: test harness");
-        // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
-        // an empty root file has a `FILE` node of its own, `adapt::empty_user_root`).
-        let user =
-            ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
-        let krate = user.ok_or("--test: no crate under test")? as u16;
-        ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
-        harness_crate = Some(krate);
-    }
+    let harness_crate = match opts.harness {
+        Some(abort) => Some(test_harness(&ld, &map, &mut ex, &mut syn, abort)?),
+        None => None,
+    };
     syntax_errors(&ex)?;
     tm.expand = ms(t) - tm.bodies - tm.host;
     if opts.bodies {

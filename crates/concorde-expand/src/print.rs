@@ -79,7 +79,6 @@ pub(crate) fn space_between(t: &Toks, src: &Source, syms: &Symbols, a: usize, b:
     {
         return false;
     }
-    let _ = kb;
     true
 }
 

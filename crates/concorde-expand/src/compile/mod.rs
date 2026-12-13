@@ -47,8 +47,6 @@ pub(crate) struct Cx<'a> {
     pub bindings: Vec<Binding>,
     pub rep_parent: Vec<u8>,
     pub classes: Vec<u32>,
-    /// Leave inert attributes (`doc`, `stable`, ..) out of item-level transcriber text.
-    pub strip_inert: bool,
     /// A definition written before edition 2021: `pat` is `pat_param` (no top-level `|`).
     pub pat_param: bool,
 }
@@ -103,11 +101,6 @@ impl Cx<'_> {
     }
 }
 
-/// Compile-time flag in `kind_flags` of `compile_macro` (not stored): drop the inert attributes (`doc`, `stable`,
-/// `unstable`, `rustc_const_stable`, `rustc_const_unstable`) written in the item-level text of transcribers. They
-/// change nothing about the program, and make 35% of the tokens of the std expansions. The output then differs from
-/// rustc's by exactly those attributes.
-pub const CF_STRIP_INERT: u32 = 1 << 16;
 /// Compile-time flag in `kind_flags` of `compile_macro` (not stored): the definition's tokens are of an edition before
 /// 2021, where a `pat` fragment is `pat_param`, which stops at a top-level `|` (rustc reads the edition off the
 /// fragment specifier's span).
@@ -140,10 +133,9 @@ type Rule = (Tag, (usize, usize), Option<(usize, usize)>, (usize, usize));
 /// arguments, nothing for a derive, and the item the attribute or derive is on; `Expander::attr_input`), which its
 /// rules' matchers match as two groups, whatever delimiters the rule wrote.
 pub fn compile_macro(env: &Env, prog: &mut Program, rules: Rules, kind_flags: u32) -> R<u32> {
-    let strip_inert = kind_flags & CF_STRIP_INERT != 0;
     let pat_param = kind_flags & CF_PAT_PARAM != 0;
-    let kind_flags = kind_flags & !(CF_STRIP_INERT | CF_PAT_PARAM);
-    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert, pat_param };
+    let kind_flags = kind_flags & !CF_PAT_PARAM;
+    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], pat_param };
     let mut spans: Vec<Rule> = vec![];
     match rules {
         Rules::Single { args, body } => spans.push((Tag::Bang, args, None, body)),

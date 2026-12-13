@@ -1,4 +1,3 @@
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::arena::k;
 use concorde_expand::syntax_glue::Syn;

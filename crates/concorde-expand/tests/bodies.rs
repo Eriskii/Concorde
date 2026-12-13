@@ -1,4 +1,3 @@
-#![cfg(feature = "syntax")]
 //! Expansion inside bodies, on demand.
 mod support;
 use concorde_expand::arena::k;

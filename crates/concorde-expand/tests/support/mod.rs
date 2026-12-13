@@ -10,9 +10,8 @@ use concorde_expand::tok::*;
 use concorde_lex::cpu::CpuLexer;
 use std::collections::HashMap;
 
-#[cfg(feature = "syntax")]
 pub mod corpus;
-#[cfg(feature = "syntax")]
+pub mod oracle;
 pub mod walk;
 
 pub struct Lab {

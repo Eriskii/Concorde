@@ -1,4 +1,4 @@
-//! Macro expansion for Concorde v2. See `EXPAND.md` for the design and `FORMAT.md` for `format_args`.
+//! Macro expansion. See `EXPAND.md` for the design and `FORMAT.md` for `format_args`.
 
 pub mod arena;
 pub mod bindings;
@@ -20,6 +20,5 @@ pub mod print;
 pub mod print_expr;
 pub mod procmacro;
 pub mod program;
-#[cfg(feature = "syntax")]
 pub mod syntax_glue;
 pub mod tok;

@@ -39,13 +39,6 @@ struct Case {
     path: String,
 }
 
-/// What the harness made.
-#[derive(Clone, Debug, Default)]
-pub struct HarnessStats {
-    pub tests: usize,
-    pub tokens: usize,
-}
-
 /// The crate under test and how its tests run.
 #[derive(Clone, Copy, Debug)]
 pub struct HarnessCfg {
@@ -57,7 +50,7 @@ pub struct HarnessCfg {
 
 impl Expander {
     /// Adds the test harness to crate `h.krate` (after the item rounds, before the bodies; see the module comment).
-    pub fn expand_test_harness(&mut self, syn: &mut dyn FragParser, h: HarnessCfg) -> Result<HarnessStats, String> {
+    pub fn expand_test_harness(&mut self, syn: &mut dyn FragParser, h: HarnessCfg) -> Result<(), String> {
         let krate = h.krate;
         let root = self.crates.get(krate as usize).ok_or("test harness: no crate under test")?.root;
         let dep = |ex: &Expander, name: &str| ex.crates[krate as usize].deps.iter().find(|d| d.0 == name).map(|d| d.1);
@@ -100,7 +93,7 @@ impl Expander {
         });
         self.exp_of.insert(root, idx);
         self.kill_scan(vec![(base, self.arena.len())]);
-        Ok(HarnessStats { tests: cases.len(), tokens: hi - lo })
+        Ok(())
     }
 
     /// rustc's `EntryPointCleaner` for crate `krate`, after its bodies are expanded: every live `#[rustc_main]` of the

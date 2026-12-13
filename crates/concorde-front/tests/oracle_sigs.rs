@@ -1,6 +1,6 @@
 //! `concorde-ty` T1 records of the integrated arena against `concorde-oracle --sigs` (the comparison of concorde-ty's own
-//! `tests/oracle.rs`). Needs `CONCORDE_ORACLE_DUMPS`. Items macros make are lowered like any other now: what used to be
-//! "oracle-only (macro-made)" or "unresolved (mentions a macro-made item)" must be `exact`. Run with `--test-threads=1`.
+//! `tests/oracle.rs`). Needs `CONCORDE_ORACLE_DUMPS`. Items macros make are lowered like any other, so records of them
+//! or mentioning them must be `exact` too. Run with `--test-threads=1`.
 
 mod common;
 

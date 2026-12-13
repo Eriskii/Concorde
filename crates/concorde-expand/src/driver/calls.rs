@@ -151,18 +151,10 @@ impl Expander {
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         // Resolved on the pool (nothing is written), then taken in node order.
         let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if b >= found.len() {
-                    break;
-                }
-                let block = &nodes[b * RESOLVE_BLOCK..((b + 1) * RESOLVE_BLOCK).min(nodes.len())];
-                *found[b].lock().unwrap() = block.iter().map(|&node| self.found(node)).collect();
-            }
-        };
-        self.par(found.len() * PAR_PER_BLOCK, &work);
+        self.par_each(found.len(), found.len() * PAR_PER_BLOCK, |b| {
+            let block = &nodes[b * RESOLVE_BLOCK..((b + 1) * RESOLVE_BLOCK).min(nodes.len())];
+            *found[b].lock().unwrap() = block.iter().map(|&node| self.found(node)).collect();
+        });
         let mut calls: Vec<BodyCall> = vec![];
         for (node, f) in nodes.into_iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
             match f {
@@ -434,28 +426,20 @@ impl Expander {
         const BLOCK: usize = 8;
         let slots: Vec<std::sync::Mutex<Vec<Option<CallPlan>>>> =
             (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
-        let claim = AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let b = claim.fetch_add(1, Ordering::Relaxed);
-                if b >= slots.len() {
-                    break;
-                }
-                let out = (b * BLOCK..((b + 1) * BLOCK).min(calls.len()))
-                    .map(|i| {
-                        let (_, m, call) = calls[i];
-                        let id = self.macros[m as usize].builtin;
-                        (!builtins::is_item(id)).then(|| {
-                            let mut p = Box::new(BuiltinPlan::new(bases[i]));
-                            let r = builtins::plan_builtin(self, m, id, &call, &mut p);
-                            CallPlan::Builtin(p, r)
-                        })
+        self.par_each(slots.len(), calls.len(), |b| {
+            let out = (b * BLOCK..((b + 1) * BLOCK).min(calls.len()))
+                .map(|i| {
+                    let (_, m, call) = calls[i];
+                    let id = self.macros[m as usize].builtin;
+                    (!builtins::is_item(id)).then(|| {
+                        let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                        let r = builtins::plan_builtin(self, m, id, &call, &mut p);
+                        CallPlan::Builtin(p, r)
                     })
-                    .collect();
-                *slots[b].lock().unwrap() = out;
-            }
-        };
-        self.par(calls.len(), &work);
+                })
+                .collect();
+            *slots[b].lock().unwrap() = out;
+        });
         let plans = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
         let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(calls.len());
         let mut end = self.toks.len();
@@ -509,30 +493,19 @@ impl Expander {
         debug_assert_eq!(placed[0].0, base, "outputs placed from the buffer's end");
         let cols: Cols = Cols::spare(&mut self.toks, end - base);
         let (src, list) = (&self.toks, &*placed);
-        let claim = AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let j = claim.fetch_add(1, Ordering::Relaxed);
-                if j >= list.len() {
-                    break;
-                }
-                let (at, w) = &list[j];
-                // SAFETY: output `j` owns `at..` its size of the spare range (the places come from a running sum of
-                // the sizes, ending at `end`); the copied tokens are older than `base`.
-                unsafe {
-                    match w {
-                        Placed::Rules(plan) => write_plan_raw(&plan.ops, src, &cols, at - base),
-                        Placed::Builtin(p, res) => p.write_raw(res, src, &cols, at - base),
-                    }
+        // Waking the pool costs tens of microseconds: small rounds are written here.
+        let weight = if end - base >= FLUSH_PAR_TOKENS { list.len() } else { 0 };
+        self.par_each(list.len(), weight, |j| {
+            let (at, w) = &list[j];
+            // SAFETY: output `j` owns `at..` its size of the spare range (the places come from a running sum of the
+            // sizes, ending at `end`); the copied tokens are older than `base`.
+            unsafe {
+                match w {
+                    Placed::Rules(plan) => write_plan_raw(&plan.ops, src, &cols, at - base),
+                    Placed::Builtin(p, res) => p.write_raw(res, src, &cols, at - base),
                 }
             }
-        };
-        // Waking the pool costs tens of microseconds: small rounds are written here.
-        if end - base >= FLUSH_PAR_TOKENS {
-            self.par(list.len(), &work);
-        } else {
-            work(0);
-        }
+        });
         // SAFETY: every token of `base..end` was written by exactly one output.
         unsafe { self.toks.set_len(end) };
         placed.clear();

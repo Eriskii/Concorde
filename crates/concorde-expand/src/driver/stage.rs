@@ -9,8 +9,8 @@
 //!   path adds them, so offsets and symbol ids come out the same.
 //! - The layout is a scan of the piece sizes, and every piece is written into its own range in parallel.
 //!
-//! The token buffer, the source and the symbol table come out byte-identical to the serial path's;
-//! `CONCORDE_STAGE_SERIAL=1` runs the serial path instead.
+//! The token buffer, the source and the symbol table come out byte-identical to the serial path's
+//! (`tests/defer.rs`).
 
 use super::*;
 use crate::bindings::Tables;
@@ -75,7 +75,7 @@ pub struct StagePlan {
     rows: Rows,
     /// First token of each piece, and the end.
     at: Vec<usize>,
-    /// The serial path staged everything already (`CONCORDE_STAGE_SERIAL=1`).
+    /// The serial path staged everything already (a deferred body listed twice).
     done: bool,
 }
 
@@ -138,7 +138,7 @@ impl Expander {
     }
 
     /// `plan_stage`, calling `settle` before it writes the token buffer after all: when it falls back to the serial
-    /// path (`CONCORDE_STAGE_SERIAL=1`, or a deferred body listed twice), which stages everything at once. A caller
+    /// path (a deferred body listed twice), which stages everything at once. A caller
     /// that has another thread fault in the buffer's spare capacity meanwhile (`concorde-front`'s rooms) stops it there.
     pub fn plan_stage_settled(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePlan, String> {
         let part = self.plan_stage_part(leaves, settle)?;
@@ -153,10 +153,6 @@ impl Expander {
             let plan = StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true };
             StagePart { st: StagedBodies::default(), pieces: vec![], plans: vec![], done: Some(plan) }
         };
-        if std::env::var_os("CONCORDE_STAGE_SERIAL").is_some_and(|v| v == "1") {
-            settle();
-            return Ok(serial(self.stage_bodies_serial(leaves)?));
-        }
         let span = concorde_cpu::trace::span("stage: pieces");
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         // Each leaf's entry and piece, found on the pool (lookups only); this thread keeps the order and checks that
@@ -189,18 +185,10 @@ impl Expander {
         const BLOCK: usize = 4096;
         let found: Vec<Mutex<Vec<Classified>>> =
             (0..leaves.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
-        let next = AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let b = next.fetch_add(1, Ordering::Relaxed);
-                if b >= found.len() {
-                    break;
-                }
-                *found[b].lock().unwrap() =
-                    leaves[b * BLOCK..((b + 1) * BLOCK).min(leaves.len())].iter().map(|&l| classify(l)).collect();
-            }
-        };
-        self.par(leaves.len() / 64, &work);
+        self.par_each(found.len(), leaves.len() / 64, |b| {
+            *found[b].lock().unwrap() =
+                leaves[b * BLOCK..((b + 1) * BLOCK).min(leaves.len())].iter().map(|&l| classify(l)).collect();
+        });
         let mut pieces: Vec<Piece> = Vec::with_capacity(leaves.len());
         let mut seen: concorde_cpu::FxSet<usize> = Default::default();
         for (&leaf, f) in leaves.iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
@@ -385,24 +373,13 @@ impl Expander {
             }
         }
         let slots: Vec<Mutex<Option<Result<String, String>>>> = (0..which.len()).map(|_| Mutex::new(None)).collect();
-        let next = AtomicUsize::new(0);
-        {
-            let ex = &*self;
-            let work = |_id: usize| {
-                loop {
-                    let g = next.fetch_add(1, Ordering::Relaxed);
-                    if g >= groups.len() {
-                        break;
-                    }
-                    let js = &jobs[groups[g].0..groups[g].1];
-                    let idxs: Vec<u32> = js.iter().map(|x| x.1).collect();
-                    for (r, x) in ex.derive_body_texts(js[0].0, &idxs).into_iter().zip(js) {
-                        *slots[x.2].lock().unwrap() = Some(r);
-                    }
-                }
-            };
-            self.par(groups.len(), &work);
-        }
+        self.par_each(groups.len(), groups.len(), |g| {
+            let js = &jobs[groups[g].0..groups[g].1];
+            let idxs: Vec<u32> = js.iter().map(|x| x.1).collect();
+            for (r, x) in self.derive_body_texts(js[0].0, &idxs).into_iter().zip(js) {
+                *slots[x.2].lock().unwrap() = Some(r);
+            }
+        });
         // The first failure in leaf order, as the serial path would report it.
         let mut texts: Vec<String> = Vec::with_capacity(which.len());
         for s in slots {
@@ -553,50 +530,42 @@ impl Expander {
                 ctx: RawSlice::new(t.ctx.as_mut_ptr().add(base), total),
             }
         };
-        let next = AtomicUsize::new(0);
         let n_blocks = pieces.len().div_ceil(WRITE_BLOCK);
         let src = &self.toks;
-        let work = |_id: usize| {
-            loop {
-                let blk = next.fetch_add(1, Ordering::Relaxed);
-                if blk >= n_blocks {
-                    break;
-                }
-                for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
-                    let d = at[i] - base;
-                    // SAFETY: piece `i` owns `d..at[i + 1] - base`.
-                    unsafe {
-                        match pieces[i] {
-                            Piece::Copy(a, b) => {
-                                let (a, b) = (a as usize, b as usize);
-                                let e = d + b - a;
-                                cols.kind.slice_mut(d, e).copy_from_slice(&src.kind[a..b]);
-                                cols.flags.slice_mut(d, e).copy_from_slice(&src.flags[a..b]);
-                                cols.lo.slice_mut(d, e).copy_from_slice(&src.lo[a..b]);
-                                cols.hi.slice_mut(d, e).copy_from_slice(&src.hi[a..b]);
-                                cols.aux.slice_mut(d, e).copy_from_slice(&src.aux[a..b]);
-                                cols.ctx.slice_mut(d, e).copy_from_slice(&src.ctx[a..b]);
+        self.par_each(n_blocks, n_blocks, |blk| {
+            for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
+                let d = at[i] - base;
+                // SAFETY: piece `i` owns `d..at[i + 1] - base`.
+                unsafe {
+                    match pieces[i] {
+                        Piece::Copy(a, b) => {
+                            let (a, b) = (a as usize, b as usize);
+                            let e = d + b - a;
+                            cols.kind.slice_mut(d, e).copy_from_slice(&src.kind[a..b]);
+                            cols.flags.slice_mut(d, e).copy_from_slice(&src.flags[a..b]);
+                            cols.lo.slice_mut(d, e).copy_from_slice(&src.lo[a..b]);
+                            cols.hi.slice_mut(d, e).copy_from_slice(&src.hi[a..b]);
+                            cols.aux.slice_mut(d, e).copy_from_slice(&src.aux[a..b]);
+                            cols.ctx.slice_mut(d, e).copy_from_slice(&src.ctx[a..b]);
+                        }
+                        Piece::Plan(_) => {
+                            if let Some(p) = &plans[i] {
+                                write_plan_raw(&p.ops, src, &cols, d);
                             }
-                            Piece::Plan(_) => {
-                                if let Some(p) = &plans[i] {
-                                    write_plan_raw(&p.ops, src, &cols, d);
-                                }
-                            }
-                            Piece::Lexed(_, lo, hi) => {
-                                let e = d + hi - lo;
-                                cols.kind.slice_mut(d, e).copy_from_slice(&rows.kind[lo..hi]);
-                                cols.flags.slice_mut(d, e).copy_from_slice(&rows.flags[lo..hi]);
-                                cols.lo.slice_mut(d, e).copy_from_slice(&rows.lo[lo..hi]);
-                                cols.hi.slice_mut(d, e).copy_from_slice(&rows.hi[lo..hi]);
-                                cols.aux.slice_mut(d, e).copy_from_slice(&rows.aux[lo..hi]);
-                                cols.ctx.slice_mut(d, e).copy_from_slice(&rows.ctx[lo..hi]);
-                            }
+                        }
+                        Piece::Lexed(_, lo, hi) => {
+                            let e = d + hi - lo;
+                            cols.kind.slice_mut(d, e).copy_from_slice(&rows.kind[lo..hi]);
+                            cols.flags.slice_mut(d, e).copy_from_slice(&rows.flags[lo..hi]);
+                            cols.lo.slice_mut(d, e).copy_from_slice(&rows.lo[lo..hi]);
+                            cols.hi.slice_mut(d, e).copy_from_slice(&rows.hi[lo..hi]);
+                            cols.aux.slice_mut(d, e).copy_from_slice(&rows.aux[lo..hi]);
+                            cols.ctx.slice_mut(d, e).copy_from_slice(&rows.ctx[lo..hi]);
                         }
                     }
                 }
             }
-        };
-        self.par(n_blocks, &work);
+        });
         let t = &mut self.toks;
         // SAFETY: every token of `base..base + total` was written by exactly one piece.
         unsafe {

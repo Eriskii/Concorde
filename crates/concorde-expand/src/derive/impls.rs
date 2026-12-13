@@ -127,13 +127,6 @@ fn construct(v: &VariantInfo, enum_name: &str, is_enum: bool, f: impl Fn(usize) 
     }
 }
 
-fn field_expr(v: &VariantInfo, n: usize) -> String {
-    match &v.fields[n].name {
-        Some(name) => name.clone(),
-        None => n.to_string(),
-    }
-}
-
 pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut Bd) -> Option<String> {
     let h = Head { info: i, is_const };
     let n = &i.name;
@@ -431,9 +424,4 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
 
 fn generic_args(i: &ItemInfo) -> String {
     if i.args.is_empty() { String::new() } else { format!("<{}>", i.args.join(", ")) }
-}
-
-#[allow(dead_code)]
-fn unused(v: &VariantInfo) -> String {
-    field_expr(v, 0)
 }

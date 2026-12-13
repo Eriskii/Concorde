@@ -2,7 +2,6 @@
 //! with its placeholders replaced by the bodies `materialize` produces, are exactly the tokens eager expansion
 //! wrote (derived bodies compare as text, because the identifiers they introduce are interned when they are
 //! first needed), every placeholder is an opaque `FN_BODY` leaf of the parsed output, and bodies parse.
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::arena::k;
 use concorde_expand::driver::{DeferKind, Expander};

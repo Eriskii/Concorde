@@ -53,23 +53,17 @@ impl Default for PoolConfig {
         Self {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             qos: Some(crate::qos::after_boot()),
-            spin: default_spin(),
+            spin: DEFAULT_SPIN,
             name: "concorde-cpu",
         }
     }
 }
 
-/// How long idle workers spin before they park: not at all (about 64 pauses), or `CONCORDE_POOL_SPIN_US`
-/// microseconds. Measured on std hello (`docs/SPEED.md`, "Memory"): parking at once costs no wall time against the old
-/// 20 ms of yielding and halves the process's system time; spinning longer only takes cores from the threads at work
-/// (several pools are idle at any time): 2 ms of spinning made the front 2.6 times slower.
-fn default_spin() -> Duration {
-    static SPIN: OnceLock<Duration> = OnceLock::new();
-    *SPIN.get_or_init(|| {
-        let us = std::env::var("CONCORDE_POOL_SPIN_US").ok().and_then(|v| v.parse().ok());
-        us.map_or(Duration::ZERO, Duration::from_micros)
-    })
-}
+/// Idle workers park at once (after about 64 pauses): measured on std hello (`docs/SPEED.md`, "Memory"), parking at
+/// once costs no wall time against 20 ms of yielding and halves the process's system time; spinning longer only takes
+/// cores from the threads at work (several pools are idle at any time): 2 ms of spinning made the front 2.6 times
+/// slower.
+const DEFAULT_SPIN: Duration = Duration::ZERO;
 
 /// `Shared::entry`: the job's generation (its low 31 bits) above `CLAIMED`, then `CLOSED`, then the count of workers
 /// inside a claimed job.
@@ -220,6 +214,27 @@ impl Pool {
     pub fn run_claimed(&self, f: &(dyn Fn(usize) + Sync)) {
         if let Err(e) = self.broadcast_claimed(f) {
             panic!("{e}");
+        }
+    }
+
+    /// Runs `f(i)` once for every `i` in `0..n`: the indices are claimed in order by the calling thread and the
+    /// workers that join it (`run_claimed`), or all run on the calling thread when `n < par_min` or the pool has one
+    /// thread (fewer items than that are not worth waking the pool). Panics if any invocation panicked.
+    pub fn for_each_claimed(&self, n: usize, par_min: usize, f: impl Fn(usize) + Sync) {
+        let next = AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                f(i);
+            }
+        };
+        if n >= par_min && self.shared.n > 1 {
+            self.run_claimed(&work);
+        } else {
+            work(0);
         }
     }
 

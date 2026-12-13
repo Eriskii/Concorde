@@ -10,10 +10,11 @@ use crate::cfg::CfgCx;
 use crate::program::Program;
 use concorde_cpu::RawSlice;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Nodes per chunk of the parallel passes.
 const CHUNK: usize = 8192;
+/// Fewer chunks than this are scanned on the calling thread.
+const PAR_CHUNKS: usize = 4;
 
 /// Subtrees stripped by `#[cfg]` (node ranges) and the errors found, for one chunk.
 type CfgResult = (Vec<(u32, u32)>, Vec<Diag>);
@@ -56,29 +57,20 @@ impl Expander {
                 RawSlice::new(a.payload.as_mut_ptr().add(base), n),
             )
         };
-        let next = AtomicUsize::new(0);
-        let n_chunks = n.div_ceil(CHUNK);
-        let work = |_id: usize| {
-            loop {
-                let c = next.fetch_add(1, Ordering::Relaxed);
-                if c >= n_chunks {
-                    break;
-                }
-                for i in c * CHUNK..((c + 1) * CHUNK).min(n) {
-                    let is_tok = Arena::payload_is_token_of(seg.head[i], seg.payload[i]);
-                    // SAFETY: node `i` of the destination belongs to this chunk only.
-                    unsafe {
-                        head.set(i, seg.head[i]);
-                        parent.set(i, if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base as u32 });
-                        size.set(i, seg.size[i]);
-                        tok_lo.set(i, seg.tok_lo[i] + tok_base);
-                        tok_hi.set(i, seg.tok_hi[i] + tok_base);
-                        payload.set(i, if is_tok { seg.payload[i] + tok_base } else { seg.payload[i] });
-                    }
+        self.pool.for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
+            for i in c * CHUNK..((c + 1) * CHUNK).min(n) {
+                let is_tok = Arena::payload_is_token_of(seg.head[i], seg.payload[i]);
+                // SAFETY: node `i` of the destination belongs to this chunk only.
+                unsafe {
+                    head.set(i, seg.head[i]);
+                    parent.set(i, if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base as u32 });
+                    size.set(i, seg.size[i]);
+                    tok_lo.set(i, seg.tok_lo[i] + tok_base);
+                    tok_hi.set(i, seg.tok_hi[i] + tok_base);
+                    payload.set(i, if is_tok { seg.payload[i] + tok_base } else { seg.payload[i] });
                 }
             }
-        };
-        self.pool.run_claimed(&work);
+        });
         let a = &mut self.arena;
         // SAFETY: every node of `base..base + n` was written.
         unsafe {
@@ -109,20 +101,9 @@ impl Expander {
             let n = chunks.len();
             // Phase 1: cfg. Chunks list the subtrees to strip, in node order.
             let kills: Vec<Mutex<CfgResult>> = (0..n).map(|_| Mutex::new(Default::default())).collect();
-            let next = AtomicUsize::new(0);
-            {
-                let ex = &*self;
-                let work = |_id: usize| {
-                    loop {
-                        let c = next.fetch_add(1, Ordering::Relaxed);
-                        if c >= n {
-                            break;
-                        }
-                        *kills[c].lock().unwrap() = ex.cfg_chunk(chunks[c].0, chunks[c].1);
-                    }
-                };
-                self.par_chunks(n, &work);
-            }
+            self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
+                *kills[c].lock().unwrap() = self.cfg_chunk(chunks[c].0, chunks[c].1);
+            });
             for m in kills {
                 let (ks, ds) = m.into_inner().unwrap();
                 // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
@@ -136,20 +117,9 @@ impl Expander {
             }
             // Phase 2: classify.
             let evs: Vec<Mutex<Vec<(u32, Ev)>>> = (0..n).map(|_| Mutex::new(vec![])).collect();
-            let next = AtomicUsize::new(0);
-            {
-                let ex = &*self;
-                let work = |_id: usize| {
-                    loop {
-                        let c = next.fetch_add(1, Ordering::Relaxed);
-                        if c >= n {
-                            break;
-                        }
-                        *evs[c].lock().unwrap() = ex.classify_chunk(chunks[c].0, chunks[c].1);
-                    }
-                };
-                self.par_chunks(n, &work);
-            }
+            self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
+                *evs[c].lock().unwrap() = self.classify_chunk(chunks[c].0, chunks[c].1);
+            });
             let evs: Vec<(u32, Ev)> = evs.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
             // Macro definitions compile independently; they are added in node order.
             let mut decl_of: Vec<Option<MacroDecl>> =
@@ -189,31 +159,8 @@ impl Expander {
         let n = decls.len();
         let slots: Vec<Mutex<Option<Result<Program, crate::compile::CompileError>>>> =
             (0..n).map(|_| Mutex::new(None)).collect();
-        let next = AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let j = next.fetch_add(1, Ordering::Relaxed);
-                if j >= n {
-                    break;
-                }
-                *slots[j].lock().unwrap() = Some(self.compile_decl(decls[j]));
-            }
-        };
-        if n >= 24 && self.pool.threads() > 1 {
-            self.pool.run_claimed(&work);
-        } else {
-            work(0);
-        }
+        self.pool.for_each_claimed(n, 24, |j| *slots[j].lock().unwrap() = Some(self.compile_decl(decls[j])));
         slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
-    }
-
-    /// Runs `work` on the pool if there are enough chunks to be worth it.
-    fn par_chunks(&self, n: usize, work: &(dyn Fn(usize) + Sync)) {
-        if n >= 4 && self.pool.threads() > 1 {
-            self.pool.run_claimed(work);
-        } else {
-            work(0);
-        }
     }
 
     /// Subtrees stripped by `#[cfg]` attributes among nodes `lo..hi`, and the errors found.

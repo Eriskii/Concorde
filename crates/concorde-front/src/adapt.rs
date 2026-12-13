@@ -44,6 +44,13 @@ impl CrateMap {
         }
         CrateMap { to_ex, to_load }
     }
+
+    /// The expander id of the library `i` of `Options::libs` (the loader puts them after the std graph's crates), if
+    /// it was loaded.
+    pub fn lib(&self, i: usize) -> Option<u16> {
+        let c = *self.to_ex.get(concorde_load::graph::STD_GRAPH.len() + i)?;
+        (c != NONE).then_some(c as u16)
+    }
 }
 
 /// A column the expander starts from: handed over by the loader, or a copy being made.

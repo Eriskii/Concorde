@@ -125,8 +125,10 @@ pub struct Solver<'w> {
     /// (read in place: copying ~8k envs per solver cost ~3.6 ms), then these.
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
-    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first).
+    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first), and by the defs on the
+    /// chain that add clauses (`contributors`).
     pub(crate) def_envs: FxMap<u32, u32>,
+    pub(crate) contrib_envs: FxMap<[u32; 8], u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
     /// Opaque envs whose opaque types hold (canonical) variables, to the env they extend: their clauses are in the
     /// variable numbering of the goal they were made for, so a child goal canonicalized anew gets its own
@@ -166,6 +168,7 @@ impl<'w> Solver<'w> {
             envs: Vec::new(),
             want: Vec::new(),
             def_envs: FxMap::default(),
+            contrib_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
             open_envs: FxMap::default(),
             cur_root: 0,

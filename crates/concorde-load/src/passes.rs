@@ -25,16 +25,22 @@ pub struct PassCx<'a> {
     pub file_node_end: &'a [u32],
     /// Cfg set of the crate of each file.
     pub sets: &'a [&'a CfgSet],
+    /// Per file: its parse failed, so its arena is partial (sizes may be anything); the passes leave its nodes alone.
+    pub broken: &'a [bool],
     pub cfg_errors: &'a AtomicU32,
 }
 
-/// End of every file's arena subtree: roots tile the arena and every non-empty file has exactly one.
-pub fn file_node_ends(a: &ArenaView, file_tok: &[u32]) -> Vec<u32> {
+/// End of every file's arena subtree: roots tile the arena and every non-empty file has exactly one. A `broken` file
+/// (its parse failed) may have a root whose size was never written: its nodes are the ones whose first token is in it
+/// (a node's place in the arena follows its first token).
+pub fn file_node_ends(a: &ArenaView, file_tok: &[u32], broken: &[bool]) -> Vec<u32> {
     let n_files = file_tok.len() - 1;
     let mut ends = Vec::with_capacity(n_files);
     let mut next = 0usize;
     for f in 0..n_files {
-        if next < a.len() && a.tok_lo[next] < file_tok[f + 1] && file_tok[f] < file_tok[f + 1] {
+        if broken[f] {
+            next += a.tok_lo[next..].partition_point(|&t| t < file_tok[f + 1]);
+        } else if next < a.len() && a.tok_lo[next] < file_tok[f + 1] && file_tok[f] < file_tok[f + 1] {
             next = a.end(next);
         }
         ends.push(next as u32);
@@ -68,8 +74,11 @@ pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
         }
         let p = a.payload[i];
         if p != NONE && (p == cfg || p == cfg_attr) {
-            while i >= cx.file_node_end[f] as usize {
+            while f < cx.file_node_end.len() && i >= cx.file_node_end[f] as usize {
                 f += 1;
+            }
+            if f == cx.file_node_end.len() || cx.broken[f] {
+                continue;
             }
             let set = cx.sets[f];
             let Some(c) = attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize) else { continue };

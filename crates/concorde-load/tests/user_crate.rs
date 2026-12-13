@@ -195,3 +195,40 @@ fn missing_module_file_is_recorded() {
     assert!(err.contains("nope.rs") && err.contains("nope/mod.rs") && err.contains("main.rs"), "{err}");
     assert_ne!(ld.modules[*m as usize].decl_node, u32::MAX);
 }
+
+/// A file whose parse fails has a partial arena (sizes never written, some all ones): its parse error is reported,
+/// and the cfg pass and the module walk leave its nodes alone (a `cfg` attribute after the error indexed past the
+/// file table: same-file's `#[cfg(test)] mod tests { .. Box<error::Error + Send + Sync> .. }`, a CPU worker's
+/// panic in every build of a crate that used walkdir). The files after it load as before; both loaders.
+#[test]
+fn parse_error_with_cfg_after_it() {
+    for stream in [true, false] {
+        let r = scratch(if stream { "user_parse_error_stream" } else { "user_parse_error_levels" });
+        write(&r, "main.rs", "mod ok;\nmod bad;\n#[cfg(unix)]\nmod after;\nfn main() {}\n");
+        write(&r, "ok.rs", "#[cfg(unix)]\npub fn u() {}\n");
+        write(
+            &r,
+            "bad.rs",
+            "#![allow(x)]\n#[cfg(unix)]\nfn g() {}\ntype R = Box<E + Send>;\n#[cfg(unix)]\nfn h() {}\n",
+        );
+        write(&r, "after.rs", "#[cfg(windows)]\npub fn w() {}\n");
+        let mut o = LoadOptions::new(library());
+        o.std = false;
+        o.stream = stream;
+        o.user = Some(UserCrate {
+            name: "app".into(),
+            root: r.join("main.rs"),
+            edition: 2018,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let ld = loader(2).load(o).expect("loads");
+        assert_eq!(ld.diags.len(), 1, "{:?}", ld.diags);
+        let names: Vec<String> =
+            ld.files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        for want in ["main.rs", "ok.rs", "bad.rs", "after.rs"] {
+            assert!(names.iter().any(|n| n == want), "{want} not in {names:?}");
+        }
+    }
+}

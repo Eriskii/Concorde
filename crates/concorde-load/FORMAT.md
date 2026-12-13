@@ -234,7 +234,9 @@ build-script cfgs; user crate: plus `debug_assertions`, `overflow_checks`, `ub_c
 `mod name;` items, in the arena or produced by expansion, resolve to files through `(parent, name)` in this table.
 Descendants of cfg-false modules are not recorded. `branches: Vec<BranchRow>`: every `cfg_if!`/`cfg_select!` call
 `(call_node, tok_lo, tok_hi)` with the selected branch's contents (`tok_lo = tok_hi = 0` if no branch holds; `call_node == NONE` for a call
-inside another's branch). `diags`: parse errors with file and token (none on std). `missing_mods: Vec<(module id,
+inside another's branch). `diags`: parse errors with file and token (none on std); a file with one has a partial arena
+(node sizes never written, some all ones), so the cfg pass and the module walk leave its nodes alone (its `mod` items
+are not followed; its nodes are the ones whose first token is in it). `missing_mods: Vec<(module id,
 message)>`: `mod name;` declarations whose file is not there (the streaming load records them instead of failing: rustc
 loads a module's file when expansion reaches the declaration, so an attribute macro that consumes the module around it
 leaves it out; the front fails the build for each declaration still live after expansion). `stats`: per-level timings.

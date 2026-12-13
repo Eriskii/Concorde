@@ -1,0 +1,18 @@
+[package]
+name = "concorde-hw"
+version = "0.1.0"
+description = "The chip's compute units, census and probes (docs/TRANSISTORS.md): NEON, SME2, the GPU's matrix units, the Neural Engine"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+concorde-cpu = { path = "../concorde-cpu" }
+concorde-gpu.workspace = true
+concorde-lex = { path = "../concorde-lex" }
+concorde-mk = { path = "../concorde-mk" }
+block2 = "0.6"
+libc = "0.2"
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSData", "NSURL", "NSValue", "NSString", "NSError"] }
+objc2-metal = { workspace = true, features = ["block2"] }

@@ -105,6 +105,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-hw"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-mk",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "concorde-layout"
 version = "0.1.0"
 dependencies = [

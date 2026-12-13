@@ -236,6 +236,8 @@ pub struct Graph {
     pub deps: Vec<Vec<(String, usize)>>,
     /// The user crate's dependencies among the libraries.
     pub user: Vec<(String, usize)>,
+    /// Per library: the manifest (or source) it was read from.
+    pub paths: Vec<PathBuf>,
 }
 
 struct Walk<'a> {
@@ -341,6 +343,7 @@ impl Walk<'_> {
                     self.seen.insert(key, i);
                     self.g.libs.push(m.clone());
                     self.g.deps.push(vec![]);
+                    self.g.paths.push(path.clone());
                     let cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
                     let d = self.deps(&m.root, &m.externs, &m.search, cargo, depth + 1)?;
                     self.g.deps[i] = d;

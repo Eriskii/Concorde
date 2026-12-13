@@ -26,6 +26,7 @@ mod libs;
 mod modwalk;
 mod native;
 mod pipeline;
+mod pm;
 mod repeat;
 mod rss;
 mod rustc;
@@ -250,6 +251,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             .collect(),
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
+        pm_host: false,
     }
 }
 

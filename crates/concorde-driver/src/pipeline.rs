@@ -60,6 +60,9 @@ pub struct Cfg {
     /// `-C metadata`: the user crate's disambiguator in symbols (`libs::disambiguator`).
     pub metadata: Vec<String>,
     pub threads: usize,
+    /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
+    /// macros are not run.
+    pub pm_host: bool,
 }
 
 impl Cfg {
@@ -132,8 +135,28 @@ fn free_world() -> bool {
     std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
 }
 
+/// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
+/// process held it (the macro host's build reports it).
+pub static FRONT_CTX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The build of a proc-macro host (`pm.rs`): its stages, with what failed to compile reported.
+pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut sc = Score { threads: cfg.threads, ..Default::default() };
+    let r = stages(cfg, t0, &mut sc);
+    crate::codegen::join_unlinks();
+    if cfg.timings {
+        sc.print(&cfg.file, r.as_ref().err());
+    } else if sc.reach_stubs > 0 {
+        eprintln!(
+            "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
+            sc.reach_stubs
+        );
+    }
+    r
+}
 
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
@@ -175,7 +198,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
     let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
-    let graph = crate::libs::graph(&abs, cfg)?;
+    let mut graph = crate::libs::graph(&abs, cfg)?;
+    // Proc-macro crates: the macro host is built and started first, and each becomes a stub crate here (`pm.rs`).
+    let pm = if !cfg.pm_host && graph.libs.iter().any(crate::pm::is_pm) {
+        let span = trace::span("proc-macro host (build and start)");
+        let p = crate::pm::prepare(cfg, &mut graph, t0)?;
+        drop(span);
+        let wait = FRONT_CTX_US.load(Relaxed) as f64 / 1e3;
+        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start", p.host_ms);
+        sc.stage_sub("of which the host build's Metal context (the GPU lock's wait)", wait);
+        Some(p)
+    } else {
+        None
+    };
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -222,6 +257,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     opts.test = cfg.test.is_some()
         || names_extern_crate(&user_src, "test")
         || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
+    // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
+    opts.proc_macro = names_extern_crate(&user_src, "proc_macro")
+        || graph
+            .libs
+            .iter()
+            .any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "proc_macro")));
+    opts.pm = pm.as_ref().map(|p| p.setup.clone());
+    if cfg.pm_host {
+        opts.proc_macro = true;
+        opts.pm_host_crates = (0..graph.libs.len()).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+    }
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
     let span = trace::span("front");
@@ -252,6 +298,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
+    FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;

@@ -193,7 +193,10 @@ inline bool may_begin(uint fk, thread const Rec& r, uint i) {
         case FK_TT: return i < r.end && !is_close_k(k);
         case FK_BLOCK: return k == K_OPEN_BRACE;
         case FK_LITERAL:
-            return rlit(r, i) || (rp(r, i, '-') && rlit(r, i + 1)) || (k == K_IDENT && (a == SYM_TRUE || a == SYM_FALSE)) ||
+            return rlit(r, i) ||
+                   (rp(r, i, '-') && (rlit(r, i + 1) || (i + 1 < r.end && rk(r, i + 1) == K_IDENT &&
+                                                          (r.aux[i + 1] == SYM_TRUE || r.aux[i + 1] == SYM_FALSE)))) ||
+                   (k == K_IDENT && (a == SYM_TRUE || a == SYM_FALSE)) ||
                    (k == K_OPEN_PAREN && (r.flags[i] & F_INVIS) != 0);
         case FK_VIS: return k == K_IDENT || rp(r, i, ',') || can_begin_type(r, i);
         case FK_META: return k == K_IDENT || rp2(r, i, ':', ':');

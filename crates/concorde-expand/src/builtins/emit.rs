@@ -222,7 +222,7 @@ impl<'a> Emit<'a> {
         }
     }
     /// A literal of kind `kind_` whose text is added to the source.
-    fn lit(&mut self, kind_: u8, text: &[u8]) {
+    pub(crate) fn lit(&mut self, kind_: u8, text: &[u8]) {
         let k = self.plan.text(false, text);
         self.plan.push(PTok::Src(kind_, k));
     }

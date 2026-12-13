@@ -33,7 +33,7 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-d
     { echo "gates: build failed" >&2; exit 1; }
 
 fail=0
-for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do
+for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
@@ -104,7 +104,7 @@ echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (fron
 # Every program built by both compilers is 1-2 GB a run (gate runs filled the disk once): when every gate passed, only
 # the logs stay, unless CONCORDE_GATES_KEEP is set.
 if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
-    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do rm -rf "$OUT/$set"; done
+    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo; do rm -rf "$OUT/$set"; done
     rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello"
 fi
 tripped

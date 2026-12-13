@@ -92,7 +92,7 @@ impl Expander {
         out
     }
 
-    fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+    pub(crate) fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
         if lo < hi && self.toks.kind[lo] == kind::IDENT && self.toks.aux[lo] == self.names.cfg_attr && lo + 1 < hi {
             // cfg_attr ( pred , attr , attr )
             let (a, b) = (lo + 2, hi - 1);

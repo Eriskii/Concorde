@@ -352,6 +352,15 @@ impl Solver<'_> {
                 nw.idx += 1;
                 continue;
             }
+            // A self type that is an alias left as it is because its own self type is a variable
+            // (`<<?P as Deref>::Target as Future>::Output`, the value of `<Pin<?P> as Future>::Output`): undecided until
+            // the variable is known, not failed (the futures `select!` poller's `poll_unpin(&mut f, cx)` before `f`).
+            if self.infer_rooted(elems[0]) {
+                nw.undecided.get_or_insert(Answer::of(Status::Ambig));
+                nw.map.insert(a, a2);
+                nw.idx += 1;
+                continue;
+            }
             let (canon, vars) = self.tcx.canonicalize(&elems);
             let l = self.tcx.intern_list(&canon);
             let cenv = self.child_env(env, &canon);
@@ -400,6 +409,21 @@ impl Solver<'_> {
 }
 
 impl Solver<'_> {
+    /// Whether `t` is a projection whose self type is, through projections, an inference variable.
+    fn infer_rooted(&self, t: u32) -> bool {
+        let mut x = t;
+        for _ in 0..8 {
+            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.tcx.kind(x) != tk::ALIAS_PROJ {
+                return false;
+            }
+            x = self.tcx.list(self.tcx.ent(x)[2]).first().copied().unwrap_or(0);
+            if x != 0 && x & CONST_TAG == 0 && self.tcx.kind(x) == tk::INFER {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Does the environment contain `ty: Sized`?
     pub(crate) fn env_has_sized(&self, env: u32, ty: u32) -> bool {
         let sized = self.w.lang_def[super::consts::lk::SIZED as usize - 1];

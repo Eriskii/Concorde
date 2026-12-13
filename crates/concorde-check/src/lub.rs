@@ -96,9 +96,11 @@ impl Chk<'_> {
     fn expected_of(&mut self, i: usize) -> Option<u32> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
-        for j in 0..self.pend.len() {
+        let mut k = 0;
+        while let Some(j) = self.body_item(p.body, k) {
+            k += 1;
             let q = self.pend[j];
-            if j == i || !q.alive || q.kind != pk::COERCE || q.body != p.body || q.c == p.c {
+            if j == i || !q.alive || q.kind != pk::COERCE || q.c == p.c {
                 continue;
             }
             if self.shallow(q.a) != to {

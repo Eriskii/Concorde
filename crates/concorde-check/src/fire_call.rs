@@ -83,14 +83,20 @@ impl Chk<'_> {
             return;
         }
         let t = self.shallow(self.ty[g as usize]);
-        let expected = (0..self.pend.len()).find_map(|j| {
+        let mut expected = None;
+        let mut k = 0;
+        while let Some(j) = self.body_item(bi as u32, k) {
+            k += 1;
             let q = self.pend[j];
-            if !q.alive || q.kind != pk::COERCE || q.body != bi as u32 || self.shallow(q.a) != t {
-                return None;
+            if !q.alive || q.kind != pk::COERCE || self.shallow(q.a) != t {
+                continue;
             }
             let e = self.shallow(q.b);
-            (self.kind(e) == tk::ADT && self.ent(e)[1] == self.ent(so)[1]).then_some(e)
-        });
+            if self.kind(e) == tk::ADT && self.ent(e)[1] == self.ent(so)[1] {
+                expected = Some(e);
+                break;
+            }
+        }
         let Some(e) = expected else { return };
         let eargs = self.list(self.ent(e)[2]);
         for (pv, k) in wanted {

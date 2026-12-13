@@ -64,10 +64,15 @@ impl Chk<'_> {
 
     /// Whether a live projection item of body `body` normalizes into the variable `v` (shallow-resolved).
     fn proj_decides(&mut self, body: u32, v: u32) -> bool {
-        (0..self.pend.len()).any(|j| {
+        let mut k = 0;
+        while let Some(j) = self.body_item(body, k) {
+            k += 1;
             let q = self.pend[j];
-            q.alive && q.kind == pk::PROJ && q.body == body && self.shallow(q.b) == v
-        })
+            if q.alive && q.kind == pk::PROJ && self.shallow(q.b) == v {
+                return true;
+            }
+        }
+        false
     }
 
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
@@ -76,9 +81,11 @@ impl Chk<'_> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
         let mut v = vec![];
-        for j in 0..self.pend.len() {
+        let mut k = 0;
+        while let Some(j) = self.body_item(p.body, k) {
+            k += 1;
             let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == p.c && q.body == p.body && self.shallow(q.b) == to {
+            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to {
                 v.push(self.shallow(q.a));
             }
         }

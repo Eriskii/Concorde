@@ -177,6 +177,7 @@ impl<'w> Chk<'w> {
             pexp: vec![UNSET; nn],
             bm: vec![255; nn],
             pend: vec![],
+            by_body: vec![],
             pend_org: vec![],
             callee: FxMap::default(),
             adj: FxMap::default(),

@@ -242,6 +242,9 @@ pub struct Chk<'w> {
     pub pexp: Vec<u32>,
     pub bm: Vec<u8>,
     pub pend: Vec<Pending>,
+    /// The pending items of each body (index in the wave), in push order: the scans for items of one body
+    /// (`proj_decides`, `arm_sources`, `expected_of`, ..) read these instead of the whole wave's list.
+    pub by_body: Vec<Vec<u32>>,
     /// Per pending item: the node (global) whose generation or item pushed it (`UNSET`: none).
     pub pend_org: Vec<u32>,
     pub callee: FxMap<u32, Callee>,
@@ -367,11 +370,21 @@ impl<'w> Chk<'w> {
         self.s.tcx.list(l).to_vec()
     }
     pub fn push(&mut self, p: Pending) {
+        let b = p.body as usize;
+        if self.by_body.len() <= b {
+            self.by_body.resize_with(b + 1, Vec::new);
+        }
+        self.by_body[b].push(self.pend.len() as u32);
         self.pend.push(Pending { alive: true, ..p });
         self.pend_org.push(self.inf.cur_node);
     }
 
     /// The node an error of pending item `i` is reported at: its own, else the node whose generation or item made it.
+    /// The index of body `body`'s `k`-th pending item, if it has that many (`by_body`).
+    pub fn body_item(&self, body: u32, k: usize) -> Option<usize> {
+        self.by_body.get(body as usize).and_then(|v| v.get(k)).map(|&j| j as usize)
+    }
+
     pub fn pend_node(&self, i: usize) -> u32 {
         let n = self.pend[i].node;
         if n != UNSET { n } else { self.pend_org.get(i).copied().unwrap_or(UNSET) }

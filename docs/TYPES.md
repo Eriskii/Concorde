@@ -2093,6 +2093,18 @@ Three valid programs the strict checker rejected once features of other agents (
 662. **The `_` of an array type's length is a `usize`** (`lower_ty.rs`, `TY_ARRAY`): `let x: [u8; _] = [5; _]` has a
     const variable for the length (rule 622) and its `_` node, an `E_INFER`, was left a type variable ("this E_INFER
     has an undecided type"); a repeat count's was a `usize` already. m4 `f72_const_var_from_selection`.
+663. **Scans of one body's pending items read that body's list** (`Chk::by_body`, `body_item`; kept by `Chk::push`,
+    the pending list is never compacted): `proj_decides` (rule 507), `arm_sources` and `expected_of` (`CoerceMany`,
+    rule 259) and the expected pointee inputs (rule 514) scanned the whole wave's list per call; the same items in
+    the same order, so the results are identical (`CONCORDE_CHECK_REPEAT`'s hash). `drain_own` keeps its queue
+    between calls instead of allocating two per call. **The parts a parent pattern relates get no item**
+    (`gen_pat.rs`): a struct pattern's fields and the path of a struct or tuple-struct pattern never fired (no binding
+    mode is ever set for them) and were tried every round to the end (13,550 items on the std graph, 190,000 of the
+    345,000 pattern attempts). Std hello's check (16 threads, `CONCORDE_CHECK_REPEAT=9,16`, interleaved, under load
+    12-20): main adbeec2 31.9-43.4 ms median, the merge e71ce4a +1.5-2 ms over main (cpu +25 ms, 5%), with these
+    32.2-40.0 ms, at main's or below it (cpu +1-2%). What the merge still adds: rule 257's `Src: Tr` check (5,200 more
+    root goals, mostly `field(.., &x)`'s `&dyn Debug`: about 5 ms of cpu), and more attempts of coercions and patterns
+    that wait for rustc's order (rules 507, 660).
 
 ## T5: const eval
 

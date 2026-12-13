@@ -46,6 +46,8 @@ pub struct Infer {
     pub own_drains: u64,
     /// The kids of the two sides of a step (reused by every drain).
     kids: (Vec<u32>, Vec<u32>),
+    /// `drain_own`'s queue of one body's pairs and their origins, kept between calls (no allocation per call).
+    own_q: (Vec<(u32, u32)>, Vec<u32>),
     /// Drains of this chunk so far.
     pub n_drains: u32,
     /// The body of every variable and the chunk's bodies, kept only when `track_owner` (the GPU drain's check needs
@@ -89,6 +91,7 @@ impl Infer {
             cur_body: UNSET,
             own_drains: 0,
             kids: (vec![], vec![]),
+            own_q: (vec![], vec![]),
             n_drains: 0,
             owner: vec![],
             n_bodies: 0,
@@ -276,8 +279,9 @@ impl Infer {
             lo -= 1;
             seen += (self.eq_body[lo] == body) as usize;
         }
-        let mut mine = Vec::with_capacity(own);
-        let mut mine_o = Vec::with_capacity(own);
+        let (mut mine, mut mine_o) = std::mem::take(&mut self.own_q);
+        mine.clear();
+        mine_o.clear();
         let mut w = lo;
         for k in lo..self.eqs.len() {
             if self.eq_body[k] == body {
@@ -298,9 +302,8 @@ impl Infer {
         let keep_o = std::mem::replace(&mut self.eq_org, mine_o);
         let counts = std::mem::take(&mut self.eq_count);
         let ok = self.drain(tcx);
-        self.eqs = keep;
+        self.own_q = (std::mem::replace(&mut self.eqs, keep), std::mem::replace(&mut self.eq_org, keep_o));
         self.eq_body = keep_b;
-        self.eq_org = keep_o;
         self.eq_count = counts;
         self.eq_count[body as usize] = 0;
         ok

@@ -1931,6 +1931,95 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
+### Expected inputs (agent "tail2", 2026-12-13; rules 720-739 are tail2's)
+
+720. **A call's arguments coerce to the inputs its expected type gives** (`expect.rs`; rustc's
+    `expected_inputs_for_expected_output`, `check_argument_types`): where the call (a fn item, a constructor, a method,
+    a fn pointer, a closure) has an expected type, its formal output is related to it without binding anything (a
+    scratch relation over the variable table, rustc's rolled-back snapshot); each input that holds a variable the
+    relation binds becomes that input resolved, the argument's coercion target, and the formal input is equated with
+    it. An unsized expected input (`Box::new(x)` against `Box<dyn Tr>`: rustc's `rvalue_hint`) is no target, only an
+    expectation an array argument's elements read; an output that does not unify with the expected type (a turbofish,
+    a receiver: `v.unwrap_or(Box::new(2u8))` on `Option<Box<u8>>`), and an expected type that holds the body's own
+    opaque return type, give none. The expected type is a coercion site's target that is no `if` / `match` arm
+    (`expect_at`; not an index's), the type an expected `if` / `match` / block tail was unified with, an argument's
+    expected input, and what the expressions around the call pass on of theirs: parentheses, a block to its tail, an
+    `if` / `match` to its arms, an array or repeat to its elements, a tuple to its elements, a borrow to its operand
+    (`rvalue_hint` of the referent). Before relating, the body's queued equalities go in (`drain_own`: a method's
+    receiver, a turbofish). anyhow's `Ref::from_raw(NonNull::new_unchecked(p as *mut E))` against `Ref<dyn StdError>`
+    coerces the thin pointer to `*mut dyn StdError`; the call's own coercion of `NonNull<?T>` to `NonNull<?U>` had
+    unified both unknown pointees, then `E` and the object type met in the same variable (a mismatch nothing reported)
+    and the thin pointer went where a fat one was read (SIGBUS); `Ref::from_raw(NonNull::from(x))` failed with "cannot
+    resolve From::from <NonNull<dyn Display>, &u32>". The instance shows: `show(Box::new(5u32))` against `Box<dyn
+    Display>` is `show::<Box<dyn Display>>` as with rustc (was `show::<Box<u32>>`, then the result unsized). Oracle:
+    semantic 117 -> 115. M4 `f80_expected_inputs`, cargo b05_anyhow.
+721. **An impl header's array length through invisible groups evaluates** (`prep/anon.rs`, `literal_len`): an
+    interpolated `expr` fragment is an invisible group, a token without text, which the literal evaluation read as an
+    empty word; it is a parenthesis now (by its token kind). rand's `impl<T> Fill for [T; $n]` (without
+    `min_const_gen`: `impl_fill_arrays!($n - 1, ..)`, 32 deep, and `$n / 2` from 4096) kept the error const, every
+    impl matched `[u8; 8]`, and `rng.fill(&mut buf)` failed with "cannot resolve rand::rng::Fill::try_fill <[u8; 8],
+    StdRng>". The macro's `!div` arms needed the expander's fix too (`concorde-expand/EXPAND.md`: an interpolated `expr`
+    after a complete operand starts another expression). M4 `f91_impl_array_len_chains`,
+    `f91_invisible_group_ends_expr`, cargo c29_rand.
+722. **A raw pointer constant pattern compares the pointer's word** (`concorde-lower` `pat.rs`; lowering): getrandom's
+    `match self.addr.load(..) { Self::UNINIT => .., addr => .. }` with `const UNINIT: *mut c_void = 1 as *mut c_void`
+    asked the back end for a compare-and-jump of pointers, which has no code for it ("no stencil for op code 71 type
+    7"); it is the 64-bit compare. M4 `f91_pointer_const_pattern`.
+723. **The header kernels read every argument of a shorthand path's trait ref** (`shaders/lower.metal`, `mode != 0`;
+    `shaders/preds.metal`, `put_projection`; CPU twin `concorde-ty` `shorthand.rs`): `<T as Tr<..>>::Name`, `P::Name`,
+    `Self::Name` and a projection bound `P: Tr<.., Name = X>` built the ref that leads to the item in arrays of 16 and
+    lost the arguments past them without a word (a trait ref of 20 arguments: the 20th, which picked the impl, gone);
+    each argument is now read where it is, by a walk back through the supertrait hops (fuel sites `PROJ_ENV`,
+    `PROJ_ARGS`, `PROJ_BACK`, `PRED_PROJ_ARGS`). A shorthand path's row also has room for the ref of the item's trait
+    (`shorthand_pad` in `ty_kids_count`: kid entries nobody reads): `Self::Name` in a trait of 9 or more parameters
+    has no kid for the trait's identity list, and its row overflowed ("lowering tables still overflow after 4
+    retries"). A projection bound wider than a predicate row (`LK`, 32) fails the stage (status `WIDE_PROJ`) instead of
+    losing the rest. GPU == twin on a 20-argument crate and on the std graph's 3,039 shorthand types
+    (`tests/shorthand.rs`). M4 `f91_twenty_argument_trait_refs`.
+
+### Miscompiles of real crates (agent "mc1", 2026-12-13; rules 600-619 are mc1's)
+
+600. **A reference argument whose pointee is not typed yet waits when its target's `?T` is shared with another
+    input** (`fire_basic.rs`, `fire_coerce`, rule 17's `c = 2` wait extended to an unresolved source pointee):
+    `mem::replace(&mut x.ast, Ast::empty(..))` with `x.ast: Box<Ast>` (regex-syntax's heap-stack `Drop` for `Ast`)
+    is rustc's deref coercion of the first argument, `T` the `Ast` its expected output gives. The field is typed after
+    the call fires (it waits for `x`'s autoderef), so the coercion met `&mut ?F` to `&mut ?T`, unified, and `T` became
+    the box: `replace` wrote a 16-byte `Ast` over the 8-byte box field and returned it as a box (a SIGSEGV in safe code;
+    regex-syntax, regex). Now the site waits in phase 0 until the field's type is known, and the other argument decides
+    `?T` as rule 17 has it. Only a plain type variable waits (an integer or float literal's variable never derefs).
+    The hybrid checker sends every coercion to the CPU rule (`gpu::driver::STALE`), so its twin is unchanged. M4
+    `f80_replace_through_box_field`.
+601. **A raw pointer coercion whose source and target pointees are both unknown waits in phase 0** (`fire_basic.rs`,
+    `fire_coerce`): rustc has checked the source before it coerces. anyhow's `object_ref` returns
+    `Ref::from_raw(NonNull::new_unchecked(addr_of!((*p)._object).cast_mut()))` as a `Ref<dyn StdError + ..>`; the
+    field's base is `Ref<<ErrorImpl<E> as CastTo>::Target>`, typed once the projection normalizes, so the coercion of
+    `*mut ?F` to `new_unchecked`'s `*mut ?U` came first and unified the pointees, and phase 1's `NonNull<?U>` to
+    `NonNull<dyn ..>` then made the field's type the object type: the thin `*mut E` was read as a fat pointer and
+    printing an `anyhow::Error` crashed (b05_anyhow). Now `?F` is `E` first, and the coercion unsizes it as rustc does.
+    Oracle unchanged (10,724 compared, 10,303 exact, semantic 117). M4 `f81_raw_pointer_unsize_source_first`.
+602. **A `let` annotation decides a call's `?T` when an input is `&?T` / `&mut ?T` and the output is `?T`, and the
+    argument only derefs to the annotation** (`fire_call.rs`, `call_args`, `c = 5`, or 6 with rule 17's sharing;
+    `fire_basic.rs`, `fire_coerce`, `let_expectation`): rustc's expected inputs for the expected output. `let b: Big =
+    mem::take(&mut n.left)` with `left: Box<Big>`, `let c: Big = Clone::clone(&boxed)`, `let v: Vec<String> =
+    mem::replace(&mut boxed_vec, ..)`: `?T` is the annotation's type and the argument deref-coerces to it. The checker
+    took `?T` from the argument (the box), the call's box was stored as a `Big`, and the program read garbage (a
+    mismatch the checker counts but does not report). Also through references: `let t: String = Clone::clone(&sr)` with
+    `sr: &String` clones the `String` (it returned the reference). Only a `let` with a type (through parentheses) is an
+    expectation here, and only when the argument's pointee has another head that its deref steps reach (a literal's
+    variable fits a number: `let k: i32 = Clone::clone(&&5)`); a source, or a deref step, still unknown waits in phase
+    0. Not done: `Clone::clone(&rc)` with `rc: Rc<String>` into a `String` (an overloaded deref):
+    `Self` is the `Rc` before the argument's coercion fires (as before this rule; rustc clones the `String`). M4
+    `f82_let_expected_deref_input`.
+603. **The value of an assignment has the place's type as its expectation** (`genr.rs`, `tuple_expected`; rustc's
+    `check_expr_assign`): a tuple assigned to a place is checked against the place's element types, each element a
+    coercion site. crossbeam-channel's `select!` writes `sel[i] = (r, i, r as *const Receiver<_> as *const u8)` with `r:
+    &Receiver<T>` into a `[(&dyn SelectHandle, usize, *const u8); N]`: the tuple stayed `(&Receiver<T>, usize, *const
+    u8)` (the assignment's coercion of two tuples only unifies, and the mismatch was counted, not reported), the
+    lowering stored its 24 bytes over the 32-byte element, the handle's vtable was its index, and `run_select` crashed
+    (c38_crossbeam_channel, SIGSEGV). Not for a destructuring assignment, whose value rustc binds without an expected
+    type. Likewise the tail of a closure body with a return type (`|| -> (&'static dyn H, u8) { (&X, 1) }`) and a `break`
+    value, which has the expectation of the loop or labeled block it leaves (rustc's `check_expr_break`): both crashed
+    the same way. M4 `f83_assign_tuple_expected`.
 
 ### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
 

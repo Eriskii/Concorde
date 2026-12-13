@@ -1378,6 +1378,36 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
   async drop needs async drop; in an `async` body its allocator is awaited after the allocation is freed, also when its
   contents were moved out (`moves.rs` `drop_parts`) (`async-drop-box-allocator`).
 
+### Memory-corrupting miscompiles of real crates ("mc1", 2026-12-13)
+
+The cargo corpus's c20_regex_syntax (SIGSEGV), c21_aho_corasick (a double free, SIGTRAP from libmalloc), c22_regex
+(both), b05_anyhow and c50_anyhow_thiserror (SIGSEGV) and c38_crossbeam_channel (SIGSEGV) now run like rustc's builds.
+Found by building each crate's source as one program (its `src/` with a `main` appended to `lib.rs`, `concorde build
+lib.rs --cfg 'feature="std"' ..` beside `rustc` of the same file; or a `[patch.crates-io]` copy of the crate) with a
+signal handler that prints `std::backtrace::Backtrace::force_capture()` for SIGSEGV, SIGBUS, SIGTRAP, SIGABRT and SIGILL
+(Concorde's builds symbolize their frames); `MallocScribble=1` makes a use after free fail where it happens.
+
+- **A by-value method receiver that is a part of a local moves that part** (`moves.rs`, `scan_moves`,
+  `move_path_adj`): the move scan skipped every method receiver as a borrow, so `self.start_bytes =
+  self.start_bytes.ascii_case_insensitive(yes)` (aho-corasick's `prefilter::Builder`) had no part flag: the move
+  cleared the whole local's flag, the assignment dropped the moved-out old value again (the `Vec<bool>` freed twice
+  when the `Compiler` was dropped) and the rest of the local leaked. A receiver without adjustments, or found through
+  builtin box derefs (`s.x.with(..)` with `x: Box<D>` moves `*s.x`: the path ends in `BOX_STEP`), is a move of its
+  path now; a receiver taken by reference (an autoref) is still none. M7 `d35_receiver_moves`.
+- **`mem::replace(&mut x.ast, e)` through a box field** was a checker bug (TYPES.md rule 600): `T` became the field's
+  `Box<Ast>`, so `replace` wrote a 16-byte value over an 8-byte box. M4 `f80_replace_through_box_field`.
+- **anyhow's erased error object** (b05_anyhow, which builds since tail1's fragment fixes: a SIGSEGV printing an
+  error) was a checker bug too (TYPES.md rule 601): a raw pointer coercion unified two unknown pointees, and the field
+  `_object: E` took the object type `dyn StdError`.
+- **`let b: Big = mem::take(&mut n.left)` with `left: Box<Big>`** (found probing rule 600's neighbours): the checker took
+  `T` from the argument, the box, and the lowering stored the returned box pointer as a `Big` (TYPES.md rule 602). The
+  checker counts such a mismatch (`stats.mismatches`) but still calls the body clean, so a checker bug of this kind
+  reaches the lowering as a silent miscompile.
+- **crossbeam-channel's `select!`** (corpus3's c38_crossbeam_channel, SIGSEGV in `run_select`): `sel[i] = (r, i, ptr)`
+  with `r: &Receiver<T>` was not checked against the element type `(&dyn SelectHandle, usize, *const u8)`, so the
+  tuple was 8 bytes short and the handle's vtable was its index (TYPES.md rule 603). Found by printing the handles in
+  a `[patch.crates-io]` copy of the crate: their indices were stack addresses.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

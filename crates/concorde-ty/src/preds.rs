@@ -101,6 +101,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bind_common(bb);
         l.interner.bind_fuel(bb, "ty_pred_count");
         bb.set_buffer(23, &pcount);
+        bb.set_buffer(25, &l.status);
     });
     scan::encode_scan_u32_total(ctx, b, &pcount, &poff, &l.crows, srcs)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {

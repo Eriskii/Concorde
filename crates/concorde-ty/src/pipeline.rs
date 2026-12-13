@@ -112,6 +112,13 @@ fn widen(lim: Limits, e: String) -> Result<Limits, String> {
 fn verdict(l: &Lowered, lim: Limits) -> Result<bool, String> {
     crate::fuel::check(l.interner.fuel.as_slice())?;
     let st = l.status.as_slice()[0] | l.interner.status();
+    // Larger tables do not widen a predicate row: fail, never cut the list.
+    if st & crate::tables::status::WIDE_PROJ != 0 {
+        return Err(format!(
+            "header lowering: a projection bound's trait ref has more than {} arguments (wider than a predicate row)",
+            crate::LK - 1
+        ));
+    }
     if st != 0 && std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
         eprintln!(
             "overflow: status {:?} interner {} lim {:?} counts w {} p {} o {} k {}",

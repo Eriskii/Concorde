@@ -198,6 +198,51 @@ impl Chk<'_> {
         }
     }
 
+    /// The type a `let` annotation gives the call whose argument is node `arg` (`let b: Big = take(&mut x)`), through
+    /// parentheses; `None` for any other call.
+    fn let_expectation(&mut self, arg: u32) -> Option<u32> {
+        let bi = self.body_of(arg);
+        let base = self.bi[bi].base;
+        let b = &self.bodies[bi];
+        let call = b.parent[(arg - base) as usize];
+        if call == NONE || b.kind[call as usize] != k::E_CALL {
+            return None;
+        }
+        let mut c = call;
+        let mut p = b.parent[c as usize];
+        while p != NONE && b.kind[p as usize] == k::E_PAREN {
+            c = p;
+            p = b.parent[c as usize];
+        }
+        if p == NONE || b.kind[p as usize] != k::STMT_LET || b.fl(p) & k::F_HAS_TY == 0 {
+            return None;
+        }
+        let kids = b.kid_list(p);
+        if kids.get(2) != Some(&c) {
+            return None;
+        }
+        Some(self.ty[(base + kids[0]) as usize])
+    }
+
+    /// Whether some deref steps of `t` (builtin or overloaded) reach a type of `target`'s head (a literal's
+    /// variable fits a number); `None` while a step is a type variable.
+    fn derefs_to_head(&mut self, bi: usize, t: u32, target: u32) -> Option<bool> {
+        let mut cur = self.resolve(t);
+        for _ in 0..8 {
+            let Some((n, _)) = self.deref_step(bi, cur) else { return Some(false) };
+            let n = self.resolve(n);
+            let sn = self.shallow(n);
+            if self.is_unresolved_var(sn) {
+                return None;
+            }
+            if self.heads_compatible(sn, target) {
+                return Some(true);
+            }
+            cur = sn;
+        }
+        Some(false)
+    }
+
     /// One builtin or overloaded deref step of a resolved type (`&T`, `Box<T>`, `Deref::Target`).
     pub fn deref_step(&mut self, bi: usize, t: u32) -> Option<(u32, bool)> {
         let e = self.ent(t);
@@ -230,7 +275,8 @@ impl Chk<'_> {
         if crate::dbg::on(crate::dbg::COERCE) {
             let (a, b) = (self.resolve(p.a), self.resolve(p.b));
             let pr = Printer::new(self.s.tcx.view(), self.f);
-            eprintln!("coerce node {} phase {} from {} to {}", p.node, self.phase, pr.ty(a), pr.ty(b));
+            let owner = &self.f.paths[self.bi[bi].def as usize];
+            eprintln!("coerce node {} phase {} from {} to {} :: {owner}", p.node, self.phase, pr.ty(a), pr.ty(b));
         }
         if self.is_infer(from) {
             // Both sides unknown, or only the target known: the source decides when it is known.
@@ -380,10 +426,42 @@ impl Chk<'_> {
                 if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
                     return Fire::Wait;
                 }
+                // rustc's expected inputs for the expected output: a call whose output is this input's pointee `?T`,
+                // its value typed by a `let` annotation, has `?T` from the annotation when the source only derefs to
+                // it (`let b: Big = mem::take(&mut n.left)` with `left: Box<Big>`, `let v: Big = Clone::clone(&boxed)`).
+                // Unifying with the source made `?T` the box, and the call's box was read as a `Big`.
+                if matches!(p.c, 5 | 6)
+                    && self.is_infer(sb)
+                    && let Some(e) = self.let_expectation(p.node)
+                {
+                    let se = self.shallow(e);
+                    if !self.is_infer(se) {
+                        if self.is_unresolved_var(sa) && self.phase == 0 {
+                            return Fire::Wait;
+                        }
+                        if !self.is_infer(sa) && !self.heads_compatible(sa, se) {
+                            match self.derefs_to_head(bi, sa, se) {
+                                Some(true) => {
+                                    self.unify_now(b, e);
+                                    return self.fire_coerce(i);
+                                }
+                                None if self.phase == 0 => return Fire::Wait,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
                 // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
-                // this is a deref coercion; unifying now would make `?T` the guard.
-                if p.c == 2 && self.is_infer(sb) && self.phase == 0 && self.deref_step(bi, sa).is_some() {
+                // this is a deref coercion; unifying now would make `?T` the guard. A source pointee not known yet waits
+                // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
+                // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
+                // wrote a 16-byte `Ast` over the 8-byte box.
+                if matches!(p.c, 2 | 6)
+                    && self.is_infer(sb)
+                    && self.phase == 0
+                    && (self.is_unresolved_var(sa) || self.deref_step(bi, sa).is_some())
+                {
                     return Fire::Wait;
                 }
                 // A struct unsizing (`&S<A16>` to `&S<dyn Tr>`): it waits for the source's tail (a struct literal's
@@ -534,6 +612,14 @@ impl Chk<'_> {
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
                 let unsizing = matches!(self.kind(sb), tk::DYN | tk::SLICE);
                 if unsizing && self.is_unresolved_var(sa) && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                // Both pointees unknown: rustc has the source's before it coerces, and the target may turn out to be an
+                // object type the source unsizes to. anyhow's `object_ref` passes `addr_of!((*p)._object).cast_mut()`
+                // (a field typed after a projection normalizes) to `NonNull::new_unchecked`, whose output is unsized
+                // to `NonNull<dyn Error>`: unifying the pointees here made the field's type the object type (a thin
+                // pointer read as a fat one, a SIGSEGV when the error was printed).
+                if self.phase == 0 && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
                     return Fire::Wait;
                 }
                 if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)) {

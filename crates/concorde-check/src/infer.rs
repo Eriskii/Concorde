@@ -301,7 +301,12 @@ impl Infer {
             if n > 4096 {
                 return true;
             }
-            if x == UNSET || x == 0 || x & CONST_TAG != 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
+            // A const: the arguments of an `UNEVAL` (a generic signature's anonymous const) may hold the variable.
+            if x != UNSET && x & CONST_TAG != 0 {
+                stack.extend(tcx.uneval_args(x));
+                continue;
+            }
+            if x == UNSET || x == 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
                 continue;
             }
             if let Some((w, _)) = tcx.as_infer(x) {

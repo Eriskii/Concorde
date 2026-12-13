@@ -117,8 +117,14 @@ type the oracle's mono items use. Add it.
   - ZST arguments are dropped from the signature. This is our own ABI, and it only has to be consistent with
     itself.
 - **`extern "C"`** (calls into libSystem, and std's `extern "C"` functions) follows AAPCS64 via the IR's
-  `Arg`/`ArgS`/`ArgF`/`ParamF`/`RetValF`. Homogeneous float aggregates and small structs are classified per AAPCS64
-  when they occur.
+  `Arg`/`ArgS`/`ArgF`/`ParamF`/`RetValF`. Aggregates by value in calls of foreign fns (`cabi.rs`, 2026-12-12
+  "sweep2"): a homogeneous float aggregate (one to four `f32`s or `f64`s, nesting flattened) in that many SIMD&FP
+  registers (`VLd` / `VSt`), any other one of at most 16 bytes as one or two words of its memory image in general
+  registers, a larger one by pointer to a caller-made copy; results back from `x0:x1` / `v0..v3`, or through memory
+  the caller gives in `x8` (`Insn` `mov x8, xN`); zero-sized ones are not passed. Every argument is made ready before
+  the first register is set. Not done: Rust `extern "C"` fns called from C with aggregates (they take the internal
+  ABI), an aggregate that no longer fits the remaining registers (an error), foreign statics of other libraries and
+  fn pointers to C-variadic foreign fns (`no body`; other foreign fns as values call through `lower_foreign_shim`).
 
 ## Expressions, places and drops
 
@@ -773,6 +779,242 @@ Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-c
   method's return variable with the target in the checker's phase 1, before the probe decides it (trait-upcasting
   `struct.rs`, `lifetime.rs`; checker).
 
+## Symbols (agent "complete5", 2026-12-12)
+
+Our executables carry a symbol table (codegen `IR.md`, "Symbols"), so std's backtraces name their frames as they do in
+rustc's build. rustc 1.99 mangles with v0 on this target (`_R..`), and std's symbolizer demangles what it finds in
+`LC_SYMTAB`; we spell each function's symbol the same way (`mangle.rs`), so `RUST_BACKTRACE=1` prints the same names.
+
+- **What is named:** only what the executable keeps. At the end of lowering, `worklist::symbols` works out the dead-strip
+  plan (`Funcs::reachable`, which code generation then takes instead of walking again: `ModuleBuf::strip_plan`) and names
+  the kept functions, each with the interner that holds its arguments: the shards keep theirs past the merge
+  (`shards::done::Namer`, one shard per pool thread), the main context names the base's.
+- **The mangling** (`SymCx::symbol`, rustc's `rustc_symbol_mangling::v0`): crate roots, modules and items as `N` paths
+  (value namespace for fns, consts, statics), impls as `M` / `X` with their self type and trait ref substituted, a
+  trait's own items called on a type as `<T as Trait>::f` (`Y`), generic arguments as `I .. E` without the trailing
+  ones equal to their defaults (`Vec<u8>`, not `Vec<u8, Global>`), closure-like expressions as `{closure#N}` (N counts
+  the closure-like expressions with the same enclosing one, in source order, as rustc's def collector does),
+  backreferences for repeated paths and types. Per instance kind: drop glue is `core::ptr::drop_glue::<T>`, a
+  constructor its struct or variant, `#[track_caller]` reify shims `f::{shim:reify#0}`, a closure as a fn pointer
+  `<{closure} as FnOnce<A>>::call_once`, a closure's `call_once` in a vtable `..::{shim:vtable#0}`. Not mangled:
+  `#[no_mangle]` and `#[export_name]` fns, `#[rustc_std_internal_symbol]` ones (`__rustc::name`), the panic handler
+  (`__rustc::rust_begin_unwind`), the personality, the C `main` (`_main`).
+- **Shims as rustc has them:** a call through `F: Fn*` with `F` a fn pointer goes through its own function, rustc's
+  `FnPtrShim` (`<fn() as FnOnce<()>>::call_once`, the last frame of every main-thread backtrace), the vtable entry's
+  shim given the pointer's place. An instance of `std::panicking::catch_unwind` that the user crate instantiates is
+  named `___rust_try`: in rustc's build std's optimized MIR of `std::panic::catch_unwind` has it inlined, and the try
+  intrinsic is a function of its own in the user's code, at that frame's place.
+- **Compared** by `tests/m9` (`run_m9.py`: `RUST_BACKTRACE=1`, stderr without the `at file:line` lines): 4 of 5
+  programs print what rustc's builds print.
+- **What rustc prints that we do not yet:**
+  - `at file:line:col` under std's frames (rustc's std has DWARF line tables, found through the executable's `N_OSO`
+    entries; ours has no DWARF). The user crate's frames have none in rustc's build either (no `-g`).
+  - Frames of `#[inline(always)]` callees (`<Option<T>>::unwrap`, `Result::unwrap`): rustc inlines them even at `-O0`;
+    we print a frame for them (`b02_core_panics`). More generally, frames std's MIR inliner removed in rustc's build
+    (instances of std generics keep std's inlining) are frames in ours.
+  - Full backtraces (`RUST_BACKTRACE=full`, and the one a panic during a panic prints): crate hashes (`std[9bc5..]`),
+    addresses; ours also has `__concorde_entry` (the static initializers' wrapper) under `_main`, and lacks
+    `<&dyn Fn() as FnOnce<()>>::call_once` in `lang_start` (we call the object directly).
+  - Late-bound regions: `for<'a> fn(&'a u8)` prints as `fn(&u8)` (regions are erased).
+- **Cost on std hello** (medians under load): naming about 1.5 ms (9.8k names on the pool), the symbol table 0.7 ms in
+  the image template, 1.3 MB more executable (5.19 -> 6.50 MB); `CONCORDE_SYMBOLS=0` leaves the table out.
+
+## C-variadic definitions (agent "complete5", 2026-12-12)
+
+`unsafe extern "C" fn f(n: u32, mut args: ...)`: Apple arm64 passes the variadic arguments on the stack, 8 bytes each
+after C's default promotions (16, aligned, for 128-bit integers), and C's `va_list` is a pointer into them; ours are
+the same, so a `VaList` passes to C too.
+
+- **The caller** (`call_def`, `Fx::variadic_args`, as for a libSystem callee): the named arguments in the internal
+  convention, the variadic ones with `ArgStk` after the named ones' stack words (`named_stack_bytes`).
+- **The definition** (`item.rs`, `va_list_param`): the `...` parameter is a `VaList` whose pointer is the caller's
+  outgoing stack area past the named parameters' words, `x29 + 16 + their bytes`, from the new op `ParamAddr`
+  (codegen `IR.md`; the const interpreter runs it too).
+- **`va_arg`** (the intrinsic behind `VaList::next_arg`): loads the value at the pointer (16-aligned first for a 16-byte
+  one) and moves the pointer past it; `va_copy` and `va_end` are their bodies (a copy of the pointer, nothing).
+
+### Compile-time consts and the remaining groups ("lower3", 2026-12-12)
+
+Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`; checker rules 160-165 in `TYPES.md`.
+
+- **Consts are evaluated at compile time** (`ceval.rs`, `interp.rs`, `item.rs` `const_evaluated`): a use of a const
+  item (or an associated const) is its value as rustc has it, not a call of its initializer. `eval_key` lowers the
+  initializer into a scratch module and runs it with the IR interpreter as before; what comes back is a `CVal`: the
+  bytes and, for each pointer in them, what it points at (`CTarget`: a function by its instance key, a rodata string,
+  a static by def, or memory of its own: a promoted constant, a const heap allocation, a vtable, a `Location`, read
+  recursively). The interpreter's fake addresses are high and region-aligned (`Word::of`), so a word of a value is a
+  pointer exactly when it falls in a region (rustc's evaluation rejects pointer-to-integer conversions). A use places
+  the value in the module (`Cx::install`: an immutable `CONTENT` data item, once per value and module, which the merge
+  keeps once per content across shards, so equal values share an address) and copies it (a scalar without pointers is
+  a `Const`). An evaluation that fails (an unsupported op or import, a trap: what rustc reports as an error) falls back
+  to the call of the initializer and is not tried again (`Scratch::failed`); `CONCORDE_CEVAL_LOG=1` prints the
+  failures, `=2` every value. Std hello: 7,766 evaluations over 16 shards, none failing; lowering time unchanged within
+  noise (35-39 ms under load).
+- **What const evaluation means differently** (`intrinsics.rs` `ceval_intrinsic`, lowered so only in a scratch
+  module, `Scratch::mode`): `const_eval_select` calls its const arm; `const_allocate` is the interpreter's const heap
+  (`#const_allocate`; the fallback body's null remains what a call at run time returns), `const_deallocate` does
+  nothing, `const_make_global` keeps the pointer; `ptr_guaranteed_cmp` (`#guaranteed_cmp`) answers as rustc's
+  evaluator (integers compare; a pointer is not null; two pointers into statics compare by static and offset;
+  anything else is 2, unknown); a promoted zero-sized value is an allocation of its own (`ZST_BASE`), which becomes its
+  alignment again in the value. The interpreter reads statics: each static the scratch code addresses gets its value,
+  evaluated the same way, before the run continues (a static that refers to itself fails and falls back). It runs the
+  `f16` conversion instructions of `half.rs` (`fcvt`, `fmov`).
+- **Inline `const { .. }` blocks** are evaluated at compile time as anonymous consts of their body
+  (`const_block_evaluated`), else where they stand: `ThinBox::new_unsize_zst`'s block allocates its metadata on the
+  const heap (it wrote through null). The flat walk stops at a non-zero-sized const block.
+- **Enum discriminants given by any const expression** (`ty.rs` `fix_discriminants`, before the shards share the
+  ADT table): those the table cannot read from their tokens are evaluated as the anonymous consts the checker made of
+  them (rule 161); the token reader follows a variant named by an earlier one to the nearest written discriminant
+  (`X = Boo::Y as isize * 2, Y = 9`).
+- **Generic const expressions** (`ceval.rs` `eval_consts`): a signature's anonymous const with arguments (rule 162)
+  is evaluated with them, each first made concrete in the instance (`make_array::<{ N * 2 }>()`).
+- **SIMD** (`simd.rs`, `simd_lanes.rs`): ordered reductions start from their accumulator; `simd_scatter` stores its
+  first argument's lanes (it took the mask's lane width: pointer lanes were cut to 32 bits);
+  `simd_select_bitmask` keeps the third argument where a bit is clear and takes an integer or byte-array mask; funnel
+  shifts.
+- **`try_as_dyn`** (`dynobj.rs` `implements_dyn_reflect`): rustc's reflection mode takes only impls that hold for any
+  lifetimes; types here have none, so the selected impl's header is read: a `'static`, a `for<..>` binder or a
+  reference in a fn pointer type makes the answer `None`.
+- **Match guards on or-patterns** (`stmt.rs` `match_arm`): a guarded arm whose pattern is an or-pattern is a candidate
+  per alternative (the guard runs, and its temporaries drop, once for each alternative that matches; the arm is
+  lowered once per alternative). Nested or-patterns under a guard still run it once.
+- **Float patterns and literals** (`pat.rs`, `aggr.rs`): `f128` literal and range patterns compare with
+  compiler_builtins' comparisons (a literal from its text, or exactly from the `f64` when a macro wrote it; a const
+  bound with all 128 bits: it was cut to 64); an integer literal of type `f16` or `f128` (`1f16`) is that float (it
+  was the integer's bits). The flat walk stops at such a literal.
+- **Drop glue of an enum whose `Drop::drop` unwinds** (`drop.rs` `drop_fields`, `Fx::fields_only`): its active
+  variant's fields are still dropped (one drop entry drops the fields without `Drop::drop`); structs had this.
+  `drop-trait-enum` waited forever on a channel whose sender was never dropped.
+- **Thread-locals whose value holds pointers** (`item.rs` `thread_locals`; codegen `ModuleBuf::tdata_relocs`,
+  `macho_fixups::plan_data`, `strip.rs`): the template gets relocations, rebased by dyld like the data image's, and
+  each thread copies it (`#[thread_local] static A: &u8 = &42`).
+- **Not done**: `super let` tail temporaries (`drop/super-let-tail-expr-drop-order`), the let-chain drop
+  comparisons, `issue-90752` and `drop-trait-enum` (timeout); `let-else-drop-order` is a specialization miss in the
+  solver (`ZipImpl::get_unchecked` resolves to its default body); `ptr_fragments` is a checker inference of
+  `&mut x as *mut _ as *mut _` (the casts' variables unified); `mir_raw_fat_ptr` needs promoted constants of runtime
+  functions evaluated at compile time and shared by content (`&0u8` twice is one address in rustc); const parameters
+  of non-scalar types (`adt_const_params`: `shuffle.rs`, `monomorphize-shuffle-index`, `slice-const-param`); inherent
+  impls that differ only in a const argument (`impl Foo<true>` and `impl Foo<false>`: the checker picks the first);
+  static initializers still run before `main` rather than being data.
+
+### M4 sweep of 2026-12-12, evening ("sweep2")
+
+- **Round 1** (main e719106, after front4's first merge; 20:04-20:34, with complete4's full sweep running beside it,
+  so two builds at a time shared the GPU lock): **2,880 pass of 3,411 counted (84.43%)**, 152 skipped, 3,259
+  attempted (88.37%). Build errors 248, wrong exit 83, wrong stdout 16, crashes 15, stubs reached 15, run timeouts 2.
+  Build wall time median 510 ms (under that load). Against lower2's full sweep (2,848): 35 more pass, 3 fewer, all
+  three front4's deliberate `unsupported:` errors (a `for await`, a fn delegation and a pin-ergonomics case had passed
+  by compiling the program without the construct). Results: `corpus/results/sweep2-r1.*`.
+- **The 531 cases that did not pass in round 1, by root cause and owner** (379 failing, 152 skipped; "fixed" counts
+  the ones that pass after this agent's fixes, from the reruns of round 2):
+
+  | cases | fixed | owner | root cause |
+  | ----- | ----- | ----- | ---------- |
+  | 188 | 0 | complete4 | checker / solver / expander: method probes (arbitrary self types, privacy, supertrait shadowing), `dyn` bindings (`Box<dyn DoubleEndedIterator<Item = isize>>` from an integer `vec!` left the literals `i32`), `for<'a>` binders (`BINDER`, `subtyping-impacts-selection`), unresolved paths, inference variables left at lowering, specialization (`ZipImpl`), splat, unexpanded macros and `STMT_MACRO`, metavariable expressions, hygiene, macro fragments (`deref!` patterns, `field_of!`), derives (`From`, packed `PartialEq`), CoerceMany of closures and fn items |
+  | 44 | 0 | lower3 | consts at compile time: generic const expressions, const parameters out of range, const heap, statics read by consts, discriminant expressions |
+  | 8 | 2 | lower3 | drop order leftovers (`drop/`, `let-else-drop-order`, `drop-trait-enum` timeout) |
+  | 8 | 0 | lower3 | SIMD (gather/scatter, reductions, `simd_shuffle` const indices) |
+  | 4 / 4 | 0 | lower3 | `try_as_dyn` soundness (lifetimes) / `ThinBox` |
+  | 29 | 0 | deleg | fn delegation 25, `for await` 2, pin ergonomics 2 |
+  | 59 | 52 | unowned | optimized builds (`-O`, `-C debug-assertions`, `-C overflow-checks`): skipped |
+  | 37 | 33 | unowned | `rust_test_helpers` (a C library): skipped |
+  | 36 | 0 | unowned | the libtest harness (`--test`): skipped |
+  | 20 | 0 | unowned | other flags and C libraries (frameworks, missing libraries, Windows, `-Z fmt-debug`, `--env-set`, `--extern`): skipped |
+  | 55 | 12 | unowned | lowering one-offs and wrong results (below) |
+  | 12 | 0 | unowned | async drop (`AsyncDrop` glue: `Foo::drop()` where `Foo::async drop()` is due) |
+  | 7 | 0 | unowned | coroutine and future layouts (`size_of_val` of futures, niches, overlapping locals) |
+  | 5 / 5 | 0 | unowned | backtraces (symbolication) / inline `asm!` |
+  | 3 | 2 | unowned | foreign fns the program defines itself (`#[no_mangle]`) |
+
+- **Fixed** (regression programs `tests/m4/f35`-`f43`, rule 200 in `TYPES.md`):
+  - **Optimized builds** (f35): the driver takes `-O`, `-C opt-level`, `-C debug-assertions`, `-C overflow-checks`
+    and `-Z ub-checks` with rustc's defaults; they set the user crate's `debug_assertions`, `overflow_checks` and
+    `ub_checks` cfgs, and without overflow checks (`Cx::overflow_checks`, per instance) the arithmetic of the user
+    crate's functions and closures and of std's `#[rustc_inherit_overflow_checks]` fns and closures (`Add::add`,
+    `Step::forward`, the closures of `Sum` / `Product`; a closure's attribute is the leaf before it in its parent)
+    wraps, shifts take their amount modulo the width, and `intrinsics::overflow_checks()` is false. std's other
+    functions still check, as in a debug build (rustc's std, built without overflow checks, wraps there: a difference
+    only for std code that overflows). The flat walk stops at functions without checks. The sweep passes the flags
+    instead of skipping 59 cases; 52 pass.
+  - **Native libraries** (f36): `-L` / `-l` and the user crate's `#[link(name = "..")]` (frameworks and `raw-dylib`
+    aside): `libNAME.dylib` from the `-L` directories (else `/usr/lib`, the shared cache's) is loaded by the
+    executable (`LC_LOAD_DYLIB`, bind ordinals 2..: `ModuleBuf::dylibs`, `import_lib`), and the imports libSystem
+    lacks bind to it; a library on disk is not loaded by the compiler, its exports are read from its export trie
+    (`concorde-driver` `native.rs`). Static archives are not linked. The sweep builds
+    `tests/auxiliary/rust_test_helpers.c` with clang as a dylib once (`corpus/work/native`) and passes `-L` to every
+    case, as compiletest does; a foreign fn the user crate defines itself (`#[no_mangle]`, `#[export_name]`) is called
+    directly (`Cx::exported_fn`).
+  - **C aggregates** (f41, `cabi.rs`, "Calling convention" above): 15 of the helper cases pass a struct by value.
+  - **Expected types of `if` / `match` / `loop` / blocks** (f37, rule 200): the arms coerced into the expression's
+    own variable, which the first arm decided, so `let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }`
+    unsized one arm only: std's `Debug for process::Output` printed a `&str` with `Vec<u8>`'s vtable (`stdout: []`),
+    a thin pointer read as a fat one crashed, `break &[17u32]` read three elements.
+  - **Or-patterns with guards** (f42): a failing guard retries the arm with the next combination of alternatives.
+  - **Compound assignments** (f43): builtin only where the checker saw scalars (generic `T: AddAssign` with `T = i32`
+    calls `add_assign`); an overloaded one borrows the left place before the right operand runs.
+  - **Literals and layout** (f38-f40): `f32` literals round once from their text (`9007199791611905.0`); `1f16` /
+    `2f128` are floats; `f16` / `f128` constants in patterns compare with `==`; `repr(align(0x10000))` (hex, octal,
+    binary, `_`); `derive(Hash)` of a one-variant enum hashes no discriminant.
+  - Testkit: compiletest's `rustc-env` / `unset-rustc-env` reach the build (`option_env!`).
+- **Round 2** (reruns of the 99 newly attempted cases and of every failing case, with the fixes through d9753d2):
+  **2,981 pass (87.39%)**, 56 skipped, 3,355 attempted (88.85%).
+- **Round 3** (full sweep at 4509bf1, 21:17-21:51, other agents' sweeps beside it): **2,986 pass of 3,411 counted
+  (87.54%; round 1: 2,880, +106, none fewer)**, 56 skipped, 3,355 attempted (89.00%). Build errors 250, wrong exit 70,
+  stubs reached 16, crashes 17, wrong stdout 14, run timeouts 2. Build wall time median 634 ms (under load). 32 cases
+  first failed because another agent's sweep of the same case removed the shared output directory mid-build
+  (`corpus/work/sweep-<key>`, now per process: `sweep-<key>-<pid>`) and were rerun; one build of
+  `macros/concat-rpass.rs` crashed the compiler (SIGSEGV on a worker thread) and passed when rerun: a
+  nondeterministic crash, not reproduced. Results: `corpus/results/sweep2-r3.*`.
+- **After round 3** (f44): a foreign fn used as a value (`indirect_call(get_x, s)`, `abs as unsafe extern "C" fn`)
+  is a function of the internal convention that calls it (`Fx::lower_foreign_shim`; not C-variadic ones);
+  `foreign-fn-with-byval` passes.
+- **Left, unowned** (by size): the libtest harness (`--test`, 36 skipped: `#[test]` fns become `TestDescAndFn`
+  consts and a generated `main` calls `test::test_main_static`; an expansion feature), async drop (12), coroutine
+  and future layouts (7), backtraces (5), `asm!` (5), huge stack frames (`huge-stacks`, `init-large-type`,
+  `issue-28950`: stack overflows rustc's optimizer avoids), foreign statics of other libraries and fn pointers to
+  C-variadic or `#[track_caller]` foreign fns (`static-mut-foreign`, `variadic-ffi`, `track-caller-ffi`), and one-offs: `type_name` of nested and verbose
+  types (3), `#[track_caller]` closures and async fns (3), `alloc_error_hook` (2), promoted constants of equal value
+  sharing an address (`mir_raw_fat_ptr`), `cast-rfc0401` (`&*p` of a dangling pointer read through), `unsized3-rpass`
+  (SIGBUS), `fn pointer to Virtual` (2), offset_of of tuples and slices (3), lowerer index panics (3), `many-closures`
+  (a stub per closure), `no_std` allocation (`__rdl_alloc`, 2), C-variadic definitions (`VaList`, 5), CRLF in
+  string literals.
+
+### Several crates (agent "crates", 2026-12-12)
+
+The library crates compiled with the program (`docs/ARCHITECTURE.md`, "Several crates") come to lowering as
+`Env::libs` (`inst::LibKrate`: crate index, its root file as loaded and as `Location`s show it, its `-C
+overflow-checks`); the user crate has an entry too. What was "the user crate" is the user crate or a library
+(`Cx::is_user_crate`, `in_user_crates`): failures fail the build (`worklist::is_user`), `#[link]`s, exported fns
+(`#[no_mangle]`, `#[export_name]`), the `#[panic_handler]`, externally implementable items, and `#[rustc_intrinsic]`
+fns declared outside core (the intrinsic of their name). The entry point stays the user crate's root `main`, or a `use`
+of one from a library (`pub use lib::f as main;`). Overflow checks are per crate (`Cx::overflow_checks`): a library's
+fns and closures check by its own flag; std's `#[rustc_inherit_overflow_checks]` fns follow the program's (an instance
+is shared by every crate that uses it: rustc's per-crate instances, `iterators/rangefrom-overflow-2crates.rs`, are
+not modelled). EIIs match an implementation attribute through an `extern crate` alias (`#[codegen::eii1]`) and through a
+`use` rename of the declaration's attribute (`pub use private::eii2 as eii3;`). `Location` paths: the crate whose root's
+directory is the longest prefix of the file names it (`caller.rs`), with `--remap-path-prefix` applied by the driver to
+the root's shown name. A `#[rustc_legacy_const_generics]` fn called with a turbofish (`foo::<{1 + 1}>(a, b)`) is not
+in the legacy form: the legacy form leaves const arguments without a value, the turbofish gives them one.
+
+The tests/ui run-pass cases with aux crates (`corpus/results/crates.*`, 404 ids, `concorde-testkit sweep --include-aux`):
+395 counted (9 that rustc's own harness setup cannot run: aux binaries, 3 compile failures), 58 skipped (50 proc
+macros; `--test` 2, `-C linker-plugin-lto` in an aux crate 2, `-Z on-broken-pipe` 2, `--error-format` 1, a C library
+1), 337 attempted, 308 pass (91.4%; the first sweep with the infrastructure alone: 285 of 328). The 29 failures, by
+cause, and whether one crate fails the same way:
+
+| cases | cause | one crate too |
+| --- | --- | --- |
+| 4 | checker: patterns that are paths to consts and type aliases (`<T as Tr>::C`, `S2 { .. }` with `type S2 = S`) | yes |
+| 4 | macro 2.0 hygiene of items across crates (`hygiene/cross-crate-*`, `view-types/hygiene.rs`) | yes |
+| 2 | `extern crate x as y;` inside a fn body: the body resolver does not enter a block's extern crate | no |
+| 2 | an unstable trait method of a `staged_api` crate is still a probe candidate (`inference_unstable`, `supertrait-shadowing/unstable`) | std's unstable trait methods too |
+| 2 | an `extern` static defined by a `#[no_mangle]` static (`check-recursion-foreign`, `thread-local-extern-static`) | yes |
+| 1 | `#[rustc_inherit_overflow_checks]` instances per crate (`rangefrom-overflow-2crates`) | no |
+| 1 | `#[used]` constructors in `__mod_init_func` (`used_with_archive`) | yes |
+| 1 | tail expression drop order of a 2021 macro's output in a 2024 crate (`tail-expr-drop-order`) | per-span editions |
+| 2 | backtraces with line tables or through a dylib | yes |
+| 10 | single-crate gaps: closure capture precision, async drop, coroutine resume (SIGBUS), default type parameters in an expression path, `X: const Tr` bounds (parse), `TypeId` of late-bound regions, a trait alias's methods, a projection that depends on a downstream impl for a `dyn` type (`coherence/pr-review-132289-2`), an async fn's size, a macro 2.0 method | yes |
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
@@ -782,7 +1024,7 @@ Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-c
   `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
   (`unwind.rs`: a catching landing pad), `abort`, `unreachable`, `assume`, `likely`,
   `black_box`, and
-  `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
+  `const_eval_select` picking the runtime arm; its const arm in const evaluation). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
 - **`FnPtr::addr`** (`call.rs`, `shim_call`, builtin `fn_ptr_addr`; 2026-12-12, "complete2"): the solver's builtin
   `FnPtr` candidate of a fn pointer resolves `addr` to a shim, which is the pointer itself as `*const ()` (fn pointer

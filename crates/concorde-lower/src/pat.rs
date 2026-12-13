@@ -279,6 +279,26 @@ impl Fx<'_, '_, '_> {
                 let sel = self.pat_binds(pat).then(|| self.b.slot(TY_I64));
                 let alts = self.kids(pat);
                 let ok = self.b.new_block();
+                // A guarded arm being retried (`match_expr`): only the alternative in `f` is tested.
+                if let Some(&f) = self.or_force.get(&pat) {
+                    for (i, &a) in alts.iter().enumerate() {
+                        let skip = self.b.new_block();
+                        let iv = self.konst(TY_I64, i as u64);
+                        self.b.jmp_cmp(OP_JMP_NE, TY_I64, f, iv, skip);
+                        self.test_pat(a, pl, ty, fail)?;
+                        if let Some(s) = sel {
+                            self.b.konst(TY_I64, s, i as u64);
+                        }
+                        self.goto(ok);
+                        self.b.place(skip);
+                    }
+                    self.goto(fail);
+                    self.enter(ok);
+                    if let Some(s) = sel {
+                        self.or_sel.insert(pat, s);
+                    }
+                    return Ok(());
+                }
                 for (i, &a) in alts.iter().enumerate() {
                     let last = i + 1 == alts.len();
                     let next = if last { fail } else { self.b.new_block() };
@@ -317,7 +337,13 @@ impl Fx<'_, '_, '_> {
                     Some(sty) if !matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) => {
                         let c = self.sc(v, sty)?;
                         let a = self.ld(pl, sty);
-                        if sty == TY_F32 || sty == TY_F64 {
+                        // `f16` / `f128` (their bits): `==` too (`0.0` matches `-0.0`).
+                        if self.is_f16(ty) || self.is_f128(ty) {
+                            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
+                                return Err("comparison".into());
+                            };
+                            self.b.jmp_z(eq, fail);
+                        } else if sty == TY_F32 || sty == TY_F64 {
                             let eq = self.tmp(TY_I8);
                             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
                             self.b.jmp_z(eq, fail);
@@ -349,9 +375,10 @@ impl Fx<'_, '_, '_> {
             };
             let v = self.cx.eval_const(def, &args)?;
             let bytes = &v.bytes;
-            let mut b = [0u8; 8];
-            b[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
-            return Ok(self.konst(sty, u64::from_le_bytes(b)));
+            let mut b = [0u8; 16];
+            b[..bytes.len().min(16)].copy_from_slice(&bytes[..bytes.len().min(16)]);
+            let x = u128::from_le_bytes(b);
+            return Ok(if sty == TY_I128 { self.konst128(x) } else { self.konst(sty, x as u64) });
         }
         let v = self.tb.body.litval[pat as usize];
         let float = self.tb.body.lit[pat as usize] == concorde_check::ast::lit::FLOAT;
@@ -359,6 +386,15 @@ impl Fx<'_, '_, '_> {
             TY_F32 => (f64::from_bits(v) as f32).to_bits() as u64,
             // An `f16` literal: its bits (the flat body keeps it as an `f64`).
             TY_I16 if float => crate::half::f16_bits(f64::from_bits(v)) as u64,
+            // An `f128` one: from its text (its sign is the `f64`'s), else (a macro's) exactly from the `f64`.
+            TY_I128 if float => {
+                let x = f64::from_bits(v);
+                let b = match self.lit_text(pat).and_then(|t| crate::quad::float_bits(&t, 112, 15)) {
+                    Some(b) => b | (x.is_sign_negative() as u128) << 127,
+                    None => f128_of_f64(x),
+                };
+                return Ok(self.konst128(b));
+            }
             _ => v,
         };
         Ok(self.konst(sty, v))
@@ -389,6 +425,12 @@ impl Fx<'_, '_, '_> {
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
         let c = self.lit_slot(pat, sty)?;
         let a = self.ld(pl, sty);
+        if self.is_f128(ty) {
+            let eq = self.compare_f128(k::B_EQ, a, c)?;
+            let eq = self.sc(eq, TY_I8)?;
+            self.b.jmp_z(eq, fail);
+            return Ok(());
+        }
         // `f16` compares as the `f32` it widens to exactly (`-0.0` matches `0.0`).
         let (sty, a, c) =
             if self.is_f16(ty) { (TY_F32, self.half_to(a, TY_F32), self.half_to(c, TY_F32)) } else { (sty, a, c) };
@@ -469,6 +511,17 @@ impl Fx<'_, '_, '_> {
             let is_lo = self.tb.body.span[c as usize][0] == my_lo;
             let cv = self.lit_slot(c, sty)?;
             let (cv, sty) = if half { (self.half_to(cv, TY_F32), fty) } else { (cv, sty) };
+            // `f128`: compiler_builtins' comparisons (false for NaN).
+            if self.is_f128(ty) {
+                let ok = match (is_lo, incl) {
+                    (true, _) => self.compare_f128(k::B_LE, cv, a)?,
+                    (false, true) => self.compare_f128(k::B_LE, a, cv)?,
+                    (false, false) => self.compare_f128(k::B_LT, a, cv)?,
+                };
+                let ok = self.sc(ok, TY_I8)?;
+                self.b.jmp_z(ok, fail);
+                continue;
+            }
             // Floats: `lo <= a`, `a <= hi`, `a < hi` must hold (false for NaN), as float compares (`f16` as the `f32`
             // it widens to exactly).
             if sty == TY_F32 || sty == TY_F64 {
@@ -563,5 +616,22 @@ impl Fx<'_, '_, '_> {
             }
             _ => Pl { b: Base::Ptr(base), off: i as u32 * size, meta: None },
         }
+    }
+}
+
+/// The bits of the `f128` equal to `x` (exact).
+fn f128_of_f64(x: f64) -> u128 {
+    let b = x.to_bits();
+    let sign = ((b >> 63) as u128) << 127;
+    let (e, m) = (((b >> 52) & 0x7FF) as i64, (b & ((1 << 52) - 1)) as u128);
+    match e {
+        0x7FF => sign | 0x7FFF << 112 | m << 60,
+        0 if m == 0 => sign,
+        0 => {
+            // A subnormal: normalized, its top bit implicit.
+            let p = 127 - m.leading_zeros() as i64;
+            sign | ((p - 1074 + 16383) as u128) << 112 | ((m << (112 - p)) & ((1 << 112) - 1))
+        }
+        _ => sign | ((e - 1023 + 16383) as u128) << 112 | m << 60,
     }
 }

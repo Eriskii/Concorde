@@ -73,13 +73,21 @@ pub struct ModuleBuf {
     pub bound_words: u64,
     pub rodata: Vec<u8>,
     pub data: Vec<u8>,
-    /// libSystem symbols (with the leading underscore); import `i` has GOT entry `i`.
+    /// Imported symbols (with the leading underscore), libSystem's unless `import_lib` names another library; import
+    /// `i` has GOT entry `i`.
     pub imports: Vec<String>,
+    /// Native libraries the executable loads after libSystem (`LC_LOAD_DYLIB` by install name, bind ordinals 2, 3,
+    /// ..), and the ordinal of each import one of them defines (by name; any other import is libSystem's, 1).
+    pub dylibs: Vec<String>,
+    pub import_lib: std::collections::HashMap<String, u8>,
     /// Rebase fixups for statics holding pointers (see `add_reloc`).
     pub relocs: Vec<Reloc>,
     /// Thread-local variables (`add_tlv`), their initial image and the zero-initialized size.
     pub tlvs: Vec<Tlv>,
     pub tdata: Vec<u8>,
+    /// Pointers in the thread-local template (`add_tdata_reloc`): `at` is an offset into `tdata`. Each thread's copy
+    /// starts from the template as dyld rebased it.
+    pub tdata_relocs: Vec<Reloc>,
     pub tbss_len: u32,
     /// The personality routine of the landing pads (`set_personality`) and the data offset of the pointer to it; a
     /// module with one gets `__unwind_info` and LSDAs.
@@ -167,9 +175,12 @@ impl ModuleBuf {
             rodata: Vec::new(),
             data: Vec::new(),
             imports: Vec::new(),
+            dylibs: Vec::new(),
+            import_lib: Default::default(),
             relocs: Vec::new(),
             tlvs: Vec::new(),
             tdata: Vec::new(),
+            tdata_relocs: Vec::new(),
             tbss_len: 0,
             personality: None,
             data_items: Vec::new(),
@@ -266,6 +277,12 @@ impl ModuleBuf {
         };
         self.tlvs.push(Tlv { zero, off });
         self.tlvs.len() as u32 - 1
+    }
+
+    /// Declares that the 8 bytes at offset `at` of the thread-local template (`tdata`) are a pointer (`add_reloc`).
+    pub fn add_tdata_reloc(&mut self, at: u32, target: RelocTarget, addend: u32) {
+        assert!(at.is_multiple_of(8) && at as usize + 8 <= self.tdata.len(), "reloc outside the thread-local template");
+        self.tdata_relocs.push(Reloc { at, target, addend });
     }
 
     pub fn ops(&self) -> &[Op] {

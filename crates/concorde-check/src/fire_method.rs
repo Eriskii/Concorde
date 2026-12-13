@@ -75,7 +75,12 @@ impl Chk<'_> {
         // `resolve_vars_with_obligations` at each argument): `T: Borrow<?Q>` decides `?Q = T` before `&small_next`
         // (`&&T`) meets `&?Q` in `large_set.contains(&small_next)`, which would make `?Q` the reference.
         self.register_preds(bi, item, &fargs);
-        self.call_args(bi, g, args, &ins[1..], out, false);
+        // The arguments are the inputs after the receiver (a splatted `self` is the receiver itself).
+        let hdr = match concorde_ty::consts::fnh::splat(self.sig_hdr(item)) {
+            Some(k) if k > 0 => (k as u32) << concorde_ty::consts::fnh::SPLAT_SHIFT,
+            _ => 0,
+        };
+        self.call_args(bi, g, args, &ins[1..], out, hdr);
         let _ = tk::INFER;
         self.callee.insert(g, Callee { def: item, args: fargs });
         Fire::Done

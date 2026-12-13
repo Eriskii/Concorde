@@ -32,12 +32,23 @@ impl Expander {
         Some((self.files[f].path.clone(), line, col))
     }
 
+    /// The lexer for `bytes` bytes of text. Four threads: round 0 of the std graph lexes about 1,200 derived items at
+    /// once (1 thread: 2.0 ms for its derives, 4: 1.4 ms). Small texts (`include!`d files, one item's derives, a body
+    /// round's few) on the calling thread alone: a pool job of four threads cost 0.1-1 ms each under load for
+    /// microseconds of lexing (seven of them took 2.8 ms of item round 0's builtins). The numbering does not depend
+    /// on the thread count.
+    fn lexer_for(&mut self, bytes: usize) -> &CpuLexer {
+        const SMALL: usize = 64 << 10;
+        if bytes < SMALL {
+            self.lexer1.get_or_insert_with(|| CpuLexer::new(1))
+        } else {
+            self.lexer.get_or_insert_with(|| CpuLexer::new(4))
+        }
+    }
+
     /// Lexes `bytes` as a new file and appends its tokens (and the bytes) to the buffers. Returns the token range.
     pub fn add_source(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(usize, usize), String> {
-        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
-        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
-        let out = lexer.lex_blocking(&bytes, &[0, bytes.len() as u32])?;
+        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &[0, bytes.len() as u32])?;
         let base = self.src.base.len() as u32;
         // Local symbol ids (>= the pre-seeded ones) are mapped to global ones by text.
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
@@ -76,10 +87,7 @@ impl Expander {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
-        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
-        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
-        let out = lexer.lex_blocking(&bytes, &fs)?;
+        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &fs)?;
         let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         for id in concorde_lex::sym::FIRST_DYNAMIC as usize..out.symbol_count() {
@@ -146,20 +154,27 @@ impl Expander {
         }
     }
 
-    /// A path as `file!` shows it: relative to the library root when under it; the user crate's root file as it was
-    /// named on the command line, and its other files under that name's directory (`user_root`; the lowerer's
-    /// `Location`s name them the same way).
+    /// A path as `file!` shows it: relative to the library root when under it; a user or library crate's root file as
+    /// it was named on the command line, and its other files under that name's directory (`user_root`, `lib_roots`;
+    /// the crate whose root's directory is the longest prefix of the path names it; the lowerer's `Location`s name
+    /// them the same way).
     pub fn display_path(&self, p: &std::path::Path) -> String {
-        if let Some((root, given)) = &self.user_root {
-            if p == root {
-                return given.clone();
-            }
+        let roots = || self.user_root.iter().chain(self.lib_roots.iter());
+        if let Some((_, given)) = roots().find(|(root, _)| p == root) {
+            return given.clone();
+        }
+        let mut best: Option<(usize, String)> = None;
+        for (root, given) in roots() {
             let given = std::path::Path::new(given);
             if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
                 && let Ok(rel) = p.strip_prefix(dir)
+                && best.as_ref().is_none_or(|b| dir.as_os_str().len() > b.0)
             {
-                return gdir.join(rel).to_string_lossy().to_string();
+                best = Some((dir.as_os_str().len(), gdir.join(rel).to_string_lossy().to_string()));
             }
+        }
+        if let Some((_, s)) = best {
+            return s;
         }
         let s = p.to_string_lossy().to_string();
         match s.find("/library/") {

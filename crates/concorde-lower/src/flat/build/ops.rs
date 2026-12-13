@@ -287,7 +287,9 @@ impl Fb<'_, '_, '_> {
         let (a, b) = (self.kid(n, 0)?, self.kid(n, 1)?);
         let lt = self.ety(a)?;
         let rt = self.ety(b)?;
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+        // (`Fx::assign_op`: builtin only where the checker saw scalars.)
+        let (raw_a, raw_b) = (self.tb.ty[a as usize], self.tb.ty[b as usize]);
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt) && self.is_scalar_ty(raw_a) && self.is_scalar_ty(raw_b)) {
             return Err(bail!());
         }
         let rv = self.expr_t(b)?;

@@ -873,6 +873,26 @@ stays equal to the CPU path. Cost: about 1-2% more CPU work in a single-thread p
 pair. Per-body scheduling on the CPU does not pay with today's per-chunk costs: 1 body per chunk 253 ms against 45
 for 64 (std hello, load 12), 16 and 128 no better than 64.
 
+From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
+
+220. **`#[rustc_splat]`** (`feature(splat)`; `prep/synth.rs` `synth_splat`, `fire_call.rs` `call_args`, `lower_ty.rs`):
+   a splatted input's index + 1 is in its signature's header (`fnh::SPLAT_SHIFT`, bits 2..8; the ABI stays at bit 8),
+   so `fn(#[rustc_splat] (u32, i8))` and `fn((u32, i8))` are different types, as in rustc. `synth_splat` marks the fns
+   of the crates that enable the feature (the header kernel leaves parameter attributes alone); a fn pointer type in a
+   body reads the attribute before a parameter's type. At a call (a fn item, a fn pointer, a method, a trait item called
+   as a path) the arguments at the splatted input's place, as many as the other inputs leave, are checked against a
+   tuple of fresh variables that the input unifies with, so `T: Tuple` is inferred from them (`foo.method(42,
+   "x".to_owned())` makes `T = (i32, String)`, `show()` `T = ()`). A method call's splatted `self` is the receiver
+   itself. Lowering builds the tuple from those arguments (`Fx::splat_args`; the flat walk stops at such calls). Not
+   done: fn pointer types with the attribute in item signatures (the header kernel's types; `fn f(g: fn(#[rustc_splat]
+   (u32,)))`). tests/ui `splat`: 20 of 20 attempted run-pass cases (7 before). M4 `f35_splat`.
+
+221. **A C-variadic definition's `args: ...` is a `VaList`** (`genr.rs`, `gen_body`): the parameter past the
+   signature's inputs of a fn whose header is C-variadic gets `core::ffi::va_list::VaList` (its lifetime erased), so
+   `ap.next_arg::<i32>()`, `ap.clone()` and passing it on check (it was the error type: "method not found: .next_arg
+   on {error}"). Lowering: `LOWER.md`, "C-variadic definitions". tests/ui `c-variadic`: 5 of 5, and
+   `consts/const-eval/c-variadic` (const evaluation runs the same code). M4 `f36_c_variadic`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified
@@ -1350,6 +1370,14 @@ read, not any id order in lowering.)
    initializer whose type is still open does not hold the block back. A coroutine block without a tail coerces its
    `()` / `!` at its last statement, a `let`'s initializer too (`genr_ctl.rs`): with only `let`s its return type was
    unified with the block's `!`, and the `return`'s value was lost.
+200. **Expected types of `if`, `match`, `loop` and blocks** (`genr_ctl.rs`, `expect_has_type`; agent "sweep2"): an
+   expression checked against a known type (an annotated `let`'s initializer, a `return` operand: rustc's
+   `ExpectHasType`) that is an `if` with `else`, a `match`, a `loop` with a `break` or a block (plain or labeled) has
+   that type, as a fn body's tail already did: the arms and `break` values coerce to it one by one (rustc's
+   `CoerceMany` target), a block's tail coerces to it. The arms coerced into the `if`'s own
+   variable, which the first arm decided, so `let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }` unsized
+   only one arm: the other kept a thin pointer read as a fat one (std's `Debug for process::Output` printed a `&str`
+   with `Vec<u8>`'s vtable, `stdout: []`). Oracle: 10,269 bodies fully exact (was 10,268), 189 semantic (was 190).
 
 ### Fn delegation (agent "deleg", 2026-12-12; rules 180-199 are deleg's)
 
@@ -1504,11 +1532,41 @@ Compile-fail sample (300 `check-fail` / `build-fail` tests without auxiliary cra
 of 9,652, sorted by path): the 44a836e binary built 181 and rejected 119 (36 parse errors, 83 others); now 154 build
 and 146 are rejected (36 parse errors, 94 type errors, 16 others).
 
+### Checker-side rules of the const-evaluation groups (agent "lower3", 2026-12-12)
+
+160. **A closure bound by a `let` without a type takes its kind from its body** (`capture.rs`,
+    `expected_kind_applies`): rustc takes an expected kind only from the type expected at the closure expression, so
+    a later `apply(&mut c)` with `F: FnMut` (through `impl FnMut for &mut F`) must not make `let mut c = |x| x + k`
+    `FnMut` (its `Box<dyn Fn>` had a null `call` slot). Other closures keep the kinds the obligations on them demand.
+161. **Enum discriminants are anonymous consts** (`prep/anon.rs`, `prep/bodies.rs`; the expander materializes `DISCR`
+    leaves like `ARRAY_LEN`): a variant whose discriminant is not an expression of literals gets a signature const
+    keyed `(variant, DISCR node)`, checked with the enum's discriminant type (`repr(int)`, else `isize`) as its result.
+    Lowering evaluates those the ADT table could not read from their tokens (`LOWER.md`, "lower3").
+162. **Anonymous consts of generic signatures carry their parameters** (`prep/anon.rs`; `fold.rs`,
+    `fold_uneval_args`): the `UNEVAL` of an array length or const argument in a generic fn's signature (or a generic
+    ADT's field) has the def's identity arguments as its `args`, and every fold goes into them, so substituting the
+    signature at a call gives the const the callee's arguments (`Foo<{ N > 10 }>` of `test::<12>()` is evaluated with
+    `N = 12`; before, it was evaluated in the caller's instance). A const parameter whose argument is still a type
+    variable becomes the error const there as elsewhere (a trait method called through `dyn Foo<N>` is still wrong).
+163. **Only an ADT with a `CoerceUnsized` impl coerces by unsizing its pointee** (`fire_basic.rs`, `adt_coerces`):
+    `ThinBox<?D>` to `ThinBox<dyn Error>` is a unification (it waited for `?D`, then recorded an unsizing that never
+    decided it). `Box`, `Rc`, `Arc`, `Pin` and a program's own smart pointers keep the unsizing rules.
+164. **`<S as Pointee>::Metadata` of a struct is its tail's when the tail is unsized by itself** (`builtin.rs`,
+    `tail_maybe_unsized`): `struct Qux { f: dyn Tr }`, `struct Bar { a: u8, f: [u16] }`, `CStr`. Only a generic
+    argument that may be unsized counted (a concrete `dyn Tr` or `[u8]` has no flags for `maybe_unsized` to see), so
+    those were `()` and `ptr::from_raw_parts::<Qux>` made a thin pointer.
+165. **The occurs checks look into an `UNEVAL`'s arguments** (`unify.rs`, `infer.rs`, `Tcx::uneval_args`), since rule
+    162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
+    `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
+
 ## T5: const eval
 
-Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by
-an interpreter over typed bodies, in rounds, since evaluation can depend on other consts. `const fn` calls are
-evaluated by the same interpreter, with the `const_eval_select` / `const_heap` intrinsics std needs.
+Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are
+evaluated at compile time (`concorde-lower` `ceval.rs`, `LOWER.md`, "lower3"): the initializer is lowered with the
+ordinary lowering into a scratch module and run by the IR interpreter (`interp.rs`), lazily lowering what it calls;
+`const_eval_select` takes its const arm there, `const_allocate` allocates on a const heap, `ptr_guaranteed_cmp`
+answers as rustc's evaluator. The value comes back with its pointers (`CVal`) and is placed as data where it is used.
+Static initializers still run before `main` (their values are evaluated at compile time only when a const reads them).
 
 ## Layout (feeds concorde-mir)
 

@@ -93,7 +93,7 @@ OPTIONS (oracle, diff, list)
   --filter SUBSTR     only paths containing SUBSTR
   --limit N           first N selected cases
   --jobs N            concurrent processes, at most 8 (default 8)
-  --include-aux       include tests with aux crates
+  --include-aux       include tests with aux crates (sweep: always)
   --include-known-bug include `known-bug` tests
   --all-platforms     include tests not applicable on macOS aarch64
   --plain             only tests without any compile-flags

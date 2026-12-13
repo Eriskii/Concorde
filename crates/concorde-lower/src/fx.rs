@@ -128,6 +128,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub reg_temp_flag: Slot,
     /// Per or-pattern node, the slot `test_pat` puts the index of the matching alternative in (`bind_pat` reads it).
     pub or_sel: FxMap<u32, Slot>,
+    /// Per or-pattern node of a guarded arm being retried (`match_expr`): the slot holding the one alternative
+    /// `test_pat` tests.
+    pub or_force: FxMap<u32, Slot>,
     /// A match guard is being bound (`match_expr`): by-value bindings name the matched place (`guard_ptrs`, by binding
     /// root), listed in `guard_aliased` until the arm binds them for real.
     pub guard_bind: bool,
@@ -173,6 +176,9 @@ pub struct Fx<'c, 'a, 'm> {
     /// contents' place, the box's place and the contents' size. A move of all of the contents frees the box without
     /// dropping them (`note_temp_move`).
     pub box_temps: Vec<(Base, Pl, u32)>,
+    /// Drop entries (by flag) that drop a value's fields without its `Drop::drop`: an enum's, guarding the call of
+    /// its `Drop::drop` in its drop glue (`drop_fields`).
+    pub fields_only: Vec<Slot>,
     /// Per local, the paths the body may move out of (`moves.rs`, computed at the first declaration).
     pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
     /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
@@ -255,6 +261,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             ext_at: None,
             reg_temp_flag: 0,
             or_sel: FxMap::default(),
+            or_force: FxMap::default(),
             guard_bind: false,
             guard_ptrs: FxMap::default(),
             guard_aliased: vec![],
@@ -282,6 +289,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             promote: false,
             temp_moved: FxMap::default(),
             box_temps: Vec::new(),
+            fields_only: vec![],
             move_cands: None,
             part_flags: FxMap::default(),
             unwinds,
@@ -356,6 +364,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         // Not in const evaluation: its interpreter does not call libSystem.
         let trace = call_trace() && cx.const_active.is_empty();
         TRACE_NAME.set(trace.then(|| crate::worklist::describe(cx, &key)));
+        // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
+        let ovf = std::mem::replace(&mut cx.ovf, true);
+        cx.ovf = cx.overflow_checks(&key);
+        let r = Self::lower_key_dispatch(cx, m, key, fid);
+        cx.ovf = ovf;
+        r
+    }
+
+    fn lower_key_dispatch(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),

@@ -50,6 +50,10 @@ struct Rw<'a, 'b> {
     sites: Vec<(u32, u32)>,
     /// Only lengths that evaluate here are rewritten (an impl header: it has no body for an anonymous const).
     values_only: bool,
+    /// The def's identity arguments (a generic fn's), carried by its anonymous consts so that substituting the
+    /// signature gives them the caller's arguments (`Foo<{ N > 10 }>` of `test::<12>` is evaluated with `N = 12`);
+    /// 0 for none.
+    args: u32,
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
@@ -97,7 +101,7 @@ impl Rw<'_, '_> {
             _ if self.values_only => None,
             k::ARRAY_LEN | k::CONST_ARG => {
                 self.sites.push((self.def, n));
-                Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, 0, 3 | n << 2]))
+                Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, self.args, 3 | n << 2]))
             }
             k::TY_PATH => item(self, tcx),
             _ => None,
@@ -170,12 +174,20 @@ fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32
 }
 
 /// Rewrites the types of every def with such a const (module docs); returns the `(def, node)` sites.
-pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, threads: usize) -> Vec<(u32, u32)> {
+pub fn anon_consts(
+    dump: &Dump<'_>,
+    r: &Resolved,
+    facts: &crate::facts::Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    threads: usize,
+) -> Vec<(u32, u32)> {
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     let (wr, tr) = (&*w, &*tcx);
+    let sp = concorde_cpu::trace::span("anon consts: candidates");
     let has = super::par_map(&dump.defs, threads, |def| {
         if !kinds.contains(&def.kind) || def.node == u32::MAX {
             return false;
@@ -186,12 +198,34 @@ pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, 
         }
         has_candidate(tr, t)
     });
+    drop(sp);
+    let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
     for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let comps = components(dump, tcx, def.kind, def.node, t);
-        let mut rw = Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only: def.kind == dk::IMPL };
+        // A generic fn's own parameters; a field's are its ADT's (its type is substituted with the ADT's arguments).
+        let generics = match def.kind {
+            dk::FN | dk::ASSOC_FN => Some(def.id),
+            dk::FIELD => {
+                let mut o = w.parent(def.id);
+                if w.kind(o) == dk::VARIANT {
+                    o = w.parent(o);
+                }
+                Some(o)
+            }
+            _ => None,
+        };
+        let args = match generics {
+            Some(g) if w.gen_total[g as usize] > 0 => {
+                let id = super::synth::identity(facts, w, tcx, g, facts.impl_sym);
+                tcx.intern_list(&id)
+            }
+            _ => 0,
+        };
+        let mut rw =
+            Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only: def.kind == dk::IMPL, args };
         let mut new_parts = vec![];
         for (ct, node) in comps {
             new_parts.push(match node {
@@ -228,6 +262,8 @@ pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, 
     // Enum discriminants given by an expression that is not one of literals (`Bar = { let x = 1; 3 }`): the layout's
     // ADT table evaluates those that name consts and variants from their tokens, lowering evaluates the others as
     // these anonymous consts of their variants (`Cx::fix_discriminants`), typed as the discriminant.
+    drop(sp);
+    let _sp = concorde_cpu::trace::span("anon consts: discriminants");
     let p = &dump.c.parsed;
     for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
         for c in dump.children(def.node).into_iter().filter(|&c| dump.kind(c) == k::DISCR) {

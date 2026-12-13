@@ -171,11 +171,20 @@ pub mod coro {
     pub const CL_MOVE: u32 = 2;
 }
 
-/// Header word of a `FN_PTR` list: bit 0 `unsafe`, bit 1 C-variadic, bits 8.. ABI code (`abi::*`).
+/// Header word of a `FN_PTR` list: bit 0 `unsafe`, bit 1 C-variadic, bits 2..8 the `#[rustc_splat]` input (its index
+/// + 1, 0 for none: a call passes that tuple's elements one by one), bits 8.. ABI code (`abi::*`).
 pub mod fnh {
     pub const UNSAFE: u32 = 1;
     pub const VARIADIC: u32 = 2;
+    pub const SPLAT_SHIFT: u32 = 2;
+    pub const SPLAT_MASK: u32 = 0x3F << SPLAT_SHIFT;
     pub const ABI_SHIFT: u32 = 8;
+
+    /// The index of the splatted input of a header, if any.
+    pub fn splat(hdr: u32) -> Option<usize> {
+        let s = (hdr & SPLAT_MASK) >> SPLAT_SHIFT;
+        (s != 0).then(|| s as usize - 1)
+    }
 }
 
 /// ABI codes (index into `ABI_NAMES`; 0 is the default `"Rust"`).

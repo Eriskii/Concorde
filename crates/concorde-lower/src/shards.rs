@@ -44,7 +44,9 @@ use std::time::Instant;
 
 mod claim;
 mod done;
+
 use claim::Pool;
+pub(crate) use done::Namer;
 use done::Out;
 
 /// The starting state, which every shard copies (in its own thread).
@@ -58,8 +60,10 @@ struct Phase<'a> {
     statics: &'a FxMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
     user_krate: u32,
+    libs: &'a std::sync::Arc<[crate::inst::LibKrate]>,
     user_file: &'a str,
     panic_abort: bool,
+    user_ovf: bool,
     panic_handler: Option<u32>,
     locs: &'a HashMap<(String, u32, u32), u32>,
 }
@@ -153,10 +157,15 @@ fn start_cx<'a>(
         statics: ph.statics.clone(),
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
+        libs: ph.libs.clone(),
         small_reserve: 0,
         coro: Default::default(),
+        mangle: Default::default(),
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
+        user_ovf: ph.user_ovf,
+        ovf: true,
+        exported: None,
         panic_handler: ph.panic_handler,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
@@ -252,6 +261,7 @@ impl<'a> Shard<'a> {
 pub(crate) struct Lowered {
     pub names: Names,
     pub inits: Vec<(FuncId, u32, u32)>,
+    pub namer: done::Namer,
 }
 
 /// The flat output once emitted, with its batches, GPU and thread time and `gpucheck` differences.
@@ -292,8 +302,10 @@ pub(crate) fn run<'a>(
         statics: &cx.statics,
         static_list: &cx.static_list,
         user_krate: cx.user_krate,
+        libs: &cx.libs,
         user_file: &cx.user_file,
         panic_abort: cx.panic_abort,
+        user_ovf: cx.user_ovf,
         panic_handler: cx.panic_handler,
         locs: &cx.locs,
     };

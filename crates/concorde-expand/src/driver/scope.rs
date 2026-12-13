@@ -7,6 +7,18 @@
 use super::*;
 use crate::arena::k;
 
+/// `USE_TREE` (a kind the expander does not otherwise read) and its flags (`crates/concorde-syntax/AST.md`).
+const USE_TREE: u16 = 6;
+const F_GLOB: u32 = 1;
+const F_GROUP: u32 = 2;
+
+/// The renaming `use` leaves of the arena's first `upto` nodes: `(crate, new name) -> USE_TREE nodes`.
+#[derive(Default)]
+pub struct Renames {
+    upto: usize,
+    map: HashMap<(u16, u32), Vec<u32>>,
+}
+
 impl Expander {
     /// Ancestors of `n` from the root down to `n`, following `FILE` links to declarations and invocations.
     fn chain(&self, mut n: u32) -> Vec<u32> {
@@ -102,8 +114,74 @@ impl Expander {
 
     /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
     /// segments (the token gives the hygiene context of `$crate`), `global` is a leading `::`. A call that is not
-    /// parsed yet (in the output of an expansion) is resolved at the node that was expanded: its text sits there.
+    /// parsed yet (in the output of an expansion) is resolved at the node that was expanded: its text sits there. A
+    /// name no definition has may be a `use` rename of one (`use std::unreachable as never;`, `pub use m::a as b;`):
+    /// the renamed path is resolved instead.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
+        self.resolve_path_in(at, segs, global, 0)
+    }
+
+    fn resolve_path_in(&self, at: u32, segs: &[(u32, u32)], global: bool, depth: u32) -> Option<u32> {
+        if let Some(m) = self.resolve_direct(at, segs, global) {
+            return Some(m);
+        }
+        if depth >= 8 {
+            return None;
+        }
+        let last = segs.last()?.0;
+        for t in self.renamed(self.crate_of(at), last) {
+            let (path, glob) = self.use_path(t);
+            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// The `USE_TREE` leaves of crate `c` that rename something to `name`, the arena scanned as far as it grew.
+    fn renamed(&self, c: u16, name: u32) -> Vec<u32> {
+        let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
+        let a = &self.arena;
+        let n = a.len().min(self.dead.len());
+        for i in r.upto..n {
+            if a.kind(i) != USE_TREE
+                || self.is_dead(i)
+                || a.payload[i] == NONE
+                || a.payload[i] == concorde_lex::sym::UNDERSCORE
+            {
+                continue;
+            }
+            if a.flags(i) & (F_GLOB | F_GROUP) != 0 {
+                continue;
+            }
+            r.map.entry((self.crate_of(i as u32), a.payload[i])).or_default().push(i as u32);
+        }
+        r.upto = r.upto.max(n);
+        r.map.get(&(c, name)).cloned().unwrap_or_default()
+    }
+
+    /// The full path of a `USE_TREE` leaf: the segments of the trees it is nested in, then its own; and whether it
+    /// starts with `::`.
+    fn use_path(&self, t: u32) -> (Vec<(u32, u32)>, bool) {
+        let a = &self.arena;
+        let mut trees = vec![t];
+        let mut p = a.parent[t as usize];
+        while p != NONE && a.kind(p as usize) == USE_TREE && trees.len() < 64 {
+            trees.push(p);
+            p = a.parent[p as usize];
+        }
+        trees.reverse();
+        let global = a.flags(trees[0] as usize) & crate::arena::F_GLOBAL != 0;
+        let mut segs = vec![];
+        for &tr in &trees {
+            segs.extend(
+                a.children(tr as usize).filter(|&c| a.kind(c) == k::PATH_SEG).map(|c| (a.payload[c], a.tok_lo[c])),
+            );
+        }
+        (segs, global)
+    }
+
+    fn resolve_direct(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
         let call = at;
         let last = segs.last()?.0;
         let first = segs[0].0;

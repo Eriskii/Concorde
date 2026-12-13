@@ -143,13 +143,25 @@ impl Chk<'_> {
             k::TY_PATH => self.lower_path_ty(bi, n),
             k::TY_DYN => self.lower_dyn(bi, n),
             k::TY_FN => {
-                let kids: Vec<u32> = b
-                    .kid_list(n)
-                    .into_iter()
-                    .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))
-                    .collect();
+                // A `#[rustc_splat]` parameter (an attribute before its type) marks the header (`fnh::SPLAT_SHIFT`).
+                let mut hdr = 0u32;
+                let mut kids = vec![];
+                let mut splat_next = false;
+                for c in b.children(n) {
+                    let kc = b.kind[c as usize];
+                    if kc == k::ATTR {
+                        splat_next |=
+                            self.f.syms.get(b.payload[c as usize] as usize).is_some_and(|s| s == "rustc_splat");
+                    } else if (k::TY_PATH..=k::TY_TYPEOF).contains(&kc) {
+                        if splat_next && kids.len() < 0x3F {
+                            hdr = (kids.len() as u32 + 1) << concorde_ty::consts::fnh::SPLAT_SHIFT;
+                        }
+                        splat_next = false;
+                        kids.push(c);
+                    }
+                }
                 let tys: Vec<u32> = kids.into_iter().map(|c| self.lower_ty(bi, c)).collect();
-                let mut l = vec![0u32];
+                let mut l = vec![hdr];
                 let has_ret = b.fl(n) & k::F_HAS_RET != 0;
                 let (ins, out) =
                     if has_ret { (&tys[..tys.len() - 1], tys[tys.len() - 1]) } else { (&tys[..], ty::UNIT) };

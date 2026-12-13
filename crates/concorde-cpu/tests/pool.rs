@@ -159,3 +159,66 @@ fn every_worker_runs_the_closure_of_its_own_job_under_load() {
         }
     });
 }
+
+#[test]
+fn a_claimed_job_does_all_its_work_on_any_threads_that_join() {
+    // Claimed jobs mixed with broadcasts and barriers: every item done exactly once, every broadcast on every worker.
+    for threads in [1, 2, 5, 18] {
+        let pool = Pool::new(threads);
+        let hits: Vec<AtomicUsize> = (0..threads).map(|_| AtomicUsize::new(0)).collect();
+        for round in 0..300 {
+            let n = [0, 1, 3, 64, 1000][round % 5];
+            let done: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            let next = AtomicUsize::new(0);
+            pool.run_claimed(&|_| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    done[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(done.iter().all(|d| d.load(Ordering::Relaxed) == 1), "threads={threads} round={round}");
+            if round % 7 == 0 {
+                pool.run(&|id| {
+                    hits[id].fetch_add(1, Ordering::Relaxed);
+                    assert!(pool.barrier());
+                });
+            }
+        }
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 43), "threads={threads}");
+    }
+}
+
+#[test]
+fn a_claimed_job_returns_without_waiting_for_sleeping_workers() {
+    // The caller's share takes everything: it must not wait for the parked workers to wake (they skip the job).
+    let pool = Pool::new(8);
+    let ran = AtomicUsize::new(0);
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_micros(300));
+        pool.run_claimed(&|_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    // At least the caller each time; workers that woke in time too, but never more than one run per thread per job.
+    let r = ran.load(Ordering::Relaxed);
+    assert!((200..=200 * 8).contains(&r), "{r}");
+}
+
+#[test]
+fn a_panic_in_a_claimed_job_is_reported() {
+    let pool = Pool::new(6);
+    let err = pool.broadcast_claimed(&|id| {
+        if id == 0 {
+            panic!("boom");
+        }
+    });
+    assert!(err.is_err_and(|e| e.contains("boom")));
+    let sum = AtomicUsize::new(0);
+    pool.run(&|id| {
+        sum.fetch_add(id + 1, Ordering::Relaxed);
+    });
+    assert_eq!(sum.load(Ordering::Relaxed), 21);
+}

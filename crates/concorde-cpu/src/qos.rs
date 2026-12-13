@@ -83,3 +83,30 @@ impl Qos {
 pub fn lower_current_thread_priority() {
     Qos::Utility.set_current();
 }
+
+static BOOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the Metal device and the libraries registered at process start are made (`concorde_gpu::boot`, or the
+/// front once it has its context): workers kept at `Utility` so as not to delay them may go up to [`after_boot`]'s
+/// class from now on. `CONCORDE_POOL_QOS=utility` keeps everything at `Utility` (it never notes).
+pub fn note_boot_done() {
+    use std::sync::atomic::Ordering;
+    if BOOT_DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    if std::env::var_os("CONCORDE_POOL_QOS").is_none_or(|v| v != "utility") && !BOOT_DONE.swap(true, Ordering::AcqRel) {
+        crate::trace::mark("boot done: pools leave the utility class");
+    }
+}
+
+/// Whether `note_boot_done` was called.
+pub fn boot_done() -> bool {
+    BOOT_DONE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The class for pool workers: `Utility` while the device boots (busy workers at a higher class delay it, see the
+/// module comment), `UserInitiated` after it, where at `Utility` other processes' threads take the cores first (the
+/// front's stages measured 10-15 ms slower at load 14-18, docs/SPEED.md).
+pub fn after_boot() -> Qos {
+    if boot_done() { Qos::UserInitiated } else { Qos::Utility }
+}

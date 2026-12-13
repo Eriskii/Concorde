@@ -155,7 +155,9 @@ their latency. Neither shrinks with more threads, which is why 12 and 17 threads
 With the Metal device created on another thread (`MTLCopyAllDevices`, `bench_load device`): the device is ready at
 about 8.5 ms with the load running against 7.6 ms alone, and the load finishes after it, so the device boot is hidden
 behind the load rather than added to it. The pool threads run at utility QoS, which keeps the device's own threads
-from waiting for cores.
+from waiting for cores, until the boot is done (`concorde_cpu::boot_done`: the libraries registered at start are
+built); each worker then goes up to user-initiated at its next file, since at utility other processes' threads take
+its core first (the load 23.7 -> 21.9 ms at load 18-20).
 
 ## The source buffer and file table
 
@@ -173,7 +175,7 @@ from waiting for cores.
 compiler_builtins, hashbrown, std_detect, rustc_demangle, addr2line, gimli, object, memchr, miniz_oxide, adler2,
 libc, unwind, panic_unwind, panic_abort, cfg_if, the two shims, then proc_macro and rustc_literal_escaper if asked for,
 then libtest's test, getopts and rustc_std_workspace_std if asked for: `LoadOptions::test`, set by the driver when the
-program says `extern crate test`), then the user crate. The user crate's dependencies are core, alloc, std, libc,
+program says `extern crate test` or is built with `--test`), then the user crate. The user crate's dependencies are core, alloc, std, libc,
 compiler_builtins, panic_unwind and those of the optional crates that are loaded (`extern crate libc;` names the std
 graph's libc). A level's files are the module files of the previous level's files in file order and item
 order, then its includes in token order. The same file may appear twice when two crates include it

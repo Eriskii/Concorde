@@ -217,6 +217,8 @@ impl Fx<'_, '_, '_> {
         if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
             self.drop_parts(e.pl, e.ty, &mut vec![], &parts)?;
             self.clear_parts(e.flag, &[]);
+        } else if self.fields_only.contains(&e.flag) {
+            self.drop_field_values(e.pl, e.ty)?;
         } else {
             match self.temp_moved.get(&e.flag).cloned() {
                 Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved)?,
@@ -306,6 +308,24 @@ impl Fx<'_, '_, '_> {
             for e in ents.iter().rev() {
                 self.drop_ent(*e)?;
             }
+            self.pop_scope_quiet();
+            return Ok(());
+        }
+        // An enum's fields (its variant's) are dropped after its `Drop::drop` also when that unwinds: one entry for
+        // all of them.
+        if self.unwinds
+            && self.cx.has_drop_impl(t)
+            && matches!(self.cx.kind_of(t), Kind::Adt(a) if a.variants.len() > 1)
+        {
+            self.push_scope();
+            let flag = self.flag_slot();
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, one);
+            self.fields_only.push(flag);
+            let e = self.new_ent(pl, t, flag);
+            self.scopes.last_mut().unwrap().push(e);
+            self.drop_impl(pl, t)?;
+            self.drop_ent(e)?;
             self.pop_scope_quiet();
             return Ok(());
         }

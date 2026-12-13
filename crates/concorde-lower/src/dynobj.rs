@@ -159,6 +159,49 @@ impl Cx<'_> {
         goals.into_iter().all(|(tr, args)| self.lc.tcx.solver.eval(tr, &args, 0).ans.status == Status::Ok)
     }
 
+    /// `implements_dyn` as rustc's `TypingMode::Reflection` decides it (`try_as_dyn`): an impl applies only when it
+    /// holds for any lifetimes, so the principal's impl must not constrain one. Types here have no lifetimes, so the
+    /// impl's header is read: a `'static`, a higher-ranked binder (`for<'a> fn(&'a T)`) or a reference in a fn
+    /// pointer type (elided, so higher-ranked) makes it lifetime-dependent (`fn(&'static T)` would match an impl for
+    /// `for<'a> fn(&'a T)`, which rustc says it does not).
+    pub fn implements_dyn_reflect(&mut self, t: u32, dynty: u32) -> bool {
+        use concorde_ty::solve_cpu::goal::CandKind;
+        if !self.implements_dyn(t, dynty) {
+            return false;
+        }
+        let lid = self.ent(dynty)[1];
+        let l = self.list(lid);
+        let parts = dyn_parts(&l);
+        if parts.principal == 0 || parts.principal == u32::MAX {
+            return true;
+        }
+        let mut args = vec![t];
+        args.extend_from_slice(&l[parts.args.clone()]);
+        let ans = self.lc.tcx.solver.eval(parts.principal, &args, 0).ans;
+        if ans.cand != CandKind::Impl {
+            return true;
+        }
+        let Some(rec) = self.w.impls.get(ans.rec as usize) else { return true };
+        let p = &self.prov.refs.corpus.parsed;
+        let n = rec.node as usize;
+        if n >= p.ast.n_nodes {
+            return true;
+        }
+        let (t0, t1) = (p.ast.tok_lo.as_slice()[n] as usize, p.ast.tok_hi.as_slice()[n] as usize);
+        let toks: Vec<String> = (t0..t1).map(|i| p.tok_text(i)).take_while(|x| x != "{" && x != "where").collect();
+        let mut in_fn_ptr = false;
+        for (i, x) in toks.iter().enumerate() {
+            match x.as_str() {
+                "'static" => return false,
+                "for" if toks.get(i + 1).is_some_and(|y| y == "<") => return false,
+                "fn" => in_fn_ptr = true,
+                "&" if in_fn_ptr => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// Whether a pointer to `from` as a pointer to `to` is trait upcasting (`dyn Sub` to `dyn Super`): a new vtable,
     /// not the same metadata.
     pub fn is_upcast(&mut self, from: u32, to: u32) -> bool {
@@ -356,9 +399,10 @@ impl Fx<'_, '_, '_> {
         let idx = op as usize;
         let f = self.cx.trait_fn(lang.ops_assign[idx], &name)?;
         let mref = self.ref_ty(lt, true);
-        let (rv, _) = self.expr_t(r)?;
+        // The left place is borrowed first, then the right operand runs (rustc's method call `lhs.add_assign(rhs)`).
         let (lp, _) = self.place_adj(l)?;
         let a = self.ptr_v(lp);
+        let (rv, _) = self.expr_t(r)?;
         self.call_def(f, vec![lt, rt], vec![(a, mref), (rv, rt)], concorde_ty::consts::ty::UNIT)
     }
 }

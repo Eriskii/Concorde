@@ -11,8 +11,8 @@ impl Fx<'_, '_, '_> {
     /// `type_id::<T>().trait_info_of::<U>()`, the const block of `any::try_as_dyn`: rustc evaluates it at compile time
     /// through the `#[rustc_comptime]` `trait_info_of_trait_type_id` (reflection intrinsics, never code). The receiver
     /// names `T`: `None` for an unsized `T` or one that does not implement `U`'s trait, else `Some` of the vtable of `T`
-    /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`). Lifetimes are not compared: an impl for a
-    /// higher-ranked fn pointer type also matches a fn pointer with `'static` arguments (rustc says `None`).
+    /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`); an impl that constrains lifetimes does
+    /// not apply (`Cx::implements_dyn_reflect`).
     pub fn trait_info_of(&mut self, def: u32, args: &[u32], argn: &[u32], ret: u32) -> R<Option<V>> {
         if self.cx.name_of(def) != "trait_info_of" || !self.cx.path(def).starts_with("core::any::") {
             return Ok(None);
@@ -46,7 +46,7 @@ impl Fx<'_, '_, '_> {
         // always `None`).
         let lid = self.cx.ent(u)[1];
         let autos = !self.cx.list(lid)[concorde_ty::solve_cpu::tcx::dyn_parts(&self.cx.list(lid)).autos].is_empty();
-        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn(t, u) {
+        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn_reflect(t, u) {
             let off = self.cx.vtable(self.b.m, t, u)?;
             self.b.global_addr(p, false, off);
         } else {
@@ -171,7 +171,9 @@ impl Fx<'_, '_, '_> {
                 let ty = self.tl(vals[0].1)?.sc.ok_or("int")?;
                 Ok(V::Sc(self.b.bin_new(OP_OR, ty, a, b), ty))
             }
-            "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
+            // The setting of the function it is lowered into (`Cx::overflow_checks`): std's inheriting ones follow
+            // `-C overflow-checks`.
+            "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, self.cx.ovf as u64), TY_I8)),
             // alloc's `write_box_via_move(b, x)` (`vec![..]`): writes `x` into the box and returns it.
             "write_box_via_move" => {
                 let (bv, bt) = vals[0];
@@ -375,6 +377,30 @@ impl Fx<'_, '_, '_> {
                         Ok(self.fat_v(d, m))
                     }
                 }
+            }
+            // `VaList::next_arg`: the argument at the list's pointer (16-aligned for a 16-byte one), which then moves
+            // past it (8 bytes per argument, 16 for those: Apple arm64's variadic arguments, `Fx::variadic_args`).
+            "va_arg" => {
+                let ap = sc(self, 0)?;
+                let lp = Pl { b: Base::Ptr(ap), off: 0, meta: None };
+                let cur = self.ld(lp, TY_PTR);
+                let tl = self.tl(ret)?;
+                let step = if tl.size > 8 { 16 } else { 8 };
+                let cur = if step == 16 {
+                    let t = self.tmp(TY_PTR);
+                    self.b.op(OP_ADDI, TY_I64, 0, t, cur, 15);
+                    let m = self.konst(TY_I64, !15u64);
+                    let r = self.tmp(TY_PTR);
+                    self.b.op(OP_AND, TY_I64, 0, r, t, m);
+                    r
+                } else {
+                    cur
+                };
+                let v = self.load_v(Pl { b: Base::Ptr(cur), off: 0, meta: None }, &tl);
+                let next = self.tmp(TY_PTR);
+                self.b.op(OP_ADDI, TY_I64, 0, next, cur, step);
+                self.st(lp, TY_PTR, next);
+                Ok(v)
             }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 let p = sc(self, 0)?;

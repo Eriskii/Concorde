@@ -106,6 +106,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.relocs.clear();
     m.tlvs.clear();
     m.tdata.clear();
+    m.tdata_relocs.clear();
     m
 }
 
@@ -439,6 +440,11 @@ impl Cx<'_> {
 
     /// The relocations of `v`'s pointers, `v` being at data offset `off` of `m`.
     fn relocate(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
+        self.relocate_into(m, off, v, false)
+    }
+
+    /// `relocate`, or with `tdata` the pointers of a thread-local's initial value at offset `off` of the template.
+    pub(crate) fn relocate_into(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>, tdata: bool) -> R<()> {
         use concorde_codegen::ir::RelocTarget;
         for (at, t, add) in &v.ptrs {
             let target = match t {
@@ -454,7 +460,11 @@ impl Cx<'_> {
                 }
                 CTarget::Mem(c) => RelocTarget::Data(self.install(m, c)?),
             };
-            m.add_reloc(off + at, target, *add);
+            if tdata {
+                m.add_tdata_reloc(off + at, target, *add);
+            } else {
+                m.add_reloc(off + at, target, *add);
+            }
         }
         Ok(())
     }
@@ -477,7 +487,19 @@ impl Cx<'_> {
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON {
                 Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
-                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, args, ty::UINT0 + 5)?)
+                // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
+                // the instance's.
+                // (Those arguments may name anonymous consts of the instance: `make_array::<{ N * 2 }>()`.)
+                let own = if l[2] != 0 && l[2] != concorde_ty::consts::UNSET {
+                    let mut v = vec![];
+                    for a in self.list(l[2]) {
+                        v.push(self.eval_consts(a, args)?);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, own.as_deref().unwrap_or(args), ty::UINT0 + 5)?)
             } else {
                 None
             };

@@ -110,6 +110,10 @@ and gets its expansion attached as a later round would have (`ExpandOptions::cha
 
 Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
 tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __concorde_body }`).
+Synthesized texts and `include!`d files are lexed on four threads, or on the calling thread under 64 KiB
+(`Expander::lexer_for`: a pool job costs more than such a lex). The expander's pool jobs are claimed jobs
+(`concorde_cpu::Pool::run_claimed`: every one takes its work from a shared counter, and workers that start after the
+caller's share is done skip it).
 
 **Deferred bodies** (`driver/defer.rs`, `ExpandOptions::defer_bodies`, on by default). A function body written
 literally in an item-level stretch of a template (after `fn`, in the template itself or in `impl`/`trait`/`mod`/
@@ -144,6 +148,48 @@ interpolated `expr` is wrapped in invisible parentheses; the nodes they make car
 `expand_header_types` does the same for the type macros of item headers (`type RawOsError = cfg_select! { .. };`, a
 field of type `pattern_type!(..)`), which the scan queues with the calls of bodies but no body round takes: the front
 calls it after the item rounds.
+
+## Test harness (`--test`)
+
+`concorde build --test` builds a program as `rustc --test` does (rustc's `rustc_builtin_macros::test` and
+`test_harness`). The driver gives the user crate cfg `test`, loads libtest (`test`, `getopts`,
+`rustc_std_workspace_std`) with the std graph and links it (`concorde-driver` `bodies::linked_crates`), and the front
+calls `Expander::expand_test_harness` (`driver/harness.rs`) after the item rounds, before the bodies:
+
+* The tests are the live `#[test]`, `#[bench]` and `#[test_case]` items of the crate's modules, their attributes read
+  with `cfg_attr` applied (`effective_attrs`; rustc expands it first). An item inside a body, an impl or a trait is
+  not collected, as rustc's harness does not look into them (the bodies are not parsed yet then).
+  Each `#[test]` / `#[bench]` fn gets a `pub const __concorde_test_N: test::TestDescAndFn` whose `desc` is rustc's:
+  the name is the fn's module path (`a::b::f`, raw for a keyword of the crate's edition), `ignore` /
+  `ignore_message` from `#[ignore]` / `#[ignore = ".."]`, `should_panic` from `#[should_panic]`, `= ".."` and
+  `(expected = "..")` (the literals copied as written), the file (as `file!` names it) and the 1-based lines and
+  character columns of the fn's name (`--format json` prints them), `test_type` from the root file's directory (`src`:
+  unit, `tests`: integration, else unknown), and `testfn` a closure calling the fn through `assert_test_result`
+  (`StaticBenchFn(|b| ..)` for a bench).
+* A `#[rustc_main] pub fn __concorde_test_main()` (or the name `#![reexport_test_harness_main = ".."]` gives) passes
+  `&[..]` of the consts and the `#[test_case]` items, sorted by their path (libtest's `TestListOrder::Sorted` binary-
+  searches it), to `test::test_main_static`, to `test_main_static_abort` under `-C panic=abort -Z panic-abort-tests`,
+  or to the path of `#![test_runner(..)]`.
+* Everything is one expansion of the crate root's `FILE` node (`macro_id` `NONE`, like a derive), which the splice
+  emits after the root's own items (`concorde-front` `splice::emit`). rustc puts each const beside its fn and names it
+  from `main` by hygiene; here the consts are at the root and call their fn by its path from the crate root
+  (`crate::a::b::f`, which assumes paths are not checked for privacy). libtest and core are named by `$crate` tokens
+  whose contexts are expansions of marker macros of those crates (`crate_ctx`: a `MacroInfo` with no definition that
+  nothing calls), so neither the extern prelude nor the crate's own names (`mod test`, `#![no_std]`) matter.
+* After the bodies, `clean_entry_points` removes every other `#[rustc_main]` of the crate, at any depth (rustc's
+  `EntryPointCleaner`); the lowerer's entry point is a user fn with a live `#[rustc_main]` before the root's `main`
+  (`concorde-lower` `worklist::rustc_main`), so the crate's own `main` stays an ordinary fn.
+* A false `#![cfg]` of a crate root empties the crate but keeps its root (`merge.rs` `cfg_chunk`; a module file's
+  removes the module), so a crate configured away still gets its harness (`test-attrs/issue-34932.rs`).
+
+`tests/m11` (`run_m1.py --set m11`, in `gates.sh`) builds test programs with both compilers and runs them with
+`--test-threads=1` and their `//@ run-flags`, comparing stdout (the `finished in` time and the thread ids of captured
+panics masked) and the exit status; the tests/ui sweep runs its 36 `--test` cases the same way. Not done: a crate whose
+root file has no tokens (the loader makes no `FILE` node, so there is no crate to hang the harness on:
+`issue-16597-empty.rs`); a `should_panic` test that does not panic crashes the program (libtest's
+`if .. { &format!(..) } else { "" }` is mistyped by the checker: the first arm's call is typed `str` when the second
+arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> String` shows it); libtest prints the
+`TypeId` of a non-string panic payload, which is the compiler's own value.
 
 ## Tests and numbers
 

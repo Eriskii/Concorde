@@ -9,7 +9,7 @@ use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
 use concorde_gpu::{GpuBuffer, MetalContext};
-use concorde_load::{LoadOptions, Loaded, Loader, UserCrate};
+use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
 use std::path::PathBuf;
@@ -22,8 +22,16 @@ pub struct Options {
     pub user: Option<UserCrate>,
     /// The user crate's root file as named on the command line (`file!`), when it differs from `user`'s `root`.
     pub user_given: Option<String>,
-    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`.
+    /// Library crates compiled from source with the user crate (`LoadOptions::libs`), the root file of each as named
+    /// on its command line (`file!`), and the libraries the user crate names (`LoadOptions::user_externs`).
+    pub libs: Vec<LibCrate>,
+    pub libs_given: Vec<String>,
+    pub user_externs: Vec<(String, usize)>,
+    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`, or is built with `--test`.
     pub test: bool,
+    /// `--test`: the user crate gets libtest's harness (`Expander::expand_test_harness`); `Some(abort)`, `abort` for
+    /// `-C panic=abort` with `-Z panic-abort-tests` (libtest's `test_main_static_abort`).
+    pub harness: Option<bool>,
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
@@ -49,7 +57,11 @@ impl Options {
             library: library.into(),
             user: None,
             user_given: None,
+            libs: vec![],
+            libs_given: vec![],
+            user_externs: vec![],
             test: false,
+            harness: None,
             lazy: false,
             bodies: false,
             defer_body_paths: false,
@@ -197,6 +209,8 @@ pub fn run_with<R: Send>(
     let loader = Loader::new(opts.threads)?;
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
+    lo.libs = opts.libs.clone();
+    lo.user_externs = opts.user_externs.clone();
     lo.lazy = opts.lazy;
     lo.test = opts.test;
     let mut ld = loader.load(lo)?;
@@ -228,6 +242,14 @@ pub fn run_with<R: Send>(
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
+    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
+    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    ex.env_sealed = (0..opts.libs.len())
+        .filter_map(|i| map.to_ex.get(n_std + i))
+        .filter(|&&c| c != u32::MAX)
+        .map(|&c| c as u16)
+        .collect();
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
@@ -257,6 +279,17 @@ pub fn run_with<R: Send>(
     let w = Instant::now();
     let span = trace::span("front: wait for the parser grammar");
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
+    // The Metal device is up: the expander's pool (the shared one, also codegen's) and the item parser's go from the
+    // utility class, which kept them from delaying the device's creation, to the driver's level. At utility they lose
+    // the cores to other processes' threads and run on the slower ones: item expansion 32.9 -> 29.3 ms, the bodies
+    // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18).
+    // `CONCORDE_POOL_QOS=utility` leaves them. Pools made from now on start at that class (`concorde_cpu::after_boot`).
+    concorde_cpu::note_boot_done();
+    if concorde_cpu::boot_done() {
+        let q = concorde_cpu::after_boot();
+        concorde_cpu::shared_pool().set_qos_others(q);
+        syn.set_qos(q);
+    }
     drop(span);
     let span = trace::span("front: expander start, early body batch");
     tm.wait_helpers += ms(w);
@@ -311,10 +344,21 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
+    drop(span);
+    let mut harness_crate = None;
+    if let Some(abort) = opts.harness {
+        let _span = trace::span("front: test harness");
+        // The crate under test is the user crate (an empty root file has no nodes, so no crate: rustc's harness would
+        // still run its zero tests).
+        let user =
+            ld.crates.iter().position(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+        let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
+        ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
+        harness_crate = Some(krate);
+    }
     syntax_errors(&ex)?;
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
-    drop(span);
     let mut body_stats = None;
     if opts.bodies {
         let t = Instant::now();
@@ -326,6 +370,9 @@ pub fn run_with<R: Send>(
         body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
         syntax_errors(&ex)?;
+    }
+    if let Some(krate) = harness_crate {
+        ex.clean_entry_points(krate);
     }
     drop(recycling);
 

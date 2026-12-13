@@ -133,6 +133,8 @@ pub struct Stats {
     pub flat: (usize, usize, &'static str),
     /// Thread-local statics whose initializer could not be evaluated (each thread starts with zeros): why.
     pub tls_zeroed: Vec<String>,
+    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`), in order, once each.
+    pub link_libs: Vec<String>,
 }
 
 /// One lowered function: its id, its ops and blocks (`lo..hi` each), its class, whether it was stubbed, and the
@@ -161,6 +163,25 @@ fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
             && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
             && cx.name_of(d) == name
             && at_root(d)
+    })
+}
+
+/// The user crate's fn with a live `#[rustc_main]`, rustc's entry point before any `main` (`rustc_passes::entry`): the
+/// test harness's (`concorde_expand`'s `expand_test_harness`, which also removes the crate's own under `--test`).
+fn rustc_main(cx: &Cx) -> Option<u32> {
+    let a = &cx.prov.ex.arena;
+    (0..cx.w.defs.len() as u32).find(|&d| {
+        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && {
+            let node = cx.w.defs[d as usize].node;
+            let tl = cx.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+            cx.prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
+                a.children(f as usize).any(|c| {
+                    a.kind(c) == concorde_syntax::ast::ATTR
+                        && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
+                        && !cx.prov.ex.is_dead(c)
+                })
+            })
+        }
     })
 }
 
@@ -207,10 +228,18 @@ fn imported_main(cx: &Cx) -> Option<u32> {
             leaves.push((prefix, name));
         }
     }
+    // A path may also start at one of the crate's libraries (`pub use lib::f as main;`): by its extern name.
+    let specs = &cx.prov.refs.corpus.specs;
+    let deps = specs.get(cx.user_krate as usize).map_or(&[][..], |s| &s.deps[..]);
     leaves.into_iter().filter(|l| l.1 == "main").find_map(|(path, _)| {
         let segs: Vec<&str> = path.iter().map(String::as_str).skip_while(|s| matches!(*s, "crate" | "self")).collect();
-        let full = format!("{krate}::{}", segs.join("::"));
-        cx.f.paths.find(&full).find(|&d| cx.w.kind(d) == dk::FN && user(d))
+        let mut fulls = vec![format!("{krate}::{}", segs.join("::"))];
+        if let Some((_, lib)) = deps.iter().find(|d| Some(&d.0.as_str()) == segs.first())
+            && let Some(s) = specs.get(*lib)
+        {
+            fulls.push(format!("{}::{}", s.name, segs[1..].join("::")));
+        }
+        fulls.iter().find_map(|full| cx.f.paths.find(full).find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d)))
     })
 }
 
@@ -225,7 +254,8 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     }
 }
 
-/// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
+/// Whether the instance's source is in the user crate or a library compiled with it (drop glue and shims are
+/// compiler-made: never).
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
@@ -235,7 +265,7 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
         },
         _ => return false,
     };
-    cx.f.krate.get(def as usize) == Some(&cx.user_krate)
+    cx.in_user_crates(def)
 }
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
@@ -402,10 +432,15 @@ pub fn lower_all<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
+        libs: env.libs,
         small_reserve: 0,
         coro: Default::default(),
+        mangle: Default::default(),
         user_file: env.user_file,
         panic_abort: env.panic_abort,
+        user_ovf: env.overflow_checks,
+        ovf: true,
+        exported: None,
         panic_handler: None,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
@@ -432,15 +467,16 @@ pub fn lower_all<'a>(
     cx.reveal_field_opaques()?;
     cx.fix_discriminants()?;
     let mut st = Stats::default();
+    st.link_libs = cx.link_libs();
     let t0 = Instant::now();
-    let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
-    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    let main = rustc_main(&cx)
+        .or_else(|| user_fn(&cx, "main"))
+        .or_else(|| imported_main(&cx))
+        .ok_or("no `main` function in the user crate")?;
+    // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
+    // when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
-        .find(|&d| {
-            cx.w.kind(d) == dk::FN
-                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-                && cx.has_attr(d, "panic_handler")
-        })
+        .find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d) && cx.has_attr(d, "panic_handler"))
         .or_else(|| {
             cx.f.paths
                 .find("std::panicking::panic_handler")
@@ -471,7 +507,7 @@ pub fn lower_all<'a>(
     };
     m.entry_func = entry.0;
     drop(span);
-    let (shard_names, inits) = match env.ctx {
+    let (shard_names, inits, namer) = match env.ctx {
         // Every function lowered once, by the shards, without rounds (`shards::run`).
         Some(ctx) if opts.shards > 1 => {
             let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?;
@@ -480,7 +516,7 @@ pub fn lower_all<'a>(
                 inits.push((f, off, cx.static_ty(def)?));
             }
             st.stages.insert(0, ("  of which: layout tables (ADT table)", hcx_ms));
-            (lw.names, inits)
+            (lw.names, inits, Some(lw.namer))
         }
         _ => {
             let mut dr = Drain {
@@ -522,7 +558,7 @@ pub fn lower_all<'a>(
                 let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
                 inits.push((FuncId(fid_of[&def]), off, t));
             }
-            (vec![], inits)
+            (vec![], inits, None)
         }
     };
     let span = concorde_cpu::trace::span("lower: entry, names");
@@ -558,6 +594,8 @@ pub fn lower_all<'a>(
     }
     st.what = what;
     st.user = user;
+    drop(span);
+    symbols(&mut cx, &mut m, namer, entry);
     let paths = &cx.f.paths;
     // Development aid: what `main` reaches and the statics initialized before it, by name (to compare phase A with the
     // replay of sharded lowering, `refs.rs`).
@@ -579,12 +617,50 @@ pub fn lower_all<'a>(
     if let Ok(path) = std::env::var("CONCORDE_LOWER_FUNCS") {
         let _ = std::fs::write(path, funcs_listing(&m, &st, paths));
     }
-    st.stages.push(("  of which: function records for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
-    drop(span);
+    st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
     // of ms (39 ms measured for a std hello world) for nothing.
     std::mem::forget(cx);
     Ok((m, st))
+}
+
+/// The symbols of the functions the executable keeps (`mangle.rs`; `ModuleBuf::names`), each made by the context that
+/// lowered it (the shards' by `namer`), and what the executable keeps (`ModuleBuf::strip_plan`, worked out here for
+/// that). The C `main` (`entry`, rustc's `main`, which calls `lang_start`) is `_main`.
+fn symbols(cx: &mut Cx, m: &mut ModuleBuf, namer: Option<crate::shards::Namer>, entry: FuncId) {
+    let span = concorde_cpu::trace::span("lower: what the executable keeps");
+    let plan = concorde_codegen::strip::Funcs::reachable(m);
+    drop(span);
+    // `CONCORDE_SYMBOLS=0`: no symbol table.
+    if std::env::var_os("CONCORDE_SYMBOLS").is_some_and(|v| v == "0") {
+        m.strip_plan = Some(Box::new(plan));
+        return;
+    }
+    let mut kept = vec![false; m.n_funcs];
+    for (k, &r) in kept.iter_mut().zip(&plan.of_id) {
+        *k = r != u32::MAX && plan.live[r as usize];
+    }
+    let mut names: Vec<Box<str>> = vec![Box::default(); m.n_funcs];
+    let mine: Vec<(Key, u32)> =
+        cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();
+    // This context's functions (the base's: few), then the shards'.
+    for (k, f) in mine {
+        names[f as usize] = cx.symbol(&k);
+    }
+    if let Some(n) = namer {
+        n.name(cx, &kept, &mut names);
+    }
+    // The functions lowering made around the program's `main`.
+    if let Some(n) = names.get_mut(entry.0 as usize) {
+        *n = "_main".into();
+    }
+    if m.entry_func != entry.0
+        && let Some(n) = names.get_mut(m.entry_func as usize)
+    {
+        *n = "__concorde_entry".into();
+    }
+    m.names = names;
+    m.strip_plan = Some(Box::new(plan));
 }
 
 /// `CONCORDE_LOWER_FUNCS`: one line per function (id, name, op count, hash of the ops' codes, types and flags, hash of

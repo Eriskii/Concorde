@@ -4,7 +4,7 @@ use crate::R;
 use crate::expr::V;
 use crate::fx::Fx;
 use concorde_check::ast::{NONE, k};
-use concorde_codegen::ir::Block;
+use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
@@ -224,13 +224,58 @@ impl Fx<'_, '_, '_> {
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {
             let ak = self.kids(arm);
-            let (pat, body) = (ak[0], *ak.last().unwrap());
+            let pat = ak[0];
+            // rustc runs a guard once for each alternative of an or-pattern that matches (`_ | _ if let _ = f() && g`):
+            // each alternative is a candidate of its own, with the guard and, when it holds, the arm.
+            let mut top = pat;
+            while self.nk(top) == k::PAT_PAREN {
+                top = self.kids(top)[0];
+            }
+            if self.fl(arm) & k::F_HAS_GUARD != 0 && self.nk(top) == k::PAT_OR {
+                self.or_link(top);
+                for alt in self.kids(top) {
+                    self.match_arm(arm, alt, pl, sty, origin.clone(), dst, end)?;
+                }
+                continue;
+            }
+            self.match_arm(arm, pat, pl, sty, origin.clone(), dst, end)?;
+        }
+        self.b.trap();
+        self.b.block();
+        self.b.place(end);
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    /// Arm `arm` of a match with pattern `pat` (the arm's, or one alternative of it): its test, guard, bindings and
+    /// body (into `dst`, then to `end`); to the next candidate when it does not apply.
+    #[allow(clippy::too_many_arguments)]
+    fn match_arm(
+        &mut self,
+        arm: u32,
+        pat: u32,
+        pl: crate::fx::Pl,
+        sty: u32,
+        origin: Option<crate::pat::Origin>,
+        dst: Option<crate::fx::Pl>,
+        end: Block,
+    ) -> R<()> {
+        let ak = self.kids(arm);
+        let body = *ak.last().unwrap();
+        {
             let next = self.b.new_block();
-            self.test_pat(pat, pl, sty, next)?;
+            let guarded = self.fl(arm) & k::F_HAS_GUARD != 0;
+            // A guard that fails for one alternative of an or-pattern tries the next one (rustc's candidates, the
+            // last or-pattern's alternatives first): the arm is tested with each combination of alternatives in turn.
+            let retry = if guarded { self.or_retry(pat) } else { None };
+            let fail = match &retry {
+                Some((_, _, advance)) => *advance,
+                None => next,
+            };
+            self.test_pat(pat, pl, sty, fail)?;
             self.push_scope();
             let g0 = self.scopes.last().unwrap().len();
-            if self.fl(arm) & k::F_HAS_GUARD != 0 {
-                self.guard(pat, pl, sty, ak[1], next)?;
+            if guarded {
+                self.guard(pat, pl, sty, ak[1], fail)?;
             }
             let c0 = self.scopes.last().unwrap().len();
             self.bind_pat(pat, pl, sty, origin.clone())?;
@@ -247,12 +292,61 @@ impl Fx<'_, '_, '_> {
             self.flush_temps(mark)?;
             self.pop_scope()?;
             self.goto(end);
+            if let Some((ors, top, advance)) = retry {
+                // The next combination: the last or-pattern's alternative first, wrapping into the one before it.
+                self.b.place(advance);
+                for &(or, s, n) in ors.iter().rev() {
+                    self.or_force.remove(&or);
+                    let one = self.konst(TY_I64, 1);
+                    self.b.bin(OP_ADD, TY_I64, s, s, one);
+                    let nv = self.konst(TY_I64, n);
+                    self.b.jmp_cmp(OP_JMP_ULT, TY_I64, s, nv, top);
+                    let z = self.konst(TY_I64, 0);
+                    self.b.copy(TY_I64, s, z);
+                }
+                self.goto(next);
+            }
             self.b.place(next);
         }
-        self.b.trap();
-        self.b.block();
-        self.b.place(end);
-        Ok(self.finish_result(dst, &tl))
+        Ok(())
+    }
+
+    /// For a guarded arm whose pattern holds or-patterns, none inside another, with at most 64 combinations of
+    /// alternatives: each or-pattern's slot of the alternative to test (`Fx::or_force`, zeroed here), the block that
+    /// tests the arm again (entered now) and the block that moves to the next combination (`match_expr`).
+    #[allow(clippy::type_complexity)]
+    fn or_retry(&mut self, pat: u32) -> Option<(Vec<(u32, Slot, u64)>, Block, Block)> {
+        let mut ors = vec![];
+        let mut stack = vec![(pat, false)];
+        let mut combos = 1u64;
+        while let Some((p, inside_or)) = stack.pop() {
+            let or = self.nk(p) == k::PAT_OR;
+            if or {
+                if inside_or {
+                    return None;
+                }
+                let n = self.kids(p).len() as u64;
+                combos = combos.saturating_mul(n);
+                ors.push((p, n));
+            }
+            for c in self.kids(p).into_iter().rev() {
+                stack.push((c, inside_or || or));
+            }
+        }
+        if ors.is_empty() || combos > 64 {
+            return None;
+        }
+        let mut out = vec![];
+        for (or, n) in ors {
+            let s = self.b.slot(TY_I64);
+            self.b.konst(TY_I64, s, 0);
+            self.or_force.insert(or, s);
+            out.push((or, s, n));
+        }
+        let (top, advance) = (self.b.new_block(), self.b.new_block());
+        self.goto(top);
+        self.b.place(top);
+        Some((out, top, advance))
     }
 
     /// A match arm's guard `g` (to `next` when false). As in rustc, the arm's by-value bindings name the matched place

@@ -16,8 +16,8 @@ pub mod synth;
 mod tait;
 
 pub use bodies::{
-    BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, prepare, prepare_batch, prepare_defs,
-    prepare_flat, prepare_sig_consts, resolve_flat, why,
+    BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
+    prepare_defs, prepare_flat, prepare_sig_consts, resolve_flat, why,
 };
 
 use crate::ast::{Body, NONE};
@@ -283,36 +283,61 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
     let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: def paths (beside)");
             DefPaths::build(dump.0)
         });
         let scopes = sc.spawn(move || {
             let (w, dump) = (wr, dr);
+            let _s = span("prepare_world: scopes (beside)");
             let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
             let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes(dump.0));
             let uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
             let exported = uses.as_ref().map(|u| ix.exported(&globbed(u)));
             (scopes, ix, uses, exported)
         });
-        let tcx = sc.spawn(move || Tcx::from_view(view, pool_words));
+        let tcx = sc.spawn(move || {
+            let _s = span("prepare_world: interner copy (beside)");
+            Tcx::from_view(view, pool_words)
+        });
         let syms = sc.spawn(move || {
             let w = wr;
+            let _s = span("prepare_world: symbol texts (beside)");
             facts_build::sym_texts(&w.0.corpus)
         });
         let fm = sc.spawn(move || {
             let w = wr;
             file_map(w.0, strips)
         });
-        let sites = sc.spawn(move || {
+        // The three site scans on threads of their own (one after the other they ended after the facts, 4.7 ms).
+        let impl_sites = sc.spawn(move || {
             let dump = dr;
-            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0), tait::tait_sites(dump.0))
+            let _s = span("prepare_world: impl Trait sites (beside)");
+            synth::impl_trait_sites(dump.0)
+        });
+        let bound_sites = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: assoc bound sites (beside)");
+            synth::assoc_bound_sites(dump.0)
+        });
+        let tait_sites = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: tait sites (beside)");
+            tait::tait_sites(dump.0)
         });
         let facts = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: facts (beside)");
             facts_build::facts(dump.0)
         });
         let stability = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: stability (beside)");
             facts_build::stability(dump.0)
+        });
+        let methods = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: method indices (beside)");
+            facts_build::method_indices(dump.0)
         });
         // The solver world and the serial tail, on this thread, or beside `later`.
         let world = move || {
@@ -330,7 +355,14 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             drop(span_f);
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");
-            facts_build::facts_world(&mut facts, &sworld);
+            let methods = methods.join().unwrap();
+            if std::env::var_os("CONCORDE_METHODS_CHECK").is_some() {
+                let mut f2 = Facts { has_self: facts.has_self.clone(), ..Default::default() };
+                facts_build::facts_world(&mut f2, &sworld, None);
+                assert!(f2.methods_by_name == methods.0 && f2.inherent_methods == methods.1, "method indices differ");
+                eprintln!("method indices: same ({} names, {} inherent keys)", methods.0.len(), methods.1.len());
+            }
+            facts_build::facts_world(&mut facts, &sworld, Some(methods));
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();
@@ -338,7 +370,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let mut tcx = tcx.join().unwrap();
             drop(sp);
             let sp = span("prepare_world tail: join sites");
-            let sites = sites.join().unwrap();
+            let sites = (impl_sites.join().unwrap(), bound_sites.join().unwrap(), tait_sites.join().unwrap());
             drop(sp);
             // Before the constructor signatures, which read the field types.
             let sp = span("prepare_world tail: type alias impl Trait");
@@ -350,6 +382,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
             synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx);
+            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);
@@ -359,7 +392,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             deleg::synth_deleg(dump, &w.resolved, &w.ex, &w.merged_old, &mut facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
-            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &mut sworld, &mut tcx, threads);
+            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
             drop(sp);
             match early {
                 Some((cell, pick)) => {

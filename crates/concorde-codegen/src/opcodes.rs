@@ -50,6 +50,9 @@ numbered! {
     // in slot `a`, whose return goes to this function's caller. A terminator. Stack arguments and pointers into this
     // frame do not survive it.
     OP_TAILCALL = 112, OP_TAILCALLIND = 113,
+    // `ParamAddr d, a`: `d = x29 + a`, the address of the caller's outgoing stack area (from `a = 16`): where a
+    // C-variadic definition's variadic arguments are (its `VaList`).
+    OP_PARAMADDR = 114,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

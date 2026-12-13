@@ -43,6 +43,18 @@ pub mod kind {
     pub const CORO_MOVE_SHIM: u8 = 11;
 }
 
+/// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its
+/// `Location` paths).
+#[derive(Clone, Debug)]
+pub struct LibKrate {
+    pub krate: u32,
+    /// Its root file as `Location`s name it: as named on its command line (after `--remap-path-prefix`), and as loaded.
+    pub file: String,
+    pub root: std::path::PathBuf,
+    /// Its `-C overflow-checks`.
+    pub overflow_checks: bool,
+}
+
 impl Key {
     pub fn item(def: u32, args: Vec<u32>) -> Key {
         Key { kind: kind::ITEM, def, args }
@@ -59,6 +71,12 @@ pub struct Env<'a> {
     pub user_file: String,
     /// `-C panic=abort`: a panic starts in `panic_abort` (which aborts) instead of `panic_unwind`.
     pub panic_abort: bool,
+    /// `-C overflow-checks`: the arithmetic of the user crate's functions and closures and of std's
+    /// `#[rustc_inherit_overflow_checks]` ones checks for overflow (`Cx::ovf`).
+    pub overflow_checks: bool,
+    /// The library crates compiled from source with the user crate (`--extern`, aux crates), which count as the user's
+    /// (their failures fail the build, their `#[link]`s, exported fns and externally implementable items count).
+    pub libs: std::sync::Arc<[LibKrate]>,
     /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
     /// `AdtTable::build(dump, sworld)` done ahead (while the bodies are checked, say); `None` builds it here.

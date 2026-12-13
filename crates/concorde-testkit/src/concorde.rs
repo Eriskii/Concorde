@@ -10,9 +10,15 @@
 //! releases it, then runs the program and compares while the next worker builds. Reference results come from the
 //! oracle cache (computed in the worker when missing, beside the builds).
 //!
-//! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros, C
-//! libraries other than libSystem, the libtest harness (`--test`), optimized builds (no debug assertions or overflow
-//! checks), and flags that change behavior in ways the driver has no option for. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
+//! A case's library aux crates (`aux-build`, `aux-crate`) are built as compiletest builds them (`aux.rs`: a library
+//! manifest each, compiled from source in the case's own build). What Concorde cannot attempt is skipped and counted
+//! by reason, never dropped: proc macros and aux binaries, C libraries other than libSystem and compiletest's
+//! `rust_test_helpers` (built with clang as a dylib the driver links: `test_helpers_dir`), and flags that change
+//! behavior in ways the driver has no option for. `--test` goes to the driver (libtest's harness); the run gets the
+//! case's `run-flags` and one libtest thread, as the reference's does, and is compared the same way (libtest's
+//! `finished in` time masked). Optimized builds go to the driver's `-O` / `-C opt-level`, `-C debug-assertions` and
+//! `-C overflow-checks`. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`,
+//! "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
 //! debug info, lints, the next solver, ...) are ignored.
 //!
 //! Before every build the GPU tripwire (`$TMPDIR/concorde-gpu.tripped`, docs/ARCHITECTURE.md "GPU safety") is checked;
@@ -192,6 +198,39 @@ const GPU_TRIPPED: &[&str] = &[];
 /// C libraries every Concorde executable links anyway (libSystem holds them).
 const SYSTEM_LIBS: &[&str] = &["c", "System", "m", "dl", "pthread", "util", "resolv"];
 
+/// The C library of compiletest's auxiliary directory (`tests/auxiliary/rust_test_helpers.c`).
+const HELPERS: &str = "rust_test_helpers";
+
+/// The directory holding `librust_test_helpers.dylib`, built (once per process, again when the C file is newer) with
+/// clang from `tests/auxiliary/rust_test_helpers.c`, as compiletest builds its static library; the driver links it
+/// with `-L` (and the case's `#[link(name = "rust_test_helpers")]` or `-l`).
+pub fn test_helpers_dir() -> Result<PathBuf, String> {
+    static DIR: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = paths::work_dir().join("native");
+        let lib = dir.join(format!("lib{HELPERS}.dylib"));
+        let src = paths::rust_tests_dir().join(format!("tests/auxiliary/{HELPERS}.c"));
+        let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        if mtime(&lib).is_none() || mtime(&lib) < mtime(&src) {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            // Built beside the final name and renamed: another sweep may be building it too.
+            let tmp = dir.join(format!("lib{HELPERS}.{}.dylib", std::process::id()));
+            let out = Command::new("clang")
+                .args(["-shared", "-O2", "-o"])
+                .arg(&tmp)
+                .arg(&src)
+                .output()
+                .map_err(|e| format!("clang: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("clang {HELPERS}.c: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+            fs::rename(&tmp, &lib).map_err(|e| e.to_string())?;
+        }
+        Ok(dir)
+    })
+    .clone()
+}
+
 /// The first `#[link(name = "..")]` naming a library outside libSystem.
 fn foreign_lib(src: &str) -> Option<String> {
     for (i, _) in src.match_indices("#[link(") {
@@ -263,7 +302,6 @@ const Z_IGNORED: &[&str] = &[
     "threads",
     "thinlto",
     "trim-diagnostic-paths",
-    "ub-checks",
     "unleash-the-miri-inside-of-you",
     "unstable-options",
     "validate-mir",
@@ -271,28 +309,45 @@ const Z_IGNORED: &[&str] = &[
     "verify-llvm-ir",
 ];
 
-/// The `concorde build` arguments for a case (edition, `--cfg`s), or why it cannot be attempted.
-pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, String> {
+/// The `concorde build` arguments for a case (edition, `--cfg`s, the native search path `helpers`: the directory of
+/// `rust_test_helpers` or why there is none), or why it cannot be attempted.
+pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str>) -> Result<Vec<String>, String> {
     if GPU_TRIPPED.contains(&case.path.as_str()) {
         return Err("tripped the GPU watchdog (not built again until fixed)".into());
     }
-    if case.has_aux() {
-        return Err(if case.proc_macro.is_empty() { "aux crate" } else { "proc macro" }.into());
+    // Library aux crates are built (`aux::plan`, `sweep_one`); proc macros and aux binaries are not yet.
+    if !case.proc_macro.is_empty() {
+        return Err("proc macro".into());
     }
-    if let Some(lib) = foreign_lib(src) {
-        return Err(format!("links a C library ({lib})"));
+    if !case.aux_bin.is_empty() {
+        return Err("aux-bin".into());
     }
     let mut args = vec![];
+    // As compiletest, every case gets the directory of `rust_test_helpers` as a native search path (`test_helpers_dir`;
+    // without clang, only the cases that name the library are skipped).
+    let mut native = vec![];
+    match (foreign_lib(src), helpers) {
+        (Some(lib), _) if lib != HELPERS => return Err(format!("links a C library ({lib})")),
+        (Some(_), Err(e)) => return Err(format!("links a C library ({HELPERS}): {e}")),
+        (_, Ok(dir)) => native.extend(["-L".to_string(), dir.to_string_lossy().into_owned()]),
+        (None, Err(_)) => {}
+    }
     args.push("--edition".to_string());
     args.push(o.edition.clone().unwrap_or_else(|| "2015".to_string()));
+    args.append(&mut native);
     if let Some(r) = o.cfg_revision() {
         args.push("--cfg".to_string());
         args.push(r);
     }
-    // rustc: debug assertions default to `opt-level == 0`, overflow checks to debug assertions.
-    let (mut opt0, mut dbg, mut ovf) = (true, None::<bool>, None::<bool>);
-    let yes = |v: Option<&str>| !matches!(v, Some("no" | "n" | "off" | "false"));
-    let flags: Vec<String> = case.compile_flags.clone();
+    let flags: Vec<String> = case.compile_flags.iter().map(|f| o.substitute(f)).collect();
+    translate_flags(&flags, &mut args, false)?;
+    Ok(args)
+}
+
+/// rustc's `flags` (a test's or an aux crate's `compile-flags`) as `concorde build` arguments appended to `args`, whose
+/// second entry is the edition; `Err` names the first flag the driver has no equivalent for.
+pub fn translate_flags(flags: &[String], args: &mut Vec<String>, lib: bool) -> Result<(), String> {
+    let flags: Vec<String> = flags.to_vec();
     let mut i = 0;
     while i < flags.len() {
         let f = flags[i].as_str();
@@ -312,19 +367,24 @@ pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, Stri
         } else if let Some(v) = value("--edition") {
             args[1] = v;
         } else if f == "-O" {
-            opt0 = false;
+            // The driver takes rustc's optimization level, debug assertions and overflow checks (and their defaults).
+            args.push("-O".to_string());
         } else if f == "-g" || f == "--verbose" {
         } else if f == "--test" {
-            return Err("flag: --test (libtest harness)".into());
+            args.push("--test".to_string());
         } else if let Some(v) = value("-C") {
             let (name, val) = match v.split_once('=') {
                 Some((n, v)) => (n.replace('_', "-"), Some(v.to_string())),
                 None => (v.replace('_', "-"), None),
             };
             match name.as_str() {
-                "opt-level" => opt0 = val.as_deref() == Some("0"),
-                "debug-assertions" => dbg = Some(yes(val.as_deref())),
-                "overflow-checks" => ovf = Some(yes(val.as_deref())),
+                "opt-level" | "debug-assertions" | "overflow-checks" => {
+                    args.push("-C".to_string());
+                    args.push(match val {
+                        Some(v) => format!("{name}={v}"),
+                        None => name.clone(),
+                    });
+                }
                 // Unwinding is the default; the driver takes `-C panic=abort` as rustc does.
                 "panic" if val.as_deref() == Some("unwind") => {}
                 "panic" if val.as_deref() == Some("abort") => {
@@ -341,28 +401,51 @@ pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, Stri
             };
             match name.as_str() {
                 n if Z_IGNORED.contains(&n) => {}
+                // The driver takes `-Z panic-abort-tests` (with `-C panic=abort`: each test in a child process).
+                "panic-abort-tests" => {
+                    args.push("-Z".to_string());
+                    args.push(name.clone());
+                }
+                // The driver takes `-Z ub-checks` (the user crate's `ub_checks` cfg).
+                "ub-checks" => {
+                    args.push("-Z".to_string());
+                    args.push(match val {
+                        Some(v) => format!("{name}={v}"),
+                        None => name.clone(),
+                    });
+                }
                 "crate-attr" if val.as_deref().is_some_and(|a| a.starts_with("feature(")) => {}
                 n => return Err(format!("flag: -Z {n}")),
             }
         } else if value("-D").is_some() || value("-A").is_some() || value("-W").is_some() || value("-F").is_some() {
             // Lint levels.
         } else if let Some(v) = value("--crate-type") {
-            if v != "bin" {
+            // An aux crate is always built as a library (`aux::plan`); the test itself only as a program.
+            if v != "bin" && !lib {
                 return Err(format!("flag: --crate-type {v}"));
             }
-        } else if value("-l").is_some() {
-            return Err("links a C library (-l)".into());
+        } else if let Some(v) = value("--remap-path-prefix") {
+            // What `file!` and panic locations show (compiletest's `{{src-base}}` substituted by `plan`).
+            args.extend(["--remap-path-prefix".to_string(), v]);
+        } else if let Some(v) = value("--remap-path-scope") {
+            args.extend(["--remap-path-scope".to_string(), v]);
+        } else if let Some(v) = value("--crate-name") {
+            args.extend(["--crate-name".to_string(), v]);
+        } else if let Some(v) = value("--extern") {
+            // `--extern name` (found in the aux directory, `-L`) or `--extern name=path`.
+            args.extend(["--extern".to_string(), v]);
+        } else if let Some(v) = value("-l") {
+            if v.rsplit('=').next() != Some(HELPERS) || !args.iter().any(|a| a == "-L") {
+                return Err("links a C library (-l)".into());
+            }
+            args.extend(["-l".to_string(), HELPERS.to_string()]);
         } else {
             let name = f.split('=').next().unwrap_or(f);
             return Err(format!("flag: {name}"));
         }
         i += 1;
     }
-    let dbg = dbg.unwrap_or(opt0);
-    if !dbg || !ovf.unwrap_or(dbg) {
-        return Err("optimized build (debug assertions or overflow checks off)".into());
-    }
-    Ok(args)
+    Ok(())
 }
 
 /// Why a `concorde build` failed, as a short group name (no instance names or numbers).
@@ -565,14 +648,39 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
     }
     let root = paths::rust_tests_dir();
     let src = fs::read_to_string(root.join(&case.path)).unwrap_or_default();
-    let out_dir = paths::work_dir().join(format!("sweep-{}", &expected.key[..24]));
+    // Per process too: two sweeps of the same case at once (other agents') removed each other's directory mid-build.
+    let out_dir = paths::work_dir().join(format!("sweep-{}-{}", &expected.key[..24], std::process::id()));
     let o = Options::from_case(case, &root, &out_dir);
-    let args = match plan(case, &o, &src) {
+    let helpers = test_helpers_dir();
+    let mut args = match plan(case, &o, &src, helpers.as_deref().map_err(String::as_str)) {
         Ok(a) => a,
+        Err(why) => return Outcome::new(case, "skip", why, ""),
+    };
+    // Library aux crates: a manifest each (no GPU, no lock), then `-L` / `--extern` for the test's build.
+    let aux_dir = out_dir.join("aux");
+    let aux = match crate::aux::plan(&o, &aux_dir, helpers.as_deref().ok()) {
+        Ok(p) => p,
         Err(why) => return Outcome::new(case, "skip", why, ""),
     };
     let _ = fs::remove_dir_all(&out_dir);
     let _ = fs::create_dir_all(&out_dir);
+    let mut aux_ms = 0;
+    if !aux.steps.is_empty() {
+        let _ = fs::create_dir_all(&aux_dir);
+        for st in &aux.steps {
+            let mut c = Command::new(&cfg.concorde);
+            c.current_dir(&root).arg("build").arg(&st.source).args(&st.args).env("CONCORDE_BOOT", "0");
+            let b = proc::run(&mut c, cfg.build_timeout);
+            aux_ms += b.millis;
+            if !b.success() {
+                let mut x = Outcome::new(case, "build-error", "aux crate", short(b.stderr.trim(), 400));
+                x.build_ms = aux_ms;
+                let _ = fs::remove_dir_all(&out_dir);
+                return x;
+            }
+        }
+        args.extend(aux.main_args);
+    }
     let stem = Path::new(&case.path).file_stem().map_or("test".into(), |s| s.to_string_lossy().into_owned());
     let exe = out_dir.join(stem);
     let build = {
@@ -621,7 +729,7 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
         x.run_ms = run_ms;
         x
     };
-    out.build_ms = build.millis;
+    out.build_ms = build.millis + aux_ms;
     out.reach_stubs = reach_stubs(&build.stderr);
     let _ = fs::remove_dir_all(&out_dir);
     out
@@ -741,7 +849,7 @@ mod tests {
 
     fn plan_of(flags: &[&str], src: &str) -> Result<Vec<String>, String> {
         let c = case(flags, &[]);
-        plan(&c, &Options::from_case(&c, Path::new("/r"), Path::new("/o")), src)
+        plan(&c, &Options::from_case(&c, Path::new("/r"), Path::new("/o")), src, Err("no clang"))
     }
 
     #[test]
@@ -751,22 +859,40 @@ mod tests {
             plan_of(&["--cfg", "foo", "-Zmir-opt-level=3", "-C", "codegen-units=2", "--edition=2021"], "").unwrap(),
             ["--edition", "2021", "--cfg", "foo"]
         );
-        assert!(plan_of(&["-O"], "").unwrap_err().starts_with("optimized"));
-        assert!(plan_of(&["-O", "-C", "debug-assertions=yes"], "").is_ok());
-        assert!(plan_of(&["-C", "debug_assertions=no"], "").is_err());
-        assert!(plan_of(&["-Copt-level=0"], "").is_ok());
-        assert_eq!(plan_of(&["--test"], "").unwrap_err(), "flag: --test (libtest harness)");
+        assert_eq!(plan_of(&["-O"], "").unwrap(), ["--edition", "2015", "-O"]);
+        assert_eq!(
+            plan_of(&["-O", "-C", "debug-assertions=yes"], "").unwrap(),
+            ["--edition", "2015", "-O", "-C", "debug-assertions=yes"]
+        );
+        assert_eq!(
+            plan_of(&["-C", "debug_assertions=no"], "").unwrap(),
+            ["--edition", "2015", "-C", "debug-assertions=no"]
+        );
+        assert_eq!(plan_of(&["-Copt-level=0"], "").unwrap(), ["--edition", "2015", "-C", "opt-level=0"]);
+        assert_eq!(plan_of(&["--test"], "").unwrap(), ["--edition", "2015", "--test"]);
+        assert_eq!(
+            plan_of(&["--test", "-Zpanic-abort-tests"], "").unwrap(),
+            ["--edition", "2015", "--test", "-Z", "panic-abort-tests"]
+        );
         assert_eq!(plan_of(&["-Zfmt-debug=none"], "").unwrap_err(), "flag: -Z fmt-debug");
         assert!(plan_of(&[], "use std::panic::catch_unwind;").is_ok());
         assert!(plan_of(&["-C", "panic=unwind"], "").is_ok());
         assert_eq!(plan_of(&["-C", "panic=abort"], "").unwrap(), ["--edition", "2015", "-C", "panic=abort"]);
+        assert!(plan_of(&[], "#[link(name = \"foo\", kind = \"static\")]").is_err());
         assert!(plan_of(&[], "#[link(name = \"rust_test_helpers\", kind = \"static\")]").is_err());
+        let c = case(&["-lrust_test_helpers"], &[]);
+        let o = Options::from_case(&c, Path::new("/r"), Path::new("/o"));
+        assert_eq!(
+            plan(&c, &o, "", Ok(Path::new("/n"))).unwrap(),
+            ["--edition", "2015", "-L", "/n", "-l", "rust_test_helpers"]
+        );
         assert!(plan_of(&[], "#[link(name = \"c\")]").is_ok());
         assert!(
             plan(
                 &case(&[], &["needs-unwind"]),
                 &Options::from_case(&case(&[], &[]), Path::new("/"), Path::new("/")),
-                ""
+                "",
+                Err("no clang")
             )
             .is_ok()
         );

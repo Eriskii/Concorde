@@ -99,7 +99,6 @@ impl Loader {
     pub fn load(&self, opts: LoadOptions) -> Result<Loaded, String> {
         let t0 = Instant::now();
         let n_std = STD_GRAPH.len();
-        let user_id = n_std as u16;
         let mut crates = Vec::new();
         let mut crate_cfg = Vec::new();
         let mut roots: Vec<(u16, std::path::PathBuf)> = Vec::new();
@@ -117,25 +116,19 @@ impl Loader {
                 roots.push((i as u16, opts.library.join(spec.root)));
             }
         }
+        // The libraries, then the user crate (always the last crate).
+        for (i, lib) in opts.libs.iter().enumerate() {
+            let id = (n_std + i) as u16;
+            let deps = lib.externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
+            crates.push(user_crate_row(&lib.krate, deps, lib.env.clone()));
+            crate_cfg.push(CfgSet::for_user_crate(lib.krate.debug, &lib.krate.features, &lib.krate.cfgs));
+            roots.push((id, lib.krate.root.clone()));
+        }
+        let user_id = (n_std + opts.libs.len()) as u16;
         if let Some(u) = &opts.user {
-            crates.push(CrateRow {
-                name: u.name.clone(),
-                edition: u.edition,
-                user: true,
-                root_file: NONE,
-                root_module: NONE,
-                // The sysroot crates an `extern crate` may name (`libc` and `test` with `rustc_private` / `test`); a
-                // crate that is not loaded is left out.
-                deps: ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "proc_macro", "std", "test"]
-                    .iter()
-                    .map(|n| (n.to_string(), graph::crate_id(n).unwrap()))
-                    .collect(),
-                env: Vec::new(),
-                cfgs: Vec::new(),
-            });
-            let set = CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs);
-            crates[user_id as usize].cfgs = set.to_strings();
-            crate_cfg.push(set);
+            let deps = opts.user_externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
+            crates.push(user_crate_row(u, deps, Vec::new()));
+            crate_cfg.push(CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs));
             roots.push((user_id, u.root.clone()));
         }
         let cap = opts.capacity;
@@ -214,6 +207,23 @@ impl Loader {
         }
         ld.stats.total_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(ld)
+    }
+}
+
+/// The row of a user crate or a library compiled from source with it: the sysroot crates an `extern crate` may name
+/// (`libc` and `test` with `rustc_private` / `test`; a crate that is not loaded is left out later), then the libraries
+/// it names (`deps`).
+fn user_crate_row(u: &UserCrate, deps: impl Iterator<Item = (String, u16)>, env: Vec<(String, String)>) -> CrateRow {
+    let sysroot = ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "proc_macro", "std", "test"];
+    CrateRow {
+        name: u.name.clone(),
+        edition: u.edition,
+        user: true,
+        root_file: NONE,
+        root_module: NONE,
+        deps: sysroot.iter().map(|n| (n.to_string(), graph::crate_id(n).unwrap())).chain(deps).collect(),
+        env,
+        cfgs: CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs).to_strings(),
     }
 }
 

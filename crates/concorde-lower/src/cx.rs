@@ -30,12 +30,22 @@ pub struct Cx<'a> {
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
     pub static_list: Vec<(u32, u32, u32)>,
     pub user_krate: u32,
+    /// The library crates compiled with it (`Env::libs`).
+    pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
     /// Bytes `Fx::new` reserves for narrow slots (a retry of a function with too many slots; 0 normally).
     pub small_reserve: u32,
     /// The user's root file as named on the command line (for `Location`s).
     pub user_file: String,
     /// `-C panic=abort` (`Env::panic_abort`).
     pub panic_abort: bool,
+    /// `-C overflow-checks` (`Env::overflow_checks`).
+    pub user_ovf: bool,
+    /// Whether the function being lowered checks its arithmetic for overflow (`Fx::lower_key`: `overflow_checks`);
+    /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
+    /// overflow assertions.
+    pub ovf: bool,
+    /// The exported fns of the user crate and its libraries by symbol (`exported_fn`), once looked up.
+    pub exported: Option<HashMap<String, u32>>,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
     /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).
@@ -83,6 +93,8 @@ pub struct Cx<'a> {
     /// Coroutine layouts (`coro.rs`): types scanned for coroutines, coroutines being measured, the body area the last
     /// lowered coroutine body measured.
     pub coro: crate::coro::CoroCx,
+    /// What naming the instances looks up more than once (`mangle.rs`).
+    pub mangle: crate::mangle::Cache,
 }
 
 /// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.
@@ -231,9 +243,151 @@ impl<'a> Cx<'a> {
         })
     }
 
+    /// Whether instance `key` checks its arithmetic for overflow (`Cx::ovf`). rustc's MIR building checks where the
+    /// crate does (`-C overflow-checks`) or the body carries `#[rustc_inherit_overflow_checks]` (std's `Add::add` of
+    /// the integers, `Step::forward`, the closures of `Sum` and `Product`: the crate that generates them, the user's
+    /// here, keeps or drops those checks), and always in consts and statics. Without `-C overflow-checks`, the user
+    /// crate's functions and closures and std's inheriting ones wrap; std's others check as in a debug build (built
+    /// without overflow checks, rustc's std wraps there too: a difference only for std code that overflows).
+    pub fn overflow_checks(&mut self, key: &Key) -> bool {
+        use crate::inst::kind;
+        const INHERIT: &str = "rustc_inherit_overflow_checks";
+        // The user crate's `-C overflow-checks`, or a library's own (`Env::libs`); `None` for std's crates.
+        let own = |cx: &Self, def: u32| cx.user_crate_ovf(cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX));
+        match key.kind {
+            kind::ITEM => {
+                if matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                    return true;
+                }
+                match own(self, key.def) {
+                    Some(o) => o,
+                    None => self.user_ovf || !self.has_attr(key.def, INHERIT),
+                }
+            }
+            kind::CLOSURE | kind::CORO | kind::CORO_MOVE => {
+                let Some(&(owner, node)) = self.sess.closures.get(&key.def) else { return true };
+                if let Some(o) = own(self, owner) {
+                    return o;
+                }
+                if self.user_ovf {
+                    return true;
+                }
+                // The attribute on the closure expression (`#[rustc_inherit_overflow_checks] |a, b| a + b`): the
+                // parser makes an expression's outer attributes the leaves right before it in its parent.
+                let Ok(tb) = self.body_of(owner) else { return true };
+                let Some(&old) = tb.body.old.get(node as usize) else { return true };
+                let a = &self.prov.ex.arena;
+                let Some(&p) = a.parent.get(old as usize) else { return true };
+                if p as usize >= a.len() {
+                    return true;
+                }
+                let mut attrs = false;
+                for c in a.children(p as usize) {
+                    if c == old as usize {
+                        return !attrs;
+                    }
+                    if a.kind(c) != concorde_syntax::ast::ATTR {
+                        attrs = false;
+                    } else if self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == INHERIT) {
+                        attrs = true;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether crate `k` is the user crate or a library compiled from source with it (`Env::libs`).
+    pub fn is_user_crate(&self, k: u32) -> bool {
+        k == self.user_krate || self.libs.iter().any(|l| l.krate == k)
+    }
+
+    /// Whether def `d` is in the user crate or such a library.
+    pub fn in_user_crates(&self, d: u32) -> bool {
+        self.f.krate.get(d as usize).is_some_and(|&k| self.is_user_crate(k))
+    }
+
+    /// The `-C overflow-checks` of crate `k` when it is the user crate or a library compiled with it.
+    pub fn user_crate_ovf(&self, k: u32) -> Option<bool> {
+        if k == self.user_krate {
+            return Some(self.user_ovf);
+        }
+        self.libs.iter().find(|l| l.krate == k).map(|l| l.overflow_checks)
+    }
+
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
     pub fn link_name(&self, def: u32) -> Option<String> {
-        let c = self.item_attr_node(def, "link_name")?;
+        self.attr_str(def, "link_name")
+    }
+
+    /// The fn of the user crate exported under the symbol the foreign fn `def` imports (`#[no_mangle]` under its
+    /// name, `#[export_name = ".."]`): the program defines what it imports (rustc's linker binds the import to it),
+    /// so a call goes there.
+    pub fn exported_fn(&mut self, def: u32) -> Option<u32> {
+        if self.exported.is_none() {
+            let mut m = HashMap::new();
+            for d in 0..self.w.defs.len() as u32 {
+                if !self.in_user_crates(d) || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN) || self.is_foreign(d) {
+                    continue;
+                }
+                if let Some(s) = self.attr_str(d, "export_name") {
+                    m.insert(s, d);
+                } else if self.item_attr(d, "no_mangle") {
+                    m.insert(self.name_of(d), d);
+                }
+            }
+            self.exported = Some(m);
+        }
+        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
+        self.exported.as_ref()?.get(&sym).copied()
+    }
+
+    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate
+    /// holds counts), in order, once each.
+    pub fn link_libs(&self) -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for d in 0..self.w.defs.len() as u32 {
+            if !self.in_user_crates(d) || self.w.kind(d) != dk::FOREIGN_MOD {
+                continue;
+            }
+            for c in self.item_attr_nodes(d, "link") {
+                // `link(name = "x", kind = "static", ..)`: the string after `name =`; frameworks and Windows'
+                // `raw-dylib` are not libraries here.
+                let text = self.attr_text(c);
+                if text.contains("\"framework\"") || text.contains("\"raw-dylib\"") {
+                    continue;
+                }
+                let Some(i) = text.find("name =") else { continue };
+                let rest = &text[i + 6..];
+                let Some(q0) = rest.find('"') else { continue };
+                let Some(q1) = rest[q0 + 1..].find('"') else { continue };
+                let name = rest[q0 + 1..q0 + 1 + q1].to_string();
+                if !v.contains(&name) {
+                    v.push(name);
+                }
+            }
+        }
+        v
+    }
+
+    /// The tokens of the attribute node `c` of the header AST, each followed by a space.
+    fn attr_text(&self, c: usize) -> String {
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
+        let ex = self.prov.ex;
+        let mut text = String::new();
+        for t in lo..hi {
+            let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };
+            text.push_str(&String::from_utf8_lossy(ex.src.text(a, b)));
+            text.push(' ');
+        }
+        text
+    }
+
+    /// The string of the attribute `#[name = ".."]` of the item `def` (a `cfg_attr` whose predicate holds counts).
+    fn attr_str(&self, def: u32, name: &str) -> Option<String> {
+        let c = self.item_attr_node(def, name)?;
         let ast = &self.prov.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
         let ex = self.prov.ex;
@@ -279,23 +433,29 @@ impl<'a> Cx<'a> {
     /// The `ATTR` node `name` of the item `def` in the spliced header AST, where `concorde-front` applied `cfg_attr`
     /// (a `cfg_attr` whose predicate holds is the attribute it stands for).
     fn item_attr_node(&self, def: u32, name: &str) -> Option<usize> {
+        self.item_attr_nodes(def, name).next()
+    }
+
+    /// Every `ATTR` node `name` of the item `def` (`item_attr_node`).
+    fn item_attr_nodes<'s>(&'s self, def: u32, name: &'s str) -> impl Iterator<Item = usize> + 's {
         let ast = &self.prov.refs.corpus.parsed.ast;
         let node = self.w.defs[def as usize].node as usize;
         let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
-        if node >= ast.n_nodes {
-            return None;
-        }
-        let end = node + size[node] as usize;
+        let end = if node < ast.n_nodes { node + size[node] as usize } else { node };
+        // The item's children, one subtree at a time.
         let mut c = node + 1;
-        while c < end {
-            if concorde_syntax::ast::kind_of(head[c]) == concorde_syntax::ast::ATTR
-                && self.f.syms.get(payload[c] as usize).is_some_and(|s| s == name)
-            {
-                return Some(c);
+        std::iter::from_fn(move || {
+            while c < end {
+                let at = c;
+                c += size[at].max(1) as usize;
+                if concorde_syntax::ast::kind_of(head[at]) == concorde_syntax::ast::ATTR
+                    && self.f.syms.get(payload[at] as usize).is_some_and(|s| s == name)
+                {
+                    return Some(at);
+                }
             }
-            c += size[c].max(1) as usize;
-        }
-        None
+            None
+        })
     }
 
     /// The `#[global_allocator]` static of the program, if any.

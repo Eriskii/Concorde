@@ -63,20 +63,22 @@ impl Cx<'_> {
             };
             let (t, tl) = tl;
             let init = match self.eval_key(Key::item(d, vec![]), t) {
-                // A thread-local's template has no relocations.
-                Ok(v) if !v.ptrs.is_empty() => {
-                    failed.push((d, "its initial value holds a pointer".into()));
-                    None
-                }
                 Ok(v) => Some(v),
                 Err(e) => {
                     failed.push((d, e));
                     None
                 }
             };
-            let init = init.filter(|v| v.bytes.iter().any(|&x| x != 0));
+            let init = init.filter(|v| !v.ptrs.is_empty() || v.bytes.iter().any(|&x| x != 0));
             let i = m.add_tlv(init.as_ref().map(|v| &v.bytes[..]), tl.size, tl.align.min(16));
             self.statics.insert(d, TLV | i);
+            // Its pointers (`&42`, a string) are relocations of the template, which dyld rebases.
+            if let Some(v) = init.filter(|v| !v.ptrs.is_empty()) {
+                let off = m.tlvs[i as usize].off;
+                if let Err(e) = self.relocate_into(m, off, &v, true) {
+                    failed.push((d, e));
+                }
+            }
         }
         failed
     }
@@ -86,6 +88,23 @@ impl Fx<'_, '_, '_> {
     pub fn abi_of_ty(&mut self, t: u32) -> R<Abi> {
         let tl = self.tl(t)?;
         Ok(Abi::of(&tl))
+    }
+
+    /// The `VaList` of a C-variadic definition whose named parameters have types `pts`: the address of its variadic
+    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`).
+    pub fn va_list_param(&mut self, pts: &[u32], ret: u32) -> R<(Pl, u32)> {
+        let stk = self.named_stack_bytes(pts, ret)?;
+        let d = self.cx.f.def("core::ffi::va_list::VaList").ok_or("no VaList")?;
+        let t = self.cx.tcx().adt(d, &[]);
+        let tl = self.tl(t)?;
+        if tl.size != 8 {
+            return Err(format!("a VaList of {} bytes", tl.size));
+        }
+        let pl = self.obj(tl.size, tl.align);
+        let a = self.tmp(TY_PTR);
+        self.b.param_addr(a, 16 + stk);
+        self.st(pl, TY_PTR, a);
+        Ok((pl, t))
     }
 
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
@@ -128,8 +147,41 @@ impl Fx<'_, '_, '_> {
         Ok(out)
     }
 
+    /// A foreign fn used as a value (`indirect_call(get_x, s)` with `get_x` from a C library): a function of the
+    /// internal convention that calls it as a call of it would (`call_def`: the import, or the user crate's own export),
+    /// since the import has no body here. Not for C-variadic fns, whose callers pass the variadic part on the stack.
+    pub fn lower_foreign_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let def = key.def;
+        let t = cx.w.ty_of[def as usize];
+        if t == 0 || cx.tkind(t) != tk::FN_PTR {
+            return Err(format!("foreign item {} used as a value", cx.path(def)));
+        }
+        let lid = cx.ent(t)[1];
+        let l = cx.list(lid).to_vec();
+        if l.len() < 2 || l[0] & concorde_ty::consts::fnh::VARIADIC != 0 {
+            return Err("fn pointer to a C-variadic foreign fn".into());
+        }
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        let (pts, ret) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
+        fx.ret_ty = ret;
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let mut vals = vec![];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let v = fx.call_def(def, vec![], vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
     pub fn lower_item(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let def = key.def;
+        if cx.is_foreign(def) && matches!(cx.w.kind(def), dk::FN) && key.args.is_empty() {
+            return Fx::lower_foreign_shim(cx, m, key, fid);
+        }
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
         fx.edition = fx.cx.edition_of(def);
@@ -163,6 +215,13 @@ impl Fx<'_, '_, '_> {
             .is_some_and(|b| fx.fl(b) & (k::F_ASYNC | k::F_GEN) != 0);
         if let Some(pn) = params_node {
             for c in body.kids(pn) {
+                // A C-variadic definition's `args: ...`, past the signature's inputs.
+                if idx >= pls.len() {
+                    let (pl, t) = fx.va_list_param(&pts, ret)?;
+                    let pat = fx.kids(c).first().copied().ok_or("a C-variadic parameter without a pattern")?;
+                    fx.bind_param(pat, pl, t)?;
+                    continue;
+                }
                 let (pl, t) = (pls[idx], pts[idx]);
                 idx += 1;
                 if fx.nk(c) == k::SELF_PARAM {
@@ -336,6 +395,19 @@ impl Fx<'_, '_, '_> {
     /// computed where it is used, by a call of its initializer).
     pub fn const_evaluated(&mut self, key: Key, t: u32) -> R<Option<V>> {
         let Ok(cv) = self.cx.eval_key(key, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// An inline `const { .. }` block (node `n`, of type `t`) as rustc has it: evaluated at compile time, as an
+    /// anonymous const of this body (`const_evaluated`). `None` when the evaluation fails (it is computed in place).
+    pub fn const_block_evaluated(&mut self, n: u32, t: u32) -> R<Option<V>> {
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_anon(self.tb.def, n, &args, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// The value `cv` (of type `t`) evaluated at compile time: a constant, or a copy of the data it is placed in.
+    fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
         let tl = self.tl(t)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));
@@ -352,7 +424,7 @@ impl Fx<'_, '_, '_> {
             let s = if ty == TY_I128 { self.konst128(x) } else { self.konst(ty, x as u64) };
             return Ok(Some(V::Sc(s, ty)));
         }
-        let off = self.cx.install(self.b.m, &cv)?;
+        let off = self.cx.install(self.b.m, cv)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         let src = Pl { b: Base::Ptr(p), off: 0, meta: None };

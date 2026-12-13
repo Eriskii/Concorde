@@ -302,13 +302,21 @@ pub fn prepare_flat(
     let flat: Vec<Vec<Option<Body>>> = std::thread::scope(|s| {
         let spare = SendPtr(bodies.as_mut_ptr().cast::<u8>());
         let bytes = picked.len() * std::mem::size_of::<Body>();
-        s.spawn(move || {
-            // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte may stand
-            // there.
-            for off in (0..bytes).step_by(concorde_cpu::page_size()) {
-                unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
-            }
-        });
+        // In four parts: on one thread the faults (22 MB on the std graph) took longer than the take itself on the
+        // pool (2.2 ms each under load), and the scope waits for them.
+        const PARTS: usize = 4;
+        let page = concorde_cpu::page_size();
+        let per = bytes.div_ceil(PARTS).next_multiple_of(page);
+        for part in 0..PARTS {
+            let (lo, hi) = ((part * per).min(bytes), ((part + 1) * per).min(bytes));
+            s.spawn(move || {
+                // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte may
+                // stand there.
+                for off in (lo..hi).step_by(page) {
+                    unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
+                }
+            });
+        }
         par_blocks(&picked, threads, TAKE_BLOCK, |pk| {
             let &(d, fnode, leaf) = pk;
             match pre.and_then(|p| p.take(fnode, leaf, d)) {
@@ -579,8 +587,27 @@ pub fn prepare_defs(
 /// workers take small blocks as they go instead of one contiguous share each.
 const BLOCK: usize = 64;
 
-/// `f` over `items` on up to `threads` scoped threads, results in order.
+/// Runs `work` on up to `threads` threads of the process's pool (`concorde_cpu::shared_pool`, the calling thread
+/// included), each taking its part from a shared queue; workers that start after the calling thread's part is done
+/// skip it (`Pool::run_claimed`). These helpers spawned scoped threads before: 15-30 us each to start, 0.3-0.5 ms for
+/// 16 on the critical path of every call (the tables' anonymous consts, the body preparation's pick, take, move and
+/// records), and the scope's end waited for the last of them.
+fn on_pool(threads: usize, work: &(dyn Fn() + Sync)) {
+    concorde_cpu::shared_pool().run_claimed(&|id| {
+        if id < threads {
+            work()
+        }
+    });
+}
+
+/// `f` over `items` on up to `threads` threads, results in order.
 pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_blocks(items, threads, BLOCK, f).into_iter().flatten().collect()
+}
+
+/// `par_map` on scoped threads of its own: for long jobs beside other users of the process's pool (the bodies
+/// flattened ahead, beside the front's last stages), which a job on the pool would make wait.
+pub fn par_map_threads<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = threads.max(1).min(items.len().div_ceil(BLOCK).max(1));
     if threads == 1 {
         return items.iter().map(f).collect();
@@ -611,31 +638,22 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> 
     parts.into_iter().flat_map(|p| p.1).collect()
 }
 
-/// `f` over `items` (mutably) on up to `threads` scoped threads, in blocks taken as workers go; results in order.
+/// `f` over `items` (mutably) on up to `threads` threads, in blocks taken as workers go; results in order.
 pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
-    let threads = threads.max(1).min(items.len().div_ceil(BLOCK).max(1));
+    let n_blocks = items.len().div_ceil(BLOCK);
+    let threads = threads.max(1).min(n_blocks.max(1));
     if threads == 1 {
         return items.iter_mut().map(f).collect();
     }
     let blocks = std::sync::Mutex::new(items.chunks_mut(BLOCK).enumerate());
-    let (f, blocks) = (&f, &blocks);
-    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(move || {
-                    let mut done = vec![];
-                    loop {
-                        let Some((b, c)) = blocks.lock().unwrap().next() else { break };
-                        done.push((b, c.iter_mut().map(f).collect::<Vec<R>>()));
-                    }
-                    done
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    let slots: Vec<std::sync::Mutex<Vec<R>>> = (0..n_blocks).map(|_| Default::default()).collect();
+    on_pool(threads, &|| {
+        loop {
+            let Some((b, c)) = blocks.lock().unwrap().next() else { break };
+            *slots[b].lock().unwrap() = c.iter_mut().map(&f).collect();
+        }
     });
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
+    slots.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
 }
 
 /// Picks per unit of work of the take (`prepare_flat`): a take is a lookup and a move, so blocks are larger than
@@ -665,8 +683,8 @@ impl<T> SendPtr<T> {
     }
 }
 
-/// `f` over `items` on up to `threads` scoped threads, in blocks of `block` taken as workers go; the results of each
-/// block in order, block by block.
+/// `f` over `items` on up to `threads` threads, in blocks of `block` taken as workers go; the results of each block
+/// in order, block by block.
 fn par_blocks<T: Sync, R: Send>(items: &[T], threads: usize, block: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Vec<R>> {
     let n_blocks = items.len().div_ceil(block);
     let threads = threads.max(1).min(n_blocks.max(1));
@@ -675,39 +693,27 @@ fn par_blocks<T: Sync, R: Send>(items: &[T], threads: usize, block: usize, f: im
         return (0..n_blocks).map(run).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let (run, next) = (&run, &next);
-    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(move || {
-                    let mut done = vec![];
-                    loop {
-                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if b >= n_blocks {
-                            break;
-                        }
-                        done.push((b, run(b)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    let slots: Vec<std::sync::Mutex<Vec<R>>> = (0..n_blocks).map(|_| Default::default()).collect();
+    on_pool(threads, &|| {
+        loop {
+            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b >= n_blocks {
+                break;
+            }
+            *slots[b].lock().unwrap() = run(b);
+        }
     });
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().map(|p| p.1).collect()
+    slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
 }
 
 /// Moves the bodies of `flat` whose `dst` is not `NONE` to that index of `out`, which is empty with room for `n`
-/// (the `dst` indices are `0..n`, each once), on up to `threads` scoped threads; `out` holds `n` bodies after.
+/// (the `dst` indices are `0..n`, each once), on up to `threads` threads; `out` holds `n` bodies after.
 fn move_kept(mut flat: Vec<Vec<Option<Body>>>, dst: &[Vec<u32>], out: &mut Vec<Body>, n: usize, threads: usize) {
     assert!(out.is_empty() && out.capacity() >= n);
     let base = SendPtr(out.as_mut_ptr());
     let n_blocks = flat.len();
     let blocks = std::sync::Mutex::new(flat.iter_mut().zip(dst));
-    let blocks = &blocks;
-    // Copies of one closure (it holds a pointer and a reference) run on every thread.
-    let work = move || {
+    let work = || {
         loop {
             let Some((blk, to)) = blocks.lock().unwrap().next() else { break };
             for (b, &at) in blk.iter_mut().zip(to) {
@@ -719,12 +725,11 @@ fn move_kept(mut flat: Vec<Vec<Option<Body>>>, dst: &[Vec<u32>], out: &mut Vec<B
             }
         }
     };
-    std::thread::scope(|s| {
-        for _ in 1..threads.max(1).min(n_blocks) {
-            s.spawn(work);
-        }
+    if threads.max(1).min(n_blocks) > 1 {
+        on_pool(threads, &work);
+    } else {
         work();
-    });
+    }
     // SAFETY: all `n` slots were written above (a panic in a worker propagates before this point).
     unsafe { out.set_len(n) };
 }

@@ -225,7 +225,11 @@ fn bad_ids_fail_cleanly() {
         ),
     ];
     for (name, brk) in cases {
-        let mut m = random_module(&ctx, 7, &p).unwrap();
+        // A module that has the ops the case breaks (a call, a branch).
+        let mut m = (7..64u64)
+            .map(|seed| random_module(&ctx, seed, &p).unwrap())
+            .find(|m| [OP_CALL, OP_BR].iter().all(|&c| m.ops().iter().any(|o| o.code == c)))
+            .unwrap();
         brk(&mut m);
         assert!(both(&ctx, &be, &cpu, &m, &format!("bad_{name}")).is_none(), "bad_{name} should fail on both paths");
         // The stripping twin fails too, or leaves the bad op out with its function (a landing pad of dead code).

@@ -83,6 +83,10 @@ non-negotiable.
   minutes). Use `/bin/ls` (or `find`) in commands.
 - **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
   wipes `/private/tmp`).
+- **Disk:** the disk filled up on 2026-12-13 (agents' scratch folders had reached ~180 GB; a gate run's binaries are
+  1-2 GB, a full extra release build several GB). Reuse one gates directory (`gates.sh` now deletes the binaries of a
+  passing run), delete probe and baseline builds when you have your numbers, and check `df -h /System/Volumes/Data`
+  before making another full build. Never delete what another agent's process is using.
 - **The user runs no commands.** Don't ask them to.
 
 ## Quality bar
@@ -95,8 +99,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-12, after complete2: M1 30/30, M2 18/18, M3 9/9, M4 53/53, M5 13/13 (SIMD, f16, f128, i128), M6 21/21 (unwinding), M7 62/62 (drop order), M8 21/21 (coroutines, async), hello identical,
-  flat 0 different, oracle 10724 / 99.44% / semantic 139, digest d222a740da033112):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after crates and harness: M1 30/30, M2 18/18, M3 9/9, M4 69/69, M5 15/15 (SIMD, f16, f128, i128), M6 22/22 (unwinding), M7 63/63 (drop order), M8 21/21 (coroutines, async), M10 11/11 (several crates), M11 11/11 (test programs, `--test`), hello identical,
+  flat 0 different, oracle 10724 / 99.44% / semantic 138, digest d222a740da033112):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,

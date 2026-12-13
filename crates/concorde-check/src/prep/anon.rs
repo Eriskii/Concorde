@@ -59,7 +59,8 @@ struct Rw<'a, 'b> {
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
-/// through `array_impl_default!`'s invisible groups, `{ 4 * 3 }`), from its tokens.
+/// through `array_impl_default!`'s invisible groups, `{ 4 * 3 }`) and of the sizes and alignments of primitive types
+/// (`{ size_of::<u16>() }`, `mem::align_of::<u64>()`), from its tokens.
 fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
@@ -70,8 +71,57 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
         toks = toks[1..toks.len() - 1].to_vec();
     }
-    let v = concorde_ty::const_expr::eval(&toks)?;
+    let v = concorde_ty::const_expr::eval(&fold_prim_layout(&toks))?;
     u64::try_from(v).ok()
+}
+
+/// Size and alignment of a primitive type on this target (aarch64-apple-darwin; `u128` is 16-aligned).
+fn prim_layout(name: &str) -> Option<(u64, u64)> {
+    let s = match name {
+        "u8" | "i8" | "bool" => 1,
+        "u16" | "i16" | "f16" => 2,
+        "u32" | "i32" | "f32" | "char" => 4,
+        "u64" | "i64" | "f64" | "usize" | "isize" => 8,
+        "u128" | "i128" | "f128" => 16,
+        _ => return None,
+    };
+    Some((s, s))
+}
+
+/// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (also as `mem::`, `core::mem::`,
+/// `std::mem::`, with a leading `::`, and `T` in a group) replaced by its value: zerovec's
+/// `impl RawBytesULE<{ size_of::<$unsigned>() }>`, a header that has no body to evaluate an anonymous const in.
+fn fold_prim_layout(toks: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let f = toks[i].as_str();
+        if matches!(f, "size_of" | "align_of") {
+            let rest: Vec<&str> = toks[i + 1..].iter().take(9).map(|s| s.as_str()).collect();
+            let (ty, len) = match rest.as_slice() {
+                [":", ":", "<", t, ">", "(", ")", ..] => (*t, 7),
+                [":", ":", "<", "(", t, ")", ">", "(", ")", ..] => (*t, 9),
+                _ => ("", 0),
+            };
+            if let Some((size, align)) = prim_layout(ty) {
+                // The path before the name: `mem::`, `core::mem::`, `::std::mem::`.
+                while out.len() >= 2 && out[out.len() - 1] == ":" && out[out.len() - 2] == ":" {
+                    out.truncate(out.len() - 2);
+                    if out.last().is_some_and(|s| matches!(s.as_str(), "mem" | "core" | "std")) {
+                        out.pop();
+                    } else {
+                        break;
+                    }
+                }
+                out.push((if f == "size_of" { size } else { align }).to_string());
+                i += 1 + len;
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// The value of the const item `it` when its initializer is an integer expression of literals (`pub const OUT_LEN: usize
@@ -131,7 +181,8 @@ impl Rw<'_, '_> {
             return None;
         }
         match self.d.kind(n) {
-            k::ARRAY_LEN | k::CONST_ARG if self.d.kind(n) == k::ARRAY_LEN && literal_len(self.d, n).is_some() => {
+            // A const argument's value is a `usize` one, as the header lowering writes a literal argument.
+            k::ARRAY_LEN | k::CONST_ARG if literal_len(self.d, n).is_some() => {
                 Some(usize_value(tcx, literal_len(self.d, n).unwrap_or(0)))
             }
             // A const item as an impl header's array length (blake3's `impl From<Hash> for [u8; OUT_LEN]`): its value

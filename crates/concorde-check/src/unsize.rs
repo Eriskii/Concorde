@@ -144,11 +144,14 @@ impl Chk<'_> {
             return;
         }
         // A binding of the object that still holds a variable (`Box<dyn Iterator<Item = _>>`) is decided by the
-        // source's projection (rustc's `Unsize` selection registers `<Src as Trait>::Item == _`). The item may belong
-        // to a supertrait without parameters of its own (`dyn DoubleEndedIterator<Item = _>`).
+        // source's projection (rustc's `Unsize` selection registers `<Src as Trait>::Item == _`), and so is a source
+        // that still holds one (`Box::new(vec![1, 2].into_iter())` as `Box<dyn DoubleEndedIterator<Item = isize>>`
+        // makes the literals `isize`). The item may belong to a supertrait without parameters of its own
+        // (`dyn DoubleEndedIterator<Item = _>`).
+        let from_open = self.has_vars(from);
         for i in parts.binds.clone().step_by(2) {
             let (item, term) = (l[i], l[i + 1]);
-            if !self.has_vars(term) {
+            if !from_open && !self.has_vars(term) {
                 continue;
             }
             let owner = self.w.parent(item);

@@ -267,6 +267,12 @@ impl Fx<'_, '_, '_> {
         match self.nk(p) {
             k::E_ASSIGN | k::E_ASSIGN_OP => self.kids(p)[0] == n,
             k::E_REF => self.fl(p) & k::F_REF_MUT != 0,
+            // A scrutinee or initializer that a `ref mut` binding borrows (`match *b { ref mut n => .. }`, `let (ref mut
+            // z, ref a) = *y;`).
+            k::E_MATCH if self.kids(p)[0] == n => self.kids(p)[1..]
+                .iter()
+                .any(|&arm| self.kids(arm).first().is_some_and(|&pat| self.pat_has_ref_mut(pat))),
+            k::STMT_LET | k::E_LET if self.kids(p)[0] != n => self.pat_has_ref_mut(self.kids(p)[0]),
             k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_PAREN => self.kids(p)[0] == n && self.is_mut_context(p),
             _ => self
                 .tb
@@ -274,6 +280,16 @@ impl Fx<'_, '_, '_> {
                 .get(&n)
                 .is_some_and(|a| a.iter().any(|x| matches!(x, concorde_check::cx::Adj::Borrow { mutable: true }))),
         }
+    }
+
+    /// Whether the pattern `pat` has a `ref mut` binding.
+    fn pat_has_ref_mut(&self, pat: u32) -> bool {
+        let b = &self.tb.body;
+        (pat..b.end(pat)).any(|c| {
+            matches!(b.kind[c as usize], k::PAT_IDENT | k::PAT_FIELD)
+                && b.fl(c) & k::F_PAT_REF != 0
+                && b.fl(c) & k::F_PAT_MUT != 0
+        })
     }
 
     pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {

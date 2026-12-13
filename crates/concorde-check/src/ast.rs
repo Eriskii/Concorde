@@ -97,6 +97,18 @@ impl Body {
     pub fn nth_child(&self, n: u32, i: usize) -> Option<u32> {
         self.children(n).nth(i)
     }
+    /// The position among `fields` (a struct's or variant's field defs, in order) of the field that the field init or
+    /// pattern field `n` names: by number for a numeric name (`S { 1: x, 0: y }`, `S { 0: a, .. }`; flattening sets
+    /// `litval` to the number plus one), else by name (`name_of` gives a field def's name symbol).
+    pub fn field_pos(&self, n: u32, fields: &[u32], name_of: impl Fn(u32) -> u32) -> Option<usize> {
+        match self.litval[n as usize] {
+            0 => {
+                let name = self.payload[n as usize];
+                fields.iter().position(|&f| name_of(f) == name)
+            }
+            v => Some(v as usize - 1).filter(|&i| i < fields.len()),
+        }
+    }
     pub fn first_of(&self, n: u32, kind: u16) -> Option<u32> {
         self.children(n).find(|&c| self.kind[c as usize] == kind)
     }

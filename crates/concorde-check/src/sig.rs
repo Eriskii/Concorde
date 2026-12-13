@@ -108,6 +108,11 @@ impl Chk<'_> {
 
     /// Queues `alias == term`, normalizing the projections inside the alias' own arguments first.
     pub fn push_proj(&mut self, bi: usize, alias: u32, term: u32) {
+        // An associated const binding (`T: C<CONST = 2>`, `min_generic_const_args`) is no type projection: nothing
+        // to normalize (its list read as an alias's panicked the solver).
+        if alias & concorde_ty::consts::CONST_TAG != 0 || self.kind(alias) != tk::ALIAS_PROJ {
+            return;
+        }
         let e = self.ent(alias);
         let args: Vec<u32> = self.list(e[2]);
         let args: Vec<u32> = args.into_iter().map(|a| self.norm_aliases(bi, a)).collect();

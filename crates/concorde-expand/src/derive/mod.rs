@@ -17,6 +17,8 @@ use crate::tok::*;
 /// One field of a struct or variant.
 pub struct FieldInfo {
     pub name: Option<String>,
+    /// The field's type as written (its last child's tokens).
+    pub ty: String,
 }
 
 pub struct VariantInfo {
@@ -43,6 +45,8 @@ pub struct ItemInfo {
     pub projections: Vec<String>,
     /// A struct is a single variant with the struct's name.
     pub variants: Vec<VariantInfo>,
+    /// `#[repr(packed)]` (or `packed(N)`): derives read the fields by copying them out, never through references.
+    pub packed: bool,
 }
 
 fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
@@ -136,7 +140,15 @@ fn fields_of(ex: &Expander, f: usize) -> Vec<FieldInfo> {
     let a = &ex.arena;
     a.children(f)
         .filter(|&c| a.kind(c) == k::FIELD && !ex.is_dead(c))
-        .map(|c| FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])) })
+        .map(|c| {
+            let ty = a
+                .children(c)
+                .filter(|&x| a.kind(x) != k::ATTR)
+                .last()
+                .map(|t| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[t] as usize, a.tok_hi[t] as usize))
+                .unwrap_or_default();
+            FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])), ty }
+        })
         .collect()
 }
 
@@ -153,9 +165,14 @@ pub fn item_info(ex: &Expander, item: usize) -> ItemInfo {
         where_preds: vec![],
         projections: vec![],
         variants: vec![],
+        packed: false,
     };
     for c in a.children(item) {
         match a.kind(c) {
+            k::ATTR if !ex.is_dead(c) && ex.sym_text(a.payload[c]) == "repr" => {
+                let text = tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[c] as usize, a.tok_hi[c] as usize);
+                info.packed |= text.contains("packed");
+            }
             k::GENERICS => ty_params_text(ex, c, &mut info),
             k::WHERE => {
                 for p in a.children(c) {

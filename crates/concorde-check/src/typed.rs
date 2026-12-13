@@ -3,7 +3,7 @@
 //! modes and closure captures. `result.rs` prints the same facts as text for the oracle comparison.
 
 use crate::ast::Body;
-use crate::capture_place::{MUT, PK, Place, UNIQUE, VALUE};
+use crate::capture_place::{MUT, PK, UNIQUE, VALUE};
 use crate::cx::{Adj, Chk};
 use crate::errors::{TypeErr, ek};
 use crate::exec::Verdict;
@@ -466,6 +466,3 @@ impl Chk<'_> {
         (out, verdicts)
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Place, _: &Adj) {}

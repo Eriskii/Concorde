@@ -143,7 +143,6 @@ impl<'w> Chk<'w> {
                 unsupported_node: UNSET,
                 scope_traits,
                 bound_traits,
-                next_closure: 0,
             });
             n += b.len() as u32;
         }

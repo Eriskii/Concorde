@@ -98,9 +98,6 @@ impl Body {
     pub fn children(&self, n: u32) -> Children<'_> {
         Children { b: self, c: n + 1, end: self.end(n) }
     }
-    pub fn nth_child(&self, n: u32, i: usize) -> Option<u32> {
-        self.children(n).nth(i)
-    }
     /// The position among `fields` (a struct's or variant's field defs, in order) of the field that the field init or
     /// pattern field `n` names: by number for a numeric name (`S { 1: x, 0: y }`, `S { 0: a, .. }`; flattening sets
     /// `litval` to the number plus one), else by name (`name_of` gives a field def's name symbol).

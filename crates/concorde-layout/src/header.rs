@@ -3,9 +3,7 @@
 
 use crate::abi::*;
 use crate::header_adt::{AdtInfo, AdtTable, Field};
-use crate::repr::Repr;
 use crate::tycx::*;
-use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, err, tf, tk};
 use concorde_ty::dump::Dump;
 use concorde_ty::print::Printer;
@@ -316,15 +314,6 @@ impl TyCx for HeaderCx<'_> {
             _ => Kind::Bad("inference variable".into()),
         }
     }
-}
-
-/// Whether `def` is an ADT of the arena (for callers that look types up).
-pub fn is_adt_def(d: &Dump, def: u32) -> bool {
-    matches!(d.defs[def as usize].kind, dk::STRUCT | dk::ENUM | dk::UNION)
-}
-
-pub fn repr_of(h: &HeaderCx, def: u32) -> Option<Repr> {
-    h.table.adts.get(&def).map(|a| a.repr)
 }
 
 impl HeaderCx<'_> {

@@ -125,11 +125,6 @@ impl Chk<'_> {
         self.solve_trait_resolved_ans(bi, trait_def, &r, apply)
     }
 
-    /// `solve_trait` with `r` resolved already (`resolved`).
-    pub fn solve_trait_resolved(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Status {
-        self.solve_trait_resolved_ans(bi, trait_def, r, apply).status
-    }
-
     /// `solve_trait_ans` with `r` resolved already.
     fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
         let env = self.bi[bi].env;

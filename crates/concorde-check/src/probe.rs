@@ -609,10 +609,4 @@ impl Chk<'_> {
             self.record_adj(node, Adj::Borrow { mutable: m });
         }
     }
-
-    #[allow(dead_code)]
-    fn kind_of_def(&self, d: u32) -> u32 {
-        let _ = dk::FN;
-        self.w.kind(d)
-    }
 }

@@ -234,11 +234,6 @@ impl Infer {
         self.eq_count.iter_mut().for_each(|c| *c = 0);
     }
 
-    pub fn is_unbound(&mut self, tcx: &Tcx, t: u32) -> bool {
-        let s = self.shallow(tcx, t);
-        tcx.as_infer(s).is_some()
-    }
-
     /// Unifies and drains. Returns whether it succeeded.
     pub fn unify(&mut self, tcx: &mut Tcx, a: u32, b: u32) -> bool {
         self.push(a, b);

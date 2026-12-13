@@ -1,6 +1,6 @@
 //! `Facts` from the dump, the solver world and the resolver tables.
 
-use crate::ast::{Body, NONE, k};
+use crate::ast::{NONE, k};
 use crate::facts::Facts;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res};
@@ -607,13 +607,6 @@ pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
             .map(|x| x.cidx)
     };
     [cidx_of(b"core"), cidx_of(b"std")]
-}
-
-/// Traits in scope for the modules of `bodies`: explicit entries, glob targets, the crate prelude.
-#[allow(dead_code)]
-pub fn scope_traits(r: &Resolved, bodies: &[Body], d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
-    let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
-    ScopeIndex::new(r, d).modules(want, d, preludes)
 }
 
 /// Module container -> traits in scope there (`Facts::scope_traits`).

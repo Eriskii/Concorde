@@ -83,11 +83,6 @@ impl Limits {
     }
 }
 
-/// `Limits::DEFAULT.worst_case_ms()`.
-pub fn worst_case_ms() -> f64 {
-    Limits::DEFAULT.worst_case_ms()
-}
-
 /// The caps the twin must use to match a lane of `n` pairs on the GPU (default limits).
 pub fn lane_caps(n: usize) -> Caps {
     Limits::DEFAULT.caps(n)

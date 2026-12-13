@@ -304,8 +304,8 @@ pub(crate) fn back(
                 let _sp = trace::span("lowering's roots (beside the check)");
                 pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
                 drop(_sp);
-                // The macro host of a shared world: the copy of the expander its lowering of everything reads beside the
-                // program's front (`Handoff::split`), made while the check runs (nothing changes the expander after the
+                // The macro host of a shared world: the copy of the expander its lowering of the rest reads beside the
+                // program's front (`Handoff`), made while the check runs (nothing changes the expander after the
                 // signature consts' preparation).
                 if split_copy {
                     let _sp =

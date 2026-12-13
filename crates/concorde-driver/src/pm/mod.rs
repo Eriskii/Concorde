@@ -236,8 +236,9 @@ fn pm_overflow_checks(graph: &Graph, pms: &[usize]) -> bool {
 }
 
 /// A macro host's sources, written to a scratch directory of the build's own: the server and a root that links the
-/// proc-macro crates `pms` of `graph` (`alias(j)` each) and serves their macros; with the host's build settings
-/// (`host_cfg`, the executable in the directory). Returns the directory, the root and the settings.
+/// proc-macro crates `pms` of `graph` (`alias(j)` each) and serves their macros; with the host's build settings (the
+/// executable in the directory; `decls`: where its front sends the macro list). Returns the directory, the root and
+/// the settings.
 fn host_sources(
     cfg: &Cfg,
     graph: &Graph,
@@ -254,52 +255,26 @@ fn host_sources(
     let root = dir.join("host.rs");
     write(&root, &host_root(pms.len()))?;
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let host = host_cfg(cfg, &root, &dir.join("host"), externs.collect(), pm_overflow_checks(graph, pms), decls);
-    Ok((scratch, root, host))
-}
-
-/// The build settings of the macro host whose root is `root` (an executable at `exe`), linking the proc-macro crates
-/// `externs` (`alias(j)` each) with overflow checks `ovf` (`pm_overflow_checks`); `decls` is where its build's front
-/// sends the macro list.
-fn host_cfg(
-    cfg: &Cfg,
-    root: &Path,
-    exe: &Path,
-    externs: Vec<(String, Option<String>)>,
-    ovf: bool,
-    decls: Option<std::sync::mpsc::Sender<Vec<(u32, PmDecl)>>>,
-) -> Cfg {
-    Cfg {
+    let host = Cfg {
         file: root.to_string_lossy().into_owned(),
-        out: exe.to_string_lossy().into_owned(),
+        out: dir.join("host").to_string_lossy().into_owned(),
         timings: std::env::var_os("CONCORDE_PM_TIMINGS").is_some(),
-        dump_ir: false,
-        panic_abort: false,
         debug_assertions: true,
         ub_checks: true,
-        overflow_checks: ovf,
-        optimize: false,
+        overflow_checks: pm_overflow_checks(graph, pms),
         // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
         // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not
         // keep the macros that work from running (the number is reported).
         keep_going: true,
         edition: 2021,
-        cfgs: vec![],
-        test: None,
-        lib_dirs: vec![],
-        libs: vec![],
-        externs,
+        externs: externs.collect(),
         crate_name: Some("concorde_pm_host".into()),
-        crate_type: None,
-        out_dir: None,
-        env_set: vec![],
-        remap: vec![],
-        remap_scope: None,
-        metadata: vec![],
         threads: cfg.threads,
         pm_host: true,
         pm_decls: decls,
-    }
+        ..Default::default()
+    };
+    Ok((scratch, root, host))
 }
 
 /// Starts building the macro host of `graph`'s proc-macro crates `pms` (`used`) on a thread of its own (it is started

@@ -144,11 +144,7 @@ pub fn build(
         given: host_cfg.file.clone(),
         cfgs: host_cfg.user_cfgs(),
         overflow_checks: host_cfg.overflow_checks,
-        externs: vec![],
-        search: vec![],
-        env: vec![],
-        link: vec![],
-        metadata: vec![],
+        ..Default::default()
     };
     let w = world(graph, pms, &host_graph, root_manifest, &dir)?;
     let shared = Arc::new(Shared::new(false));
@@ -208,7 +204,7 @@ pub fn build(
                     let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None);
                     crate::codegen::join_unlinks();
                     crate::pipeline::host_report(host_cfg, &hsc, out.as_ref().err());
-                    // Handed over by now unless the back end ran whole (no split) or failed.
+                    // Handed over by now unless the back end ran whole (one shard, or the flat path) or failed.
                     match out {
                         Ok(o) => {
                             if let Some(back) = o.keep {
@@ -438,7 +434,7 @@ pub(crate) struct HostTyped {
     /// The host's lowering and its merged module as lowering left it (`codegen::Undo`), which the program's lowering
     /// starts from (`concorde_lower::prior`).
     pub lowered: Option<(Box<Prior>, ModuleBuf)>,
-    /// Or where it comes from, made beside the program's front (`back::Handoff::split`).
+    /// Or where it comes from, made beside the program's front (`back::Handoff`).
     pub pending: Option<std::sync::mpsc::Receiver<Result<crate::back::HostLowered, String>>>,
 }
 

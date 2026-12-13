@@ -223,8 +223,6 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         })
         .unwrap_or_else(|| cg.debug_assertions());
     pipeline::Cfg {
-        file: String::new(),
-        out: String::new(),
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
         // rustc's `-C panic=abort` (`-Cpanic=abort`).
@@ -233,7 +231,6 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         ub_checks,
         overflow_checks: cg.overflow_checks(),
         optimize: !matches!(cg.last("opt-level"), None | Some(Some("0"))),
-        keep_going: false,
         edition,
         cfgs,
         // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
@@ -257,8 +254,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             .collect(),
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
-        pm_host: false,
-        pm_decls: None,
+        ..Default::default()
     }
 }
 

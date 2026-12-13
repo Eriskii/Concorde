@@ -542,7 +542,8 @@ fn mask_oracle_dir(s: &str, key: &str) -> String {
     out
 }
 
-fn short(s: &str, n: usize) -> String {
+/// `s` cut to its first `n` characters (`...` marks a cut).
+pub(crate) fn short(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
     if s.chars().count() > n { format!("{t}...") } else { t }
 }

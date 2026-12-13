@@ -273,12 +273,10 @@ impl Walk<'_> {
                 given: path.to_string_lossy().into_owned(),
                 cfgs: c.user_cfgs(),
                 overflow_checks: c.overflow_checks,
-                externs: vec![],
                 search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
                 // Compiled with the program, in its environment.
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
-                link: vec![],
-                metadata: vec![],
+                ..Default::default()
             });
         }
         Err(format!(

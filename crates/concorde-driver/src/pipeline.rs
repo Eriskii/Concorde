@@ -12,6 +12,7 @@ use concorde_load::{LibCrate, UserCrate};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+#[derive(Default)]
 pub struct Cfg {
     pub file: String,
     pub out: String,

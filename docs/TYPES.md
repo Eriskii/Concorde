@@ -1724,9 +1724,8 @@ Further items of check7's (rule numbers 320-339 being used up):
     default like any other default that mentions a parameter, now also when the default has an array length or const
     argument that is a literal or a path; in the copy a path naming a const parameter is the use site's argument for
     it. `impl<const N: usize> Foo<N>` has the self type `Foo<N, [u8; N]>` (it was `Foo<N, {unsupported:
-    default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
-    [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
-    const variables.
+    default-params}>`). tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 == [0; 10]`,
+    through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`: rule 621.
 
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
@@ -1791,6 +1790,35 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     so its `&[7, 8, 9]` was a `&[i32; 3]`: the static's value had length 1 and 4-byte elements, a `&[u8]` before a `u8`
     read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
     M4 `f54_borrowed_tuple_arrays`.
+
+### Const generics (agent "constgen", 2026-12-13; rules 620-639 are constgen's)
+
+620. **A slice pattern of fixed length decides an array length still open** (`fire_pat.rs`, `PAT_SLICE`; rustc's
+    `check_array_pat_len`): without a rest pattern, `[a, b]` against `[T; ?N]` unifies the type with `[T; 2]`
+    (`let [_, _] = a.arr` with `arr: [u8; N]` of `A::new()`; `if let Some([p, q]) = s.last_chunk()`). The length was
+    left to the error const. M4 `f71_array_len_from_slice_pattern`.
+621. **A selection decides the const variables of its goal** (concorde-ty `solve_cpu/unify.rs`, `Mode::Pat`;
+    `fire.rs`, `bind_consts`, `bind_const_positions`): the solver still matches the checker's const variables like
+    errors (they are not canonicalized), but an impl's const parameter first bound to one takes a concrete const met
+    later in the header (`[u8; ?N]: PartialEq<[i32; 10]>` against `impl PartialEq<[U; N]> for [T; N]`: `N = 10`, not
+    `?N`), so the selected impl's trait ref has the value and rule 37 unifies the goal with it. When that trait ref still
+    holds type variables (`[?int; ?N] == [u8; 3]`), only its consts at the positions of the goal's const variables are
+    taken. tests/ui `const-generics/defaults/const-param-in-ty-defaults.rs` (`Foo::new().0 == [0; 10]`).
+622. **`_` as an array length, repeat count or const argument is a const variable** (`lower_ty.rs`, `len_const`;
+    `generic_arg_infer`): `let x: [u8; _] = [0; _]`, `Foo::<_>::make_arr()`; the repeat count was an anonymous const
+    whose body `_` lowering could not evaluate. M4 `f72_const_var_from_selection` (with rule 621).
+623. **A const item as a trait's const argument of an impl header** (`prep/anon.rs`, `walk_trait_args`,
+    `const_item_value`): `impl Print<L> for Printer` (`const L: usize = 4`) had the error type the header lowering
+    makes of a path it reads as a type, so the impl's default `print` had no value for `N`. The trait ref's arguments
+    are now rewritten like the self type: a const item whose initializer is an expression of literals of an integer
+    type becomes its value (the solver compares an impl's values: `impl Print<L> for Deep` and `impl Print<DEPTH> for
+    Deep` are two impls), any other `[UNEVAL, item, 0, CONST_ITEM]`; a header left without errors takes part in
+    selection again. Not done: a braced argument there (`impl Print<{ L }>`): the header arena has only its tokens, and
+    an impl has no scope for an anonymous const's body. M4 `f73_const_item_in_impl_trait_ref`.
+624. **Unsizing to a `dyn` whose const arguments are still variables registers the object's trait** (`unsize.rs`,
+    `unsize_hint`): `bar(&true)` with `fn bar<const N: u8>(arg: &dyn Traitor<N>)` gets `bool: Traitor<?N, ?N>`, whose
+    impl (`impl Traitor<2> for bool`) decides `N` (rule 37); only type variables counted before, so `N` fell back to
+    the error const and the vtable's `owo` had none. M4 `f74_dyn_const_args_from_impl`.
 
 ## T5: const eval
 

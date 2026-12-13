@@ -332,6 +332,10 @@ impl<'w> Chk<'w> {
     pub fn resolve(&mut self, t: u32) -> u32 {
         self.inf.resolve(&mut self.s.tcx, t)
     }
+    /// Whether the const `c` (an array's length slot or a tagged const) is a const variable still unbound.
+    pub fn const_is_var(&self, c: u32) -> bool {
+        self.inf.const_unbound(&self.s.tcx, c)
+    }
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
         self.s.tcx.mk(kind, a, b)
     }

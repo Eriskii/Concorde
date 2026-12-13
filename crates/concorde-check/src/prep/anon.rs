@@ -72,6 +72,42 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     u64::try_from(v).ok()
 }
 
+/// The value of const item `it` of an integer type whose initializer is an expression of literals (`4`, `1 << 3`),
+/// as the bits of its type (`!0` of a `u64` is `u64::MAX`); `None` for a negative value of a signed type and anything
+/// else.
+fn const_item_value(d: &Dump<'_>, w: &World, tcx: &Tcx, it: u32) -> Option<u64> {
+    let t = w.ty_of[it as usize];
+    if t == 0 || t as usize >= tcx.ents.len() {
+        return None;
+    }
+    let [kind, width, ..] = tcx.ent(t);
+    // Widths 0-5: 8, 16, 32, 64, 128 bits and the pointer's.
+    let bits = match (kind, width) {
+        (tk::INT | tk::UINT, 0..=3) => 8u32 << width,
+        (tk::INT | tk::UINT, 5) => 64,
+        _ => return None,
+    };
+    let node = w.defs[it as usize].node;
+    if node == u32::MAX {
+        return None;
+    }
+    let init = d.children(node).into_iter().find(|&c| d.kind(c) == k::CONST_INIT)?;
+    let p = &d.c.parsed;
+    let (t0, t1) = (p.ast.tok_lo.as_slice()[init as usize] as usize, p.ast.tok_hi.as_slice()[init as usize] as usize);
+    if t1 <= t0 || t1 - t0 > 64 {
+        return None;
+    }
+    let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+    let v = concorde_ty::const_expr::eval(&toks)?;
+    let mask = if bits == 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 };
+    match kind {
+        tk::UINT if v >= 0 && v <= mask => Some(v as u64),
+        tk::UINT if v < 0 && v >= -(mask + 1) => Some((v & mask) as u64),
+        tk::INT if v >= 0 && v <= mask >> 1 => Some(v as u64),
+        _ => None,
+    }
+}
+
 impl Rw<'_, '_> {
     /// The const item a bare path node names, if any.
     fn const_item(&self, n: u32) -> Option<u32> {
@@ -81,8 +117,20 @@ impl Rw<'_, '_> {
 
     /// The replacement of the kid `c` (a const, or an error type in a const's place) written by node `n`.
     fn leaf(&mut self, tcx: &mut Tcx, c: u32, n: u32) -> Option<u32> {
+        // In an impl's header the value itself where its tokens give it (`const L: usize = 4`): selection compares
+        // the impls' const arguments (`impl Print<L> for Deep` and `impl Print<DEPTH> for Deep` are two impls), and
+        // matches an unevaluated one with anything.
         let item = |s: &Self, tcx: &mut Tcx| {
-            s.const_item(n).map(|it| CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]))
+            let it = s.const_item(n)?;
+            if s.values_only
+                && let Some(v) = const_item_value(s.d, s.w, tcx, it)
+            {
+                return Some(
+                    CONST_TAG
+                        | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32]),
+                );
+            }
+            Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]))
         };
         if c & CONST_TAG == 0 {
             return (tcx.kind(c) == tk::ERROR && self.d.kind(n) == k::TY_PATH).then(|| item(self, tcx)).flatten();
@@ -98,12 +146,14 @@ impl Rw<'_, '_> {
                         | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32]),
                 )
             }
+            // (A const item needs no body of its own: also in an impl's header. A braced one there, `{ L }`, is not
+            // done: the header arena has only its tokens, and an impl has no scope for an anonymous const's body.)
+            k::TY_PATH => item(self, tcx),
             _ if self.values_only => None,
             k::ARRAY_LEN | k::CONST_ARG => {
                 self.sites.push((self.def, n));
                 Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, self.args, 3 | n << 2]))
             }
-            k::TY_PATH => item(self, tcx),
             _ => None,
         }
     }
@@ -150,6 +200,37 @@ impl Rw<'_, '_> {
     }
 }
 
+impl Rw<'_, '_> {
+    /// A trait ref's arguments after `Self` rewritten in step with the trait path `n`'s last segment (the arguments
+    /// written there, lifetimes and bindings skipped; defaults left out are not walked).
+    fn walk_trait_args(&mut self, tcx: &mut Tcx, args: &[u32], n: u32) -> Vec<u32> {
+        let d = self.d;
+        let seg = d.children(n).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG);
+        let syn: Vec<u32> = seg
+            .map(|s| d.children(s))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING))
+            .collect();
+        let mut new = args.to_vec();
+        for (i, &c) in args.iter().enumerate().skip(1) {
+            let Some(&m) = syn.get(i - 1) else { break };
+            new[i] = match self.leaf(tcx, c, m) {
+                Some(x) => x,
+                None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
+                None => c,
+            };
+        }
+        new
+    }
+}
+
+/// The trait path of an impl's syntax (its type child before the self type), if it implements a trait.
+fn impl_trait_path(d: &Dump<'_>, node: u32) -> Option<u32> {
+    let tys: Vec<u32> = d.children(node).into_iter().filter(|&c| is_type(d.kind(c))).collect();
+    (tys.len() >= 2).then(|| tys[tys.len() - 2])
+}
+
 /// The components of a def's type and their syntax: `(type, type node)`.
 fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32, Option<u32>)> {
     let kids = d.children(node);
@@ -186,6 +267,20 @@ pub fn anon_consts(
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
+    // The impl records of each impl def with a trait ref whose arguments after `Self` have a candidate.
+    let mut tref_recs: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (ri, r) in w.impls.iter().enumerate() {
+        if r.tref != 0
+            && r.tref != u32::MAX
+            && tcx
+                .list(r.tref)
+                .iter()
+                .skip(1)
+                .any(|&a| if a & CONST_TAG != 0 { is_expr(tcx, a) } else { has_candidate(tcx, a) })
+        {
+            tref_recs.entry(r.def).or_default().push(ri);
+        }
+    }
     let (wr, tr) = (&*w, &*tcx);
     let sp = concorde_cpu::trace::span("anon consts: candidates");
     let has = super::par_map(&dump.defs, threads, |def| {
@@ -193,6 +288,9 @@ pub fn anon_consts(
             return false;
         }
         let t = wr.ty_of[def.id as usize];
+        if def.kind == dk::IMPL && tref_recs.contains_key(&def.id) {
+            return true;
+        }
         if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tr.kind(t) != tk::FN_PTR) {
             return false;
         }
@@ -201,6 +299,8 @@ pub fn anon_consts(
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
+    // Impl records whose trait ref was rewritten: (record, new trait ref).
+    let mut trefs: Vec<(usize, u32)> = vec![];
     for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
@@ -233,7 +333,27 @@ pub fn anon_consts(
                 None => ct,
             });
         }
+        // An impl's trait arguments (`impl Print<L> for Printer` with `const L: usize = 4`: the const item).
+        if def.kind == dk::IMPL
+            && let Some(tp) = impl_trait_path(dump, def.node)
+        {
+            for &ri in tref_recs.get(&def.id).map(|v| &v[..]).unwrap_or_default() {
+                let l = tcx.list(rw.w.impls[ri].tref).to_vec();
+                let nl = rw.walk_trait_args(tcx, &l, tp);
+                if nl != l {
+                    trefs.push((ri, tcx.intern_list(&nl)));
+                }
+            }
+        }
         sites.append(&mut rw.sites);
+        for (ri, l) in trefs.drain(..) {
+            let rec = &mut w.impls[ri];
+            rec.tref = l;
+            let l = tcx.list(l).to_vec();
+            if l.iter().all(|&x| if x & CONST_TAG != 0 { !is_expr(tcx, x) } else { !has_candidate(tcx, x) }) {
+                rec.flags &= !concorde_ty::index::iflag::ERROR;
+            }
+        }
         // A fn pointer type's kids are its inputs and its result (`Tcx::kids`).
         let nt = if fnlike { tcx.rebuild(t, &new_parts) } else { new_parts[0] };
         if nt != t {

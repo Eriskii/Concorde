@@ -166,8 +166,12 @@ impl Chk<'_> {
             self.push_proj(bi, alias, term);
         }
         // The object's own arguments may be what is still open (`Box::new(F)` as `Box<dyn X<?T>>`, with `impl X<isize>
-        // for F`): the obligation decides them too.
-        let open_args = l[parts.args.clone()].to_vec().into_iter().any(|a| a & CONST_TAG == 0 && self.has_vars(a));
+        // for F`): the obligation decides them too, const arguments included (`&true` as `&dyn Traitor<?N>` with `impl
+        // Traitor<2> for bool` makes `N` 2).
+        let open_args = l[parts.args.clone()]
+            .to_vec()
+            .into_iter()
+            .any(|a| if a & CONST_TAG == 0 { self.has_vars(a) } else { self.const_is_var(a) });
         if !self.has_vars(from) && !open_args {
             return;
         }

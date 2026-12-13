@@ -189,6 +189,10 @@ impl Chk<'_> {
             if let Some(n) = self.lit_len(bi, e) {
                 return self.const_usize(n);
             }
+            // `[u8; _]`, `[0; _]`, `Foo::<_>` (`generic_arg_infer`): a const variable, decided like any other.
+            if matches!(b.kind[e as usize], k::E_INFER | k::TY_INFER) {
+                return self.fresh_const() & !CONST_TAG;
+            }
             if matches!(b.kind[e as usize], k::E_PATH | k::TY_PATH) && self.is_const_path(bi, e) {
                 return self.const_of_def(res::payload(b.res[e as usize]));
             }

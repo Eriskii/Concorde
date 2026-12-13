@@ -436,6 +436,18 @@ impl Chk<'_> {
                     }
                     self.set_child(bi, c, e, mode);
                 }
+                // A pattern of fixed length decides an array length still open (rustc's `check_array_pat_len`):
+                // `let [_, _] = a.arr` with `arr: [u8; ?N]` makes `N` 2 (`last_chunk::<N>()` matched by `[a, b]`).
+                let has_rest = kids.iter().any(|&c| {
+                    b.kind[c as usize] == k::PAT_REST
+                        || b.kind[c as usize] == k::PAT_IDENT
+                            && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                });
+                if !has_rest && self.kind(pt) == tk::ARRAY && self.const_is_var(self.ent(pt)[2]) {
+                    let l = self.const_usize(kids.len() as u64);
+                    let fixed = self.mk(tk::ARRAY, e, l);
+                    self.unify(pt, fixed);
+                }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_IDENT
                         && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)

@@ -99,7 +99,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   written in a path (`as_chunks::<N>()`, a const item, a literal, `{ N }` as an expression) replaces the variable.
   Array lengths that name a const item are `[UNEVAL, def, 0, 1]`; other repeat counts are anonymous consts of the body
   (`[UNEVAL, owner, 0, 2 | node << 2]`), and so is a const argument that is an expression (`enc_16lsd::<{ N - 16 }>`);
-  all are evaluated by lowering. The solver treats the checker's const variables like errors (not canonicalized). Its
+  all are evaluated by lowering. `_` there is a const variable, and a slice pattern of fixed length decides an open
+  array length (`docs/TYPES.md` rules 620, 622). The solver treats the checker's const variables like errors (not
+  canonicalized), except that an impl's const parameter they bound takes a concrete const met later in the header,
+  which the checker's `bind_consts` gives them (rule 621). Its
   own fresh variables for an impl's const parameters are const variables `[INFER, v, LOCAL, 0]` bound in the
   candidate's table (they were type variables placed in const positions before, whose ids were then read as list ids);
   in nested goals they become `[ERROR, UNBOUND_PARAM]`, and answers mentioning either bind nothing.
@@ -119,9 +122,9 @@ written as an assoc-type bound in a where-clause on a path (item bounds of trait
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting, the binder signatures of fn items' late-bound regions and of closures (`docs/TYPES.md` rules
-441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable bound only
-through a selection (`Foo::new().0 == [0; 10]` with `Foo<?N, [u8; ?N]>`: the solver does not bind the checker's const
-variables).
+441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable of a goal that only a
+nested obligation or a projection decides (the solver matches the checker's const variables like errors; a selection
+decides them through the selected header only: `docs/TYPES.md` rule 621).
 Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
 firing is sequential because the solver and interner are single-threaded (see the report for the GPU consequences).
 

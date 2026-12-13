@@ -281,9 +281,58 @@ impl Chk<'_> {
         let bad = if unbound { tf::HAS_PARAM | tf::HAS_INFER } else { tf::HAS_INFER };
         for (j, &a) in goal.iter().enumerate() {
             let Some(&c) = tref.get(j) else { continue };
-            if self.open_const(a) && self.s.tcx.arg_flags(c) & bad == 0 {
-                self.unify(a, c);
+            if !self.open_const(a) {
+                continue;
             }
+            if self.s.tcx.arg_flags(c) & bad == 0 {
+                self.unify(a, c);
+            } else {
+                // The candidate's side still holds type variables (`[?int; ?N]: PartialEq<[u8; 3]>` selects the
+                // impl with `[?int; 3]`): only its consts at the positions of the goal's const variables are taken.
+                self.bind_const_positions(a, c, bad);
+            }
+        }
+    }
+
+    /// Unifies each const variable of `a` with the const at the same position of `c` when that one is free of
+    /// `bad` flags (types are walked in step, as far as their shapes agree; bounded: at most 1024 nodes).
+    fn bind_const_positions(&mut self, a: u32, c: u32, bad: u32) {
+        let (mut stack, mut ka, mut kc, mut n) = (vec![(a, c)], Vec::new(), Vec::new(), 0);
+        let mut found = vec![];
+        while let Some((x, y)) = stack.pop() {
+            n += 1;
+            if n > 1024 {
+                return;
+            }
+            let tcx = &self.s.tcx;
+            if x & CONST_TAG != 0 || y & CONST_TAG != 0 {
+                let open = x & CONST_TAG != 0 && tcx.list(x & !CONST_TAG).first() == Some(&ck::INFER);
+                if open
+                    && y & CONST_TAG != 0
+                    && tcx.list(y & !CONST_TAG).first().is_some_and(|&k| k != ck::INFER && k != ck::ERROR)
+                    && tcx.arg_flags(y) & bad == 0
+                {
+                    found.push((x, y));
+                }
+                continue;
+            }
+            if x == UNSET || y == UNSET || x == 0 || y == 0 || tcx.arg_flags(x) & tf::HAS_INFER == 0 {
+                continue;
+            }
+            let (ex, ey) = (tcx.ent(x), tcx.ent(y));
+            if ex[0] != ey[0] || ex[0] == tk::INFER {
+                continue;
+            }
+            ka.clear();
+            kc.clear();
+            tcx.kids(x, &mut ka);
+            tcx.kids(y, &mut kc);
+            if ka.len() == kc.len() {
+                stack.extend(ka.iter().copied().zip(kc.iter().copied()));
+            }
+        }
+        for (x, y) in found {
+            self.unify(x, y);
         }
     }
 

@@ -222,19 +222,12 @@ most what fits beside their cap (2^16 per buffer: 43.1 ms).
 
 `CONCORDE_RESOLVE_FUEL_STATS=1` prints what every command buffer took of its pool and its worst case.
 
-Measured with no GPU work (`twin::steps` over the CPU version's tables, `CpuResult::to_resolved`;
-`cargo run --release -p concorde-front --example resolve_fuel -- [file.rs]`, 0.8 s, 0.95 GB): the most steps one thread
-takes on the std graph with every body, and on the 6,000-term chain of `deep_nesting.rs` where larger, against its
-tight cap: classify 23 / 6,006 (2^7), def parents 49 / 6,023 (2^8), header paths 394 / 6,008 (2^11), import round 1,042
-(2^12, an import's resolution on the final tables), body count 4,466 / 12,030 (2^14), body paths 31,896 / 33,673 (2^16,
-2.1x), header pass count 363 / 12,020 (2^11), header pass paths 8,823 / 12,253 (2^15), the others 12 to 127 (caps 4x to
-73x). Select has no steps in the front (no dead nodes: it is not counted then); the queries' cap (2^14) is provisional.
-What the threads take of their pools on the std graph (prepaid in doubling runs): classify 0.34M, def scatter 0.84M,
-def parents 5.1M, def modules 0.86M, entries 0.004M, `res_imp_emit` 0.57M, a round with every import pending 0.78M,
-header paths 19.1M, body count 2.06M, body paths 14.6M and the merge 0.83M for 1.46M body nodes and 388k records,
-header pass 0.16M and 3.19M: `consts::pool` holds them, and the shares are 4x these, scaled. The body walk pops locals
-whose scope ended before it scans them (no record changes: the twin's records and status words of every body and
-header pass hash the same); without that the longest std body took 72,780 steps, 48,284 of them in locals scans.
+The numbers behind the caps and pools (the most steps one thread took and what the threads took of their pools, on
+the std graph with every body and on the 6,000-term chain of `deep_nesting.rs`) are in the docs of `consts::cap` and
+`consts::pool`; `cargo run --release -p concorde-front --example resolve_fuel -- [file.rs]` measures them with no GPU
+work (`twin::steps` over the CPU version's tables, `CpuResult::to_resolved`). The body walk pops locals whose scope
+ended before it scans them (the same records); without that the longest std body took 72,780 steps, 48,284 of them in
+locals scans.
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol

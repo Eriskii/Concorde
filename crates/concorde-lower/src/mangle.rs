@@ -307,7 +307,7 @@ impl<'a> SymCx<'_, 'a> {
     /// The entry of type `t` (`[kind, a, b, flags]`; kind 0 for what is not a type of this interner, such as the
     /// layout's pattern types).
     fn ent(&self, t: u32) -> [u32; 4] {
-        if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx.ents.len() { [0; 4] } else { self.tcx.ent(t) }
+        if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx.n_ents() { [0; 4] } else { self.tcx.ent(t) }
     }
 
     /// The name of `def` (its last path segment).

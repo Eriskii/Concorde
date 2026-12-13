@@ -59,10 +59,10 @@ impl Cx<'_> {
             let mut cargs = dargs.clone();
             cargs[0] = t;
             for &meth in self.w.trait_fns.get(&tr).cloned().unwrap_or_default().iter() {
-                let Instance::Virtual { slot, .. } = self.lc.tcx.solver.resolve_instance(meth, &dargs, 0) else {
+                let Instance::Virtual { slot, .. } = self.resolve_instance(meth, &dargs) else {
                     continue;
                 };
-                let key = match self.lc.tcx.solver.resolve_instance(meth, &cargs, 0) {
+                let key = match self.resolve_instance(meth, &cargs) {
                     // A method that tracks where its trait declaration does not: the call through the vtable passes
                     // no location, so the slot is the shim that passes the definition's.
                     Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {

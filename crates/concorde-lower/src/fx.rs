@@ -404,10 +404,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
     /// Lowers instance `key` into function `fid` (`with_far_retry`). A function (no coroutine body) whose frame objects
     /// pass `colour::COLOUR_MIN` is lowered again for colouring (`colour.rs`), and a third time as before if that fails.
-    pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+    pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
         let far0 = std::mem::take(&mut cx.far_peak);
-        let r = Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid));
+        let r = Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid));
         let far = std::mem::replace(&mut cx.far_peak, far0);
         let colour = r.is_ok()
             && !cx.ceval.mode
@@ -420,14 +420,14 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         (m.n_ops, m.n_blocks, m.bound_words) = saved;
         cx.colour_retry = true;
         let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+            Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid))
         }));
         cx.colour_retry = false;
         match rc {
             Ok(Ok(())) => Ok(()),
             _ => {
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
-                Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+                Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid))
             }
         }
     }
@@ -445,9 +445,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         match r {
             Ok(r) => r,
             Err(p) => {
-                let msg =
-                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-                if !msg.as_deref().is_some_and(|s| s.contains("out of direct reach")) || cx.small_reserve > 0 {
+                let out_of_reach = p
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| p.downcast_ref::<&str>().copied())
+                    .is_some_and(|s| s.contains("out of direct reach"));
+                if !out_of_reach || cx.small_reserve > 0 {
                     std::panic::resume_unwind(p);
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
@@ -461,25 +464,24 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        // The generic arguments go into the message (the stub names the def only).
-        let args = if key.kind == kind::ANON_CONST { vec![] } else { key.args.clone() };
+    fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
         Self::lower_key_kind(cx, m, key, fid).map_err(|e| {
-            if args.is_empty() {
+            // The generic arguments go into the message (the stub names the def only).
+            if key.kind == kind::ANON_CONST || key.args.is_empty() {
                 return e;
             }
-            let a: Vec<String> = args.iter().map(|&x| cx.show(x)).collect();
+            let a: Vec<String> = key.args.iter().map(|&x| cx.show(x)).collect();
             format!("{e} (instance <{}>)", a.join(", "))
         })
     }
 
-    fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+    fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
         // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
         let ovf = std::mem::replace(&mut cx.ovf, true);
-        cx.ovf = cx.overflow_checks(&key);
-        let ctx = cx.inherit_ctx(&key);
+        cx.ovf = cx.overflow_checks(key);
+        let ctx = cx.inherit_ctx(key);
         let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
-        let r = Self::lower_key_dispatch(cx, m, key, fid);
+        let r = Self::lower_key_dispatch(cx, m, key.clone(), fid);
         cx.ovf = ovf;
         cx.inh_ctx = inh;
         r

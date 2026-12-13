@@ -138,7 +138,7 @@ impl<'w> Chk<'w> {
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
         let inf = Infer::new(nn);
-        let ents0 = s.tcx.ents.len() as u32;
+        let ents0 = s.tcx.n_ents() as u32;
         let coerce_adts = Chk::coerce_unsized_adts(w, &s.tcx);
         Chk {
             f,

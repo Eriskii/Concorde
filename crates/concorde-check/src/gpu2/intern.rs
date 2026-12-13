@@ -492,9 +492,9 @@ pub fn number(req: &Requests, base: &Base, canon: &[u32], status: u32) -> Out {
 /// The `Out` of `replay` into one copy of the base: ids per request, and what the interner gained.
 pub fn replay_out(req: &Requests, base_tcx: &Tcx) -> Out {
     let mut tcx = base_tcx.clone();
-    let (n0, p0) = (tcx.ents.len(), tcx.pool.len());
+    let (n0, p0) = (tcx.n_ents(), tcx.pool_len());
     let mut ids = vec![0u32; req.n()];
     replay(req, &mut tcx, 0..req.n(), &mut ids);
-    let new_ents = tcx.ents[n0..].iter().map(|e| [e[0], e[1], e[2]]).collect();
-    Out { ids, new_ents, new_pool: tcx.pool[p0..].to_vec(), status: 0 }
+    let new_ents = tcx.ents_from(n0).into_iter().map(|e| [e[0], e[1], e[2]]).collect();
+    Out { ids, new_ents, new_pool: tcx.pool_from(p0), status: 0 }
 }

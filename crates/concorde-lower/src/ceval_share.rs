@@ -35,7 +35,7 @@ pub enum Shared {
 }
 
 /// Whether the generic arguments `args` are all of the prefix `p`.
-fn old_args(p: Prefix, args: &[u32]) -> bool {
+pub(crate) fn old_args(p: Prefix, args: &[u32]) -> bool {
     args.iter().all(|&a| if a & CONST_TAG != 0 { (a & !CONST_TAG) < p.pool } else { a < p.types })
 }
 

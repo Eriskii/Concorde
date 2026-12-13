@@ -388,6 +388,47 @@ impl<'a> TyView<'a> {
     }
 }
 
+/// Read-only view of either a contiguous GPU [`TyView`] or a segmented [`crate::solve_cpu::Tcx`] (`base` + `own`).
+#[derive(Clone, Copy)]
+pub struct TcxView<'a> {
+    pub base_ents: &'a [[u32; 4]],
+    pub own_ents: &'a [[u32; 4]],
+    pub base_pool: &'a [u32],
+    pub own_pool: &'a [u32],
+    pub n_types: usize,
+}
+
+impl<'a> From<TyView<'a>> for TcxView<'a> {
+    #[inline]
+    fn from(v: TyView<'a>) -> Self {
+        TcxView { base_ents: v.ents, own_ents: &[], base_pool: v.pool, own_pool: &[], n_types: v.n_types }
+    }
+}
+
+impl<'a> TcxView<'a> {
+    #[inline]
+    pub fn ty(&self, id: u32) -> TyEntry {
+        let i = id as usize;
+        let bl = self.base_ents.len();
+        let e = if i < bl { self.base_ents[i] } else { self.own_ents[i - bl] };
+        TyEntry { kind: e[0], a: e[1], b: e[2], flags: e[3] }
+    }
+
+    #[inline]
+    pub fn list(&self, id: u32) -> &'a [u32] {
+        let i = id as usize;
+        let bl = self.base_pool.len();
+        if i <= bl {
+            let len = self.base_pool[i - 1] as usize;
+            &self.base_pool[i..i + len]
+        } else {
+            let o = i - bl;
+            let len = self.own_pool[o - 1] as usize;
+            &self.own_pool[o..o + len]
+        }
+    }
+}
+
 /// Kind-specific own flags (host-side mirror of the shader's `own_flags`), for tests.
 pub fn own_flags(kind: u32) -> u32 {
     match kind {

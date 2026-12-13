@@ -9,9 +9,10 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 
-use crate::ir::ModuleBuf;
-use crate::macho::build_image;
-use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT};
+use crate::ir::{ModuleBuf, op_bound};
+use crate::macho::build_image_with;
+use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_COPYN, OP_MEMCPY};
+use crate::strip::Funcs;
 
 mod stages;
 use stages::{Bufs, Stage, pack_image};
@@ -117,6 +118,52 @@ fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
     p.maxTotalThreadsPerThreadgroup().min(256)
 }
 
+fn set_bits(bits: &mut [u32], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    let (w0, b0) = (lo >> 5, lo & 31);
+    let (w1, b1) = ((hi - 1) >> 5, (hi - 1) & 31);
+    if w0 == w1 {
+        bits[w0] |= (u32::MAX << b0) & (u32::MAX >> (31 - b1));
+    } else {
+        bits[w0] |= u32::MAX << b0;
+        bits[w0 + 1..w1].fill(u32::MAX);
+        bits[w1] |= u32::MAX >> (31 - b1);
+    }
+}
+
+/// Builds the 1-bit-per-op `op_live` mask and tight live bounds (`live_ops`, `bound_words`, `max_copy`) from `fs`.
+fn live_op_plan(m: &ModuleBuf, fs: &Funcs) -> (Vec<u32>, usize, u64, u32) {
+    let ops = m.ops();
+    let n = ops.len();
+    let mut bits = vec![0u32; n.div_ceil(32).max(1)];
+    let mut live_ops = 0usize;
+    let mut bound_words = 0u64;
+    let mut max_copy = 0u32;
+    let mut scan_range = |lo: usize, hi: usize| {
+        if lo >= hi {
+            return;
+        }
+        set_bits(&mut bits, lo, hi);
+        live_ops += hi - lo;
+        for op in &ops[lo..hi] {
+            bound_words += op_bound(op) as u64;
+            if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                max_copy = max_copy.max(op.b);
+            }
+        }
+    };
+    let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
+    scan_range(0, pre);
+    for (r, &live) in fs.live.iter().enumerate() {
+        if live {
+            scan_range(fs.starts[r] as usize, fs.end(r, n) as usize);
+        }
+    }
+    (bits, live_ops, bound_words, max_copy)
+}
+
 impl Backend {
     /// Declare and build the kernels (three small libraries plus concorde-gpu's scan, compiled concurrently by
     /// concorde-gpu) and upload the stencil table. `salt` renames every kernel, which defeats Metal's on-disk shader
@@ -141,8 +188,31 @@ impl Backend {
         ))
     }
 
-    /// Compile `m` into an executable at `path`. One command buffer, one wait.
+    /// Compile `m` into an executable at `path`, keeping every function. One command buffer, one wait.
     pub fn compile(&self, ctx: &MetalContext, m: &ModuleBuf, path: &str, touch: bool) -> Result<CompileTimes, String> {
+        self.compile_inner(ctx, m, path, touch, false)
+    }
+
+    /// Compile `m` into a dead-stripped executable at `path` (unreachable functions omitted from `__text`, unwind
+    /// tables, and symbols, matching `CpuBackend::new().dead_strip(true)`). One command buffer, one wait.
+    pub fn compile_stripped(
+        &self,
+        ctx: &MetalContext,
+        m: &ModuleBuf,
+        path: &str,
+        touch: bool,
+    ) -> Result<CompileTimes, String> {
+        self.compile_inner(ctx, m, path, touch, true)
+    }
+
+    fn compile_inner(
+        &self,
+        ctx: &MetalContext,
+        m: &ModuleBuf,
+        path: &str,
+        touch: bool,
+        strip: bool,
+    ) -> Result<CompileTimes, String> {
         let t_all = Instant::now();
         let mut tm = CompileTimes::default();
         let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
@@ -150,14 +220,30 @@ impl Backend {
 
         let t = Instant::now();
         crate::macho::check_ids(m)?;
-        let img = build_image(m, &ident);
+        let owned_fs = (strip && m.strip_plan.is_none()).then(|| Funcs::reachable(m));
+        let fs = if strip { owned_fs.as_ref().or(m.strip_plan.as_deref()) } else { None };
+        let img = build_image_with(m, &ident, fs, &mut |_, _| {});
         if let Some(e) = &img.error {
             return Err(e.clone());
         }
         tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+        let n = m.n_ops;
+        let (op_live_words, live_ops, bound_words, max_copy) = match fs {
+            Some(f) => live_op_plan(m, f),
+            None => {
+                let mc = m
+                    .ops()
+                    .iter()
+                    .filter(|o| o.code == OP_COPYN || o.code == OP_MEMCPY)
+                    .map(|o| o.b)
+                    .max()
+                    .unwrap_or(0);
+                (Vec::new(), n, m.bound_words, mc)
+            }
+        };
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64
-            + 4 * m.bound_words
+            + 4 * bound_words
             + img.ro_pad as u64
             + 0x4000 * 3
             + 0x4000
@@ -172,12 +258,12 @@ impl Backend {
         tm.file_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        let n = m.n_ops;
         let sizes = ctx.alloc_buffer::<u32>(n)?;
         let op_off = ctx.alloc_buffer::<u32>(n)?;
         let total = ctx.alloc_zeroed::<u32>(1)?;
         let mut layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
         let status = ctx.alloc_zeroed::<u32>(4)?;
+        let op_live = if strip { ctx.upload_slice(&op_live_words)? } else { ctx.alloc_zeroed::<u32>(1)? };
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off, packed) = pack_image(&img);
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let imgbuf = ctx.upload_slice(&packed)?;
@@ -226,17 +312,12 @@ impl Backend {
             ops: ops.as_ref().unwrap_or(&m.ops),
             func_first: func_first.as_ref().unwrap_or(&m.func_first_op),
             block_first: block_first.as_ref().unwrap_or(&m.block_first_op),
+            op_live: &op_live,
+            strip,
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
-        let max_copy = m
-            .ops()
-            .iter()
-            .filter(|o| o.code == crate::opcodes::OP_COPYN || o.code == crate::opcodes::OP_MEMCPY)
-            .map(|o| o.b)
-            .max()
-            .unwrap_or(0);
-        let worst = stages::worst_ms(&bufs, n, self.stencil_steps, bound, max_copy);
+        let worst = stages::worst_ms(&bufs, n, live_ops, self.stencil_steps, bound, max_copy);
         if worst > concorde_gpu::safety::TARGET_MS {
             let _ = std::fs::remove_file(path);
             return Err(format!(

@@ -162,7 +162,7 @@ impl Fx<'_, '_, '_> {
     fn await_async_drop_impl(&mut self, pl: Pl, t: u32) -> R<()> {
         let tr = self.cx.f.def(ASYNC_DROP).ok_or("no AsyncDrop")?;
         let m = self.cx.w.trait_fns.get(&tr).and_then(|v| v.first().copied()).ok_or("AsyncDrop::drop")?;
-        let Instance::Item { def, args } = self.cx.lc.tcx.solver.resolve_instance(m, &[t], 0) else {
+        let Instance::Item { def, args } = self.cx.resolve_instance(m, &[t]) else {
             return Err("AsyncDrop impl not resolved".into());
         };
         // Its future: the output of the impl's `async fn drop`, revealed.

@@ -58,16 +58,14 @@ pub(crate) fn fingerprint<'a>(
     if !body_hash() {
         return;
     }
-    let h = |f: &dyn Fn(&mut DefaultHasher)| {
-        let mut s = DefaultHasher::new();
-        f(&mut s);
-        s.finish()
-    };
-    let ents = h(&|s| tcx.ents.hash(s));
-    let pool = h(&|s| tcx.pool.hash(s));
+    let (mut s_ents, mut s_pool) = (DefaultHasher::new(), DefaultHasher::new());
+    tcx.hash_tables(&mut s_ents, &mut s_pool);
+    let (ents, pool) = (s_ents.finish(), s_pool.finish());
     let mut env_of: Vec<(u32, u32)> = w.env_of.iter().map(|(&k, &v)| (k, v)).collect();
     env_of.sort_unstable();
-    let envs = h(&|s| (&w.envs, &env_of).hash(s));
+    let mut s_envs = DefaultHasher::new();
+    (&w.envs, &env_of).hash(&mut s_envs);
+    let envs = s_envs.finish();
     let (mut n, mut s) = (0, DefaultHasher::new());
     for tb in typed {
         n += 1;
@@ -77,8 +75,8 @@ pub(crate) fn fingerprint<'a>(
     solver_overflows(at);
     eprintln!(
         "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {} {res:016x}",
-        tcx.ents.len(),
-        tcx.pool.len(),
+        tcx.n_ents(),
+        tcx.pool_len(),
         w.envs.len(),
         n
     );
@@ -125,7 +123,9 @@ fn results_hash(
     dst: &concorde_ty::solve_cpu::Tcx,
 ) -> u64 {
     let mut s = DefaultHasher::new();
-    (&dst.ents, &dst.pool).hash(&mut s);
+    let (mut s_ents, mut s_pool) = (DefaultHasher::new(), DefaultHasher::new());
+    dst.hash_tables(&mut s_ents, &mut s_pool);
+    (s_ents.finish(), s_pool.finish()).hash(&mut s);
     for tb in &sh.ordered {
         hash_typed(tb, &mut s);
         hash_sorted(tb.padj.iter(), &mut s);
@@ -202,8 +202,8 @@ pub(crate) fn check_repeat_beside(
                  {hash:016x}{}",
                 delay_ms.map_or("first".to_string(), |d| format!("after {d} ms")),
                 sh.ordered.len(),
-                dst.ents.len(),
-                dst.pool.len(),
+                dst.n_ents(),
+                dst.pool_len(),
                 if new && seen.len() > 1 { " DIFFERENT" } else { "" }
             );
             drop((tr, sh, dst));

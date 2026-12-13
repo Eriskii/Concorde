@@ -10,9 +10,10 @@ use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
-/// Whether code generation runs on the GPU (`CONCORDE_CG=gpu`; the CPU twin otherwise).
+/// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
+/// unless `CONCORDE_CG=cpu` selects the CPU twin.
 pub fn on_gpu() -> bool {
-    std::env::var("CONCORDE_CG").is_ok_and(|v| v == "gpu")
+    concorde_cpu::Capabilities::global().has_gpu() && !std::env::var("CONCORDE_CG").is_ok_and(|v| v == "cpu")
 }
 
 /// Threads that look the imports up in libSystem.
@@ -192,7 +193,7 @@ pub fn join_unlinks() {
 }
 
 /// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`). Pushes the wall ms of
-/// each back-end run to `runs`.
+/// each back-end run to `runs`, and returns `(rejected, used_gpu)`.
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     m: &mut ModuleBuf,
@@ -203,26 +204,25 @@ pub fn compile(
     runs: &mut Vec<f64>,
     gpu: &mut concorde_gpu::MetalContext,
     mut undo: Option<&mut Undo>,
-) -> Result<Vec<Rejected>, String> {
+) -> Result<(Vec<Rejected>, bool), String> {
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
-    // and unlinked on a thread of its own (removing std hello's 24 MB took about 2 ms), joined before the end
-    // (`join_unlinks`).
+    // and unlinked on a thread of its own, joined before the end (`join_unlinks`).
     let old = format!("{out}.old-{}", std::process::id());
     if std::fs::rename(out, &old).is_ok() {
         let h = std::thread::spawn(move || std::fs::remove_file(old));
         UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
-    // On the GPU first (`on_gpu`): one command buffer, its worst case checked against the limit before it is
-    // submitted. Anything it cannot do (a module over the limit, an op it rejects) goes to the CPU twin below, which
-    // also finds every rejected op at once.
+    // On the GPU first (`on_gpu`): dead-stripped single command buffer, worst case checked under the budget before
+    // commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly to the CPU twin.
     if on_gpu() {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
-        let r = concorde_codegen::compile::Backend::new(gpu, None).and_then(|(be, _)| be.compile(gpu, m, out, true));
+        let r = concorde_codegen::compile::Backend::new(gpu, None)
+            .and_then(|(be, _)| be.compile_stripped(gpu, m, out, true));
         drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         if r.is_ok() {
-            return Ok(vec![]);
+            return Ok((vec![], true));
         }
     }
     let mut rejected = vec![];
@@ -241,7 +241,7 @@ pub fn compile(
         // Ops it could not emit in functions the executable leaves out do not need another run: their functions are
         // stubbed below like the others, which changes nothing in the executable already written.
         let (bad, written) = match r {
-            Ok(tm) if tm.dead_rejects.is_empty() => return Ok(rejected),
+            Ok(tm) if tm.dead_rejects.is_empty() => return Ok((rejected, false)),
             Ok(tm) => (tm.dead_rejects, true),
             Err(CompileError::Other(e)) => return Err(e),
             Err(CompileError::Ops(v)) => (v, false),
@@ -256,11 +256,6 @@ pub fn compile(
                 continue;
             }
             let name = ls.name(f, paths);
-            // (A function of the user crate the executable leaves out cannot be reached: it is stubbed and counted like
-            // the others; so is one `main` does not reach: rustc's linker strips it, and the reference with it,
-            // `linking/executable-no-mangle-strip`. One the executable keeps and `main` reaches fails the build: a
-            // const's initializer with a frame too big for the back end, `[42u8; 32 << 20]`, is evaluated at compile
-            // time and left out.)
             if ls.user.get(f) == Some(&true) && ls.reachable.get(f) != Some(&false) && !keep_going && !written {
                 let _ = std::fs::remove_file(out);
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
@@ -271,7 +266,7 @@ pub fn compile(
             rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
         }
         if written {
-            return Ok(rejected);
+            return Ok((rejected, false));
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))

@@ -402,7 +402,7 @@ impl Fx<'_, '_, '_> {
                 return Err(format!("trait const {} without its Self type", self.cx.path(def)));
             }
         }
-        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+        let (d, a) = match self.cx.resolve_instance(def, &args) {
             Instance::Item { def, args } => (def, args),
             other => {
                 let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();

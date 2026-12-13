@@ -57,6 +57,9 @@ pub(super) struct Bufs<'a> {
     pub(super) ops: &'a GpuBuffer<crate::ir::Op>,
     pub(super) func_first: &'a GpuBuffer<u32>,
     pub(super) block_first: &'a GpuBuffer<u32>,
+    /// Per-op liveness bitset (`n_ops.div_ceil(32)` u32s) when `strip` is true; 1 dummy word otherwise.
+    pub(super) op_live: &'a GpuBuffer<u32>,
+    pub(super) strip: bool,
     /// Upper bound on the number of 4 KiB pages of the output; the SHA stage launches this many threads.
     pub(super) out_pages: usize,
 }
@@ -79,7 +82,8 @@ impl Backend {
                 b.set_buffer(1, &self.stencils);
                 b.set_buffer(2, x.sizes);
                 b.set_buffer(3, x.status);
-                b.set_bytes(4, &(n as u32));
+                b.set_bytes(4, &[n as u32, x.strip as u32]);
+                b.set_buffer(5, x.op_live);
                 b.dispatch_threads(n, tg(p));
             }
             Stage::Scan => {
@@ -124,7 +128,8 @@ impl Backend {
                 b.set_buffer(5, x.layout);
                 b.set_buffer(6, x.out);
                 b.set_buffer(7, x.status);
-                b.set_bytes(8, &[n as u32, m.n_funcs as u32, m.n_blocks as u32, 0]);
+                b.set_bytes(8, &[n as u32, m.n_funcs as u32, m.n_blocks as u32, x.strip as u32]);
+                b.set_buffer(9, x.op_live);
                 b.dispatch_threads(n, tg(p));
             }
             // Rebase fixups: one thread per record, after layout and after the data image was copied.
@@ -222,14 +227,23 @@ pub(super) fn stencil_steps(blob: &[u8]) -> u64 {
 /// unwind record (two loads, at most 8 byte stores). The longest
 /// threads, one per stage in a row: the module's largest copy (`max_copy` bytes: 32 at a time, then at most 7 smaller
 /// moves) or the largest stencil in `cg_emit`, a page in `cg_sha_pages`, a few steps in the rest.
-pub(super) fn worst_ms(x: &Bufs, n_ops: usize, stencil_steps: u64, file_bytes: u64, max_copy: u32) -> f64 {
+pub(super) fn worst_ms(
+    x: &Bufs,
+    n_ops: usize,
+    live_ops: usize,
+    stencil_steps: u64,
+    file_bytes: u64,
+    max_copy: u32,
+) -> f64 {
     use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
-    let steps = n_ops as u64 * (5 + 3 + 4 + stencil_steps)
+    let dead_ops = n_ops.saturating_sub(live_ops) as u64;
+    let steps = live_ops as u64 * (6 + 3 + 5 + stencil_steps)
+        + dead_ops * 6
         + file_bytes / 8
         + (x.blob_len / 4) as u64 * 6
         + x.out_pages as u64 * 66
         + x.n_relocs as u64 * 3
         + x.n_unwind as u64 * 12;
-    let longest = ((max_copy >> 5) as u64 + 7).max(4 + stencil_steps) + 66 + 6 * 8 + 12;
+    let longest = ((max_copy >> 5) as u64 + 7).max(5 + stencil_steps) + 66 + 6 * 8 + 12;
     steps as f64 / STEPS_PER_US / 1e3 + longest as f64 * STEP_NS / 1e6
 }

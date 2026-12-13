@@ -10,9 +10,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define VM_RUN_HOST 0u // run over `count` items
-#define VM_RUN_WORD 1u // run over words[count] items (a count the GPU computed)
-#define VM_LOOP 2u     // repeat the next `body` ops while words[word] != 0, at most `max` times
+#define VM_RUN_HOST 0u  // run over `count` items
+#define VM_RUN_WORD 1u  // run over words[count] items (a count the GPU computed)
+#define VM_LOOP 2u      // repeat the next `body` ops while words[word] != 0, at most `max` times
+#define VM_RUN_SPLIT 3u // co-processed run: GPU runs 0..m (64-word aligned), CPU runs m..n concurrently
 
 #define VM_PC 0u     // the next op to run
 #define VM_ITER 1u   // iterations of the current loop entered
@@ -21,8 +22,8 @@ using namespace metal;
 #define VM_MAXED 4u  // loops left because they reached `max`
 
 struct VmOp {
-    uint kind, tg, count, cap; // run: threads per group, count (items or word index), largest item count
-    uint next, body, word, max; // run: the op after it; loop: body length, condition word, most iterations
+    uint kind, tg, count, cap;  // run: threads per group, count (items or word index), largest item count
+    uint next, body, word, max; // run: next op; loop: body len, cond word, max; split: next, cpu_pct, is_word, 0
 };
 
 kernel void vm_gate(device const VmOp* ops [[buffer(0)]], device uint* st [[buffer(1)]],
@@ -45,9 +46,18 @@ kernel void vm_gate(device const VmOp* ops [[buffer(0)]], device uint* st [[buff
                 st[VM_PC] = j + 1u + o.body;
             }
         } else {
-            uint c = o.kind == VM_RUN_HOST ? o.count : words[o.count];
+            uint c = (o.kind == VM_RUN_HOST || (o.kind == VM_RUN_SPLIT && o.word == 0u)) ? o.count : words[o.count];
             st[VM_CAPPED] += c > o.cap ? 1u : 0u;
             n = min(c, o.cap);
+            if (o.kind == VM_RUN_SPLIT) {
+                uint pct = min(o.body, 100u);
+                if (pct == 100u) {
+                    n = 0u;
+                } else if (pct > 0u) {
+                    uint raw_gpu = uint((ulong(n) * ulong(100u - pct)) / 100ul);
+                    n = min(raw_gpu & ~63u, n);
+                }
+            }
             groups = (n + o.tg - 1u) / o.tg;
             st[VM_RAN] += 1u;
             st[VM_PC] = o.next;

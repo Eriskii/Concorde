@@ -1,6 +1,7 @@
 //! The back end: copy-and-patch ARM64 code generation from the stack-slot IR (`IR.md`) to a signed Mach-O executable,
-//! on the CPU (`cpu`, the default, which dead-strips) or on the GPU (`compile`, `CONCORDE_CG=gpu`; the CPU's output
-//! without stripping, byte for byte). `demos`, `opcheck` and `randir` make the test programs.
+//! on the GPU (`compile`, default when Metal is available, with dead-stripping via `compile_stripped`) or on the CPU
+//! twin (`cpu`, `CONCORDE_CG=cpu` or fallback; byte-identical both whole and dead-stripped). `demos`, `opcheck` and
+//! `randir` make the test programs.
 
 pub mod builder;
 pub mod builder_ext;

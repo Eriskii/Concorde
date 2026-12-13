@@ -326,7 +326,7 @@ pub(crate) fn take_typed(
     let synth: Vec<u32> = h.synth.iter().map(|k| at.get(k).copied().unwrap_or(UNSET)).collect();
     let (typed, sigs) = (&**h_typed, &**h_sigs);
     // The host's closures (in its bodies and in its interner's closure types) move to numbers reserved here.
-    let in_types = src.ents.iter().filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
+    let in_types = (0..src.n_ents() as u32).map(|t| src.ent(t)).filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
     let in_bodies = typed.values().chain(sigs.values()).flat_map(|tb| tb.closures.iter().map(|c| c.def));
     let top = in_types.chain(in_bodies).filter(|&c| c >= h.n_defs && c != UNSET).max();
     let span = top.map_or(0, |m| m + 1 - h.n_defs);
@@ -342,7 +342,7 @@ pub(crate) fn take_typed(
     let bodies: Vec<(u32, &TypedBody)> = defs.iter().filter_map(|&d| typed.get(&d).map(|tb| (d, &**tb))).collect();
     let mut sigs: Vec<((u32, u32), &TypedBody)> = sigs.iter().map(|(k, tb)| (*k, &**tb)).collect();
     sigs.sort_unstable_by_key(|x| x.0);
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(1, 16);
+    let threads = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
     let per = bodies.len().div_ceil(threads).max(1);
     // Tagged consts no type holds (rare): interned here first.
     let t1 = Instant::now();
@@ -383,7 +383,7 @@ pub(crate) fn take_typed(
     if rm.missing > 0 {
         return Err(format!("shared world: {} opaque types of the macro host have no counterpart here", rm.missing));
     }
-    let n_types = src.ents.len();
+    let n_types = src.n_ents();
     let frozen = rm.freeze();
     // The bodies themselves are rewritten when lowering first reads one (`LazyBodies`): it reads few (generic fns,
     // consts, closures' owners), the host's lowering having the rest; the closures they define are listed now.

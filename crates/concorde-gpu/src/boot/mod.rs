@@ -119,13 +119,13 @@ pub fn main_entered() {
     threads::open_gate();
 }
 
-/// The constructor entry point of `boot_at_start!`: boots unless `CONCORDE_BOOT=0` or `when` says the run will not use
-/// the GPU. The boot threads are made here but do their work only from `main` on (`main_entered`; `threads.rs`, "The
-/// gate").
+/// The constructor entry point of `boot_at_start!`: boots unless `CONCORDE_BOOT=0`, GPU is disabled via
+/// `Capabilities` (`CONCORDE_UNITS=cpu`), or `when` says the run will not use the GPU. The boot threads are made here
+/// but do their work only from `main` on (`main_entered`; `threads.rs`, "The gate").
 #[doc(hidden)]
 pub fn __ctor(specs: Option<SpecsFn>, when: Option<fn() -> bool>) {
     concorde_cpu::crash::install_early();
-    if !env_is_zero() && when.is_none_or(|f| f()) {
+    if !env_is_zero() && concorde_cpu::Capabilities::global().has_gpu() && when.is_none_or(|f| f()) {
         start_with(specs);
     }
 }
@@ -136,6 +136,9 @@ fn env_is_zero() -> bool {
 }
 
 fn start_with(specs: Option<SpecsFn>) {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return;
+    }
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -151,6 +154,9 @@ fn start_with(specs: Option<SpecsFn>) {
 
 /// Blocks until the boot thread created the device and queue, and returns them (starting boot first if needed).
 pub fn device() -> Result<&'static BootGpu, String> {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return Err("Metal GPU disabled by Capabilities (CONCORDE_UNITS)".to_string());
+    }
     start();
     GPU.wait().as_ref().map_err(|e| e.clone())
 }

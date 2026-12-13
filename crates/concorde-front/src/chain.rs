@@ -33,15 +33,16 @@ use concorde_resolve::{ResolveBegun, Resolved};
 use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
 
-/// The share of every body's paths (percent of the body nodes, the largest bodies) that the CPU twin resolves while
-/// the GPU runs collect (`concorde_resolve::chained::BodySplit`). The GPU's share is waited for right after the front,
-/// where the bodies' preparation starts beside the tables: at 50 that wait was 5.5 ms; the twin's 70% took 3.3 ms of
-/// collect's 6.5-7 (docs/SPEED.md, "Speed round five").
-const CPU_SHARE: u32 = 70;
+/// Share of body nodes (the extreme long-tail mega-bodies) routed to the CPU twin while the GPU runs collect, leaving
+/// 80-90% of body nodes on the GPU behind collect. Scales with discovered CPU parallelism (`Capabilities::global`).
+fn cpu_share() -> u32 {
+    let threads = concorde_cpu::Capabilities::global().cpu_threads as u32;
+    (threads * 2).clamp(10, 20)
+}
 
-/// The twin's threads: the machine's cores but two, at most 16 (the driver's default).
+/// The twin's threads, from discovered CPU parallelism.
 fn twin_threads() -> usize {
-    std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).clamp(1, 16)
+    concorde_cpu::Capabilities::global().cpu_threads.saturating_sub(2).clamp(1, 16)
 }
 
 /// What the chain made: the resolver's tables, collect's, and every body's paths in flight (if started).
@@ -93,6 +94,7 @@ pub fn resolve_and_collect(
     merged: &Merged,
     path_leaves: Option<&[u32]>,
     reserves: (Option<concorde_resolve::reserve::Reserve>, Reserve),
+    awake: Option<concorde_gpu::awake::Awake>,
     tm: &mut Timings,
 ) -> Result<Chained, String> {
     let (resolve_reserve, reserve) = reserves;
@@ -105,8 +107,8 @@ pub fn resolve_and_collect(
     let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
     f.resolve = Some(begun);
     drop(span);
-    // The largest bodies' paths on the CPU twin while the GPU runs collect, the rest on the GPU behind it.
-    let mut split = BodySplit::by_size(&arena, paths, CPU_SHARE);
+    // Only the extreme long-tail mega-bodies go to the CPU twin while the GPU runs collect; the GPU resolves 80%+.
+    let mut split = BodySplit::by_size(&arena, paths, cpu_share());
     let span = trace::span("front: chain: commit body count");
     f.count = Resolved::body_count_begin(ctx, &arena, split.as_ref().map_or(paths, |s| &s.gpu[..]))?;
     drop(span);
@@ -134,6 +136,7 @@ pub fn resolve_and_collect(
         let _span = trace::span("front: collect (again)");
         let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
         tm.collect = ms(t);
+        drop(awake);
         return Ok(Chained { resolved, lowered, bodies: None });
     }
     // Every body's paths, on the final tables, queued behind collect.
@@ -146,34 +149,44 @@ pub fn resolve_and_collect(
             None => begun,
         });
     }
-    let span = trace::span("front: header paths");
-    let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
-    drop(span);
-    // The tables the body pass reads are final (the header pass merged its records): the CPU share now, while the GPU
-    // runs collect.
-    if let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut()) {
-        let _span = trace::span("front: body paths, the CPU share (beside collect)");
-        s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
-    }
-    if heads.redone {
-        // The header pass's kernels ran out of fuel and its CPU twin made the records: collect read the header path
-        // table before they were merged, so it runs again after the merge.
-        if let Some(l) = f.lowering.take() {
-            l.abandon();
-        }
-        resolved.merge_body_paths(ctx, &arena, &heads)?;
-        tm.head_resolve = ms(t);
-        let t = Instant::now();
-        let _span = trace::span("front: collect (again)");
-        let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
-        tm.collect = ms(t);
-        return Ok(Chained { resolved, lowered, bodies: f.bodies.take() });
-    }
-    tm.head_resolve = ms(t);
-    let t = Instant::now();
-    let span = trace::span("front: collect");
-    let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
-    drop(span);
-    tm.collect = ms(t);
+    // All GPU work of the front is committed: stop the keep-awake lease on a helper thread beside header-paths/collect
+    // so its final lease drains in parallel with zero critical-path overhead.
+    let lowered = std::thread::scope(|sc| {
+        let stop_awake = sc.spawn(move || drop(awake));
+        let res: Result<Lowered, String> = (|| {
+            let span = trace::span("front: header paths");
+            let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
+            drop(span);
+            // The tables the body pass reads are final (the header pass merged its records): the CPU share now, while
+            // the GPU runs collect.
+            if let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut()) {
+                let _span = trace::span("front: body paths, the CPU share (beside collect)");
+                s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
+            }
+            if heads.redone {
+                // The header pass's kernels ran out of fuel and its CPU twin made the records: collect read the header
+                // path table before they were merged, so it runs again after the merge.
+                if let Some(l) = f.lowering.take() {
+                    l.abandon();
+                }
+                resolved.merge_body_paths(ctx, &arena, &heads)?;
+                tm.head_resolve = ms(t);
+                let t = Instant::now();
+                let _span = trace::span("front: collect (again)");
+                let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
+                tm.collect = ms(t);
+                return Ok(lowered);
+            }
+            tm.head_resolve = ms(t);
+            let t = Instant::now();
+            let span = trace::span("front: collect");
+            let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
+            drop(span);
+            tm.collect = ms(t);
+            Ok(lowered)
+        })();
+        let _ = stop_awake.join();
+        res
+    })?;
     Ok(Chained { resolved, lowered, bodies: f.bodies.take() })
 }

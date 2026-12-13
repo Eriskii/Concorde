@@ -238,7 +238,7 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Pro
     let n_defs = w.ty_of.len();
     let mut input0 = vec![UNSET; n_defs];
     for (d, &sig) in w.ty_of.iter().enumerate() {
-        if sig != 0 && (sig as usize) < tcx.ents.len() && tcx.kind(sig) == tk::FN_PTR {
+        if sig != 0 && (sig as usize) < tcx.n_ents() && tcx.kind(sig) == tk::FN_PTR {
             let l = tcx.list(tcx.ent(sig)[1]);
             if l.len() >= 2 {
                 input0[d] = l[1];
@@ -246,8 +246,8 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Pro
         }
     }
     ProbeData {
-        ents: tcx.ents.clone(),
-        pool: tcx.pool.clone(),
+        ents: tcx.to_ents_vec(),
+        pool: tcx.to_pool_vec(),
         recv,
         name,
         env,

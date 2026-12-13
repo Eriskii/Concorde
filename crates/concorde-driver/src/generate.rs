@@ -85,15 +85,18 @@ pub(crate) fn codegen(
                 crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;
             let t_imports = ms(t);
             let mut runs = vec![];
-            rejected.extend(crate::codegen::compile(m, &cfg.out, ls, paths, cfg.keep_going, &mut runs, gpu, undo)?);
-            Ok::<_, String>((rejected, t_imports, runs))
+            let (cg_rej, used_gpu) =
+                crate::codegen::compile(m, &cfg.out, ls, paths, cfg.keep_going, &mut runs, gpu, undo)?;
+            rejected.extend(cg_rej);
+            Ok::<_, String>((rejected, t_imports, runs, used_gpu))
         };
         (cg(), h.join().expect("scoreboard thread"))
     });
     sc.take_lowering(lowered);
-    let (rejected, t_imports, runs) = cg?;
+    let (rejected, t_imports, runs, used_gpu) = cg?;
     sc.take_rejected(&rejected, ls, paths);
-    sc.stage("codegen + link + sign (cpu)", ms(t));
+    let who = if used_gpu { "gpu" } else { "cpu" };
+    sc.stage(&format!("codegen + link + sign ({who})"), ms(t));
     drop(span);
     sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
     for (i, r) in runs.iter().enumerate() {

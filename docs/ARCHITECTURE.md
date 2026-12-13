@@ -37,10 +37,13 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
   expanded, resolved and type-checked. Every non-generic function is lowered and code-generated, plus every generic
   instance the program and std need. Doing less work for a smaller program is not a speed strategy. Dead-stripping
   the final image is allowed, as `ld` does it, after everything has been compiled.
-- **GPU first.** Per-body and per-item work runs on the GPU where the GPU wins, using flat unified-memory columns and
-  the bounded GPU stage interpreter (`concorde_gpu::stage`) with `concorde_gpu::awake` keep-awake leases. CPU versions
-  exist as the twins GPU safety rule 0 requires, and for glue that is inherently serial. The CPU's cores work alongside
-  the GPU, not instead of it (`docs/GPU-FIRST.md`, `docs/FLOOR.md`).
+- **GPU first & dynamic capabilities (`concorde_cpu::Capabilities`).** Hardware units (`CPU`, `METAL_GPU`, `ARM_NEON`,
+  `ARM_CRC32`, `ARM_AES`, thread count) are auto-discovered once per process with zero hardcoded chip constants, or
+  pinned at zero discovery cost via `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `gpu`, `no-gpu`,
+  `no-neon`, `threads=N`). When `METAL_GPU` is enabled, per-body and per-item passes run on the GPU over flat
+  unified-memory columns (`concorde_gpu::stage` + `concorde_gpu::awake`), dead-stripped codegen runs on the GPU by
+  default (`concorde_codegen::compile::Backend::compile_stripped`), and CPU cores co-process alongside the GPU
+  (`docs/GPU-FIRST.md`, `docs/FLOOR.md`). With `CONCORDE_UNITS=cpu` (or `--units cpu`), Metal is never initialized.
 - **Overlap fixed costs.** The Metal device is created with `MTLCopyAllDevices` (`MTLCreateSystemDefaultDevice`
   blocks on tccd and WindowServer) from a process-start constructor thread (`concorde_gpu::boot`,
   `boot_at_start!`), beside helper threads that pre-touch what Metal needs and prewarm pipelines. Boot-window CPU
@@ -98,8 +101,8 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
 crates/
   concorde-gpu       Metal context, buffers, batches, the guard; primitives (scan, compaction, radix sort, segmented
                      ops); stage interpreter (`stage`) & keep-awake lease (`awake`); boot (`boot_at_start!`)
-  concorde-cpu       CPU-side shared pieces: page-aligned buffers, the thread pool, CRC32C hash maps (`FxMap`/`FxSet`),
-                     the timeline tracer (`CONCORDE_TRACE`), crash reports
+  concorde-cpu       CPU-side shared pieces: hardware capability registry (`Capabilities`/`Units`), page-aligned buffers,
+                     the thread pool, CRC32C hash maps (`FxMap`/`FxSet`), timeline tracer (`CONCORDE_TRACE`), crash reports
   concorde-load      the crate graph, cfg, module discovery, lex and header parse of the whole std graph (boot window)
   concorde-lex       source bytes to tokens and symbols (bounded GPU lexer + CPU twin)
   concorde-syntax    token trees, the AST arena, the header and body parsers (GPU, CPU twin)
@@ -110,7 +113,7 @@ crates/
   concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2`)
   concorde-layout    type layouts matching rustc 1.99 on aarch64-apple-darwin
   concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation
-  concorde-codegen   copy-and-patch ARM64 (CPU twin + GPU path), Mach-O writer, code signing
+  concorde-codegen   copy-and-patch ARM64 (dead-stripped GPU path default + byte-identical CPU twin), Mach-O writer, signing
   concorde-driver    the `concorde` binary: the stages of a build, rustc's command line, libraries, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
   concorde-testkit   corpora (rust-src, tests/ui, crates), the rustc differential runner, reports

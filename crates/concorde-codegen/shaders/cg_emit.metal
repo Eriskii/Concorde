@@ -85,10 +85,12 @@ kernel void cg_emit(
     device const ulong* L           [[buffer(5)]],
     device uint*        file        [[buffer(6)]],
     device atomic_uint* status      [[buffer(7)]],
-    constant uint3&     counts      [[buffer(8)]],   // ops, functions, blocks
+    constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = strip (0 or 1)
+    device const uint*  op_live     [[buffer(9)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= counts.x) return;
+    if (counts.w != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
     Op op = ops[gid];
     uint w0 = op_off[gid];
     device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
@@ -165,7 +167,7 @@ kernel void cg_emit(
             uint wi = h & 0xFFu;
             uint kind = (h >> 8) & 0xFFu;
             uint src = (h >> 16) & 0xFFu;
-            ulong v = src_value(src, op, op_off, block_first, func_first, L, counts, bad_id);
+            ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);
             out[wi] = patch_word(out[wi], kind, v, pc0 + 4ul * wi, bad);
         }
     }

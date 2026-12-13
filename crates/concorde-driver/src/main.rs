@@ -1,4 +1,4 @@
-//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [--test] [-O]
+//! `concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg NAME[="VALUE"]]... [--test] [-O]
 //! [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T]`: the whole crate graph
 //! the program links, compiled on every run (front half over the full std graph, every body parsed,
 //! resolved and type-checked, every non-generic function and every generic instance they need lowered, CPU code
@@ -34,16 +34,29 @@ mod pipeline;
 mod pm;
 mod rss;
 mod rustc;
+mod sched;
 mod score;
 mod sig;
 mod tables;
 
 concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
 
+/// Applies `--units SPEC` (if present on the command line) to the process-wide capability registry before hardware
+/// discovery runs.
+fn apply_units(args: &[String]) {
+    if let Some(spec) = long_values(args, "--units").last() {
+        concorde_cpu::Capabilities::set_global(concorde_cpu::Capabilities::from_spec(spec));
+    }
+}
+
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
-/// prints and libraries (whose builds write a manifest and compile nothing) do not.
+/// prints, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
+    apply_units(&args);
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return false;
+    }
     if rustc::wanted(&args) {
         // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
         // wait for another process's GPU lock is not worth a line there.
@@ -57,6 +70,9 @@ fn wants_gpu() -> bool {
 
 /// The front half's libraries plus the parser's (bodies are parsed on the GPU), built on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return vec![];
+    }
     let mut v = concorde_front::specs();
     if !v.is_empty() {
         v.extend(concorde_syntax::specs());
@@ -68,12 +84,11 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     v
 }
 
-/// Worker threads of the type check, the lowering shards and the stages around them: the machine's cores minus two (the
-/// driver thread, which runs phase A of lowering, and the thread that builds the ADT table beside the check), at most
-/// 16. Results do not depend on it (`CONCORDE_THREADS` overrides). On the 18-core M5 Pro, std hello: 381 ms with 8
-/// threads, 348-352 with 16 or 18 (docs/SPEED.md).
+/// Worker threads of the type check, the lowering shards and the stages around them: the discovered (or pinned) CPU
+/// threads minus two (driver thread + ADT table thread), at most 16. Results do not depend on it (`CONCORDE_THREADS`
+/// overrides).
 fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).clamp(1, 16)
+    concorde_cpu::Capabilities::global().cpu_threads.saturating_sub(2).clamp(1, 16)
 }
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
@@ -254,14 +269,16 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [--test] [-O] [-C OPT[=VALUE]]... \
-         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] | \
+        "usage: concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg SPEC]... [--test] [-O] \
+         [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] | \
          concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    apply_units(&args);
     // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
@@ -270,7 +287,6 @@ fn main() {
     // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();
-    let args: Vec<String> = std::env::args().collect();
     // rustc's command line (`RUSTC=concorde cargo build`): versions, prints and libraries end here; a program's build
     // runs below, then writes the outputs rustc would (`rustc.rs`).
     if rustc::wanted(&args) {

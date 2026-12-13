@@ -19,6 +19,7 @@
 //! - `CONCORDE_CHAOS=<us>`: random pauses at hand-overs (`tools/determinism.py`).
 
 mod barrier;
+pub mod caps;
 pub mod chaos;
 pub mod crash;
 pub mod digest;
@@ -32,6 +33,7 @@ mod recycle;
 pub mod trace;
 
 pub use barrier::{Barrier, idle_spin, spin_or_yield};
+pub use caps::{Capabilities, Units};
 pub use fx::{Fx, FxMap, FxSet};
 pub use pages::{PageBuf, page_size, prefault, round_up_page};
 pub use pool::{Pool, PoolConfig, shared_pool};

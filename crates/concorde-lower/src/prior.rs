@@ -106,7 +106,7 @@ impl OnPrior {
     /// everything on the lowering of what its `main` reaches, concorde-driver `back.rs`): its types and defs are this
     /// world's.
     pub fn same_world(prior: Prior) -> OnPrior {
-        let tys = (0..prior.tcx.ents.len() as u32).collect();
+        let tys = (0..prior.tcx.n_ents() as u32).collect();
         let defs = DefMap { n_real: 0, n_defs: 0, synth: vec![], closure_base: 0 };
         let mut on = OnPrior::new(prior, tys, defs);
         on.same_world = true;

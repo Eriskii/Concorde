@@ -5,9 +5,9 @@ mod common;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
 
-use concorde_gpu::MetalContext;
 use concorde_gpu::awake::Awake;
-use concorde_gpu::stage::{self, CAPPED, Items, Kernel, Lease, MAXED, Op, PC, Program, RAN};
+use concorde_gpu::stage::{self, CAPPED, Items, Kernel, Lease, MAXED, Op, PC, Program, Prologue, RAN, split_at};
+use concorde_gpu::{MetalContext, ops};
 
 /// The test kernels of `stage.metal` with their twins.
 fn kernels() -> Vec<Kernel> {
@@ -175,4 +175,79 @@ fn awake_lease_runs_and_stops_cleanly() {
     std::thread::sleep(std::time::Duration::from_millis(15));
     let leases = awake.finish().unwrap();
     assert!(leases >= 1, "expected at least one keep-awake lease to run");
+}
+
+#[test]
+fn split_at_aligns_to_cache_line_boundary() {
+    assert_eq!(split_at(1000, 0), 1000);
+    assert_eq!(split_at(1000, 100), 0);
+    assert_eq!(split_at(1000, 25) % 64, 0);
+    assert_eq!(split_at(1000, 25), 704);
+    assert_eq!(split_at(32, 50), 0);
+    assert_eq!(split_at(0, 50), 0);
+}
+
+#[test]
+fn gpu_run_split_coprocesses_and_equals_twin() {
+    let ctx = stage_ctx();
+    let n = 4096u32;
+    for cpu_pct in [0u8, 25, 50, 75, 100] {
+        let p = Program {
+            kernels: kernels(),
+            ops: vec![
+                Op::RunSplit { kernel: 0, set: vec![X, Y], items: Items::Host(n), cap: n, cpu_pct },
+                Op::RunSplit { kernel: 0, set: vec![X, Y], items: Items::Word(3), cap: n, cpu_pct },
+            ],
+            counts: COUNTS,
+        };
+        let data = inputs(10 + cpu_pct as u64, n, 100, 3000);
+        let st = same(&ctx, &p, &data, &Lease::default());
+        assert_eq!(st.leases, 2);
+        assert_eq!(st.state[RAN], 2);
+    }
+
+    // RunSplit inside a loop body synchronizes cleanly across iterations.
+    let loop_split = Program {
+        kernels: kernels(),
+        ops: vec![
+            Op::Loop { body: 3, word: 1, max: 4 },
+            Op::Run { kernel: 2, set: vec![COUNTS], items: Items::Host(1), cap: 1 },
+            Op::Run { kernel: 1, set: vec![X, COUNTS], items: Items::Host(512), cap: 512 },
+            Op::RunSplit { kernel: 0, set: vec![X, Y], items: Items::Word(3), cap: 512, cpu_pct: 50 },
+        ],
+        counts: COUNTS,
+    };
+    let data = inputs(99, 512, 10, 400);
+    same(&ctx, &loop_split, &data, &Lease::default());
+}
+
+#[test]
+fn gpu_lease_prologue_runs_once_per_lease_and_respects_budget() {
+    let mut ctx = stage_ctx();
+    ops::register(&mut ctx).unwrap();
+    let p = countdown(500, 16, 500);
+    let data = inputs(77, 500, 12, 200);
+    let (want, want_st) = twin(&p, &data, 4);
+    let bufs: Vec<_> = data.iter().map(|d| ctx.upload_slice(d).unwrap()).collect();
+    let refs: Vec<_> = bufs.iter().collect();
+    let armed = ctx.alloc_zeroed::<u32>(1).unwrap();
+
+    let mut seen_leases = Vec::new();
+    let prologue = Prologue::new(0.5, |batch, lease_idx| {
+        seen_leases.push(lease_idx);
+        ops::encode_fill_u32(&ctx, batch, &armed, 1usize, (lease_idx + 1) as u32)
+    });
+    let st = p.run_gpu_with(&ctx, &refs, &Lease { slots: 10, unroll: 2 }, Some(prologue)).unwrap();
+    assert!(st.leases > 1);
+    assert_eq!(seen_leases, (0..st.leases).collect::<Vec<_>>());
+    assert_eq!(armed.as_slice()[0] as usize, st.leases);
+    for (k, b) in bufs.iter().enumerate() {
+        assert_eq!(b.as_slice(), &want[k][..]);
+    }
+    assert_eq!(st.state, want_st);
+    assert!(st.bound_ms.iter().all(|&ms| ms <= concorde_gpu::safety::TARGET_MS));
+
+    // A prologue that consumes the entire TARGET_MS budget must be refused before commit.
+    let bad = Prologue::new(concorde_gpu::safety::TARGET_MS, |_, _| Ok(()));
+    assert!(p.run_gpu_with(&ctx, &refs, &Lease::default(), Some(bad)).is_err());
 }

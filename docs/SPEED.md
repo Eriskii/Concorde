@@ -63,18 +63,20 @@ the cores and the GPU. What does not depend on a stage's end runs beside it:
   once), idle shards take each other's work, and the merge places everything by key (the executable is the same for
   any shard and thread count). The import check (which imports libSystem lacks) runs beside the merge. The GPU's
   scratch pool is freed on a thread of its own meanwhile.
-- **Codegen** (`codegen.rs`, `concorde-codegen`): the CPU back end, dead-stripping the image as `ld -dead_strip` does
-  (every function is still generated and checked); a function it rejects is stubbed in place and the module generated
-  again. The GPU back end (`CONCORDE_CG=gpu`) matches the CPU twin without stripping byte-for-byte.
+- **Codegen** (`codegen.rs`, `concorde-codegen`): dead-stripped GPU codegen (`Backend::compile_stripped`, 1-bit-per-op
+  `op_live` mask in `cg_measure`/`cg_emit`, byte-identical to `CpuBackend::new().dead_strip(true)`) is **on by default**
+  whenever `Capabilities::global().has_gpu()` is true (`CONCORDE_CG=cpu` forces the CPU twin). Any live function rejected
+  by the GPU falls through seamlessly to the CPU stub-and-retry loop.
 - **Exit**: standard process exit (normal drops and OS teardown).
 
 A program with proc macros runs the macro host's build inside this schedule ("Proc macros").
 
 ## Memory
 
-The loader's columns are handed to the expander without a copy (`Loaded::take_columns`). Interner copies (every check
-worker, lowering shard and env worker copies the interner) copy two flat tables (about 2 MB) and share the hash maps,
-frozen in layers (`concorde-ty` FORMAT.md, "T3").
+The loader's columns are handed to the expander without a copy (`Loaded::take_columns`). `concorde_ty::solve_cpu::Tcx`
+stores its frozen prefix tables (`base_ents`, `base_pool`) and hash-map layers in shared `Arc`s: cloning an interner for
+the check workers, env workers, and lowering shards copies **0 bytes** of the base tables (~100 MB eliminated), appending
+only newly interned types/lists to per-worker `own_ents`/`own_pool` vectors.
 
 A build touches about 2.2 GB. The front's GPU scratch pool (about 240 MB, idle since the signature consts' preparation)
 is released during lowering. What costs: a first-touch page fault about 3 us under load (several mappings fault in
@@ -194,7 +196,10 @@ the fuel limits (docs/GPU-SAFETY.md), `CONCORDE_MAX_RSS_MB` (the driver aborts p
 macro host processes a round's proc macros run on, default half the cores; `1` for macros that keep state between
 invocations).
 
-**Off-by-default paths:** `CONCORDE_CG=gpu` (code generation on the GPU).
+**Hardware capabilities & backend selection:** `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `gpu`,
+`no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery syscalls),
+`CONCORDE_CG=cpu` (force CPU codegen instead of the default dead-stripped GPU path), `CONCORDE_CHECK_CPU_ONLY=1`
+(disable GPU co-checking).
 
 **Used by the gates and tools:** `CONCORDE_THREADS` (worker threads; default the cores minus two, at most 16; results do
 not depend on it), `CONCORDE_CHAOS=<us>` (random pauses at hand-overs, for the repeats), `CONCORDE_BOOT=0` (no GPU boot,
@@ -229,8 +234,6 @@ Each measured on this machine; the numbers are the reason.
 - **CPU-walk + GPU-emit flat lowering** (removed): emission is 10-15% of lowering; the world queries the CPU walk made
   (layouts, instances, consts) were the rest. GPU lowering starts from build-wide layout & instance tables
   (`docs/GPU-FIRST.md`, `docs/LOWER.md`).
-- **Code generation on the GPU** (`CONCORDE_CG=gpu`, kept off until dead-stripping lands in Phase 2): 2.2-2.7 ms of
-  GPU time, byte-identical to the twin without stripping.
 - **A shared interner for check and lowering** (design B of "check and lower overlapped"): what an overlap can remove
   is about 4 ms between the last chunk and the shards, and a pipelined start already took it from 4.1 to 2.2 ms.
 - **Lowering in rounds** (deduplicated rounds, then a replay of phase A): every function once, but each round waited

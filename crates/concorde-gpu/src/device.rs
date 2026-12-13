@@ -10,6 +10,29 @@ use objc2_metal::{MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
 
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
+/// Runtime-queried capabilities of the active Metal device (zero hardcoded chip constants).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuCaps {
+    pub name: String,
+    pub recommended_max_working_set_bytes: u64,
+    pub max_buffer_bytes: usize,
+    pub has_unified_memory: bool,
+    pub max_threads_per_threadgroup: usize,
+}
+
+impl GpuCaps {
+    pub fn query(device: &ProtocolObject<dyn MTLDevice>) -> Self {
+        let tg = device.maxThreadsPerThreadgroup();
+        Self {
+            name: device.name().to_string(),
+            recommended_max_working_set_bytes: device.recommendedMaxWorkingSetSize(),
+            max_buffer_bytes: device.maxBufferLength(),
+            has_unified_memory: device.hasUnifiedMemory(),
+            max_threads_per_threadgroup: tg.width,
+        }
+    }
+}
+
 /// How well a device suits the compiler: unified memory counts most (the whole design shares buffers between CPU
 /// and GPU), then a device that is not the low-power one. Apple Silicon has exactly one device, so this only
 /// matters on Macs with several.

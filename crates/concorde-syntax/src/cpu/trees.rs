@@ -36,7 +36,11 @@ pub fn match_file(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mu
     stack.clear();
     let mut local = Local { bad: NONE, ..Default::default() };
     #[cfg(target_arch = "aarch64")]
-    let mut i = neon_blocks(cls, lo, hi, tm, stack, &mut local);
+    let mut i = if concorde_cpu::Capabilities::global().has_neon() {
+        neon_blocks(cls, lo, hi, tm, stack, &mut local)
+    } else {
+        lo
+    };
     #[cfg(not(target_arch = "aarch64"))]
     let mut i = lo;
     while i < hi {

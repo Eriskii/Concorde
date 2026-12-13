@@ -390,3 +390,87 @@ fn duplicate_import_names_bound_once() {
     assert!(ok, "dup_imports: exit");
     assert_eq!(out, "Hello, world!\n");
 }
+
+/// GPU dead-stripping (`Backend::compile_stripped`) must produce byte-identical executables to
+/// `CpuBackend::new().dead_strip(true)` (including unwind tables, symbols, dead data relocs, and ignored bad ops in
+/// unreachable functions).
+#[test]
+fn dead_strip_gpu_matches_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::{Caps, RelocTarget};
+    use concorde_codegen::opcodes::*;
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new().dead_strip(true);
+    let (g, c) = dirs();
+    let check_eq = |m: &ModuleBuf, name: &str, expect_out: Option<&str>| {
+        let (gp, cp) = (format!("{g}/strip_{name}"), format!("{c}/strip_{name}"));
+        be.compile_stripped(&ctx, m, &gp, true).unwrap_or_else(|e| panic!("{name}: GPU stripped failed: {e}"));
+        cpu.compile_collect(m, &cp).unwrap_or_else(|e| panic!("{name}: CPU stripped failed: {e:?}"));
+        let (a, b) = (std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap());
+        assert_eq!(a.len(), b.len(), "strip_{name}: file sizes differ");
+        if let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) {
+            panic!("strip_{name}: first differing byte at {i:#x} of {:#x}", a.len());
+        }
+        assert!(codesign_ok(&gp), "strip_{name}: codesign");
+        if let Some(want) = expect_out {
+            let (ok, out) = run(&gp);
+            assert!(ok, "strip_{name}: exit");
+            assert_eq!(out, want, "strip_{name}: output");
+        }
+    };
+    type Mk = Box<dyn Fn(&MetalContext) -> Result<ModuleBuf, String>>;
+    let progs: Vec<(&str, Mk, Option<&str>)> = vec![
+        ("hello", Box::new(demos::hello), Some("Hello, world!\n")),
+        ("tree300", Box::new(|g| demos::tree(g, 300)), None),
+        ("landing_pads", Box::new(demos::landing_pads), None),
+        ("statics", Box::new(concorde_codegen::demos_dyn::statics), None),
+        ("tls", Box::new(concorde_codegen::demos_dyn::tls), None),
+        ("calls", Box::new(concorde_codegen::demos_call::program), None),
+    ];
+    for (name, mk, want) in progs {
+        let m = mk(&ctx).unwrap();
+        check_eq(&m, name, want);
+    }
+    // Random modules with names (mix of live and dead functions; clear random call `b` fields so they aren't bogus
+    // cross-function landing pad block ids).
+    for seed in 0..8u64 {
+        let p = Params { funcs: 12 + seed as usize * 6, ops_per_func: 80, blocks_per_func: 4, wild_one_in: 0 };
+        let mut m = random_module(&ctx, seed, &p).unwrap();
+        for op in &mut m.ops.as_mut_slice()[..m.n_ops] {
+            if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
+                op.b = 0;
+            }
+        }
+        m.names = (0..m.n_funcs).map(|f| if f % 2 == 0 { format!("_sf{f}_{seed}").into() } else { "".into() }).collect();
+        check_eq(&m, &format!("rand{seed}"), None);
+    }
+    // Dead data item pointing to a dead function + unemittable op in an unreachable function: GPU skips dead ops cleanly
+    // and matches `CpuBackend::dead_strip(true).compile_collect` byte-for-byte.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let (main, dead_via_y, dead_bad) = (m.declare_func(), m.declare_func(), m.declare_func());
+    m.entry_func = main.0;
+    let y = m.add_data(&[0; 16], 8);
+    m.add_reloc(y + 8, RelocTarget::Func(dead_via_y), 0);
+    m.data_items = vec![(y, 16)];
+    let mut b = FuncBuilder::new(&mut m, dead_via_y, 0);
+    b.ret();
+    b.finish();
+    let mut b = FuncBuilder::new(&mut m, dead_bad, 0);
+    let (p, v) = (b.slot(TY_PTR), b.slot(TY_I64));
+    b.load(TY_I64, v, p, 5); // unaligned offset: rejected if emitted, ignored because dead
+    b.ret();
+    b.finish();
+    let mut b = FuncBuilder::new(&mut m, main, 0);
+    let fd = b.konst_new(TY_I32, 1);
+    let ptr = b.slot(TY_PTR);
+    b.global_addr(ptr, true, msg);
+    let n = b.konst_new(TY_I64, 3);
+    b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+    let rc = b.konst_new(TY_I32, 0);
+    b.ret_val(TY_I32, rc);
+    b.finish();
+    check_eq(&m, "dead_bad", Some("ok\n"));
+}

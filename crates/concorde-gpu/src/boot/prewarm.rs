@@ -122,6 +122,9 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// and source is skipped. Give it every library the run is likely to need, with all their kernels: a context that
 /// declares the same libraries (`register_all`) adopts the results when it prewarms them.
 pub fn prewarm(specs: &[LibrarySpec]) {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return;
+    }
     super::start();
     register(specs);
 }

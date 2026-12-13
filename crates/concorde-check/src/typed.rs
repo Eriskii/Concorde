@@ -123,7 +123,7 @@ impl Completer {
         }
         let i = (t - self.lo) as usize;
         if i >= self.has.len() {
-            for id in self.lo + self.has.len() as u32..tcx.ents.len() as u32 {
+            for id in self.lo + self.has.len() as u32..tcx.n_ents() as u32 {
                 let e = tcx.ent(id);
                 let mut h = e[0] == tk::CLOSURE && self.map.contains_key(&e[1]);
                 if !h {

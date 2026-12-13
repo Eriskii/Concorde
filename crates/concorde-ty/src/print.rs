@@ -2,7 +2,7 @@
 //! `concorde-oracle --sigs` (after the same erasure of the oracle's text).
 
 use crate::consts::{ABI_NAMES, CONST_TAG, FLOAT_NAMES, INT_NAMES, UINT_NAMES, ck, err, fnh, tk, ty};
-use crate::interner::TyView;
+use crate::interner::TcxView;
 
 /// Names the printer needs (implemented by the harness over the symbol table and the resolver's defs).
 pub trait Names {
@@ -32,7 +32,7 @@ pub type ClosureName<'a> = &'a dyn Fn(u32) -> Option<(String, u32, bool)>;
 pub type OwnArgs<'a> = &'a dyn Fn(u32) -> Option<usize>;
 
 pub struct Printer<'a> {
-    pub view: TyView<'a>,
+    pub view: TcxView<'a>,
     pub names: &'a dyn Names,
     /// Nesting of the type being printed (`MAX_DEPTH` bounds it).
     depth: std::cell::Cell<u32>,
@@ -52,8 +52,15 @@ pub const MAX_TEXT: usize = 1 << 16;
 const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
-    pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names, depth: std::cell::Cell::new(0), rust: None, own: None, bound: Default::default() }
+    pub fn new(view: impl Into<TcxView<'a>>, names: &'a dyn Names) -> Self {
+        Printer {
+            view: view.into(),
+            names,
+            depth: std::cell::Cell::new(0),
+            rust: None,
+            own: None,
+            bound: Default::default(),
+        }
     }
 
     /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.

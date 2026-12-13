@@ -95,7 +95,7 @@ impl Cx<'_> {
                 && self.w.kind(fp) == concorde_resolve::consts::dk::TRAIT
                 && let Some(dout) = decl_out
                 && let concorde_ty::solve_cpu::Instance::Item { def: g, args: ga } =
-                    self.lc.tcx.solver.resolve_instance(f, &args, 0)
+                    self.resolve_instance(f, &args)
                 && g != f
             {
                 let gdecl = self.w.ty_of[g as usize];

@@ -26,7 +26,7 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
@@ -51,10 +51,10 @@ fn after_import<'w>(
 ) -> usize {
     let Some(a) = after else { return 0 };
     let _span = concorde_cpu::trace::span("check: work after the middle chunk's import");
-    let n0 = dst.ents.len() + dst.pool.len();
+    let n0 = dst.n_ents() + dst.pool_len();
     let table = later.and_then(|l| l.get()).and_then(|x| x.as_ref()).map(|(_, t)| t.view());
     a(dst, table, next_closure);
-    dst.ents.len() + dst.pool.len() - n0
+    dst.n_ents() + dst.pool_len() - n0
 }
 
 /// The results as lowering's session takes them (`Session::fill_shared`): each in an `Arc`, in body order, by def, and
@@ -441,16 +441,21 @@ pub fn run_typed_shared<'w>(
     };
     // The workers' solvers (their interner copies and caches: tens of MB each), freed on a thread of their own after
     // the check rather than by the workers on their way out, which the check's end waited for (about 0.8 ms).
-    let graves: Mutex<Vec<concorde_ty::solve_cpu::Owned>> = Mutex::new(Vec::with_capacity(2 * threads));
+    let graves: Mutex<Vec<concorde_ty::solve_cpu::Owned>> = Mutex::new(Vec::with_capacity(2 * (threads + 1)));
     let t0 = Instant::now();
     // When the last worker stopped checking (ns after `t0`).
     let check_ns = AtomicU64::new(0);
     let (n_before, shared) = {
+        use crate::gpu2::co_check;
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
-        let next = AtomicUsize::new(0);
-        let left = AtomicUsize::new(threads);
-        let (slots, setup, panics, next, left, check_ns) = (&slots, &setup, &panics, &next, &left, &check_ns);
+        let use_gpu = co_check::enabled() && n_chunks >= 4;
+        let states: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(co_check::UNCLAIMED)).collect();
+        let cpu_next = AtomicUsize::new(0);
+        let gpu_next = AtomicUsize::new(n_chunks);
+        let left = AtomicUsize::new(threads + use_gpu as usize);
+        let (slots, setup, panics, states, cpu_next, gpu_next, left, check_ns) =
+            (&slots, &setup, &panics, &states[..], &cpu_next, &gpu_next, &left, &check_ns);
         let graves = &graves;
         std::thread::scope(|sc| {
             for _ in 0..threads {
@@ -462,19 +467,17 @@ pub fn run_typed_shared<'w>(
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     // The interner this worker's solver started from, and the env table it reads, if any.
                     let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
-                    // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
-                    // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
-                    // results. Imported chunks waiting to be finished go first.
+                    // Chunks are claimed dynamically from the front of the dual-ended queue while the GPU feeder
+                    // claims batches from the back. Imported chunks waiting to be finished go first.
                     loop {
                         concorde_cpu::chaos::pause();
                         if let Some(j) = fin.try_pop() {
                             fin.run(j);
                             continue;
                         }
-                        let c = next.fetch_add(1, Ordering::Relaxed);
-                        if c >= n_chunks {
+                        let Some(c) = co_check::claim_front(states, cpu_next) else {
                             break;
-                        }
+                        };
                         if on.1.is_none()
                             && let Some(Some((t, table))) = later.and_then(|l| l.get())
                         {
@@ -490,13 +493,13 @@ pub fn run_typed_shared<'w>(
                         }
                         let span = concorde_cpu::trace::span("check chunk");
                         let r = ranges[c].clone();
-                        // SAFETY: chunk `c`'s bodies, which only this worker reads until it hands the chunk's results
-                        // over below (no solver keeps a reference into a body: `Solver` holds the world and the env
-                        // table only); the chunk's finishing empties them after that.
+                        // SAFETY: chunk `c` was exclusively claimed via `states[c]` CAS; only this worker reads its
+                        // bodies until it hands the chunk's results over below, after which finishing empties them.
                         let part: &[Body] = unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) };
                         let local: Vec<usize> = (0..r.len()).collect();
                         let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
                         drop(span);
+                        states[c].store(co_check::DONE, Ordering::Release);
                         slots.lock().unwrap()[c] = Some(out);
                         // The chunk, and those after it already checked, if it is the next to import.
                         icx.run();
@@ -515,6 +518,63 @@ pub fn run_typed_shared<'w>(
                 })
                 .expect("checker thread");
             }
+            if use_gpu {
+                let b = std::thread::Builder::new().name("check-gpu-feeder".into()).stack_size(256 << 20);
+                b.spawn_scoped(sc, move || {
+                    let span = concorde_cpu::trace::span("check gpu feeder");
+                    let mut solver: Option<Solver> = None;
+                    let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
+                    loop {
+                        concorde_cpu::chaos::pause();
+                        if let Some(j) = fin.try_pop() {
+                            fin.run(j);
+                            continue;
+                        }
+                        let claimed = co_check::claim_back_batch(states, gpu_next, co_check::GPU_BATCH_CHUNKS);
+                        if claimed.is_empty() {
+                            break;
+                        }
+                        if on.1.is_none()
+                            && let Some(Some((t, table))) = later.and_then(|l| l.get())
+                        {
+                            let s = Solver::with_envs(w, t.clone(), table.view());
+                            if let Some(old) = solver.replace(s) {
+                                graves.lock().unwrap().push(old.into_owned());
+                            }
+                            on = (t, Some(table.view()));
+                        }
+                        // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
+                        // thread reads or writes its bodies until its results are placed in `slots` below.
+                        let batch: Vec<(usize, &[Body])> = claimed
+                            .iter()
+                            .map(|&c| {
+                                let r = ranges[c].clone();
+                                (c, unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) })
+                            })
+                            .collect();
+                        let done = co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut solver, panics);
+                        {
+                            let mut sl = slots.lock().unwrap();
+                            for (c, out) in done {
+                                states[c].store(co_check::DONE, Ordering::Release);
+                                sl[c] = Some(out);
+                            }
+                        }
+                        icx.run();
+                    }
+                    if let Some(s) = solver.take() {
+                        graves.lock().unwrap().push(s.into_owned());
+                    }
+                    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(span);
+                    while let Some(j) = fin.pop_wait() {
+                        fin.run(j);
+                    }
+                })
+                .expect("check gpu feeder thread");
+            }
             // This thread: the import's destination, a copy of the interner the workers read (of the env table's, once
             // it is filled); then the chunks checked meanwhile, and finishing chunks with the workers.
             // The queue is closed however this ends (the workers then stop waiting for jobs).
@@ -530,7 +590,7 @@ pub fn run_typed_shared<'w>(
                 let _span = concorde_cpu::trace::span("check: copy the interner for the import");
                 from.clone()
             };
-            let n_before = dst.ents.len() + dst.pool.len();
+            let n_before = dst.n_ents() + dst.pool_len();
             let imp = Import::new(&mut dst, base, w.defs.len() as u32).state();
             let mut st = Imports {
                 dst,
@@ -556,7 +616,7 @@ pub fn run_typed_shared<'w>(
         icx.state.into_inner().unwrap().expect("the import's destination");
     // Closures the process makes from now on get numbers past those the import gave out.
     crate::closure::note_closures_used(imp.closures_taken());
-    let new_types = dst.ents.len() + dst.pool.len() - n_before - sig_words;
+    let new_types = dst.n_ents() + dst.pool_len() - n_before - sig_words;
     let check_ms = match check_ns.load(Ordering::Relaxed) {
         0 => t0.elapsed().as_secs_f64() * 1e3,
         ns => ns as f64 / 1e6,

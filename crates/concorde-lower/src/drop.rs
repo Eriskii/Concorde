@@ -452,7 +452,7 @@ impl Fx<'_, '_, '_> {
         if self.cx.has_drop_impl(t) {
             let drop_tr = self.cx.w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
             let m = self.cx.w.trait_fns.get(&drop_tr).and_then(|v| v.first().copied()).ok_or("Drop::drop")?;
-            let Instance::Item { def, args } = self.cx.lc.tcx.solver.resolve_instance(m, &[t], 0) else {
+            let Instance::Item { def, args } = self.cx.resolve_instance(m, &[t]) else {
                 return Err("Drop impl not resolved".into());
             };
             let f = self.cx.func_id(self.b.m, Key::item(def, args));

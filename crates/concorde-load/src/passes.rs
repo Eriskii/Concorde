@@ -153,7 +153,7 @@ fn marker_tokens(class: &[u8], mut f: impl FnMut(usize)) {
     let n = class.len();
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
         // SAFETY: loads read `class[i..i + 16]`, inside the slice by the loop condition.
         unsafe {

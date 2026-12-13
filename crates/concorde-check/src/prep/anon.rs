@@ -31,7 +31,7 @@ fn is_type(kind: u16) -> bool {
 
 /// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`).
 fn has_candidate(tcx: &Tcx, t: u32) -> bool {
-    if t == 0 || t as usize >= tcx.ents.len() {
+    if t == 0 || t as usize >= tcx.n_ents() {
         return false;
     }
     if tcx.kind(t) == tk::ERROR {
@@ -139,7 +139,7 @@ fn fold_prim_layout(toks: &[String]) -> Vec<String> {
 /// else.
 fn const_item_value(d: &Dump<'_>, w: &World, tcx: &Tcx, it: u32) -> Option<u64> {
     let t = w.ty_of[it as usize];
-    if t == 0 || t as usize >= tcx.ents.len() {
+    if t == 0 || t as usize >= tcx.n_ents() {
         return None;
     }
     let [kind, width, ..] = tcx.ent(t);
@@ -324,7 +324,7 @@ impl Rw<'_, '_> {
     /// skipped), tuples, references, pointers and slices with their parts. Where the shapes differ (a type alias the
     /// header lowering expanded, defaults left out) nothing more is rewritten there.
     fn walk(&mut self, tcx: &mut Tcx, t: u32, n: u32) -> u32 {
-        if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+        if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
             return t;
         }
         let d = self.d;

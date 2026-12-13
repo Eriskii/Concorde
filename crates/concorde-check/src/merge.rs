@@ -36,7 +36,7 @@ pub struct Base {
 
 impl Base {
     pub fn of(t: &Tcx) -> Base {
-        Base { n_types: t.ents.len() as u32, pool: t.pool.len() as u32 }
+        Base { n_types: t.n_ents() as u32, pool: t.pool_len() as u32 }
     }
 }
 
@@ -585,7 +585,7 @@ mod tests {
             let mut imp = Import::new(&mut dst, Base::of(&post), 1000);
             imp.chunk(d).body(&mut tb2);
             imp.chunk(&ec.d).body(&mut tc);
-            (dst.ents.clone(), dst.pool.clone(), tb2.ty, tb2.ret, tc.ty)
+            (dst.to_ents_vec(), dst.to_pool_vec(), tb2.ty, tb2.ret, tc.ty)
         };
         assert_eq!(run(&da, &ta), run(&db, &tb));
     }

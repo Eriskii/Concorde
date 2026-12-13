@@ -158,6 +158,10 @@ fn wait_for_room() {
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn live_is_empty() -> bool {
+    lock(&FLIGHTS).live.is_empty()
+}
+
 /// Registers `cmd` (about to be committed): its scheduled and completed handlers fill in its record. Returns its id
 /// (what `guard::WaitWatch` names). `kernels` are the pipelines bound; a command buffer made outside `CommandBatch`
 /// has a `label`, its name in the timeline (the committing span's otherwise).
@@ -168,6 +172,7 @@ pub(crate) fn register(
     start: Option<&StartMark>,
 ) -> u64 {
     wait_for_room();
+    let _commit = crate::guard::begin_commit();
     let id = NEXT_ID.fetch_add(1, Relaxed);
     let trace =
         trace::enabled().then(|| (if label.is_empty() { trace::current() } else { label.to_string() }, trace::now()));
@@ -209,6 +214,7 @@ pub(crate) fn register(
     }
     let observe = f.start.is_some();
     lock(&FLIGHTS).live.push(f);
+    drop(_commit);
     if observe {
         static OBSERVER: Once = Once::new();
         OBSERVER.call_once(|| {
@@ -233,8 +239,12 @@ fn retire(id: u64) {
         }
         r.recent.push_back(f);
     }
+    let empty = r.live.is_empty();
     drop(r);
     RETIRED.notify_all();
+    if empty {
+        crate::guard::on_flights_empty();
+    }
 }
 
 /// Notes when each command buffer in flight is first seen executing. A thread of its own, so that a Metal call that

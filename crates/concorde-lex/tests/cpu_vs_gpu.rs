@@ -277,3 +277,54 @@ fn a_panic_in_a_reader_ends_the_lex_instead_of_hanging_it() {
     assert!(panicked);
     assert_eq!(tokens, 200 * 6);
 }
+
+#[test]
+fn lex_auto_routes_by_size_and_matches_twin() {
+    // Small batch (< GPU_MIN_BYTES) routes to CPU even when a GPU lexer is provided.
+    let small_files: Vec<String> = (0..16).map(|i| format!("pub fn f{i}(x: u32) -> u32 {{ x + {i} }}\n")).collect();
+    let small_refs: Vec<&[u8]> = small_files.iter().map(|s| s.as_bytes()).collect();
+    let (small_src, small_fs) = concat(&small_refs);
+    assert!(small_src.len() < concorde_lex::GPU_MIN_BYTES);
+    let small_ref = lexer().lex_blocking(&small_src, &small_fs).unwrap();
+    common::with_gpu(256, |ctx, gpu| {
+        let out = concorde_lex::lex_auto(Some((ctx, gpu)), lexer(), &small_src, &small_fs).unwrap();
+        assert!(!out.is_gpu(), "small batch should stay on CPU");
+        assert_eq!(out.token_count(), small_ref.token_count());
+        assert_eq!(out.kind(), small_ref.kind());
+        assert_eq!(out.aux(), small_ref.aux());
+    });
+
+    // Large multi-file batch (>= GPU_MIN_BYTES) routes to GPU when available and matches CpuLexer byte for byte.
+    let big_files: Vec<String> = (0..64)
+        .map(|f| {
+            let mut s = format!("pub mod m{f} {{\n");
+            for i in 0..250 {
+                s.push_str(&format!("    pub fn f{f}_{i}(x: u32) -> u32 {{ x + {i}u32 }}\n"));
+            }
+            s.push_str("}\n");
+            s
+        })
+        .collect();
+    let big_refs: Vec<&[u8]> = big_files.iter().map(|s| s.as_bytes()).collect();
+    let (big_src, big_fs) = concat(&big_refs);
+    assert!(big_src.len() >= concorde_lex::GPU_MIN_BYTES);
+    let big_ref = lexer().lex_blocking(&big_src, &big_fs).unwrap();
+    common::with_gpu(256, |ctx, gpu| {
+        let out = concorde_lex::lex_auto(Some((ctx, gpu)), lexer(), &big_src, &big_fs).unwrap();
+        assert_eq!(out.is_gpu(), concorde_cpu::Capabilities::global().has_gpu());
+        assert_eq!(out.token_count(), big_ref.token_count());
+        assert_eq!(out.symbol_count(), big_ref.symbol_count());
+        assert_eq!(out.kind(), big_ref.kind());
+        assert_eq!(out.flags(), big_ref.flags());
+        assert_eq!(out.lo(), big_ref.lo());
+        assert_eq!(out.hi(), big_ref.hi());
+        assert_eq!(out.aux(), big_ref.aux());
+        assert_eq!(out.sym_lo(), big_ref.sym_lo());
+        assert_eq!(out.sym_hi(), big_ref.sym_hi());
+        assert_eq!(out.status(), big_ref.status());
+    });
+    let cpu_only = concorde_lex::lex_auto(None, lexer(), &big_src, &big_fs).unwrap();
+    assert!(!cpu_only.is_gpu());
+    assert_eq!(cpu_only.token_count(), big_ref.token_count());
+    assert_eq!(cpu_only.aux(), big_ref.aux());
+}

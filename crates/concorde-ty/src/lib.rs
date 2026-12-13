@@ -30,7 +30,7 @@ use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use fuel::FuelOpts;
 pub use input::{TokenView, TyInput, TyWellKnown};
-pub use interner::{Caps, Interner, TyEntry, TyView};
+pub use interner::{Caps, Interner, TcxView, TyEntry, TyView};
 pub use pipeline::{
     INST_ROUNDS, LowerBegun, lower_headers, lower_headers_begin, lower_headers_reserved, run as lower_once,
 };

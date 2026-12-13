@@ -58,7 +58,7 @@ pub struct Remap<'a> {
 
 impl<'a> Remap<'a> {
     pub fn new(src: &'a Tcx, dst: &'a mut Tcx, defs: &'a DefMap) -> Remap<'a> {
-        Remap { src, dst, defs, tys: vec![UNSET; src.ents.len()], lists: FxMap::default(), stack: vec![], missing: 0 }
+        Remap { src, dst, defs, tys: vec![UNSET; src.n_ents()], lists: FxMap::default(), stack: vec![], missing: 0 }
     }
 
     fn def(&mut self, d: u32) -> u32 {
@@ -186,7 +186,7 @@ impl<'a> Remap<'a> {
 
     /// Maps every type of the source (in id order: a type's parts are older than it) and the lists they hold.
     pub fn all_types(&mut self) {
-        for t in 1..self.src.ents.len() as u32 {
+        for t in 1..self.src.n_ents() as u32 {
             self.ty(t);
         }
     }

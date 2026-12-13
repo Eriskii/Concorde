@@ -7,6 +7,8 @@
 //! | `probe` | K2, method probing as a join: the twin (sorted tables, bounded matcher) and today's structures |
 //! | `probe_src` | extracts `ProbeData` (method calls, traits in scope, sorted method & deref tables) from checked bodies |
 //! | `probe_metal` | K2 on the GPU (`shaders/gpu2_probe.metal`) |
+//! | `co_check` | capability-aware GPU + CPU co-checker over `gpu::punify_metal` wired into `typed_run` |
+pub mod co_check;
 pub mod intern;
 pub mod intern_metal;
 pub mod probe;

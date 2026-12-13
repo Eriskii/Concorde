@@ -122,6 +122,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     tail: Tail,
     rounds: usize,
     crates: (Option<usize>, Option<u16>),
+    awake: Option<concorde_gpu::awake::Awake>,
     side: &S,
 ) -> Result<(Front, R), String> {
     // The crates spliced (`..limit`, all with `None`), and the first crate whose bodies get their paths (all with `None`).
@@ -187,7 +188,8 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     let body_paths_deferred = body_on && opts.defer_body_paths;
     let (resolved, lowered, body_paths, body_paths_pending) = if body_paths_deferred {
         let reserves = (Some(resolve_reserve), reserve.take().unwrap());
-        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, &mut tm)?;
+        let c =
+            crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, awake, &mut tm)?;
         trace_resolve(&ex, &merged, &c.resolved, tm.resolve);
         (c.resolved, c.lowered, None, c.bodies)
     } else {
@@ -211,6 +213,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         let _span = trace::span("front: collect");
         let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve.take().unwrap())?;
         tm.collect = ms(t);
+        drop(awake);
         (resolved, lowered, body_paths, None)
     };
     let w = Instant::now();

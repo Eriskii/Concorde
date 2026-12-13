@@ -80,7 +80,7 @@ impl<'a> Import<'a> {
         if d > FUEL {
             return concorde_ty::consts::ty::ERROR;
         }
-        let [k, a, b, _] = self.src.ents[t as usize];
+        let [k, a, b, _] = self.src.ent(t);
         let x = match k {
             tk::TUPLE => {
                 let l = self.args(dst, a, d + 1);

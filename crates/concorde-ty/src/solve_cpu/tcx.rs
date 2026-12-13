@@ -2,9 +2,10 @@
 //! Ids of types the GPU made are unchanged, so everything T1 and T2 produced stays valid. Equal types have equal ids.
 
 use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck, tf, tk};
-use crate::interner::{TyView, own_flags};
+use crate::interner::{TcxView, TyView, own_flags};
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 /// A fast non-cryptographic hasher (the keys are small integers).
 #[derive(Default, Clone, Copy)]
@@ -114,26 +115,32 @@ impl Maps {
     }
 }
 
-/// The maps of one stretch of an interner (its types and lists from the previous layer's lengths up to `n_types` and
-/// `pool_len`), frozen and shared read-only by every copy made since: a check worker, an env worker or a lowering shard
-/// reads the shared tables (one copy, sized for a cluster's L2) instead of copying them, and adds what it interns to
-/// maps of its own.
+/// The maps of one stretch of an interner, frozen and shared read-only by every copy made since: a check worker, an env
+/// worker or a lowering shard reads the shared tables instead of copying them, and adds what it interns to maps of its
+/// own.
 struct Layer {
     maps: Maps,
-    n_types: usize,
-    pool_len: usize,
+}
+
+/// Cached frozen snapshot for `Tcx::clone` when `self` has unfrozen `own_*` additions.
+struct Snap {
+    ents: Arc<[[u32; 4]]>,
+    pool: Arc<[u32]>,
+    layer: Option<Arc<Layer>>,
 }
 
 pub struct Tcx {
-    pub ents: Vec<[u32; 4]>,
-    pub pool: Vec<u32>,
+    base_ents: Arc<[[u32; 4]]>,
+    own_ents: Vec<[u32; 4]>,
+    base_pool: Arc<[u32]>,
+    own_pool: Vec<u32>,
     /// The frozen maps of the prefix this interner was copied from, oldest first, and those of what it added since
     /// (`own`). Each layer holds only keys the ones before it lack, and they are looked up in order, so ids are those
     /// one map over everything would give.
-    layers: Vec<std::sync::Arc<Layer>>,
+    layers: Vec<Arc<Layer>>,
     own: Maps,
-    /// `own` frozen for this interner's copies, made by the first `clone` (and again after it grew).
-    snap: std::sync::Mutex<Option<std::sync::Arc<Layer>>>,
+    /// Frozen tables + maps for unfrozen `clone` calls, made once per `(n_ents, pool_len)`.
+    snap: Mutex<Option<Snap>>,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
@@ -142,17 +149,48 @@ pub struct Tcx {
 }
 
 impl Clone for Tcx {
-    /// A copy that shares this interner's frozen maps (its own frozen once per length of `self`) and starts with empty
-    /// maps of its own: copying an interner copies its tables, not its hash maps.
+    /// Shares this interner's frozen tables and hash maps via `Arc` (0-byte copy when frozen), starting with empty
+    /// `own_*` extensions.
     fn clone(&self) -> Tcx {
+        if self.own_ents.is_empty() && self.own_pool.is_empty() && self.own.is_empty() {
+            return Tcx {
+                base_ents: Arc::clone(&self.base_ents),
+                own_ents: Vec::new(),
+                base_pool: Arc::clone(&self.base_pool),
+                own_pool: Vec::new(),
+                layers: self.layers.clone(),
+                own: Maps::default(),
+                snap: Mutex::new(None),
+                scratch: Default::default(),
+                infer_ids: self.infer_ids.clone(),
+            };
+        }
+        let n_ents = self.n_ents();
+        let pool_len = self.pool_len();
+        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = match g.as_ref() {
+            Some(s) if s.ents.len() == n_ents && s.pool.len() == pool_len => s,
+            _ => {
+                let ents =
+                    if self.own_ents.is_empty() { Arc::clone(&self.base_ents) } else { Arc::from(self.to_ents_vec()) };
+                let pool =
+                    if self.own_pool.is_empty() { Arc::clone(&self.base_pool) } else { Arc::from(self.to_pool_vec()) };
+                let layer = (!self.own.is_empty()).then(|| Arc::new(Layer { maps: self.own.clone() }));
+                g.insert(Snap { ents, pool, layer })
+            }
+        };
         let mut layers = self.layers.clone();
-        layers.extend(self.own_frozen());
+        if let Some(l) = &snap.layer {
+            layers.push(Arc::clone(l));
+        }
         Tcx {
-            ents: self.ents.clone(),
-            pool: self.pool.clone(),
+            base_ents: Arc::clone(&snap.ents),
+            own_ents: Vec::new(),
+            base_pool: Arc::clone(&snap.pool),
+            own_pool: Vec::new(),
             layers,
             own: Maps::default(),
-            snap: std::sync::Mutex::new(None),
+            snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: self.infer_ids.clone(),
         }
@@ -160,66 +198,127 @@ impl Clone for Tcx {
 }
 
 impl Tcx {
-    /// Copies the GPU interner. Flags are recomputed so that consts count (a const parameter is `HAS_PARAM`).
+    /// Copies the GPU interner into frozen shared `Arc` base tables. Flags are recomputed so that consts count (a const
+    /// parameter is `HAS_PARAM`).
     pub fn from_view(v: TyView<'_>, pool_words: usize) -> Tcx {
         let n = v.n_types;
+        let own_ents = v.ents[..n].to_vec();
+        let base_pool: Arc<[u32]> = Arc::from(&v.pool[..pool_words.max(1)]);
+        let mut own = Maps::default();
+        own.tmap.reserve(n);
+        for (id, e) in own_ents.iter().enumerate().skip(1) {
+            own.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+        }
         let mut t = Tcx {
-            ents: v.ents[..n].to_vec(),
-            pool: v.pool[..pool_words.max(1)].to_vec(),
+            base_ents: Arc::from(Vec::new()),
+            own_ents,
+            base_pool,
+            own_pool: Vec::new(),
             layers: Vec::new(),
-            own: Maps::default(),
-            snap: std::sync::Mutex::new(None),
+            own,
+            snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: Vec::new(),
         };
-        t.own.tmap.reserve(n);
-        for id in 1..n {
-            let e = t.ents[id];
-            t.own.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
-        }
         let mut p = 0usize;
-        while p < t.pool.len() {
-            let len = t.pool[p] as usize;
-            if p + 1 + len > t.pool.len() {
+        while p < t.base_pool.len() {
+            let len = t.base_pool[p] as usize;
+            if p + 1 + len > t.base_pool.len() {
                 break;
             }
-            let elems = &t.pool[p + 1..p + 1 + len];
-            let h = list_hash(elems);
-            if t.find_list(h, elems).is_none() {
+            let h = list_hash(&t.base_pool[p + 1..p + 1 + len]);
+            if t.find_list(h, &t.base_pool[p + 1..p + 1 + len]).is_none() {
                 t.add_list(h, p as u32 + 1);
             }
             p += len + 1;
         }
         for id in 1..n {
-            let e = t.ents[id];
-            t.ents[id][3] = t.flags_for(e[0], e[1], e[2]);
+            let e = t.own_ents[id];
+            t.own_ents[id][3] = t.flags_for(e[0], e[1], e[2]);
         }
+        t.freeze();
         t
     }
 
-    pub fn view(&self) -> TyView<'_> {
-        TyView { ents: &self.ents, pool: &self.pool, n_types: self.ents.len() }
+    pub fn view(&self) -> TcxView<'_> {
+        TcxView {
+            base_ents: &self.base_ents,
+            own_ents: &self.own_ents,
+            base_pool: &self.base_pool,
+            own_pool: &self.own_pool,
+            n_types: self.n_ents(),
+        }
+    }
+
+    #[inline]
+    pub fn n_ents(&self) -> usize {
+        self.base_ents.len() + self.own_ents.len()
+    }
+
+    #[inline]
+    pub fn pool_len(&self) -> usize {
+        self.base_pool.len() + self.own_pool.len()
     }
 
     #[inline]
     pub fn ent(&self, t: u32) -> [u32; 4] {
-        self.ents[t as usize]
+        let i = t as usize;
+        let bl = self.base_ents.len();
+        if i < bl { self.base_ents[i] } else { self.own_ents[i - bl] }
     }
 
     #[inline]
     pub fn kind(&self, t: u32) -> u32 {
-        self.ents[t as usize][0]
+        self.ent(t)[0]
     }
 
     #[inline]
     pub fn flags(&self, t: u32) -> u32 {
-        if t == UNSET || t == 0 || t & CONST_TAG != 0 { 0 } else { self.ents[t as usize][3] }
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 { 0 } else { self.ent(t)[3] }
     }
 
     #[inline]
     pub fn list(&self, id: u32) -> &[u32] {
-        let len = self.pool[id as usize - 1] as usize;
-        &self.pool[id as usize..id as usize + len]
+        let i = id as usize;
+        let bl = self.base_pool.len();
+        if i <= bl {
+            let len = self.base_pool[i - 1] as usize;
+            &self.base_pool[i..i + len]
+        } else {
+            let o = i - bl;
+            let len = self.own_pool[o - 1] as usize;
+            &self.own_pool[o..o + len]
+        }
+    }
+
+    /// Copy of entries `[start..n_ents()]`.
+    pub fn ents_from(&self, start: usize) -> Vec<[u32; 4]> {
+        copy_from(&self.base_ents, &self.own_ents, start)
+    }
+
+    /// Copy of pool words `[start..pool_len()]`.
+    pub fn pool_from(&self, start: usize) -> Vec<u32> {
+        copy_from(&self.base_pool, &self.own_pool, start)
+    }
+
+    /// Materializes the full entries `Vec` (for rare offline callers).
+    pub fn to_ents_vec(&self) -> Vec<[u32; 4]> {
+        self.ents_from(0)
+    }
+
+    /// Materializes the full list-pool `Vec` (for rare offline callers).
+    pub fn to_pool_vec(&self) -> Vec<u32> {
+        self.pool_from(0)
+    }
+
+    /// Hashes all entries and pool words identically to `Vec::hash` (`&[[u32; 4]]::hash` and `&[u32]::hash`).
+    pub fn hash_tables<H: Hasher>(&self, h_ents: &mut H, h_pool: &mut H) {
+        h_ents.write_usize(self.n_ents());
+        Hash::hash_slice(&self.base_ents, h_ents);
+        Hash::hash_slice(&self.own_ents, h_ents);
+        h_pool.write_usize(self.pool_len());
+        Hash::hash_slice(&self.base_pool, h_pool);
+        Hash::hash_slice(&self.own_pool, h_pool);
     }
 
     pub fn intern_list(&mut self, elems: &[u32]) -> u32 {
@@ -230,9 +329,9 @@ impl Tcx {
         if let Some(id) = self.find_list(h, elems) {
             return id;
         }
-        self.pool.push(elems.len() as u32);
-        let id = self.pool.len() as u32;
-        self.pool.extend_from_slice(elems);
+        self.own_pool.push(elems.len() as u32);
+        let id = self.pool_len() as u32;
+        self.own_pool.extend_from_slice(elems);
         self.add_list(h, id);
         id
     }
@@ -282,34 +381,15 @@ impl Tcx {
         self.own.tmap.get(&key).copied()
     }
 
-    /// This interner's own maps, frozen for its copies (`Clone`; `None` when it added nothing to its layers): made once
-    /// per length and kept for the next copy.
-    fn own_frozen(&self) -> Option<std::sync::Arc<Layer>> {
-        if self.own.is_empty() {
-            return None;
-        }
-        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = g.as_ref()
-            && s.n_types == self.ents.len()
-            && s.pool_len == self.pool.len()
-        {
-            return Some(s.clone());
-        }
-        let l =
-            std::sync::Arc::new(Layer { maps: self.own.clone(), n_types: self.ents.len(), pool_len: self.pool.len() });
-        *g = Some(l.clone());
-        Some(l)
-    }
-
-    /// Freezes this interner's own maps into a layer (no copy): its copies share them from then on, and what it
-    /// interns later goes into new maps of its own. For an interner many threads copy (the tables' interner before the
-    /// check, whose workers each copy it).
+    /// Freezes this interner's own tables and maps into shared `Arc` storage so subsequent `clone`s copy 0 bytes of
+    /// entries/pool/maps.
     pub fn freeze(&mut self) {
-        if self.own.is_empty() {
-            return;
+        merge_arc(&mut self.base_ents, &mut self.own_ents);
+        merge_arc(&mut self.base_pool, &mut self.own_pool);
+        if !self.own.is_empty() {
+            let maps = std::mem::take(&mut self.own);
+            self.layers.push(Arc::new(Layer { maps }));
         }
-        let maps = std::mem::take(&mut self.own);
-        self.layers.push(std::sync::Arc::new(Layer { maps, n_types: self.ents.len(), pool_len: self.pool.len() }));
         *self.snap.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -326,7 +406,7 @@ impl Tcx {
         } else if e & CONST_TAG != 0 {
             self.const_flags(e & !CONST_TAG)
         } else {
-            self.ents[e as usize][3]
+            self.ent(e)[3]
         }
     }
 
@@ -396,8 +476,8 @@ impl Tcx {
             return id;
         }
         let f = self.flags_for(kind, a, b);
-        let id = self.ents.len() as u32;
-        self.ents.push([kind, a, b, f]);
+        let id = self.n_ents() as u32;
+        self.own_ents.push([kind, a, b, f]);
         self.own.tmap.insert((kind, a, b), id);
         id
     }
@@ -468,7 +548,7 @@ impl Tcx {
         if t == UNSET || t == 0 || t & CONST_TAG != 0 {
             return None;
         }
-        let e = self.ents[t as usize];
+        let e = self.ent(t);
         (e[0] == tk::INFER).then_some((e[1], e[2]))
     }
 
@@ -535,8 +615,72 @@ impl Tcx {
 
     /// Flags a pass over all entries would change (0 when the one-pass fix-up of `from_view` was enough).
     pub fn flag_fixups_left(&self) -> usize {
-        (1..self.ents.len())
-            .filter(|&i| self.ents[i][3] != self.flags_for(self.ents[i][0], self.ents[i][1], self.ents[i][2]))
+        (1..self.n_ents())
+            .filter(|&i| {
+                let e = self.ent(i as u32);
+                e[3] != self.flags_for(e[0], e[1], e[2])
+            })
             .count()
+    }
+}
+
+fn copy_from<T: Copy>(base: &[T], own: &[T], start: usize) -> Vec<T> {
+    let total = base.len() + own.len();
+    if start >= total {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(total - start);
+    if start < base.len() {
+        out.extend_from_slice(&base[start..]);
+        out.extend_from_slice(own);
+    } else {
+        out.extend_from_slice(&own[start - base.len()..]);
+    }
+    out
+}
+
+fn merge_arc<T: Copy>(base: &mut Arc<[T]>, own: &mut Vec<T>) {
+    if own.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        *base = Arc::from(std::mem::take(own));
+    } else {
+        let mut v = Vec::with_capacity(base.len() + own.len());
+        v.extend_from_slice(base);
+        v.extend_from_slice(own);
+        *base = Arc::from(v);
+        *own = Vec::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    #[test]
+    fn arc_base_zero_copy_and_hash_parity() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let a = t.mk(tk::BOOL, 0, 0);
+        let l1 = t.intern_list(&[a, a]);
+        t.freeze();
+        let mut c1 = t.clone();
+        let c2 = t.clone();
+        assert!(Arc::ptr_eq(&t.base_ents, &c1.base_ents));
+        assert!(Arc::ptr_eq(&t.base_pool, &c2.base_pool));
+        let b = c1.mk(tk::CHAR, 0, 0);
+        let l2 = c1.intern_list(&[a, b]);
+        assert_eq!(c1.list(l1), &[a, a]);
+        assert_eq!(c1.list(l2), &[a, b]);
+        assert_eq!(c1.view().list(l2), &[a, b]);
+        assert_eq!(c1.view().ty(b).kind, tk::CHAR);
+        let (mut he1, mut hp1) = (DefaultHasher::new(), DefaultHasher::new());
+        c1.hash_tables(&mut he1, &mut hp1);
+        let (mut he2, mut hp2) = (DefaultHasher::new(), DefaultHasher::new());
+        c1.to_ents_vec().hash(&mut he2);
+        c1.to_pool_vec().hash(&mut hp2);
+        assert_eq!(he1.finish(), he2.finish());
+        assert_eq!(hp1.finish(), hp2.finish());
     }
 }

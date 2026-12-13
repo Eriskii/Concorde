@@ -171,8 +171,10 @@ impl PunifyGpu {
     }
 
     pub fn set_types(&mut self, ents: &[[u32; 4]], pool: &[u32]) -> Result<(), String> {
-        self.eb = self.ctx.upload_slice(ents)?;
-        self.pb = self.ctx.upload_slice(pool)?;
+        grow(&self.ctx, &mut self.eb, ents.len().max(1))?;
+        grow(&self.ctx, &mut self.pb, pool.len().max(1))?;
+        self.eb.as_mut_slice()[..ents.len()].copy_from_slice(ents);
+        self.pb.as_mut_slice()[..pool.len()].copy_from_slice(pool);
         self.n_types = ents.len() as u32;
         self.pool_len = pool.len() as u32;
         Ok(())
@@ -207,6 +209,10 @@ impl PunifyGpu {
     fn batch(&mut self, drains: &[PIn]) -> Result<(Vec<PRes>, f64), String> {
         let n_vars: usize = drains.iter().map(|d| d.ivar.len()).sum();
         let n_pairs: usize = drains.iter().map(|d| d.pairs.len()).sum();
+        if n_pairs == 0 {
+            let out = drains.iter().map(|d| PRes { ivar: d.ivar.clone(), marked: vec![], cpu: false }).collect();
+            return Ok((out, 0.0));
+        }
         let n_slots: usize = drains.iter().map(|d| d.n_bodies as usize).sum();
         let ctx = &self.ctx;
         grow(ctx, &mut self.ivar, n_vars.max(1))?;

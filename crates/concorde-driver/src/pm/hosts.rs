@@ -38,7 +38,7 @@ pub struct Hosts {
 fn size() -> usize {
     match std::env::var("CONCORDE_PM_HOSTS").ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(n) => n.max(1),
-        None => std::thread::available_parallelism().map_or(1, |n| n.get() / 2).max(1),
+        None => (concorde_cpu::Capabilities::global().cpu_threads / 2).max(1),
     }
 }
 

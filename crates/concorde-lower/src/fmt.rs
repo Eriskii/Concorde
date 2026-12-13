@@ -179,7 +179,7 @@ impl Fx<'_, '_, '_> {
         let td = self.cx.f.def(path).ok_or_else(|| format!("no {path}"))?;
         let fns = self.cx.w.trait_fns.get(&td).cloned().unwrap_or_default();
         let m = fns.into_iter().find(|&d| self.cx.name_str(d) == "fmt").ok_or_else(|| format!("no {path}::fmt"))?;
-        let key = match self.cx.lc.tcx.solver.resolve_instance(m, &[t], 0) {
+        let key = match self.cx.resolve_instance(m, &[t]) {
             Instance::Item { def, args } => Key::item(def, args),
             other => return Err(format!("{path}::fmt for {}: {other:?}", self.cx.show(t))),
         };

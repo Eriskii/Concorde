@@ -78,15 +78,17 @@ mod hw {
     }
 }
 
-/// 128 bits of digest of `b`.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+/// 128 bits of digest of `b` (uses hardware AES rounds when `Units::ARM_AES` is enabled, otherwise a portable
+/// two-lane multiply-rotate fallback).
 pub fn aes128(b: &[u8]) -> u128 {
-    hw::aes128(b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if crate::caps::Capabilities::global().has_aes() {
+        return hw::aes128(b);
+    }
+    scalar_aes128(b)
 }
 
-/// 128 bits of digest of `b` (no AES instructions: two 64-bit multiply-rotate lanes, slower, other values).
-#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-pub fn aes128(b: &[u8]) -> u128 {
+fn scalar_aes128(b: &[u8]) -> u128 {
     let (mut x, mut y) = (0x243F_6A88_85A3_08D3u64 ^ b.len() as u64, 0x1319_8A2E_0370_7344u64);
     for c in b.chunks(8) {
         let mut w = [0u8; 8];

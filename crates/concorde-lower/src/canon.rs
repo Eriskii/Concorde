@@ -58,7 +58,7 @@ pub struct Prefix {
 
 impl Prefix {
     pub fn of(tcx: &Tcx) -> Prefix {
-        Prefix { types: tcx.ents.len() as u32, pool: tcx.pool.len() as u32 }
+        Prefix { types: tcx.n_ents() as u32, pool: tcx.pool_len() as u32 }
     }
 }
 
@@ -129,7 +129,7 @@ impl<O: Olds> W<'_, '_, O> {
             self.push(tag::OLD_TY)?;
             return self.push(o);
         }
-        if d > MAX_DEPTH || t as usize >= self.tcx.ents.len() {
+        if d > MAX_DEPTH || t as usize >= self.tcx.n_ents() {
             return None;
         }
         if !std::mem::replace(&mut self.top, false)

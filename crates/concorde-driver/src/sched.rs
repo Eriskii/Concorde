@@ -1,0 +1,308 @@
+//! Dynamic co-processing phase scheduler (`concorde_cpu::Capabilities`): pairs concurrent CPU worker phases with
+//! driver-thread GPU / table-prep work based on the active hardware capabilities.
+
+use crate::bodies::{is_const, non_generic};
+use crate::check::{AdtInputs, check_cpu};
+use crate::devaids::check_repeat_beside;
+use crate::pipeline::{Ahead, Cfg, ms};
+use crate::pm::share::HostTyped;
+use crate::sig::{SigBeside, SigGive};
+use concorde_check::exec::{AfterImport, EnvLater, Shared, TypedRun};
+use concorde_check::prep::{BodyBatch, BodySrc, Early, WorldRefs, prepare_sig_consts};
+use concorde_codegen::ir::ModuleBuf;
+use concorde_cpu::{Capabilities, trace};
+use concorde_expand::driver::Expander;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Instant;
+
+/// Shared-world macro host handoff (`pm/share.rs`): once the host's `main`-reachable executable is written, it hands
+/// back the Metal context, loader output, expander, and typed bodies (`Handed`), then lowers the rest beside the
+/// program's front when `lowering` is true.
+pub(crate) struct Handoff {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<Handed, String>>>>,
+    pub lowering: bool,
+}
+
+impl Handoff {
+    pub(crate) fn new(tx: std::sync::mpsc::Sender<Result<Handed, String>>, lowering: bool) -> Handoff {
+        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering }
+    }
+
+    /// Hands `h` over once (`false` if already sent).
+    pub(crate) fn send(&self, h: Result<Handed, String>) -> bool {
+        match self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(tx) => {
+                let _ = tx.send(h);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Payload handed from the macro host's back end to the program's front (`Handoff`).
+pub(crate) struct Handed {
+    pub back: concorde_front::run::HostBack,
+    pub typed: Option<HostTyped>,
+}
+
+// SAFETY: moved whole to the program's front after GPU work finishes; no references or `Rc` clones remain in the host
+// back end, and Metal objects may be used from any thread.
+unsafe impl Send for Handed {}
+
+/// The macro host's lowering of everything and its module (`HostTyped::pending`).
+pub(crate) struct HostLowered(pub Box<concorde_lower::prior::Prior>, pub ModuleBuf);
+
+// SAFETY: moved whole from the host's back-end thread to the program's; Metal buffers are atomically refcounted.
+unsafe impl Send for HostLowered {}
+
+/// Shared lowering inputs besides interner, Metal context, prior state, and roots.
+pub(crate) struct Lowering<'a> {
+    pub cfg: &'a Cfg,
+    pub facts: &'a concorde_check::facts::Facts,
+    pub sworld: &'a concorde_ty::solve_cpu::World,
+    pub dump: &'a concorde_ty::dump::Dump<'a>,
+    pub user: u32,
+    pub libs: Arc<[concorde_lower::inst::LibKrate]>,
+}
+
+impl<'a> Lowering<'a> {
+    pub(crate) fn env(
+        &self,
+        tcx: concorde_ty::solve_cpu::Tcx,
+        ctx: &'a concorde_gpu::MetalContext,
+        adts: concorde_layout::AdtTable,
+        prior: Option<concorde_lower::prior::OnPrior>,
+        ahead: Option<concorde_lower::Ahead>,
+    ) -> concorde_lower::Env<'a> {
+        concorde_lower::Env {
+            facts: self.facts,
+            sworld: self.sworld,
+            dump: self.dump,
+            tcx,
+            user_krate: self.user,
+            libs: self.libs.clone(),
+            user_file: self.cfg.file.clone(),
+            panic_abort: self.cfg.panic_abort,
+            overflow_checks: self.cfg.overflow_checks,
+            ctx: Some(ctx),
+            adts: Some(adts),
+            prior,
+            ahead,
+        }
+    }
+
+    pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
+        let (keep_going, threads) = (self.cfg.keep_going, self.cfg.threads);
+        let import_check = Some(crate::codegen::missing_of as _);
+        concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep }
+    }
+}
+
+/// Co-processing scheduler parameterized by the process's active `Capabilities`.
+#[derive(Clone, Copy)]
+pub(crate) struct PhaseSched {
+    pub caps: Capabilities,
+    pub threads: usize,
+}
+
+impl PhaseSched {
+    pub(crate) fn new(threads: usize) -> Self {
+        Self { caps: Capabilities::global(), threads }
+    }
+
+    /// Whether a background CPU phase should overlap with driver-thread work.
+    pub(crate) fn can_overlap(&self) -> bool {
+        self.threads > 1 || self.caps.has_gpu()
+    }
+
+    /// Runs `cpu` concurrently beside `driver` when the machine has spare capacity (`can_overlap`), else sequentially.
+    pub(crate) fn co_run<A: Send, B>(&self, driver: impl FnOnce() -> B, cpu: impl FnOnce() -> A + Send) -> (A, B) {
+        if self.can_overlap() {
+            std::thread::scope(|s| {
+                let h = s.spawn(cpu);
+                let b = driver();
+                (h.join().expect("co_run worker thread"), b)
+            })
+        } else {
+            let b = driver();
+            let a = cpu();
+            (a, b)
+        }
+    }
+}
+
+/// Background param-env elaboration (`concorde_check::gpu::env`) overlapped with table construction, body prep, and
+/// type checking.
+pub(crate) struct EnvPhase {
+    early: Arc<Early<(Vec<bool>, Vec<u32>)>>,
+    later: Arc<EnvLater>,
+    tables_done: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<f64>,
+}
+
+impl EnvPhase {
+    pub(crate) fn start(threads: usize) -> Self {
+        let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
+        let later = Arc::new(EnvLater::new());
+        let tables_done = Arc::new(AtomicBool::new(false));
+        let (e, l, td) = (early.clone(), later.clone(), tables_done.clone());
+        let handle = std::thread::spawn(move || {
+            let (sw, tcx, (_, defs)) = e.wait();
+            let t = Instant::now();
+            let _s = trace::span("param envs");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let low = || !td.load(Relaxed);
+                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, env| {
+                    let _ = l.set(Some((t, env)));
+                })
+            }));
+            let _ = l.set(None);
+            ms(t)
+        });
+        Self { early, later, tables_done, handle }
+    }
+
+    pub(crate) fn early(&self) -> &Early<(Vec<bool>, Vec<u32>)> {
+        &self.early
+    }
+
+    pub(crate) fn later(&self) -> &EnvLater {
+        &self.later
+    }
+
+    pub(crate) fn mark_tables_done(&self) {
+        self.tables_done.store(true, Relaxed);
+    }
+
+    /// Joins the background env thread and unpacks the solver world, interner, and optional `EnvTable`.
+    pub(crate) fn finish(
+        self,
+    ) -> (concorde_ty::solve_cpu::World, concorde_ty::solve_cpu::Tcx, Option<concorde_check::gpu::env::EnvTable>, f64) {
+        let _sp = trace::span("back: join the param envs");
+        let env_ms = self.handle.join().expect("param env thread");
+        let (sworld, tcx, _) = Arc::into_inner(self.early).and_then(|e| e.into_inner()).expect("the solver world");
+        let later = Arc::into_inner(self.later).expect("the env table");
+        let env_tab = later.into_inner().flatten().map(|(_, e)| e);
+        (sworld, tcx, env_tab, env_ms)
+    }
+}
+
+/// Outputs of the co-processed type-check phase.
+pub(crate) struct CoCheckOut {
+    pub tr: TypedRun,
+    pub shared: Shared,
+    pub new_tcx: concorde_ty::solve_cpu::Tcx,
+    pub adts: (concorde_layout::AdtTable, f64),
+    pub sig: Result<Vec<concorde_check::ast::Body>, String>,
+    pub sig_done: Option<crate::sig::SigTyped>,
+    pub sig_left: Option<Vec<concorde_check::ast::Body>>,
+    pub ahead: Ahead,
+    pub body_kind: Vec<(u32, bool)>,
+    pub roots: Vec<u32>,
+    pub ex_copy: Option<Expander>,
+    pub prepared: usize,
+    pub prep_ms: f64,
+    pub check_ms: f64,
+}
+
+/// Runs the type check (and ADT table) beside driver-thread signature-const prep, GPU-lock release, lowering module
+/// allocation, root selection, and optional expander copy for shared-world host builds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn co_check<'w>(
+    sched: PhaseSched,
+    batch: &mut BodyBatch,
+    prep_t0: Instant,
+    ex: &mut Expander,
+    refs: &WorldRefs<'_>,
+    dump: &'w concorde_ty::dump::Dump<'w>,
+    src: &mut BodySrc,
+    facts: &'w concorde_check::facts::Facts,
+    sw: &'w concorde_ty::solve_cpu::World,
+    tcx: &'w concorde_ty::solve_cpu::Tcx,
+    later: &'w EnvLater,
+    host_defs: &[u32],
+    from_host_def: &(dyn Fn(u32) -> bool + Sync),
+    split_copy: bool,
+) -> CoCheckOut {
+    let prep_ms = ms(prep_t0);
+    let tc = Instant::now();
+    let span = trace::span("type check");
+    let bodies = std::mem::take(&mut batch.bodies);
+    check_repeat_beside(facts, sw, tcx, &bodies, sched.threads, later);
+    let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
+    let fails: Vec<u32> = batch.fails.iter().map(|x| x.0).collect();
+    let prepared = defs.len();
+    let beside = SigBeside::default();
+    let inputs = AdtInputs(dump, sw);
+    let threads = sched.threads;
+    let after = |tcx: &mut concorde_ty::solve_cpu::Tcx, envs, next: &mut u32| beside.check(facts, sw, envs, tcx, next);
+    let after: &AfterImport<'_> = &after;
+
+    let (((tr, shared, new_tcx), adts), (sig, ahead, (body_kind, roots), ex_copy)) = sched.co_run(
+        || {
+            let give = SigGive(&beside);
+            let s = trace::span("signature consts: prepare (beside the check)");
+            let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
+            drop(s);
+            let sig = prepared.map(|b| give.hand(b));
+            if sched.caps.has_gpu() {
+                concorde_gpu::release_lock_when_idle();
+            }
+            let ahead = Ahead::make(refs.ctx, threads);
+            let _sp = trace::span("lowering's roots (beside the check)");
+            let pre_roots = roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice());
+            drop(_sp);
+            let ex_copy = split_copy.then(|| {
+                let _sp = trace::span("copy expander for host lowering (beside the check)");
+                ex.reading_copy()
+            });
+            (sig, ahead, pre_roots, ex_copy)
+        },
+        move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
+    );
+    if sched.caps.has_gpu() {
+        concorde_gpu::release_lock_when_idle();
+    }
+    drop(span);
+    CoCheckOut {
+        tr,
+        shared,
+        new_tcx,
+        adts,
+        sig,
+        sig_done: beside.take(),
+        sig_left: beside.left(),
+        ahead,
+        body_kind,
+        roots,
+        ex_copy,
+        prepared,
+        prep_ms,
+        check_ms: ms(tc),
+    }
+}
+
+/// Defs with a body to lower (`defs` checked, `host_defs` the macro host's, `fails` pre-check failures), each paired
+/// with whether it is a const, and the non-generic lowering roots in def order (excluding `#[rustc_comptime]` fns).
+#[allow(clippy::type_complexity)]
+pub(crate) fn roots_of(
+    defs: &[u32],
+    host_defs: &[u32],
+    fails: &[u32],
+    sw: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    abits: &[u32],
+) -> (Vec<(u32, bool)>, Vec<u32>) {
+    let body_kind: Vec<(u32, bool)> =
+        defs.iter().chain(host_defs).chain(fails).map(|&d| (d, is_const(sw, d))).collect();
+    let comptime = |d: u32| {
+        let n = sw.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
+    };
+    let mut roots: Vec<u32> =
+        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(sw, tcx, d) && !comptime(d)).collect();
+    roots.sort_unstable();
+    (body_kind, roots)
+}

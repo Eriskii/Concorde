@@ -51,7 +51,7 @@ impl PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            threads: crate::caps::Capabilities::global().cpu_threads,
             qos: Some(crate::qos::after_boot()),
             spin: DEFAULT_SPIN,
             name: "concorde-cpu",

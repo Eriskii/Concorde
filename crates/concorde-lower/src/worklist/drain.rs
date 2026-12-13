@@ -53,8 +53,7 @@ impl Drain {
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
                 let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
                 let log0 = log_at(cx);
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, &key, fid)));
                 let err = match r {
                     Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
                         let op = m.ops()[saved.0 + i];
@@ -93,14 +92,7 @@ impl Drain {
                 stub(cx, m, fid, &name);
                 st.spans.push(span(m, true));
                 st.stubbed[c] += 1;
-                st.stubs.push(Stub {
-                    class: c,
-                    reason: e,
-                    reachable: self.phase_a,
-                    user,
-                    name: describe(cx, &key),
-                    fid: fid.0,
-                });
+                st.stubs.push(Stub { class: c, reason: e, reachable: self.phase_a, user, name, fid: fid.0 });
             }
             if self.statics_done == cx.static_list.len() {
                 return Ok(());

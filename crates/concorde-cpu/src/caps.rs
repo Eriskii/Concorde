@@ -1,0 +1,277 @@
+//! Auto-discovered hardware capabilities and zero-cost pinned overrides (`CONCORDE_UNITS` / `--units`).
+//!
+//! `Capabilities::global()` packs the active compute units, CPU thread count, and pinned flag into a single
+//! `AtomicU64`, so reading it on hot paths costs one relaxed atomic load (~0.3 ns) with no locks or syscalls.
+//! Passing `--units <SPEC>` (via [`Capabilities::set_global`]) or setting `CONCORDE_UNITS=<SPEC>` pins the
+//! capability set directly from compile-time defaults without running hardware discovery syscalls.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Bitset of available / enabled compute units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Units(pub u32);
+
+impl Units {
+    pub const CPU: Self = Self(1 << 0);
+    pub const METAL_GPU: Self = Self(1 << 1);
+    pub const ARM_NEON: Self = Self(1 << 2);
+    pub const ARM_CRC32: Self = Self(1 << 3);
+    pub const ARM_AES: Self = Self(1 << 4);
+
+    #[inline(always)]
+    pub const fn has(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline(always)]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline(always)]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+/// Active machine capabilities for this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub units: Units,
+    pub cpu_threads: usize,
+    pub pinned: bool,
+}
+
+/// Packed global state:
+/// - bit 63: initialized
+/// - bit 62: pinned
+/// - bits 32..62: `cpu_threads` (u32 clamped to 30 bits)
+/// - bits 0..32: `units.0`
+static GLOBAL: AtomicU64 = AtomicU64::new(0);
+
+const BIT_INIT: u64 = 1 << 63;
+const BIT_PINNED: u64 = 1 << 62;
+const THREADS_MASK: u64 = (1 << 30) - 1;
+
+#[inline(always)]
+const fn pack(caps: Capabilities) -> u64 {
+    let threads = (caps.cpu_threads as u64) & THREADS_MASK;
+    BIT_INIT | if caps.pinned { BIT_PINNED } else { 0 } | (threads << 32) | (caps.units.0 as u64)
+}
+
+#[inline(always)]
+const fn unpack(bits: u64) -> Capabilities {
+    Capabilities {
+        units: Units(bits as u32),
+        cpu_threads: ((bits >> 32) & THREADS_MASK) as usize,
+        pinned: (bits & BIT_PINNED) != 0,
+    }
+}
+
+/// Compile-time baseline units (zero syscalls).
+const fn compiled_units() -> Units {
+    let mut u = Units::CPU;
+    if cfg!(target_os = "macos") {
+        u = u.with(Units::METAL_GPU);
+    }
+    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+        u = u.with(Units::ARM_NEON);
+    }
+    if cfg!(all(target_arch = "aarch64", target_feature = "crc")) {
+        u = u.with(Units::ARM_CRC32);
+    }
+    if cfg!(all(target_arch = "aarch64", target_feature = "aes")) {
+        u = u.with(Units::ARM_AES);
+    }
+    u
+}
+
+fn default_cpu_threads() -> usize {
+    // SAFETY: plain POSIX sysconf query, safe before `main` as well.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n > 0 { n as usize } else { std::thread::available_parallelism().map_or(4, |v| v.get()) }
+}
+
+impl Capabilities {
+    /// Probes runtime hardware capabilities without hardcoded chip constants.
+    pub fn discover() -> Self {
+        let cpu_threads = default_cpu_threads();
+        let mut units = Units::CPU;
+        #[cfg(target_os = "macos")]
+        {
+            units = units.with(Units::METAL_GPU);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                units = units.with(Units::ARM_NEON);
+            }
+            if std::arch::is_aarch64_feature_detected!("crc") {
+                units = units.with(Units::ARM_CRC32);
+            }
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                units = units.with(Units::ARM_AES);
+            }
+        }
+        Self { units, cpu_threads, pinned: false }
+    }
+
+    /// Parses a comma-separated unit spec (`all`, `cpu`, `gpu`/`metal`, `no-gpu`, `neon`, `no-neon`, `crc`, `no-crc`,
+    /// `aes`, `no-aes`, `threads=N`), setting `pinned = true` and skipping hardware feature-detection syscalls.
+    pub fn from_spec(spec: &str) -> Self {
+        let mut units = compiled_units();
+        let mut threads: Option<usize> = None;
+        for raw in spec.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            match tok.to_ascii_lowercase().as_str() {
+                "all" => units = compiled_units(),
+                "cpu" => units = units.without(Units::METAL_GPU),
+                "gpu" | "metal" => units = units.with(Units::METAL_GPU),
+                "no-gpu" | "no-metal" => units = units.without(Units::METAL_GPU),
+                "neon" => units = units.with(Units::ARM_NEON),
+                "no-neon" => units = units.without(Units::ARM_NEON),
+                "crc" | "crc32" => units = units.with(Units::ARM_CRC32),
+                "no-crc" | "no-crc32" => units = units.without(Units::ARM_CRC32),
+                "aes" => units = units.with(Units::ARM_AES),
+                "no-aes" => units = units.without(Units::ARM_AES),
+                other => {
+                    if let Some(n) = other.strip_prefix("threads=").or_else(|| other.strip_prefix("threads:"))
+                        && let Ok(k) = n.parse::<usize>()
+                    {
+                        threads = Some(k.max(1));
+                    } else if let Some(n) = other.strip_prefix("cpu:")
+                        && let Ok(k) = n.parse::<usize>()
+                    {
+                        units = units.without(Units::METAL_GPU);
+                        threads = Some(k.max(1));
+                    }
+                }
+            }
+        }
+        units = units.with(Units::CPU);
+        let cpu_threads = threads.unwrap_or_else(default_cpu_threads);
+        Self { units, cpu_threads, pinned: true }
+    }
+
+    /// Creates a pinned capability set with zero discovery overhead.
+    pub const fn pinned(units: Units, cpu_threads: usize) -> Self {
+        Self { units, cpu_threads, pinned: true }
+    }
+
+    /// Sets the process-wide capabilities (CLI `--units` / REPL override) so subsequent `global()` calls skip
+    /// discovery and return `caps`.
+    pub fn set_global(caps: Self) {
+        GLOBAL.store(pack(caps), Ordering::Release);
+    }
+
+    /// Process-wide capabilities. Fast path is a single relaxed atomic load; cold initialization checks
+    /// `CONCORDE_UNITS` (calling `from_spec` without discovery if set and non-empty) and otherwise calls `discover()`.
+    /// Safe to call before `main` (e.g. from boot constructors).
+    #[inline(always)]
+    pub fn global() -> Self {
+        let bits = GLOBAL.load(Ordering::Relaxed);
+        if bits != 0 {
+            return unpack(bits);
+        }
+        init_global()
+    }
+
+    #[inline(always)]
+    pub fn has_gpu(&self) -> bool {
+        self.units.has(Units::METAL_GPU)
+    }
+
+    #[inline(always)]
+    pub fn has_neon(&self) -> bool {
+        self.units.has(Units::ARM_NEON)
+    }
+
+    #[inline(always)]
+    pub fn has_crc32(&self) -> bool {
+        self.units.has(Units::ARM_CRC32)
+    }
+
+    #[inline(always)]
+    pub fn has_aes(&self) -> bool {
+        self.units.has(Units::ARM_AES)
+    }
+}
+
+#[cold]
+fn init_global() -> Capabilities {
+    // SAFETY: `getenv` with a NUL-terminated name is safe before `main`.
+    let env_val = unsafe {
+        let p = libc::getenv(c"CONCORDE_UNITS".as_ptr());
+        if p.is_null() { None } else { std::ffi::CStr::from_ptr(p).to_str().ok().filter(|s| !s.trim().is_empty()) }
+    };
+    let caps = match env_val {
+        Some(spec) => Capabilities::from_spec(spec),
+        None => Capabilities::discover(),
+    };
+    let packed = pack(caps);
+    match GLOBAL.compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => caps,
+        Err(existing) => unpack(existing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_bit_ops() {
+        let u = Units::CPU.with(Units::METAL_GPU).with(Units::ARM_NEON);
+        assert!(u.has(Units::CPU));
+        assert!(u.has(Units::METAL_GPU));
+        assert!(u.has(Units::ARM_NEON));
+        assert!(!u.has(Units::ARM_AES));
+        let u2 = u.without(Units::METAL_GPU);
+        assert!(!u2.has(Units::METAL_GPU));
+        assert!(u2.has(Units::CPU));
+        assert!(u2.has(Units::ARM_NEON));
+    }
+
+    #[test]
+    fn from_spec_parses_tokens_and_pins() {
+        let cpu = Capabilities::from_spec("cpu,threads=4");
+        assert!(cpu.pinned);
+        assert!(!cpu.has_gpu());
+        assert_eq!(cpu.cpu_threads, 4);
+
+        let bare = Capabilities::from_spec("cpu,no-neon,no-crc,no-aes,threads=2");
+        assert_eq!(bare.units, Units::CPU);
+        assert_eq!(bare.cpu_threads, 2);
+        assert!(!bare.has_gpu());
+        assert!(!bare.has_neon());
+        assert!(!bare.has_crc32());
+        assert!(!bare.has_aes());
+
+        let gpu = Capabilities::from_spec("cpu,metal,neon,crc,aes,threads=8");
+        assert!(gpu.has_gpu());
+        assert!(gpu.has_neon());
+        assert!(gpu.has_crc32());
+        assert!(gpu.has_aes());
+        assert_eq!(gpu.cpu_threads, 8);
+
+        let pin = Capabilities::from_spec("cpu:16,gpu,neon,crc32,aes");
+        assert!(pin.pinned);
+        assert!(pin.has_gpu());
+        assert!(pin.has_neon());
+        assert!(pin.has_crc32());
+        assert!(pin.has_aes());
+        assert_eq!(pin.cpu_threads, 16);
+    }
+
+    #[test]
+    fn pack_unpack_round_trips() {
+        let c = Capabilities::pinned(Units::CPU.with(Units::ARM_NEON).with(Units::METAL_GPU), 18);
+        assert_eq!(unpack(pack(c)), c);
+        let d = Capabilities::discover();
+        assert_eq!(unpack(pack(d)), d);
+        assert!(d.cpu_threads >= 1);
+    }
+}

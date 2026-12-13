@@ -288,7 +288,7 @@ pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out:
             let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
             unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
         } else {
-            let v = 4 * (off(r[2]) - off(r[3]));
+            let v = 4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])));
             let mut b = [0u8; 8];
             uleb_fixed(&mut b, v, w);
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(dest), w) };

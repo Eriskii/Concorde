@@ -203,7 +203,7 @@ impl Cx<'_> {
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
     pub fn eval_const(&mut self, def: u32, args: &[u32]) -> R<Rc<CVal>> {
-        let (d, a) = match self.lc.tcx.solver.resolve_instance(def, args, 0) {
+        let (d, a) = match self.resolve_instance(def, args) {
             Instance::Item { def, args } => (def, args),
             other => return Err(format!("const {} resolves to {other:?}", self.path(def))),
         };
@@ -358,7 +358,7 @@ impl Cx<'_> {
         let reserve = std::mem::take(&mut self.small_reserve);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let f = self.func_id(&mut m, key.clone());
-            Fx::lower_key(self, &mut m, key, f)
+            Fx::lower_key(self, &mut m, &key, f)
         }));
         self.small_reserve = reserve;
         self.cur_fn = cur_fn;
@@ -599,7 +599,7 @@ impl Cx<'_> {
                 Outcome::Need(g) => {
                     // Functions of the scratch module are declared in worklist order.
                     let k = self.queue.get(g as usize).cloned().ok_or("const eval: call of an undeclared function")?;
-                    Fx::lower_key(self, m, k, concorde_codegen::ir::FuncId(g))?;
+                    Fx::lower_key(self, m, &k, concorde_codegen::ir::FuncId(g))?;
                     if self.ceval.need.is_some() {
                         return Err(NEEDED.into());
                     }
@@ -919,7 +919,7 @@ impl Cx<'_> {
     pub fn fix_shapes(&mut self, t: u32) -> R<()> {
         let mut stack = vec![t];
         while let Some(t) = stack.pop() {
-            if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx().ents.len() || !self.shapes_seen.insert(t) {
+            if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() || !self.shapes_seen.insert(t) {
                 continue;
             }
             match self.tcx().kind(t) {
@@ -1201,7 +1201,7 @@ impl Cx<'_> {
 
 /// Whether `t` has a const (array length or generic argument) that is not a value yet.
 fn unevaluated(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
         return false;
     }
     let mut kids = vec![];
@@ -1217,7 +1217,7 @@ fn uses_generics(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
     if t == 0 || t == u32::MAX {
         return false;
     }
-    if t & CONST_TAG == 0 && t as usize >= tcx.ents.len() {
+    if t & CONST_TAG == 0 && t as usize >= tcx.n_ents() {
         return true;
     }
     if tcx.arg_flags(t) & tf::HAS_PARAM != 0 {
@@ -1234,7 +1234,7 @@ fn uses_generics(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
 
 fn array_types(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, out: &mut Vec<u32>) {
     // The layout engine's pattern types (`u32 is 1..`) are ids of its own, past every interned type.
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
         return;
     }
     if tcx.kind(t) == concorde_ty::consts::tk::ARRAY {
@@ -1250,7 +1250,7 @@ fn array_types(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, out: &mut Vec<u32>) {
 /// Replaces the arrays of `map` in `t`, in pre-order (equal array types at two places can have different lengths;
 /// the folder skips types without flags, which these are).
 fn replace_arrays(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, map: &[(u32, u32)], next: &mut usize) -> u32 {
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
         return t;
     }
     if tcx.kind(t) == concorde_ty::consts::tk::ARRAY

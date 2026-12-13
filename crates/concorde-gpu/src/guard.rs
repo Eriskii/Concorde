@@ -26,7 +26,64 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static LOCK: OnceLock<Option<File>> = OnceLock::new();
+static LOCK_FILE: OnceLock<Option<File>> = OnceLock::new();
+static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct LockState {
+    held: bool,
+    release_pending: bool,
+    committing: usize,
+}
+
+static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState { held: false, release_pending: false, committing: 0 });
+
+fn lock_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("concorde-gpu.lock")
+}
+
+fn lock_fd() -> Option<i32> {
+    let file = LOCK_FILE.get_or_init(|| {
+        if std::env::var_os("CONCORDE_GPU_LOCK").is_some_and(|v| v == "0") {
+            return None;
+        }
+        OpenOptions::new().create(true).truncate(false).write(true).open(lock_path()).ok()
+    });
+    file.as_ref().map(|f| f.as_raw_fd())
+}
+
+fn ensure_flock(st: &mut LockState) {
+    st.release_pending = false;
+    RELEASE_PENDING.store(false, Ordering::Release);
+    if st.held {
+        return;
+    }
+    if let Some(fd) = lock_fd() {
+        // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if !QUIET.load(Ordering::Relaxed) {
+                eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", lock_path().display());
+            }
+            let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
+            let t = Instant::now();
+            // SAFETY: as above.
+            unsafe { libc::flock(fd, libc::LOCK_EX) };
+            LOCK_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    st.held = true;
+}
+
+fn unlock_held(st: &mut LockState) {
+    if st.held {
+        if let Some(fd) = lock_fd() {
+            // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process.
+            unsafe { libc::flock(fd, libc::LOCK_UN) };
+        }
+        st.held = false;
+    }
+    st.release_pending = false;
+    RELEASE_PENDING.store(false, Ordering::Release);
+}
 
 fn tripwire_path() -> std::path::PathBuf {
     std::env::temp_dir().join("concorde-gpu.tripped")
@@ -55,31 +112,62 @@ pub fn quiet_lock_wait() {
     QUIET.store(true, Ordering::Relaxed);
 }
 
-/// Takes the process-wide GPU lock once (blocking while another process holds it). Later calls are free. Refuses
+/// Takes the process-wide GPU lock (blocking while another process holds it). Re-entrant when already held. Refuses
 /// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
     refuse_if_tripped();
-    LOCK.get_or_init(|| {
-        if std::env::var_os("CONCORDE_GPU_LOCK").is_some_and(|v| v == "0") {
-            return None;
-        }
-        let path = std::env::temp_dir().join("concorde-gpu.lock");
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok()?;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open descriptor owned by `file`, which lives for the rest of the process.
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if !QUIET.load(Ordering::Relaxed) {
-                eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", path.display());
-            }
-            let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
-            let t = Instant::now();
-            // SAFETY: as above.
-            unsafe { libc::flock(fd, libc::LOCK_EX) };
-            LOCK_WAIT_NS.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        Some(file)
-    });
     start_watchdog();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_flock(&mut st);
+}
+
+/// Holds the GPU lock across `flight::register` until the command buffer is recorded in `FLIGHTS.live`.
+pub(crate) struct CommitGuard;
+
+pub(crate) fn begin_commit() -> CommitGuard {
+    refuse_if_tripped();
+    start_watchdog();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_flock(&mut st);
+    st.committing += 1;
+    CommitGuard
+}
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.committing -= 1;
+        if st.committing == 0 && st.release_pending && crate::flight::live_is_empty() {
+            unlock_held(&mut st);
+        }
+    }
+}
+
+/// Releases the cross-process GPU `flock` as soon as zero command buffers are in flight, letting other processes use
+/// the GPU during CPU-only phases. Any subsequent command buffer commit automatically re-acquires the lock via
+/// `flight::register`.
+pub fn release_lock_when_idle() {
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.held {
+        return;
+    }
+    if st.committing == 0 && crate::flight::live_is_empty() {
+        unlock_held(&mut st);
+    } else {
+        st.release_pending = true;
+        RELEASE_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Called by `flight::retire` after `FLIGHTS` is unlocked when the last in-flight command buffer finishes.
+pub(crate) fn on_flights_empty() {
+    if !RELEASE_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.release_pending && st.committing == 0 && crate::flight::live_is_empty() {
+        unlock_held(&mut st);
+    }
 }
 
 /// How long this process waited for the cross-process lock (0 if it did not).

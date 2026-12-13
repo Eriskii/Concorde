@@ -34,6 +34,7 @@ pub use world::{World, WorldRest};
 /// kernel creates its pipeline, about 3.5 ms of the first type-stage encode).
 pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let mut v = concorde_gpu::all_specs();
+    v.push(concorde_gpu::awake::SPEC);
     v.extend(concorde_resolve::specs(&[]));
     v.extend(concorde_ty::specs(&[]));
     v

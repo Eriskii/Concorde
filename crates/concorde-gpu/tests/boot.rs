@@ -135,3 +135,22 @@ fn a_context_made_without_boot_still_works() {
     common::run(&ctx, |b| ops::encode_fill_u32(&ctx, b, &out, out.len(), 4));
     assert!(out.as_slice().iter().all(|&v| v == 4));
 }
+
+#[test]
+fn gpu_caps_and_early_lock_release_round_trip() {
+    let _g = serial();
+    let ctx = common::ctx();
+    let caps = ctx.gpu_caps();
+    assert!(!caps.name.is_empty());
+    assert!(caps.has_unified_memory);
+    assert!(caps.recommended_max_working_set_bytes > 0);
+    assert!(caps.max_buffer_bytes > 0);
+    assert!(caps.max_threads_per_threadgroup >= 256);
+
+    // Releasing the lock when idle and committing another batch must re-acquire automatically.
+    concorde_gpu::release_lock_when_idle();
+    let out = ctx.alloc_buffer::<u32>(128).unwrap();
+    common::run(&ctx, |b| ops::encode_fill_u32(&ctx, b, &out, out.len(), 42));
+    assert!(out.as_slice().iter().all(|&v| v == 42));
+    concorde_gpu::release_lock_when_idle();
+}

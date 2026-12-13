@@ -343,3 +343,40 @@ pub(crate) fn user_crate(dump: &concorde_ty::dump::Dump<'_>) -> Result<u32, Stri
     }
     Ok(n as u32 - 1)
 }
+
+/// Source files of the user crate (the loader's last crate): what its dep-info lists.
+pub(crate) fn user_files(ld: &concorde_load::Loaded) -> Vec<std::path::PathBuf> {
+    let last = ld.crates.len().saturating_sub(1);
+    let files = ld.files.iter().filter(|f| f.crate_id as usize == last).map(|f| f.path.clone());
+    let data =
+        ld.data.iter().filter(|d| ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
+    files.chain(data.map(|d| d.path.clone())).collect()
+}
+
+/// Crates lowering counts as user crates (`concorde_lower::Env::libs`): user crate first, then loaded libraries.
+pub(crate) fn lib_krates(
+    cfg: &Cfg,
+    cr: &Crates<'_>,
+    user: u32,
+    lib_ids: &[Option<u32>],
+) -> std::sync::Arc<[concorde_lower::inst::LibKrate]> {
+    let user_entry = concorde_lower::inst::LibKrate {
+        krate: user,
+        file: cr.shown.clone(),
+        root: cr.abs.clone(),
+        overflow_checks: cfg.overflow_checks,
+        disambiguator: crate::libs::disambiguator(&cr.name, &cfg.metadata),
+        optimize: cfg.optimize,
+    };
+    let libs = cr.libs.iter().zip(lib_ids).filter_map(|((_, m), id)| {
+        Some(concorde_lower::inst::LibKrate {
+            krate: (*id)?,
+            file: m.given.clone(),
+            root: m.root.clone(),
+            overflow_checks: m.overflow_checks,
+            disambiguator: crate::libs::disambiguator(&m.name, &m.metadata),
+            optimize: cfg.optimize,
+        })
+    });
+    std::iter::once(user_entry).chain(libs).collect()
+}

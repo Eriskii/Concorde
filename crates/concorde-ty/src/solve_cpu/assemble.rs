@@ -19,19 +19,10 @@ pub(crate) struct Assembled {
 
 /// Simplified self type, as in the index (`shaders/index.metal`).
 pub fn simp_of(tcx: &super::tcx::Tcx, ty: u32) -> u32 {
-    simp_raw(&tcx.ents, &tcx.pool, ty)
-}
-
-/// `simp_of` over an interner's entries and list pool.
-pub fn simp_raw(ents: &[[u32; 4]], pool: &[u32], ty: u32) -> u32 {
-    if ty == 0 || ty == UNSET || ty & crate::consts::CONST_TAG != 0 || ty as usize >= ents.len() {
+    if ty == 0 || ty == UNSET || ty & crate::consts::CONST_TAG != 0 || ty as usize >= tcx.n_ents() {
         return u32::MAX;
     }
-    let list = |id: u32| -> &[u32] {
-        let len = pool[id as usize - 1] as usize;
-        &pool[id as usize..id as usize + len]
-    };
-    let e = ents[ty as usize];
+    let e = tcx.ent(ty);
     match e[0] {
         tk::BOOL => 1 << 24,
         tk::CHAR => 2 << 24,
@@ -40,17 +31,17 @@ pub fn simp_raw(ents: &[[u32; 4]], pool: &[u32], ty: u32) -> u32 {
         tk::INT => (5 << 24) | e[1],
         tk::UINT => (6 << 24) | e[1],
         tk::FLOAT => (7 << 24) | e[1],
-        tk::TUPLE => (8 << 24) | list(e[1]).len() as u32,
+        tk::TUPLE => (8 << 24) | tcx.list(e[1]).len() as u32,
         tk::ARRAY => 9 << 24,
         tk::SLICE => 10 << 24,
         tk::PTR_CONST => 11 << 24,
         tk::PTR_MUT => (11 << 24) | 1,
         tk::REF => 12 << 24,
         tk::REF_MUT => (12 << 24) | 1,
-        tk::FN_PTR => (13 << 24) | (list(e[1]).len() as u32 - 2),
+        tk::FN_PTR => (13 << 24) | (tcx.list(e[1]).len() as u32 - 2),
         tk::ADT => (14 << 24) | (e[1] & 0xFF_FFFF),
         tk::FOREIGN => (15 << 24) | (e[1] & 0xFF_FFFF),
-        tk::DYN => (16 << 24) | (list(e[1])[0] & 0xFF_FFFF),
+        tk::DYN => (16 << 24) | (tcx.list(e[1])[0] & 0xFF_FFFF),
         tk::FN_DEF => (17 << 24) | (e[1] & 0xFF_FFFF),
         tk::CLOSURE => (18 << 24) | (e[1] & 0xFF_FFFF),
         _ => u32::MAX,

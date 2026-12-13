@@ -14,6 +14,8 @@
 //!   checker's types and what the start added. Each such type is laid out once per build, not once per shard.
 //! * Const values (`consts`): a const or static of that prefix evaluated by one shard is read by the others
 //!   (`ceval_share.rs`).
+//! * Resolved trait instances (`instances`): `(item, args)` whose inputs and resolved arguments lie in the shared
+//!   prefix are resolved once per build instead of once per shard.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -89,6 +91,8 @@ pub struct Shared {
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
     pub consts: Stripes<crate::ceval_share::Shared>,
+    /// Resolved trait instances whose input and output arguments lie in the shared prefix, by `[item, args..]`.
+    pub instances: Stripes<concorde_ty::solve_cpu::Instance>,
 }
 
 /// A map from words to values, in stripes with a lock each (a key is asked for by one or a few shards, rarely at once).
@@ -129,6 +133,46 @@ impl crate::cx::Cx<'_> {
         }
         self.sh.prefix.get().copied()
     }
+
+    /// Resolves `item<args>` (with `env = 0`), sharing answers whose inputs and outputs lie in the build's common
+    /// interner prefix across all lowering shards (`Shared::instances`).
+    pub fn resolve_instance(&mut self, item: u32, args: &[u32]) -> concorde_ty::solve_cpu::Instance {
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::UNSET;
+        use concorde_ty::solve_cpu::Instance;
+        let parent = self.w.parent(item);
+        if parent == UNSET || self.w.kind(parent) != dk::TRAIT {
+            return Instance::Item { def: item, args: args.to_vec() };
+        }
+        let Some(p) = self.shares().filter(|&p| crate::ceval_share::old_args(p, args)) else {
+            return self.lc.tcx.solver.resolve_instance(item, args, 0);
+        };
+        let mut stack = [0u32; 9];
+        let heap;
+        let key: &[u32] = if args.len() < stack.len() {
+            stack[0] = item;
+            stack[1..1 + args.len()].copy_from_slice(args);
+            &stack[..1 + args.len()]
+        } else {
+            let mut v = Vec::with_capacity(1 + args.len());
+            v.push(item);
+            v.extend_from_slice(args);
+            heap = v;
+            &heap
+        };
+        if let Some(inst) = self.sh.instances.get(key) {
+            return inst;
+        }
+        let inst = self.lc.tcx.solver.resolve_instance(item, args, 0);
+        let shareable = match &inst {
+            Instance::Item { args, .. } | Instance::Shim { args, .. } => crate::ceval_share::old_args(p, args),
+            Instance::Virtual { .. } | Instance::Unresolved(..) => true,
+        };
+        if shareable {
+            self.sh.instances.put(key, inst.clone());
+        }
+        inst
+    }
 }
 
 impl Shared {
@@ -141,6 +185,7 @@ impl Shared {
             layouts: OnceLock::new(),
             prefix: OnceLock::new(),
             consts: Stripes::new(),
+            instances: Stripes::new(),
         }
     }
 
@@ -169,31 +214,32 @@ impl Shared {
     }
 }
 
-/// Pushes `at + i` for every newline `s[i]`: one 64-bit mask per 64 bytes from NEON compares, skipped when zero (most
-/// blocks of source text have no newline), else its set bits written out (simdjson's way). Measured on std's sources
-/// (`concorde-hw` `neon.rs`, TRANSISTORS.md): 3.1-3.3x the eight-bytes-at-a-time scan it replaced.
+/// Pushes `at + i` for every newline `s[i]`: one 64-bit mask per 64 bytes from NEON compares when NEON is enabled,
+/// falling back cleanly to the scalar loop otherwise.
 pub fn newlines(s: &[u8], at: u32, out: &mut Vec<u32>) {
     let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every load reads 16 bytes inside `s[i..i + 64]`, which `i + 64 <= s.len()` keeps in bounds.
-    unsafe {
-        use std::arch::aarch64::*;
-        let nl = vdupq_n_u8(b'\n');
-        let bitw = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
-        while i + 64 <= s.len() {
-            let p = s.as_ptr().add(i);
-            let m0 = vandq_u8(vceqq_u8(vld1q_u8(p), nl), bitw);
-            let m1 = vandq_u8(vceqq_u8(vld1q_u8(p.add(16)), nl), bitw);
-            let m2 = vandq_u8(vceqq_u8(vld1q_u8(p.add(32)), nl), bitw);
-            let m3 = vandq_u8(vceqq_u8(vld1q_u8(p.add(48)), nl), bitw);
-            let s4 = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
-            let mut mask = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(s4, s4)));
-            let base = at + i as u32;
-            while mask != 0 {
-                out.push(base + mask.trailing_zeros());
-                mask &= mask - 1;
+    if concorde_cpu::Capabilities::global().has_neon() {
+        // SAFETY: every load reads 16 bytes inside `s[i..i + 64]`, which `i + 64 <= s.len()` keeps in bounds.
+        unsafe {
+            use std::arch::aarch64::*;
+            let nl = vdupq_n_u8(b'\n');
+            let bitw = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+            while i + 64 <= s.len() {
+                let p = s.as_ptr().add(i);
+                let m0 = vandq_u8(vceqq_u8(vld1q_u8(p), nl), bitw);
+                let m1 = vandq_u8(vceqq_u8(vld1q_u8(p.add(16)), nl), bitw);
+                let m2 = vandq_u8(vceqq_u8(vld1q_u8(p.add(32)), nl), bitw);
+                let m3 = vandq_u8(vceqq_u8(vld1q_u8(p.add(48)), nl), bitw);
+                let s4 = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
+                let mut mask = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(s4, s4)));
+                let base = at + i as u32;
+                while mask != 0 {
+                    out.push(base + mask.trailing_zeros());
+                    mask &= mask - 1;
+                }
+                i += 64;
             }
-            i += 64;
         }
     }
     for (k, &b) in s[i..].iter().enumerate() {

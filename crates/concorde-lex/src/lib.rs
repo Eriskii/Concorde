@@ -7,6 +7,7 @@
 //!
 //! [`cpu`] is a multithreaded CPU twin with byte-identical output, for the window while the Metal device is created.
 
+mod auto;
 pub mod cpu;
 mod lexer;
 mod output;
@@ -16,6 +17,7 @@ pub mod sym;
 pub mod token;
 mod unicode;
 
+pub use auto::{AutoLexOutput, GPU_MIN_BYTES, lex_auto};
 pub use lexer::{INTERN_KERNELS, LEX_KERNELS, LexLimits, Lexer, StageTime, specs};
 pub use output::{ChunkStats, LexOutput};
 pub use token::{TokenFlags, TokenKind, error_code, mark_edition};

@@ -126,7 +126,7 @@ pub fn build_beside_then(
     let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let (reps, n) = (&keys.reps[..], keys.reps.len());
-    let (n0, p0) = (base.ents.len(), base.pool.len());
+    let (n0, p0) = (base.n_ents(), base.pool_len());
     let threads = threads.max(1);
     // Envs claimed in blocks: sizes vary from 1 to ~650 clauses, and a worker the scheduler put aside holds up no more
     // than its block.
@@ -179,7 +179,7 @@ pub fn build_beside_then(
                 envs: envs.len(),
                 clauses: envs.iter().map(|e| e.len()).sum(),
                 max_clauses: envs.iter().map(|e| e.len()).max().unwrap_or(0),
-                types_added: dst.ents.len() - n0,
+                types_added: dst.n_ents() - n0,
                 keys_ms,
                 build_ms: t1.elapsed().as_secs_f64() * 1e3,
             };
@@ -366,7 +366,7 @@ fn solve(w: &World, base: &Tcx, defs: &[u32], threads: usize) -> Solved {
     let Keys { env_of, reps, contributors } = keys_of(w, base, defs);
     let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
-    let (n0, p0) = (base.ents.len(), base.pool.len());
+    let (n0, p0) = (base.n_ents(), base.pool_len());
     // One worker too goes through the import, so the interner is the same for every thread count.
     let threads = threads.max(1);
     // Env `i` is built by thread `i % threads` (sizes vary from 1 to ~650 clauses, so interleave).
@@ -429,7 +429,7 @@ fn finish(sv: Solved, dst: &mut Tcx, defs: usize) -> EnvTable {
         envs: envs.len(),
         clauses: envs.iter().map(|e| e.len()).sum(),
         max_clauses: envs.iter().map(|e| e.len()).max().unwrap_or(0),
-        types_added: dst.ents.len() - n0,
+        types_added: dst.n_ents() - n0,
         keys_ms,
         build_ms: t1.elapsed().as_secs_f64() * 1e3,
     };

@@ -160,7 +160,7 @@ fn start_cx<'a>(
     let mut hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
     let layouts = ph.sh.layouts.get().cloned();
     if layouts.is_some() {
-        hcx.shared_below = ph.tcx.ents.len() as u32;
+        hcx.shared_below = ph.tcx.n_ents() as u32;
     }
     let mut cx = Cx {
         fids: ph.fids.clone(),
@@ -301,10 +301,12 @@ pub(crate) fn run<'a>(
         base.sort_unstable_by_key(|x| x.1);
         (Prefix::of(&cx.lc.tcx.solver.tcx), base)
     });
-    // The shards' common interner prefix is this context's interner now: its types' layouts are shared.
+    // The shards' common interner prefix is this context's interner now: freeze it once into shared Arc storage so
+    // every shard clones it in O(1), and share its types' layouts and resolved instances.
+    cx.lc.tcx.solver.tcx.freeze();
     let _ = cx.sh.prefix.set(Prefix::of(&cx.lc.tcx.solver.tcx));
     let _ =
-        cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(cx.lc.tcx.solver.tcx.ents.len())));
+        cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(cx.lc.tcx.solver.tcx.n_ents())));
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),

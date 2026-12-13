@@ -234,6 +234,9 @@ fn named_block(op: &crate::ir::Op) -> Option<u32> {
 struct Placed {
     base: Vec<u32>,
     func_off: Vec<u32>,
+    /// Function offsets for `reloc::apply`: live functions at their packed offset, dead functions at the packed offset
+    /// of the next live op (matching GPU `scan` / `cg_reloc` with zeroed dead sizes).
+    reloc_func_off: Vec<u32>,
     pre: usize,
 }
 
@@ -303,9 +306,11 @@ impl CpuBackend {
         }
         let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(op)).sum();
         let mut base = Vec::with_capacity(nf);
+        let mut reloc_base = Vec::with_capacity(nf);
         let (mut all, mut acc) = (pre_words, pre_words);
         for (&w, &live) in words.iter().zip(&fs.live) {
             base.push(if live { acc } else { all });
+            reloc_base.push(acc);
             all = all.wrapping_add(w);
             acc = acc.wrapping_add(if live { w } else { 0 });
         }
@@ -319,7 +324,16 @@ impl CpuBackend {
                 r => (fs.starts[r] as usize..o as usize).fold(base[r], |b, i| b.wrapping_add(tab.op_words(&ops[i]))),
             })
             .collect();
-        (acc, Placed { base, func_off, pre })
+        let reloc_func_off: Vec<u32> = ffo
+            .iter()
+            .zip(&fs.of_id)
+            .enumerate()
+            .map(|(id, (_, &r))| match r as usize {
+                r if r != u32::MAX as usize && !fs.live[r] => reloc_base[r],
+                _ => func_off[id],
+            })
+            .collect();
+        (acc, Placed { base, func_off, reloc_func_off, pre })
     }
 
     pub fn new() -> Self {
@@ -642,7 +656,8 @@ impl CpuBackend {
         tm.dead_rejects = rejects;
 
         let bytes_ptr = Shared(op.p());
-        reloc::apply(&img.relocs, &op_off, func_first, func_off, &l, bytes_ptr.p() as *mut u8);
+        let reloc_fo = placed.as_ref().map(|p| &p.reloc_func_off[..]);
+        reloc::apply(&img.relocs, &op_off, func_first, reloc_fo, &l, bytes_ptr.p() as *mut u8);
         // The unwind tables name kept ops only (and `n`, the end of the code).
         let off = |i: u32| match (funcs, i as usize) {
             (_, i) if i >= n => total,

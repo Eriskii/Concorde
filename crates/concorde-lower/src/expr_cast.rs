@@ -161,7 +161,7 @@ impl Fx<'_, '_, '_> {
         if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == dk::TRAIT {
             return Ok(None);
         }
-        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+        let (d, a) = match self.cx.resolve_instance(def, &args) {
             concorde_ty::solve_cpu::Instance::Item { def, args } => (def, args),
             _ => return Ok(None),
         };

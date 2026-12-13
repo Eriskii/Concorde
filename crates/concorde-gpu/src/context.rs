@@ -22,7 +22,7 @@ use objc2_metal::{
 use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
 use crate::build::{Libraries, LibrarySpec};
-use crate::device::select_device;
+use crate::device::{GpuCaps, select_device};
 use crate::flight::{self, MarkPool, StartMark};
 use crate::guard;
 use crate::registry::{LibraryReport, format_report};
@@ -419,6 +419,11 @@ impl MetalContext {
 
     pub fn has_unified_memory(&self) -> bool {
         self.device.hasUnifiedMemory()
+    }
+
+    /// Queries the active Metal device's runtime capabilities (working set size, unified memory, max threadgroup size).
+    pub fn gpu_caps(&self) -> GpuCaps {
+        GpuCaps::query(&self.device)
     }
 
     pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {

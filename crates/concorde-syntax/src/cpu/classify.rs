@@ -114,8 +114,9 @@ pub(super) static KIND_TABLES: ([u8; 32], [u8; 32]) = kind_tables();
 /// step), the portable loop elsewhere. Both give the same classes, which `tests` below checks.
 pub fn classify_range(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
-    super::classify_neon::classify_range(t, lo, hi, out);
-    #[cfg(not(target_arch = "aarch64"))]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        return super::classify_neon::classify_range(t, lo, hi, out);
+    }
     classify_scalar(t, lo, hi, out);
 }
 

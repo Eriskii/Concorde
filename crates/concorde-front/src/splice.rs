@@ -14,24 +14,28 @@
 //! expander (`Expander::body_root`) are emitted under their leaves (`body.rs`).
 
 mod body;
+mod check;
+mod cols;
 mod deleg;
 mod order;
 mod place;
 mod types;
 
+pub use cols::{Cols, Merged, Prefault, local_rules};
+
+use check::{header_pin, nested, unsupported};
 use order::ranks;
 use place::{dirty, head_paths, place};
 
 use crate::adapt::CrateMap;
 use crate::cfgattr::CfgAttrStats;
 use crate::upload::{self, Dst};
+use concorde_cpu::FxMap;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
-use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_load::Loaded;
 use concorde_load::output::FileKind;
 use concorde_resolve::ModFile;
-use concorde_cpu::FxMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Mutex;
@@ -41,139 +45,6 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 pub mod flag {
     /// A body node whose subtree holds no item: the type stage skips it (it lowers item headers only).
     pub const NOT_HEADER: u32 = 1;
-}
-
-/// The six arena columns and the node flags, allocated at an upper bound (the expander's arena) and filled by
-/// `splice`.
-pub struct Cols {
-    pub head: GpuBuffer<u32>,
-    pub parent: GpuBuffer<u32>,
-    pub size: GpuBuffer<u32>,
-    pub tok_lo: GpuBuffer<u32>,
-    pub tok_hi: GpuBuffer<u32>,
-    pub payload: GpuBuffer<u32>,
-    /// `flag::*` per node.
-    pub flags: GpuBuffer<u32>,
-}
-
-impl Cols {
-    pub fn alloc(ctx: &MetalContext, cap: usize) -> Result<Cols, String> {
-        let a = || ctx.alloc_buffer::<u32>(cap);
-        Ok(Cols { head: a()?, parent: a()?, size: a()?, tok_lo: a()?, tok_hi: a()?, payload: a()?, flags: a()? })
-    }
-
-    pub fn cap(&self) -> usize {
-        self.head.len()
-    }
-
-    pub fn columns(&self) -> Vec<&GpuBuffer<u32>> {
-        vec![&self.head, &self.parent, &self.size, &self.tok_lo, &self.tok_hi, &self.payload, &self.flags]
-    }
-
-    /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
-    pub fn prefault(&mut self, n: usize) {
-        for c in [
-            &mut self.head,
-            &mut self.parent,
-            &mut self.size,
-            &mut self.tok_lo,
-            &mut self.tok_hi,
-            &mut self.payload,
-            &mut self.flags,
-        ] {
-            upload::touch(c.as_mut_slice(), n);
-        }
-    }
-}
-
-struct SendCols(Cols);
-// SAFETY: Metal buffers are thread-safe objects; the memory is only touched by one thread at a time here.
-unsafe impl Send for SendCols {}
-
-/// `Cols::prefault` running on a thread of its own.
-pub struct Prefault(std::thread::JoinHandle<SendCols>);
-
-impl Cols {
-    /// Prefaults the first `n` elements of every column on a helper thread (during the expansion).
-    pub fn prefault_async(self, n: usize) -> Prefault {
-        let c = SendCols(self);
-        Prefault(std::thread::spawn(move || {
-            let mut c = c;
-            c.0.prefault(n);
-            c
-        }))
-    }
-}
-
-impl Prefault {
-    pub fn join(self) -> Cols {
-        self.0.join().expect("prefault thread panicked").0
-    }
-}
-
-/// What is known about the merged arena besides its columns (`Cols`, which the later stages take over).
-pub struct Merged {
-    /// Nodes.
-    pub n: usize,
-    /// Old node (expander arena) of each new node; `new_of` is its inverse.
-    pub old: Vec<u32>,
-    /// Per compact crate id: `[lo, hi)` of its nodes and its root `FILE`.
-    pub range: Vec<(u32, u32)>,
-    pub root: Vec<u32>,
-    /// Every emitted file root, in order, with its load file index.
-    pub files: Vec<(u32, u32)>,
-    pub mod_files: Vec<ModFile>,
-    pub n_dead_dropped: usize,
-    /// `cfg_attr` applied to the emitted rows (`cfgattr::row`).
-    pub cfg_attr: CfgAttrStats,
-    /// Some body was emitted (`Cols::flags` marks its nodes).
-    pub bodies: bool,
-    /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
-    pub body_leaves: Vec<u32>,
-    /// Type paths and trait bounds under those leaves and outside every item-free body subtree: a bound on the
-    /// records of the body resolver's header pass (`Resolved::body_heads_begin`).
-    pub head_cap: usize,
-    /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
-    pub opaque_defs: FxMap<u32, u32>,
-    /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
-    /// `inputs::ctx_tables`: where such a macro's body sees the locals).
-    pub local_rules_defs: FxMap<u32, u32>,
-}
-
-/// The definitions (expander nodes) of the `macro_rules!` declared inside a body (`FN_BODY`, `CONST_INIT`): their
-/// expansions see the locals in scope where they are declared (`inputs::ctx_tables`). Each walk up is bounded by the
-/// arena size.
-pub fn local_rules(ex: &Expander) -> Vec<u32> {
-    let a = &ex.arena;
-    let in_body = |node: u32| {
-        let mut p = a.parent[node as usize];
-        for _ in 0..a.len() {
-            if p == NONE {
-                return false;
-            }
-            if matches!(a.kind(p as usize), k::FN_BODY | concorde_syntax::ast::CONST_INIT) {
-                return true;
-            }
-            p = a.parent[p as usize];
-        }
-        false
-    };
-    ex.macros
-        .iter()
-        .filter(|mi| mi.def_node != NONE && a.kind(mi.def_node as usize) == k::MACRO_RULES && in_body(mi.def_node))
-        .map(|mi| mi.def_node)
-        .collect()
-}
-
-impl Merged {
-    /// Old node to new node, `NONE` if dropped (`n_old` nodes in the expander's arena).
-    pub fn new_of(&self, n_old: usize) -> Vec<u32> {
-        let mut v = vec![NONE; n_old];
-        for (new, &old) in self.old.iter().enumerate() {
-            v[old as usize] = new as u32;
-        }
-        v
-    }
 }
 
 /// `[head, parent, size, tok_lo, tok_hi, payload, old node, flag::*, len]` of what a file's walk emits: a node (`len`
@@ -640,107 +511,6 @@ fn on_pool(pool: &concorde_cpu::Pool, tasks: Vec<upload::Task<'_>>) {
     });
 }
 
-/// Checks one file's placed nodes (`parent`, `size` of its range, which starts at node `b`): the root is a root, every
-/// node covers itself and lies inside the file, and its parent is the innermost node whose subtree holds it (so
-/// subtrees nest and children tile them). The first node that does not, local to the file.
-fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> {
-    let n = size.len();
-    if n == 0 {
-        return Ok(());
-    }
-    if parent[0] != NONE || size[0] as usize != n {
-        return Err(0);
-    }
-    // The ends of the open subtrees, innermost last, with their nodes.
-    let mut open: Vec<(usize, usize)> = vec![(0, n)];
-    for j in 1..n {
-        let end = j + size[j] as usize;
-        while open.last().is_some_and(|&(_, e)| e <= j) {
-            open.pop();
-        }
-        match open.last() {
-            Some(&(p, e)) if size[j] != 0 && end <= e && parent[j] == b + p as u32 => open.push((j, end)),
-            _ => return Err(j),
-        }
-    }
-    Ok(())
-}
-
-/// Syntax that parses but whose meaning no later stage gives yet: a build with it fails here instead of compiling the
-/// program without it (an ignored `reuse` item fell back to a trait's default method).
-fn unsupported(head: u32) -> Option<&'static str> {
-    use concorde_syntax::ast as k;
-    let (kind, flags) = (k::kind_of(head), k::flags_of(head));
-    match kind {
-        k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),
-        _ => None,
-    }
-}
-
-/// `&pin mut T` / `&pin const T` where no stage makes it `Pin<&mut T>`: `concorde-check` does in bodies and, through
-/// references and parentheses only, in a fn's parameter and return types (`prep/pin_sig.rs`); the header kernels lower
-/// it as the plain reference elsewhere (a field, an alias, a generic argument). `at` and `parent` are local to a file
-/// placed at `base`.
-fn header_pin(head: &[u32], parent: &[u32], base: usize, at: usize) -> bool {
-    use concorde_syntax::ast as k;
-    if k::kind_of(head[at]) != k::TY_REF || k::flags_of(head[at]) & k::F_TY_PIN == 0 {
-        return false;
-    }
-    let mut i = at;
-    // Whether only references and parentheses lie between the pinned reference and the node reached.
-    let mut plain = true;
-    // Up to the item or the statement / expression the type is in (bounded by the arena's depth).
-    for _ in 0..head.len() {
-        let p = parent[i];
-        if p == u32::MAX || (p as usize) < base || p as usize - base >= head.len() {
-            return true;
-        }
-        i = p as usize - base;
-        match k::kind_of(head[i]) {
-            k::FN_BODY | k::CONST_INIT | k::STMT_LET..=k::E_USE => return false,
-            k::TY_REF | k::TY_PAREN => {}
-            // A parameter's type (`PARAM` under `PARAMS` under the `FN`), or the return type (a child of the `FN`).
-            k::PARAM => {
-                let params = (parent[i] as usize).checked_sub(base).filter(|&x| x < head.len());
-                let fn_ = params.and_then(|x| (parent[x] as usize).checked_sub(base)).filter(|&x| x < head.len());
-                if params.is_some_and(|x| k::kind_of(head[x]) == k::PARAMS)
-                    && fn_.is_some_and(|x| k::kind_of(head[x]) == k::FN)
-                {
-                    return !plain;
-                }
-                // A closure's parameter: the walk reaches the closure (a body).
-            }
-            k::FN => return !plain,
-            kd if kd <= k::MACRO2 || kd == k::REUSE => return true,
-            _ => plain = false,
-        }
-    }
-    true
-}
-
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {
     ld.files[fi as usize].kind == FileKind::Root
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{NONE, nested};
-
-    #[test]
-    fn nesting_is_checked() {
-        // FILE(a(b, c), d) at node 10: parents are global, sizes local.
-        let (parent, size) = ([NONE, 10, 11, 11, 10], [5, 3, 1, 1, 1]);
-        assert_eq!(nested(&parent, &size, 10), Ok(()));
-        // A root that is not one, or does not cover the file.
-        assert_eq!(nested(&[0, 10, 11, 11, 10], &size, 10), Err(0));
-        assert_eq!(nested(&parent, &[4, 3, 1, 1, 1], 10), Err(0));
-        // An empty subtree (a node a failed parse left open), one past its parent's end, a child that names the
-        // wrong one of its ancestors, and a parent after the node.
-        assert_eq!(nested(&parent, &[5, 3, 0, 1, 1], 10), Err(2));
-        assert_eq!(nested(&parent, &[5, 3, 1, 2, 1], 10), Err(3));
-        assert_eq!(nested(&[NONE, 10, 11, 10, 10], &size, 10), Err(3));
-        assert_eq!(nested(&[NONE, 10, 13, 11, 10], &size, 10), Err(2));
-        // A size of -1 (u32::MAX).
-        assert_eq!(nested(&parent, &[5, 3, 1, u32::MAX, 1], 10), Err(3));
-    }
 }

@@ -539,7 +539,7 @@ impl Fx<'_, '_, '_> {
                 {
                     self.note_box_contents_moved(callee, bp);
                 }
-                let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+                let slot = match self.cx.resolve_instance(def, &args) {
                     Instance::Virtual { slot, .. } => slot,
                     other => {
                         let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
@@ -783,7 +783,7 @@ impl Fx<'_, '_, '_> {
             self.variadic_args(&vals[n..], stk)?;
             vals.truncate(n);
         }
-        let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
+        let inst = self.cx.resolve_instance(def, &args);
         match inst {
             // `Fn*::call*` of a closure named as a method (`zero.call_mut(())`, `FnOnce::call_once(c, args)`): the
             // solver answers with the closure's body (a stand-in def past the world's); the arguments tuple untupled,
@@ -1270,7 +1270,7 @@ impl Fx<'_, '_, '_> {
         let key = if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
             Key::new(kind::CTOR, def, args)
         } else {
-            match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+            match self.cx.resolve_instance(def, &args) {
                 Instance::Item { def, args } if self.cx.track_caller(def) => Key::new(kind::TRACK, def, args),
                 Instance::Item { def, args } => Key::item(def, args),
                 // A method of a `dyn Tr` (`<dyn Tr>::m`, `Tr::m` with `Self = dyn Tr`): a shim that calls the slot.

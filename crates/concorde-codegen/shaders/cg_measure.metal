@@ -1,13 +1,18 @@
 // Stage 1: code size (in 32-bit words) of every op.
 kernel void cg_measure(
-    device const Op*   ops    [[buffer(0)]],
-    device const uint* blob   [[buffer(1)]],
-    device uint*       sizes  [[buffer(2)]],
-    device atomic_uint* status [[buffer(3)]],
-    constant uint&     n_ops  [[buffer(4)]],
+    device const Op*    ops     [[buffer(0)]],
+    device const uint*  blob    [[buffer(1)]],
+    device uint*        sizes   [[buffer(2)]],
+    device atomic_uint* status  [[buffer(3)]],
+    constant uint2&     dims    [[buffer(4)]],   // x = n_ops, y = strip (0 or 1)
+    device const uint*  op_live [[buffer(5)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= n_ops) return;
+    if (gid >= dims.x) return;
+    if (dims.y != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) {
+        sizes[gid] = 0u;
+        return;
+    }
     Op op = ops[gid];
     uint w = op_words(blob, op);
     bool special = op.code == OP_CONST || op.code == OP_COPYN || op.code == OP_MEMCPY;

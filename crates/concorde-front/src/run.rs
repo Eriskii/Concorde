@@ -363,9 +363,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // at an upper bound and their pages faulted in on a helper thread during the expansion.
     let w = Instant::now();
     let span = trace::span("front: context");
+    let caps = concorde_cpu::Capabilities::global();
     let mut ctx = MetalContext::empty()?;
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
+    // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits.
+    let mut awake = if caps.has_gpu() { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     tm.ctx = ms(w);
     drop(span);
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
@@ -437,9 +440,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    // The body parser (`CONCORDE_BODY_PARSE=cpu`: its CPU twin parses the bodies), and the bodies of the files linked
-    // already, parsed on the GPU while the items expand (`early.rs`).
-    let gpu_parser = if !opts.bodies || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
+    // The body parser (`CONCORDE_BODY_PARSE=cpu` or `!caps.has_gpu()`: its CPU twin parses the bodies), and the bodies
+    // of the files linked already, parsed on the GPU while the items expand (`early.rs`).
+    let gpu_parser = if !opts.bodies
+        || !caps.has_gpu()
+        || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
+    {
         None
     } else {
         concorde_syntax::register(&mut ctx)?;
@@ -520,7 +526,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
             let size = crate::world::NextTail::size_after(&ex);
-            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, side)?;
+            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).
             let next = crate::world::NextTail::start(size);
@@ -529,6 +535,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                 host(front, r)?
             };
             (ctx, ld, ex) = (c, l, e);
+            awake = if caps.has_gpu() { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
             tail = next.finish(&ctx);
             map = CrateMap::new(&ld);
             tm.host = ms(tw);
@@ -579,5 +586,5 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     };
     // The program's world of a shared build may need only its own bodies' paths.
     let own = program_lo.filter(|_| opts.share.as_ref().is_some_and(|s| s.own_bodies_only));
-    world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), side)
+    world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), side)
 }

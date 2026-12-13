@@ -8,7 +8,7 @@ use super::cls::{C_IDENT, C_IDENT_RBC, C_WS, CLASS};
 pub fn find2(b: &[u8], mut i: usize, end: usize, n1: u8, n2: u8) -> usize {
     debug_assert!(end <= b.len());
     #[cfg(target_arch = "aarch64")]
-    {
+    if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
         unsafe {
             let (a, c) = (vdupq_n_u8(n1), vdupq_n_u8(n2));
@@ -47,7 +47,7 @@ unsafe fn nibble_mask(m: std::arch::aarch64::uint8x16_t) -> u64 {
 pub fn skip_ident(b: &[u8], mut i: usize, end: usize) -> usize {
     debug_assert!(end <= b.len());
     #[cfg(target_arch = "aarch64")]
-    {
+    if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
         unsafe {
             while i + 16 <= end {
@@ -80,7 +80,7 @@ pub fn skip_ident(b: &[u8], mut i: usize, end: usize) -> usize {
 pub fn skip_ws(b: &[u8], mut i: usize, end: usize) -> usize {
     debug_assert!(end <= b.len());
     #[cfg(target_arch = "aarch64")]
-    {
+    if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
         unsafe {
             while i + 16 <= end {

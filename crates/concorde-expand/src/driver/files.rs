@@ -190,11 +190,10 @@ impl Expander {
     }
 }
 
-/// The `\n` bytes of `text`: 16 bytes a step on NEON (8-11x the byte loop on the std graph's files, docs/TRANSISTORS.md:
-/// `locate` and the test harness count from the start of a file).
+/// The `\n` bytes of `text`: 16 bytes a step on NEON when enabled (`Capabilities::has_neon`), scalar otherwise.
 pub(crate) fn newlines(text: &[u8]) -> usize {
     #[cfg(target_arch = "aarch64")]
-    {
+    if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
         let mut n = 0usize;
         let mut chunks = text.chunks_exact(16 * 255);
@@ -220,12 +219,9 @@ pub(crate) fn newlines(text: &[u8]) -> usize {
             }
             n += vaddlvq_u8(acc) as usize;
         }
-        n + blocks.remainder().iter().filter(|&&b| b == b'\n').count()
+        return n + blocks.remainder().iter().filter(|&&b| b == b'\n').count();
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        text.iter().filter(|&&b| b == b'\n').count()
-    }
+    text.iter().filter(|&&b| b == b'\n').count()
 }
 
 #[cfg(test)]

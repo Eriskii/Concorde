@@ -80,7 +80,7 @@ impl FoldScratch {
 impl Tcx {
     /// The type and const elements of a type, in the order `rebuild` takes them back.
     pub fn kids(&self, t: u32, out: &mut Vec<u32>) {
-        let [k, a, b, _] = self.ents[t as usize];
+        let [k, a, b, _] = self.ent(t);
         match k {
             tk::TUPLE => out.extend_from_slice(self.list(a)),
             tk::ARRAY => {
@@ -114,7 +114,7 @@ impl Tcx {
 
     /// The type `t` with its kids replaced by `new` (same length and order as `kids`).
     pub fn rebuild(&mut self, t: u32, new: &[u32]) -> u32 {
-        let [k, a, b, _] = self.ents[t as usize];
+        let [k, a, b, _] = self.ent(t);
         match k {
             tk::TUPLE => self.tuple(new),
             // A type in the length slot (a type variable that stood for a const parameter) would be read as a list
@@ -206,7 +206,7 @@ impl Tcx {
     }
 
     fn interesting(&self, t: u32, mask: u32) -> bool {
-        t != UNSET && t != 0 && self.ents[t as usize][3] & mask != 0
+        t != UNSET && t != 0 && self.ent(t)[3] & mask != 0
     }
 
     /// Folds `root` (a type or a tagged const) with `f`. Nodes are visited in pre-order and rebuilt bottom-up, each
@@ -302,7 +302,7 @@ impl Tcx {
 
     /// Replaces the parameters of `t` (a type or tagged const) by `args[index]`.
     pub fn subst(&mut self, t: u32, args: &[u32]) -> u32 {
-        if t == UNSET || t == 0 || (t & CONST_TAG == 0 && self.ents[t as usize][3] & tf::HAS_PARAM == 0) {
+        if t == UNSET || t == 0 || (t & CONST_TAG == 0 && self.ent(t)[3] & tf::HAS_PARAM == 0) {
             return t;
         }
         self.fold(t, &mut Subst { args })
@@ -527,7 +527,7 @@ impl Tcx {
             if x == UNSET
                 || x == 0
                 || x & CONST_TAG != 0
-                || self.ents[x as usize][3] & mask == 0
+                || self.ent(x)[3] & mask == 0
                 || seen.insert(x, ()).is_some()
             {
                 continue;

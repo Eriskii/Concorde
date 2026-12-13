@@ -125,6 +125,7 @@ const WITH_VALUE: &[&str] = &[
     "--extern-location",
     "--crate-attr",
     "--unpretty",
+    "--units",
 ];
 
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.

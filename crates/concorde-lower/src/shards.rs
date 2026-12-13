@@ -181,6 +181,9 @@ fn start_cx<'a>(
         bodies: 0,
         check_ms: 0.0,
         global_alloc: None,
+        zeroed_def: None,
+        colour_retry: false,
+        far_peak: 0,
         nounwind: FxMap::default(),
         owners,
         ext_funcs: vec![],
@@ -286,14 +289,16 @@ pub(crate) fn run<'a>(
 ) -> R<Lowered> {
     let t0 = Instant::now();
     let base = Base::of(m);
+    // The shards' modules hold none of the base's ops and blocks (`merge::fork`): to the merge, their base has none.
+    let sbase = Base { ops: 0, blocks: 0, ..base };
     // What the shards copy: `m` itself receives the merge.
     let span = trace::span("lower: copy the base");
-    let bm = merge::fork(ctx, m, Caps { ops: base.ops.max(1), funcs: base.funcs.max(1), blocks: base.blocks.max(1) })?;
+    let bm = merge::fork(ctx, m, Caps { ops: 1, funcs: base.funcs.max(1), blocks: 1 })?;
     drop(span);
     let n = opts.shards.min(opts.threads).max(1);
     let owners = RootIndex::of(&opts.roots);
-    // Each shard's module: the base plus room for its share (the whole program is far below these).
-    let caps = Caps { ops: base.ops + (1 << 23), funcs: base.funcs + (1 << 18), blocks: base.blocks + (1 << 21) };
+    // Each shard's module: the base's functions plus room for its share (the whole program is far below these).
+    let caps = Caps { ops: 1 << 23, funcs: base.funcs + (1 << 18), blocks: 1 << 21 };
     let start: Vec<u32> = cx.queue.iter().map(|k| cx.fids[k].0).collect();
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
@@ -457,7 +462,7 @@ pub(crate) fn run<'a>(
     if crate::prof::enabled() {
         eprint!("{}", crate::prof::report());
     }
-    done::merged(cx, m, base, opts, st, outs, pool, claim_order, bm, flat_done, &start, t0, t_work)
+    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, flat_done, &start, t0, t_work)
 }
 
 /// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base the shards hold so far,

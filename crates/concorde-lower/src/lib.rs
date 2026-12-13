@@ -21,6 +21,7 @@ pub mod caller;
 pub mod canon;
 pub mod ceval;
 pub mod closure;
+pub mod colour;
 pub mod coro;
 pub mod coro_live;
 pub mod cx;

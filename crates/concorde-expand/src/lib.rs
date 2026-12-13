@@ -17,6 +17,7 @@ pub mod parse;
 pub mod plan;
 mod pp;
 pub mod print;
+pub mod print_expr;
 pub mod procmacro;
 pub mod program;
 #[cfg(feature = "syntax")]

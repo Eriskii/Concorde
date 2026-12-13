@@ -89,6 +89,15 @@ struct Frame {
     caller_sp: u64,
 }
 
+/// The fake address a relocation of the data image holds.
+fn fake_addr(r: &concorde_codegen::ir::Reloc) -> u64 {
+    match r.target {
+        RelocTarget::Rodata(o) => RO_BASE + (o + r.addend) as u64,
+        RelocTarget::Data(o) => DATA_BASE + (o + r.addend) as u64,
+        RelocTarget::Func(f) => FUNC_BASE + f.0 as u64 * 16 + r.addend as u64,
+    }
+}
+
 /// What a run is waiting for.
 pub enum Outcome {
     /// The outermost function returned `(x0, x1)`.
@@ -116,6 +125,13 @@ pub struct State {
     heap: Vec<(Vec<u8>, u32)>,
     /// The data image's statics, `(offset, length)` (`ptr_guaranteed_cmp`: distinct statics never overlap).
     pub statics: Vec<(u32, u32)>,
+    /// Statics whose values are not in the image yet, `(offset, length, index)`: a read of one stops the run
+    /// (`need_static`, the index) before the op that reads it, which runs again once the value is there. A static is
+    /// evaluated only when something reads it: statics that take each other's addresses (`A -> &B -> &A`) are data.
+    pub pending: Vec<(u32, u32, u32)>,
+    pub need_static: Option<u32>,
+    /// The op being run (where a run stopped by `need_static` resumes).
+    op_pc: usize,
 }
 
 impl State {
@@ -146,6 +162,23 @@ impl State {
             low: top,
             heap: vec![],
             statics: vec![],
+            pending: vec![],
+            need_static: None,
+            op_pc: 0,
+        }
+    }
+
+    /// Resumes at the op that stopped the last run (`need_static`), whose static now has its value at data offset
+    /// `off` (`len` bytes) of `m`: the bytes and their pointers are copied into the image.
+    pub fn resume_with_static(&mut self, m: &ModuleBuf, off: u32, len: u32) {
+        self.pc = self.op_pc;
+        let (lo, hi) = (off as usize, (off + len) as usize);
+        if hi <= self.data.len() {
+            self.data[lo..hi].copy_from_slice(&m.data[lo..hi]);
+            for r in m.relocs.iter().filter(|r| (lo..hi).contains(&(r.at as usize))) {
+                let v = fake_addr(r);
+                self.data[r.at as usize..r.at as usize + 8].copy_from_slice(&v.to_le_bytes());
+            }
         }
     }
 
@@ -223,11 +256,7 @@ impl<'m> Interp<'m> {
         if m.data.len() > old {
             s.data.extend_from_slice(&m.data[old..]);
             for r in m.relocs.iter().filter(|r| r.at as usize >= old) {
-                let v = match r.target {
-                    RelocTarget::Rodata(o) => RO_BASE + (o + r.addend) as u64,
-                    RelocTarget::Data(o) => DATA_BASE + (o + r.addend) as u64,
-                    RelocTarget::Func(f) => FUNC_BASE + f.0 as u64 * 16 + r.addend as u64,
-                };
+                let v = fake_addr(r);
                 s.data[r.at as usize..r.at as usize + 8].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -264,6 +293,13 @@ impl<'m> Interp<'m> {
 
     fn read(&mut self, addr: u64, n: usize) -> R<u128> {
         let mut b = [0u8; 16];
+        if !self.s.pending.is_empty()
+            && let Word::Data(o) = Word::of(addr)
+            && let Some(p) = self.s.pending.iter().find(|p| o >= p.0 && o - p.0 < p.1)
+        {
+            self.s.need_static = Some(p.2);
+            return Err("const eval: reads a static not evaluated yet".into());
+        }
         if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&addr) {
             let o = (addr - RO_BASE) as usize;
             let s = self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?;
@@ -330,19 +366,22 @@ impl<'m> Interp<'m> {
             let pc = self.s.pc;
             let op = *self.ops.get(pc).ok_or("const eval: ran off the code")?;
             self.s.pc = pc + 1;
+            self.s.op_pc = pc;
             let (ty, d, a, b, sub) = (op.ty, op.d, op.a, op.b, (op.flags & 7) as u8);
             match op.code {
                 OP_NOP | OP_FENCE => {}
                 OP_PROLOGUE => {
+                    // (The long form's size is `a | b << 32`.)
+                    let size = if sub == 1 { a as u64 | (b as u64) << 32 } else { a as u64 };
                     self.s.sp -= 16;
                     self.s.fp = self.s.sp;
-                    self.s.sp -= a as u64;
+                    self.s.sp -= size;
                     self.s.cover_sp()?;
                     // A frame starts zeroed: what an earlier call left there must not show in the padding of a value
                     // built in it (a stray old pointer next to a `bool` would read as a pointer in the result,
                     // `ceval.rs` `Extract`, whose relocation would then overwrite the `bool`).
                     let lo = (self.s.sp - self.s.stack_lo()) as usize;
-                    self.s.mem[lo..lo + a as usize].fill(0);
+                    self.s.mem[lo..lo + size as usize].fill(0);
                     self.s.low = self.s.low.min(self.s.sp);
                 }
                 OP_CONST => self.wr(ty, d, a as u128 | (b as u128) << 32)?,
@@ -353,6 +392,7 @@ impl<'m> Interp<'m> {
                 OP_COPYN => self.copy(self.s.sp + d as u64, self.s.sp + a as u64, b as usize)?,
                 OP_FRAMEADDR => self.wr(TY_PTR, d, (self.s.sp + a as u64) as u128)?,
                 OP_PARAMADDR => self.wr(TY_PTR, d, (self.s.fp + a as u64) as u128)?,
+                OP_GLOBALADDR if sub == 2 => return Err("const eval: the address of an extern static".into()),
                 OP_GLOBALADDR => {
                     let base = if op.flags & 1 != 0 { RO_BASE } else { DATA_BASE };
                     self.wr(TY_PTR, d, (base + a as u64) as u128)?;

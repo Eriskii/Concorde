@@ -2,7 +2,7 @@
 //! references (`expr.rs`, `place_expr.rs`, `adt.rs`, `aggr.rs`, `expr_cast.rs` of the lowerer).
 
 use super::{B, Fb, Sv, bail};
-use crate::flat::prog::{NO_SC, op};
+use crate::flat::prog::{NO_SC, NONE, op};
 use concorde_check::ast::{k, lit};
 use concorde_check::cx::Adj;
 use concorde_codegen::opcodes::*;
@@ -182,6 +182,49 @@ impl Fb<'_, '_, '_> {
         self.state_value(st, Some(n))
     }
 
+    /// `Fx::expr_dest`: `expr_t` of `n` with its value made at place `dst` (`NONE`: anywhere) where `n` makes one; also
+    /// whether it did (the value then is that place: the lowerer's store of it copies nothing, the walk makes none).
+    pub(super) fn expr_dest(&mut self, n: u32, dst: u32) -> B<(Sv, bool)> {
+        let saved = self.dest.take();
+        let mut set = false;
+        if dst != NONE && crate::expr::dest_on() && self.tb.adj.get(&n).is_none_or(|a| a.is_empty()) {
+            let t = self.nty(n)?;
+            let l = self.tl(t)?;
+            if l.sc == NO_SC && l.size > 0 {
+                self.dest = Some((n, dst, l.size));
+                set = true;
+            }
+        }
+        let r = self.expr_t(n);
+        let taken = set && self.dest.is_none();
+        self.dest = saved;
+        Ok((r?, taken))
+    }
+
+    /// `Fx::take_dest`.
+    pub(super) fn take_dest(&mut self, n: u32, size: u32) -> Option<u32> {
+        match self.dest {
+            Some((m, p, sz)) if m == n && sz == size => {
+                self.dest = None;
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
+    /// `Fx::takes_dest`.
+    pub(super) fn takes_dest(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_CALL | k::E_METHOD | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_IF | k::E_MATCH => {
+                true
+            }
+            k::E_LOOP => true,
+            k::E_BLOCK => self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0,
+            k::E_PAREN => self.kid(n, 0).is_ok_and(|c| self.takes_dest(c)),
+            _ => false,
+        }
+    }
+
     fn place_raw(&mut self, n: u32) -> B<Sv> {
         match self.nk(n) {
             k::E_PAREN => {
@@ -292,7 +335,18 @@ impl Fb<'_, '_, '_> {
             k::E_PATH => self.path_value(n),
             k::E_PAREN => {
                 let c = self.kid(n, 0)?;
-                Ok(self.expr_t(c)?.i)
+                // (Where the value goes is where the inner expression's goes.)
+                match self.dest {
+                    Some((m, d, sz)) if m == n => {
+                        self.dest = None;
+                        let (v, taken) = self.expr_dest(c, d)?;
+                        if !taken {
+                            self.dest = Some((m, d, sz));
+                        }
+                        Ok(v.i)
+                    }
+                    _ => Ok(self.expr_t(c)?.i),
+                }
             }
             k::E_CALL | k::E_METHOD => self.call(n),
             k::E_BLOCK => self.block_expr(n),
@@ -321,26 +375,36 @@ impl Fb<'_, '_, '_> {
 
     /// `Fx::hold_part` makes a part but the last a drop entry when it needs drop and the program unwinds: the walk
     /// stops there.
-    fn part_covered(&mut self, t: u32, last: bool) -> B<()> {
+    pub(super) fn part_covered(&mut self, t: u32, last: bool) -> B<()> {
         if self.m.personality.is_some() && !last && self.cx.needs_drop(t) {
             return Err(bail!());
         }
         Ok(())
     }
 
+    /// The place for the value of aggregate `n`: where `expr_dest` put it, else an object of its own.
+    fn dest_or_obj(&mut self, n: u32, l: super::Tl) -> B<u32> {
+        match self.take_dest(n, l.size) {
+            Some(p) => Ok(p),
+            None => self.ins(op::OBJ, &[l.size, l.align], 32),
+        }
+    }
+
     fn tuple_expr(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
         let l = self.tl(t)?;
-        let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
+        let p = self.dest_or_obj(n, l)?;
         let tb = self.tb;
         let count = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count();
         for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
-            let v = self.expr_t(c)?;
-            self.part_covered(v.t, i + 1 == count)?;
             let off = self.field_off_static(t, 0, i as u32)?;
             let fp = self.ins(op::FIELD, &[p, off, 0], 0)?;
-            let fl = self.tl(v.t)?;
-            self.ins(op::STORE_V, &[fp, v.i, fl.size], 32)?;
+            let (v, taken) = self.expr_dest(c, fp)?;
+            self.part_covered(v.t, i + 1 == count)?;
+            if !taken {
+                let fl = self.tl(v.t)?;
+                self.ins(op::STORE_V, &[fp, v.i, fl.size], 32)?;
+            }
         }
         self.ins(op::LOAD_V, &[p, l.size, l.sc], 32)
     }
@@ -360,14 +424,16 @@ impl Fb<'_, '_, '_> {
             return Err(bail!());
         }
         let el = self.tl(e[1])?;
-        let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
+        let p = self.dest_or_obj(n, l)?;
         let tb = self.tb;
         let count = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count();
         for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
-            let v = self.expr_t(c)?;
-            self.part_covered(e[1], i + 1 == count)?;
             let fp = self.ins(op::FIELD, &[p, i as u32 * el.size, 0], 0)?;
-            self.ins(op::STORE_V, &[fp, v.i, el.size], 32)?;
+            let (v, taken) = self.expr_dest(c, fp)?;
+            self.part_covered(e[1], i + 1 == count)?;
+            if !taken {
+                self.ins(op::STORE_V, &[fp, v.i, el.size], 32)?;
+            }
         }
         self.ins(op::LOAD_V, &[p, l.size, l.sc], 32)
     }

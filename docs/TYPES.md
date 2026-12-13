@@ -1537,10 +1537,8 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    vtable, a reborrow (no `Unsize` adjustment); the objects' arguments and binding terms unify.
 248. **A byte string pattern against `&[u8]` is that slice** (`fire_pat`, rustc's `check_pat_lit`); elsewhere `&[u8;
    N]`.
-249. **Casts to `*const _` / `*mut _` are decided last** (`fire_cast`): an unknown target pointee waits in phase 0, as
-   rustc checks casts after the expected type decided `_` (`(&raw mut addr) as *mut _` passed as `*mut sockaddr` is
-   a pointer cast from `*mut sockaddr_un`); a cast whose source is a cast waits for it (`&x as *const _ as *const
-   u8`); `&[T; N] as *const U` unifies `T` and `U` (rustc's array-pointer cast: `&[] as *const _` into `*const i32`).
+249. **`&[T; N] as *const U` unifies `T` and `U`** (`fire_cast`, rustc's array-pointer cast: `&[] as *const _` into
+   `*const i32`). (Casts to `*const _` / `*mut _` waiting for the expected type: main's rule, phase 2.)
 250. Solver: **two trait refs of an object that fit a goal with different bindings are ambiguous** (`step_trait.rs`,
    `lone`): `dyn Both: PartialEq<?R>` with `trait Both: PartialEq<Foo> + PartialEq<Bar>` bound `?R = Foo`.
 251. Solver: **a builtin candidate without nested obligations beats an object candidate** (`assemble.rs`,
@@ -1569,6 +1567,17 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    static or type alias whose type has an error (`struct S { x: NoSuch }` with no body using it), a bound with an
    error type, an impl of a trait that resolved to nothing. Not seen: a bound on a trait that resolved to nothing
    (the collector drops it: `where T: NoSuchTrait` builds).
+
+259. **CoerceMany** (`lub.rs`): the arms of an `if` / `match`, the values of a loop's `break`s (now `c = 4` sites
+   like arms) and, from phase 1 when no expected element type came, the elements of an array decide their type
+   together, in order, once every arm whose type could coerce is known (a reference arm whose pointee is still unknown
+   waits: `if c { &s() } else { "" }` typed the call `str`, a miscompile of libtest's `should_panic` report): the
+   expected type when an outer coercion of the variable has a known pointer or ADT target that every arm coerces to
+   (`let s: &[u32] = loop { break &x; .. break &y }` with arrays of different lengths), fn items and closures without
+   captures to a fn pointer (`arm_lub`, arrays too: `[foo, bar]`), else the first arm's type, replaced by a later
+   arm's when every earlier one coerces to it (`&v` then `&v[..]` is `&[T]`). Only arms of pointer-like types
+   (references, raw pointers, fn items, fn pointers, closures) go through it; the arms' own coercions then run
+   against the merged type. m4 `f45_coerce_many`.
 
 Measured (2026-12-12). The std graph (std hello, `CONCORDE_TYPE_ERRORS`, at most 8 per body): 17,071 errors at first
 (13,550 parent-related pattern items that never fire, 2,678 `!` / `()` and about 200 other `!` unifications, 84 `rest @

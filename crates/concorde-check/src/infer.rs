@@ -591,8 +591,15 @@ impl Infer {
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
+                // Auto traits as a set: `dyn Tr + Send + Send` is `dyn Tr + Send` (f48's `impl dyn Trait + Send + Send`).
+                let set = |l: &[u32]| {
+                    let mut v = l.to_vec();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
                 if dp.principal != dt.principal
-                    || lp[dp.autos.clone()] != lt[dt.autos.clone()]
+                    || set(&lp[dp.autos.clone()]) != set(&lt[dt.autos.clone()])
                     || dp.args.len() != dt.args.len()
                 {
                     return false;

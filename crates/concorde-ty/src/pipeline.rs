@@ -15,7 +15,7 @@
 
 use crate::consts::NONE;
 use crate::fuel;
-use crate::gpu::{Launch, TG};
+use crate::gpu::{Launch, PrepParams, thr};
 use crate::input::TyInput;
 use crate::interner::Caps;
 use crate::reserve::{Reserve, TyAlloc};
@@ -25,15 +25,6 @@ use crate::tables::{Limits, Lowered};
 use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, scan};
 use concorde_resolve::consts::slot;
 use std::time::Instant;
-
-/// Mirrors `struct PrepParams` in `shaders/prep.metal`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PrepParams {
-    has_dead: u32,
-    n_nodes: u32,
-    pad: [u32; 2],
-}
 
 /// Rounds of the lowering fixpoint per batch (std's graph needs 14 to 16; a second batch costs ~3 ms), followed by the
 /// predicates and the impl index.
@@ -187,12 +178,6 @@ fn binder_words(lim: Limits) -> usize {
     lim.nwt() / 8 + 4096
 }
 
-pub(crate) fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl FnOnce(&CommandBatch)) {
-    b.bind_pipeline(ctx.pipeline(kernel));
-    bind(b);
-    b.dispatch_threads(n, TG);
-}
-
 /// One run with the given capacities (no retry); for diagnostics.
 pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Result<Lowered, String> {
     run_in(ctx, input, lim, caps, &mut TyAlloc::Fresh(ctx))
@@ -235,7 +220,7 @@ fn begin_run(
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
-    let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
+    let pp = PrepParams::new(input, n);
     let mut sub = Submit::new();
     let it = &l.interner;
     it.set_run(lim.wide, n);

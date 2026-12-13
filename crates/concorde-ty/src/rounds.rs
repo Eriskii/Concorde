@@ -3,8 +3,8 @@
 //! them `fuel::ROUNDS_PER_GROUP` at a time.
 
 use crate::gpu::Launch;
+use crate::gpu::thr;
 use crate::input::TyInput;
-use crate::pipeline::thr;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, Len, MetalContext};
 

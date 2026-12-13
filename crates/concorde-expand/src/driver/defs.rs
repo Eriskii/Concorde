@@ -69,7 +69,7 @@ impl Expander {
             while e < end && a.kind(e) == k::ATTR {
                 e = a.end(e);
             }
-            return (i, a.end(e).min(end));
+            return (i, if e < end { a.end(e).min(end) } else { end });
         }
         if a.flags(i) & 1 != 0 && pk == k::ITEM_LIST {
             target = a.parent[target] as usize;

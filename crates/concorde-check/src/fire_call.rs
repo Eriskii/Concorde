@@ -2,6 +2,7 @@
 
 use crate::ast::{NONE, k};
 use crate::cx::{Adj, Callee, Chk, pk};
+use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
@@ -34,6 +35,7 @@ impl Chk<'_> {
         let base = self.bi[bi].base;
         if args.len() != ins.len() && !(variadic && args.len() >= ins.len()) {
             self.stats.mismatches += 1;
+            self.type_err(bi, ek::ARGS, g, args.len() as u32, ins.len() as u32);
         }
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
@@ -49,6 +51,53 @@ impl Chk<'_> {
         }
         let t = self.ty[g as usize];
         self.unify(t, out);
+    }
+
+    /// rustc's expected inputs from the expected output, for pointer inputs: an input `*mut ?U` (`&?U`) whose `?U`
+    /// is an argument of the ADT output, when the call's value coerces to a known instance of that ADT, gets the
+    /// instance's argument (`Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>` tail: `?U = [T]`, and the
+    /// argument unsizes; unifying with the argument first made the box `Box<[T; 1]>`).
+    fn expected_pointee_inputs(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) {
+        let so = self.shallow(out);
+        if self.kind(so) != tk::ADT {
+            return;
+        }
+        let oargs = self.list(self.ent(so)[2]);
+        let mut wanted = vec![];
+        for &i in ins {
+            let si = self.shallow(i);
+            if !matches!(self.kind(si), tk::PTR_MUT | tk::PTR_CONST | tk::REF | tk::REF_MUT) {
+                continue;
+            }
+            let pv = self.shallow(self.ent(si)[1]);
+            if !self.is_unresolved_var(pv) {
+                continue;
+            }
+            if let Some(k) =
+                oargs.iter().position(|&x| x & concorde_ty::consts::CONST_TAG == 0 && self.shallow(x) == pv)
+            {
+                wanted.push((pv, k));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let t = self.shallow(self.ty[g as usize]);
+        let expected = (0..self.pend.len()).find_map(|j| {
+            let q = self.pend[j];
+            if !q.alive || q.kind != pk::COERCE || q.body != bi as u32 || self.shallow(q.a) != t {
+                return None;
+            }
+            let e = self.shallow(q.b);
+            (self.kind(e) == tk::ADT && self.ent(e)[1] == self.ent(so)[1]).then_some(e)
+        });
+        let Some(e) = expected else { return };
+        let eargs = self.list(self.ent(e)[2]);
+        for (pv, k) in wanted {
+            if let Some(&ea) = eargs.get(k) {
+                self.unify(pv, ea);
+            }
+        }
     }
 
     /// Whether input `j` is `&?T` / `&mut ?T` with `?T` also in another input (`mem::swap(x: &mut T, y: &mut T)`,
@@ -201,6 +250,38 @@ impl Chk<'_> {
                 let n0 = self.pend.len();
                 let hdr = if ctor { 0 } else { self.sig_hdr(e[1]) };
                 let hdr = if variadic { hdr | concorde_ty::consts::fnh::VARIADIC } else { hdr };
+                // `#[rustc_legacy_const_generics(1)]` (`vshrn_n_u16(a, 4)`): the arguments at those positions are the
+                // fn's const generic arguments, typed as its const parameters (the lowering evaluates them).
+                let legacy = if ctor { None } else { self.f.legacy_const.get(&e[1]).cloned() };
+                let kept: Vec<u32>;
+                let args = match legacy {
+                    // (Only in that form: `foo::<{ 1 + 1 }>(a, b)` passes the inputs alone.)
+                    Some(pos)
+                        if args.len() == ins.len() + pos.len() && pos.iter().all(|&p| (p as usize) < args.len()) =>
+                    {
+                        let consts: Vec<u32> = self
+                            .f
+                            .param_defs
+                            .get(&e[1])
+                            .map(|ps| ps.iter().filter_map(|pd| self.f.const_param_ty.get(pd).copied()).collect())
+                            .unwrap_or_default();
+                        for (k, &p) in pos.iter().enumerate() {
+                            if let Some(&ct) = consts.get(k) {
+                                let at = self.ty[(base + args[p as usize]) as usize];
+                                self.unify(at, ct);
+                            }
+                        }
+                        kept = args
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| !pos.contains(&(*j as u32)))
+                            .map(|x| *x.1)
+                            .collect();
+                        &kept[..]
+                    }
+                    _ => args,
+                };
+                self.expected_pointee_inputs(bi, g, &ins, out);
                 self.call_args(bi, g, args, &ins, out, hdr);
                 if ctor {
                     // A closure given to a constructor (`Some(|p| ..)`) is checked against the expected field type
@@ -217,7 +298,13 @@ impl Chk<'_> {
                         }
                         let n = q.node - base;
                         let closure = b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n);
-                        if closure || self.is_array_ref(q.a) {
+                        // A fn item likewise (`lower(Box::new(Foo(useful)))` with a `Foo<for<'a> fn(&'a u8)>`
+                        // parameter: it reifies to the field's fn pointer type).
+                        let fn_item = {
+                            let a = self.shallow(q.a);
+                            self.kind(a) == tk::FN_DEF
+                        };
+                        if closure || fn_item || self.is_array_ref(q.a) {
                             self.pend[j].c = 1;
                         }
                     }
@@ -376,9 +463,18 @@ impl Chk<'_> {
         if self.is_async_closure(callee_ty) {
             order.rotate_left(3);
         }
+        let sync = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
         for pass in 0..2 {
+            // An `Fn*` trait that may hold keeps the `AsyncFn*` ones out (rustc takes the first trait whose obligation
+            // may hold): `(&mut self.f)(cx)` with `F: FnMut(&mut Context<'_>) -> Poll<T>` took `AsyncFnMut` through
+            // its blanket impl, whose `CallRefFuture` does not normalize.
+            let mut sync_may = false;
             for (tr, name, out_item) in order {
                 if tr == NONE || out_item == NONE {
+                    continue;
+                }
+                let is_sync = sync.contains(&tr);
+                if !is_sync && sync_may && !self.is_async_closure(callee_ty) {
                     continue;
                 }
                 let st = self.solve_trait(bi, tr, &[callee_ty, tup], true);
@@ -386,6 +482,7 @@ impl Chk<'_> {
                     chosen = Some((name, out_item));
                     break;
                 }
+                sync_may |= is_sync && st == Status::Ambig;
             }
             if chosen.is_some() || pass == 1 {
                 break;
@@ -396,6 +493,7 @@ impl Chk<'_> {
         let Some((name, out_item)) = chosen else {
             if self.phase >= 1 {
                 self.stats.mismatches += 1;
+                self.type_err(bi, ek::CALL, p.node, callee_ty, 0);
                 return Fire::Done;
             }
             return Fire::Wait;

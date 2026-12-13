@@ -279,6 +279,20 @@ impl Chk<'_> {
                 }
             }
         }
+        // On a type parameter, the items of its where-clauses' traits (supertraits included) come first: rustc's
+        // probe takes them as inherent candidates (`T::from(n)` with `T: NumCast` is `NumCast::from`, not the
+        // blanket `From<T> for T`).
+        if self.kind(sr) == tk::PARAM && hits.len() > 1 {
+            let env = self.bi[bi].env;
+            let bound = |c: &Self, tr: u32| {
+                c.s.env_list(env).iter().any(|cl| {
+                    matches!(*cl, concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args }
+                        if trait_def == tr && c.s.tcx.list(args).first() == Some(&sr))
+                })
+            };
+            let (own, rest): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| bound(self, self.w.parent(h.1)));
+            hits = if own.is_empty() { rest } else { own };
+        }
         // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
         // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
         let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();

@@ -26,6 +26,7 @@ mod check;
 mod codegen;
 mod devaids;
 mod generate;
+mod errors;
 mod libs;
 mod modwalk;
 mod native;
@@ -231,6 +232,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         debug_assertions: cg.debug_assertions(),
         ub_checks,
         overflow_checks: cg.overflow_checks(),
+        optimize: !matches!(cg.last("opt-level"), None | Some(Some("0"))),
         keep_going: false,
         edition,
         cfgs,

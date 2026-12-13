@@ -423,8 +423,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
         let ovf = std::mem::replace(&mut cx.ovf, true);
         cx.ovf = cx.overflow_checks(&key);
+        let ctx = cx.inherit_ctx(&key);
+        let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
         let r = Self::lower_key_dispatch(cx, m, key, fid);
         cx.ovf = ovf;
+        cx.inh_ctx = inh;
         r
     }
 

@@ -269,7 +269,7 @@ impl Fx<'_, '_, '_> {
         if !self.cx.needs_drop(ty) {
             return Ok(());
         }
-        let f = self.cx.func_id(self.b.m, Key { kind: kind::DROP, def: ty, args: vec![] });
+        let f = self.cx.func_id(self.b.m, Key::new(kind::DROP, ty, vec![]));
         let a = self.addr(pl);
         match pl.meta {
             Some(m) => self.with_pad(|b| b.call(f, &[(TY_PTR, a), (TY_I64, m)], None)),

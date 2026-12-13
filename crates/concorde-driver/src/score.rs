@@ -147,6 +147,7 @@ impl Score {
         match v {
             Verdict::Clean => self.clean += 1,
             Verdict::Unsupported(u) => self.fail(2, format!("unsupported: {u}")),
+            Verdict::TypeError(m) => self.fail(2, format!("type error: {m}")),
             Verdict::ErrorType(k) => self.fail(2, format!("error type at {k}")),
             Verdict::InferLeft(k) => self.fail(2, format!("inference variable left at {k}")),
         }

@@ -162,6 +162,24 @@ impl Chk<'_> {
                         kids.push(c);
                     }
                 }
+                // `unsafe`, `extern "ABI"` (bare `extern` is "C") and a C-variadic `...`, as the header kernels write
+                // them (`leaf.metal`, `sig_header`).
+                let fl = b.fl(n);
+                if fl & k::F_UNSAFE != 0 {
+                    hdr |= concorde_ty::consts::fnh::UNSAFE;
+                }
+                if fl & k::F_EXTERN != 0 {
+                    let abi = b
+                        .children(n)
+                        .find(|&c| b.kind[c as usize] == k::ABI)
+                        .map(|c| b.litval[c as usize])
+                        .filter(|&v| v != 0)
+                        .map_or(1, |v| v as u32 - 1);
+                    hdr |= abi << concorde_ty::consts::fnh::ABI_SHIFT;
+                }
+                if fl & k::F_VARIADIC != 0 {
+                    hdr |= concorde_ty::consts::fnh::VARIADIC;
+                }
                 let tys: Vec<u32> = kids.into_iter().map(|c| self.lower_ty(bi, c)).collect();
                 let mut l = vec![hdr];
                 let has_ret = b.fl(n) & k::F_HAS_RET != 0;
@@ -235,6 +253,10 @@ impl Chk<'_> {
         if let Some(e) = e {
             if let Some(n) = self.lit_len(bi, e) {
                 return self.const_usize(n);
+            }
+            // `[u8; _]`, `[0; _]`, `Foo::<_>` (`generic_arg_infer`): a const variable, decided like any other.
+            if matches!(b.kind[e as usize], k::E_INFER | k::TY_INFER) {
+                return self.fresh_const() & !CONST_TAG;
             }
             if matches!(b.kind[e as usize], k::E_PATH | k::TY_PATH) && self.is_const_path(bi, e) {
                 return self.const_of_def(res::payload(b.res[e as usize]));

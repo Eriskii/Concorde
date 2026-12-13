@@ -108,11 +108,12 @@ impl<'a> SymCx<'_, 'a> {
     /// The symbol of instance `key` as the symbol table spells it (with the Mach-O underscore).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
         if key.kind == kind::ITEM
+            && !key.inh
             && let Some(s) = self.fixed_symbol(key.def)
         {
             return s;
         }
-        if key.kind == kind::ITEM && self.is_rust_try(key) {
+        if key.kind == kind::ITEM && !key.inh && self.is_rust_try(key) {
             return "___rust_try".into();
         }
         let mut m = Mangler::new(self);
@@ -120,7 +121,12 @@ impl<'a> SymCx<'_, 'a> {
         if m.over {
             // A symbol past the bounds: its def path alone.
             m.reset();
-            m.instance(&Key { kind: key.kind, def: key.def, args: vec![] });
+            m.instance(&Key { args: vec![], ..key.clone() });
+        }
+        // A copy for a crate of other overflow checks (`Key::inh`) is a function of its own, as rustc's copy in that
+        // crate is (a suffix, as LLVM's `.llvm.N`, which demanglers leave out).
+        if key.inh {
+            m.sc.out.push_str(".inh");
         }
         let s: Box<str> = m.sc.out.as_str().into();
         m.done();

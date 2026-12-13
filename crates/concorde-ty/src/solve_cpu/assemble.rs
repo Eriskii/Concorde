@@ -329,7 +329,9 @@ impl Solver<'_> {
     }
 
     /// rustc's drop rules that need no evaluation: where-clauses beat everything, objects beat impls, builtins
-    /// without nested obligations beat impls, impls beat builtins with nested obligations.
+    /// without nested obligations beat impls and objects (`dyn Iterator<Item = char>: MetaSized` holds by the builtin
+    /// impl, not ambiguously by the object's elaborated `MetaSized` supertrait too), impls beat builtins with nested
+    /// obligations.
     fn winnow_static(&self, c: &mut Vec<Cand>) {
         if c.len() < 2 {
             return;
@@ -343,6 +345,7 @@ impl Solver<'_> {
             _ if env => false,
             CandKind::Impl => !(obj || triv),
             CandKind::Builtin => !(x.id != 0 && (imp || triv)) && !(x.id == 0 && false),
+            CandKind::Object => !triv,
             _ => true,
         });
         c.dedup();

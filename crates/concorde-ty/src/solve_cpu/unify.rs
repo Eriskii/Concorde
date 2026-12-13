@@ -216,7 +216,12 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
                 if idx >= st.pbind.len() {
                     return false;
                 }
+                let open = |c: u32| tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::INFER || k == ck::ERROR);
                 if st.pbind[idx] == UNSET {
+                    st.pbind[idx] = t;
+                } else if open(st.pbind[idx]) && !open(t) {
+                    // The checker's const variable matches anything here; a const met later decides the parameter
+                    // (`[u8; ?N]: PartialEq<[i32; 10]>` binds `N` to 10, which the checker then gives `?N`).
                     st.pbind[idx] = t;
                 } else {
                     stack.push((st.pbind[idx], t, Mode::Tgt));

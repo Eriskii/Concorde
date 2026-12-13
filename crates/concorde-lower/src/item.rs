@@ -336,6 +336,19 @@ impl Fx<'_, '_, '_> {
     /// computed where it is used, by a call of its initializer).
     pub fn const_evaluated(&mut self, key: Key, t: u32) -> R<Option<V>> {
         let Ok(cv) = self.cx.eval_key(key, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// An inline `const { .. }` block (node `n`, of type `t`) as rustc has it: evaluated at compile time, as an
+    /// anonymous const of this body (`const_evaluated`). `None` when the evaluation fails (it is computed in place).
+    pub fn const_block_evaluated(&mut self, n: u32, t: u32) -> R<Option<V>> {
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_anon(self.tb.def, n, &args, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// The value `cv` (of type `t`) evaluated at compile time: a constant, or a copy of the data it is placed in.
+    fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
         let tl = self.tl(t)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));
@@ -352,7 +365,7 @@ impl Fx<'_, '_, '_> {
             let s = if ty == TY_I128 { self.konst128(x) } else { self.konst(ty, x as u64) };
             return Ok(Some(V::Sc(s, ty)));
         }
-        let off = self.cx.install(self.b.m, &cv)?;
+        let off = self.cx.install(self.b.m, cv)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         let src = Pl { b: Base::Ptr(p), off: 0, meta: None };

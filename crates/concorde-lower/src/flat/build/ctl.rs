@@ -43,6 +43,10 @@ impl Fb<'_, '_, '_> {
         if fl & k::F_CONST != 0 && self.tl(t)?.size == 0 {
             return self.ins(op::ZST, &[], 0);
         }
+        // (Others are evaluated at compile time by the lowerer, `Fx::const_block_evaluated`: not covered.)
+        if fl & k::F_CONST != 0 {
+            return Err(bail!());
+        }
         let (dst, l) = self.result_dst(t)?;
         if fl & k::F_BLOCK_LABEL != 0 {
             return Err(bail!());

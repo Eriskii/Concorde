@@ -46,9 +46,15 @@ impl Fx<'_, '_, '_> {
             _ => self.nty(n)?,
         };
         // `const { .. }` runs at compile time; one of a zero-sized type (`const { assert!(..) }`) leaves nothing to
-        // do at run time. Others are evaluated where they stand (the same value).
-        if self.fl(n) & k::F_CONST != 0 && self.tl(t)?.size == 0 {
-            return Ok(V::Zst);
+        // do at run time. Others are their value, evaluated at compile time (`ceval.rs`: a const heap allocation of
+        // `ThinBox::new_unsize_zst`'s), else where they stand.
+        if self.fl(n) & k::F_CONST != 0 {
+            if self.tl(t)?.size == 0 {
+                return Ok(V::Zst);
+            }
+            if let Some(v) = self.const_block_evaluated(n, t)? {
+                return Ok(v);
+            }
         }
         let term = std::mem::take(&mut self.term_block);
         let (dst, tl) = self.result_dst(t)?;

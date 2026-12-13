@@ -164,6 +164,10 @@ impl<'a> Printer<'a> {
                 out.push_str(if e.kind == tk::REF_MUT { "&mut " } else { "&" });
                 self.ty_into(e.a, out);
             }
+            // A fn item whose path goes through an impl: the caller names it (`krate::S<_>::m::f`).
+            tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
+                out.push_str(&self.rust.unwrap()(id).unwrap().0)
+            }
             tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
             tk::FN_DEF => {
                 out.push_str("{fn ");
@@ -264,8 +268,28 @@ impl<'a> Printer<'a> {
         let nargs = rest[0] as usize;
         let (args, rest) = (&rest[1..1 + nargs], &rest[1 + nargs..]);
         let nb = rest[0] as usize;
-        if l[0] != u32::MAX {
-            out.push_str(&self.names.def_path(l[0]));
+        let path = if l[0] != u32::MAX { self.names.def_path(l[0]) } else { String::new() };
+        // `type_name` writes the `Fn` traits with their sugar: `dyn core::ops::function::Fn(u32) -> u32`.
+        let sugar = self.rust.is_some()
+            && matches!(
+                path.as_str(),
+                "core::ops::function::Fn" | "core::ops::function::FnMut" | "core::ops::function::FnOnce"
+            )
+            && nargs == 1
+            && self.view.ty(args[0]).kind == tk::TUPLE
+            && nb <= 1;
+        if sugar {
+            out.push_str(&path);
+            out.push('(');
+            self.arg_list(self.view.list(self.view.ty(args[0]).a), "", "", out);
+            out.push(')');
+            if nb == 1 && rest[2] != ty::UNIT {
+                out.push_str(" -> ");
+                self.arg(rest[2], out);
+            }
+            first = false;
+        } else if l[0] != u32::MAX {
+            out.push_str(&path);
             let mut items: Vec<String> = args
                 .iter()
                 .map(|&a| {

@@ -126,6 +126,7 @@ pub const F_PAT_MUT: u32 = 1 << 1; // PAT_IDENT, PAT_FIELD, PAT_REF
 pub const F_HAS_SUB: u32 = 1 << 2; // PAT_IDENT `x @ p`
 pub const F_SHORTHAND: u32 = 1 << 3; // PAT_FIELD
 pub const F_HAS_REST: u32 = 1 << 0; // PAT_STRUCT `..`
+pub const F_PAT_DEREF: u32 = 1 << 0; // PAT_BOX written `builtin # deref(p)` (`deref!(p)`, deref_patterns)
 pub const F_RANGE_INCL: u32 = 1 << 0; // PAT_RANGE `..=` / `...`
 
 // Statements.

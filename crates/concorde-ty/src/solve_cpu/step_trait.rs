@@ -65,6 +65,15 @@ impl Solver<'_> {
                 }
             }
             CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,
+            // An alias bound (`assemble`, `alias_bound_holds`) binds the goal's variables as a where-clause does:
+            // `<F as Family>::Member<u8>: Collection<?T>` by `type Member<T>: Collection<T>` gives `?T = u8`.
+            CandKind::Builtin if self.w.lk(tr) == 0 => {
+                if let Some(args) = self.alias_bound_args(tr, goal) {
+                    let mut st = UState::new(0);
+                    unify_args(&self.tcx, &args, goal, &mut st, true);
+                    a.binds = self.header_binds(&st, ng);
+                }
+            }
             _ => {}
         }
         Some(a)

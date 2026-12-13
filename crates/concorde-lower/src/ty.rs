@@ -374,6 +374,15 @@ impl Cx<'_> {
                     own.insert(x, n);
                 }
             }
+            // A fn item under an impl: rustc names the impl by its self type (`krate::S<u8>::m`, a fn declared in
+            // a method `krate::S<_>::m::f`).
+            if self.tkind(x) == tk::FN_DEF {
+                let (def, l) = (self.ent(x)[1], self.ent(x)[2]);
+                let args = self.list(l).to_vec();
+                if let Some(name) = self.impl_item_name(def, &args, depth) {
+                    info.insert(x, (name, 0, false));
+                }
+            }
             kids.clear();
             self.tcx().kids(x, &mut kids);
             stack.extend(kids.iter().copied());
@@ -386,6 +395,66 @@ impl Cx<'_> {
             concorde_ty::print::Printer::new(view, f).rust_names(&names).own_args(&own_args).ty(t)
         }))
         .unwrap_or_else(|_| format!("type#{t}"))
+    }
+
+    /// rustc's `type_name` of fn item `def` (arguments `args`) when an impl is among its parents: an impl's method is
+    /// `owner_name`'s; a fn declared inside one (`fn f` in `impl<M> S<M> { fn m() { fn f() {} } }`) has no arguments for
+    /// the impl, which prints with `_` for them: `krate::S<_>::m::f`. `None` without an impl.
+    fn impl_item_name(&mut self, def: u32, args: &[u32], depth: u32) -> Option<String> {
+        use concorde_resolve::consts::dk;
+        let mut chain = vec![def];
+        let mut p = self.w.parent(def);
+        // A trait's method named through the trait: `<krate::S as krate::Tr>::m`.
+        if p != concorde_ty::consts::UNSET && p != concorde_ty::consts::NONE && self.w.kind(p) == dk::TRAIT {
+            let n = (self.w.gen_total[p as usize] as usize).min(args.len());
+            let names: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            let self_name = names.first()?.clone();
+            let targs = if n > 1 { format!("<{}>", names[1..n].join(", ")) } else { String::new() };
+            let own = if args.len() > n { format!("<{}>", names[n..].join(", ")) } else { String::new() };
+            return Some(format!("<{self_name} as {}{targs}>::{}{own}", self.path(p), self.name_of(def)));
+        }
+        for _ in 0..16 {
+            if p == concorde_ty::consts::UNSET || p == concorde_ty::consts::NONE {
+                return None;
+            }
+            if self.w.kind(p) == dk::IMPL {
+                break;
+            }
+            if self.w.kind(p) == dk::MOD {
+                return None;
+            }
+            chain.push(p);
+            p = self.w.parent(p);
+        }
+        if self.w.kind(p) != dk::IMPL {
+            return None;
+        }
+        if chain.len() == 1 {
+            return Some(self.owner_name(def, args, depth));
+        }
+        let (self_ty, trait_def, tref) =
+            self.w.impls.iter().find(|r| r.def == p).map(|r| (r.self_ty, r.trait_def, r.tref))?;
+        let infer = self.tcx().mk(tk::INFER, 0, 0);
+        let holes = vec![infer; self.w.gen_total[p as usize] as usize];
+        let st = self.tcx().subst(self_ty, &holes);
+        let mut head = self.type_name_at(st, depth + 1);
+        if trait_def != concorde_ty::consts::NONE && tref != 0 {
+            let tl = self.tcx().list(tref).to_vec();
+            let ta = self.tcx().subst_all(&tl, &holes);
+            let v: Vec<String> = ta.get(1..).unwrap_or(&[]).iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            let targs = if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) };
+            head = format!("<{head} as {}{targs}>", self.path(trait_def));
+        }
+        for &d in chain.iter().rev() {
+            head.push_str("::");
+            head.push_str(&self.name_of(d));
+        }
+        // A fn declared in a body inherits no generics: its arguments are its own.
+        if !args.is_empty() {
+            let v: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            head.push_str(&format!("<{}>", v.join(", ")));
+        }
+        Some(head)
     }
 
     /// rustc's `type_name` path of fn `def` with its arguments `args` (parents first): `krate::f<u8>`, an inherent

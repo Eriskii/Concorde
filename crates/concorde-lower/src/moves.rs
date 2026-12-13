@@ -274,8 +274,22 @@ impl Fx<'_, '_, '_> {
     /// place of type `ty`: `bind_pat`'s walk, without code.
     fn scan_pat(&mut self, pat: u32, ty: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
         if self.tb.padj.get(&pat).is_some_and(|&n| n > 0) {
+            // Deref patterns through boxes only: their contents' parts.
+            let Some(nb) = self.box_peels(pat, ty) else { return };
+            let mut t = ty;
+            for _ in 0..nb {
+                t = self.cx.box_inner(t).unwrap_or(t);
+            }
+            let l = path.len();
+            path.extend((0..nb).map(|_| BOX_STEP));
+            self.scan_peeled(pat, t, path, out);
+            path.truncate(l);
             return;
         }
+        self.scan_peeled(pat, ty, path, out);
+    }
+
+    fn scan_peeled(&mut self, pat: u32, ty: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
         match self.nk(pat) {
             k::PAT_PAREN => self.scan_pat(self.kids(pat)[0], ty, path, out),
             k::PAT_OR => {

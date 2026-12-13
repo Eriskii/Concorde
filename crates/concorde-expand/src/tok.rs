@@ -98,6 +98,23 @@ impl Toks {
             self.ctx.set_len(n);
         }
     }
+    /// Moves the tokens from `from` on down to `to` (`to <= from`), dropping the tokens between.
+    pub fn move_down(&mut self, from: usize, to: usize) {
+        let n = self.len();
+        self.kind.copy_within(from..n, to);
+        self.flags.copy_within(from..n, to);
+        self.lo.copy_within(from..n, to);
+        self.hi.copy_within(from..n, to);
+        self.aux.copy_within(from..n, to);
+        self.ctx.copy_within(from..n, to);
+        let m = to + (n - from);
+        self.kind.truncate(m);
+        self.flags.truncate(m);
+        self.lo.truncate(m);
+        self.hi.truncate(m);
+        self.aux.truncate(m);
+        self.ctx.truncate(m);
+    }
     pub fn copy_from(&mut self, i: usize, ctx: u32) {
         self.push(self.kind[i], self.flags[i], self.lo[i], self.hi[i], self.aux[i], ctx);
     }

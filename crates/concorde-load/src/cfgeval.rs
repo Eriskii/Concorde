@@ -37,10 +37,22 @@ fn pred(t: &Toks, set: &CfgSet, i: usize, hi: usize) -> Result<(bool, usize), Cf
     }
     let name = t.text(i);
     if t.is_open(i + 1) && t.kind[i + 1] == TokenKind::OpenParen as u8 {
+        let close = t.close(i + 1);
+        // `version("1.50")` (`cfg_version`): the compiler's version (rustc's 1.99.1, or
+        // `RUSTC_OVERRIDE_VERSION_STRING` as rustc reads it) is at least `major.minor[.patch]`, as the expander's
+        // `cfg.rs` decides it (the loader stripped `#[cfg(not(version("1.51")))]` items as unknown predicates).
+        if name == b"version" && close == i + 3 && t.is(i + 2, TokenKind::LitStr) {
+            let v = t.str_value(i + 2).ok_or(CfgError::ExpectedString(i as u32 + 2))?;
+            let ours = std::env::var("RUSTC_OVERRIDE_VERSION_STRING").unwrap_or_else(|_| "1.99.1".into());
+            let holds = match (parse_version(&String::from_utf8_lossy(v)), parse_version(&ours)) {
+                (Some(min), Some(cur)) => cur >= min,
+                _ => false,
+            };
+            return Ok((holds, close + 1));
+        }
         if !matches!(name, b"all" | b"any" | b"not") {
             return Err(CfgError::UnknownFunction(i as u32));
         }
-        let close = t.close(i + 1);
         let (mut j, mut count) = (i + 2, 0usize);
         let (mut all, mut any, mut first) = (true, false, false);
         while j < close {
@@ -77,4 +89,18 @@ fn pred(t: &Toks, set: &CfgSet, i: usize, hi: usize) -> Result<(bool, usize), Cf
         _ => set.contains(name, None),
     };
     Ok((v, i + 1))
+}
+
+/// `major.minor` or `major.minor.patch` (rustc's `parse_version`; a pre-release or other suffix is not a version).
+fn parse_version(s: &str) -> Option<[u16; 3]> {
+    let s = s.split(['-', ' ']).next()?;
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let mut v = [0u16; 3];
+    for (i, p) in parts.iter().enumerate() {
+        v[i] = p.parse().ok()?;
+    }
+    Some(v)
 }

@@ -104,12 +104,20 @@ impl Chk<'_> {
                     if self.ref_expect.contains_key(&self.g(bi, n)) {
                         self.ref_expect.insert(ge, ());
                     }
+                    self.expect_at.entry(ge).or_insert((t, false));
                 } else if labeled || self.tail_coerce[self.g(bi, n) as usize] {
-                    self.coerce_site(bi, self.g(bi, e), et, t);
+                    let ge = self.g(bi, e);
+                    let had = self.expect_at.contains_key(&ge);
+                    self.coerce_site(bi, ge, et, t);
                     // An expected block (rules 780, 781): the tail waits in phase 0 for the block's type when it could
                     // unsize (`c = 7`).
                     if self.ref_expect.contains_key(&self.g(bi, n)) {
                         self.pend.last_mut().unwrap().c = 7;
+                    }
+                    // A labeled block without an expectation: its type is what its `break`s and tail make it, as
+                    // an `if`'s arms (no expectation of the tail).
+                    if !had && !self.tail_coerce[self.g(bi, n) as usize] {
+                        self.expect_at.remove(&ge);
                     }
                 } else {
                     self.unify(t, et);

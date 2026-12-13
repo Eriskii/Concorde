@@ -210,6 +210,8 @@ impl<'w> Chk<'w> {
             never_to: FxMap::default(),
             diverging: vec![],
             coerce_to: FxMap::default(),
+            expect_at: FxMap::default(),
+            opaque_vars: vec![],
             census: None,
             ents0,
         }

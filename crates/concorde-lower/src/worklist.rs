@@ -201,6 +201,7 @@ pub fn lower_all<'a>(
     let t_h = Instant::now();
     let span = concorde_cpu::trace::span("lower: start (layout tables, main, entry)");
     let env_prior = env.prior;
+    let crate::Ahead { shard_modules, scratch } = env.ahead.unwrap_or_default();
     let hcx = match env.adts {
         Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
@@ -252,7 +253,7 @@ pub fn lower_all<'a>(
         ext_funcs: vec![],
         deferred: None,
         refs: None,
-        ceval: Default::default(),
+        ceval: scratch.unwrap_or_default(),
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
@@ -324,7 +325,7 @@ pub fn lower_all<'a>(
         Some(ctx) if opts.shards > 1 => {
             let (roots, prior_roots) = crate::prior::own_roots(&cx, &opts.roots);
             let o = Opts { roots, import_check: opts.import_check, ..*opts };
-            let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, &o, &mut st)?;
+            let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, &o, &mut st, shard_modules)?;
             if let Some(t) = taken.as_mut() {
                 crate::prior::finish(&cx, &mut m, &mut st, t, &prior_roots);
             }
@@ -453,7 +454,12 @@ pub fn lower_all<'a>(
             concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
             1,
         );
-        let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
+        let mut tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
+        // On a prior lowering of the same world: its functions too.
+        let k = match cx.prior {
+            Some(on) => crate::prior::chain(k, on, &mut tcx),
+            None => k,
+        };
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings)));
     }
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens

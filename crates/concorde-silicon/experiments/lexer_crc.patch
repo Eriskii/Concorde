@@ -1,0 +1,56 @@
+diff --git a/crates/concorde-lex/src/cpu/symtab.rs b/crates/concorde-lex/src/cpu/symtab.rs
+index 9656f10b..532d0bec 100644
+--- a/crates/concorde-lex/src/cpu/symtab.rs
++++ b/crates/concorde-lex/src/cpu/symtab.rs
+@@ -62,6 +62,35 @@ pub fn text_key(b: &[u8], lo: usize, len: usize) -> (u64, u64, u32) {
+         // The last 8 bytes; together with the first 8 they cover the whole text up to 16 bytes.
+         load8(b, lo + len - 8)
+     };
++    (w0, w1, key_hash(b, lo, len, w0, w1))
++}
++
++/// The table hash of a text from its key words: two dependent CRC32C steps (3 cycles each, against three multiplies
++/// and their mixing: `concorde-silicon`'s `silicon_hash` measured 5.62 -> 4.44 ns per interned occurrence over std's
++/// 1.2M identifiers, with as few collisions as a random function on its 42,661 symbols). Texts over 16 bytes add one
++/// step per middle word.
++#[cfg(target_feature = "crc")]
++#[inline(always)]
++fn key_hash(b: &[u8], lo: usize, len: usize, w0: u64, w1: u64) -> u32 {
++    use std::arch::aarch64::__crc32cd;
++    // SAFETY: the target has the CRC instructions (compile-time feature).
++    let mut s = unsafe { __crc32cd(0x9E37_79B9 ^ len as u32, w0) };
++    if len > 16 {
++        let mut i = lo + 8;
++        let end = lo + len - 8;
++        while i < end {
++            // `i + 8 < lo + len`: the word lies inside the text (the last one overlaps the final 8 bytes).
++            s = unsafe { __crc32cd(s, load8(b, i)) };
++            i += 8;
++        }
++    }
++    unsafe { __crc32cd(s, w1) }
++}
++
++/// Without the CRC instructions: three multiplies and their mixing.
++#[cfg(not(target_feature = "crc"))]
++#[inline(always)]
++fn key_hash(b: &[u8], lo: usize, len: usize, w0: u64, w1: u64) -> u32 {
+     let mut x = (w0 ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+         ^ (w1.wrapping_add(len as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+     if len > 16 {
+@@ -69,14 +98,13 @@ pub fn text_key(b: &[u8], lo: usize, len: usize) -> (u64, u64, u32) {
+         let mut i = lo + 8;
+         let end = lo + len - 8;
+         while i < end {
+-            // `i + 8 < lo + len`: the word lies inside the text (the last one overlaps the final 8 bytes).
+             x = (x ^ load8(b, i)).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+             i += 8;
+         }
+     }
+     x ^= x >> 32;
+     x = x.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+-    (w0, w1, (x >> 32) as u32)
++    (x >> 32) as u32
+ }
+ 
+ impl SymTab {

@@ -374,7 +374,8 @@ impl Chk<'_> {
         if crate::dbg::on(crate::dbg::COERCE) {
             let (a, b) = (self.resolve(p.a), self.resolve(p.b));
             let pr = Printer::new(self.s.tcx.view(), self.f);
-            eprintln!("coerce node {} phase {} from {} to {}", p.node, self.phase, pr.ty(a), pr.ty(b));
+            let owner = &self.f.paths[self.bi[bi].def as usize];
+            eprintln!("coerce node {} phase {} from {} to {} :: {owner}", p.node, self.phase, pr.ty(a), pr.ty(b));
         }
         if self.is_infer(from) {
             // An `if` / `match` / block in an expected position (rule 781) whose type is not decided yet: the site's

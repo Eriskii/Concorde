@@ -35,7 +35,10 @@ GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", 
         "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log",
         "p01_proc_macro", "p01_thiserror", "p02_serde_derive", "c30_serde_json", "c33_clap", "c31_num_bigint",
         "c18_tinyvec", "c25_nom", "c37_rayon", "c43_rand_chacha", "c45_blake3", "c55_petgraph_ordered_float",
-        "c53_smallvec_arrayvec", "c48_env_logger"]
+        "c53_smallvec_arrayvec", "c48_env_logger",
+        # (Guards of agent mc1's memory-corrupting miscompiles: a moved receiver part dropped again, a tuple stored
+        # short of its expected type's size.)
+        "c21_aho_corasick", "c38_crossbeam_channel"]
 
 
 def cargo_path():

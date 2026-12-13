@@ -7,7 +7,9 @@
 //! - tests/ui `macros/stringify.rs`: `;` is a `stmt`, the `guard` fragment (`macro_guard_matcher`), attributes inside an
 //!   `expr` (`#[a] 1 + #[b] 2`), `&raw const x`, `do yeet x`, and an empty `vis` passed to another macro;
 //! - an interpolated `expr` is a `literal` only when it can begin with one (anyhow), and a `ty` before `<` keeps its
-//!   invisible group (rand).
+//!   invisible group (rand);
+//! - an interpolated `expr` right after a complete operand starts another expression, never a call's arguments (rand's
+//!   `impl_fill_arrays!(!div $n / 2, ..)`).
 mod support;
 use concorde_expand::expand::{ExpandCaps, expand_rules, expand_rules_caps};
 use concorde_expand::gpu::{self, GpuCaps, GpuExpander, RuleJob};
@@ -339,5 +341,77 @@ fn forwarded_empty_vis_gpu_equal_cpu() {
             (lab.toks.kind[c], lab.toks.flags[c], lab.toks.aux[c], lab.toks.ctx[c]),
             "token {k}"
         );
+    }
+}
+
+/// An interpolated `expr` right after a complete operand starts another expression (rustc's parser takes no invisible
+/// delimiter for a call's parentheses): rand's `impl_fill_arrays!(!div $n / 2, ..)` passes `!div <$n> / 2`, which the
+/// `($e:expr)` arm does not match (its `$e` is `!div`, then a group), so the `(!div $e:expr)` arm takes it.
+const DIV: &str = "macro_rules! outer { ($e:expr) => { inner!(!div $e / 2) }; } \
+                   macro_rules! inner { ($e:expr) => { one }; (!div $e:expr) => { div }; } \
+                   outer!(64); outer!(x + 1);";
+
+/// The `inner!` invocations the `outer!` calls of `DIV` wrote: (args lo, args hi).
+fn div_inner_args(lab: &mut Lab) -> Vec<(usize, usize)> {
+    let outs = vis_outputs(lab);
+    outs.iter().map(|&(lo, _)| (lo + 3, group_end(&lab.toks.view(), lo + 2, lab.toks.len()))).collect()
+}
+
+#[test]
+fn interpolated_expr_after_an_operand_starts_another() {
+    let mut lab = Lab::new(DIV);
+    let args = div_inner_args(&mut lab);
+    let inner = lab.names["inner"];
+    let mut scr = MatchScratch::new(MatchCaps::default());
+    let mut arms = vec![];
+    for &(lo, hi) in &args {
+        let e = expand_rules(&lab.prog, inner, &mut lab.toks, &lab.src, (lo, hi), 200, &mut scr).unwrap();
+        arms.push(lab.pretty(e.lo, e.hi));
+    }
+    assert_eq!(arms, ["div", "div"]);
+}
+
+/// The Metal matcher agrees (tiny input, GPU safety rule 0).
+#[test]
+fn interpolated_expr_after_an_operand_gpu_equal_cpu() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let mut lab = Lab::new(DIV);
+    let args = div_inner_args(&mut lab);
+    let inner = lab.names["inner"];
+    let jobs: Vec<RuleJob> =
+        args.iter().map(|&(lo, hi)| RuleJob { macro_id: inner, args: (lo as u32, hi as u32) }).collect();
+    let bases: Vec<u32> = (0..jobs.len() as u32).map(|n| 1 + n * 4).collect();
+    let caps = GpuCaps::default();
+    let ecaps = ExpandCaps { tab: caps.tab_cap, ops: caps.op_cap };
+    let mut scr = MatchScratch::new(gpu::match_caps(&caps));
+    let mut cpu_toks = lab.toks.clone();
+    let cpu: Vec<(usize, usize)> = args
+        .iter()
+        .zip(&bases)
+        .map(|(&a, &b)| expand_rules_caps(&lab.prog, inner, &mut cpu_toks, &lab.src, a, b, &mut scr, ecaps).unwrap())
+        .map(|e| (e.lo, e.hi))
+        .collect();
+    let mut mctx = MetalContext::empty().unwrap();
+    mctx.set_source_salt(Some(format!("v{}", std::process::id())));
+    gpu::register(&mut mctx).unwrap();
+    let mut g = GpuExpander::new(&mctx, caps, lab.toks.len() + 4096).unwrap();
+    g.sync_program(&lab.prog).unwrap();
+    g.sync_tokens(&lab.toks, &lab.src).unwrap();
+    let mut gpu_toks = lab.toks.clone();
+    let res = g.expand(&jobs, &bases, &mut gpu_toks, true).unwrap();
+    for (j, (r, &(lo, hi))) in res.iter().zip(&cpu).enumerate() {
+        assert_eq!(r.status, PS_OK, "job {j}");
+        let (a, n) = (r.out_lo as usize, r.n_tok as usize);
+        assert_eq!(n, hi - lo, "job {j}");
+        for k in 0..n {
+            assert_eq!(
+                (gpu_toks.kind[a + k], gpu_toks.flags[a + k], gpu_toks.aux[a + k]),
+                (cpu_toks.kind[lo + k], cpu_toks.flags[lo + k], cpu_toks.aux[lo + k]),
+                "job {j} token {k}"
+            );
+        }
     }
 }

@@ -313,6 +313,14 @@ pub struct Chk<'w> {
     pub diverging: Vec<(u32, u32)>,
     /// Node -> the type a coercion site converts it to (lowering needs the target of an unsize or a never-to-any).
     pub coerce_to: FxMap<u32, u32>,
+    /// Node -> the type it is expected to have (rustc's `ExpectHasType`; with `true`, `ExpectRvalueLikeUnsized`): the
+    /// target of a coercion site that is no `if` / `match` arm, the expected type an `if` / `match` was unified with, an
+    /// argument's expected input. A call's arguments are checked against the inputs that expectation gives
+    /// (`expect.rs`, `docs/TYPES.md` rule 720).
+    pub expect_at: FxMap<u32, (u32, bool)>,
+    /// The variables that stand for the opaque return types of the wave's bodies (`define_opaque_returns`): an expected
+    /// type that holds one gives no expected inputs (rustc's opaque type in its defining body).
+    pub opaque_vars: Vec<u32>,
     /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).
     pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
     /// The interner's length when the chunk started: the types the chunk made have ids from here on.

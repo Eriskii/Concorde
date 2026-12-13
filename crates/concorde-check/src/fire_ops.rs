@@ -157,7 +157,12 @@ impl Chk<'_> {
             if !matches!(st, Status::Ok | Status::Ambig) && self.kind(s) == tk::ADT {
                 let v = self.fresh();
                 if self.solve_trait(bi, self.lang.index, &[s, v], true) == Status::Ok {
+                    // (rustc checks the index without an expectation, then coerces it.)
+                    let had = self.expect_at.contains_key(&(base + kids[1]));
                     self.coerce_site(bi, base + kids[1], it, v);
+                    if !had {
+                        self.expect_at.remove(&(base + kids[1]));
+                    }
                     (idx_ty, st) = (v, Status::Ok);
                 }
             }

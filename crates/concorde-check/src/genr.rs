@@ -311,13 +311,19 @@ impl Chk<'_> {
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
         self.stats.created[pk::COERCE as usize] += 1;
+        self.expect_at.entry(node).or_insert((to, false));
     }
 
     /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`c = 4`): the arms' least upper bound
-    /// (`fire_basic.rs`, `arm_lub`).
+    /// (`fire_basic.rs`, `arm_lub`). The arms' type is no expectation of the arm (it may be another arm's type): an arm
+    /// has the `if` / `match`'s own (`expectation_of`).
     pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
+        let had = self.expect_at.contains_key(&node);
         self.coerce_site(bi, node, from, to);
         self.pend.last_mut().unwrap().c = 4;
+        if !had {
+            self.expect_at.remove(&node);
+        }
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {

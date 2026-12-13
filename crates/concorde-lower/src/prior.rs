@@ -97,9 +97,22 @@ pub struct OnPrior {
     defs: DefMap,
     /// This world's synthetic opaque types -> the prior's.
     synth_inv: FxMap<u32, u32>,
+    /// The prior is of this same world (`same_world`): a lowering kept on it keeps the prior's too (`chain`).
+    same_world: bool,
 }
 
 impl OnPrior {
+    /// A prior lowering of this same world, whose interner this lowering's extends (the macro host's lowering of
+    /// everything on the lowering of what its `main` reaches, concorde-driver `back.rs`): its types and defs are this
+    /// world's.
+    pub fn same_world(prior: Prior) -> OnPrior {
+        let tys = (0..prior.tcx.ents.len() as u32).collect();
+        let defs = DefMap { n_real: 0, n_defs: 0, synth: vec![], closure_base: 0 };
+        let mut on = OnPrior::new(prior, tys, defs);
+        on.same_world = true;
+        on
+    }
+
     /// `tys`: the remap of every type of `prior.tcx` into this world's interner (`Remap::all_types`); `defs`: the
     /// prior's defs in this world's.
     pub fn new(prior: Prior, tys: Vec<u32>, defs: DefMap) -> OnPrior {
@@ -118,7 +131,7 @@ impl OnPrior {
             .filter(|x| *x.1 != UNSET)
             .map(|(i, &d)| (d, defs.n_real + i as u32))
             .collect();
-        OnPrior { prior, tys, inv_ty, defs, synth_inv }
+        OnPrior { prior, tys, inv_ty, defs, synth_inv, same_world: false }
     }
 
     /// The prior's def for this world's `d` (`None`: one the prior's world does not have).
@@ -355,6 +368,33 @@ pub(crate) struct Kept {
     pub ext_calls: Vec<u32>,
 }
 
+/// What a lowering kept on a prior lowering of the same world (`OnPrior::same_world`) keeps of the prior too, so that
+/// a later lowering finds the functions of both: the prior's claims, their forms written again relative to this
+/// lowering's prefix (read back into `tcx`, this lowering's main interner, which extends the prior's), its functions
+/// without arguments, and its reference logs after this lowering's (as the replay numbered them). The rest (statics,
+/// initializers, the replay's ranges, stubs and counts, `CallExt` ops) already covers both.
+pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
+    if !on.same_world {
+        return k;
+    }
+    let p = &on.prior;
+    let (forms, by_hash, fid) = &mut k.claims;
+    // In the order of the functions (the claims' order is the shards' timing): what reading them back interns comes
+    // out the same on every run.
+    let mut order: Vec<usize> = (0..p.forms.len()).collect();
+    order.sort_unstable_by_key(|&g| p.fid[g]);
+    for g in order {
+        let Some(key) = canon::decanon(tcx, &p.forms[g]) else { continue };
+        let Some(form) = canon::canon_key(tcx, k.prefix, &key) else { continue };
+        by_hash.entry(crate::shards::form_hash(&form)).or_default().push(forms.len() as u32);
+        forms.push(form);
+        fid.push(p.fid[g]);
+    }
+    k.roots.extend(p.items.iter().copied());
+    k.logs.extend(p.logs.iter().cloned());
+    k
+}
+
 impl Prior {
     /// The prior a finished lowering leaves (`k`, its main context's interner `tcx`, its counts and stubs `st`, its
     /// module's `n_funcs`).
@@ -379,6 +419,15 @@ impl Prior {
                 if let Some(x) = keys.get_mut(f as usize) {
                     *x = PKey::Form(g);
                 }
+            }
+        }
+        // The claims that are plain items (a non-generic fn or initializer claimed as an instance, as a lowering
+        // without roots claims them all): found by def too, so that a later lowering's roots skip them.
+        for (form, &f) in forms.iter().zip(&fid) {
+            if let [k, d, 0] = form[..]
+                && k == kind::ITEM as u32
+            {
+                items.push((d, f));
             }
         }
         items.retain(|x| x.1 != u32::MAX);

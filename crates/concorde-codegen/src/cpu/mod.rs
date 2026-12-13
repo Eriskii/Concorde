@@ -13,7 +13,7 @@ use std::time::Instant;
 use concorde_cpu::{Pool, shared_pool};
 
 use crate::ir::ModuleBuf;
-use crate::macho::build_image_of;
+use crate::macho::{Shape, build_image_with};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
@@ -390,15 +390,19 @@ impl CpuBackend {
         let strip_ms = t.elapsed().as_secs_f64() * 1e3;
         let fr = if self.strip { funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
         std::thread::scope(|s| {
-            // The image template (host work, no pool) is built beside the measure pass.
+            // The image template (host work, no pool) is built beside the measure pass and the emit, which needs only
+            // its shape (`build_image_with`).
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let h = s.spawn(move || {
                 let mr = mr;
                 let t = Instant::now();
                 let _span = concorde_cpu::trace::span("codegen: image template");
-                let img = build_image_of(mr.0, ident, fr);
+                let img = build_image_with(mr.0, ident, fr, &mut |shape, le| {
+                    let _ = tx.send((shape, le));
+                });
                 (img, t.elapsed().as_secs_f64() * 1e3)
             });
-            let mut r = self.compile_rest(m, sink, h, fr);
+            let mut r = self.compile_rest(m, sink, h, rx, fr);
             if let Ok((_, tm)) = &mut r {
                 tm.strip_ms = strip_ms;
                 if let Some(f) = fr {
@@ -415,6 +419,7 @@ impl CpuBackend {
         m: &ModuleBuf,
         sink: Sink<'_>,
         image: std::thread::ScopedJoinHandle<'_, (crate::macho::Image, f64)>,
+        shape: std::sync::mpsc::Receiver<(Shape, u64)>,
         funcs: Option<&Funcs>,
     ) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
         let t_all = Instant::now();
@@ -438,13 +443,12 @@ impl CpuBackend {
             }
         };
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
-        let (mut img, image_ms) = image.join().map_err(|_| CompileError::Other("image template panicked".into()))?;
-        if let Some(e) = img.error.take() {
-            return Err(CompileError::Other(e));
-        }
-        tm.image_ms = image_ms;
+        let join = |h: std::thread::ScopedJoinHandle<'_, (crate::macho::Image, f64)>| {
+            h.join().map_err(|_| CompileError::Other("image template panicked".into()))
+        };
 
-        // layout, static image
+        // The code's layout, from the image's shape: the emit does not wait for the image's symbols (without a shape,
+        // the template's thread failed: from the whole image).
         let t = Instant::now();
         let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
         let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
@@ -460,29 +464,23 @@ impl CpuBackend {
             // SAFETY: `MaybeUninit` needs no initialization.
             unsafe { kept_off.set_len(n) };
         }
-        let l = link::layout(total as u64, entry_off, &img);
-        let file_size = l[LF_FILE_SIZE as usize] as usize;
-        let mut out = vec![0u32; file_size.div_ceil(4)];
-        let op = Shared(out.as_mut_ptr());
-        link::image_patch(&mut img.blob, &img.patches, &l);
-        {
-            let blob = &img.blob;
-            // Every region is copied in 64 KiB pieces.
-            let mut pieces = Vec::new();
-            for r in &img.regions {
-                let dest = link::region_dest(r, &l);
-                for off in (0..r[1] as usize).step_by(1 << 16) {
-                    pieces.push((r[0] as usize + off, dest + off, (r[1] as usize - off).min(1 << 16)));
-                }
+        let mut image = Some(image);
+        let (early, l0) = match shape.recv() {
+            Ok((sh, le_bound)) => {
+                let l0 = link::early_layout(total as u64, entry_off, &sh);
+                (None, (l0, link::file_bound(&l0, le_bound)))
             }
-            par_chunks(pool, pieces.len(), 8, &|lo, hi| {
-                for &(src, dst, len) in &pieces[lo..hi] {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(blob.as_ptr().add(src), (op.p() as *mut u8).add(dst), len & !3)
-                    };
-                }
-            });
-        }
+            Err(_) => {
+                let (img, ms) = join(image.take().unwrap_or_else(|| unreachable!()))?;
+                let l = link::layout(total as u64, entry_off, &img);
+                (Some((img, ms)), (l, l[LF_FILE_SIZE as usize] as usize))
+            }
+        };
+        let (l0, bound) = l0;
+        // (Sized for the file at most; pages past its end are never touched.)
+        let mut out = vec![0u32; bound.div_ceil(4)];
+        let op = Shared(out.as_mut_ptr());
+        let l = &l0;
         tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // emit
@@ -492,7 +490,7 @@ impl CpuBackend {
         let text_words = l[LF_TEXT_WORDS as usize] as usize;
         let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
         let text_vm = l[LF_TEXT_VM as usize];
-        let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: &l, func_off, local: None };
+        let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: l, func_off, local: None };
         // The ops `s..e` into the image, their words and places from `sizes` and `op_off`.
         let emit_all = |s: usize, e: usize, bad: &mut Vec<(u32, &'static str, bool)>| {
             for i in s..e {
@@ -591,6 +589,49 @@ impl CpuBackend {
             }),
         }
 
+        tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        // The whole image, whose layout must be the code's (its error first, as on the GPU path).
+        let t = Instant::now();
+        let (mut img, image_ms) = match early {
+            Some(x) => x,
+            None => join(image.take().unwrap_or_else(|| unreachable!()))?,
+        };
+        if let Some(e) = img.error.take() {
+            return Err(CompileError::Other(e));
+        }
+        tm.image_ms = image_ms;
+        let l = link::layout(total as u64, entry_off, &img);
+        if link::EMIT_FIELDS.iter().any(|&f| l[f as usize] != l0[f as usize]) {
+            return Err(CompileError::Other("code generation: the image's layout is not its code's".into()));
+        }
+        let file_size = l[LF_FILE_SIZE as usize] as usize;
+        if out.len() * 4 < file_size {
+            out.resize(file_size.div_ceil(4), 0);
+        }
+        let op = Shared(out.as_mut_ptr());
+        link::image_patch(&mut img.blob, &img.patches, &l);
+        {
+            let blob = &img.blob;
+            // Every region is copied in 64 KiB pieces.
+            let mut pieces = Vec::new();
+            for r in &img.regions {
+                let dest = link::region_dest(r, &l);
+                for off in (0..r[1] as usize).step_by(1 << 16) {
+                    pieces.push((r[0] as usize + off, dest + off, (r[1] as usize - off).min(1 << 16)));
+                }
+            }
+            par_chunks(pool, pieces.len(), 8, &|lo, hi| {
+                for &(src, dst, len) in &pieces[lo..hi] {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(blob.as_ptr().add(src), (op.p() as *mut u8).add(dst), len & !3)
+                    };
+                }
+            });
+        }
+        tm.layout_image_ms += t.elapsed().as_secs_f64() * 1e3;
+
+        let t = Instant::now();
         let mut bad = bad_ops.into_inner().unwrap();
         bad.sort_unstable();
         let rejects: Vec<(u32, &'static str)> = bad.iter().map(|&(i, why, _)| (i, why)).collect();
@@ -610,7 +651,7 @@ impl CpuBackend {
             (None, i) => op_off[i],
         };
         crate::unwind::apply(&img.unwind_recs, off, &l, bytes_ptr.p() as *mut u8);
-        tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
+        tm.emit_ms += t.elapsed().as_secs_f64() * 1e3;
 
         // code signature: one SHA-256 per 4 KiB page of [0, signature offset)
         let t = Instant::now();

@@ -1296,6 +1296,13 @@ Results equal `exec::run`'s for every body (`check --envs`; before the const-par
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
+Beside the check (`build_beside_then`, speed6, 2026-12-13) the workers take their envs in blocks of 8 in env order
+(so that `fresh_clauses` still holds), the last worker to finish imports, the others wait for it and then rewrite the
+parts with it (the importer too), and whoever rewrites the last part assembles the table and hands it to the check:
+with the check on every core, each hand-over between threads waited for one. Until the driver's tables are done the
+workers run at the utility class (`low`), on the cores the tables leave idle. A def's contributor list is named by its
+innermost contributor when its whole chain is within the 8 steps (always in std), so the lists are not hashed.
+
 In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
@@ -1931,6 +1938,51 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
+### Expected inputs (agent "tail2", 2026-12-13; rules 720-739 are tail2's)
+
+720. **A call's arguments coerce to the inputs its expected type gives** (`expect.rs`; rustc's
+    `expected_inputs_for_expected_output`, `check_argument_types`): where the call (a fn item, a constructor, a method,
+    a fn pointer, a closure) has an expected type, its formal output is related to it without binding anything (a
+    scratch relation over the variable table, rustc's rolled-back snapshot); each input that holds a variable the
+    relation binds becomes that input resolved, the argument's coercion target, and the formal input is equated with
+    it. An unsized expected input (`Box::new(x)` against `Box<dyn Tr>`: rustc's `rvalue_hint`) is no target, only an
+    expectation an array argument's elements read; an output that does not unify with the expected type (a turbofish,
+    a receiver: `v.unwrap_or(Box::new(2u8))` on `Option<Box<u8>>`), and an expected type that holds the body's own
+    opaque return type, give none. The expected type is a coercion site's target that is no `if` / `match` arm
+    (`expect_at`; not an index's), the type an expected `if` / `match` / block tail was unified with, an argument's
+    expected input, and what the expressions around the call pass on of theirs: parentheses, a block to its tail, an
+    `if` / `match` to its arms, an array or repeat to its elements, a tuple to its elements, a borrow to its operand
+    (`rvalue_hint` of the referent). Before relating, the body's queued equalities go in (`drain_own`: a method's
+    receiver, a turbofish). anyhow's `Ref::from_raw(NonNull::new_unchecked(p as *mut E))` against `Ref<dyn StdError>`
+    coerces the thin pointer to `*mut dyn StdError`; the call's own coercion of `NonNull<?T>` to `NonNull<?U>` had
+    unified both unknown pointees, then `E` and the object type met in the same variable (a mismatch nothing reported)
+    and the thin pointer went where a fat one was read (SIGBUS); `Ref::from_raw(NonNull::from(x))` failed with "cannot
+    resolve From::from <NonNull<dyn Display>, &u32>". The instance shows: `show(Box::new(5u32))` against `Box<dyn
+    Display>` is `show::<Box<dyn Display>>` as with rustc (was `show::<Box<u32>>`, then the result unsized). Oracle:
+    semantic 117 -> 115. M4 `f80_expected_inputs`, cargo b05_anyhow.
+721. **An impl header's array length through invisible groups evaluates** (`prep/anon.rs`, `literal_len`): an
+    interpolated `expr` fragment is an invisible group, a token without text, which the literal evaluation read as an
+    empty word; it is a parenthesis now (by its token kind). rand's `impl<T> Fill for [T; $n]` (without
+    `min_const_gen`: `impl_fill_arrays!($n - 1, ..)`, 32 deep, and `$n / 2` from 4096) kept the error const, every
+    impl matched `[u8; 8]`, and `rng.fill(&mut buf)` failed with "cannot resolve rand::rng::Fill::try_fill <[u8; 8],
+    StdRng>". The macro's `!div` arms needed the expander's fix too (`concorde-expand/EXPAND.md`: an interpolated `expr`
+    after a complete operand starts another expression). M4 `f91_impl_array_len_chains`,
+    `f91_invisible_group_ends_expr`, cargo c29_rand.
+722. **A raw pointer constant pattern compares the pointer's word** (`concorde-lower` `pat.rs`; lowering): getrandom's
+    `match self.addr.load(..) { Self::UNINIT => .., addr => .. }` with `const UNINIT: *mut c_void = 1 as *mut c_void`
+    asked the back end for a compare-and-jump of pointers, which has no code for it ("no stencil for op code 71 type
+    7"); it is the 64-bit compare. M4 `f91_pointer_const_pattern`.
+723. **The header kernels read every argument of a shorthand path's trait ref** (`shaders/lower.metal`, `mode != 0`;
+    `shaders/preds.metal`, `put_projection`; CPU twin `concorde-ty` `shorthand.rs`): `<T as Tr<..>>::Name`, `P::Name`,
+    `Self::Name` and a projection bound `P: Tr<.., Name = X>` built the ref that leads to the item in arrays of 16 and
+    lost the arguments past them without a word (a trait ref of 20 arguments: the 20th, which picked the impl, gone);
+    each argument is now read where it is, by a walk back through the supertrait hops (fuel sites `PROJ_ENV`,
+    `PROJ_ARGS`, `PROJ_BACK`, `PRED_PROJ_ARGS`). A shorthand path's row also has room for the ref of the item's trait
+    (`shorthand_pad` in `ty_kids_count`: kid entries nobody reads): `Self::Name` in a trait of 9 or more parameters
+    has no kid for the trait's identity list, and its row overflowed ("lowering tables still overflow after 4
+    retries"). A projection bound wider than a predicate row (`LK`, 32) fails the stage (status `WIDE_PROJ`) instead of
+    losing the rest. GPU == twin on a 20-argument crate and on the std graph's 3,039 shorthand types
+    (`tests/shorthand.rs`). M4 `f91_twenty_argument_trait_refs`.
 
 ### Miscompiles of real crates (agent "mc1", 2026-12-13; rules 600-619 are mc1's)
 

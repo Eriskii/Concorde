@@ -1,0 +1,36 @@
+[package]
+name = "concorde-silicon"
+version = "0.1.0"
+description = "Probes of the M5 Pro's other units: crypto and CRC instructions, ray tracing, texture units, blit engines, the SLC, the media engines"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+block2 = "0.6"
+concorde-cpu = { path = "../concorde-cpu" }
+concorde-gpu.workspace = true
+concorde-lex = { path = "../concorde-lex" }
+concorde-load = { path = "../concorde-load" }
+concorde-mk = { path = "../concorde-mk" }
+libc = "0.2"
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSString", "NSError", "NSURL"] }
+# Blit encoders (copies and fills), textures and samplers (the texture-unit gather path), acceleration structures and
+# intersection queries (the ray-tracing units), the IO command queue (Metal's file-to-buffer copy engine).
+objc2-metal = { workspace = true, features = [
+    "block2",
+    "MTLAccelerationStructure",
+    "MTLAccelerationStructureCommandEncoder",
+    "MTLAccelerationStructureTypes",
+    "MTLArgument",
+    "MTLBlitCommandEncoder",
+    "MTLHeap",
+    "MTLIOCommandBuffer",
+    "MTLIOCommandQueue",
+    "MTLIOCompressor",
+    "MTLPixelFormat",
+    "MTLSampler",
+    "MTLStageInputOutputDescriptor",
+    "MTLTexture",
+] }

@@ -37,12 +37,19 @@ impl Chk<'_> {
         }
         // A call in an expected position (an argument, a field's value, ..: rule 782) whose input `?T` is in its output:
         // rustc coerces the argument to the input its expected output gives (`gid(Some(gbox(d)))` against
-        // `Option<Box<dyn Tr>>`: `Some`'s argument to `Box<dyn Tr>`).
+        // `Option<Box<dyn Tr>>`: `Some`'s argument to `Box<dyn Tr>`). Where the expected type is known already, rule
+        // 720 gives the targets; rule 782 makes the arguments wait for an expected type that comes later.
         let expected = self.ref_expect_calls && self.tuple_expected(bi, g - base);
+        // Each argument coerces to its expected input where the call has an expectation (rule 720).
+        let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
+        let ins = &targets[..];
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             let at = self.ty[ga as usize];
             if let Some(&inp) = ins.get(j) {
+                if let Some(e) = rvalue[j] {
+                    self.expect_at.insert(ga, (e, true));
+                }
                 self.coerce_site(bi, ga, at, inp);
                 // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
                 let to_out = self.pointee_is_output(inp, out);

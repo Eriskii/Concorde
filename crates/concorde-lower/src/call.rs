@@ -353,7 +353,7 @@ impl Fx<'_, '_, '_> {
     /// A tuple struct or variant constructor called with its result's place `dst` given: each field is made in its
     /// place (`struct_expr`).
     fn ctor_into(&mut self, def: u32, t: u32, argn: &[u32], dst: Pl) -> R<V> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
         self.set_variant(dst, t, vi)?;
         let ftys = self.field_tys(t, vi)?;
@@ -930,7 +930,7 @@ impl Fx<'_, '_, '_> {
 
     /// Builds a tuple struct / variant value from constructor arguments.
     pub fn build_ctor(&mut self, def: u32, t: u32, vals: &[(V, u32)]) -> R<V> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
         let p = self.obj(tl.size, tl.align);
         self.set_variant(p, t, vi)?;

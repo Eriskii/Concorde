@@ -48,6 +48,7 @@ pub mod mangle;
 pub mod merge;
 pub mod merge_data;
 pub mod moves;
+pub mod nodes;
 pub mod offset_of;
 pub mod panic;
 pub mod pat;

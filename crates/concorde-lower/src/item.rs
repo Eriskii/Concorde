@@ -260,7 +260,7 @@ impl Fx<'_, '_, '_> {
         let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
         fx.ret_ty = t;
-        let vi = fx.variant_of_def(def);
+        let vi = fx.cx.variant_of_def(def);
         let ftys = fx.field_tys(t, vi)?;
         let pls = fx.incoming(&ftys, t)?;
         fx.begin_body();

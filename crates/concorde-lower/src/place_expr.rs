@@ -407,19 +407,10 @@ impl Fx<'_, '_, '_> {
         if self.cx.tkind(t) == tk::FN_DEF {
             return Ok(V::Zst);
         }
-        let (adt_t, vi) = (t, self.variant_of_def(d));
+        let (adt_t, vi) = (t, self.cx.variant_of_def(d));
         let tl = self.tl(adt_t)?;
         let p = self.obj(tl.size, tl.align);
         self.set_variant(p, adt_t, vi)?;
         Ok(self.load_v(p, &tl))
-    }
-
-    pub fn variant_of_def(&self, d: u32) -> usize {
-        if self.cx.w.kind(d) == dk::VARIANT {
-            let en = self.cx.w.parent(d);
-            self.cx.f.variants.get(&en).and_then(|v| v.iter().position(|&x| x == d)).unwrap_or(0)
-        } else {
-            0
-        }
     }
 }

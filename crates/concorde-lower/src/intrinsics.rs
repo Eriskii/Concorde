@@ -255,7 +255,7 @@ impl Fx<'_, '_, '_> {
             "unchecked_div" | "unchecked_rem" | "exact_div" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
                 let t = vals[0].1;
-                let (ty, signed) = self.tint(t).ok_or("int")?;
+                let (ty, signed) = self.cx.tint(t).ok_or("int")?;
                 let code = match (name == "unchecked_rem", signed) {
                     (false, false) => OP_UDIV,
                     (false, true) => OP_SDIV,
@@ -266,8 +266,8 @@ impl Fx<'_, '_, '_> {
             }
             "unchecked_shl" | "unchecked_shr" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
-                let (rty, _) = self.tint(vals[1].1).ok_or("int")?;
+                let (ty, signed) = self.cx.tint(vals[0].1).ok_or("int")?;
+                let (rty, _) = self.cx.tint(vals[1].1).ok_or("int")?;
                 let b2 = self.int_conv(b, rty, ty, false);
                 let code = if name == "unchecked_shl" {
                     OP_SHL
@@ -280,7 +280,7 @@ impl Fx<'_, '_, '_> {
             }
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
+                let (ty, signed) = self.cx.tint(vals[0].1).ok_or("int")?;
                 let code = match (name.as_bytes()[0], signed) {
                     (b'a', false) => OP_ADDOVF_U,
                     (b'a', true) => OP_ADDOVF_S,
@@ -354,7 +354,7 @@ impl Fx<'_, '_, '_> {
                 let tl = self.tl(pt)?;
                 let (p, n) = (sc(self, 0)?, sc(self, 1)?);
                 let n64 = {
-                    let (ty, signed) = self.tint(vals[1].1).ok_or("offset count")?;
+                    let (ty, signed) = self.cx.tint(vals[1].1).ok_or("offset count")?;
                     self.int_conv(n, ty, TY_I64, signed)
                 };
                 Ok(V::Sc(self.scaled_ptr(p, n64, tl.size), TY_PTR))
@@ -373,12 +373,12 @@ impl Fx<'_, '_, '_> {
                     && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM)
                     || self.cx.tcx().coro_of(pt).is_some();
                 if !is_enum {
-                    let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
+                    let (ty, _) = self.cx.tint(ret).ok_or("discriminant type")?;
                     return Ok(V::Sc(self.konst(ty, 0), ty));
                 }
                 let d = sc(self, 0)?;
                 let (s, sty) = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
-                let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
+                let (ty, _) = self.cx.tint(ret).ok_or("discriminant type")?;
                 Ok(V::Sc(self.int_conv(s, sty, ty, false), ty))
             }
             // A vtable's words 1 and 2 (after the drop glue): the size and the alignment of the type behind it.
@@ -497,7 +497,7 @@ impl Fx<'_, '_, '_> {
             "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
             // `a * b + c + d` at twice the width: `(low as unsigned, high)`.
             "carrying_mul_add" => {
-                let (ty, signed) = self.tint(vals[0].1).ok_or("carrying_mul_add of a non-integer")?;
+                let (ty, signed) = self.cx.tint(vals[0].1).ok_or("carrying_mul_add of a non-integer")?;
                 if ty == TY_I128 {
                     if signed {
                         return Err("i128 carrying_mul_add is not supported yet".into());

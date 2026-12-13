@@ -3,6 +3,7 @@
 
 use super::{B, Fb, Sv, bail};
 use crate::flat::prog::{NONE, op};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
@@ -285,13 +286,5 @@ impl Fb<'_, '_, '_> {
         }
         self.ins(op::STORE_V, &[pl.i, v.i, l.size], 32)?;
         self.ins(op::ZST, &[], 0)
-    }
-
-    fn is_assignee_pattern(&self, lhs: u32) -> bool {
-        match self.nk(lhs) {
-            k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER => true,
-            k::E_PAREN => self.kid(lhs, 0).is_ok_and(|c| self.is_assignee_pattern(c)),
-            _ => false,
-        }
     }
 }

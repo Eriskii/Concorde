@@ -657,7 +657,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
 /// Debugging aid (`CONCORDE_CALL_TRACE=1`, off by default): every lowered function writes `> <name>` to stderr when it
 /// is entered, so the last lines before a crash name where it happened.
-fn call_trace() -> bool {
+pub(crate) fn call_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
 }

@@ -3,6 +3,7 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::{Fx, Pl};
+use crate::nodes::Body;
 use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
@@ -34,24 +35,17 @@ pub fn bits(ty: u8) -> u32 {
     tsize(ty) * 8
 }
 
+/// The smallest value of a signed integer IR type, as its bits.
+pub(crate) fn min_value(ty: u8) -> u64 {
+    match ty {
+        TY_I8 => 0x80,
+        TY_I16 => 0x8000,
+        TY_I32 => 0x8000_0000,
+        _ => 0x8000_0000_0000_0000,
+    }
+}
+
 impl Fx<'_, '_, '_> {
-    pub fn tint(&mut self, t: u32) -> Option<(u8, bool)> {
-        let (kd, e) = (self.cx.tkind(t), self.cx.ent(t));
-        int_info(kd, e)
-    }
-
-    /// The IR type of `f32` and `f64` (`f16` is `half.rs`'s; `f128` has no arithmetic here).
-    pub fn tfloat(&mut self, t: u32) -> Option<u8> {
-        if self.cx.tkind(t) != tk::FLOAT {
-            return None;
-        }
-        match self.cx.ent(t)[1] {
-            1 => Some(TY_F32),
-            2 => Some(TY_F64),
-            _ => None,
-        }
-    }
-
     pub fn int_conv(&mut self, s: Slot, from: u8, to: u8, signed: bool) -> Slot {
         if from == to || (from == TY_I64 && to == TY_I64) {
             return s;
@@ -68,15 +62,6 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_TRUNC, to, 0, d, s, 0);
         }
         d
-    }
-
-    fn min_value(ty: u8) -> u64 {
-        match ty {
-            TY_I8 => 0x80,
-            TY_I16 => 0x8000,
-            TY_I32 => 0x8000_0000,
-            _ => 0x8000_0000_0000_0000,
-        }
     }
 
     pub fn unary(&mut self, n: u32) -> R<V> {
@@ -102,16 +87,16 @@ impl Fx<'_, '_, '_> {
             if self.is_f128(t) {
                 return self.neg_f128(v);
             }
-            if let Some(fty) = self.tfloat(t) {
+            if let Some(fty) = self.cx.tfloat(t) {
                 let a = self.sc(v, fty)?;
                 let d = self.tmp(fty);
                 self.b.op(OP_FNEG, fty, 0, d, a, 0);
                 return Ok(V::Sc(d, fty));
             }
-            let (ty, _) = self.tint(t).ok_or("neg of a non-number")?;
+            let (ty, _) = self.cx.tint(t).ok_or("neg of a non-number")?;
             let a = self.sc(v, ty)?;
             if ty != TY_I128 && self.cx.ovf {
-                let mn = self.konst(ty, Self::min_value(ty));
+                let mn = self.konst(ty, min_value(ty));
                 let pb = self.panic_block("panic_const::panic_const_neg_overflow", &[]);
                 self.b.jmp_cmp(OP_JMP_EQ, ty, a, mn, pb);
             }
@@ -119,7 +104,7 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_NEG, ty, 0, d, a, 0);
             return Ok(V::Sc(d, ty));
         }
-        let (ty, _) = self.tint(t).ok_or("`!` of a non-integer")?;
+        let (ty, _) = self.cx.tint(t).ok_or("`!` of a non-integer")?;
         let a = self.sc(v, ty)?;
         let d = self.tmp(ty);
         if self.cx.tkind(t) == tk::BOOL {
@@ -142,7 +127,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let t = self.nty(c)?;
-        let Some((ty, _)) = self.tint(t) else { return Ok(None) };
+        let Some((ty, _)) = self.cx.tint(t) else { return Ok(None) };
         let val = self.tb.body.litval[c as usize];
         if ty == TY_I128 {
             let v = self.lit128(c).unwrap_or(val as u128);
@@ -160,7 +145,7 @@ impl Fx<'_, '_, '_> {
         if self.is_f128(lt) {
             return self.arith_f128(op, l, r);
         }
-        if let Some(fty) = self.tfloat(lt) {
+        if let Some(fty) = self.cx.tfloat(lt) {
             let code = match op {
                 k::B_ADD => OP_FADD,
                 k::B_SUB => OP_FSUB,
@@ -182,7 +167,7 @@ impl Fx<'_, '_, '_> {
             self.b.bin(code, fty, d, l, r);
             return Ok(V::Sc(d, fty));
         }
-        let (ty, signed) = self.tint(lt).ok_or_else(|| format!("arithmetic on {}", self.cx.show(lt)))?;
+        let (ty, signed) = self.cx.tint(lt).ok_or_else(|| format!("arithmetic on {}", self.cx.show(lt)))?;
         if ty == TY_I128 && matches!(op, k::B_ADD | k::B_SUB | k::B_MUL | k::B_DIV | k::B_REM) {
             return self.arith128(op, signed, l, r);
         }
@@ -228,7 +213,7 @@ impl Fx<'_, '_, '_> {
                     let m1 = self.konst(ty, u64::MAX);
                     let ok = self.b.new_block();
                     self.b.jmp_cmp(OP_JMP_NE, ty, r, m1, ok);
-                    let mn = self.konst(ty, Self::min_value(ty));
+                    let mn = self.konst(ty, min_value(ty));
                     let lang = if div {
                         "panic_const::panic_const_div_overflow"
                     } else {
@@ -247,7 +232,7 @@ impl Fx<'_, '_, '_> {
                 self.b.bin(code, ty, d, l, r);
             }
             k::B_SHL | k::B_SHR => {
-                let (rty, _) = self.tint(rt).ok_or("shift amount")?;
+                let (rty, _) = self.cx.tint(rt).ok_or("shift amount")?;
                 // Without overflow checks (`Cx::ovf`) the amount is taken modulo the width (rustc's `Shl`/`Shr`).
                 let r = if self.cx.ovf {
                     r
@@ -307,7 +292,7 @@ impl Fx<'_, '_, '_> {
             return self.compare_f128(op, l, r);
         }
         let d = self.tmp(TY_I8);
-        if let Some(fty) = self.tfloat(t) {
+        if let Some(fty) = self.cx.tfloat(t) {
             let code = match op {
                 k::B_EQ => OP_FCMP_EQ,
                 k::B_NE => OP_FCMP_NE,
@@ -319,7 +304,7 @@ impl Fx<'_, '_, '_> {
             self.b.bin(code, fty, d, l, r);
             return Ok(V::Sc(d, TY_I8));
         }
-        let (ty, signed) = self.tint(t).ok_or_else(|| format!("comparison of {}", self.cx.show(t)))?;
+        let (ty, signed) = self.cx.tint(t).ok_or_else(|| format!("comparison of {}", self.cx.show(t)))?;
         let (code, swap) = match (op, signed) {
             (k::B_EQ, _) => (OP_ICMP_EQ, false),
             (k::B_NE, _) => (OP_ICMP_NE, false),
@@ -337,10 +322,6 @@ impl Fx<'_, '_, '_> {
         Ok(V::Sc(d, TY_I8))
     }
 
-    pub fn is_scalar_ty(&mut self, t: u32) -> bool {
-        matches!(self.cx.tkind(t), tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
-    }
-
     pub fn binary(&mut self, n: u32) -> R<V> {
         let op = self.fl(n) & k::F_OP_MASK;
         let kids = self.kids(n);
@@ -349,7 +330,7 @@ impl Fx<'_, '_, '_> {
         }
         let lt = self.ety(kids[0])?;
         let rt = self.ety(kids[1])?;
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+        if !(self.cx.is_scalar_ty(lt) && self.cx.is_scalar_ty(rt)) {
             return self.overloaded_binary(n, op, kids[0], kids[1], lt, rt);
         }
         let (lv, _) = self.expr_t(kids[0])?;
@@ -393,7 +374,7 @@ impl Fx<'_, '_, '_> {
         // rustc's MIR, whose `#[rustc_inherit_overflow_checks]` takes the instantiating crate's overflow checks
         // (`Cx::inherit_ctx`), not those of the crate that defines this fn.
         let raw = self.tb.ty[kids[0] as usize];
-        if raw != 0 && !self.is_scalar_ty(raw) {
+        if raw != 0 && !self.cx.is_scalar_ty(raw) {
             let own = std::mem::replace(&mut self.cx.ovf, self.cx.user_ovf != self.cx.inh_ctx);
             let v = self.arith(op, lt, l, rt, r);
             self.cx.ovf = own;
@@ -478,15 +459,6 @@ impl Fx<'_, '_, '_> {
         Ok(V::Zst)
     }
 
-    /// Whether an assignment target destructures (`(a, b) = ..`, `[x, _] = ..`, `S { f, .. } = ..`, `T(a, b) = ..`).
-    fn is_assignee_pattern(&self, lhs: u32) -> bool {
-        match self.nk(lhs) {
-            k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER => true,
-            k::E_PAREN => self.is_assignee_pattern(self.kids(lhs)[0]),
-            _ => false,
-        }
-    }
-
     /// A destructuring assignment, rustc's desugaring `{ let (lhs0, lhs1) = rhs; a = lhs0; b = lhs1; }`: the right
     /// side into a temporary, then each target assigned (old value dropped) from its part, left to right; parts that
     /// `_` leaves are dropped after the assignments.
@@ -556,7 +528,7 @@ impl Fx<'_, '_, '_> {
                     res::DEF if matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT) => res::payload(r),
                     _ => self.cx.ent(t)[1],
                 };
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 let ftys = self.field_tys(t, vi)?;
                 let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
                 let mut given = vec![false; ftys.len()];
@@ -662,7 +634,11 @@ impl Fx<'_, '_, '_> {
         // `T: AddAssign` is `AddAssign::add_assign` (left operand first) even in the instance where `T` is `i32`
         // (a builtin compound assignment evaluates the right one first).
         let (raw_l, raw_r) = (self.tb.ty[kids[0] as usize], self.tb.ty[kids[1] as usize]);
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt) && self.is_scalar_ty(raw_l) && self.is_scalar_ty(raw_r)) {
+        if !(self.cx.is_scalar_ty(lt)
+            && self.cx.is_scalar_ty(rt)
+            && self.cx.is_scalar_ty(raw_l)
+            && self.cx.is_scalar_ty(raw_r))
+        {
             return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
         }
         let (rv, _) = self.expr_t(kids[1])?;

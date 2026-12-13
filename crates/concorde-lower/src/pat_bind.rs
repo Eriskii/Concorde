@@ -3,6 +3,7 @@
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
 use crate::moves::VAR_STEP;
+use crate::nodes::Body;
 use crate::pat::Origin;
 use concorde_check::ast::k;
 use concorde_check::capture_place::PK;
@@ -79,7 +80,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_TUPLE_STRUCT => {
                 let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);
                 let fields: Vec<(u32, usize)> = self.positional(&pats, tys.len());
@@ -87,7 +88,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_STRUCT => {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
                 let fields: Vec<(u32, usize, bool)> =
                     self.struct_fields(pat, def)
@@ -178,14 +179,14 @@ impl Fx<'_, '_, '_> {
                     }
                     k::PAT_TUPLE_STRUCT => {
                         let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
-                        let vi = self.variant_of_def(def);
+                        let vi = self.cx.variant_of_def(def);
                         let n = self.field_tys(ty, vi)?.len();
                         let pats = self.sub_pats(pat);
                         (vi, self.positional(&pats, n).into_iter().map(|(p, fi)| (p, fi, false)).collect())
                     }
                     _ => {
                         let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
-                        let vi = self.variant_of_def(def);
+                        let vi = self.cx.variant_of_def(def);
                         let fs = self.struct_fields(pat, def);
                         let subs = fs
                             .into_iter()
@@ -422,35 +423,10 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    /// How binding `node` binds a value of type `ty`: 0 by value, 1 by reference, 2 by mutable reference (read off the
-    /// binding variable's type, which covers default binding modes).
-    pub fn binding_mode(&mut self, node: u32, ty: u32) -> R<u8> {
-        let bt = self.tb.ty[node as usize];
-        if bt == 0 {
-            return Ok(0);
-        }
-        let bt = self.mono(bt)?;
-        if bt == ty {
-            return Ok(0);
-        }
-        match self.cx.tkind(bt) {
-            tk::REF if self.cx.pointee(bt) == Some(ty) => Ok(1),
-            tk::REF_MUT if self.cx.pointee(bt) == Some(ty) => Ok(2),
-            _ => Ok(0),
-        }
-    }
-
     /// The binding a binding node stands for: itself, or for a name an or-pattern repeats (`(x, 0) | (0, x)`), the
     /// first alternative's binding, whose local every alternative fills and every use names.
     pub fn binding_root(&self, node: u32) -> u32 {
-        let al = &self.tb.body.alias;
-        let mut d = node;
-        for _ in 0..al.len() {
-            match al.get(d as usize) {
-                Some(&a) if a != concorde_check::ast::NONE => d = a,
-                _ => break,
-            }
-        }
+        let d = self.alias_root(node);
         self.or_alias.get(&d).copied().unwrap_or(d)
     }
 

@@ -22,13 +22,13 @@ use super::prog::{NO_SC, NONE, Prog, op};
 use super::twin;
 use crate::cx::Cx;
 use crate::inst::{Key, kind};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::ModuleBuf;
 use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason). The site
@@ -192,12 +192,6 @@ fn covers_kinds(kinds: &[u16]) -> bool {
     kinds.iter().all(|&x| (x as usize) < 192 && KINDS[x as usize / 64] & (1 << (x % 64)) != 0)
 }
 
-/// Whether `CONCORDE_CALL_TRACE` is on (the lowerer then writes a trace call into every function).
-fn call_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
-}
-
 impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     fn nk(&self, n: u32) -> u16 {
         self.tb.body.kind[n as usize]
@@ -248,7 +242,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         Ok(r)
     }
 
-    fn nty(&mut self, n: u32) -> B<u32> {
+    pub(crate) fn nty(&mut self, n: u32) -> B<u32> {
         let t = self.tb.ty[n as usize];
         if t == 0 {
             return Err(bail!());
@@ -283,7 +277,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     /// `Fx::lower_item` for an instance of kind `ITEM`.
     pub fn item(cx: &'c mut Cx<'a>, m: &'c mut ModuleBuf, key: &Key, p: &'c mut Prog, sc: &'c mut Scratch) -> B<()> {
-        if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
+        if key.kind != kind::ITEM || cx.small_reserve > 0 || crate::fx::call_trace() {
             return Err(bail!());
         }
         // Arithmetic without overflow checks (`-C overflow-checks=off`: `Cx::overflow_checks`) is the lowerer's only.
@@ -458,33 +452,5 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             return Ok(());
         }
         Err(bail!())
-    }
-
-    fn binding_mode(&mut self, node: u32, t: u32) -> B<u8> {
-        let bt = self.tb.ty[node as usize];
-        if bt == 0 {
-            return Ok(0);
-        }
-        let bt = self.mono(bt)?;
-        if bt == t {
-            return Ok(0);
-        }
-        match self.cx.tkind(bt) {
-            tk::REF if self.cx.pointee(bt) == Some(t) => Ok(1),
-            tk::REF_MUT if self.cx.pointee(bt) == Some(t) => Ok(2),
-            _ => Ok(0),
-        }
-    }
-
-    fn binding_root(&self, node: u32) -> u32 {
-        let al = &self.tb.body.alias;
-        let mut d = node;
-        for _ in 0..al.len() {
-            match al.get(d as usize) {
-                Some(&a) if a != concorde_check::ast::NONE => d = a,
-                _ => break,
-            }
-        }
-        d
     }
 }

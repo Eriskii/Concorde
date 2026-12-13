@@ -13,6 +13,7 @@
 use crate::R;
 use crate::fx::{DropEnt, Fx, Pl};
 use crate::inst::Key;
+use crate::nodes::Body;
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::ir::{Block, LPAD_CATCH, Slot};
 use concorde_codegen::opcodes::*;

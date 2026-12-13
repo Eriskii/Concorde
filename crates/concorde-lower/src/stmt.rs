@@ -3,6 +3,7 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::Fx;
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
@@ -498,7 +499,7 @@ impl Fx<'_, '_, '_> {
         {
             let ik = self.kids(inner);
             let et = self.ety(ik[0])?;
-            if let Some((ir, signed)) = self.tint(et)
+            if let Some((ir, signed)) = self.cx.tint(et)
                 && ir != TY_I128
                 && self.cx.tkind(et) != tk::CHAR
                 && !self.tb.adj.contains_key(&iter)

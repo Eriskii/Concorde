@@ -90,7 +90,7 @@ impl Fx<'_, '_, '_> {
                     return Err(format!("simd_cast between scalable vectors of {lanes} and {tl_} lanes"));
                 }
                 let (ssz, tsz) = (self.tl(se)?.size, self.tl(te)?.size);
-                let signed = self.tint(se).is_some_and(|x| x.1);
+                let signed = self.cx.tint(se).is_some_and(|x| x.1);
                 let rtl = self.tl(ret)?;
                 let out = self.obj(rtl.size, rtl.align);
                 let stl = self.tl(t0)?;

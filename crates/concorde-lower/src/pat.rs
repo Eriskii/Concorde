@@ -2,6 +2,7 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
@@ -349,7 +350,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_TUPLE_STRUCT => {
                 let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)?;
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);
@@ -362,7 +363,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_STRUCT => {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)?;
                 let tys = self.field_tys(ty, vi)?;
                 for (c, fi) in self.struct_fields(pat, def) {
@@ -436,7 +437,7 @@ impl Fx<'_, '_, '_> {
         let def = self.pat_def(pat).ok_or("path pattern")?;
         match self.cx.w.kind(def) {
             dk::VARIANT | dk::STRUCT => {
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)
             }
             dk::CONST | dk::ASSOC_CONST => {
@@ -618,7 +619,7 @@ impl Fx<'_, '_, '_> {
     fn test_range(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let tl = self.tl(ty)?;
         let sty = tl.sc.ok_or("range pattern of a non-scalar")?;
-        let signed = self.tint(ty).is_some_and(|x| x.1);
+        let signed = self.cx.tint(ty).is_some_and(|x| x.1);
         let (lt, le) = if signed { (OP_JMP_SLT, OP_JMP_SLE) } else { (OP_JMP_ULT, OP_JMP_ULE) };
         let a = self.ld(pl, sty);
         let my_lo = self.tb.body.span[pat as usize][0];

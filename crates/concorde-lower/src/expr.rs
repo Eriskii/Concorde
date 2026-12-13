@@ -2,12 +2,13 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
+use crate::nodes::Body;
 use crate::ty::TL;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
-use concorde_resolve::consts::{dk, res};
+use concorde_resolve::consts::dk;
 use concorde_ty::consts::{tk, ty};
 use std::rc::Rc;
 
@@ -141,25 +142,6 @@ impl Fx<'_, '_, '_> {
         }
         let p = self.obj(tl.size, tl.align);
         Ok(self.load_v(p, &tl))
-    }
-
-    pub fn is_place(&self, n: u32) -> bool {
-        match self.nk(n) {
-            // A shorthand field init names a local (or an item: below, as `E_PATH`).
-            k::E_FIELD_INIT if !self.kids(n).is_empty() => false,
-            k::E_PATH | k::E_FIELD_INIT => {
-                let r = self.tb.body.res[n as usize];
-                match res::class(r) {
-                    res::LOCAL => true,
-                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
-                    _ => false,
-                }
-            }
-            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => true,
-            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
-            k::E_PAREN => self.is_place(self.kids(n)[0]),
-            _ => false,
-        }
     }
 
     pub fn raw_state(&mut self, n: u32) -> R<St> {
@@ -463,19 +445,6 @@ impl Fx<'_, '_, '_> {
         let r = self.expr_t(n);
         self.dest = saved;
         r
-    }
-
-    /// Whether node `n` makes its value where `expr_dest` says (else that place would be an object nothing uses).
-    pub fn takes_dest(&self, n: u32) -> bool {
-        match self.nk(n) {
-            k::E_CALL | k::E_METHOD | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_IF | k::E_MATCH => {
-                true
-            }
-            k::E_LOOP => true,
-            k::E_BLOCK => self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0,
-            k::E_PAREN => self.takes_dest(self.kids(n)[0]),
-            _ => false,
-        }
     }
 
     /// The place `expr_dest` gave node `n`'s value (once), for a value of `size` bytes.

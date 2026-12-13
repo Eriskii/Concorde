@@ -2,39 +2,13 @@
 //! `&&`/`||`, numeric and pointer casts (`expr_ops.rs`, `expr_cast.rs` of the lowerer).
 
 use super::{B, Fb, O, Sv, bail};
-use crate::expr_ops::{bits, int_info};
+use crate::expr_ops::{bits, min_value};
 use crate::flat::prog::{NO_SC, op};
 use concorde_check::ast::{k, lit};
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
-fn min_value(ty: u8) -> u64 {
-    match ty {
-        TY_I8 => 0x80,
-        TY_I16 => 0x8000,
-        TY_I32 => 0x8000_0000,
-        _ => 0x8000_0000_0000_0000,
-    }
-}
-
 impl Fb<'_, '_, '_> {
-    fn tint(&mut self, t: u32) -> Option<(u8, bool)> {
-        let (kd, e) = (self.cx.tkind(t), self.cx.ent(t));
-        int_info(kd, e)
-    }
-
-    /// `f32` and `f64` (`Fx::tfloat`; `f16` and `f128` have their own lowering, which stops the walk).
-    fn tfloat(&mut self, t: u32) -> Option<u8> {
-        if self.cx.tkind(t) != tk::FLOAT {
-            return None;
-        }
-        match self.cx.ent(t)[1] {
-            1 => Some(TY_F32),
-            2 => Some(TY_F64),
-            _ => None,
-        }
-    }
-
     /// `f16` or `f128` (`Fx::is_f16`, `Fx::is_f128`): their arithmetic, comparisons and casts stop the walk.
     pub(super) fn is_half_or_quad(&mut self, t: u32) -> bool {
         self.cx.tkind(t) == tk::FLOAT && matches!(self.cx.ent(t)[1], 0 | 3)
@@ -62,13 +36,13 @@ impl Fb<'_, '_, '_> {
             if self.is_half_or_quad(t) {
                 return Err(bail!());
             }
-            if let Some(fty) = self.tfloat(t) {
+            if let Some(fty) = self.cx.tfloat(t) {
                 let a = self.sc_of(v.i, fty)?;
                 let d = self.tmp(fty)?;
                 self.op(OP_FNEG, fty, 0, O::I(d), O::I(a), O::L(0))?;
                 return Ok(d);
             }
-            let (ty, _) = self.tint(t).ok_or(bail!())?;
+            let (ty, _) = self.cx.tint(t).ok_or(bail!())?;
             let a = self.sc_of(v.i, ty)?;
             if ty != TY_I128 {
                 let mn = self.konst(ty, min_value(ty))?;
@@ -79,7 +53,7 @@ impl Fb<'_, '_, '_> {
             self.op(OP_NEG, ty, 0, O::I(d), O::I(a), O::L(0))?;
             return Ok(d);
         }
-        let (ty, _) = self.tint(t).ok_or(bail!())?;
+        let (ty, _) = self.cx.tint(t).ok_or(bail!())?;
         let a = self.sc_of(v.i, ty)?;
         let d = self.tmp(ty)?;
         if self.cx.tkind(t) == tk::BOOL {
@@ -101,17 +75,13 @@ impl Fb<'_, '_, '_> {
             return Ok(None);
         }
         let t = self.nty(c)?;
-        let Some((ty, _)) = self.tint(t) else { return Ok(None) };
+        let Some((ty, _)) = self.cx.tint(t) else { return Ok(None) };
         let val = self.tb.body.litval[c as usize];
         if ty == TY_I128 {
             return Err(bail!());
         }
         let mask = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
         Ok(Some(self.konst(ty, val.wrapping_neg() & mask)?))
-    }
-
-    fn is_scalar_ty(&mut self, t: u32) -> bool {
-        matches!(self.cx.tkind(t), tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
     }
 
     pub(super) fn binary(&mut self, n: u32) -> B<u32> {
@@ -122,7 +92,7 @@ impl Fb<'_, '_, '_> {
         }
         let lt = self.ety(a)?;
         let rt = self.ety(b)?;
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+        if !(self.cx.is_scalar_ty(lt) && self.cx.is_scalar_ty(rt)) {
             return Err(bail!());
         }
         let lv = self.expr_t(a)?;
@@ -142,7 +112,7 @@ impl Fb<'_, '_, '_> {
         // An operator on a generic operand without the instantiating crate's overflow checks wraps (`Fx::binary`):
         // the lowerer's only.
         let raw = self.tb.ty[a as usize];
-        if raw != 0 && !self.is_scalar_ty(raw) && self.cx.user_ovf == self.cx.inh_ctx {
+        if raw != 0 && !self.cx.is_scalar_ty(raw) && self.cx.user_ovf == self.cx.inh_ctx {
             return Err(bail!());
         }
         self.arith(opr, lt, l, rt, r)
@@ -153,7 +123,7 @@ impl Fb<'_, '_, '_> {
             return Err(bail!());
         }
         let d = self.tmp(TY_I8)?;
-        if let Some(fty) = self.tfloat(t) {
+        if let Some(fty) = self.cx.tfloat(t) {
             let code = match opr {
                 k::B_EQ => OP_FCMP_EQ,
                 k::B_NE => OP_FCMP_NE,
@@ -165,7 +135,7 @@ impl Fb<'_, '_, '_> {
             self.op(code, fty, 0, O::I(d), O::I(l), O::I(r))?;
             return Ok(d);
         }
-        let (ty, signed) = self.tint(t).ok_or(bail!())?;
+        let (ty, signed) = self.cx.tint(t).ok_or(bail!())?;
         let (code, swap) = match (opr, signed) {
             (k::B_EQ, _) => (OP_ICMP_EQ, false),
             (k::B_NE, _) => (OP_ICMP_NE, false),
@@ -188,7 +158,7 @@ impl Fb<'_, '_, '_> {
         if self.is_half_or_quad(lt) {
             return Err(bail!());
         }
-        if let Some(fty) = self.tfloat(lt) {
+        if let Some(fty) = self.cx.tfloat(lt) {
             let code = match opr {
                 k::B_ADD => OP_FADD,
                 k::B_SUB => OP_FSUB,
@@ -198,7 +168,7 @@ impl Fb<'_, '_, '_> {
             };
             return self.bin_new(code, fty, l, r);
         }
-        let (ty, signed) = self.tint(lt).ok_or(bail!())?;
+        let (ty, signed) = self.cx.tint(lt).ok_or(bail!())?;
         if ty == TY_I128 && matches!(opr, k::B_ADD | k::B_SUB | k::B_MUL | k::B_DIV | k::B_REM) {
             return Err(bail!());
         }
@@ -255,7 +225,7 @@ impl Fb<'_, '_, '_> {
                 self.op(code, ty, 0, O::I(d), O::I(l), O::I(r))?;
             }
             k::B_SHL | k::B_SHR => {
-                let (rty, _) = self.tint(rt).ok_or(bail!())?;
+                let (rty, _) = self.cx.tint(rt).ok_or(bail!())?;
                 if rty != TY_I128 {
                     let lim = self.konst(rty, (bits(ty) - 1) as u64)?;
                     let lang = if opr == k::B_SHL {
@@ -295,7 +265,11 @@ impl Fb<'_, '_, '_> {
         let rt = self.ety(b)?;
         // (`Fx::assign_op`: builtin only where the checker saw scalars.)
         let (raw_a, raw_b) = (self.tb.ty[a as usize], self.tb.ty[b as usize]);
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt) && self.is_scalar_ty(raw_a) && self.is_scalar_ty(raw_b)) {
+        if !(self.cx.is_scalar_ty(lt)
+            && self.cx.is_scalar_ty(rt)
+            && self.cx.is_scalar_ty(raw_a)
+            && self.cx.is_scalar_ty(raw_b))
+        {
             return Err(bail!());
         }
         let rv = self.expr_t(b)?;
@@ -318,10 +292,10 @@ impl Fb<'_, '_, '_> {
 
     /// The IR type of `arith`'s result for a left operand of type `lt`.
     fn result_sc(&mut self, lt: u32) -> B<u8> {
-        if let Some(f) = self.tfloat(lt) {
+        if let Some(f) = self.cx.tfloat(lt) {
             return Ok(f);
         }
-        Ok(self.tint(lt).ok_or(bail!())?.0)
+        Ok(self.cx.tint(lt).ok_or(bail!())?.0)
     }
 
     /// `a && b`, `a || b`: the right side only when it decides.
@@ -377,9 +351,9 @@ impl Fb<'_, '_, '_> {
         if self.is_half_or_quad(st) || self.is_half_or_quad(tt) {
             return Err(bail!());
         }
-        let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
-        let sint = self.tint(st);
-        let tint = self.tint(tt);
+        let (sfl, tfl) = (self.cx.tfloat(st), self.cx.tfloat(tt));
+        let sint = self.cx.tint(st);
+        let tint = self.cx.tint(tt);
         let src = self.tl(st)?.sc;
         if src == NO_SC {
             return Err(bail!());

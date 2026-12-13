@@ -57,6 +57,91 @@ pub(super) fn is_def_kind(x: u32) -> bool {
     .any(|&d| kk(d) == x)
 }
 
+/// `owner_of`: the nearest def node above body leaf `b` (`NONE` if there is none or the walk runs out of fuel).
+pub(super) fn owner_node(a: &Arena<'_>, b: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let mut up = a.parent[b as usize];
+    let mut f = 0;
+    while up != NONE && !is_def_kind(a.kind(up)) {
+        f += 1;
+        if f > fuel::UP {
+            *o |= ovf::FUEL;
+            up = NONE;
+            break;
+        }
+        up = a.parent[up as usize];
+    }
+    m.note(class::UP, f);
+    up
+}
+
+/// The module scope (the def's module, or its container), crate and edition of def `d`.
+pub(super) fn def_scope(t: &Tab<'_>, crates: &[[u32; 4]], d: u32) -> (u32, u32, u32) {
+    let d1 = t.d1[d as usize];
+    let mm = if d1[0] == NONE { d1[1] } else { d1[0] };
+    (mm, d1[2], crates[d1[2] as usize][3] & 3)
+}
+
+/// The blocks with items or `use`s around the owner node `up`, outermost first, into `blocks` (their number; past
+/// `BODY_BLOCKS`, `bst::BLOCKS` in `st`). A module declared in a body starts a new scope: the walk stops there.
+pub(super) fn outer_blocks(
+    a: &Arena<'_>,
+    up: u32,
+    blocks: &mut [u32; BODY_BLOCKS],
+    st: &mut u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> usize {
+    let mut anc = [0u32; BODY_BLOCKS];
+    let mut na = 0usize;
+    let mut q = a.parent[up as usize];
+    let mut f = 0;
+    while q != NONE && na < BODY_BLOCKS {
+        f += 1;
+        if f > fuel::UP {
+            *o |= ovf::FUEL;
+            break;
+        }
+        if a.kind(q) == kk(k::MOD) {
+            break;
+        }
+        if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, o, m) {
+            anc[na] = q;
+            na += 1;
+        }
+        q = a.parent[q as usize];
+    }
+    m.note(class::UP, f);
+    if na == BODY_BLOCKS && q != NONE {
+        *st |= bst::BLOCKS;
+    }
+    for r in 0..na {
+        blocks[r] = anc[na - 1 - r];
+    }
+    na
+}
+
+/// Whether a node of kind `x` inside a body starts an item whose paths resolve in its own scope (not a generic
+/// parameter, field, variant or `macro_rules`).
+pub(super) fn starts_nested_item(x: u32) -> bool {
+    is_def_kind(x)
+        && x != kk(k::TYPE_PARAM)
+        && x != kk(k::CONST_PARAM)
+        && x != kk(k::FIELD)
+        && x != kk(k::VARIANT)
+        && x != kk(k::MACRO_RULES)
+}
+
+/// Appends the record of node `i` (its unresolved segments clamped to `pf::REST_MASK`) if there is room below `cap`,
+/// the count pass's number; else `bst::OUT` in `st`.
+pub(super) fn emit(out: &mut Vec<[u32; 3]>, cap: usize, i: u32, mut p: PathOut, st: &mut u32) {
+    p.rest = p.rest.min(pf::REST_MASK);
+    if out.len() < cap {
+        out.push([i, p.res, p.flags | p.rest]);
+    } else {
+        *st |= bst::OUT;
+    }
+}
+
 /// Whether node `i` of kind `x` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
 /// trees, not their groups).
 fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
@@ -103,18 +188,7 @@ pub fn body_count(a: &Arena<'_>, b: u32, m: &mut Meter, o: &mut u32) -> (u32, u3
         i += 1;
     }
     m.note(class::WALK, f);
-    let mut up = a.parent[b as usize];
-    let mut fu = 0;
-    while up != NONE && !is_def_kind(a.kind(up)) {
-        fu += 1;
-        if fu > fuel::UP {
-            *o |= ovf::FUEL;
-            up = NONE;
-            break;
-        }
-        up = a.parent[up as usize];
-    }
-    m.note(class::UP, fu);
+    let up = owner_node(a, b, o, m);
     if up != NONE && a.kind(up) == kk(k::FN) {
         let params = find_child(a, up, kk(k::PARAMS), o, m);
         if params != NONE {
@@ -178,71 +252,23 @@ pub fn body_paths(
     let first_out = out.len();
     let mut o = 0u32;
     let mut st = 0u32;
-    // Owner: the nearest def above the body leaf.
-    let mut up = a.parent[b as usize];
-    let mut f = 0;
-    while up != NONE && !is_def_kind(a.kind(up)) {
-        f += 1;
-        if f > fuel::UP {
-            o |= ovf::FUEL;
-            up = NONE;
-            break;
-        }
-        up = a.parent[up as usize];
-    }
-    m.note(class::UP, f);
+    let up = owner_node(a, b, &mut o, m);
     let d = if up == NONE { NONE } else { def_of_node0(d0, up, m) };
     let end = b.wrapping_add(a.size(b));
     if d == NONE {
         out.resize(first_out + cnt_max as usize, [0; 3]);
         return st | bst::OWNER | status_of(o);
     }
-    let mut mm = t.d1[d as usize][0];
-    let cr = t.d1[d as usize][2];
-    if mm == NONE {
-        mm = t.d1[d as usize][1];
-    }
-    let ed = crates[cr as usize][3] & 3;
+    let (mm, cr, ed) = def_scope(t, crates, d);
     let mut lc = Locals { l: vec![[0; 4]; locals_cap], nl: 0 };
+    // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     let mut blocks = [0u32; BODY_BLOCKS];
-    let mut nb = 0usize;
+    let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
     let mut self_node = NONE;
     let mut nc = NameCache::new();
-
-    // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
-    {
-        let mut anc = [0u32; BODY_BLOCKS];
-        let mut na = 0usize;
-        let mut q = a.parent[up as usize];
-        let mut f = 0;
-        while q != NONE && na < BODY_BLOCKS {
-            f += 1;
-            if f > fuel::UP {
-                o |= ovf::FUEL;
-                break;
-            }
-            // A module declared in a body starts a new scope: the blocks around it are not.
-            if a.kind(q) == kk(k::MOD) {
-                break;
-            }
-            if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, m) {
-                anc[na] = q;
-                na += 1;
-            }
-            q = a.parent[q as usize];
-        }
-        m.note(class::UP, f);
-        if na == BODY_BLOCKS && q != NONE {
-            st |= bst::BLOCKS;
-        }
-        for r in (1..=na).rev() {
-            blocks[nb] = anc[r - 1];
-            nb += 1;
-        }
-    }
 
     // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
     // the owner's scope.
@@ -285,7 +311,7 @@ pub fn body_paths(
                         i += 1;
                         continue;
                     }
-                    let mut p;
+                    let p;
                     if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
                         let name = a.payload[i as usize];
                         if name != NONE && name != sym::UNDERSCORE {
@@ -300,14 +326,7 @@ pub fn body_paths(
                         let wd = node_words(t, a, i, x, cr, &mut o, m);
                         p = resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nb], d, d, mm, cr, ed, &mut o, m);
                     }
-                    if p.rest > pf::REST_MASK {
-                        p.rest = pf::REST_MASK;
-                    }
-                    if out.len() < first_out + cnt_max as usize {
-                        out.push([i, p.res, p.flags | p.rest]);
-                    } else {
-                        st |= bst::OUT;
-                    }
+                    emit(out, first_out + cnt_max as usize, i, p, &mut st);
                     i += 1;
                 }
                 m.note(class::KIDS, fq);
@@ -344,13 +363,7 @@ pub fn body_paths(
             lc.nl -= 1;
         }
         m.note(class::LOCALS, f);
-        if is_def_kind(x)
-            && x != kk(k::TYPE_PARAM)
-            && x != kk(k::CONST_PARAM)
-            && x != kk(k::FIELD)
-            && x != kk(k::VARIANT)
-            && x != kk(k::MACRO_RULES)
-        {
+        if starts_nested_item(x) {
             nested_until = nested_until.max(i.wrapping_add(a.size(i)));
             nested_def = def_of_node0(d0, i, m);
             nested_binds = if x == kk(k::FN) { fl & k::F_HAS_BODY != 0 } else { false };
@@ -377,19 +390,12 @@ pub fn body_paths(
         // A `use` leaf of a block: what it imports (body preparation takes the traits it brings into scope). One in a
         // module declared inside the body would resolve in that module, which this thread does not track.
         if x == kk(k::USE_TREE) {
-            let mut p = if nested {
+            let p = if nested {
                 PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
             } else {
                 use_leaf_res(t, a, d0, i, d, mm, cr, ed, &mut o, m)
             };
-            if p.rest > pf::REST_MASK {
-                p.rest = pf::REST_MASK;
-            }
-            if out.len() < first_out + cnt_max as usize {
-                out.push([i, p.res, p.flags | p.rest]);
-            } else {
-                st |= bst::OUT;
-            }
+            emit(out, first_out + cnt_max as usize, i, p, &mut st);
             i += 1;
             continue;
         }
@@ -472,14 +478,7 @@ pub fn body_paths(
                 }
             }
         }
-        if p.rest > pf::REST_MASK {
-            p.rest = pf::REST_MASK;
-        }
-        if out.len() < first_out + cnt_max as usize {
-            out.push([i, p.res, p.flags | p.rest]);
-        } else {
-            st |= bst::OUT;
-        }
+        emit(out, first_out + cnt_max as usize, i, p, &mut st);
         i += 1;
     }
     m.note(class::WALK, fw);

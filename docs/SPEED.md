@@ -1348,6 +1348,86 @@ The other front stages and everything after the front are unchanged within the n
   of parse phases on the pool and about 1 ms on one thread per build), then the pool's wake-up per job (unparking 17
   workers one by one: 66 us median until all run, 29 us for 8 workers) and the small calls' mappings.
 
+## Speed round two (2026-12-12, agent "speed2")
+
+**Measuring while other processes hold the GPU lock.** Two tests/ui sweeps and other agents' gates ran all session
+(load 10-18, other processes' GPU use 40-90%), and every build waited for the cross-process GPU lock. The wait sits
+in one place, the front's `ctx` (`MetalContext::empty`, after the load), and the process holds the lock from then to
+its exit, so the stages after it are not affected by the wait (they are by the CPU load). So the numbers below are
+the `--timings` stages and `total - ctx` / `wall - ctx`, interleaved medians (minimums in brackets), with every run
+kept (`.worktrees/speed2-scratch/bench.py`; `BENCH_STRICT=1` drops locked runs, which left none).
+
+**Re-measured, and a regression.** Today's main against the last speed round's numbers: the tables took 27.5 ms, not
+8.6. A trace put 16.8 ms of it in one uninstrumented function on the critical path: the stability facts
+(`facts_build::stability`, afe70a8: `#[unstable]` inherent methods and each crate's `#![feature]`s, read from the tokens
+around every inherent method), which allocated a `String` per attribute token and called `contents()` on two Metal
+buffers per token. Everything else matched the last numbers within the noise: main against d9bb548 (the checkfast
+merge, 11 locked runs) and the expansion alone on the CPU against 8e4bb56 (`expand_timing`, 11 runs: round 0 24.4 /
+22.7 ms, macro_rules 7.8 / 6.3, with 2.5% more expansions since) differ less than their spread at load 16-18.
+
+**Changed** (each with the gates green, the same executable and `CONCORDE_BODY_HASH` hashes):
+
+1. **The stability facts** (45dc5a1): token bytes from slices taken once, no `String` per token, on a thread of their
+   own beside the facts (`Stability`): 16.8 -> 2 ms, off the critical path. Tables 27.5 -> 10.5 ms.
+2. **Every body's paths split** (a23f479, `concorde_resolve::chained::BodySplit`). With the tables fast, body
+   preparation waited 6-7 ms for every body's paths: one GPU thread per body behind collect, 21.6 ms of GPU time, bound
+   by its longest walks (the CPU twin does all of them in 8.2 ms on 16 threads, 11 on 8, at load 16). Now the largest
+   bodies, half of the body nodes (`CONCORDE_BODY_PATHS_CPU`, default 50), go to the twin on the driver thread's helpers
+   right after the header pass, while the GPU runs collect and the CPU idles (2.3-3.3 ms against collect's 7-10), and
+   the GPU pass gets the rest: 7.2 ms of GPU, done during the tables. The records are merged in body order on threads
+   (`tests/chain.rs` compares them with `resolve_bodies` on the GPU). Body preparation also picks its bodies on threads,
+   stages only the leaves the front did not parse (none in a build: 1.2-4 ms of a pool job over 54k leaves that each
+   returned at once, competing with the param env workers) and indexes leaves for diagnostics only when there are new
+   ones. Bodies prep 14.9 -> 10.8 ms.
+3. **Records beside the tables** (5979717): the driver fetches every body's paths while the tables' solver world and
+   serial tail run on a thread of their own (`prepare_world_tables_beside`), and the block traits and the leaf index
+   are added beside the body preparation (`Tables::add_body_records_beside`): bodies prep 13.8 -> 11.5 ms (13 runs,
+   load 15-17). `CONCORDE_RECORDS_LATE=wait` keeps the old order.
+4. **The split's floor by a count per size** (b1bd517): the sort of 54k sizes before the resolver's
+   first command buffer (0.3-0.5 ms) became a histogram.
+
+**Altogether**, main (e719106) against this branch, 21 interleaved runs each, load 16.3-17.8, every run waited for the
+lock (ms):
+
+| | main | this round |
+| --- | ---: | ---: |
+| total - ctx | 266.7 (247.5) | 245.8 (227.1) |
+| wall - ctx | 279.4 (259.2) | 258.1 (240.5) |
+| front: load | 24.7 | 25.4 |
+| front: expand | 40.7 | 41.2 |
+| front: bodies | 39.6 | 38.1 |
+| front: splice | 8.2 | 8.2 |
+| front: resolve + header paths + collect | 21.1 | 22.4 |
+| tables | 27.4 | 10.9 |
+| bodies prep | 13.0 | 8.9 |
+| type check | 32.8 | 33.7 |
+| lower | 34.9 | 35.1 |
+| codegen + link + sign | 7.2 | 7.2 |
+| exit (wall - total) | 13.5 | 13.4 |
+
+A first set of 21 at load 12.7-14 (before step 3): total - ctx 270.7 -> 246.7. The chain's sum moved +1.3 ms in one
+set and +0.2 in the other (the twin's time is inside `header paths` now, collect's wait shorter by as much).
+
+**Tried and dropped:**
+
+- The body counting pass committed after collect's command buffers (its 0.8-1.5 ms of preparation delays the
+  resolver's first one): Metal then started it only after collect, `body_paths_begin` waited for it on the driver
+  thread, and the twin ran after collect: resolve -1.4 ms, header paths + collect +2 ms, no gain.
+- The body roots looked up beside the flattening instead of in the serial "collect flat bodies" pass: no measurable
+  change (the pass is the moves of the bodies, not the lookups).
+- The late pieces' CPU share (`CONCORDE_LATE_CPU`) 50 / 75 / 100: front bodies 38.3 / 35.5 / 36.6 ms (9 runs, load
+  13-14, the GPU 58-85% busy with other processes): within the noise, left at 50.
+
+**What bounds the build now** (the traces of this round; quiet-machine figures from the rounds before):
+
+- The front, about 105-135 ms: the load (19-25 ms, 12 workers, CPU-bound), item expansion (25-40, waves of
+  `macro_rules!` at 2-6 cores), the body step (32-40), the splice (8) and the chain (about 20: commits 3-4 ms, then GPU
+  resolve 4, header pass 3, collect 7-10). The CPU idles in the chain except for the side job and now the twin.
+- After the front, all CPU: tables 9-10 (solver world 5 beside the facts, serial tail 4.5: anonymous consts 2, method
+  indices 1), bodies prep 9-11 (the take of the flattened bodies and the records, beside 16 param env workers), the
+  check 32-34 and lowering 35 (both CPU-bound on 16 threads, 450 and 360 ms of work), codegen 6-7, exit 13.
+- Under this load every parallel stage gets 10-15 cores; on a quiet machine the same build is about 25 ms faster.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

@@ -123,6 +123,13 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   into buffers of the counted sizes, after a read of the `after` buffer (collect's status words in the front), which
   makes Metal start it after the command buffer that writes them. Records, offsets, status words and merges equal the
   synchronous functions' (`tests/heads.rs` on a small crate, `concorde-front/tests/chain.rs` on the std graph).
+  `BodySplit::by_size` splits the bodies in two shares (2026-12-12, agent "speed2"): the largest, holding about half the
+  body nodes, for the CPU twin (`run_twin`, which the front calls while the GPU runs collect), the rest for the two
+  passes above (`body_count_begin` of `split.gpu`); `BodiesBegun::with_split` makes `finish` return the records of all
+  the bodies in their order, the twin's merged in on threads. The kernels take as long as their longest walks (one
+  thread per body), so without the largest bodies the pass takes 7.2 ms of GPU time on the std graph instead of 22; the
+  twin takes 2.3-3.3 ms on 16 threads. The records equal the GPU pass's over all bodies (`concorde-front/tests/
+  chain.rs` compares the split chain with `resolve_bodies`).
 
 ## Rules implemented (all checked against rustc, see Tests)
 

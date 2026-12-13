@@ -147,15 +147,15 @@ impl Solver<'_> {
                 }
             }
             lk::TUPLE => (kind == tk::TUPLE).then(Vec::new),
-            lk::FN | lk::FN_MUT | lk::FN_ONCE => {
+            lk::FN | lk::FN_MUT | lk::FN_ONCE | lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE => {
                 let sig = self.fn_sig(me)?;
                 if sig.header & fnh::UNSAFE != 0 || sig.header >> fnh::ABI_SHIFT != 0 {
                     return None;
                 }
                 if let Some(k) = sig.closure_kind {
                     let want = match lkind {
-                        lk::FN => 0,
-                        lk::FN_MUT => 1,
+                        lk::FN | lk::ASYNC_FN => 0,
+                        lk::FN_MUT | lk::ASYNC_FN_MUT => 1,
                         _ => 2,
                     };
                     if k > want {
@@ -163,7 +163,18 @@ impl Solver<'_> {
                     }
                 }
                 let tup = self.tcx.tuple(&sig.inputs);
-                Some(vec![Obl::Eq(goal[1], tup)])
+                let mut v = vec![Obl::Eq(goal[1], tup)];
+                // `AsyncFn*` of a callable whose output is a future (rustc's `AsyncClosureCandidate`). A closure's
+                // output may still be open while its body is checked: an `async` closure's always is one.
+                // (An opaque output's bounds are known in the environment of a goal that mentions it, not here: an
+                // `async fn` item's future is one.)
+                if matches!(lkind, lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE)
+                    && kind != tk::CLOSURE
+                    && self.tcx.flags(sig.output) & crate::consts::tf::HAS_OPAQUE == 0
+                {
+                    v.push(Obl::Trait { def: trait_of(self, lk::FUTURE), args: vec![sig.output] });
+                }
+                Some(v)
             }
             lk::UNSIZE => {
                 let tgt = goal[1];
@@ -196,6 +207,47 @@ impl Solver<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The future an `FnOnce` / `AsyncFnOnce` call of the `async` closure `me` (signature `s`) returns: the body's
+    /// coroutine type with the `CL_MOVE` marker and the upvars `(closure, args)` (`consts::coro`). `None` for another
+    /// callable.
+    pub(crate) fn by_move_future(&mut self, me: u32, s: &Sig) -> Option<u32> {
+        use crate::consts::coro;
+        if self.tcx.kind(me) != tk::CLOSURE || self.tcx.coro_of(s.output)?.cl != coro::CL_BODY {
+            return None;
+        }
+        let e = self.tcx.ent(s.output);
+        let mut a = self.tcx.list(e[2]).to_vec();
+        let n = a.len();
+        a[n - 3] = self.tcx.tuple(&[ty::UINT0 + coro::ASYNC, ty::UNIT, ty::INT0 + coro::CL_MOVE]);
+        let ins = self.tcx.tuple(&s.inputs);
+        a[n - 1] = self.tcx.tuple(&[me, ins]);
+        let l = self.tcx.intern_list(&a);
+        Some(self.tcx.mk(tk::CLOSURE, e[1], l))
+    }
+
+    /// The term the opaque type `o` binds its projection `item` to among its bounds (`<o as Future>::Output == T` of an
+    /// `async fn`'s future), substituted with its arguments.
+    fn opaque_bound_term(&mut self, o: u32, item: u32) -> Option<u32> {
+        if self.tcx.kind(o) != tk::ALIAS_OPAQUE {
+            return None;
+        }
+        let e = self.tcx.ent(o);
+        let args = self.tcx.list(e[2]).to_vec();
+        let pr = self.w.preds_of(e[1]).iter().copied().find(|p| {
+            p.kind == crate::consts::pk::PROJ && !p.neg && p.a != 0 && {
+                let al = self.tcx.ent(p.a);
+                al[0] == tk::ALIAS_PROJ && al[1] == item
+            }
+        })?;
+        Some(self.tcx.subst(pr.b, &args))
+    }
+
+    /// `by_move_future` of the closure type `me`.
+    pub fn by_move_of(&mut self, me: u32) -> Option<u32> {
+        let s = self.fn_sig(me)?;
+        self.by_move_future(me, &s)
     }
 
     /// The builtin impls of a coroutine (`consts::coro`): its flavor's trait, `Sized`, the marker traits. Not `Fn*`,
@@ -233,11 +285,25 @@ impl Solver<'_> {
             }
         }
         match self.w.lk(item) {
-            lk::FN_ONCE_OUTPUT => match self.fn_sig(me) {
-                Some(s) => BiProj::Term(s.output),
-                None if matches!(e[0], tk::PARAM | tk::ALIAS_PROJ) => BiProj::Rigid,
-                None => BiProj::Unsupported,
-            },
+            // `FnOnce::Output`, `AsyncFnOnce::CallOnceFuture`: the output, or the by-move future of an `async`
+            // closure; `AsyncFnMut::CallRefFuture`: the output; `AsyncFnOnce::Output`: the output's `Future::Output`.
+            l @ (lk::FN_ONCE_OUTPUT | lk::CALL_ONCE_FUTURE | lk::CALL_REF_FUTURE | lk::ASYNC_FN_ONCE_OUTPUT) => {
+                match self.fn_sig(me) {
+                    Some(s) => BiProj::Term(match l {
+                        lk::CALL_REF_FUTURE => s.output,
+                        lk::ASYNC_FN_ONCE_OUTPUT => {
+                            let out = self.w.lang_def[lk::FUTURE_OUTPUT as usize - 1];
+                            match self.opaque_bound_term(s.output, out) {
+                                Some(t) => t,
+                                None => self.tcx.alias(out, &[s.output]),
+                            }
+                        }
+                        _ => self.by_move_future(me, &s).unwrap_or(s.output),
+                    }),
+                    None if matches!(e[0], tk::PARAM | tk::ALIAS_PROJ) => BiProj::Rigid,
+                    None => BiProj::Unsupported,
+                }
+            }
             lk::DISCRIMINANT_TYPE => match e[0] {
                 tk::PARAM | tk::ALIAS_PROJ | tk::INFER => BiProj::Rigid,
                 // `repr(int)`'s type, else `isize` (rustc's `ReprOptions::discr_type`).

@@ -52,7 +52,7 @@ pub(super) fn define_path_primary(a: &mut Asm, g: &G, x: &ExprSets, path: Label,
     a.bind(brace);
     delim(a);
     a.close();
-    a.blkmark();
+    a.blkmark_macro();
     a.switch_again(postfix_table);
 
     // `Path { field: expr, .. }`
@@ -71,7 +71,7 @@ pub(super) fn define_path_primary(a: &mut Asm, g: &G, x: &ExprSets, path: Label,
     let _ = x;
 }
 
-/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `(..)` calls and `[..]` indexing, in a loop.
+/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `.yield`, `(..)` calls and `[..]` indexing, in a loop.
 pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     let s = &g.s;
     let r = &g.r;
@@ -114,6 +114,7 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     let match_s = a.s(&[c::KW_MATCH]);
     let yield_s = a.s(&[c::KW_YIELD]);
     let pyield = a.label();
+    let (use_s, puse) = (a.s(&[c::KW_USE]), a.label());
     let int_s = a.s(&[c::LIT_INT]);
     let float_s = a.s(&[c::LIT_FLOAT]);
     a.if_((dot_s, s.ident, s.cc), method);
@@ -122,6 +123,7 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.if_((dot_s, await_s), await_l);
     a.if_((dot_s, match_s, s.lbrace), pmatch);
     a.if_((dot_s, yield_s), pyield);
+    a.if_((dot_s, use_s), puse);
     a.if_((dot_s, int_s), tfield);
     a.if_((dot_s, float_s), ffield);
     a.jmp(bad);
@@ -143,6 +145,13 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(top);
     a.bind(await_l);
     a.wrap(k::E_AWAIT);
+    a.adv();
+    a.adv();
+    a.close();
+    a.jmp(top);
+    // `x.use` (ergonomic_clones).
+    a.bind(puse);
+    a.wrap(k::E_USE);
     a.adv();
     a.adv();
     a.close();

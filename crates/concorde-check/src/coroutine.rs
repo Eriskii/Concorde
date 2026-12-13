@@ -14,6 +14,19 @@ pub struct CoroCk {
     pub flavor: u32,
     pub resume: u32,
     pub yield_: u32,
+    /// `coro::CL_BODY` for the body of an `async` closure, else 0 (the marker's third element).
+    pub cl: u32,
+}
+
+impl CoroCk {
+    /// The marker kind argument `(UINT0 + flavor, yield[, INT0 + cl])` with the yield type `y`.
+    pub fn marker(&self, tcx: &mut concorde_ty::solve_cpu::Tcx, y: u32) -> u32 {
+        if self.cl == 0 {
+            tcx.tuple(&[ty::UINT0 + self.flavor, y])
+        } else {
+            tcx.tuple(&[ty::UINT0 + self.flavor, y, ty::INT0 + self.cl])
+        }
+    }
 }
 
 /// A closure, or an `async` / `gen` block (each is a closure-like def with captures of its own).
@@ -57,6 +70,15 @@ pub fn params_owner(b: &Body, n: u32) -> Option<u32> {
     }
 }
 
+/// The number of parameters `params_owner` `owner` moves into its coroutine (they are its first captures).
+pub fn param_count(b: &Body, owner: u32) -> usize {
+    if owner == 0 {
+        b.first_of(0, k::PARAMS).map_or(0, |ps| b.kids(ps).len())
+    } else {
+        b.kids(owner).into_iter().filter(|&c| b.kind[c as usize] == k::PARAM).count()
+    }
+}
+
 /// Whether parameter `param` (a `PARAM` node) of an `async fn` is moved into the future whole and its pattern bound
 /// there (rustc's `let __arg = __arg; let <pat> = __arg;`): any pattern but a plain by-value binding (`_`, `ref x`,
 /// tuples, `x @ ..`). A plain binding is captured as itself (`let x = x;`).
@@ -70,10 +92,11 @@ pub fn async_param_whole(b: &Body, param: u32) -> bool {
 impl Chk<'_> {
     /// Records coroutine node `g` (global) and returns its marker kind argument `(UINT0 + flavor, yield)`; the yield
     /// type is a fresh variable, `()` for `async`.
-    pub fn coro_marker(&mut self, g: u32, flavor: u32, resume: u32) -> u32 {
+    pub fn coro_marker(&mut self, g: u32, flavor: u32, resume: u32, cl: u32) -> u32 {
         let y = if flavor == coro::ASYNC { ty::UNIT } else { self.fresh() };
-        self.coro.insert(g, CoroCk { flavor, resume, yield_: y });
-        self.tuple(&[ty::UINT0 + flavor, y])
+        let c = CoroCk { flavor, resume, yield_: y, cl };
+        self.coro.insert(g, c);
+        c.marker(&mut self.s.tcx, y)
     }
 
     /// The flavor of an `async` / `gen` block, `None` for another block.
@@ -104,15 +127,20 @@ impl Chk<'_> {
             }
             _ => ty::UNIT,
         };
-        let value = self.fresh();
-        if flavor == coro::GEN {
+        let value = match self.async_ret.get(&g) {
+            Some(&r) => r,
+            None => self.fresh(),
+        };
+        if flavor == coro::GEN || flavor == coro::ASYNC_GEN {
             self.unify(value, ty::UNIT);
         }
-        if flavor == coro::ASYNC_GEN {
-            self.unsupported(bi, "async gen block");
-        }
         self.closure_ret.insert(g, value);
-        let marker = self.coro_marker(g, flavor, resume);
+        let b = self.bodies[bi];
+        let cl = match params_owner(b, n) {
+            Some(o) if o != 0 => coro::CL_BODY,
+            _ => 0,
+        };
+        let marker = self.coro_marker(g, flavor, resume, cl);
         let ct = self.closure_ty(bi, n, vec![resume], value, Some(marker));
         self.unify(t, ct);
         value
@@ -143,7 +171,9 @@ impl Chk<'_> {
             }
             None => self.unify(info.yield_, ty::UNIT),
         }
-        self.unify(t, info.resume);
+        // An `async gen` block's `yield` is `()` (the resume argument, the next context, is the body's own).
+        let r = if info.flavor == coro::ASYNC_GEN { ty::UNIT } else { info.resume };
+        self.unify(t, r);
     }
 
     /// `e.await`: `<<E as IntoFuture>::IntoFuture as Future>::Output`.

@@ -138,7 +138,7 @@ impl Corpus {
                     n_dead_roots += 1;
                     break;
                 }
-                c += size[c] as usize;
+                c = c.saturating_add((size[c] as usize).max(1));
             }
         }
         let _ = parent;

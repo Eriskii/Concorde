@@ -72,7 +72,8 @@ impl Chk<'_> {
         let sh = self.shallow(args[0]);
         // So does a coroutine meeting `Coroutine<R>`: its resume type is `R`.
         let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
-        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a);
+        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
+            || self.lang.async_fns.contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
         self.register_nested = true;
         let ans = self.solve_trait_ans(bi, p.a, &args, true);

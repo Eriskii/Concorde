@@ -90,12 +90,19 @@ pub fn split_body(env: &Env, batch: &mut Vec<[u32; 4]>, a: u16, pos: u32, end: u
     }
 }
 
+/// Whether a 2015 `dyn` followed by class `n` starts a trait object (`program::dyn_2015_bound_classes`).
+fn dyn_2015_bound(v: &View, n: u32) -> bool {
+    v.in_set(SET_PATHSEG, n) || [c::LIFETIME, c::QUESTION, c::KW_FOR, c::LPAREN].contains(&(n as u8))
+}
+
 /// Skips the type after `as` starting at `p` (only as much as can hide a comma: `Vec<A, B>`, `fn(A, B)`), returns its
 /// end.
 fn skip_cast_type(v: &View, mut p: u32, end: u32) -> u32 {
     loop {
         // The shader recurses after `-> ` of a `fn` type; that call is in tail position, so it is a loop here.
-        while matches!(v.at(p, end) as u8, c::AMP | c::STAR | c::KW_MUT | c::KW_CONST | c::LIFETIME | c::KW_DYN) {
+        while matches!(v.at(p, end) as u8, c::AMP | c::STAR | c::KW_MUT | c::KW_CONST | c::LIFETIME | c::KW_DYN)
+            || (v.at(p, end) == c::DYN_2015 as u32 && dyn_2015_bound(v, v.at(p + 1, end)))
+        {
             p += 1;
         }
         let cl = v.at(p, end);
@@ -164,6 +171,9 @@ fn ends_operand(cl: u32) -> bool {
                 | c::AUTO
                 | c::DEFAULT
                 | c::BUILTIN
+                | c::DYN_2015
+                | c::REUSE
+                | c::PIN
         )
 }
 

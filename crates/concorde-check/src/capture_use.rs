@@ -271,6 +271,16 @@ impl<'a, 'w> Vis<'a, 'w> {
                 self.consume(kids[1]);
             }
             k::E_REF => self.borrow_expr(kids[0], if b.fl(n) & k::F_REF_MUT != 0 { MUT } else { IMM }),
+            // `x.use` (rustc's `consume_clone_or_copy`): a `Copy` operand is a copy, a `UseCloned` one is cloned from a
+            // shared borrow (a plain closure captures it by reference, rustc #157141), anything else is moved.
+            k::E_USE => {
+                let t = self.ty(kids[0]);
+                if !self.c.is_copy(self.bi, t) && self.c.is_use_cloned(self.bi, t) {
+                    self.borrow_expr(kids[0], IMM)
+                } else {
+                    self.consume(kids[0])
+                }
+            }
             k::E_CAST | k::E_TRY | k::E_AWAIT | k::E_REPEAT => self.consume(kids[0]),
             k::E_TUPLE | k::E_ARRAY | k::E_RANGE => {
                 for c in kids {

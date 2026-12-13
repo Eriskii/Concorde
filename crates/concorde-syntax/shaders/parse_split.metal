@@ -18,6 +18,11 @@ inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threa
         if (!fuel_take(gf)) return p;
         uint c = cls_at(cls, p, end);
         if (c == C_AMP || c == C_STAR || c == C_KW_MUT || c == C_KW_CONST || c == C_LIFETIME || c == C_KW_DYN) { p++; continue; }
+        if (c == C_DYN_2015) {
+            // `dyn` in 2015: a trait object when a bound follows (`dyn_2015_bound` in cpu/split.rs).
+            uint n = cls_at(cls, p + 1, end);
+            if (in_set(sets, SETID_PATHSEG, n) || n == C_LIFETIME || n == C_QUESTION || n == C_KW_FOR || n == C_LPAREN) { p++; continue; }
+        }
         break;
     }
     uint c = cls_at(cls, p, end);
@@ -49,7 +54,7 @@ inline bool ends_operand(uint c) {
            c == C_QUESTION || c == C_KW_TRUE || c == C_KW_FALSE || c == C_KW_SELF_LOWER || c == C_KW_SELF_UPPER ||
            c == C_KW_AWAIT || c == C_UNDERSCORE || c == C_KW_CRATE || c == C_KW_SUPER ||
            c == C_MACRO_RULES || c == C_KW_RAW || c == C_KW_UNION || c == C_KW_SAFE || c == C_KW_AUTO || c == C_KW_DEFAULT ||
-           c == C_KW_BUILTIN;
+           c == C_KW_BUILTIN || c == C_DYN_2015 || c == C_REUSE || c == C_PIN;
 }
 
 // Advances over one expression-level item at depth 0 while looking for a separator: groups, turbofish, casts,

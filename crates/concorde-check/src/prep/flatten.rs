@@ -154,7 +154,7 @@ impl<'a> Flattener<'a> {
         // A root of size 0 (an empty parse of the expansion) would never advance.
         while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
             out.push(r as usize);
-            r += a.size[r as usize];
+            r = r.saturating_add(a.size[r as usize]);
         }
         Some(out)
     }
@@ -217,7 +217,7 @@ impl<'a> Flattener<'a> {
                                 if self.b.parent[c as usize] == parent {
                                     last = Some(c);
                                 }
-                                c += self.b.size[c as usize];
+                                c = c.saturating_add(self.b.size[c as usize].max(1));
                             }
                             if let Some(l) = last {
                                 if self.b.kind[l as usize] == k::STMT_EXPR {
@@ -277,7 +277,22 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
+        // An `async` closure whose body is not a block (`async |x| x + 1`): the body is the tail of an `async` block,
+        // as a block body is one (`mark_async_closures`).
+        let wrap = (kd == k::E_CLOSURE && a.flags(i) & k::F_ASYNC != 0)
+            .then(|| a.children(i).filter(|&c| a.kind(c) != k::ATTR).last())
+            .flatten()
+            .filter(|&c| a.kind(c) != k::E_BLOCK);
         for c in a.children(i) {
+            if Some(c) == wrap {
+                let sp = self.span(c);
+                let blk = self.b.push(k::E_BLOCK, k::F_ASYNC, NONE, me, sp);
+                let st = self.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+                self.emit(c, st);
+                self.b.size[st as usize] = self.b.len() as u32 - st;
+                self.b.size[blk as usize] = self.b.len() as u32 - blk;
+                continue;
+            }
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;

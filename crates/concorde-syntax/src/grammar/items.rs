@@ -254,6 +254,7 @@ fn define_item(a: &mut Asm, g: &G) {
             (&[c::KW_MACRO], macro2_l),
             (&[c::UNION], union_l),
             (&[c::MACRO_RULES], mr_l),
+            (&[c::REUSE], ls[18]),
         ],
         err,
     );
@@ -373,6 +374,12 @@ fn define_item(a: &mut Asm, g: &G) {
     // impl
     a.bind(impl_l);
     a.setk(k::IMPL);
+    a.call(r.reuse_impl_head);
+    a.call(r.item_list_body);
+    a.jmp(end);
+
+    // impl_head: at `impl`, up to the item list (also for `reuse impl`).
+    a.def(r.reuse_impl_head, "impl_head");
     a.adv();
     let gen_l = a.label();
     let nogen = a.label();
@@ -400,8 +407,7 @@ fn define_item(a: &mut Asm, g: &G) {
         a.call(r.ty);
     });
     a.when(s.kw_where, |a| a.call(r.where_clause));
-    a.call(r.item_list_body);
-    a.jmp(end);
+    a.ret();
 
     // type alias / associated type; `type const NAME: T = v;` (min_generic_const_args) is a `CONST` with
     // `F_TYPE_CONST`
@@ -492,18 +498,9 @@ fn define_item(a: &mut Asm, g: &G) {
     let kw_crate = kw(a, &[c::KW_CRATE]);
     a.exp(kw_crate);
     a.paytok();
-    let crate_name = a.s(&[
-        c::IDENT,
-        c::MACRO_RULES,
-        c::RAW,
-        c::SAFE,
-        c::UNION,
-        c::AUTO,
-        c::DEFAULT,
-        c::BUILTIN,
-        c::KW_GEN,
-        c::KW_SELF_LOWER,
-    ]);
+    let mut crate_names = crate::program::ident_like_classes();
+    crate_names.push(c::KW_SELF_LOWER);
+    let crate_name = a.s(&crate_names);
     a.exp(crate_name);
     a.when(s.kw_as, |a| {
         a.adv();
@@ -549,6 +546,33 @@ fn define_item(a: &mut Asm, g: &G) {
     delim(a);
     a.jmp(end);
 
+    // Fn delegation (fn_delegation), rustc's `is_reuse_item`: `reuse` then a path that does not start with `::`, or
+    // `impl`; anything else is a macro call (`reuse!(..)`, `reuse::m!(..)`).
+    a.bind(ls[18]);
+    let reuse_s = a.s(&[c::REUSE]);
+    let kw_impl = kw(a, &[c::KW_IMPL]);
+    let path_start = a.s(&crate::program::path_segment_classes().into_iter().chain([c::LT]).collect::<Vec<_>>());
+    let (reuse_path, reuse_impl) = (a.label(), a.label());
+    a.if_((reuse_s, kw_impl), reuse_impl);
+    a.if_((reuse_s, path_start), reuse_path);
+    a.jmp(mac_l);
+    reuse_item(a, g, reuse_path, end);
+    // `reuse impl Trait for T { target }`: the impl of every item of `Trait`, as rustc's `impl Trait for T { reuse
+    // Trait::* { target } }`: an `IMPL` flagged `F_REUSE_IMPL` whose `ITEM_LIST` holds one glob `REUSE` (no path: the
+    // impl's trait) with the target block, all three over the `{ .. }` (or the `;`).
+    a.bind(reuse_impl);
+    a.adv();
+    a.setk(k::IMPL);
+    a.flag(k::F_REUSE_IMPL);
+    a.call(r.reuse_impl_head);
+    a.open(k::ITEM_LIST);
+    a.open(k::REUSE);
+    a.flag(k::F_REUSE_GLOB);
+    reuse_body(a, g);
+    a.close();
+    a.close();
+    a.jmp(end);
+
     // macro invocation in item position
     a.bind(mac_l);
     a.setk(k::MACRO_CALL);
@@ -568,4 +592,74 @@ fn define_item(a: &mut Asm, g: &G) {
     a.bind(end);
     a.close();
     a.ret();
+}
+
+/// `reuse path [as name] [{ target }|;]`, `reuse prefix::{a, b as c} ..`, `reuse prefix::* ..` at `reuse` (the item
+/// node is open): a `REUSE` whose first child after attributes and visibility is the path (`E_PATH`, `<T as Trait>::`
+/// allowed, the suffix `::*` / `::{..}` not part of it), then a `NAME` (rename) or the `REUSE_ITEM`s, then the target
+/// block as an `FN_BODY` (`F_HAS_BODY`).
+fn reuse_item(a: &mut Asm, g: &G, at: Label, end: Label) {
+    let s = &g.s;
+    a.bind(at);
+    a.setk(k::REUSE);
+    a.adv();
+    let (q, path_done) = (a.label(), a.label());
+    a.if_(s.lt, q);
+    a.call(g.r.path_expr);
+    a.jmp(path_done);
+    a.bind(q);
+    super::types::qpath_tail(a, g, k::E_PATH, g.r.path_seg_ty, g.r.path_seg_mod, true);
+    a.bind(path_done);
+    let star = a.s(&[c::STAR]);
+    let (glob, list, body) = (a.label(), a.label(), a.label());
+    a.if_((s.cc, star), glob);
+    a.if_((s.cc, s.lbrace), list);
+    rename(a, g);
+    a.jmp(body);
+    a.bind(glob);
+    a.flag(k::F_REUSE_GLOB);
+    a.adv();
+    a.adv();
+    a.jmp(body);
+    a.bind(list);
+    a.flag(k::F_REUSE_LIST);
+    a.adv();
+    let name_self = a.s(&crate::program::path_segment_classes());
+    a.comma_group(s.eof, s.comma, |a| {
+        a.open(k::REUSE_ITEM);
+        a.paytok();
+        a.exp(name_self);
+        rename(a, g);
+        a.close();
+    });
+    a.bind(body);
+    reuse_body(a, g);
+    a.jmp(end);
+}
+
+/// `as name`: a `NAME` child.
+fn rename(a: &mut Asm, g: &G) {
+    let s = &g.s;
+    a.when(s.kw_as, |a| {
+        a.adv();
+        a.open(k::NAME);
+        a.paytok();
+        a.exp(s.name_us);
+        a.close();
+    });
+}
+
+/// The target block of a delegation as an opaque `FN_BODY` (`F_HAS_BODY` on the open node), or `;`.
+fn reuse_body(a: &mut Asm, g: &G) {
+    let s = &g.s;
+    a.when_else(
+        s.lbrace,
+        |a| {
+            a.open(k::FN_BODY);
+            a.skipg();
+            a.close();
+            a.flag(k::F_HAS_BODY);
+        },
+        |a| a.exp(s.semi),
+    );
 }

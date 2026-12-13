@@ -174,7 +174,7 @@ pub(super) fn node_vis(a: &Arena, t: &Tables, node: u32, module: u32) -> u32 {
             let mut c = vp + 1;
             while c < end {
                 segs.push(a.payload[c as usize]);
-                c += a.size[c as usize];
+                c = c.saturating_add(a.size[c as usize].max(1));
             }
             if segs.is_empty() {
                 return module;

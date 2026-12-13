@@ -29,6 +29,12 @@ pub struct Lang {
     pub fn_mut: u32,
     pub fn_: u32,
     pub fn_once_output: u32,
+    /// `AsyncFn`, `AsyncFnMut`, `AsyncFnOnce`.
+    pub async_fns: [u32; 3],
+    /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`, `AsyncFnOnce::Output`.
+    pub call_ref_future: u32,
+    pub call_once_future: u32,
+    pub async_fn_once_output: u32,
     pub iter_item: u32,
     pub deref_target: u32,
     pub into_iter_into_iter: u32,
@@ -94,6 +100,14 @@ impl Lang {
             fn_mut: op("FnMut", "function"),
             fn_: op("Fn", "function"),
             fn_once_output: item("core::ops::function::FnOnce", "Output"),
+            async_fns: [
+                op("AsyncFn", "async_function"),
+                op("AsyncFnMut", "async_function"),
+                op("AsyncFnOnce", "async_function"),
+            ],
+            call_ref_future: item("core::ops::async_function::AsyncFnMut", "CallRefFuture"),
+            call_once_future: item("core::ops::async_function::AsyncFnOnce", "CallOnceFuture"),
+            async_fn_once_output: item("core::ops::async_function::AsyncFnOnce", "Output"),
             iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
             deref_target: item("core::ops::deref::Deref", "Target"),
             into_iter_into_iter: item("core::iter::traits::collect::IntoIterator", "IntoIter"),
@@ -248,6 +262,8 @@ pub struct Chk<'w> {
     pub closure_salt: u32,
     /// Closure node -> its return type variable; fake closure defs and their printed paths.
     pub closure_ret: FxMap<u32, u32>,
+    /// The body block of an `async` closure with a return type (`async |x| -> T { .. }`) -> `T`, its value's type.
+    pub async_ret: FxMap<u32, u32>,
     pub closures: Vec<(u32, String)>,
     /// Blocks whose tail is a coercion site to the block's (expected) type.
     pub tail_coerce: Vec<bool>,

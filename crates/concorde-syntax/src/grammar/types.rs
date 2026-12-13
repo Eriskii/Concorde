@@ -29,6 +29,12 @@ pub(super) fn qpath(a: &mut Asm, g: &G, kind: u16, seg: Rule) {
 
 /// `<T as Trait<..>>::rest`: trait segments are type-style paths, the segments after `>::` use `seg`.
 pub(super) fn qpath_with(a: &mut Asm, g: &G, kind: u16, trait_seg: Rule, seg: Rule) {
+    qpath_tail(a, g, kind, trait_seg, seg, false);
+}
+
+/// `qpath_with`; with `open_tail` the segments after `>` may be missing, and a `::` not followed by a segment is left
+/// for the caller (fn delegation: `reuse <F as Trait>::*`, `reuse <F as Trait>::{a, b}`).
+pub(super) fn qpath_tail(a: &mut Asm, g: &G, kind: u16, trait_seg: Rule, seg: Rule, open_tail: bool) {
     let s = &g.s;
     a.open(kind);
     a.flag(k::F_QSELF);
@@ -44,8 +50,15 @@ pub(super) fn qpath_with(a: &mut Asm, g: &G, kind: u16, trait_seg: Rule, seg: Ru
     });
     a.exp(s.gt);
     a.paycnt();
-    a.exp(s.cc);
-    segs_loop(a, g, seg, false);
+    if open_tail {
+        a.when((s.cc, s.pathseg), |a| {
+            a.adv();
+            segs_loop(a, g, seg, false);
+        });
+    } else {
+        a.exp(s.cc);
+        segs_loop(a, g, seg, false);
+    }
     a.close();
 }
 
@@ -78,6 +91,16 @@ pub fn define(a: &mut Asm, g: &G) {
     a.jmp(done);
     a.bind(paren);
     a.flag(k::F_PAREN_ARGS);
+    // `method(..)`: return-type notation, no children.
+    let (rtn, args) = (a.label(), a.label());
+    let (dotdot, rparen) = (a.s(&[c::DOTDOT]), a.s(&[c::RPAREN]));
+    a.if_((s.lparen, dotdot, rparen), rtn);
+    a.jmp(args);
+    a.bind(rtn);
+    a.flag(k::F_RTN);
+    a.skipg();
+    a.jmp(done);
+    a.bind(args);
     let ty = r.ty;
     a.comma_group(s.eof, s.comma, |a| a.call(ty));
     a.when(s.arrow, |a| {
@@ -161,6 +184,11 @@ pub fn define(a: &mut Asm, g: &G) {
         a.open(k::GENERIC_ARGS);
         a.call(r.generic_args);
         a.close();
+    });
+    // `method(..): Bounds` (return-type notation).
+    a.when(s.lparen, |a| {
+        a.flag(k::F_ASSOC_RTN);
+        a.skipg();
     });
     let (eq_l, colon_l, done, ty_l) = (a.label(), a.label(), a.label(), a.label());
     a.switch(&[(&[c::EQ], eq_l), (&[c::COLON], colon_l)], done);

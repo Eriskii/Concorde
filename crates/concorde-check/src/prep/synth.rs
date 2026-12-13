@@ -132,7 +132,15 @@ pub(super) fn bound_rows(
                 .then(|| dump.children(seg).into_iter().last().and_then(|c| dump.out_of(c)))
                 .flatten()
                 .unwrap_or(ty::UNIT);
-            let al = tcx.alias(fn_once_output, &args);
+            // `AsyncFn*(A) -> R` binds `AsyncFnOnce::Output`.
+            use concorde_ty::solve_cpu::consts::lk;
+            let out = match w.lk(tr) {
+                lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE => {
+                    w.lang_def[lk::ASYNC_FN_ONCE_OUTPUT as usize - 1]
+                }
+                _ => fn_once_output,
+            };
+            let al = tcx.alias(out, &args);
             rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: ret });
         } else if dump.flags(seg) & k::F_ANGLE != 0 {
             for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
@@ -381,6 +389,10 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
     let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
     let (iter, item) =
         (f.lookup("core::iter::traits::iterator::Iterator"), f.lookup("core::iter::traits::iterator::Iterator::Item"));
+    let (aiter, aitem) = (
+        f.lookup("core::async_iter::async_iter::AsyncIterator"),
+        f.lookup("core::async_iter::async_iter::AsyncIterator::Item"),
+    );
     if [fut, output, iter, item].contains(&NONE) {
         return;
     }
@@ -393,6 +405,7 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
         let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
             (true, false) => (fut, output),
             (false, true) => (iter, item),
+            (true, true) if aiter != NONE && aitem != NONE => (aiter, aitem),
             _ => continue,
         };
         let d = def.id;
@@ -401,10 +414,8 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
             continue;
         }
         let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
-        let t = if tr == fut {
-            if l.last() != Some(&(ty::ERR0 + err::ASYNC)) {
-                continue;
-            }
+        // An `async fn`'s (`async gen fn`'s) output is an error from the header kernel: the return type node's.
+        let t = if tr != iter && l.last() == Some(&(ty::ERR0 + err::ASYNC)) {
             // The return type node follows `PARAMS` (found by skipping subtrees).
             let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
             while c < end && dump.kind(c) != k::PARAMS {
@@ -420,10 +431,27 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
                 true => continue,
                 false => ty::UNIT,
             }
+        } else if tr == fut {
+            continue;
         } else {
             *l.last().unwrap()
         };
         let ident = identity(f, w, tcx, d, impl_sym);
+        // `impl Trait` in the output (`async fn f() -> impl Display`): the opaque types `synth_params` made for the
+        // return type's `impl` nodes (defs whose parent is the fn and whose node is in the return type), in order.
+        let t = if tr == fut && tcx.any_node(t, u32::MAX, &|_, x| x == ty::ERR0 + err::IMPL_TRAIT) {
+            let (c, end) = (def.node + 1, def.node + size[def.node as usize]);
+            let mut ods: Vec<(u32, u32)> = (dump.defs.len() as u32..w.defs.len() as u32)
+                .filter(|&o| w.defs[o as usize].parent == d && (c..end).contains(&w.defs[o as usize].node))
+                .map(|o| (w.defs[o as usize].node, o))
+                .collect();
+            ods.sort_unstable();
+            let repl: Vec<u32> = ods.iter().map(|&(_, o)| tcx.mk_list_ty(tk::ALIAS_OPAQUE, o, &ident)).collect();
+            let mut next = 0;
+            replace_in_order(tcx, t, ty::ERR0 + err::IMPL_TRAIT, &repl, &mut next)
+        } else {
+            t
+        };
         let od = new_opaque_def(f, w, d, 0, def.node, vec![]);
         let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
         let la = tcx.intern_list(&[o]);

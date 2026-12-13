@@ -31,7 +31,16 @@ kernel void syn_classify(
     uint k = kind[i];
     uint c = C_ERROR;
     switch (k) {
-        case TK_IDENT: { uint a = aux[i]; c = (a < C_FIRST_DYNAMIC_SYM && !(flags[i] & TF_RAW)) ? a : C_IDENT; break; }
+        case TK_IDENT: {
+            // An older edition's keyword (`TF_WEAK`) is an identifier; its `dyn` is `C_DYN_2015`.
+            uint a = aux[i], f = flags[i];
+            bool kw = a < C_FIRST_DYNAMIC_SYM && !(f & TF_RAW);
+            c = !kw ? C_IDENT : !(f & TF_WEAK) ? a : (a == C_KW_DYN) ? C_DYN_2015 : C_IDENT;
+            // The contextual keywords among the pre-seeded names (`contextual_class` in cpu/classify.rs).
+            if (!(f & TF_RAW) && a == SYM_S_REUSE) c = C_REUSE;
+            if (!(f & TF_RAW) && a == SYM_S_PIN) c = C_PIN;
+            break;
+        }
         case TK_LIFETIME: c = C_LIFETIME; break;
         case TK_LIT_INT: c = C_LIT_INT; break;
         case TK_LIT_FLOAT: c = C_LIT_FLOAT; break;

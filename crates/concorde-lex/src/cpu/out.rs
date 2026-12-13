@@ -85,6 +85,15 @@ impl CpuLexOutput {
         unsafe { std::slice::from_raw_parts(r.as_ptr().cast::<T>(), len) }
     }
 
+    /// `crate::mark_edition` over tokens `lo..hi` (a file of a crate of `edition`).
+    pub fn mark_edition(&mut self, lo: usize, hi: usize, edition: u16) {
+        let n = self.token_count();
+        assert!(lo <= hi && hi <= n && n <= self.regions.flags.len());
+        // SAFETY: inside the regions (checked above); `&mut self` excludes every reader.
+        let flags = unsafe { std::slice::from_raw_parts_mut(self.regions.flags.as_ptr().add(lo), hi - lo) };
+        crate::mark_edition(&self.kind()[lo..hi], flags, &self.aux()[lo..hi], edition);
+    }
+
     /// Number of tokens.
     pub fn token_count(&self) -> usize {
         Self::arr::<u32>(&self.regions.head, 1)[0] as usize

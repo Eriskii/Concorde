@@ -10,10 +10,21 @@ pub fn path_segment_classes() -> Vec<u8> {
     v
 }
 
-/// Classes accepted where an identifier is required (mirrors which words `syn` accepts as identifiers).
+/// Classes accepted where an identifier is required (mirrors which words `syn` accepts as identifiers), `dyn`
+/// written in 2015 (`DYN_2015`) and the contextual keywords `reuse` and `pin`.
 pub fn ident_like_classes() -> Vec<u8> {
     use classes::*;
-    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, KW_GEN]
+    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, KW_GEN, DYN_2015, REUSE, PIN]
+}
+
+/// Classes after which a 2015 `dyn` starts a trait object type rather than a path (rustc's
+/// `can_begin_dyn_bound_in_edition_2015`): a path segment (not `::` or `<`, so `dyn::x` and `dyn<X>` stay paths), a
+/// lifetime, `?`, `for` and `(`.
+pub fn dyn_2015_bound_classes() -> Vec<u8> {
+    use classes::*;
+    let mut v = path_segment_classes();
+    v.extend([LIFETIME, QUESTION, KW_FOR, LPAREN]);
+    v
 }
 
 /// Classes that can only begin a new statement when they directly follow a `{..}` group: identifiers, literals,

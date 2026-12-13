@@ -65,6 +65,19 @@ fn lex(sh: &Shared, lw: &mut LoadWorker, job: &Job) -> Result<(FileBuf, Waiting)
         Some(n) => n,
         None => lex_file_into(lexw, sh.src_all(), off, off + size, &mut out),
     };
+    // An older edition's keywords are identifiers (before the classes are made, in `trees`).
+    let edition = sh.editions.get(job.crate_id as usize).copied().unwrap_or(2024);
+    if edition < 2024 {
+        // SAFETY: the arrays hold `buf.n` tokens; only this worker uses them.
+        let (kind, flags, aux) = unsafe {
+            (
+                std::slice::from_raw_parts(buf.kind, buf.n),
+                std::slice::from_raw_parts_mut(buf.flags, buf.n),
+                std::slice::from_raw_parts(buf.aux, buf.n),
+            )
+        };
+        concorde_lex::mark_edition(kind, flags, aux, edition);
+    }
     // The token count is known: later files can learn their token place.
     let tw = sh.tchain.publish(job.idx as usize, buf.n as u32);
     Ok((buf, tw))

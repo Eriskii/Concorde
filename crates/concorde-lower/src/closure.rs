@@ -59,10 +59,17 @@ impl Fx<'_, '_, '_> {
         let tl = self.tl(t)?;
         let cl = self.tb.closures.iter().find(|c| c.node == n).cloned().ok_or("closure without capture info")?;
         let p = self.obj(tl.size, tl.align);
+        // A `use ||` closure (ergonomic_clones) clones its `UseCloned` captures in (rustc's `ByUse`).
+        let by_use = self.fl(n) & k::F_CL_USE != 0;
         for (i, cap) in cl.caps.iter().enumerate() {
             let fp = self.field_pl(p, t, 0, i)?;
             let (src, sty) = self.chain_place(cap.var, &cap.projs)?;
-            if cap.kind == VALUE {
+            if cap.kind == VALUE && by_use && self.use_clones(sty) {
+                let a = self.addr(src);
+                let v = self.clone_at(V::Sc(a, TY_PTR), sty)?;
+                let stl = self.tl(sty)?;
+                self.store_v(fp, v, &stl);
+            } else if cap.kind == VALUE {
                 let stl = self.tl(sty)?;
                 self.copy(fp, src, stl.size);
                 if self.cx.needs_drop(sty) {
@@ -345,9 +352,20 @@ impl Fx<'_, '_, '_> {
         offs: &[u32],
         rev: bool,
     ) -> R<Vec<DropEnt>> {
-        let mut ents = vec![];
         let order: Vec<usize> = if rev { (0..cl.caps.len()).rev().collect() } else { (0..cl.caps.len()).collect() };
-        for i in order {
+        Ok(self.own_captures_in(cl, env_ptr, offs, &order)?.into_iter().map(|x| x.1).collect())
+    }
+
+    /// `own_captures`, the entries made in the order of the capture indices `order`, each with its capture's index.
+    pub fn own_captures_in(
+        &mut self,
+        cl: &concorde_check::typed::ClosT,
+        env_ptr: Slot,
+        offs: &[u32],
+        order: &[usize],
+    ) -> R<Vec<(usize, DropEnt)>> {
+        let mut ents = vec![];
+        for &i in order {
             let cap = &cl.caps[i];
             if cap.kind != VALUE {
                 continue;
@@ -360,7 +378,7 @@ impl Fx<'_, '_, '_> {
                 let pat = self.kids(cap.var)[0];
                 self.bind_param(pat, pl, pt)?;
                 if let Some(&e) = self.scopes[0].get(n0) {
-                    ents.push(e);
+                    ents.push((i, e));
                 }
                 continue;
             }
@@ -373,7 +391,7 @@ impl Fx<'_, '_, '_> {
             let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
             let e = self.new_ent(pl, pt, flag);
             self.scopes[0].push(e);
-            ents.push(e);
+            ents.push((i, e));
             if cap.projs.is_empty() {
                 self.lflag.insert(cap.var, flag);
                 self.declare_parts(cap.var, flag);

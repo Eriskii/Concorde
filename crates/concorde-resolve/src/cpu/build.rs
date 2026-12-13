@@ -62,7 +62,7 @@ impl<'a> Arena<'a> {
             if ck != k::ATTR as u32 {
                 seen += 1;
             }
-            c += self.size[c as usize];
+            c = c.saturating_add(self.size[c as usize].max(1));
         }
         NONE
     }
@@ -84,7 +84,7 @@ impl<'a> Arena<'a> {
                     }
                 }
             }
-            c += self.size[c as usize];
+            c = c.saturating_add(self.size[c as usize].max(1));
         }
         bits
     }

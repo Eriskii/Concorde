@@ -129,6 +129,10 @@ impl Asm {
     pub fn blkmark(&mut self) {
         self.emit(Op::BlkMark, 0, 0, 0, 0);
     }
+    /// `blkmark` for a brace macro call: not in a match arm (`CTX_ARM`).
+    pub fn blkmark_macro(&mut self) {
+        self.emit(Op::BlkMark, 2, 0, 0, 0);
+    }
     /// Forget the block-like end mark: the expression that just closed is not block-like.
     pub fn blkclear(&mut self) {
         self.emit(Op::BlkMark, 1, 0, 0, 0);

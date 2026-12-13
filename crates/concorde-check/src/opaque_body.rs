@@ -52,7 +52,10 @@ impl Chk<'_> {
                         let mut es = self.list(al[2]);
                         es[0] = v;
                         let alias = self.s.tcx.alias(al[1], &es);
-                        self.push_proj(bi, alias, pr.b);
+                        // The term may hold another opaque type of the body (`async fn f() -> impl Trait`: the
+                        // future's `Output`).
+                        let term = self.open_opaques(bi, pr.b, own);
+                        self.push_proj(bi, alias, term);
                     }
                     _ => {}
                 }

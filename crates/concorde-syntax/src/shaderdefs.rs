@@ -37,7 +37,9 @@ pub fn header() -> String {
         s.push_str(&format!("#define TK_{name} {}u\n", k as u8));
     }
     s.push_str(&format!("#define TF_JOINT {}u\n#define TF_RAW {}u\n", TokenFlags::JOINT, TokenFlags::RAW));
-    s.push_str(&format!("#define TF_DOC_INNER {}u\n", TokenFlags::DOC_INNER));
+    s.push_str(&format!("#define TF_DOC_INNER {}u\n#define TF_WEAK {}u\n", TokenFlags::DOC_INNER, TokenFlags::WEAK));
+    let (reuse, pin) = (concorde_lex::sym::S_REUSE, concorde_lex::sym::S_PIN);
+    s.push_str(&format!("#define SYM_S_REUSE {reuse}u\n#define SYM_S_PIN {pin}u\n"));
     s.push_str(&classes::msl_defs());
     s
 }

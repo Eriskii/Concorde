@@ -1,7 +1,7 @@
 //! Constants of the CPU solver: lang items by index, result codes, budgets.
 
 /// Lang items the solver looks up by def: `World::lang[def]` is the index + 1 into `LANG` (0 for none).
-pub const LANG: [&str; 34] = [
+pub const LANG: [&str; 40] = [
     "sized",
     "meta_sized",
     "pointee_sized",
@@ -36,6 +36,12 @@ pub const LANG: [&str; 34] = [
     "coroutine_return",
     "future_output",
     "async_iterator",
+    "async_fn",
+    "async_fn_mut",
+    "async_fn_once",
+    "call_ref_future",
+    "call_once_future",
+    "async_fn_once_output",
 ];
 
 /// Indices (+1) into `LANG`.
@@ -67,6 +73,12 @@ pub mod lk {
     pub const COROUTINE_RETURN: u32 = 32;
     pub const FUTURE_OUTPUT: u32 = 33;
     pub const ASYNC_ITERATOR: u32 = 34;
+    pub const ASYNC_FN: u32 = 35;
+    pub const ASYNC_FN_MUT: u32 = 36;
+    pub const ASYNC_FN_ONCE: u32 = 37;
+    pub const CALL_REF_FUTURE: u32 = 38;
+    pub const CALL_ONCE_FUTURE: u32 = 39;
+    pub const ASYNC_FN_ONCE_OUTPUT: u32 = 40;
 }
 
 /// Per-def flags (`World::dflags`).

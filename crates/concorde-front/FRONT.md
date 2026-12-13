@@ -404,6 +404,35 @@ so what macros make is not checked):
 - a brace macro call ending a match arm's body is not a statement boundary there (`X if c => unit! {} | X,` is a
   `|` of the arm's value, `parser/macro/statement-boundaries.rs`): 1 file.
 
+**Status (2026-12-12, agent "front4").** The grammar check is at 0 of 3,280 files with parse errors (37 before):
+- **Editions** are per token (`concorde-syntax/AST.md`, "Editions"): the loader marks the keywords of later editions
+  in an older crate's tokens (`TokenFlags::WEAK`, `concorde_lex::mark_edition`; the std graph's 2015 crate
+  `rustc_demangle` and its 2018/2021 crates too), expansion copies the flag, the classifier makes them identifiers
+  (a 2015 `dyn` is a trait object only where a bound follows). `grammar_check` parses each test in its
+  `//@ edition:` (default 2015). The `try` gap (3 files) is gone; m4 `f32_edition_2015_words`.
+- **New syntax parsed** (GPU equal to the twin, `cpu_bodies.rs` `new_syntax_bodies_match`; `fragments.rs`): fn
+  delegation (`REUSE`, `REUSE_ITEM`, `reuse impl` as an `IMPL` flagged `F_REUSE_IMPL`), `use ||` closures and `x.use`,
+  `&pin mut/const` types, expressions and `self`, `for await`, return-type notation, and a brace macro call inside a
+  match arm's expression (`CTX_ARM`; the same through `$e:expr`'s invisible parentheses is not done: `E_PAREN` is not
+  block-like, `parser/macro/statement-boundaries.rs` fails there). `reuse` and `pin` are pre-seeded names (ids 135,
+  136; the dynamic symbols start at 137), so the front digest changed with the renumbering only: every arena column
+  but `payload`, the token columns but `aux`, the header paths and the body records hash the same.
+- **Semantics**: ergonomic clones (TYPES.md rules 120-121; tests/ui ergonomic-clones 3/3, m4 `f33_ergonomic_clones`);
+  return-type notation is ignored by the later stages, which is what a run needs (`duplicate-bound.rs` passes). Not
+  done, and failing the build at the splice with `unsupported: ..` and the position (`splice::unsupported`, one pass
+  over each file's kinds on the splice's workers; `tests/syntax_errors.rs`): fn delegation (ignored, a `reuse` in a
+  trait impl fell back to the trait's default method, and 5 of the 25 tests "passed" that way), pin ergonomics
+  (`Pin<&mut T>` and its coercions are not made), `for await` (async iteration, agent "async2"'s coroutines).
+- **A macro's statement-position output of any size** (agent lower2's frame-slot program kept about 300 of 480 steps
+  of one expansion): such an output is one `ENTRY_STMTS` unit, which ran out of its instruction budget
+  (`isa::unit_fuel`, 2^17); the front ignored parse errors then, so the statements after that point were dropped.
+  The `ENTRY_STMTS` entry now cuts a big list into chunk units as a block's contents are (`CTX_TOP`: a list that
+  cannot be cut is parsed in place, not queued again); a unit out of its budget says so in its message, and fails the
+  build like any parse error. `tests/frags.rs` `big_statement_list_fragments_are_cut` (GPU equal to the twin), m4
+  `f34_big_macro_statements` (480 steps, 600 `let`s; 5,000 steps build in 0.8 s).
+- Walks that step by a node's size (`c += size[c]`) in the front, resolve's CPU twin, check prep and load now always
+  advance (saturating, at least 1): a failed unit's nodes of size 0 or -1 cannot spin them.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

@@ -1161,7 +1161,7 @@ read, not any id order in lowering.)
 
 76. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
    yield), fn(resume) -> return, upvars])`; flavor 0 a `#[coroutine]` closure (`Coroutine<R>`), 1 `async` (`Future`,
-   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (not supported yet).
+   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (`AsyncIterator`, rule 145).
    Everything that handles closures (renumbering, merge, captures, canonical forms) handles them as closures; where
    they differ, `coro_of` says so. Completion (`typed.rs`) keeps the marker in the kind slot, its yield type resolved.
 77. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
@@ -1213,6 +1213,66 @@ read, not any id order in lowering.)
     the integer negation of the bits).
 104. **Vtable segments** (`solve_cpu/resolve.rs`, `vtable_segments`): rustc's layout, see `LOWER.md` ("The lowering
     groups of the 2026-12-12 sweep"); supertrait refs are normalized (`super_refs_norm`).
+
+### Ergonomic clones (agent "front4", 2026-12-12; rules 120-139 are front4's)
+
+120. **`x.use`** (`E_USE`, `genr.rs`): the operand's type. Captures (`capture_use.rs`, rustc's `consume_clone_or_copy`):
+   a `Copy` operand is a copy, a `UseCloned` one a shared borrow (a plain closure that only `.use`s an upvar borrows
+   it and clones per evaluation, rustc #157141), anything else a move. Lowering (`expr_cast.rs`, `use_expr`): a
+   `UseCloned` non-`Copy` operand is `Clone::clone(&x)`, else the operand's value.
+121. **`use || ..` closures** (`F_CL_USE`, `capture.rs`): capture as a `move` closure does (rustc's
+   `adjust_for_use_closure`: by value, truncated at the first deref); lowering (`closure.rs`) clones a by-value capture
+   whose type is `UseCloned` and not `Copy` into the closure instead of moving it (rustc's `ByUse`).
+
+### `AsyncFn*` and `async` closures (agent "async2", 2026-12-12)
+
+140. **Builtin `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`** (`builtin.rs`; lang items `async_fn*`, `call_ref_future`,
+   `call_once_future`, `async_fn_once_output`): a closure, fn item or fn pointer as for `Fn*` (the closure kind
+   decides which), plus `output: Future` for fn items and pointers (rustc's `AsyncClosureCandidate`; not for a closure,
+   whose output may still be open, nor for an opaque output, whose bounds only a goal that mentions it sees).
+   Projections: `CallRefFuture` is the output; `CallOnceFuture` and `FnOnce::Output` of an `async` closure are its
+   **by-move future** (`by_move_future`, below), of anything else the output; `AsyncFnOnce::Output` is
+   `<output as Future>::Output`, read off an opaque output's bounds directly (an `async fn` item). `async_call*` of a
+   closure resolves like `call*`; `Fn*::call*` and `AsyncFnOnce::async_call_once` of an `async` closure are the
+   `closure_once` shim (it builds the by-move future).
+141. **Calls through `AsyncFn*`** (`fire_call.rs`, `overloaded_call`): after `Fn`, `FnMut`, `FnOnce`, the call tries
+   `AsyncFn` (`async_call`, output `CallRefFuture`), `AsyncFnMut`, `AsyncFnOnce` (`CallOnceFuture`); an `async`
+   closure callee tries `AsyncFn*` first (rustc's `try_overloaded_call_traits`). `AsyncFn*(A) -> R` binds
+   `AsyncFnOnce::Output` (`synth.rs`, `bound_rows`; the header kernel's `find_assoc` walks the supertraits already).
+   A captured callable called through `AsyncFn*` is used by reference, mutably or by value (`call_trait_kind`), and
+   `AsyncFn*` obligations give a closure its expected kind (`expected_kinds`) and are evaluated (`fire_oblig.rs`).
+142. **`async` closures** (`prep::flatten`, `closure.rs`): a body that is not a block becomes the tail of a synthetic
+   `async` block (`async |x| x + 1`); the closure returns its body's coroutine (unified, not coerced); `-> T` is the
+   body's value type (`Chk::async_ret`, read by `gen_coro_block`). The body's marker is `(UINT0 + ASYNC, (), INT0 +
+   CL_BODY)` (`CoroCk::marker`; completion keeps it). The **by-move future** is `CLOSURE(body def, [parent args..,
+   (UINT0 + ASYNC, (), INT0 + CL_MOVE), body sig, (closure, args)])`: it owns the closure and the call's arguments;
+   completion leaves its kind and upvars alone (they are not the body's).
+143. **Closure kinds of `async` closures** (`capture.rs`): an `async` closure takes the kind an expected bound gives
+   only when it is a call's argument (rustc reads it off the type expected at the closure expression: `let c = async
+   || ..; once(c)` keeps the kind of its body, so its `FnOnce` call makes a `{{call_once}}` future). A `FnOnce` one is
+   consumed by its call: its body block is analyzed again with the closure's by-value captures (`owned`) as `move`
+   places, so the future owns what it would have borrowed from the closure (rustc's captures of a `FnOnce`
+   coroutine-closure's coroutine).
+
+144. **`impl Trait` in an `async fn`'s output** (`synth.rs`, `synth_async`): the output type (read off the return
+   type node) gets the opaque types `synth_params` made for its `impl` nodes, so the future is `impl Future<Output =
+   impl Display>`; in the defining body the opaques of a bound's term are opened too (`opaque_body.rs`). The lowering
+   reveals such an opaque at its place in the body coroutine's return type (`Cx::async_output_opaque`), and an
+   `impl Trait` of a trait method's output (an `async fn` in a trait) by the method the arguments select (an impl's
+   overriding one returns its own type there).
+
+145. **`async gen` blocks and fns** (`coroutine.rs`, `synth.rs`): flavor 3, resume `ResumeTy`, return `()`; `yield v`
+   has type `()` (the resume argument is the next poll's context, which `await` reads), `.await` is allowed; `async
+   gen fn f() -> T` returns `impl AsyncIterator<Item = T>`. Postfix `x.yield` parses as `yield x` (`concorde-syntax`,
+   `define_postfix`: an `E_YIELD` wrapped around the receiver, `F_HAS_VALUE`).
+
+146. **Block divergence** (`fire.rs`, `fire_block`, `operand_diverges`): a block without a tail is `!` when a
+   statement's expression or a `let`'s initializer has type `!` or evaluates an operand of type `!` unconditionally
+   (a tuple, array, repeat, call, method call, struct literal, operator other than `&&` / `||`, field, index, cast,
+   reference or unary operand): `let _x: (String, !) = (String::new(), return v);` (issue 93161). A `let`'s
+   initializer whose type is still open does not hold the block back. A coroutine block without a tail coerces its
+   `()` / `!` at its last statement, a `let`'s initializer too (`genr_ctl.rs`): with only `let`s its return type was
+   unified with the block's `!`, and the `return`'s value was lost.
 
 ## T5: const eval
 

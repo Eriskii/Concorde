@@ -237,17 +237,27 @@ impl Solver<'_> {
                     }
                     return Instance::Shim { method: item, args: args.to_vec(), builtin: "coroutine" };
                 }
-                if matches!(l, lk::FN | lk::FN_MUT | lk::FN_ONCE) && me == tk::CLOSURE {
+                // `AsyncFn*` of a closure, fn item or fn pointer: the call itself (its output is the future).
+                let fn_like = matches!(
+                    l,
+                    lk::FN | lk::FN_MUT | lk::FN_ONCE | lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE
+                );
+                if fn_like && me == tk::CLOSURE {
                     let e = self.tcx.ent(args[0]);
                     let cl = self.tcx.list(e[2]).to_vec();
                     let kind = cl[cl.len() - 3].wrapping_sub(ty::INT0);
-                    if l == lk::FN_ONCE && kind < 2 {
+                    // By value: the closure is dropped after the call. An `async` closure's `Fn*` and
+                    // `AsyncFnOnce` calls return its by-move future, which holds the closure (moved, or copied: an
+                    // `Fn` / `FnMut` one has no captures the future would borrow).
+                    let once = matches!(l, lk::FN_ONCE | lk::ASYNC_FN_ONCE);
+                    let by_move = self.fn_sig(args[0]).and_then(|s| self.by_move_future(args[0], &s)).is_some();
+                    if (once && kind < 2) || (by_move && l != lk::ASYNC_FN && l != lk::ASYNC_FN_MUT) {
                         return Instance::Shim { method: item, args: args.to_vec(), builtin: "closure_once" };
                     }
                     return Instance::Item { def: e[1], args: cl[..cl.len() - 3].to_vec() };
                 }
                 let builtin = match (l, me) {
-                    (lk::FN | lk::FN_MUT | lk::FN_ONCE, tk::FN_PTR | tk::FN_DEF) => "fn_ptr",
+                    _ if fn_like && matches!(me, tk::FN_PTR | tk::FN_DEF) => "fn_ptr",
                     (lk::FN | lk::FN_MUT | lk::FN_ONCE, tk::CLOSURE) => "closure",
                     (lk::CLONE, _) => "clone",
                     (lk::FN_PTR_TRAIT, tk::FN_PTR) => "fn_ptr_addr",

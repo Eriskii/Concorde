@@ -465,7 +465,11 @@ impl Parser {
                 ERR_SKIPX => "expected an expression".to_string(),
                 ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
                 f if f & 0xFFF0_0000 == ERR_FUEL => {
-                    format!("{} {}", crate::cpu::NO_PROGRESS, self.program.describe(f & 0xF_FFFF))
+                    format!(
+                        "{} {} (out of its instruction budget)",
+                        crate::cpu::NO_PROGRESS,
+                        self.program.describe(f & 0xF_FFFF)
+                    )
                 }
                 pc => self.program.describe(pc),
             };

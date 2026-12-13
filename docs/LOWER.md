@@ -1411,6 +1411,65 @@ signal handler that prints `std::backtrace::Backtrace::force_capture()` for SIGS
   tuple was 8 bytes short and the handle's vtable was its index (TYPES.md rule 603). Found by printing the handles in
   a `[patch.crates-io]` copy of the crate: their indices were stack addresses.
 
+### Differential fuzzing (agent "fuzz", 2026-12-13)
+
+`crates/concorde-driver/tools/fuzz/`: `gen.py SEED` writes a random, deterministic, terminating program that rustc
+accepts (about 97% of seeds; `fuzz.py` discards the rest), aimed at where the miscompiles were: moves and partial moves
+(fields, boxes, by-value receivers, struct update syntax, closure captures, patterns, `let`-`else`), drops (a printing
+`Drop` on `D` and on some structs), coercions (unsizing to slices and `dyn`, deref coercions of generic arguments that
+the expected type decides, reborrows, raw pointers, `NonNull`, fn items and closures to fn pointers), generic calls
+whose parameters the checker infers (`Default::default()`, `Clone::clone`, `mem::take/replace/swap`, `Into`,
+iterator chains, `collect`), generic helpers instantiated at user types, `match` with bindings and guards, `?` and
+early returns, and panics caught with `catch_unwind`. The model behind it tracks what rustc's borrow checker needs
+(moved and maybe-moved places, borrows within a statement, what loops and closures may move, edition 2021's precise
+captures); the docstring of `gen.py` has the details. `fuzz.py --seeds A:B --jobs 4` builds each program with both
+compilers (Concorde with `--timings`, so a reachable stub is reported as such: verdict `stub`), runs both and compares
+stdout, exit status and stderr; a mismatch is saved under `OUT/cases/<verdict>-<seed>/`, and `--reduce` (or
+`--reduce-file F.rs`) removes statements, blocks and items while rustc accepts the program and the verdict (and a build
+error's first line) stays, then simplifies expressions in the lines left (unwraps the generator's identity-like
+wrappers, keeps one element of a list or one arm of a `match`). Std builds take ~0.7 s, so 24 programs take about 15 s
+at 4 jobs (unloaded). `gates.sh` runs seeds 5024-5047 (all passing when added); a changed `gen.py` changes the
+programs, so check the seeds again then (`fuzz.py --seeds 5024:5048`).
+
+How many generated programs behaved like rustc's builds, by stage of the work (seeds 0-99 of the first generator,
+then seeds 1000-1199 and 5000-5059 of the extended one): 1 of 20 at the start (most crashed: the box temporary below),
+75 of 97 after the first fixes, 169 of 197 on the extended generator, about 90% after rules 783-784 and the `&?T`
+input rule; the open ones are listed in the report of the fuzz task (reduced programs under the fuzz scratch
+directory).
+
+Found and fixed:
+
+- **A move out of `*` of a temporary box** (`*gbox(x)`, `*Box::new(x)`, `(*gbox((a, b))).0`): `place_raw`'s `*` of a
+  box value registered the box as a temporary but not in `box_temps` (only a deref adjustment did, `deref_box_state`
+  now does both), so the moved-out value was dropped again with the box (garbage read, then a trap in `free`). A part
+  moved out leaves the rest of the contents to the box's drop (`note_temp_box_part_move`, `BOX_PART` ranges in
+  `temp_moved`). A pattern binding in a temporary box's contents (`match *gbox(Some(d)) { Some(x) if .. => .., _ =>
+  .. }`, `let [p, ..] = *gbox(arr)`) moves under the box's own flag with `BOX_STEP` paths (`box_temp_origin`), so an
+  arm that did not run moved nothing. M7 `d36_box_temp_moves`.
+- **`&mut { Box::new(x) }` against `&mut Box<dyn Tr>`**, a checker bug: TYPES.md rule 780. M4
+  `f91_borrow_operand_expected`.
+- **`f64::max` / `f64::min` of two zeros** (`intrinsics.rs`, `float_libcall`; `simd_lanes.rs`, `lane_fmax`): core's
+  `maximum_number_nsz_f64` / `minimum_number_nsz_f64` have fallback bodies that return the second of two equal
+  operands, and Concorde compiled those: `0.0f64.max(-0.0)` was `-0.0`. rustc's builds make them LLVM's `maxnum` /
+  `minnum`, AArch64's `fmaxnm` / `fminnm`: of two zeros `max` is `+0.0` and `min` is `-0.0` in either order. They are
+  lowered as `lane_fmax` now (NaN rules as before), which meets the bits of two equal operands (`and` for the maximum,
+  `or` for the minimum); the SIMD lanes (`simd_fmax`, `simd_maximum_number_nsz`, reductions) the same. M4
+  `f91_float_min_max_zeros`.
+- **A struct update's base in a closure that captured a prefix of it** (`aggr.rs`; `place_expr.rs`,
+  `capture_prefix`): `S0 { b, ..v.c.1 }` in a closure that assigns all of `v` (captured whole) looked for a capture of
+  each of the base's fields and failed to build ("a struct update's base field that is not captured"). The fields
+  are taken through the capture of the longest prefix, as `capture_exact` does for other places. M4
+  `f91_struct_update_capture_prefix`.
+- **A `for` loop's head temporaries** (`stmt.rs`, `for_loop`): dropped when the loop ends, as rustc's desugaring `{
+  let result = match into_iter(head) { .. }; result }` does, also when the loop is a block's tail before edition 2024
+  (they were dropped after the block's locals, as a tail's temporaries are).
+- **A temporary a pattern may move a part of is an open drop** (`moves.rs`, `drop_parts`; `Fx::open_temps`,
+  `open_drop`): rustc decides the drop of a place by the moves that reach it (dataflow), and the end of a statement is
+  reached from every arm, so `match [a, b] { [V2(x), ..] => .., _ => .. }` drops the array as a ladder (`b` first)
+  even when the first arm did not run. Concorde decided by the run-time part flags, and dropped `a` first. (A local's
+  drop still decides by its flags: a `return` before the move reaches its drop without it.)
+  M7 `d37_for_head_and_open_array_drops` (both: editions 2021 and 2024).
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

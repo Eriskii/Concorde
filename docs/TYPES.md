@@ -2514,6 +2514,66 @@ is rule 257's `Src: Tr` checks and the waits of rules 507/660 and strict2's `Coe
     value but cleared the flag only for trait impls, so strict3's header check (`errors::of_headers`) rejected the
     program ("cannot find a type or trait in this impl's header"). M4 `f91_impl_header_size_of`.
 
+### Found by differential fuzzing (agent "fuzz", 2026-12-13; rules 780-799 are fuzz's)
+
+The fuzzer (`crates/concorde-driver/tools/fuzz/`, `docs/LOWER.md` "Differential fuzzing") builds random programs with
+rustc and Concorde and compares what they print.
+
+780. **The operand of a borrow has the borrow's expected referent as its expected type, when that is sized**
+    (`genr.rs`, `ref_operand_expects`; `fire_basic.rs`, `fire_coerce`; rustc's `check_expr_addr_of` with
+    `Expectation::rvalue_hint`): a plain block with a tail, an `if` with `else` or a `match` under `&` / `&mut` is
+    marked (`Chk::ref_expect`); a block's tail becomes a coercion site to the block's type, and the tail or the arms
+    wait in phase 0 for that type when they could coerce (a pointer, a box, a fn item or closure: `c = 1`, and for arms
+    `arm_of_ref_operand`). When the borrow coerces to `&Y` / `&mut Y` with `Y` known and not a slice, `str`, `dyn` or
+    parameter, the operand's type is `Y` first (`borrow_of_ref_operand`), so the tail or arms unsize to it.
+    `h(&mut { Box::new(D(1)) })` against `&mut Box<dyn Tr>`: the block was `Box::new`'s `Box<?T>`, the borrow's
+    coercion (no unsizing through `&mut`) made `?T` the object type, and the `Box::<dyn Tr>::new` instance that could
+    not be compiled trapped when called; `&mut if c { Box::new(a) } else { Box::new(b) }` likewise. An unsized
+    referent (`&{ [1u8, 2] }` as `&[u8]`) is no expectation: the operand keeps its type and the borrow unsizes. M4
+    `f91_borrow_operand_expected`.
+781. **An `if` / `match` / block in an expected position takes the position's type before its arms decide it**
+    (`genr_ctl.rs`, `gen_block`, `gen_if`, `gen_match` with `tuple_expected`; `fire_basic.rs`, `fire_coerce`,
+    `expected_node`): an argument, a field's value, an array or tuple element, `Some(..)`'s argument, the value of an
+    assignment (rustc's `check_expr_with_expectation` with `ExpectHasType`, the arms its `CoerceMany`). Such a node is
+    marked (`Chk::ref_expect`); a block's tail becomes a coercion site to the block's type (`c = 7`), and the tail or
+    an arm waits in phase 0 for that type when it could unsize (a reference, a raw pointer, a box or another
+    `CoerceUnsized` ADT; fn items and closures meet by `arm_lub` as before); the site the node meets unifies its
+    type with a known target first. `f(if c { Box::new(D(1)) } else { Box::new(S("x")) })` against `Box<dyn Debug>`,
+    `&[if c { .. } else { .. }]` against `&[Box<dyn Debug>]`, `H { f: if c { .. } else { .. } }`: the first arm made
+    the `if` a `Box<D>`, the second (a `Box<S>`) was stored as one (a mismatch the checker counts and does not
+    report), and the program printed the wrong value through the wrong vtable. M4 `f91_arms_expected_type`.
+782. **A call in an expected position coerces an argument to the input its expected output gives** (`fire_call.rs`,
+    `call_args`, `c = 8`; `fire_basic.rs`, `arg_of_expected_call`, `release_expected_call`; rustc's
+    `expected_inputs_for_expected_output`): an argument whose input is a variable `?T` of the output (`Some(x)`,
+    `gid(x)`, `Box::new(x)`) waits through phase 0 and the first half of phase 1, when it could unsize, for the call's
+    output to meet its expected type (the call node is marked; its site unifies a still unknown output with a known
+    target, as for rule 781). `h(gid(Some(gbox(D(5)))))` against `Option<Box<dyn Tr>>`: `Some`'s `?T` was the
+    argument's `Box<D>`, an 8-byte option passed where a 16-byte one was read (SIGSEGV). A site that decides nothing
+    of `?T` (an unsizing to `Box<dyn ..>` or `Box<[U]>`: rustc has no sized expected input there) releases the call,
+    and the arguments decide as before. `CONCORDE_EXPECT_CALLS=0` turns the rule off. M4 `f91_call_expected_inputs`.
+    An arm, tail or argument whose source points at something unsized already (`Box<dyn Tr>`, `&[T]`, `&str`) has
+    nothing left to unsize to and decides at once (`points_to_unsized`).
+    An input `&?T` / `&mut ?T` whose `?T` is the output (`Clone::clone(&x)`, `mem::take(&mut x)`, rule 602's `c =
+    5`) marks the call too, and its argument waits in phase 0 when its pointee may deref: the expected output decides
+    `?T` and the argument deref-coerces to it, as a `let` annotation does. `S0 { b: Box::new(Clone::clone(&boxed)) }`
+    with `b: Box<f64>` and `boxed: Box<f64>` cloned the box, and its pointer was read as the `f64`; `Err(Clone::clone(
+    &*bb))` with `bb: Box<Box<String>>` likewise (seeds 1023, 1066, 1114, 1135). M4 `f91_clone_through_box_expected`.
+783. **An assignment's value waits through the first half of phase 1 too** (`genr.rs`, `c = 9`; `fire_basic.rs`):
+    rustc checks the statements before it first, so the place's type is not decided by the value when an earlier
+    expression decides it only in phase 1. `let mut v = vec![if c { Box::new(D(51)) as Box<dyn Tr> } else { .. }]
+    .pop().unwrap(); .. v = Box::new(String::new());`: the array element waited through phase 0 for an expected type
+    (`c = 1`), and so did the assignment's value; in phase 1 both decided `v` at once and the `Box<String>` won: the first
+    box was read as a `String`. Now the element decides, then the value unsizes to `Box<dyn Tr>`. M4
+    `f91_assign_waits_for_earlier`.
+784. **A `let` statement in a closure reads nothing of its initializer's place beyond what its bindings take**
+    (`capture_expr.rs`; rustc's `walk_local` without `maybe_read_scrutinee`): `let (_, b) = v;` captures `v.1` only. A
+    shared borrow of all of `v` was recorded as for a `match` scrutinee, so with `v.1` moved, all of `v` was captured
+    by value: the closure dropped `v.0` while the fn still used it (a use after free, a double free). A `let`-`else`
+    still reads (it tests its pattern). The lowering binds such a `let` through the captures of the parts
+    (`concorde-lower` `pat_bind.rs`, `bind_captured`, `Origin::Captured`); a place a closure does not capture at all
+    (`match p.0 { (_,) => .. }`) is not looked up (it was an unbound local of the closure's body). M7
+    `d38_closure_let_partial_captures`, M4 `f91_closure_uncaptured_scrutinee`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

@@ -236,6 +236,12 @@ pub struct Fx<'c, 'a, 'm> {
     /// Drop entries (by flag) that drop a value's fields without its `Drop::drop`: an enum's, guarding the call of
     /// its `Drop::drop` in its drop glue (`drop_fields`).
     pub fields_only: Vec<Slot>,
+    /// Temporaries (by flag) a pattern binding may move a part of (`note_pat_move`): their drop is rustc's open drop
+    /// whether or not the part moved at run time (an array's elements as a ladder, `drop_parts`), as rustc decides it
+    /// from the moves that reach the drop, and the end of the statement is reached from every arm.
+    pub open_temps: Vec<Slot>,
+    /// While `drop_ent` drops one of `open_temps`.
+    pub open_drop: bool,
     /// The entries being dropped (`drop_ent`, by `seq`): a call of their drop unwinds to the entries after them, as
     /// rustc's drop of a place unwinds to the rest of its scope (their flags are cleared anyway).
     pub dropping: Vec<u32>,
@@ -369,6 +375,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             temp_moved: FxMap::default(),
             box_temps: Vec::new(),
             fields_only: vec![],
+            open_temps: vec![],
+            open_drop: false,
             dropping: vec![],
             move_cands: None,
             part_flags: FxMap::default(),

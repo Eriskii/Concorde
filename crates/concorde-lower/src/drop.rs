@@ -12,6 +12,8 @@ use concorde_layout::tycx::Kind;
 use concorde_resolve::consts::res;
 use concorde_ty::solve_cpu::Instance;
 
+/// Marks a range of `temp_moved` that lies in a temporary box's contents (`note_temp_box_part_move`).
+const BOX_PART: u32 = 1 << 31;
 impl Fx<'_, '_, '_> {
     /// A fresh local for binding node `node` of type `ty`; types that need drop get a flag and a scope entry.
     pub fn declare_local(&mut self, node: u32, ty: u32) -> R<Pl> {
@@ -122,11 +124,16 @@ impl Fx<'_, '_, '_> {
             } else {
                 self.temp_moved.entry(flag).or_default().push((rel, size));
             }
-        } else if p.off == 0
-            && let Some(&(_, bpl, _)) = self.box_temps.iter().rev().find(|&&(b, _, sz)| b == p.b && sz == size)
+        } else if let Some(&(_, bpl, sz)) =
+            self.box_temps.iter().rev().find(|&&(b, _, sz)| b == p.b && p.off + size <= sz)
         {
-            // All of a temporary box's contents: the box is freed without dropping them.
-            self.note_temp_box_move(bpl);
+            if p.off == 0 && size == sz {
+                // All of a temporary box's contents: the box is freed without dropping them.
+                self.note_temp_box_move(bpl);
+            } else {
+                // A part (`(*gbox((d, 5))).0`): the box drops the rest of its contents, then is freed.
+                self.note_temp_box_part_move(bpl, p.off, size);
+            }
         }
     }
 
@@ -134,6 +141,16 @@ impl Fx<'_, '_, '_> {
     /// `moved` covers; a field a range lies inside is split in turn.
     fn drop_unmoved(&mut self, pl: Pl, t: u32, rel: u32, moved: &[(u32, u32)]) -> R<()> {
         if rel == 0 && moved.contains(&(u32::MAX, 0)) && self.cx.box_inner(t).is_some() {
+            // Parts of the contents moved (`note_temp_box_part_move`): the rest of them is dropped first.
+            let inner: Vec<(u32, u32)> = moved
+                .iter()
+                .filter(|&&(o, _)| o & BOX_PART != 0 && o != u32::MAX)
+                .map(|&(o, n)| (o & !BOX_PART, n))
+                .collect();
+            if !inner.is_empty() {
+                let (ip, it) = self.box_deref(pl, t)?;
+                self.drop_unmoved(ip, it, 0, &inner)?;
+            }
             return self.drop_impl(pl, t);
         }
         let tl = self.tl(t)?;
@@ -236,7 +253,10 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I8, e.flag, z);
         self.dropping.push(e.seq);
         let r = if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
-            self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]))
+            let open = std::mem::replace(&mut self.open_drop, self.open_temps.contains(&e.flag));
+            let r = self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]));
+            self.open_drop = open;
+            r
         } else if self.fields_only.contains(&e.flag) {
             self.drop_field_values(e.pl, e.ty)
         } else {
@@ -250,6 +270,21 @@ impl Fx<'_, '_, '_> {
         r?;
         self.enter(skip);
         Ok(())
+    }
+
+    /// A part of a temporary box's contents (at `off`, `size` bytes) was moved out: its drop drops the rest of the
+    /// contents, then frees it (`drop_unmoved`; the parts are kept as `BOX_PART | off` beside the `(u32::MAX, 0)` that
+    /// makes the box's own drop only free it).
+    pub fn note_temp_box_part_move(&mut self, p: Pl, off: u32, size: u32) {
+        let hit =
+            self.temps.iter().chain(self.scopes.iter().flatten()).rev().find(|e| e.pl.b == p.b && e.pl.off == p.off);
+        if let Some(e) = hit {
+            let moved = self.temp_moved.entry(e.flag).or_default();
+            if !moved.contains(&(u32::MAX, 0)) {
+                moved.push((u32::MAX, 0));
+            }
+            moved.push((BOX_PART | off, size));
+        }
     }
 
     /// A temporary box whose contents were moved out (`make_boxed_fn()()` through `call_once`): its drop only frees

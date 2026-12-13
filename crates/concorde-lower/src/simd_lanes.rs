@@ -187,8 +187,11 @@ impl Fx<'_, '_, '_> {
 
 impl Fx<'_, '_, '_> {
     /// `maximumNumber(a, b)` / `minimumNumber(a, b)` of two float lanes (IEEE 754-2019, rustc's
-    /// `simd_maximum_number_nsz`, `simd_fmax`): a NaN operand, quiet or signaling, yields the other; of two equal zeros
-    /// either. (libm's `fmax` / `fmin` gave a NaN for a signaling one.)
+    /// `simd_maximum_number_nsz`, `simd_fmax`, and the scalar `maximum_number_nsz_f64` of `f64::max`): a NaN operand,
+    /// quiet or signaling, yields the other; of two equal operands the bits of both meet (`and` for the maximum, `or`
+    /// for the minimum), so of two zeros `max` is `+0.0` and `min` is `-0.0`, as AArch64's `fmaxnm` / `fminnm` that
+    /// rustc's builds use (`0.0f64.max(-0.0)` is `0.0`; core's fallback body gives the second operand, `-0.0`).
+    /// (libm's `fmax` / `fmin` gave a NaN for a signaling one.)
     pub fn lane_fmax(&mut self, max: bool, fty: u8, a: Slot, b: Slot) -> Slot {
         let d = self.tmp(fty);
         self.b.copy(fty, d, a);
@@ -202,6 +205,21 @@ impl Fx<'_, '_, '_> {
         let better = self.tmp(TY_I8);
         self.b.bin(if max { OP_FCMP_GT } else { OP_FCMP_LT }, fty, better, b, a);
         self.b.jmp_nz(better, take_b);
+        let same = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_EQ, fty, same, a, b);
+        self.b.jmp_z(same, done);
+        // Equal (`+0.0` and `-0.0` among them): the bits of both meet.
+        let ity = if fty == TY_F32 { TY_I32 } else { TY_I64 };
+        let w = if fty == TY_F32 { 4 } else { 8 };
+        let p = self.obj(2 * w, w);
+        self.st(p, fty, a);
+        self.st(p.at(w), fty, b);
+        let (x, y) = (self.ld(p, ity), self.ld(p.at(w), ity));
+        let z = self.tmp(ity);
+        self.b.bin(if max { OP_AND } else { OP_OR }, ity, z, x, y);
+        self.st(p, ity, z);
+        let r = self.ld(p, fty);
+        self.b.copy(fty, d, r);
         self.goto(done);
         self.b.place(take_b);
         self.b.copy(fty, d, b);

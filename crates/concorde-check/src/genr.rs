@@ -177,7 +177,7 @@ impl Chk<'_> {
     /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the
     /// initializer of an annotated `let`, an argument, a field's value, or (through block tails and `if` / `match`
     /// arms) the tail of a block whose tail is coerced.
-    fn tuple_expected(&self, bi: usize, n: u32) -> bool {
+    pub(crate) fn tuple_expected(&self, bi: usize, n: u32) -> bool {
         let b = self.bodies[bi];
         let mut c = n;
         for _ in 0..64 {
@@ -264,6 +264,39 @@ impl Chk<'_> {
             }
         }
         false
+    }
+
+    /// The operand `o` of a borrow (rule 780): a plain block with a tail, an `if` with `else` or a `match` (through
+    /// parentheses) is checked against the referent the borrow is expected to have (rustc's `check_expr_addr_of`
+    /// gives a sized referent as the operand's expectation): its tail is a coercion site to its type (the parent is
+    /// generated first) and its tail or arms wait in phase 0 for that type when they could coerce (`fire_coerce`, which
+    /// unifies the operand's type with the target's referent when the borrow coerces). `h(&mut { Box::new(D(1)) })`
+    /// against `&mut Box<dyn Tr>`: the block's type was `Box::new`'s `Box<?T>`, the borrow's coercion has no unsizing
+    /// through `&mut`, so `?T` became `dyn Tr` (a `Box::<dyn Tr>::new` instance that traps); `&mut if c { Box::new(a) }
+    /// else { Box::new(b) }` likewise.
+    fn ref_operand_expects(&mut self, bi: usize, o: u32) {
+        let b = self.bodies[bi];
+        let mut o = o;
+        while b.kind[o as usize] == k::E_PAREN {
+            o = b.kid_list(o)[0];
+        }
+        let go = self.g(bi, o);
+        let ok = match b.kind[o as usize] {
+            k::E_BLOCK => {
+                b.fl(o) & (k::F_TRY | k::F_CONST) == 0
+                    && Self::coro_block_flavor(b, o).is_none()
+                    && b.kid_list(o).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+            }
+            k::E_IF => b.fl(o) & k::F_HAS_ELSE != 0,
+            k::E_MATCH => b.kid_list(o).len() > 1,
+            _ => false,
+        };
+        if ok {
+            self.ref_expect.insert(go, ());
+            if b.kind[o as usize] == k::E_BLOCK {
+                self.tail_coerce[go as usize] = true;
+            }
+        }
     }
 
     /// A loop's body is checked against `()` (rustc's `check_block_no_value`): a tail is coerced to it, through
@@ -426,6 +459,9 @@ impl Chk<'_> {
             }
             k::E_REF => {
                 let c = tk_(self, kids[0]);
+                if b.fl(n) & k::F_REF_RAW == 0 {
+                    self.ref_operand_expects(bi, kids[0]);
+                }
                 if b.fl(n) & k::F_REF_RAW != 0 {
                     let tt = self.mk(if b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }, c, 0);
                     self.unify(t, tt);
@@ -462,8 +498,9 @@ impl Chk<'_> {
                         let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
                         self.coerce_site(bi, self.g(bi, kids[1]), r, l);
                         // rustc checks the place first: a value that may coerce waits for the place's type
-                        // (`s.c = &[5, 6]` into a `*const [u32]` field).
-                        self.pend.last_mut().unwrap().c = 1;
+                        // (`s.c = &[5, 6]` into a `*const [u32]` field), also through the first half of phase 1
+                        // (`c = 9`, rule 783), where what waited before it decides first.
+                        self.pend.last_mut().unwrap().c = 9;
                     }
                     _ => self.item(pk::ASSIGN_OP, bi, g),
                 }

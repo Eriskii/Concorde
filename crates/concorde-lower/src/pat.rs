@@ -18,6 +18,13 @@ pub enum Origin {
     /// droppable contents (`Some(Option)`'s payload in a `for` loop); `None`: a place the paths do not reach. A move of
     /// the matched place clears the temporary's flag, a move of a part of it sets a flag of that part.
     Temp(Slot, u32, Option<Vec<u32>>),
+    /// A place in the contents of a temporary box (`Fx::box_temps`) that is not all of them (`match (*gbox(t)).0 {
+    /// .. }`): a binding that moves a part leaves the rest to the box's drop, which then frees it (`note_temp_move`).
+    /// All of the contents are `Temp(box's flag, box type, Some([BOX_STEP]))`.
+    BoxTemp,
+    /// In a closure, the place `var` + projections that the closure captured only in parts (edition 2021: `let (_, b)
+    /// = v;` captures `v.1`, TYPES.md rule 784): each binding reads its own capture (`bind_captured`).
+    Captured(u32, Vec<concorde_check::capture_place::PK>),
 }
 
 impl Fx<'_, '_, '_> {
@@ -50,6 +57,26 @@ impl Fx<'_, '_, '_> {
     /// local, or the temporary its value is put in (in the enclosing scope when `extend`: a `let` whose pattern binds
     /// by `ref`), or the temporary a place of it lies in.
     pub fn scrutinee(&mut self, scr: u32, extend: bool) -> R<(Pl, u32, Option<Origin>)> {
+        // In a closure, a place the closure did not capture (edition 2021: `match p.0 { (_,) => .. }` reads nothing of
+        // it, so rustc captures nothing): the patterns never read it, so any room of its type will do. Its root was
+        // an unbound local of the closure's body before.
+        if self.clo.is_some()
+            && let Some((var, projs)) = self.chain_of_named(scr)
+            && !self.locals.contains_key(&var)
+            && self.capture_prefix(var, &projs)?.is_none()
+        {
+            let t = self.ety(scr)?;
+            let tl = self.tl(t)?;
+            // Parts of it captured (a `let` whose bindings take them): the bindings read the captures.
+            let parts = self.clo.as_ref().is_some_and(|c| {
+                c.info
+                    .caps
+                    .iter()
+                    .any(|cap| cap.var == var && cap.projs.len() > projs.len() && cap.projs.starts_with(&projs))
+            });
+            let origin = parts.then(|| Origin::Captured(var, projs));
+            return Ok((self.obj(tl.size, tl.align), t, origin));
+        }
         let origin = self.scrutinee_origin(scr);
         let mark = self.temps.len();
         // A `let` that borrows a constant scrutinee (`let [_, ref x @ .., _] = [N(1), N(2), N(3)];`, `x` returned) is
@@ -85,15 +112,38 @@ impl Fx<'_, '_, '_> {
                 Ok((p, t, origin.or(own)))
             }
             crate::expr::St::P(p, t) => {
-                let origin = origin.or_else(|| {
-                    self.temps[mark..]
-                        .iter()
-                        .rev()
-                        .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
-                        .map(|e| Origin::Temp(e.flag, e.ty, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
-                });
+                let origin = origin
+                    .or_else(|| {
+                        self.temps[mark..]
+                            .iter()
+                            .rev()
+                            .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
+                            .map(|e| Origin::Temp(e.flag, e.ty, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
+                    })
+                    .or_else(|| self.box_temp_origin(p, t));
                 Ok((p, t, origin))
             }
+        }
+    }
+
+    /// The origin of a scrutinee place `p` (of type `t`) in the contents of a temporary box (`match *gbox(Some(d))
+    /// { Some(x) => .. }`): a binding moves its part under the box's own flag (`BOX_STEP` paths, as for a local box), so
+    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it. The
+    /// contents' moved part was dropped again with the box before.
+    fn box_temp_origin(&mut self, p: Pl, t: u32) -> Option<Origin> {
+        let &(_, bpl, sz) = self.box_temps.iter().rev().find(|&&(b, _, _)| b == p.b)?;
+        let whole = p.off == 0 && self.tl(t).is_ok_and(|tl| tl.size == sz);
+        let ent = self
+            .temps
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .rev()
+            .find(|e| e.pl.b == bpl.b && e.pl.off == bpl.off);
+        match ent {
+            Some(e) if whole && self.cx.box_inner(e.ty) == Some(t) => {
+                Some(Origin::Temp(e.flag, e.ty, Some(vec![crate::moves::BOX_STEP])))
+            }
+            _ => Some(Origin::BoxTemp),
         }
     }
 
@@ -101,7 +151,8 @@ impl Fx<'_, '_, '_> {
     /// scan of `moves.rs` gave it one), a part of a temporary a flag made for it; a whole value clears its owner's flag.
     pub fn note_pat_move(&mut self, origin: Option<&Origin>, path: &[u32]) {
         let (flag, set) = match origin {
-            None => return,
+            // (`bind_var_at` notes the move by its place; `bind_captured` by its capture.)
+            None | Some(Origin::BoxTemp) | Some(Origin::Captured(..)) => return,
             Some(Origin::Local(v, p)) => {
                 let Some(&whole) = self.lflag.get(v) else { return };
                 let l = match self.locals.get(v) {
@@ -116,7 +167,15 @@ impl Fx<'_, '_, '_> {
             Some(Origin::Temp(whole, t, pre)) => match pre {
                 Some(pre) => {
                     let l = self.whole_len(*t, path);
-                    if l > pre.len() { (self.temp_part_flag(*whole, &path[..l]), 1) } else { (*whole, 0) }
+                    // (A temporary box's contents moved: the box is still freed, `box_temp_origin`.)
+                    if l > pre.len() || (l > 0 && path[0] == crate::moves::BOX_STEP) {
+                        if !self.open_temps.contains(whole) {
+                            self.open_temps.push(*whole);
+                        }
+                        (self.temp_part_flag(*whole, &path[..l]), 1)
+                    } else {
+                        (*whole, 0)
+                    }
                 }
                 None => (*whole, 0),
             },

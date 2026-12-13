@@ -48,8 +48,8 @@ impl Fx<'_, '_, '_> {
                 let st = self.adjusted(op)?;
                 let (St::P(_, t) | St::Vl(_, t)) = st;
                 if self.cx.box_inner(t).is_some() {
-                    let (pl, t) = self.into_place(st)?;
-                    return self.box_deref(pl, t);
+                    // `*gbox(x)`: a move out of the temporary box frees it without dropping its contents.
+                    return self.deref_box_state(st);
                 }
                 if let Some(pt) = self.cx.pointee(t) {
                     let (v, t) = self.state_value(st, Some(op))?;
@@ -150,6 +150,11 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let Some((var, projs)) = self.chain_of_named(n) else { return Ok(None) };
+        self.capture_prefix(var, &projs)
+    }
+
+    /// The place `var` with `projs` through the enclosing closure's capture of it or of a prefix of it.
+    pub fn capture_prefix(&mut self, var: u32, projs: &[PK]) -> R<Option<(Pl, u32)>> {
         for k in (0..=projs.len()).rev() {
             let Some((mut pl, mut t)) = self.capture_place(var, &projs[..k])? else { continue };
             for p in &projs[k..] {

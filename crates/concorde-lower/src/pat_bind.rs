@@ -5,6 +5,7 @@ use crate::fx::{Base, Fx, Pl};
 use crate::moves::VAR_STEP;
 use crate::pat::Origin;
 use concorde_check::ast::k;
+use concorde_check::capture_place::PK;
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
@@ -13,6 +14,10 @@ impl Fx<'_, '_, '_> {
     /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
         let _p = crate::prof::span(crate::prof::sp::BIND_PAT);
+        if let Some(Origin::Captured(var, projs)) = &origin {
+            let mut projs = projs.clone();
+            return self.bind_captured(pat, *var, &mut projs, ty);
+        }
         let mut path = match &origin {
             Some(Origin::Local(_, Some(p)) | Origin::Temp(_, _, Some(p))) => p.clone(),
             _ => vec![],
@@ -121,6 +126,127 @@ impl Fx<'_, '_, '_> {
             }
             kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
         }
+    }
+
+    /// Binds the irrefutable `pat` against the place `var` + `projs` of a closure body that captured only parts of it
+    /// (`Origin::Captured`, TYPES.md rule 784): each binding reads its own capture (`capture_prefix`), and a move out
+    /// of a by-value capture is a move of that capture (`note_cap_ent_move`).
+    fn bind_captured(&mut self, pat: u32, var: u32, projs: &mut Vec<PK>, ty: u32) -> R<()> {
+        if self.tb.pderef.contains_key(&pat) {
+            return Err("a deref pattern on a place the closure captured in parts".into());
+        }
+        let n0 = projs.len();
+        let mut ty = ty;
+        for _ in 0..self.tb.padj.get(&pat).copied().unwrap_or(0) {
+            ty = self.cx.pointee(ty).ok_or("pattern peels a non-reference")?;
+            projs.push(PK::Deref);
+        }
+        let r = self.bind_captured_peeled(pat, var, projs, ty);
+        projs.truncate(n0);
+        r
+    }
+
+    fn bind_captured_peeled(&mut self, pat: u32, var: u32, projs: &mut Vec<PK>, ty: u32) -> R<()> {
+        match self.nk(pat) {
+            k::PAT_WILD | k::PAT_REST => Ok(()),
+            k::PAT_PAREN => self.bind_captured(self.kids(pat)[0], var, projs, ty),
+            k::PAT_IDENT => {
+                if self.tb.body.res[pat as usize] != 0 {
+                    return Err("a constant pattern on a place the closure captured in parts".into());
+                }
+                self.bind_captured_var(pat, var, projs, ty)?;
+                match self.kids(pat).first() {
+                    Some(&sub) if self.fl(pat) & k::F_HAS_SUB != 0 => self.bind_captured(sub, var, projs, ty),
+                    _ => Ok(()),
+                }
+            }
+            k::PAT_REF | k::PAT_BOX if self.fl(pat) & k::F_PAT_DEREF == 0 => {
+                let pt = match self.cx.box_inner(ty) {
+                    Some(t) => t,
+                    None => self.cx.pointee(ty).ok_or("`&` pattern")?,
+                };
+                projs.push(PK::Deref);
+                let r = self.bind_captured(self.kids(pat)[0], var, projs, pt);
+                projs.pop();
+                r
+            }
+            k::PAT_TUPLE | k::PAT_TUPLE_STRUCT | k::PAT_STRUCT => {
+                let (vi, subs): (usize, Vec<(u32, usize, bool)>) = match self.nk(pat) {
+                    k::PAT_TUPLE => {
+                        let n = self.field_tys(ty, 0)?.len();
+                        (0, self.positional(&self.kids(pat), n).into_iter().map(|(p, fi)| (p, fi, false)).collect())
+                    }
+                    k::PAT_TUPLE_STRUCT => {
+                        let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
+                        let vi = self.variant_of_def(def);
+                        let n = self.field_tys(ty, vi)?.len();
+                        let pats = self.sub_pats(pat);
+                        (vi, self.positional(&pats, n).into_iter().map(|(p, fi)| (p, fi, false)).collect())
+                    }
+                    _ => {
+                        let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
+                        let vi = self.variant_of_def(def);
+                        let fs = self.struct_fields(pat, def);
+                        let subs = fs
+                            .into_iter()
+                            .map(|(c, fi)| {
+                                if self.fl(c) & k::F_SHORTHAND != 0 {
+                                    (c, fi, true)
+                                } else {
+                                    (self.kids(c)[0], fi, false)
+                                }
+                            })
+                            .collect();
+                        (vi, subs)
+                    }
+                };
+                if self.is_enum(ty) {
+                    return Err("a variant pattern on a place the closure captured in parts".into());
+                }
+                let tys = self.field_tys(ty, vi)?;
+                for (p, fi, short) in subs {
+                    projs.push(PK::Field(fi as u32, vi as u32));
+                    let r = if short {
+                        self.bind_captured_var(p, var, projs, tys[fi])
+                    } else {
+                        self.bind_captured(p, var, projs, tys[fi])
+                    };
+                    projs.pop();
+                    r?;
+                }
+                Ok(())
+            }
+            kd => Err(format!(
+                "pattern {} on a place the closure captured in parts",
+                concorde_check::ast::k::kind_name(kd)
+            )),
+        }
+    }
+
+    /// The binding `node` of the captured place `var` + `projs` (`bind_captured`).
+    fn bind_captured_var(&mut self, node: u32, var: u32, projs: &[PK], ty: u32) -> R<()> {
+        let (pl, _) = self.capture_prefix(var, projs)?.ok_or("a binding of a place the closure did not capture")?;
+        let bm = self.binding_mode(node, ty)?;
+        if bm == 1 || bm == 2 {
+            let rt = self.cx.tcx().mk(if bm == 2 { tk::REF_MUT } else { tk::REF }, ty, 0);
+            let a = self.addr(pl);
+            let v = match pl.meta {
+                Some(m) => self.fat_v(a, m),
+                None => crate::expr::V::Sc(a, TY_PTR),
+            };
+            let tl = self.tl(rt)?;
+            let lp = self.binding_local(node, rt)?;
+            self.store_v(lp, v, &tl);
+            return Ok(());
+        }
+        let tl = self.tl(ty)?;
+        let lp = self.binding_local(node, ty)?;
+        self.copy(lp, pl, tl.size);
+        if self.cx.needs_drop(ty) {
+            self.note_cap_ent_move(var, projs);
+            self.set_local_flag(self.binding_root(node));
+        }
+        Ok(())
     }
 
     /// Each name of the or-pattern `pat` binds one local in every alternative: links the later alternatives' bindings
@@ -267,6 +393,9 @@ impl Fx<'_, '_, '_> {
                         let tl = self.tl(sub)?;
                         let lp = self.binding_local(p, sub)?;
                         self.copy(lp, start, tl.size);
+                        if matches!(origin, Some(Origin::BoxTemp)) {
+                            self.note_temp_move(start, tl.size);
+                        }
                         for j in i as u64..i as u64 + m {
                             path.push(j as u32);
                             self.note_pat_move(origin, path);
@@ -394,6 +523,9 @@ impl Fx<'_, '_, '_> {
         let lp = self.binding_local(node, ty)?;
         self.copy(lp, pl, tl.size);
         if self.cx.needs_drop(ty) {
+            if matches!(origin, Some(Origin::BoxTemp)) {
+                self.note_temp_move(pl, tl.size);
+            }
             self.note_pat_move(origin, path);
             self.set_local_flag(self.binding_root(node));
         }

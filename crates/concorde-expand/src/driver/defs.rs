@@ -226,6 +226,9 @@ impl Expander {
             if self.opts.strip_inert_attrs {
                 flags |= crate::compile::CF_STRIP_INERT;
             }
+            if self.crates[self.crate_of(d.node) as usize].edition < 2021 {
+                flags |= crate::compile::CF_PAT_PARAM;
+            }
             compile_macro(&env, &mut prog, d.rules.clone(), flags)?;
         }
         Ok(prog)

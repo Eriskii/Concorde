@@ -49,6 +49,8 @@ pub(crate) struct Cx<'a> {
     pub classes: Vec<u32>,
     /// Leave inert attributes (`doc`, `stable`, ..) out of item-level transcriber text.
     pub strip_inert: bool,
+    /// `pat` is `pat_param` (`CF_PAT_PARAM`).
+    pub pat_param: bool,
 }
 
 impl Cx<'_> {
@@ -73,7 +75,7 @@ impl Cx<'_> {
         if t.kind[tok] == kind::IDENT {
             let name = self.env.syms.text(self.env.src, t.aux[tok]);
             if let Some(p) = FRAG_NAMES.iter().position(|n| n.as_bytes() == name) {
-                return Ok(p as u32);
+                return Ok(if p as u32 == FK_PAT && self.pat_param { FK_PAT_PARAM } else { p as u32 });
             }
         }
         err(tok, "invalid fragment specifier")
@@ -105,6 +107,9 @@ impl Cx<'_> {
 /// change nothing about the program, and make 35% of the tokens of the std expansions. The output then differs from
 /// rustc's by exactly those attributes.
 pub const CF_STRIP_INERT: u32 = 1 << 16;
+/// A definition of an edition-2015 or 2018 crate: its `$x:pat` is `pat_param` (no top-level `|`; httparse's
+/// `$pat:pat |? $ret:expr`).
+pub const CF_PAT_PARAM: u32 = 1 << 17;
 
 /// Where the rules of a definition are.
 #[derive(Clone)]
@@ -134,8 +139,9 @@ type Rule = (Tag, (usize, usize), Option<(usize, usize)>, (usize, usize));
 /// rules' matchers match as two groups, whatever delimiters the rule wrote.
 pub fn compile_macro(env: &Env, prog: &mut Program, rules: Rules, kind_flags: u32) -> R<u32> {
     let strip_inert = kind_flags & CF_STRIP_INERT != 0;
-    let kind_flags = kind_flags & !CF_STRIP_INERT;
-    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert };
+    let pat_param = kind_flags & CF_PAT_PARAM != 0;
+    let kind_flags = kind_flags & !(CF_STRIP_INERT | CF_PAT_PARAM);
+    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert, pat_param };
     let mut spans: Vec<Rule> = vec![];
     match rules {
         Rules::Single { args, body } => spans.push((Tag::Bang, args, None, body)),

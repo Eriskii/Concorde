@@ -50,15 +50,26 @@ struct Head<'a> {
 impl Head<'_> {
     /// `impl<..> Trait for Name<..> where ..` with `Trait` bound on every type parameter.
     fn header(&self, trait_path: &str, bound: &str) -> String {
+        self.header_with(trait_path, Some(bound))
+    }
+
+    /// `header`, with `bound: None` adding no bound at all (rustc's `skip_path_as_bound`: `derive(Default)` of an enum
+    /// with a `#[default]` variant bounds neither the type parameters nor the field types that mention them).
+    fn header_with(&self, trait_path: &str, bound: Option<&str>) -> String {
         let i = self.info;
         // `derive_const` bounds are `[const] Trait`.
-        let bound = &if self.is_const { format!("[const] {bound}") } else { bound.to_string() };
+        let bound = &match bound {
+            Some(b) if self.is_const => format!("[const] {b}"),
+            Some(b) => b.to_string(),
+            None => String::new(),
+        };
+        let skip = bound.is_empty();
         let params: Vec<String> = i
             .params
             .iter()
             .map(|p| {
                 let name = p.split([':', ' ']).next().unwrap_or("");
-                if i.type_params.iter().any(|t| t == name) {
+                if !skip && i.type_params.iter().any(|t| t == name) {
                     // rustc puts the derive bound first: `T: Debug + 'a`.
                     match p.split_once(':') {
                         Some((n, rest)) => format!("{n}: {bound} +{rest}"),
@@ -72,7 +83,9 @@ impl Head<'_> {
         let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
         let a = if i.args.is_empty() { String::new() } else { format!("<{}>", i.args.join(", ")) };
         let mut preds = i.where_preds.clone();
-        preds.extend(i.projections.iter().map(|p| format!("{p}: {bound}")));
+        if !skip {
+            preds.extend(i.projections.iter().map(|p| format!("{p}: {bound}")));
+        }
         format!(
             "#[automatically_derived] {}impl{g} {trait_path} for {}{a} {}",
             if self.is_const { "const " } else { "" },
@@ -353,9 +366,10 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
             let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));
+            let bound = format!("{C}::default::Default");
             format!(
                 "{} {{ #[inline] fn default() -> {n}{} {} }}",
-                h.header(&format!("{C}::default::Default"), &format!("{C}::default::Default")),
+                h.header_with(&format!("{C}::default::Default"), (!e).then_some(&bound[..])),
                 generic_args(i),
                 bd.fmt(body)
             )

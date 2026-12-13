@@ -1485,6 +1485,9 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     the expected element types, as for `return` and annotated `let`s (rustc's `check_argument_types` and
     `check_expr_struct_fields` check them against the formal type): `call((Box::new(|_| ()),))` against
     `(Box<dyn Fn(i32)>,)` unsizes the box instead of making `Box::new` take the object type.
+323. **`derive(Default)` of an enum bounds no type parameter** (`concorde-expand` `derive/impls.rs`, `header_with`):
+    rustc's `skip_path_as_bound` for an enum with a `#[default]` variant: neither `T: Default` nor the field types
+    that mention a parameter, so `MyOption::<NotDefault>::default()` holds. Structs keep the bounds.
 
 ## T5: const eval
 

@@ -118,6 +118,8 @@ pub struct Stats {
     pub reach_funcs: usize,
     pub reach_statics: usize,
     pub all_statics: usize,
+    /// Of the statics `main` reaches, those whose value is data (`Cx::static_value`): no initializer runs for them.
+    pub data_statics: usize,
     /// Function ids of the roots (`Opts::roots`, in order), and how many of them were stubbed.
     pub root_fids: Vec<u32>,
     pub roots_stubbed: usize,
@@ -467,6 +469,7 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
+        static_vals: std::env::var_os("CONCORDE_STATIC_DATA").is_none_or(|v| v != "0").then(FxMap::default),
     };
     let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
     cx.reveal_field_opaques()?;
@@ -571,6 +574,10 @@ pub fn lower_all<'a>(
             let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
             let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
             for def in order {
+                if cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&def)) {
+                    st.data_statics += 1;
+                    continue;
+                }
                 let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
                 inits.push((FuncId(fid_of[&def]), off, t));
             }

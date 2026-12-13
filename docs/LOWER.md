@@ -30,8 +30,9 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `std::rt::lang_start`, the lang items codegen needs and the allocator shims (below). Lowering an instance emits
    calls as (callee def, concrete generic args); each goes through the solver's `resolve_instance` (impl method,
    provided default, virtual call or shim), then into a dedup table keyed by (def, interned args), which assigns a
-   function id. Statics referenced along the way get their initializers lowered too; exactly these statics (the ones
-   `main` reaches) are initialized before `main`, in the order they were first referenced. Serially
+   function id. Statics referenced along the way get their initializers lowered too. A static's value is data,
+   evaluated at compile time ("lower4" below); of the statics `main` reaches, those whose evaluation fails are
+   initialized before `main`, in the order they were first referenced. Serially
    (`CONCORDE_LOWER_SHARDS=1`) this is phase A, a worklist walk from the entry, before phase B lowers every other root
    and the instances they need.
 2. **Everything, once, without rounds** (`concorde-lower/src/shards.rs`, `shards/claim.rs`, `Opts::shards` = 16 in
@@ -278,8 +279,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     before the `else` block. Let chains drop what earlier `let`s bound when a later condition fails, and (2024; `while
     let` in every edition) each `let`'s bindings and scrutinee temporaries together, last `let` first.
   - *`super let`* (std's `pin!`): the binding lives to the end of the extending `let`'s scope, or as a temporary of the
-    statement around the block (`super_pending`): `let p = pin!(x)` dropped `x` at once. Its initializer's extended
-    temporaries go with it.
+    statement around the block: `let p = pin!(x)` dropped `x` at once. Its initializer's extended temporaries go with
+    it ("lower4" below for the non-extended case).
   - *Closures*: a by-value capture of a part of a local moves that part (2021); a `FnOnce` body moving out of such a
     capture clears it (`cap_ents`; it was dropped twice).
   - *Pattern parameters* own their argument (`fn f((a, _): (D, D))` and `ref x: D` leaked).
@@ -294,7 +295,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     or-pattern runs once per matching alternative in rustc, once here) are drop logic. Of the 74 cases of `drop/`,
     `let-else/` and the 2229 closure tests that passed in that sweep, 73 still do: `issue-90752-raw-ptr-shenanigans`
     writes `Some(..)` through a raw pointer after a `match` saw `None`; rustc's static drop elaboration takes the
-    `Some` fields as uninitialized and never drops the part a later pattern leaves, the flags here drop it.
+    `Some` fields as uninitialized and never drops the part a later pattern leaves, the flags here drop it (they do too
+    since "lower4").
   - Cost (std hello, under load 12-19): 2,473,864 -> 2,481,330 ops (+0.3%), 24,723,176 -> 24,789,224 bytes; lower
     stage medians of 5 interleaved 80.1 -> 85.3 ms (noisy).
 - **Not done**: closure captures and `IntoIterator` method dispatch ignore the edition in the checker (2015/2018
@@ -889,7 +891,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
   `macho_fixups::plan_data`, `strip.rs`): the template gets relocations, rebased by dyld like the data image's, and
   each thread copies it (`#[thread_local] static A: &u8 = &42`).
 - **Not done**: `super let` tail temporaries (`drop/super-let-tail-expr-drop-order`), the let-chain drop
-  comparisons, `issue-90752` and `drop-trait-enum` (timeout); `let-else-drop-order` is a specialization miss in the
+  comparisons, `issue-90752` and `drop-trait-enum` (timeout; all four done or passing by "lower4"); `let-else-drop-order` is a specialization miss in the
   solver (`ZipImpl::get_unchecked` resolves to its default body); `ptr_fragments` is a checker inference of
   `&mut x as *mut _ as *mut _` (the casts' variables unified); `mir_raw_fat_ptr` needs promoted constants of runtime
   functions evaluated at compile time and shared by content (`&0u8` twice is one address in rustc); const parameters
@@ -1014,6 +1016,92 @@ cause, and whether one crate fails the same way:
 | 1 | tail expression drop order of a 2021 macro's output in a 2024 crate (`tail-expr-drop-order`) | per-span editions |
 | 2 | backtraces with line tables or through a dylib | yes |
 | 10 | single-crate gaps: closure capture precision, async drop, coroutine resume (SIGBUS), default type parameters in an expression path, `X: const Tr` bounds (parse), `TypeId` of late-bound regions, a trait alias's methods, a projection that depends on a downstream impl for a `dyn` type (`coherence/pr-review-132289-2`), an async fn's size, a macro 2.0 method | yes |
+
+### Promoted constants, statics as data ("lower4", 2026-12-12)
+
+Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
+
+- **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
+  `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
+  array of `&CONST[i]`) is an anonymous const of the body (`ANON_CONST` with `PROMOTED_BIT` on its node: its value
+  after the operand's adjustments), evaluated like a const block and placed as a `CONTENT` item (`Cx::install`), which
+  the merge keeps once per content: `&0u8` twice is one address, as in rustc (`mir_raw_fat_ptr`), and taking the
+  reference stores nothing. A value placed earlier in the module logs its functions and statics again at each use
+  (`log_targets`: what `main` reaches). Nothing whose base needs drop is promoted (`&BAR.0` of a `const BAR: A` with a
+  destructor makes a temporary `A`, dropped at the end of the statement: `dropck/issue-34053`). Not in const and static
+  initializers (their promoteds are stored where they are
+  made, as before), not for zero-sized values (their alignment), and where the evaluation fails (the value is computed
+  and stored where it stands, as before). Std hello: about 200 promoteds, lowering time unchanged within noise, 887 ops
+  fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares
+  functions and statics, which a walk that stops cannot take back); a walk that stops forgets what it placed
+  (`forget_installed`).
+- **`super let` in a block no `let` extends** (`stmt.rs` `let_stmt_in`, `stmt`; rustc 1.99's #145784): its initializer
+  is neither an extending expression nor a temporary scope, so its temporaries, then its binding, are held by the
+  statement (`hold_temps`: `stmt` does not drop what the statement made, at the depth of the statement around the
+  block) and dropped with the temporaries of the statement around the block, newest first; a terminating block (a
+  branch, a loop body, an arm) drops them at its end. `pin!({ &D(1) as *const _ })` as an argument drops `D(1)` at the
+  end of the block's tail in 2024 (it was extended to the statement), nested non-extended `super let`s keep their 2021
+  tail temporaries to the outer statement, and a `super let` in an `if` branch or a loop body is dropped there (it
+  leaked). In a block a `let` extends, a `super let` (any pattern) extends into that `let`'s scope (`extend_ent`),
+  also when the `let`'s pattern is not a plain name (`let _ = pin!(..)` dropped at once). The `super_pending` hand-over
+  is gone.
+- **Enum variants a `match` forgot** (`moves.rs` `forget_variants`, `reinit_variants`): rustc's drop elaboration takes
+  the other variants' move paths as uninitialized along a switch's edge to one variant, and a mutable borrow or raw
+  address of a place as initializing everything under it. Here a variant that a moved part's path goes through gets a
+  flag of its own (`declare_parts`); entering a `match` arm, `if let` or `let else` whose pattern names a variant sets
+  the other variants' flags, a `&mut`, `&raw` or `&mut` autoref of the place clears them, a whole assignment clears all,
+  and a drop of the local skips a variant whose flag is set: `Some(..)` written through a raw pointer after `match foo {
+  None => .. }` leaks the part a later pattern leaves, as in rustc (`issue-90752-raw-ptr-shenanigans`).
+- **An `if let` guard's let chain** (`stmt.rs` `guard`) keeps its bindings and scrutinee temporaries in creation order
+  (each `let` a scope of its own, as an `if let` chain's in 2024); its temporaries went before all of its bindings
+  (`drop-order-comparisons-let-chains`).
+- **A method that takes `self` by value, called on a `dyn` value** (`unsized_fn_params`; `closure.rs`
+  `lower_vtable_shim`, instance kind `VSHIM`, `dynobj.rs`, `call.rs` `dyn_receiver`): the receiver `*boxed` is its
+  place (an unsized value keeps its place and metadata, `load_v`), the call passes the data pointer as any virtual call
+  does, and the vtable slot is rustc's `VTableShim`, which moves the value out and calls the method (mangled
+  `..::{shim:vtable#0}`), the caller's location last when the trait declaration tracks
+  (`unsized-locals/track-caller-vtable-shim`). A closure's slot keeps its body (it takes its environment by pointer).
+- **Const parameters of types other than words** (`adt_const_params`, `unsized_const_params`; `ceval.rs`
+  `eval_consts`, `kept_const`, `place_expr.rs` `const_param_value`): `eval_consts` makes a const a `ck::VALUE` only when
+  its type is an integer, `bool`, `char` or float; any other (`&'static str`, `&'static [u8]`, a struct, a SIMD index
+  vector) stays the unevaluated const in the instance's arguments, an anonymous one with the arguments it is evaluated
+  with (`[UNEVAL, owner, args or UNSET, ANON | node << 2]`), and is evaluated where the parameter is used (a byte string
+  for a slice gets its length as metadata: the checker leaves `b"AAAA"`'s type `&[u8; 4]`). Two arguments written apart
+  are two instances even when their values are equal (rustc's valtrees make them one). A generic argument's anonymous
+  const is its value after its adjustments (`lower_anon_const`: `ety`; a const block's stays before them). A program's
+  own `#[rustc_intrinsic] simd_shuffle_const_generic::<T, U, I>` is `simd_shuffle` with the indices of `I`
+  (`call.rs` `shuffle_const_generic`). `slice-const-param` still fails one line: the checker types `{ &[0x41, 0x41,
+  0x41, 0x41] }` as `&[i32; 4]` without the parameter's expected `&'static [u8]`.
+- **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
+  the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
+  room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the
+  same way), immutable memory (vtables, `Location`s, consts' values) placed once per content. Memory the evaluation made
+  (`CTarget::Own`: the referent of a `&rvalue` of the initializer, a const heap allocation) follows the value in the
+  static's own item, so two statics never share it (`static mut A: &mut [i32] = &mut [1, 2]` and `B`'s); the merge
+  keeps one copy of the item per def and writes its relocations to other new items once every item is placed
+  (`merge_data::layout`, `pending`). Such a static's initializer is lowered (a root) but not run: the replay still walks
+  its references (what the value points at), and `inits` leaves it out when every shard that gave it room has its value
+  there (`done.rs`; evaluation is deterministic, so they all do). An evaluation that fails (statics that read each other
+  while being evaluated: `static A: Node = Node { next: &B }` with `B` pointing back; extern statics) leaves the room
+  zero and the initializer running before `main`, as before; so does a value that points at a thread-local.
+  `CONCORDE_STATIC_DATA=0` turns it off. Std hello: all 33 statics `main` reaches are data, none is initialized before
+  `main` (it was 31 initializers).
+- **Const evaluation keeps an explicit stack** (`ceval.rs` `eval_key`, `const_deps`, `Scratch::need`): the outermost
+  evaluation first evaluates the consts and statics an initializer names by path that are not known yet (from its
+  stack, deepest first), so a chain `C_n = C_{n-1} + 1` is evaluated from its end with no nesting; a const needed
+  `NEST` (8) levels deep anyway (through a const fn, a generic argument) stops the evaluations under way (not a failure:
+  `NEEDED`), is evaluated by the outermost, and they run again. Before, nesting went 32 levels deep natively (each level
+  a scratch module and an 8 MiB interpreter stack), then fell back to calling the initializers, whose values were not
+  kept: 3,000 consts named last link first took 1.7 s of lowering (26 s of system time, the shards' scratch modules
+  contending), now 0.4 s; `consts/chained-constants-stackoverflow` (350 links) 69 -> 72 ms, std hello unchanged within
+  noise.
+- **What the evaluator gives back is cleaner** (`interp.rs`, `ceval.rs` `value_mask`): a frame starts zeroed, and the
+  top-level value's padding is zeroed by its type, which also says where pointers may be (references, raw and fn
+  pointers, unions and types without a layout here); every other word is an integer whatever it holds. Before, a
+  padding word with a stale stack address (`Mutex<Vec<u32>>`: the poison flag and seven bytes left by an earlier call)
+  failed the evaluation, and one with a stale data address would have become a relocation over the flag. Pointer words
+  of a value are zero in its bytes (their relocations say what they hold), so equal values from different evaluations
+  are equal bytes and are placed once.
 
 ## Intrinsics, shims and runtime pieces
 

@@ -184,19 +184,23 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I8, flag, one);
         let e = self.new_ent(pl, ty, flag);
         self.reg_temp_flag = flag;
-        if self.extending && self.ext_super {
-            self.super_pending.push(e);
-        } else if self.extending {
-            let si = self.extend_to.min(self.scopes.len() - 1);
-            match self.ext_at {
-                Some((s, ref mut at)) if s == si => {
-                    self.scopes[si].insert(*at, e);
-                    *at += 1;
-                }
-                _ => self.scopes[si].push(e),
-            }
+        if self.extending {
+            self.extend_ent(e);
         } else {
             self.temps.push(e);
+        }
+    }
+
+    /// Puts `e` where the `let` initializer being lowered extends what it makes: the end of the `let`'s scope
+    /// (`extend_to`), before its bindings (`ext_at`).
+    pub fn extend_ent(&mut self, e: DropEnt) {
+        let si = self.extend_to.min(self.scopes.len() - 1);
+        match self.ext_at {
+            Some((s, ref mut at)) if s == si => {
+                self.scopes[si].insert(*at, e);
+                *at += 1;
+            }
+            _ => self.scopes[si].push(e),
         }
     }
 

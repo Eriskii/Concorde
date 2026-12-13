@@ -27,8 +27,12 @@ pub struct Cx<'a> {
     pub strs: HashMap<Vec<u8>, u32>,
     pub vtables: FxMap<(u32, u32), u32>,
     pub statics: FxMap<u32, u32>,
-    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
+    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`, but for those
+    /// whose value is data.
     pub static_list: Vec<(u32, u32, u32)>,
+    /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
+    /// module, whose statics get their values from the const evaluator (`ceval.rs`), and with `CONCORDE_STATIC_DATA=0`.
+    pub static_vals: Option<FxMap<u32, ()>>,
     pub user_krate: u32,
     /// The library crates compiled with it (`Env::libs`).
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,

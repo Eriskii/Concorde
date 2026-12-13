@@ -18,7 +18,7 @@ use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::{Caps, ModuleBuf, Op};
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{CONST_TAG, ck, tf, ty};
+use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, ty};
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
@@ -34,6 +34,9 @@ pub const ANON: u32 = 2;
 pub const SIG_ANON: u32 = 3;
 /// `args[0]` of an `ANON_CONST` instance with this bit names a signature const (a header node), else a body node.
 pub const SIG_BIT: u32 = 1 << 31;
+/// `args[0]` of an `ANON_CONST` instance with this bit names the operand of a promoted `&` in a body (rustc's promoted
+/// constant): its value after its adjustments (`Fx::promoted_const`).
+pub const PROMOTED_BIT: u32 = 1 << 30;
 
 /// What const evaluation keeps in a `Cx` from one evaluation to the next. A new scratch module (Metal buffers) and
 /// interpreter stack (8 MiB) per evaluation cost more than most evaluations: the kernel's VM work behind allocating
@@ -53,7 +56,14 @@ pub struct Scratch {
     failed: HashMap<(u32, u32, Vec<u32>), String>,
     /// Values placed in the current module (`install`), by the address of their `Rc`: their data offsets.
     installed: FxMap<usize, (Rc<CVal>, u32)>,
+    /// A const an evaluation `NEST` levels deep needed (with its type): the evaluations under way stop, and the
+    /// outermost evaluates it first (`eval_key`).
+    need: Option<(Key, u32)>,
 }
+
+/// How many const evaluations nest natively (lowering one evaluation's code needs another's value; each level holds a
+/// scratch module and an interpreter stack). A deeper one is evaluated from the outermost's explicit stack instead.
+const NEST: usize = 8;
 
 impl Scratch {
     /// Whether it holds no scratch module or stack.
@@ -90,8 +100,28 @@ pub enum CTarget {
     Ro(Rc<Vec<u8>>),
     /// A static's room (its def).
     Static(u32),
-    /// Memory of its own: a promoted constant, a const heap allocation, a vtable or `Location`.
+    /// Memory of its own that is immutable data wherever the value is placed: a vtable, a `Location`, a const's value.
     Mem(Rc<CVal>),
+    /// Memory the evaluation made: the referent of a `&rvalue` of the initializer (a promoted constant of a const, the
+    /// `&mut [..]` or `&AtomicU8::new(0)` of a static), a const heap allocation. Shared by content in a const's value
+    /// (immutable), but each static's own (`Cx::static_value`).
+    Own(Rc<CVal>),
+}
+
+/// What an evaluation that stopped for a const evaluated first returns (`Scratch::need`).
+const NEEDED: &str = "const eval: stopped for a const evaluated first";
+
+impl CTarget {
+    /// The same target (its memory shared).
+    fn share(&self) -> CTarget {
+        match self {
+            CTarget::Func(k) => CTarget::Func(k.clone()),
+            CTarget::Ro(b) => CTarget::Ro(b.clone()),
+            CTarget::Static(d) => CTarget::Static(*d),
+            CTarget::Mem(c) => CTarget::Mem(c.clone()),
+            CTarget::Own(c) => CTarget::Own(c.clone()),
+        }
+    }
 }
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
@@ -123,6 +153,7 @@ struct ModState {
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
     installed: FxMap<usize, (Rc<CVal>, u32)>,
+    static_vals: Option<FxMap<u32, ()>>,
 }
 
 impl Cx<'_> {
@@ -137,6 +168,7 @@ impl Cx<'_> {
         std::mem::swap(&mut self.locs, &mut st.locs);
         std::mem::swap(&mut self.ext_funcs, &mut st.ext_funcs);
         std::mem::swap(&mut self.items, &mut st.items);
+        std::mem::swap(&mut self.static_vals, &mut st.static_vals);
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
@@ -160,6 +192,26 @@ impl Cx<'_> {
             return Ok(Rc::new(CVal { bytes: n.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }));
         }
         let mut a = vec![node];
+        if !args.is_empty() {
+            let generic = match self.ceval.generic.get(&(owner, node)) {
+                Some(&g) => g,
+                None => {
+                    let g = self.anon_is_generic(owner, node);
+                    self.ceval.generic.insert((owner, node), g);
+                    g
+                }
+            };
+            if generic {
+                a.extend_from_slice(args);
+            }
+        }
+        self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+    }
+
+    /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after its adjustments), with the
+    /// owner's `args` (dropped when it does not use them): rustc's promoted constant, evaluated at compile time.
+    pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        let mut a = vec![PROMOTED_BIT | node];
         if !args.is_empty() {
             let generic = match self.ceval.generic.get(&(owner, node)) {
                 Some(&g) => g,
@@ -289,7 +341,85 @@ impl Cx<'_> {
         r.unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
 
+    /// The value of const instance `key` of type `t`. The outermost evaluation keeps an explicit stack: when a nested
+    /// one needs a const `NEST` levels deep (`ceval.need`), the evaluations under way stop (they are not failures), that
+    /// const is evaluated, then they are run again. A chain of consts of any length (`consts/chained-constants-
+    /// stackoverflow`, `C_n = C_{n-1} + 1`) takes `NEST` native levels at most, and each const is evaluated about twice;
+    /// before, a nest past 32 levels fell back to calling the initializers, whose values were not kept (quadratic).
     pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
+        if !self.const_active.is_empty() {
+            return self.eval_level(key, t);
+        }
+        let mut stack = vec![(key, t)];
+        let mut scanned: std::collections::HashSet<Key> = Default::default();
+        loop {
+            let (k, t) = stack.last().cloned().ok_or("const eval: empty stack")?;
+            // The consts and statics its initializer names go first (a chain is then evaluated from its end, each
+            // const finding the next one's value made: no nesting, nothing stopped).
+            if scanned.insert(k.clone()) {
+                let deps: Vec<(Key, u32)> =
+                    self.const_deps(&k).into_iter().filter(|d| !stack.iter().any(|s| s.0 == d.0)).collect();
+                if !deps.is_empty() && stack.len() < 1 << 20 {
+                    stack.extend(deps);
+                    continue;
+                }
+            }
+            let r = self.eval_level(k.clone(), t);
+            match self.ceval.need.take() {
+                Some(n) if !stack.iter().any(|(s, _)| *s == n.0) && stack.len() < 1 << 20 => stack.push(n),
+                need => {
+                    // (A need already on the stack is a cycle through it: this evaluation fails.)
+                    if need.is_some() {
+                        let e = format!("const evaluation cycle at {}", self.path(k.def));
+                        self.ceval.failed.insert((k.kind as u32, k.def, k.args.clone()), e);
+                    }
+                    stack.pop();
+                    if stack.is_empty() {
+                        return r;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The consts and statics (with their types) whose values the initializer of const or static item `k` names by
+    /// path and that are not known yet: those `eval_key` evaluates before it. (Lowering the initializer evaluates every
+    /// const it names, run or not, so this evaluates nothing more.)
+    fn const_deps(&mut self, k: &Key) -> Vec<(Key, u32)> {
+        if k.kind != crate::inst::kind::ITEM
+            || !k.args.is_empty()
+            || !matches!(self.w.kind(k.def), dk::CONST | dk::STATIC)
+        {
+            return vec![];
+        }
+        let Ok(tb) = self.body_of(k.def) else { return vec![] };
+        let b = &tb.body;
+        let mut out: Vec<(Key, u32)> = vec![];
+        for n in 0..b.kind.len() {
+            if b.kind[n] != k::E_PATH {
+                continue;
+            }
+            let d = match tb.callee.get(&(n as u32)) {
+                Some((d, a)) if a.is_empty() => *d,
+                Some(_) => continue,
+                None if res::class(b.res[n]) == res::DEF => res::payload(b.res[n]),
+                None => continue,
+            };
+            if !matches!(self.w.kind(d), dk::CONST | dk::STATIC) || out.iter().any(|(x, _)| x.def == d) {
+                continue;
+            }
+            let ck = (crate::inst::kind::ITEM as u32, d, vec![]);
+            if self.const_vals.contains_key(&ck) || self.ceval.failed.contains_key(&ck) {
+                continue;
+            }
+            let Ok(t) = self.mono(self.w.ty_of[d as usize], &[]) else { continue };
+            out.push((Key::item(d, vec![]), t));
+        }
+        out
+    }
+
+    /// One evaluation of `key` (`eval_key`), nested in those of `const_active`.
+    fn eval_level(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {
             return Ok(v.clone());
@@ -298,8 +428,15 @@ impl Cx<'_> {
             return Err(e.clone());
         }
         let def = key.def;
-        if self.const_active.contains(&ckey) || self.const_active.len() > 32 {
-            return Err(format!("const evaluation cycle (or nesting too deep) at {}", self.path(def)));
+        if self.ceval.need.is_some() {
+            return Err(NEEDED.into());
+        }
+        if self.const_active.contains(&ckey) {
+            return Err(format!("const evaluation cycle at {}", self.path(def)));
+        }
+        if self.const_active.len() >= NEST {
+            self.ceval.need = Some((key, t));
+            return Err(NEEDED.into());
         }
         let tl = self.tl(t)?;
         let mut m = match self.ceval.modules.pop() {
@@ -326,6 +463,10 @@ impl Cx<'_> {
         self.swap_state(&mut st);
         self.ceval.modules.push(recycle(m));
         let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
+        // (Stopped for a const evaluated first: not a failure.)
+        if self.ceval.need.is_some() {
+            return Err(NEEDED.into());
+        }
         let v = match r {
             Ok(v) => Rc::new(v),
             Err(e) => {
@@ -366,14 +507,15 @@ impl Cx<'_> {
         } else {
             None
         };
-        let r = self.run(m, &mut st, abi, ret, n, tl.align);
+        let r = self.run(m, &mut st, abi, ret, tl);
         self.ceval.stacks.push(st.take_stack());
         r
     }
 
     /// Runs the evaluation in `st` to its end, lowering what it calls; `ret` is the result's place when it returns by
-    /// pointer, `n` its size and `align` its alignment.
-    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, n: usize, align: u32) -> R<CVal> {
+    /// pointer, `tl` its layout.
+    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, tl: &crate::ty::TL) -> R<CVal> {
+        let (n, align) = (tl.size as usize, tl.align);
         let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut statics = 0;
         loop {
@@ -382,6 +524,9 @@ impl Cx<'_> {
                 let (def, off, t) = self.static_list[statics];
                 statics += 1;
                 let v = self.eval_key(Key::item(def, vec![]), t).map_err(|e| format!("reads a static: {e}"))?;
+                if self.ceval.need.is_some() {
+                    return Err(NEEDED.into());
+                }
                 self.install_at(m, off, &v)?;
             }
             st.statics =
@@ -393,9 +538,15 @@ impl Cx<'_> {
                     // Functions of the scratch module are declared in worklist order.
                     let k = self.queue.get(g as usize).cloned().ok_or("const eval: call of an undeclared function")?;
                     Fx::lower_key(self, m, k, concorde_codegen::ir::FuncId(g))?;
+                    if self.ceval.need.is_some() {
+                        return Err(NEEDED.into());
+                    }
                     lowered.insert(g);
                 }
                 Outcome::Done(x0, x1) => {
+                    // Which bytes are padding and where pointers may be, by the type (else by the words' values).
+                    let mut mask = vec![PAD; n];
+                    let mask = self.value_mask(tl.ty, 0, &mut mask, 0).is_ok().then_some(mask);
                     let ready = |g: u32| lowered.contains(&g);
                     let mut it = Interp::new(m, st, &ready);
                     let bytes = match (abi, ret) {
@@ -409,7 +560,7 @@ impl Cx<'_> {
                         }
                     };
                     let mut ex = Extract { items: &self.items, queue: &self.queue, memo: FxMap::default() };
-                    return ex.value(&mut it, bytes, align);
+                    return ex.value(&mut it, bytes, align, mask.as_deref());
                 }
             }
         }
@@ -419,6 +570,8 @@ impl Cx<'_> {
     pub fn install(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>) -> R<u32> {
         let id = Rc::as_ptr(v) as usize;
         if let Some(&(_, o)) = self.ceval.installed.get(&id) {
+            // What placing it referred to, this use refers to as well (what `main` reaches, `refs.rs`).
+            self.log_targets(m, v)?;
             return Ok(o);
         }
         let align = v.align.max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
@@ -429,6 +582,123 @@ impl Cx<'_> {
         self.ceval.installed.insert(id, (v.clone(), off));
         self.relocate(m, off, v)?;
         Ok(off)
+    }
+
+    /// Logs the functions and statics `v` points at, directly or through memory of its own, as `relocate` does when it
+    /// places them (each is known by now: these are cache hits).
+    fn log_targets(&mut self, m: &mut ModuleBuf, v: &CVal) -> R<()> {
+        for (_, t, _) in &v.ptrs {
+            match t {
+                CTarget::Func(k) => {
+                    self.func_id(m, k.clone());
+                }
+                CTarget::Ro(_) => {}
+                CTarget::Static(d) => {
+                    let t = self.static_ty(*d)?;
+                    self.static_data(m, *d, t)?;
+                }
+                CTarget::Mem(c) | CTarget::Own(c) => self.log_targets(m, c)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives static `def` (of type `t`, whose room at data offset `off` is the last data item made) its value as rustc
+    /// has it: its initializer evaluated at compile time, so nothing runs before `main` for it. The memory the
+    /// evaluation made (`CTarget::Own`) follows the value in the static's item, a copy of its own (`static mut A: &mut
+    /// [u8] = &mut [1]` and `B`'s must not share; nor two statics' `&AtomicU8::new(0)`), placed with the static once by
+    /// the merge; immutable memory (vtables, `Location`s, consts' values) is placed once per content, other statics are
+    /// their rooms. When the evaluation fails, or the value points at a thread-local, the room stays zero and the
+    /// initializer runs before `main` (`static_list`).
+    pub(crate) fn static_value(&mut self, m: &mut ModuleBuf, def: u32, t: u32, off: u32) {
+        let Ok(v) = self.eval_key(Key::item(def, vec![]), t) else { return };
+        let Ok(tl) = self.tl(t) else { return };
+        let item = self.items.len() - 1;
+        let it = self.items[item];
+        if it.off != off || it.kind != crate::merge::ik::STATIC || m.data.len() != (off + it.len) as usize {
+            return;
+        }
+        if v.bytes.len() != tl.size as usize || !self.placeable(&v) {
+            return;
+        }
+        let o = off as usize;
+        m.data[o..o + v.bytes.len()].copy_from_slice(&v.bytes);
+        let mut later = vec![];
+        let mut placed = FxMap::default();
+        if self.place_own(m, off, &v, &mut later, &mut placed).is_err() {
+            return;
+        }
+        self.items[item].len = m.data.len() as u32 - off;
+        for (at, target, add) in later {
+            let r = match target {
+                CTarget::Static(d) => self.static_ty(*d).and_then(|t| self.static_data(m, *d, t)),
+                CTarget::Mem(c) => self.install(m, c),
+                _ => Err("not shared".into()),
+            };
+            let Ok(to) = r.and_then(|o| if o & crate::item::TLV == 0 { Ok(o) } else { Err("a thread-local".into()) })
+            else {
+                return;
+            };
+            m.add_reloc(at, concorde_codegen::ir::RelocTarget::Data(to), add);
+        }
+        if let Some(s) = self.static_vals.as_mut() {
+            s.insert(def, ());
+        }
+    }
+
+    /// Whether `v` can be a static's value: it points at no thread-local (whose address is the thread's; every one has
+    /// its variable by now, `thread_locals`).
+    fn placeable(&self, v: &CVal) -> bool {
+        v.ptrs.iter().all(|(_, t, _)| match t {
+            CTarget::Static(d) => !self.statics.get(d).is_some_and(|&o| o & crate::item::TLV != 0),
+            CTarget::Mem(c) | CTarget::Own(c) => self.placeable(c),
+            _ => true,
+        })
+    }
+
+    /// The pointers of `v` (at data offset `base`) that point at functions, rodata strings and the evaluation's own
+    /// memory, which goes at the end of the data image (once per allocation: `placed`); the others (statics, shared
+    /// memory) are left to `later`, after the static's item is closed.
+    fn place_own<'v>(
+        &mut self,
+        m: &mut ModuleBuf,
+        base: u32,
+        v: &'v CVal,
+        later: &mut Vec<(u32, &'v CTarget, u32)>,
+        placed: &mut FxMap<usize, u32>,
+    ) -> R<()> {
+        use concorde_codegen::ir::RelocTarget;
+        for (at, t, add) in &v.ptrs {
+            let target = match t {
+                CTarget::Func(k) => RelocTarget::Func(self.func_id(m, k.clone())),
+                CTarget::Ro(b) => RelocTarget::Rodata(self.rodata(m, b)),
+                CTarget::Own(c) => {
+                    let id = Rc::as_ptr(c) as usize;
+                    let o = match placed.get(&id) {
+                        Some(&o) => o,
+                        None => {
+                            let align = c.align.max(if c.ptrs.is_empty() { 1 } else { 8 }) as usize;
+                            let o = m.add_data(if c.bytes.is_empty() { &[0] } else { &c.bytes }, align);
+                            placed.insert(id, o);
+                            self.place_own(m, o, c, later, placed)?;
+                            o
+                        }
+                    };
+                    RelocTarget::Data(o)
+                }
+                CTarget::Static(_) | CTarget::Mem(_) => {
+                    later.push((base + at, t, *add));
+                    continue;
+                }
+            };
+            m.add_reloc(base + at, target, *add);
+        }
+        Ok(())
+    }
+
+    /// Forgets the values placed at data offsets from `data` on (a flat walk that stopped took them out again).
+    pub fn forget_installed(&mut self, data: usize) {
+        self.ceval.installed.retain(|_, (_, o)| (*o as usize) < data);
     }
 
     /// Writes `v` over the room at data offset `off` of `m` (a static of a scratch module), with its pointers.
@@ -459,7 +729,7 @@ impl Cx<'_> {
                     }
                     RelocTarget::Data(o)
                 }
-                CTarget::Mem(c) => RelocTarget::Data(self.install(m, c)?),
+                CTarget::Mem(c) | CTarget::Own(c) => RelocTarget::Data(self.install(m, c)?),
             };
             if tdata {
                 m.add_tdata_reloc(off + at, target, *add);
@@ -482,11 +752,30 @@ impl Cx<'_> {
         }
         let r = if t & CONST_TAG != 0 {
             let l = self.list(t & !CONST_TAG);
+            // A const of a type other than an integer, `bool`, `char` or float (`adt_const_params`: `&'static str`,
+            // `&'static [u8]`) stays unevaluated, with the arguments it is evaluated with, and is evaluated where its
+            // parameter is used (`Fx::const_param_value`): its value is not a word.
             let value = if l.len() == 4 && l[0] == ck::UNEVAL && l[3] == CONST_ITEM {
                 let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
-                Some(self.eval_const(l[1], &cargs)?)
+                let ct = self.w.ty_of[l[1] as usize];
+                match self.mono(ct, &cargs) {
+                    Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
+                    _ => Some(self.eval_const(l[1], &cargs)?),
+                }
+            } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON && l[2] != 0 && l[2] != UNSET {
+                // (Kept with its arguments, below.)
+                None
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON {
-                Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
+                match self.anon_arg_ty(l[1], l[3] >> 2, args) {
+                    Some(ct) if !plain_scalar(self.tkind(ct)) => {
+                        let generic = !args.is_empty() && self.anon_is_generic(l[1], l[3] >> 2);
+                        let own = if generic { self.tcx().intern_list(args) } else { UNSET };
+                        let kept = CONST_TAG | self.tcx().intern_list(&[ck::UNEVAL, l[1], own, l[3]]);
+                        self.evald.insert((t, al), kept);
+                        return Ok(kept);
+                    }
+                    _ => Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?),
+                }
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
                 // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
                 // the instance's.
@@ -635,6 +924,162 @@ impl Cx<'_> {
     }
 }
 
+/// Byte classes of a value (`Cx::value_mask`): padding, a byte of a field, the first byte of a word that may be a
+/// pointer.
+const PAD: u8 = 0;
+const DATA: u8 = 1;
+const PTR: u8 = 2;
+
+impl Cx<'_> {
+    /// Classes the bytes of a value of type `t` at `base` of `mask` (`PAD`, `DATA`, `PTR`): references, raw and fn
+    /// pointers are pointers (both words of a fat one), the fields of every variant of an enum are fields (with its
+    /// tag), and the bytes of a union, a coroutine or a type without a layout here may be anything.
+    fn value_mask(&mut self, t: u32, base: usize, mask: &mut [u8], depth: u32) -> R<()> {
+        use concorde_layout::data::{FieldsShape, Variants};
+        use concorde_layout::tycx::{AdtKind, Kind};
+        // (A pattern-typed field, `u32 is 1..`, is a layout engine id past every interned type: its base type's bytes.)
+        let t = self.lc.tcx.unpat(t);
+        let tl = self.tl(t)?;
+        let size = tl.size as usize;
+        let span = mask.get_mut(base..base + size).ok_or("a field outside its value")?;
+        let any = |span: &mut [u8]| {
+            span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+            for i in (0..span.len().saturating_sub(7)).filter(|i| (base + i).is_multiple_of(8)) {
+                span[i] = PTR;
+            }
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        if depth > 64 {
+            any(span);
+            return Ok(());
+        }
+        let fields = |tl: &crate::ty::TL| match &tl.l.fields {
+            FieldsShape::Arbitrary { offsets, .. } => offsets.clone(),
+            _ => vec![],
+        };
+        match self.kind_of(t) {
+            Kind::Bool | Kind::Char | Kind::Int(..) | Kind::Float(_) | Kind::Pat(..) => {
+                span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+            }
+            Kind::FnPtr | Kind::Ref(_) | Kind::RawPtr(_) => {
+                span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+                for i in (0..size).step_by(8).filter(|i| i + 8 <= size) {
+                    span[i] = PTR;
+                }
+            }
+            Kind::Array(e, _) => {
+                let FieldsShape::Array { stride, count } = tl.l.fields else { return Err("array layout".into()) };
+                let stride = stride as usize;
+                if count == 0 || stride == 0 {
+                    return Ok(());
+                }
+                // One element's classes, repeated.
+                let mut one = vec![PAD; stride];
+                self.value_mask(e, 0, &mut one, depth + 1)?;
+                for (i, b) in mask[base..base + size].iter_mut().enumerate() {
+                    *b = (*b).max(one[i % stride]);
+                }
+            }
+            Kind::Tuple(v) | Kind::Closure(v) => {
+                let offs = fields(&tl);
+                for (f, o) in v.into_iter().zip(offs) {
+                    self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                }
+            }
+            Kind::Adt(a) if a.kind != AdtKind::Union => match &tl.l.variants {
+                Variants::Multiple { tag, variants, .. } => {
+                    let toff = *fields(&tl).first().ok_or("an enum without its tag")? as usize;
+                    let tag_bytes = mask.get_mut(base + toff..base + toff + tag.size() as usize).ok_or("tag")?;
+                    tag_bytes.iter_mut().for_each(|b| *b = (*b).max(DATA));
+                    for (vl, fs) in variants.iter().zip(&a.variants) {
+                        for (&f, &o) in fs.iter().zip(&vl.field_offsets) {
+                            self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                        }
+                    }
+                }
+                Variants::Single { index } => {
+                    let offs = fields(&tl);
+                    for (&f, o) in a.variants.get(*index).into_iter().flatten().zip(offs) {
+                        self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                    }
+                }
+                Variants::Empty => {}
+            },
+            _ => any(span),
+        }
+        Ok(())
+    }
+}
+
+/// Whether a const of type kind `k` is a word (`ck::VALUE`) in types: integers, `bool`, `char`, floats.
+fn plain_scalar(k: u32) -> bool {
+    matches!(
+        k,
+        concorde_ty::consts::tk::INT
+            | concorde_ty::consts::tk::UINT
+            | concorde_ty::consts::tk::BOOL
+            | concorde_ty::consts::tk::CHAR
+            | concorde_ty::consts::tk::FLOAT
+    )
+}
+
+impl Cx<'_> {
+    /// The type of the anonymous const at body node `node` of `owner` (a const generic argument), as its parameter
+    /// takes it (after a coercion: `b"AAAA"` for a `&'static [u8]`), with the owner's `args`.
+    fn anon_arg_ty(&mut self, owner: u32, node: u32, args: &[u32]) -> Option<u32> {
+        let tb = self.body_of(owner).ok()?;
+        let t = tb.coerce_to.get(&node).copied().or_else(|| tb.ty.get(node as usize).copied())?;
+        self.mono(t, args).ok()
+    }
+
+    /// The value of the unevaluated const `c` (a list, `CONST_TAG` stripped) that `eval_consts` kept (not a word),
+    /// of type `t`.
+    pub fn kept_const(&mut self, c: u32, t: u32) -> R<Rc<CVal>> {
+        let l = self.list(c);
+        if l.len() != 4 || l[0] != ck::UNEVAL {
+            return Err("a const parameter without a value".into());
+        }
+        let own = if l[2] == 0 || l[2] == UNSET { vec![] } else { self.list(l[2]) };
+        match l[3] & 3 {
+            _ if l[3] == CONST_ITEM => self.eval_const(l[1], &own),
+            ANON => {
+                // A byte string or array literal for a slice (`function_with_bytes::<b"AAAA">()`): the checker leaves
+                // its type `&[u8; 4]`; the value gets the length as its metadata.
+                let node = l[3] >> 2;
+                let raw = self.body_of(l[1]).ok().and_then(|tb| tb.ty.get(node as usize).copied());
+                let raw = match raw {
+                    Some(r) => self.mono(r, &own)?,
+                    None => t,
+                };
+                let (rp, tp) = (self.pointee(raw), self.pointee(t));
+                if let (Some(rp), Some(tp)) = (rp, tp)
+                    && raw != t
+                    && self.tkind(rp) == concorde_ty::consts::tk::ARRAY
+                    && self.tkind(tp) == concorde_ty::consts::tk::SLICE
+                {
+                    let v = self.eval_anon(l[1], node, &own, raw)?;
+                    let li = self.ent(rp)[2];
+                    let len = self.list(li);
+                    let n = if len.len() >= 4 && len[0] == ck::VALUE {
+                        len[2] as u64 | (len[3] as u64) << 32
+                    } else {
+                        return Err("an array without its length".into());
+                    };
+                    let mut bytes = v.bytes.clone();
+                    bytes.extend_from_slice(&n.to_le_bytes());
+                    let ptrs = v.ptrs.iter().map(|(a, t, o)| (*a, t.share(), *o)).collect();
+                    return Ok(Rc::new(CVal { bytes, align: 8, ptrs }));
+                }
+                self.eval_anon(l[1], node, &own, t)
+            }
+            SIG_ANON => self.eval_anon(l[1], SIG_BIT | l[3] >> 2, &own, t),
+            _ => Err("a const parameter without a value".into()),
+        }
+    }
+}
+
 /// Whether `t` has a const (array length or generic argument) that is not a value yet.
 fn unevaluated(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
     if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
@@ -715,12 +1160,22 @@ struct Extract<'a> {
 }
 
 impl Extract<'_> {
-    fn value(&mut self, it: &mut Interp, mut bytes: Vec<u8>, align: u32) -> R<CVal> {
+    /// The value `bytes`; `mask` (`Cx::value_mask`), when its type is known, tells padding (zeroed: it may hold what
+    /// the evaluation left there) and where pointers may be; else every aligned word that holds a fake address is one.
+    fn value(&mut self, it: &mut Interp, mut bytes: Vec<u8>, align: u32, mask: Option<&[u8]>) -> R<CVal> {
         use crate::interp::Word;
         let mut ptrs = vec![];
-        for at in (0..bytes.len() / 8).map(|i| i * 8) {
+        let places: Vec<usize> = match mask {
+            Some(mk) => (0..bytes.len().saturating_sub(7)).filter(|&i| mk[i] == PTR).collect(),
+            None => (0..bytes.len() / 8).map(|i| i * 8).collect(),
+        };
+        for at in places {
             let w = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            let (t, add) = match Word::of(w) {
+            let word = Word::of(w);
+            if at % 8 != 0 && !matches!(word, Word::Int(_)) {
+                return Err("the value has a pointer at an unaligned offset".into());
+            }
+            let (t, add) = match word {
                 Word::Int(_) => continue,
                 Word::Zst(a) => {
                     bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
@@ -738,19 +1193,31 @@ impl Extract<'_> {
                 }
                 Word::Data(o) => {
                     let i = self.item(o, false).ok_or("the value points into data outside every item")?;
-                    if i.kind == crate::merge::ik::STATIC {
-                        (CTarget::Static(i.who), o - i.off)
-                    } else {
-                        let base = crate::interp::data_addr(i.off);
-                        (CTarget::Mem(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
+                    let base = crate::interp::data_addr(i.off);
+                    match i.kind {
+                        crate::merge::ik::STATIC => (CTarget::Static(i.who), o - i.off),
+                        crate::merge::ik::OWNED => {
+                            (CTarget::Own(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
+                        }
+                        _ => (CTarget::Mem(self.mem(it, base, i.len as usize, i.align)?), o - i.off),
                     }
                 }
                 Word::Heap(h, o) => {
                     let (n, a) = it.heap_info(h).ok_or("the value points at a freed or unknown allocation")?;
-                    (CTarget::Mem(self.mem(it, crate::interp::heap_addr(h), n, a)?), o)
+                    (CTarget::Own(self.mem(it, crate::interp::heap_addr(h), n, a)?), o)
                 }
             };
+            // (The word is a relocation's: its bytes are the target's address in the image, whatever they are here.
+            // Zero, so that equal values are equal bytes, whichever evaluation made them.)
+            bytes[at..at + 8].fill(0);
             ptrs.push((at as u32, t, add));
+        }
+        if let Some(mk) = mask {
+            for (b, &k) in bytes.iter_mut().zip(mk) {
+                if k == PAD {
+                    *b = 0;
+                }
+            }
         }
         Ok(CVal { bytes, align, ptrs })
     }
@@ -773,7 +1240,7 @@ impl Extract<'_> {
         }
         self.memo.insert(base, None);
         let bytes = it.bytes(base, n)?;
-        let v = Rc::new(self.value(it, bytes, align)?);
+        let v = Rc::new(self.value(it, bytes, align, None)?);
         self.memo.insert(base, Some(v.clone()));
         Ok(v)
     }

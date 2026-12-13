@@ -26,14 +26,23 @@ impl Fx<'_, '_, '_> {
             }
             kd => return Err(format!("unsupported statement {}", concorde_check::ast::k::kind_name(kd))),
         }
+        if std::mem::take(&mut self.hold_temps) {
+            // A `super let` outside an extended block: what it made belongs to the statement around the block, at that
+            // statement's depth (for exits and unwinding).
+            let depth =
+                self.level_stack.last().copied().flatten().unwrap_or(self.scopes.len().saturating_sub(2) as u32);
+            for e in &mut self.temps[mark..] {
+                e.depth = depth;
+            }
+            return Ok(());
+        }
         self.flush_temps(mark)
     }
 
     fn let_stmt(&mut self, c: u32) -> R<()> {
-        // A `let` inside a `super let`'s initializer extends into its own scope.
-        let es = std::mem::replace(&mut self.ext_super, false);
         let r = self.let_stmt_in(c);
-        self.ext_super = es;
+        // (Set once its initializer is done: a `super let` in it consumed its own.)
+        self.hold_temps = self.fl(c) & k::F_SUPER != 0 && !self.super_ext;
         r
     }
 
@@ -57,19 +66,28 @@ impl Fx<'_, '_, '_> {
         // expressions live to the end of the `let`'s scope, dropped after its bindings.
         let si = self.scopes.len() - 1;
         let saved = (self.extending, self.extend_to, self.ext_at);
-        if fl & k::F_SUPER != 0 && simple {
+        // A `super let` in a block no `let` extends (`pin!(..)` as an argument; rustc 1.99, #145784): its initializer
+        // is not an extending expression, nor a temporary scope: its temporaries and its binding are the statement's
+        // around the block (`stmt` holds them; a terminating block drops them at its end, `block_expr`), the binding
+        // dropped first.
+        let held = fl & k::F_SUPER != 0 && !self.super_ext;
+        if fl & k::F_SUPER != 0 && simple && !held {
             return self.super_let(pat, ty, init);
         }
         if simple {
             let at = self.scopes[si].len();
             let pl = self.declare_local(pat, ty)?;
+            let ent = (held && self.scopes[si].len() > at).then(|| self.scopes[si].remove(at));
             if let Some(e) = init {
-                self.extending = self.extending_expr(e)?;
+                self.extending = !held && self.extending_expr(e)?;
                 (self.extend_to, self.ext_at) = (si, Some((si, at)));
                 let r = self.expr_to(e, pl);
                 (self.extending, self.extend_to, self.ext_at) = saved;
                 r?;
                 self.set_local_flag(pat);
+            }
+            if let Some(e) = ent {
+                self.temps.push(e);
             }
             return Ok(());
         }
@@ -87,8 +105,11 @@ impl Fx<'_, '_, '_> {
         };
         let mark = self.temps.len();
         let ext_mark = self.scopes[si].len();
-        self.extending = self.extending_expr(e)?;
-        (self.extend_to, self.ext_at) = (si, None);
+        self.extending = !held && self.extending_expr(e)?;
+        // (A `super let` in a block a `let` extends extends to that `let`'s scope.)
+        if fl & k::F_SUPER == 0 {
+            (self.extend_to, self.ext_at) = (si, None);
+        }
         // The initializer's value is a temporary of the statement, or of the scope when the pattern binds by `ref`
         // (rustc's `is_binding_pat`); bindings by value move parts out of it.
         let r = self.scrutinee(e, self.is_binding_pat(pat));
@@ -98,6 +119,9 @@ impl Fx<'_, '_, '_> {
             let fail = self.b.new_block();
             let ok = self.b.new_block();
             self.test_pat(pat, pl, t, fail)?;
+            if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+                self.forget_variants(*v, path, pat, t);
+            }
             self.goto(ok);
             self.b.place(fail);
             // The initializer's temporaries, extended ones too, are dropped before the `else` block runs.
@@ -112,34 +136,25 @@ impl Fx<'_, '_, '_> {
         self.bind_pat(pat, pl, t, origin)
     }
 
-    /// `super let x = init;` (std's `pin!`): the binding lives as long as a temporary of the block's value would. In a
-    /// block that a `let` initializer extends, to the end of that `let`'s scope (dropped after its bindings, with its
-    /// initializer's temporaries extended there too); elsewhere to the end of the statement around the block
-    /// (`block_expr` hands it over when the block ends).
+    /// `super let x = init;` (std's `pin!`) in a block that a `let` initializer extends: the binding lives as long as
+    /// a temporary of the block's value would, to the end of that `let`'s scope (dropped after its bindings), and the
+    /// initializer is extending too, its extended temporaries dropped after the binding. (In a block nothing extends,
+    /// `let_stmt_in` holds it for the statement around the block.)
     fn super_let(&mut self, pat: u32, ty: u32, init: Option<u32>) -> R<()> {
         let si = self.scopes.len() - 1;
         let at = self.scopes[si].len();
         let pl = self.declare_local(pat, ty)?;
         let ent = (self.scopes[si].len() > at).then(|| self.scopes[si].remove(at));
-        let outer = self.super_ext && !self.ext_super && self.ext_at.is_some();
-        // The initializer's extended temporaries go where the binding goes, before it (dropped after it).
         if let Some(e) = init {
-            let saved = (self.extending, self.ext_super);
+            let saved = self.extending;
             self.extending = self.extending_expr(e)?;
-            self.ext_super = !outer;
             let r = self.expr_to(e, pl);
-            (self.extending, self.ext_super) = saved;
+            self.extending = saved;
             r?;
             self.set_local_flag(pat);
         }
         if let Some(e) = ent {
-            if outer {
-                let (s, ref mut i) = *self.ext_at.as_mut().unwrap();
-                self.scopes[s].insert(*i, e);
-                *i += 1;
-            } else {
-                self.super_pending.push(e);
-            }
+            self.extend_ent(e);
         }
         Ok(())
     }
@@ -273,6 +288,9 @@ impl Fx<'_, '_, '_> {
                 None => next,
             };
             self.test_pat(pat, pl, sty, fail)?;
+            if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+                self.forget_variants(*v, path, pat, sty);
+            }
             self.push_scope();
             let g0 = self.scopes.last().unwrap().len();
             if guarded {
@@ -378,8 +396,12 @@ impl Fx<'_, '_, '_> {
         self.goto(next);
         self.b.place(ok);
         if self.has_let(g) {
+            // Each `let` of a chain is a scope of its own: its bindings, then its scrutinee's temporaries, the last
+            // `let`'s first (creation order, newest first), as in an `if let` chain.
             let s = self.scopes.last_mut().unwrap();
-            s.splice(g0..g0, ents);
+            let mut kept: Vec<_> = s.drain(g0..).chain(ents).collect();
+            kept.sort_by_key(|e| e.seq);
+            s.extend(kept);
             Ok(())
         } else {
             self.drop_ents(&ents)

@@ -279,6 +279,7 @@ fn undo_images(cx: &mut Cx<'_>, m: &mut ModuleBuf, (data, relocs, rodata): (usiz
         m.data.truncate(data);
         m.relocs.truncate(relocs);
         cx.locs.retain(|_, o| (*o as usize) < data);
+        cx.forget_installed(data);
     }
     if m.rodata.len() != rodata {
         m.rodata.truncate(rodata);

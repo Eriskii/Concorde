@@ -106,6 +106,8 @@ pub struct Prof {
     pub goals: std::collections::HashMap<(usize, u32), u64>,
     /// Steps, queue depth and rounds per root goal, as the solver recorded them (`Stats::log`).
     pub roots: Vec<[u32; 4]>,
+    /// Body nodes of the chunks checked (the denominator of `per_node`).
+    pub nodes: u64,
 }
 
 #[derive(Default)]
@@ -190,6 +192,13 @@ pub fn chunk() {
     }
 }
 
+/// Records `n` body nodes checked (`Prof::per_node`'s denominator).
+pub fn nodes(n: usize) {
+    if enabled() {
+        LOCAL.with(|l| l.borrow_mut().p.nodes += n as u64);
+    }
+}
+
 /// Moves this thread's counters into the global total.
 pub fn flush() {
     if !enabled() {
@@ -211,6 +220,7 @@ pub fn flush() {
         t.live_items[ph] += p.live_items[ph];
     }
     t.chunks += p.chunks;
+    t.nodes += p.nodes;
     for (k, v) in p.goals {
         *t.goals.entry(k).or_insert(0) += v;
     }
@@ -274,6 +284,48 @@ impl Prof {
         out
     }
 
+    /// The cost per body node of each span (exclusive time over the nodes checked) with the calls behind it: what one
+    /// node costs, and how often each kind of work happens per node.
+    pub fn per_node(&self) -> String {
+        let t = &self.t;
+        let n = self.nodes.max(1) as f64;
+        let total: u64 = t.excl_ns.iter().sum();
+        let mut out = format!(
+            "per node: {:.0} ns over {} nodes in {} chunks ({:.1} ms summed); interning per node: {:.2} types ({:.2} new), \
+             {:.2} lists ({:.2} new)\n",
+            total as f64 / n,
+            self.nodes,
+            self.chunks,
+            total as f64 / 1e6,
+            t.mk[0] as f64 / n,
+            t.mk[1] as f64 / n,
+            t.lists[0] as f64 / n,
+            t.lists[1] as f64 / n
+        );
+        let mut idx: Vec<usize> = (0..tspan::MAX).filter(|&i| t.calls[i] > 0).collect();
+        idx.sort_by_key(|&i| std::cmp::Reverse(t.excl_ns[i]));
+        out += &format!(
+            "  {:<26} {:>9} {:>6} {:>10} {:>10} {:>8}\n",
+            "span", "ns/node", "%", "calls", "per node", "ns/call"
+        );
+        for i in idx {
+            out += &format!(
+                "  {:<26} {:>9.1} {:>5.1}% {:>10} {:>10.3} {:>8.0}\n",
+                name(i),
+                t.excl_ns[i] as f64 / n,
+                100.0 * t.excl_ns[i] as f64 / total.max(1) as f64,
+                t.calls[i],
+                t.calls[i] as f64 / n,
+                t.excl_ns[i] as f64 / t.calls[i].max(1) as f64
+            );
+        }
+        let att: u64 = self.attempts.iter().flatten().sum();
+        out += &format!("  item attempts per node {:.3}, rounds per chunk {:.1}\n", att as f64 / n, {
+            self.rounds.iter().sum::<u64>() as f64 / self.chunks.max(1) as f64
+        });
+        out
+    }
+
     pub fn report(&self) -> String {
         let t = &self.t;
         let total: u64 = t.excl_ns.iter().sum();
@@ -325,6 +377,9 @@ impl Prof {
             "  rounds per phase (summed over chunks) {:?}, live items scanned per phase {:?}\n",
             self.rounds, self.live_items
         );
+        if self.nodes > 0 {
+            out += &self.per_node();
+        }
         out
     }
 }

@@ -8,7 +8,7 @@
 //! the invocation keep their own). `out_off` is the offset in the expansion's output, `exp` its index in the round.
 //! Bit 24 of `w0` (`PF_CONT`) says the next op continues the same source run, so the last token keeps its `JOINT`
 //! flag; every other op ends with the flag cleared (a glued pair is one token in rustc and must not re-glue with
-//! whatever follows).
+//! whatever follows). Bit 25 (`PF_ALONE`, on the last op of a substituted fragment) sets `F_ALONE` on its last token.
 
 mod wrap;
 mod write;
@@ -22,6 +22,7 @@ pub use write::{Cols, write_plan, write_plan_raw};
 pub type PlanOp = [u32; 8];
 pub const CH: u32 = 64;
 pub const PF_CONT: u32 = 1 << 24;
+pub const PF_ALONE: u32 = 1 << 25;
 pub const MAX_FUEL: u32 = 1 << 24;
 /// Flag of `T_VAR` (bits of `w0 >> 8`): the variable is followed by `::`.
 pub const VF_PATH_PREFIX: u32 = 1;
@@ -104,10 +105,14 @@ impl P<'_> {
         self.out.n_tok += len;
         true
     }
-    fn copy(&mut self, opc: u32, mut lo: u32, mut len: u32, ctx: u32) -> bool {
+    fn copy(&mut self, opc: u32, lo: u32, len: u32, ctx: u32) -> bool {
+        self.copy_with(opc, lo, len, ctx, 0)
+    }
+    /// `copy`, with `last` (`PF_ALONE` or 0) on the op that ends the run.
+    fn copy_with(&mut self, opc: u32, mut lo: u32, mut len: u32, ctx: u32, last: u32) -> bool {
         while len > 0 {
             let n = len.min(CH);
-            let cont = if n < len { PF_CONT } else { 0 };
+            let cont = if n < len { PF_CONT } else { last };
             if !self.push(opc | cont, lo, n, 0, ctx, n) {
                 return false;
             }
@@ -230,7 +235,10 @@ fn run(
                     }
                     Wrap::Angle => ok!(p.emit_punct(b'<', at)),
                 }
-                ok!(p.copy(P_COPY_ARG, lo, hi - lo, 0));
+                // rustc's substitution is `Alone` (an `NtIdent`, or the invisible group around a fragment): the
+                // fragment's last token says so, unless invisible parentheses (whose close is `Alone`) wrap it.
+                let alone = if fk != FK_TT && !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
+                ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
                 match w {
                     Wrap::None => {}
                     Wrap::Paren => {

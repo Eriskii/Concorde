@@ -11,7 +11,9 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   marks the parens (and the `<` `>`) the expander inserts around an interpolated `expr`/`ty` (consumers treat them as
   transparent), and `aux == DOLLAR_CRATE` (`0xFFFF_FFF0`) is the identifier `$crate`, whose context names the crate.
   Synthesized literal text (`stringify!`, `concat!`, `${index()}`) lives in `Source::ext`, addressed at or above
-  `EXT_BASE` (`0x8000_0000`).
+  `EXT_BASE` (`0x8000_0000`). Flag `F_ALONE` (bit 6) gives a token rustc's `Spacing::Alone` for `stringify!`: the
+  transcriber sets it on the last token of a substituted fragment of any kind but `tt` that no invisible parentheses
+  wrap (`PF_ALONE` on its plan op), which is rustc's `NtIdent` / `NtLifetime` or the invisible group around a fragment.
 * **Arena** (`arena.rs`): the layout of `concorde-syntax/AST.md`. Expansion output is *segments appended to the arena*:
   the parsed output of an expansion is a root `FILE` node whose `parent` is the expanded node (the `MACRO_CALL`, the
   struct carrying `#[derive]`, a body macro node). `exp_of[node]` finds the `Exp` (`macro_id`, output tokens, root).
@@ -19,7 +21,12 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   of ancestor chains**; macro scoping is computed from it.
 * **Hygiene** (`hygiene.rs`): a context is a chain of marks. An expansion allocates one context per context class
   of its macro's definition tokens (almost always one), `ctx_base + class`, so transcription needs no table lookup and
-  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque.
+  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque. A
+  metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
+  `MacroRulesNormalizedIdent`): a macro a macro makes may declare `$arg` twice from two expansions; a `$x` with no
+  binding of its context takes the one of its name (rustc removes transparent marks first, which are not modelled).
+  `line!`, `column!` and `file!` report the call that `Expander::expansion_cause` finds (rustc's): the walk goes from
+  the call's path token to the call of the expansion that wrote it, while it is in an expansion's context.
 
 ## Bytecode (`isa.rs`, one definition, `msl_defs()` for the shaders)
 
@@ -46,10 +53,13 @@ without them (elsewhere such an expression delimits itself); `ty` fragments befo
 
 ## Builtins and derives
 
-`builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!`, `line!`,
+`builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!` (one trailing
+comma allowed; every cfg predicate looks through the invisible parentheses of an `$e:expr` it came as: `cfg_select! { $e
+=> .. }`, `#[cfg_attr($e, ..)]`), `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
-starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output is
+starting there ends, `emit::split_exprs`), `view_type!(T.{ fields })` (its output is the base type `T`: a view only
+restricts borrows), `pattern_type!(T is P)` (its output is
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
@@ -62,9 +72,22 @@ gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
 raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
 failed expansion of the front (a dev aid).
-`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
+`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's; a
+macro allowed `edition_panic`, `debug_assert!` say, is looked through to its own call, as rustc's `use_panic_2021`) is
 `panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
 `panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+Before 2021 `assert!(c, msg..)` passes its message to the `panic!` in scope at the call (a `panic` identifier in the
+call's context: std's or core's), so `assert!(c, "{}",)` panics with `{}`, and `unreachable!(msg)` is
+`unreachable_display(&msg)`.
+`stringify!` prints as rustc's `tts_to_string` (`print.rs`, through rustc's pretty printer `pp.rs`, which breaks lines
+at 78 columns): a space after a token tree only when its spacing is `Alone` (whitespace, a comment or the end of the
+file followed it in its source; a token of a macro's template, which is in an expansion's context, unless it is a
+delimiter; `F_ALONE`) and rustc's `space_between` allows it; braces spaced inside as their open brace was. The
+messages of `assert!` and derives' text keep the older printer (`tokens_to_string`, an AST printer's spacing).
+`iter!(CLOSURE)` (`builtins/iter.rs`) is the closure with its body in a `gen` block (`gen move` for a `move` closure),
+the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and the lowerer read as a coroutine-closure:
+its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's
+coroutine borrows what it captured, so the closure can be called twice.
 The macro-use prelude looks in `std` before a crate's other dependencies (`driver/scope.rs`, `exported`), so a std
 program's `panic!` is std's (it was core's: the same in 2021, but core's `panic_2015` takes only `&str`). A captured
 `format_args!` argument named by a keyword is written raw (`format!("{type}")`, `Emit::user_ident_in`).

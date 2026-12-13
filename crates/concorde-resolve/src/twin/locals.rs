@@ -56,19 +56,18 @@ impl Locals {
 /// Marks of body-local `macro_rules!` a use's context may lose to see a local (`same_local_ctx`).
 pub const LOCAL_MARKS: usize = 8;
 
-/// `same_local_ctx`: hygiene of locals. A use (record node `u`) sees the binding at node `bind` only if their names
-/// carry the same syntax context: a local a `macro_rules!` body introduces (`let mut b` in a macro) is invisible to the
-/// call site's `b`, and the other way round (rustc compares local names with their contexts). The marks of
-/// `macro_rules!` declared inside a body come off the use's context first (`Arena::ctx_strip`, at most `LOCAL_MARKS`):
-/// their bodies see the locals around their declaration. The binding's name token follows `ref` and `mut`. Without
-/// hygiene every token is in the root context.
-pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, u: u32) -> bool {
+/// `same_local_ctx`: hygiene of locals. A use (record node `u`) sees the binding at node `bind` (visible from node
+/// `vis`) only if their names carry the same syntax context: a local a `macro_rules!` body introduces (`let mut b` in a
+/// macro) is invisible to the call site's `b`, and the other way round (rustc compares local names with their
+/// contexts). The mark of a `macro_rules!` declared inside a body comes off the use's context (`Arena::ctx_strip`, at
+/// most `LOCAL_MARKS`) for a binding visible where that macro is declared (`Arena::ctx_def`): its body sees the locals
+/// around its declaration, not the ones declared after it (rustc's `MacroDefinition` rib). The binding's name token
+/// follows `ref` and `mut`. Without hygiene every token is in the root context.
+pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, vis: u32, u: u32) -> bool {
     if a.tok_ctx.is_empty() {
         return true;
     }
-    let fl = a.flags(bind);
-    let name_tok = a.tok_lo[bind as usize] + (fl & k::F_PAT_REF != 0) as u32 + (fl & k::F_PAT_MUT != 0) as u32;
-    let b = a.tok_ctx[name_tok as usize];
+    let b = name_ctx(a, bind);
     let mut c = a.tok_ctx[a.tok_lo[u as usize] as usize];
     for _ in 0..LOCAL_MARKS {
         if c == b {
@@ -78,9 +77,23 @@ pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, u: u32) -> bool {
         if p == NONE {
             return false;
         }
+        let def = a.ctx_def.get(c as usize).copied().unwrap_or(NONE);
+        if def != NONE && vis > def {
+            return false;
+        }
         c = p;
     }
     c == b
+}
+
+/// The syntax context of binding `bind`'s name (its token follows `ref` and `mut`); 0 without hygiene.
+pub(super) fn name_ctx(a: &Arena<'_>, bind: u32) -> u32 {
+    if a.tok_ctx.is_empty() {
+        return 0;
+    }
+    let fl = a.flags(bind);
+    let name_tok = a.tok_lo[bind as usize] + (fl & k::F_PAT_REF != 0) as u32 + (fl & k::F_PAT_MUT != 0) as u32;
+    a.tok_ctx[name_tok as usize]
 }
 
 pub(super) fn status_of(o: u32) -> u32 {

@@ -585,7 +585,14 @@ pub fn run_with<R: Send>(
 /// A parse error in a loaded file (`Loaded::diags`, none on the std graph) fails the build, as rustc's does: the file's
 /// arena would be spliced without what the error cut off.
 fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
-    let Some(d) = ld.diags.first() else { return Ok(()) };
+    // A file brought in by `include!` is parsed by the loader as items, but the expander reads it again and parses it
+    // as what its position takes (`include!("f.rs")` in a body may be an expression or statements: tests/ui
+    // `macro-comma-support-rpass.rs`), reporting its own errors: the loader's are not the file's.
+    let included = |d: &&concorde_load::output::Diag| {
+        ld.files.get(d.file as usize).is_some_and(|r| r.kind == concorde_load::output::FileKind::Include)
+    };
+    let errs: Vec<_> = ld.diags.iter().filter(|d| !included(d)).collect();
+    let Some(d) = errs.first() else { return Ok(()) };
     let f = d.file as usize;
     let path = ld.files.get(f).map_or_else(|| "<unknown file>".into(), |r| r.path.display().to_string());
     let at = match (ld.lo().get(d.token as usize), ld.file_start.get(f)) {
@@ -597,7 +604,7 @@ fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
         }
         _ => path,
     };
-    Err(more(format!("parse error: {} at {at}", d.message), ld.diags.len()))
+    Err(more(format!("parse error: {} at {at}", d.message), errs.len()))
 }
 
 /// A unit that fails to parse (an expansion's output or a body) leaves nodes whose subtree sizes are not consistent:

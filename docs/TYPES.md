@@ -1496,6 +1496,17 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    `poll_fn` polls it the same way, so the existing `.await`, closures and coroutines carry it). Flattening has no
    defs: its paths hold placeholders that `resolve_flat` replaces (`Body::wk`).
 
+### `iter!` closures (agent "expand2", 2026-12-13)
+
+400. **The closure of an `iter!` is a coroutine-closure of the `gen` kind** (`concorde-expand` `builtins/iter.rs`,
+   `coroutine.rs` `params_owner`, `concorde-lower` `closure.rs`): the expander writes `|args| gen { body }` (`gen move`
+   for a `move` closure) and flags the `E_CLOSURE` `F_GEN`; its body block then moves the closure's parameters in as
+   an `async` closure's does (they are its first captures, a pattern parameter whole), but its marker gets no
+   `CL_BODY` (no `AsyncFn*` calls: the closure is called through `Fn*`). A non-`move` closure's block borrows what the
+   closure captured (by reference unless the body moves it), so the closure is `Fn` and may be called twice
+   (`generator_capture_no_lend`); a `move` closure's block takes the captures by value, so a closure owning a
+   non-`Copy` capture is `FnOnce`, as rustc's has only `FnOnce` when its coroutine would borrow from it.
+
 ### Checker-side rules of the const-evaluation groups (agent "lower3", 2026-12-12)
 
 160. **A closure bound by a `let` without a type takes its kind from its body** (`capture.rs`,

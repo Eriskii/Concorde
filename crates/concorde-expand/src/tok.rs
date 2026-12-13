@@ -7,6 +7,7 @@
 //! * `F_INVIS` (flag bit 4) on a paren token: an invisible group around an interpolated `expr` or `ty` fragment.
 //!   The parser treats it as an ordinary paren (so the arena gets `E_PAREN` / `TY_PAREN`), consumers treat it as
 //!   transparent, and the matcher never matches it against a literal `(`.
+//! * `F_ALONE` (flag bit 6): the token's spacing is rustc's `Alone` (`stringify!`), set on substituted fragments.
 //!
 //! Literals read their text from `src[lo..hi]`. Synthesized literals (`stringify!`, `concat!`, `${index()}`) live in
 //! an extension of the source (`Source::ext`): offsets at or above `EXT_BASE` index the extension, so files can be
@@ -51,6 +52,12 @@ pub mod kind {
 pub const F_JOINT: u8 = 1;
 pub const F_RAW: u8 = 2;
 pub const F_INVIS: u8 = 1 << 4;
+/// Flag bit 6: rustc gives the token `Spacing::Alone` whatever followed it in its source (`print::tts_to_string`): an
+/// identifier or lifetime substituted for `$x:ident` / `$x:lifetime` (rustc's `NtIdent` / `NtLifetime`, which the
+/// identifier rules of rustc's `space_between` do not apply to), or the last token of a fragment of another kind but
+/// `tt` that is not wrapped in invisible parentheses (rustc's invisible group around it is `Alone`). The transcriber
+/// sets it (`plan::PF_ALONE`); the parser ignores it.
+pub const F_ALONE: u8 = 1 << 6;
 /// `aux` of the identifier token that `$crate` becomes. Its context says which crate's macro produced it.
 pub const DOLLAR_CRATE: u32 = 0xFFFF_FFF0;
 pub const NONE: u32 = u32::MAX;

@@ -27,7 +27,7 @@ pub enum Ev {
 
 /// A shard's log: every event, the functions of each vtable it made (by data offset, in the order of their relocations:
 /// drop glue, then the slots), and while a vtable is being made, its functions so far.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Refs {
     pub log: Vec<Ev>,
     pub vt: FxMap<u32, Vec<u32>>,

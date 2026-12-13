@@ -115,6 +115,22 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    root `concorde_pm_host/host.rs`, not its scratch directory (whose name changes from run to run: its rodata is the
    program's too). `CONCORDE_PM_SHARE=check` lowers everything again.
 
+   **The host's own lowering in two parts** (2026-12-13, agent "pmshare3"; concorde-driver `back.rs`, `Handoff`). The
+   host's executable needs only what its `main` reaches, the program's lowering everything: the host lowers first with
+   no roots (part A: the start's worklist and what it reaches, about 12k of 66k functions, each a claim; `Opts::keep`),
+   generates and starts its executable from that module, and hands the program's front its context, loader output and
+   expander; then, on its own thread beside the program's front, it lowers the roots and instances part A does not have
+   on top of it (part B: `OnPrior::same_world`, the prior machinery above with identity maps; its module is part A's
+   with code generation undone) on half the shards, with a context of its own and a copy of the expander made beside
+   the host's check (`Expander::reading_copy`). Part B's kept lowering covers both (`prior::chain`): part A's claims
+   with their forms written again relative to part B's prefix (read back into part B's interner, in the order of
+   their functions, so that what that interns is the same on every run), part A's functions without arguments (a
+   claim that is a plain item is found by def too, `Prior::of`, so part B's roots skip what part A lowered) and part
+   A's reference logs after part B's (as the replay numbered them). The program's lowering takes it as before
+   (`HostTyped::pending`: it waits for it where it takes the host's typed bodies). Every body is still lowered once per
+   run. `CONCORDE_PM_SPLIT=0` lowers everything in one part before the host starts; `CONCORDE_PM_REST_SHARDS` sets
+   part B's shards.
+
 **Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
 without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason
 and whether `main` reaches it. The driver applies the same policy to functions the back end rejects and to functions

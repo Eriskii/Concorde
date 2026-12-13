@@ -507,13 +507,17 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let stats = Made { rounds, body_stats: body_stats.clone(), header_types: header_types.clone() };
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
+            let size = crate::world::NextTail::size_after(&ex);
             let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, stats, w, side)?;
             let tw = Instant::now();
+            // The whole world's buffers, made while the host's back end runs (`NextTail`).
+            let next = crate::world::NextTail::start(size);
             let (c, l, e) = {
                 let _span = trace::span("front: the proc-macro host's build and start");
                 host(front, r)?
             };
             (ctx, ld, ex) = (c, l, e);
+            tail = next.finish(&ctx);
             map = CrateMap::new(&ld);
             tm.host = ms(tw);
             // The GPU idled while the host's back end ran on the CPU: its clocks climb again before the program's world.

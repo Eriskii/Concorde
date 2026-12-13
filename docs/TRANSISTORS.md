@@ -153,7 +153,9 @@ format written by our Rust; IOSurfaces made with `IOSurfaceCreate`. The route is
 
 - **Layout:** tensors are packed `[1, C, H, W]` from byte 0, but each row (the last axis) starts on a 64-byte
   boundary: 16 fp16 values per row gave wrong answers until rows were 32 values. Batched products (`[1, B, N, N]`
-  with B > 1) do not compile (`ANECCompile() FAILED`).
+  with B > 1) do not compile (`ANECCompile() FAILED`) at these sizes. (Agent "exotic", `EXOTIC.md`: smaller batched
+  products, `[1, B, 8..512, 8..512]`, compile and are exact; a program binds its inputs in the order of their names,
+  not of its parameters.)
 - **Exactness:** a 16-channel 1x1 convolution of small integers equals the CPU exactly; boolean closures (an fp16
   0/1 product, then `clip(0, 1)`, repeated) equal the CPU on every graph tried, up to 2048 nodes: a positive count
   stays positive however it rounds.

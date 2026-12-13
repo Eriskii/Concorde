@@ -146,7 +146,7 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let (mut tables, mut src, mut flat_ahead, bodies) =
+    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) =
         tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
@@ -196,7 +196,10 @@ pub(crate) fn back(
         match (br, flat_ahead.take()) {
             // Taken (and given the records but the block traits) beside the tables: the block traits now.
             (Some(b), Some((flat, true))) => {
-                tables.add_body_records(&dump, sw, Some(b));
+                match block_uses {
+                    Some(u) => tables.add_block_uses(&dump, sw, u),
+                    None => tables.add_body_records(&dump, sw, Some(b)),
+                }
                 Ok(flat)
             }
             // Taken beside the tables: the block traits now, the records' leaf index beside them.
@@ -253,6 +256,7 @@ pub(crate) fn back(
     let mut sig = None;
     let beside = SigBeside::default();
     let mut ahead = Ahead::default();
+    let mut pre_roots = None;
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -267,6 +271,7 @@ pub(crate) fn back(
             let span = trace::span("type check");
             let bodies = std::mem::take(&mut b.bodies);
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
+            let fails: Vec<u32> = b.fails.iter().map(|x| x.0).collect();
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
             let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
@@ -281,12 +286,17 @@ pub(crate) fn back(
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
                 ahead = Ahead::make(&world.ctx);
+                // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
+                let _sp = trace::span("lowering's roots (beside the check)");
+                pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
+                drop(_sp);
                 h.join().expect("type check thread")
             });
             drop(span);
             t_check = Some((prep_ms, ms(tc)));
             checked = Some((tr, adts, defs));
         }
+        let _sp = trace::span("back: join the param envs");
         let env_ms = env_thread.map(|h| h.join().expect("param env thread"));
         (batch, checked, env_ms)
     };
@@ -322,30 +332,28 @@ pub(crate) fn back(
         sc.notes.push(format!("body parse: {:.1} ms of GPU time", batch.parse_gpu_ms));
     }
     sc.take_batch(&batch);
-    let mut body_defs: Vec<u32> = match &checked {
-        Some((_, _, defs)) => defs.clone(),
-        None => batch.bodies.iter().map(|b| b.def).collect(),
+    let span_roots = trace::span("back: the roots");
+    sc.prepared = match &checked {
+        Some((_, _, defs)) => defs.len(),
+        None => batch.bodies.len(),
     };
-    sc.prepared = body_defs.len();
-    // The bodies the macro host's check typed are lowered here too (all of them are this build's roots).
-    body_defs.extend_from_slice(host_defs);
-    let mut body_kind: Vec<(u32, bool)> = body_defs.iter().map(|&d| (d, is_const(&p.sworld, d))).collect();
-    body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
+    let (body_kind, roots) = match pre_roots {
+        Some(r) => r,
+        None => {
+            let defs: Vec<u32> = match &checked {
+                Some((_, _, defs)) => defs.clone(),
+                None => batch.bodies.iter().map(|b| b.def).collect(),
+            };
+            let fails: Vec<u32> = batch.fails.iter().map(|x| x.0).collect();
+            roots_of(&defs, host_defs, &fails, &p.sworld, &p.tcx, dump.l.abits.as_slice())
+        }
+    };
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
     for &(_, why) in &batch.fails {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
     }
-    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs). A `#[rustc_comptime]`
-    // fn runs only in const evaluation: rustc emits no code for it (its intrinsics have none), and neither do we.
-    let abits = dump.l.abits.as_slice();
-    let comptime = |d: u32| {
-        let n = p.sworld.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
-        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
-    };
-    let mut roots: Vec<u32> =
-        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d) && !comptime(d)).collect();
-    roots.sort_unstable();
+    drop(span_roots);
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
 
@@ -396,6 +404,7 @@ pub(crate) fn back(
     };
     // The table of the overlapped check goes in now (the check's interner already holds its types).
     if let Some(et) = env_tab.take() {
+        let _sp = trace::span("back: install the param envs");
         let st = concorde_check::gpu::env::install(&mut p.sworld, et);
         sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
     }
@@ -441,6 +450,7 @@ pub(crate) fn back(
     // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were
     // prepared beside the check (else they are here) and are checked now, into the interner after the chunks' types.
     let t = Instant::now();
+    let span_sess = trace::span("back: the session");
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
     sess.put_sig_consts(host_sig);
@@ -451,6 +461,7 @@ pub(crate) fn back(
             prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &from_host_def)
         }
     }?;
+    drop(span_sess);
     let span = trace::span("signature consts: check");
     // Checked during the check (`SigBeside`), else here.
     let sig = match sig_done {
@@ -550,4 +561,29 @@ pub(crate) fn back(
     // about 1 GB less to walk (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves it to the exit.
     std::mem::forget(dump);
     generate(cfg, sc, cr, world, m, ls, (p.facts, p.sworld), root_const, missing, keep, typed_out, user_files)
+}
+
+/// The defs with a body to lower (`defs` checked, `host_defs` the macro host's, `fails` those that failed before the
+/// check), each with whether it is a const, and of them the lowering roots in def order: the non-generic bodies
+/// (failed ones too: they become counted stubs) but `#[rustc_comptime]` fns, which run only in const evaluation (rustc
+/// emits no code for them: their intrinsics have none), and neither do we. `abits`: the attribute bits by node.
+#[allow(clippy::type_complexity)]
+fn roots_of(
+    defs: &[u32],
+    host_defs: &[u32],
+    fails: &[u32],
+    sw: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    abits: &[u32],
+) -> (Vec<(u32, bool)>, Vec<u32>) {
+    let body_kind: Vec<(u32, bool)> =
+        defs.iter().chain(host_defs).chain(fails).map(|&d| (d, is_const(sw, d))).collect();
+    let comptime = |d: u32| {
+        let n = sw.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
+    };
+    let mut roots: Vec<u32> =
+        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(sw, tcx, d) && !comptime(d)).collect();
+    roots.sort_unstable();
+    (body_kind, roots)
 }

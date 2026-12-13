@@ -22,8 +22,9 @@ pub use bodies::{
     BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
     prepare_defs, prepare_sig_consts, resolve_flat, why,
 };
+pub use facts_build::BlockUses;
 use flat::PickedGuard;
-pub use flat::{Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
+pub use flat::{Flat, Picked, Records, block_uses_beside, prepare_flat, prepare_flat_ahead};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
@@ -218,9 +219,17 @@ impl Tables {
     /// After `prepare_world_tables`: the traits in scope beyond the module's (`Facts::body_traits`) and those of block
     /// `use`s (`Facts::block_traits`) from the body records `br`, as `prepare_world_early` makes them.
     pub fn add_body_records(&mut self, dump: &Dump<'_>, sworld: &SWorld, br: Option<&BodyRes>) {
+        let sp = concorde_cpu::trace::span("tables: block uses from the body records");
+        let uses = facts_build::block_uses(br, dump);
+        drop(sp);
+        self.add_block_uses(dump, sworld, uses);
+    }
+
+    /// `add_body_records` with the block `use`s of the records made already (`block_uses_beside`, which needs neither
+    /// the tables nor the solver world: a caller makes them while the tables are built).
+    pub fn add_block_uses(&mut self, dump: &Dump<'_>, sworld: &SWorld, uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables made the scope index");
-        let uses = facts_build::block_uses(br, dump);
         let globbed: Vec<u32> = uses.globs.iter().map(|g| g.2).collect();
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);

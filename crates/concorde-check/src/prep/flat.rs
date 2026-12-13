@@ -10,6 +10,7 @@ use concorde_expand::driver::Expander;
 use concorde_expand::parse::FragParser;
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::dk;
+use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::world::DefInfo;
 use std::collections::HashMap;
@@ -414,4 +415,19 @@ fn move_kept(
     }
     // SAFETY: all `n` slots were written above (a panic in a worker propagates before this point).
     unsafe { out.set_len(n) };
+}
+
+/// The `use`s in blocks of every body, from its records (`Tables::add_block_uses`), made on a thread of its own while
+/// this one runs `f`. The thread only reads `dump`'s arrays (`Ro`).
+pub fn block_uses_beside<R>(br: &BodyRes, dump: &Dump<'_>, f: impl FnOnce() -> R) -> (super::BlockUses, R) {
+    let (dr, b) = (super::Ro(dump), super::Ro(br));
+    std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let (dump, br) = (dr, b);
+            let _sp = concorde_cpu::trace::span("tables: block uses from the body records (beside)");
+            super::facts_build::block_uses(Some(br.0), dump.0)
+        });
+        let r = f();
+        (h.join().expect("block uses thread"), r)
+    })
 }

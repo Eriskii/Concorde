@@ -31,11 +31,10 @@ pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
     b.set_buffer(16, &r.status);
 }
 
-/// Encodes `ROUNDS` rounds numbered from `first` (`CONCORDE_RESOLVE_ROUNDS` for benchmarks, never past
-/// `st::ROUNDS_MAX`: each round has its status words); returns how many.
+/// Encodes `ROUNDS` rounds numbered from `first`, never past `st::ROUNDS_MAX` (each round has its status words);
+/// returns how many.
 pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize, String> {
-    let n = std::env::var("CONCORDE_RESOLVE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS);
-    let n = n.max(1).min(st::ROUNDS_MAX.saturating_sub(first));
+    let n = ROUNDS.min(st::ROUNDS_MAX.saturating_sub(first));
     let share = pool::round(r.n_nodes_cap as u64);
     for round in first..first + n {
         g.dispatch_parts("res_import_round", slot::IMPORTS, cap::of("ROUND", g.wide), share, |b, part, parts| {

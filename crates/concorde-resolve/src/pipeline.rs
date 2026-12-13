@@ -141,11 +141,6 @@ fn total_buf(ctx: &MetalContext) -> Result<GpuBuffer<u32>, String> {
     ctx.alloc_zeroed(1)
 }
 
-/// Stage after which to stop (`CONCORDE_RESOLVE_STOP=1..8`, benchmarks only; 0 = run everything).
-fn stop_stage() -> usize {
-    std::env::var("CONCORDE_RESOLVE_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-}
-
 /// The first command buffers of a run, committed: what `finish` waits for.
 struct Begun {
     sent: Vec<Sent>,
@@ -160,8 +155,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
 }
 
 /// Allocates the tables (the limit-sized ones from `reserve` where they fit, `crate::reserve`) and commits the first
-/// chain of command buffers, from the selection to the header paths. With `CONCORDE_RESOLVE_STOP`, waits for what it
-/// encoded and returns nothing to wait for.
+/// chain of command buffers, from the selection to the header paths.
 fn begin(
     ctx: &MetalContext,
     input: &ResolveInput,
@@ -171,7 +165,6 @@ fn begin(
     let t_alloc = Instant::now();
     let mut r = Resolved::alloc_from(ctx, input, lim, reserve)?;
     r.stats.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
-    let stop = stop_stage();
     let a = input.arena;
     let nc = r.n_crates;
     let nc32 = nc as u32;
@@ -254,10 +247,6 @@ fn begin(
         b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
     })?;
 
-    if stop == 1 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 2. classify and number ---------------------------------------------------------------------------------
     g.dispatch_parts("res_classify", slot::ITEMS, c("CLASSIFY"), g.share(pool::CLASSIFY), |b, part, parts| {
         b.set_buffer(0, a.head);
@@ -289,10 +278,6 @@ fn begin(
     ]);
     g.plan();
 
-    if stop == 2 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
     g.dispatch_parts(
         "res_def_scatter",
@@ -373,10 +358,6 @@ fn begin(
         b.set_buffer_offset(10, &r.status, g.pool_word() * 4);
     })?;
 
-    if stop == 3 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 4. entries of items -------------------------------------------------------------------------------------
     g.dispatch_parts("res_ent_items", slot::ITEMS, c("ENT_ITEMS"), g.share(pool::ENT_ITEMS), |b, part, parts| {
         b.set_buffer(0, a.head);
@@ -404,10 +385,6 @@ fn begin(
         b.set_buffer_offset(22, &r.status, g.pool_word() * 4);
     })?;
 
-    if stop == 4 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 5. imports ------------------------------------------------------------------------------------------------
     g.dispatch("res_imp_scatter", slot::ITEMS, 0, 0, |b| {
         b.set_buffer(0, &r.iflags);
@@ -473,10 +450,6 @@ fn begin(
         b.set_bytes(7, &params);
     })?;
 
-    if stop == 5 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH), |b| {
         b.set_buffer(0, &r.croot);
         b.set_buffer(1, &r.croot_def);
@@ -541,16 +514,8 @@ fn begin(
         b.set_buffer(5, &r.gp_of_imp);
     })?;
 
-    if stop == 6 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------
     let done_rounds = encode_rounds(&g, &r, 0)?;
-    if stop == 7 {
-        let sent = g.finish()?;
-        return stop_here(r, sent, t0);
-    }
     // ---- 8. header paths ---------------------------------------------------------------------------------------------
     encode_paths(&g, &r, input)?;
     let sent = g.finish()?;
@@ -564,10 +529,6 @@ fn begin(
 fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begun) -> Result<(Resolved, bool), String> {
     let Begun { sent, mut done_rounds, t0 } = begun;
     wait_all(&mut r, sent, t0)?;
-    if done_rounds == 0 {
-        // `CONCORDE_RESOLVE_STOP` ended the run before the rounds.
-        return Ok((r, false));
-    }
     let mut more = false;
     // Continue until a round changes nothing; then resolve what is blocked leniently.
     loop {
@@ -576,7 +537,7 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
             let last = done_rounds - 1;
             (s[st::CHANGED0 + last], s[st::PEND0 + last])
         };
-        if pending == 0 || std::env::var_os("CONCORDE_RESOLVE_NO_LENIENT").is_some() {
+        if pending == 0 {
             break;
         }
         more = true;
@@ -618,10 +579,4 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
         bound::print(&r.stats.fuel);
     }
     Ok((r, more))
-}
-
-/// `CONCORDE_RESOLVE_STOP`: waits for what was sent; `finish` then returns what is there.
-fn stop_here(mut r: Resolved, sent: Vec<Sent>, t0: Instant) -> Result<(Resolved, Begun), String> {
-    wait_all(&mut r, sent, t0)?;
-    Ok((r, Begun { sent: Vec::new(), done_rounds: 0, t0 }))
 }

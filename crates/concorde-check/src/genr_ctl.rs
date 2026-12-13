@@ -108,7 +108,7 @@ impl Chk<'_> {
                     self.coerce_site(bi, self.g(bi, e), et, t);
                     // An expected block (rules 780, 781): the tail waits in phase 0 for the block's type when it could
                     // unsize (`c = 7`).
-                    if !labeled && self.ref_expect.contains_key(&self.g(bi, n)) {
+                    if self.ref_expect.contains_key(&self.g(bi, n)) {
                         self.pend.last_mut().unwrap().c = 7;
                     }
                 } else {
@@ -341,6 +341,11 @@ impl Chk<'_> {
                         Some(v) => {
                             let vt = self.ty[self.g(bi, v) as usize];
                             self.coerce_site(bi, self.g(bi, v), vt, tt);
+                            // A labeled block in an expected position (rules 780, 781): its `break` values wait for
+                            // its type as its tail does (`&{ 'l: { if c { break 'l gbox(s) } .. } }`).
+                            if self.ref_expect.contains_key(&tg) {
+                                self.pend.last_mut().unwrap().c = 7;
+                            }
                         }
                         None => self.unify(tt, ty::UNIT),
                     }

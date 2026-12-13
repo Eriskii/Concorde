@@ -581,6 +581,19 @@ impl Chk<'_> {
                 // its value typed by a `let` annotation, has `?T` from the annotation when the source only derefs to
                 // it (`let b: Big = mem::take(&mut n.left)` with `left: Box<Big>`, `let v: Big = Clone::clone(&boxed)`).
                 // Unifying with the source made `?T` the box, and the call's box was read as a `Big`.
+                // The same for a call in an expected position (rule 782): its output meets the expected type first
+                // (`Err(Clone::clone(&*b))` with `b: Box<Box<String>>` against a `String` clones the `String`).
+                // (Not when the pointee is a pointer to something unsized: `mem::replace(&mut self.0, Box::new(()))`
+                // with `self.0: Box<dyn Any + Send>` in std's `RewrapBox::take_box`; its `?T` is the box.)
+                if matches!(p.c, 5 | 6)
+                    && self.is_infer(sb)
+                    && self.phase == 0
+                    && self.arg_of_expected_call(p.node)
+                    && (self.is_unresolved_var(sa)
+                        || (self.deref_step(bi, sa).is_some() && !self.points_to_unsized(sa)))
+                {
+                    return Fire::Wait;
+                }
                 if matches!(p.c, 5 | 6)
                     && self.is_infer(sb)
                     && let Some(e) = self.let_expectation(p.node)

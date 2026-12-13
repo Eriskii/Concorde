@@ -2056,6 +2056,11 @@ rustc and Concorde and compares what they print.
     and the arguments decide as before. `CONCORDE_EXPECT_CALLS=0` turns the rule off. M4 `f91_call_expected_inputs`.
     An arm, tail or argument whose source points at something unsized already (`Box<dyn Tr>`, `&[T]`, `&str`) has
     nothing left to unsize to and decides at once (`points_to_unsized`).
+    An input `&?T` / `&mut ?T` whose `?T` is the output (`Clone::clone(&x)`, `mem::take(&mut x)`, rule 602's `c =
+    5`) marks the call too, and its argument waits in phase 0 when its pointee may deref: the expected output decides
+    `?T` and the argument deref-coerces to it, as a `let` annotation does. `S0 { b: Box::new(Clone::clone(&boxed)) }`
+    with `b: Box<f64>` and `boxed: Box<f64>` cloned the box, and its pointer was read as the `f64`; `Err(Clone::clone(
+    &*bb))` with `bb: Box<Box<String>>` likewise (seeds 1023, 1066, 1114, 1135). M4 `f91_clone_through_box_expected`.
 783. **An assignment's value waits through the first half of phase 1 too** (`genr.rs`, `c = 9`; `fire_basic.rs`):
     rustc checks the statements before it first, so the place's type is not decided by the value when an earlier
     expression decides it only in phase 1. `let mut v = vec![if c { Box::new(D(51)) as Box<dyn Tr> } else { .. }]

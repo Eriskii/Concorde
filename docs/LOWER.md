@@ -1407,7 +1407,16 @@ captures); the docstring of `gen.py` has the details. `fuzz.py --seeds A:B --job
 compilers (Concorde with `--timings`, so a reachable stub is reported as such: verdict `stub`), runs both and compares
 stdout, exit status and stderr; a mismatch is saved under `OUT/cases/<verdict>-<seed>/`, and `--reduce` (or
 `--reduce-file F.rs`) removes statements, blocks and items while rustc accepts the program and the verdict (and a build
-error's first line) stays. Std builds take ~0.7 s, so 20 programs take about 15 s at 4 jobs.
+error's first line) stays, then simplifies expressions in the lines left (unwraps the generator's identity-like
+wrappers, keeps one element of a list or one arm of a `match`). Std builds take ~0.7 s, so 24 programs take about 15 s
+at 4 jobs (unloaded). `gates.sh` runs seeds 5024-5047 (all passing when added); a changed `gen.py` changes the
+programs, so check the seeds again then (`fuzz.py --seeds 5024:5048`).
+
+How many generated programs behaved like rustc's builds, by stage of the work (seeds 0-99 of the first generator,
+then seeds 1000-1199 and 5000-5059 of the extended one): 1 of 20 at the start (most crashed: the box temporary below),
+75 of 97 after the first fixes, 169 of 197 on the extended generator, about 90% after rules 783-784 and the `&?T`
+input rule; the open ones are listed in the report of the fuzz task (reduced programs under the fuzz scratch
+directory).
 
 Found and fixed:
 

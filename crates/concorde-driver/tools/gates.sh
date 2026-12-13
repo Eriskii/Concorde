@@ -4,7 +4,7 @@
 #   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
 #
 # Builds the driver, check and front examples, then runs M1-M8, M10 (several crates), M11 (test programs built with
-# `--test`) and the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
+# `--test`), the fuzzer's fixed seeds and the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
 # set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
 
@@ -51,6 +51,15 @@ python3 crates/concorde-driver/tools/cargo_corpus.py --set gate --out "$OUT/carg
 line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/cargo.log" | tail -1)
 echo "cargo: ${line:-no summary line (see $OUT/cargo.log)} $(grep -E '^  FAIL' "$OUT/cargo.log" | awk '{print $2}' | tr '\n' ' ')"
 echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
+
+tripped
+# Differential fuzzing (`tools/fuzz`, docs/LOWER.md "Differential fuzzing"): generated programs of fixed seeds (moves,
+# drops, coercions, inference, closures, patterns, panics) built by rustc and Concorde, stdout, exit status and stderr
+# compared. A changed `gen.py` changes the programs: check the seeds again then.
+rm -rf "$OUT/fuzz"
+fz=$(python3 crates/concorde-driver/tools/fuzz/fuzz.py --seeds 5024:5048 --jobs 4 --quiet --out "$OUT/fuzz" 2>&1 | tail -1)
+echo "${fz:-fuzz: no summary line (see $OUT/fuzz)}"
+case "$fz" in *"no mismatches"*) ;; *) fail=1 ;; esac
 
 tripped
 hello="$ROOT/examples/hello_m3.rs"
@@ -127,7 +136,7 @@ echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (fron
 # Every program built by both compilers is 1-2 GB a run (gate runs filled the disk once): when every gate passed, only
 # the logs stay, unless CONCORDE_GATES_KEEP is set.
 if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
-    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo; do rm -rf "$OUT/$set"; done
+    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo fuzz; do rm -rf "$OUT/$set"; done
     rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello" "$OUT/det" "$OUT/rep"
 fi
 tripped

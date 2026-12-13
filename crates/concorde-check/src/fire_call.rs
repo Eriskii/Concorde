@@ -46,6 +46,13 @@ impl Chk<'_> {
                 self.coerce_site(bi, ga, at, inp);
                 // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
                 let to_out = self.pointee_is_output(inp, out);
+                // (A call in an expected position whose `&?T` input's `?T` is the output, and in no other input: the
+                // expected output decides `?T` first, rule 782, as a `let` annotation does, rule 602. Not with `?T` in
+                // another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut self.0,
+                // Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.)
+                if to_out && expected && !self.shared_pointee(ins, j) {
+                    self.ref_expect.insert(g, ());
+                }
                 if self.shared_pointee(ins, j) {
                     self.pend.last_mut().unwrap().c = if to_out { 6 } else { 2 };
                 } else if to_out {

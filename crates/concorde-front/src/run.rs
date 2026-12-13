@@ -29,6 +29,14 @@ pub struct Options {
     pub user_externs: Vec<(String, usize)>,
     /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`, or is built with `--test`.
     pub test: bool,
+    /// Load `proc_macro` and `rustc_literal_escaper` too (`LoadOptions::proc_macro`): a crate says `extern crate
+    /// proc_macro`, or the build is a proc-macro host (docs/ARCHITECTURE.md, "Proc macros").
+    pub proc_macro: bool,
+    /// The program's proc macros (`concorde_expand::procmacro`): the running host and the stub crate of each
+    /// proc-macro crate (by its index in `libs`).
+    pub pm: Option<concorde_expand::procmacro::PmSetup>,
+    /// A macro host's build: the proc-macro crates among `libs` (indices), which get their macro lists.
+    pub pm_host_crates: Vec<usize>,
     /// `--test`: the user crate gets libtest's harness (`Expander::expand_test_harness`); `Some(abort)`, `abort` for
     /// `-C panic=abort` with `-Z panic-abort-tests` (libtest's `test_main_static_abort`).
     pub harness: Option<bool>,
@@ -61,6 +69,9 @@ impl Options {
             libs_given: vec![],
             user_externs: vec![],
             test: false,
+            proc_macro: false,
+            pm: None,
+            pm_host_crates: vec![],
             harness: None,
             lazy: false,
             bodies: false,
@@ -213,6 +224,7 @@ pub fn run_with<R: Send>(
     lo.user_externs = opts.user_externs.clone();
     lo.lazy = opts.lazy;
     lo.test = opts.test;
+    lo.proc_macro = opts.proc_macro;
     let mut ld = loader.load(lo)?;
     tm.load = ms(t);
     drop(span);
@@ -250,6 +262,15 @@ pub fn run_with<R: Send>(
         .filter(|&&c| c != u32::MAX)
         .map(|&c| c as u16)
         .collect();
+    // Proc macros: the stub crates' macros go to the host.
+    if let Some(pm) = &opts.pm {
+        let crates = pm
+            .crates
+            .iter()
+            .filter_map(|(i, d)| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| (c as u16, d.clone())))
+            .collect();
+        ex.pm_setup(pm.host.clone(), crates);
+    }
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
@@ -345,13 +366,22 @@ pub fn run_with<R: Send>(
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
     drop(span);
+    if !opts.pm_host_crates.is_empty() {
+        let _span = trace::span("front: proc-macro declarations");
+        let krates: Vec<u16> = opts
+            .pm_host_crates
+            .iter()
+            .filter_map(|&i| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| c as u16))
+            .collect();
+        ex.expand_proc_macro_decls(&mut syn, &krates)?;
+    }
     let mut harness_crate = None;
     if let Some(abort) = opts.harness {
         let _span = trace::span("front: test harness");
-        // The crate under test is the user crate (an empty root file has no nodes, so no crate: rustc's harness would
-        // still run its zero tests).
+        // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
+        // an empty root file has no nodes, so no crate: rustc's harness would still run its zero tests).
         let user =
-            ld.crates.iter().position(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+            ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
         let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
         ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
         harness_crate = Some(krate);
@@ -574,6 +604,16 @@ fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
 /// splicing them would copy nodes twice or drop them (`binding/pat-ranges.rs` wrote 4.29M rows into columns of 2.95M,
 /// a body parsed as nothing ran an empty `main`), so any parse error fails the build, as rustc's does.
 fn syntax_errors(ex: &Expander) -> Result<(), String> {
+    // An expanded `compile_error!` fails the build (a proc macro's way of reporting an error, too).
+    if let Some(d) = ex.diags.iter().find(|d| d.msg.starts_with("compile_error!: ")) {
+        let at = match (d.node as usize) < ex.arena.len() {
+            true => ex.locate(ex.arena.tok_lo[d.node as usize] as usize),
+            false => None,
+        };
+        let at = at.map_or(String::new(), |(path, line, col)| format!(" at {}:{line}:{col}", path.display()));
+        let n = ex.diags.iter().filter(|d| d.msg.starts_with("compile_error!: ")).count();
+        return Err(more(format!("{}{at}", &d.msg["compile_error!: ".len()..]), n));
+    }
     let Some(e) = ex.syntax_errors.first() else { return Ok(()) };
     let at = |tok: usize| match ex.locate(tok) {
         Some((path, line, col)) => format!(" at {}:{line}:{col}", path.display()),
@@ -584,6 +624,8 @@ fn syntax_errors(ex: &Expander) -> Result<(), String> {
         c if c != concorde_expand::arena::NONE => {
             format!("parse error in a macro's output: {}{}", e.message, at(ex.arena.tok_lo[c as usize] as usize))
         }
+        // A proc macro's error (its panic, an error it emitted, the host's failure): not a parse error.
+        _ if e.message.starts_with("error: ") => format!("{}{}", &e.message[7..], at(e.token as usize)),
         _ => format!("parse error: {}{}", e.message, at(e.token as usize)),
     };
     Err(more(first, ex.syntax_errors.len()))

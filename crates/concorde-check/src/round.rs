@@ -79,6 +79,20 @@ impl<'w> Chk<'w> {
                 }
                 o = w.parent(o);
             }
+            // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes `q.foo()`
+            // `Foo::foo`), through aliases of aliases.
+            let mut i = 0;
+            while i < scope_traits.len() && scope_traits.len() < 4096 {
+                let t = scope_traits[i];
+                if w.kind(t) == dk::TRAIT_ALIAS {
+                    for pr in w.preds_of(t) {
+                        if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !scope_traits.contains(&pr.b) {
+                            scope_traits.push(pr.b);
+                        }
+                    }
+                }
+                i += 1;
+            }
             // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
             // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
             let imp = w.generics_parent(def);
@@ -289,13 +303,13 @@ impl<'w> Chk<'w> {
     }
 
     /// Between phases 1 and 2 (`gpu::driver::Stepper` runs it too): integer and float variables, then diverging
-    /// type variables fall back to `()` (rustc's fallback for edition 2021).
+    /// type variables fall back to `()`, or to `!` in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
     pub(crate) fn fallback(&mut self) {
         let _p = prof::span(sp::FALLBACK);
         self.int_fallback();
-        for v in std::mem::take(&mut self.diverging) {
+        for (v, bi) in std::mem::take(&mut self.diverging) {
             if self.is_unresolved_var(v) {
-                self.unify(v, ty::UNIT);
+                self.unify(v, if self.edition(bi as usize) >= 2024 { ty::NEVER } else { ty::UNIT });
             }
         }
     }

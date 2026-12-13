@@ -216,6 +216,36 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
+    /// `kind::VSHIM`: rustc's `VTableShim` of the method `key`, which takes `self` by value: a virtual call passes a
+    /// pointer to the object's data (and the caller's location last when the trait declaration tracks, as the method
+    /// then does); the shim moves the value out of it and calls the method.
+    pub fn lower_vtable_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let def = key.def;
+        let tb = cx.body_of(def)?;
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        let ret = fx.mono(tb.ret)?;
+        fx.ret_ty = ret;
+        let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        let self_ty = *pts.first().ok_or("a vtable shim of a method without parameters")?;
+        pts[0] = fx.cx.tcx().mk(tk::PTR_MUT, self_ty, 0);
+        if fx.cx.track_caller(def) {
+            pts.push(fx.cx.loc_ref_ty()?);
+        }
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let data = fx.ld(pls[0], TY_PTR);
+        let stl = fx.tl(self_ty)?;
+        let mut vals = vec![(fx.load_v(Pl { b: Base::Ptr(data), off: 0, meta: None }, &stl), self_ty)];
+        for (pl, &t) in pls[1..].iter().zip(&pts[1..]) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(*pl, &tl), t));
+        }
+        let f = fx.cx.func_id(fx.b.m, Key::item(def, key.args));
+        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
     /// The byte where the body's item starts after its attributes and doc comments (rustc's `def_span`: the
     /// visibility, qualifiers or `fn`).
     fn def_site_byte(&self) -> u32 {

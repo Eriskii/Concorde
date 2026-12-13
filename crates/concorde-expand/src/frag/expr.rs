@@ -1,6 +1,8 @@
-//! Expression extents. The scan stops at a depth-0 `,`, `;` or `=>` (the follow set of `expr`) or at the end. What
-//! it has to understand is only what can hide such a token: delimiter groups (skipped whole), turbofish and `as`
-//! types, qualified paths, closure parameter lists and return types.
+//! Expression extents. The scan stops at a depth-0 `,`, `;` or `=>` (the follow set of `expr`), at the end, or where
+//! rustc's parser ends the expression before them: at a token that starts an operand right after a complete one
+//! (`$($e:expr)*` over `1 2 3` matches three expressions). What it has to understand is only what can hide such a
+//! token: delimiter groups (skipped whole), turbofish and `as` types, qualified paths, closure parameter lists and
+//! return types, keywords that take an operand, and the blocks of `if` / `while` / `match` / `for`.
 
 use super::*;
 
@@ -63,18 +65,32 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
     let mut i = start;
     // True when the next token starts an operand (so `|` opens a closure and `<` a qualified path).
     let mut prefix = true;
+    // The `if` / `while` / `match` / `for` whose block (their next `{` group) is still to come: a token after a
+    // complete operand of their head does not end the expression (`for x in v {`, `if a {`).
+    let mut heads = 0u32;
+    // The complete operand before `i` ended with a group or a literal: a `{` cannot continue it (only a path takes a
+    // struct literal's braces).
+    let mut closed = false;
     while i < r.end {
-        if is_term(r, i) {
+        let next_brace = r.k(i) == kind::OPEN_BRACE && closed;
+        // `continue 'a`: the label is the `continue`'s.
+        let label = r.lifetime(i) && i > start && r.kw(i - 1, KW_CONTINUE);
+        if is_term(r, i) || (!prefix && heads == 0 && ((starts_operand(r, i) && !label) || next_brace)) {
             break;
         }
         let k = r.v.kind[i];
+        closed = false;
         if kind::is_open(k) {
             let g = r.after_group(i);
             if g == NONE {
                 return NONE;
             }
+            if k == kind::OPEN_BRACE && heads > 0 {
+                heads -= 1;
+            }
             i = g as usize;
             prefix = false;
+            closed = true;
         } else if kind::is_close(k) {
             // The end of the enclosing group.
             break;
@@ -129,12 +145,49 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
             let c = r.v.aux[i] as u8;
             i += glue_len(&r.v, i, r.end);
             prefix = c != b'?';
-        } else {
+        } else if r.kw(i, KW_IF) || r.kw(i, KW_WHILE) || r.kw(i, KW_MATCH) || r.kw(i, KW_FOR) {
+            heads += 1;
             i += 1;
-            prefix = false;
+            prefix = true;
+        } else {
+            // A keyword that takes an operand (`return`, `break`, `let`, `else`, `in`, ...) leaves the expression
+            // expecting one; a literal, a name, `true`, `self`, `.await`, `continue` complete one. A label does neither.
+            prefix = match k {
+                kind::LIFETIME => prefix,
+                kind::IDENT => {
+                    let a = r.v.aux[i];
+                    !r.raw(i)
+                        && reserved(a)
+                        && !matches!(
+                            a,
+                            KW_TRUE
+                                | KW_FALSE
+                                | KW_SELF_LOWER
+                                | KW_SELF_UPPER
+                                | KW_CRATE
+                                | KW_SUPER
+                                | KW_AWAIT
+                                | KW_CONTINUE
+                        )
+                }
+                _ => false,
+            };
+            closed = kind::is_lit(k);
+            i += 1;
         }
     }
     i as u32
+}
+
+/// Whether token `i`, right after a complete operand, starts another one (and so ends the expression before it): a
+/// literal, a lifetime, or a name or keyword other than `as`, `else` and `in`, which continue it. (A `{` ends it too
+/// after a group or a literal: `skip_expr`.)
+fn starts_operand(r: &Rec, i: usize) -> bool {
+    match r.k(i) {
+        kind::LIFETIME => true,
+        kind::IDENT => r.raw(i) || !matches!(r.v.aux[i], KW_AS | KW_ELSE | KW_IN),
+        k => kind::is_lit(k),
+    }
 }
 
 /// At the opening `|` of closure parameters: index after the closing `|` and the optional `-> Ty`.

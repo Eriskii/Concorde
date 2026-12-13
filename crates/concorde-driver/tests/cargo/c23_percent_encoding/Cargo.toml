@@ -1,0 +1,11 @@
+[package]
+name = "c23_percent_encoding"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+percent-encoding = "=2.3.2"
+
+# Not a member of the Concorde workspace.
+[workspace]

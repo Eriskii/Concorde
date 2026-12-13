@@ -22,7 +22,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,15 @@ fn refuse_if_tripped() {
     }
 }
 
+/// Whether the note that this process waits for another's GPU lock is left out (`quiet_lock_wait`).
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Leaves out the note on stderr that this process waits for another process's GPU lock: for a compiler a build tool
+/// runs (Cargo keeps what a compiler prints and shows it again on every later build that compiles nothing).
+pub fn quiet_lock_wait() {
+    QUIET.store(true, Ordering::Relaxed);
+}
+
 /// Takes the process-wide GPU lock once (blocking while another process holds it). Later calls are free. Refuses
 /// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
@@ -59,7 +68,9 @@ pub(crate) fn acquire_process_lock() {
         let fd = file.as_raw_fd();
         // SAFETY: `fd` is a valid open descriptor owned by `file`, which lives for the rest of the process.
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", path.display());
+            if !QUIET.load(Ordering::Relaxed) {
+                eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", path.display());
+            }
             let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
             let t = Instant::now();
             // SAFETY: as above.

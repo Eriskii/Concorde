@@ -41,6 +41,9 @@ pub mod kind {
     /// (`coro.rs`, `lower_coro_move`), and its `Future::poll`.
     pub const CORO_MOVE: u8 = 10;
     pub const CORO_MOVE_SHIM: u8 = 11;
+    /// The vtable slot of a method that takes `self` by value (`def`, `args` as for `ITEM`): rustc's `VTableShim`,
+    /// which takes a pointer to the value (`closure.rs`, `lower_vtable_shim`).
+    pub const VSHIM: u8 = 12;
 }
 
 /// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its
@@ -53,6 +56,8 @@ pub struct LibKrate {
     pub root: std::path::PathBuf,
     /// Its `-C overflow-checks`.
     pub overflow_checks: bool,
+    /// Its disambiguator in symbols (from its `-C metadata`; 0: none).
+    pub disambiguator: u64,
 }
 
 impl Key {

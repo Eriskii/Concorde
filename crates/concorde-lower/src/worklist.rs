@@ -118,6 +118,8 @@ pub struct Stats {
     pub reach_funcs: usize,
     pub reach_statics: usize,
     pub all_statics: usize,
+    /// Of the statics `main` reaches, those whose value is data (`Cx::static_value`): no initializer runs for them.
+    pub data_statics: usize,
     /// Function ids of the roots (`Opts::roots`, in order), and how many of them were stubbed.
     pub root_fids: Vec<u32>,
     pub roots_stubbed: usize,
@@ -328,12 +330,15 @@ impl Drain {
                     continue;
                 }
                 let t_fn = Instant::now();
+                let psp = crate::prof::span(crate::prof::sp::FN);
                 let r =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
+                drop(psp);
                 let fn_ms = t_fn.elapsed().as_secs_f64() * 1e3;
                 if fn_ms > self.slow.0 && trace_on() {
                     self.slow = (fn_ms, describe(cx, &key));
                 }
+                let psp = crate::prof::span(crate::prof::sp::STENCIL);
                 let err = match r {
                     Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
                         let op = m.ops()[saved.0 + i];
@@ -348,6 +353,7 @@ impl Drain {
                         Some(format!("lowerer panicked: {}", msg.unwrap_or_default()))
                     }
                 };
+                drop(psp);
                 let c = class_of(cx, &key);
                 let log = (log0, log_at(cx));
                 let span = |m: &ModuleBuf, stubbed| Span {
@@ -463,11 +469,19 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
+        static_vals: std::env::var_os("CONCORDE_STATIC_DATA").is_none_or(|v| v != "0").then(FxMap::default),
     };
+    let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
     cx.reveal_field_opaques()?;
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: fix discriminants");
     cx.fix_discriminants()?;
+    drop(tsp);
     let mut st = Stats::default();
+    let tsp = concorde_cpu::trace::span("lower start: link libs");
     st.link_libs = cx.link_libs();
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: main, handler");
     let t0 = Instant::now();
     let main = rustc_main(&cx)
         .or_else(|| user_fn(&cx, "main"))
@@ -493,10 +507,14 @@ pub fn lower_all<'a>(
         let f = cx.func_id(&mut m, Key::item(p, vec![]));
         m.set_personality(f);
     }
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: thread locals");
     // Thread-locals, with their initial bytes, before anything addresses them.
     for (d, e) in cx.thread_locals(&mut m) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: lang_start");
     let entry = match cx.lang_start_for(main) {
         Some(start) => {
             let f = m.declare_func();
@@ -506,6 +524,7 @@ pub fn lower_all<'a>(
         None => cx.func_id(&mut m, Key::item(main, vec![])),
     };
     m.entry_func = entry.0;
+    drop(tsp);
     drop(span);
     let (shard_names, inits, namer) = match env.ctx {
         // Every function lowered once, by the shards, without rounds (`shards::run`).
@@ -555,6 +574,10 @@ pub fn lower_all<'a>(
             let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
             let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
             for def in order {
+                if cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&def)) {
+                    st.data_statics += 1;
+                    continue;
+                }
                 let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
                 inits.push((FuncId(fid_of[&def]), off, t));
             }

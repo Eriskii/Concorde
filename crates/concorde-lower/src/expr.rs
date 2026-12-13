@@ -57,7 +57,8 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn load_v(&mut self, p: Pl, tl: &TL) -> V {
-        if tl.size == 0 {
+        // (An unsized value, `unsized_fn_params`' `self` of a `dyn` method, is its place, with its metadata.)
+        if tl.size == 0 && !(p.meta.is_some() && tl.l.is_unsized()) {
             V::Zst
         } else if let Some(ty) = tl.sc {
             V::Sc(self.ld(p, ty), ty)
@@ -162,6 +163,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn adjusted(&mut self, n: u32) -> R<St> {
+        let _p = crate::prof::span(crate::prof::sp::ADJ);
         // Calls and checks emitted for `n` itself (after its operands) have `n` as their site.
         let outer = std::mem::replace(&mut self.site, n);
         let r = self.adjusted_at(n);
@@ -179,6 +181,9 @@ impl Fx<'_, '_, '_> {
         };
         self.site = n;
         for (i, a) in adjs.iter().enumerate().skip(skip) {
+            if i == 0 && matches!(a, Adj::Borrow { mutable: true }) {
+                self.reinit_variants(n);
+            }
             st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
         }
         Ok(st)
@@ -281,7 +286,15 @@ impl Fx<'_, '_, '_> {
             }
             Adj::Deref { overloaded: true } => {
                 let (pl, t) = self.into_place(st)?;
-                let want_mut = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: true }));
+                // `DerefMut` when a later adjustment borrows mutably, or, with no borrow after it, when the node is a
+                // place used mutably (`&mut p.y`, `p.x += 3` through `p: impl DerefMut`: it took `Deref::deref`).
+                let want_mut = match rest.iter().find_map(|x| match x {
+                    Adj::Borrow { mutable } => Some(*mutable),
+                    _ => None,
+                }) {
+                    Some(m) => m,
+                    None => self.is_mut_context(n),
+                };
                 let (target, pl2) = self.overloaded_deref(pl, t, want_mut)?;
                 Ok(St::P(pl2, target))
             }
@@ -443,6 +456,7 @@ impl Fx<'_, '_, '_> {
     }
 
     fn expr_kind(&mut self, n: u32) -> R<V> {
+        let _p = crate::prof::span(crate::prof::sp::EXPR + crate::prof::expr_slot(self.nk(n)));
         match self.nk(n) {
             k::E_LIT => self.lit(n),
             k::E_FIELD_INIT if self.kids(n).is_empty() => self.path_value(n),

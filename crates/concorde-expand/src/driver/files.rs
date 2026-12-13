@@ -37,7 +37,7 @@ impl Expander {
     /// round's few) on the calling thread alone: a pool job of four threads cost 0.1-1 ms each under load for
     /// microseconds of lexing (seven of them took 2.8 ms of item round 0's builtins). The numbering does not depend
     /// on the thread count.
-    fn lexer_for(&mut self, bytes: usize) -> &CpuLexer {
+    pub(crate) fn lexer_for(&mut self, bytes: usize) -> &CpuLexer {
         const SMALL: usize = 64 << 10;
         if bytes < SMALL {
             self.lexer1.get_or_insert_with(|| CpuLexer::new(1))

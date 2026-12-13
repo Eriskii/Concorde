@@ -214,10 +214,18 @@ impl Fx<'_, '_, '_> {
     fn index_place(&mut self, n: u32) -> R<(Pl, u32)> {
         let kids = self.kids(n);
         let promote = std::mem::take(&mut self.promote_base);
-        let st = self.adjusted(kids[0])?;
-        let (bp, bt) = match st {
-            St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
-            st => self.into_place(st)?,
+        let pc = if promote {
+            let t = self.ety(kids[0])?;
+            self.promoted_const(kids[0], t)?.map(|pl| (pl, t))
+        } else {
+            None
+        };
+        let (bp, bt) = match pc {
+            Some(x) => x,
+            None => match self.adjusted(kids[0])? {
+                St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
+                st => self.into_place(st)?,
+            },
         };
         let it = self.ety(kids[1])?;
         let usize_idx = self.cx.tkind(it) == tk::UINT && self.cx.ent(it)[1] == 5;
@@ -259,6 +267,12 @@ impl Fx<'_, '_, '_> {
         match self.nk(p) {
             k::E_ASSIGN | k::E_ASSIGN_OP => self.kids(p)[0] == n,
             k::E_REF => self.fl(p) & k::F_REF_MUT != 0,
+            // A scrutinee or initializer that a `ref mut` binding borrows (`match *b { ref mut n => .. }`, `let (ref mut
+            // z, ref a) = *y;`).
+            k::E_MATCH if self.kids(p)[0] == n => self.kids(p)[1..]
+                .iter()
+                .any(|&arm| self.kids(arm).first().is_some_and(|&pat| self.pat_has_ref_mut(pat))),
+            k::STMT_LET | k::E_LET if self.kids(p)[0] != n => self.pat_has_ref_mut(self.kids(p)[0]),
             k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_PAREN => self.kids(p)[0] == n && self.is_mut_context(p),
             _ => self
                 .tb
@@ -266,6 +280,16 @@ impl Fx<'_, '_, '_> {
                 .get(&n)
                 .is_some_and(|a| a.iter().any(|x| matches!(x, concorde_check::cx::Adj::Borrow { mutable: true }))),
         }
+    }
+
+    /// Whether the pattern `pat` has a `ref mut` binding.
+    fn pat_has_ref_mut(&self, pat: u32) -> bool {
+        let b = &self.tb.body;
+        (pat..b.end(pat)).any(|c| {
+            matches!(b.kind[c as usize], k::PAT_IDENT | k::PAT_FIELD)
+                && b.fl(c) & k::F_PAT_REF != 0
+                && b.fl(c) & k::F_PAT_MUT != 0
+        })
     }
 
     pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
@@ -327,6 +351,13 @@ impl Fx<'_, '_, '_> {
         } else {
             vec![]
         };
+        // A const of a type other than a word (`adt_const_params`: `&'static str`) is evaluated here (`kept_const`).
+        if l.len() == 4 && l[0] == concorde_ty::consts::ck::UNEVAL {
+            let cv = self.cx.kept_const(c & !concorde_ty::consts::CONST_TAG, t)?;
+            return self
+                .cval_value(&cv, t)?
+                .ok_or_else(|| format!("const parameter {} of another size", self.cx.path(d)));
+        }
         if l.len() < 4 || l[0] != concorde_ty::consts::ck::VALUE {
             return Err(format!("const parameter {} has no value here", self.cx.path(d)));
         }

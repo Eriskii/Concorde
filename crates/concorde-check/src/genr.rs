@@ -142,8 +142,8 @@ impl Chk<'_> {
     }
 
     /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the
-    /// initializer of an annotated `let`, or (through block tails and `if` / `match` arms) the tail of a block whose
-    /// tail is coerced.
+    /// initializer of an annotated `let`, an argument, a field's value, or (through block tails and `if` / `match`
+    /// arms) the tail of a block whose tail is coerced.
     fn tuple_expected(&self, bi: usize, n: u32) -> bool {
         let b = self.bodies[bi];
         let mut c = n;
@@ -158,6 +158,11 @@ impl Chk<'_> {
             }
             match b.kind[p as usize] {
                 k::E_RETURN | k::E_BECOME => return true,
+                // An argument of a call or method call (checked against its formal input type: `call((Box::new(|_|
+                // ()),))` against `(Box<dyn Fn(i32)>,)`) or a field's value in a struct literal (rustc's
+                // `check_argument_types`, `check_expr_struct_fields`).
+                k::E_CALL | k::E_METHOD if b.kid_list(p).first() != Some(&c) => return true,
+                k::E_FIELD_INIT => return true,
                 k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];

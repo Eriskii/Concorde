@@ -261,11 +261,14 @@ impl Chk<'_> {
             }
         }
         let _ = bi;
-        for (tr, a) in cands {
-            if self.trait_item(tr, &a, name, NS_TYPE, 0).is_some() {
-                return Some((tr, a));
-            }
-        }
-        None
+        // Of the bounds that have the item, one whose trait is a supertrait of another's (through the item's owner)
+        // is shadowed (`T: A + B` with `trait B: A` both declaring `Assoc`: `B::Assoc`).
+        let found: Vec<(u32, Vec<u32>, u32)> = cands
+            .into_iter()
+            .filter_map(|(tr, a)| self.trait_item(tr, &a, name, NS_TYPE, 0).map(|(i, _)| (tr, a, self.w.parent(i))))
+            .collect();
+        let owners: Vec<u32> = found.iter().map(|f| f.2).collect();
+        let pick = found.iter().position(|f| !owners.iter().any(|&o| o != f.2 && self.is_supertrait(f.2, o)));
+        pick.or((!found.is_empty()).then_some(0)).map(|i| (found[i].0, found[i].1.clone()))
     }
 }

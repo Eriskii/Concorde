@@ -113,12 +113,13 @@ pub fn start() {
     start_with(None);
 }
 
-/// The constructor entry point of `boot_at_start!`.
+/// The constructor entry point of `boot_at_start!`: boots unless `CONCORDE_BOOT=0` or `when` says the run will not use
+/// the GPU.
 #[doc(hidden)]
-pub fn __ctor(specs: Option<SpecsFn>) {
+pub fn __ctor(specs: Option<SpecsFn>, when: Option<fn() -> bool>) {
     concorde_cpu::crash::install_early();
     // A launcher (`CONCORDE_DETACH=1`) only starts the build in a child, which boots its own device.
-    if !env_is_zero() && !concorde_cpu::exit::launcher() {
+    if !env_is_zero() && !concorde_cpu::exit::launcher() && when.is_none_or(|f| f()) {
         start_with(specs);
     }
 }

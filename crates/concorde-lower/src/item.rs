@@ -18,8 +18,9 @@ impl Cx<'_> {
         self.mono(t, &[])
     }
 
-    /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet), or `TLV | i`
-    /// for a thread-local static (`thread_locals`: TLV `i`).
+    /// The data-image offset of static `def`, or `TLV | i` for a thread-local static (`thread_locals`: TLV `i`). Its
+    /// room holds its value, evaluated at compile time (`static_value`), or zeros until its initializer runs before
+    /// `main`.
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
         // An implemented EII declaration is its implementation (one address).
         let def = self.eii_impl(def).unwrap_or(def);
@@ -35,6 +36,9 @@ impl Cx<'_> {
         self.statics.insert(def, o);
         self.static_list.push((def, o, t));
         self.log_static(def);
+        if self.static_vals.is_some() {
+            self.static_value(m, def, t, o);
+        }
         Ok(o)
     }
 }
@@ -109,6 +113,7 @@ impl Fx<'_, '_, '_> {
 
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
+        let _p = crate::prof::span(crate::prof::sp::INCOMING);
         let rabi = self.abi_of_ty(ret)?;
         let mut irtys = vec![];
         if rabi == Abi::Ind {
@@ -268,18 +273,24 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A function returning the value of an anonymous const: expression `args[0]` of the owner's body, or (with
-    /// `SIG_BIT`) the array length at that header node of its signature.
+    /// `SIG_BIT`) the array length at that header node of its signature, or (with `PROMOTED_BIT`) the operand of a
+    /// promoted `&` after its adjustments.
     pub fn lower_anon_const(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        let (tb, node) = if key.args[0] & crate::ceval::SIG_BIT != 0 {
-            let tb = cx.sig_const_body(key.def, key.args[0] & !crate::ceval::SIG_BIT)?;
+        use crate::ceval::{PROMOTED_BIT, SIG_BIT};
+        let promoted = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_BIT != 0;
+        let (tb, node) = if key.args[0] & SIG_BIT != 0 {
+            let tb = cx.sig_const_body(key.def, key.args[0] & !SIG_BIT)?;
             let blk = tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK);
             (tb.clone(), blk.ok_or("signature const without a body")?)
         } else {
-            (cx.body_of(key.def)?, key.args[0])
+            (cx.body_of(key.def)?, key.args[0] & !PROMOTED_BIT)
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
         fx.promote = true;
-        let ret = fx.nty(node)?;
+        // (A const block is its value before its adjustments, `block_expr`; a const generic argument after them:
+        // `b"AAAA"` as a `&'static [u8]`, `anon_arg_ty`.)
+        let const_block = fx.nk(node) == k::E_BLOCK && fx.fl(node) & k::F_CONST != 0;
+        let ret = if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) { fx.ety(node)? } else { fx.nty(node)? };
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
         fx.begin_body();
@@ -407,7 +418,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The value `cv` (of type `t`) evaluated at compile time: a constant, or a copy of the data it is placed in.
-    fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
+    pub(crate) fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
         let tl = self.tl(t)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));

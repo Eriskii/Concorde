@@ -218,6 +218,7 @@ impl<'a> Shard<'a> {
                     Some(key) => self.cx.queue.push(key),
                     None => {
                         self.counts[1] += 1;
+                        let _p = crate::prof::span(crate::prof::sp::DECANON);
                         let key = decanon(&mut self.cx.lc.tcx.solver.tcx, &form)
                             .ok_or("lowering: a claimed instance's canonical form does not read back")?;
                         let id = match self.cx.fids.get(&key) {
@@ -249,7 +250,10 @@ impl<'a> Shard<'a> {
             let mut local = false;
             let mut forms = vec![];
             for (fid, key) in asks {
-                match canon_key(&self.cx.lc.tcx.solver.tcx, self.prefix, &key) {
+                let psp = crate::prof::span(crate::prof::sp::CANON);
+                let form = canon_key(&self.cx.lc.tcx.solver.tcx, self.prefix, &key);
+                drop(psp);
+                match form {
                     Some(form) => forms.push((fid.0, key, form_hash(&form), form)),
                     None => {
                         self.cx.queue.push(key);

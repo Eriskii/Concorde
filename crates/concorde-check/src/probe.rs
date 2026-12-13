@@ -181,6 +181,7 @@ impl Chk<'_> {
                 }
             }
         }
+        let mut unstable_pick: Option<Pick> = None;
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
@@ -199,6 +200,11 @@ impl Chk<'_> {
                 // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
                 let mut unstable_hits = vec![];
                 for &(_imp, item) in &inh {
+                    // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
+                    // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
+                    if !self.field_visible(bi, item) {
+                        continue;
+                    }
                     if self.xform_matches(item, adj).is_some() {
                         if self.unstable_here(bi, item) {
                             unstable_hits.push(item);
@@ -244,6 +250,27 @@ impl Chk<'_> {
                         hits.push((tr, item));
                     }
                 }
+                self.shadow_supertraits(&mut hits);
+                // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
+                // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
+                if hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {
+                    let stable: Vec<(u32, u32)> =
+                        hits.iter().copied().filter(|&(_, it)| !self.unstable_here(bi, it)).collect();
+                    if stable.is_empty() {
+                        let (tr, item) = hits[0];
+                        unstable_pick.get_or_insert(Pick {
+                            item,
+                            step: si,
+                            mode,
+                            adjusted: adj,
+                            trait_: Some(tr),
+                            steps: steps.clone(),
+                            pbind: vec![],
+                        });
+                        continue;
+                    }
+                    hits = stable;
+                }
                 if let Some(&(tr, item)) = hits.first() {
                     if hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
@@ -257,7 +284,7 @@ impl Chk<'_> {
                 }
             }
         }
-        None
+        unstable_pick
     }
 
     /// With `arbitrary_self_types(_pointers)`, rustc assembles method candidates past the end of the deref chain: a
@@ -339,6 +366,41 @@ impl Chk<'_> {
         }
         let (step, mode, adjusted) = found?;
         Some(Pick { item, step, mode, adjusted, trait_: None, steps, pbind: vec![] })
+    }
+
+    /// Whether `sup` is a supertrait of the trait `sub` (transitively; not `sub` itself).
+    pub fn is_supertrait(&self, sup: u32, sub: u32) -> bool {
+        let mut todo = vec![sub];
+        let mut seen: Vec<u32> = vec![];
+        while let Some(t) = todo.pop() {
+            for pr in self.w.preds_of(t) {
+                if pr.kind == concorde_ty::consts::pk::TRAIT
+                    && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
+                    && !seen.contains(&pr.b)
+                {
+                    if pr.b == sup {
+                        return true;
+                    }
+                    if seen.len() < 256 {
+                        seen.push(pr.b);
+                        todo.push(pr.b);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// rustc's supertrait item shadowing (`supertrait_item_shadowing`): of several `(trait, item)` candidates, those
+    /// whose trait is a supertrait of another candidate's trait are dropped (`().hello()` with `trait B: A` both
+    /// providing `hello` is `B::hello`). Without the feature such a call is ambiguous in rustc, so nothing changes for
+    /// programs it accepts otherwise.
+    pub fn shadow_supertraits(&self, hits: &mut Vec<(u32, u32)>) {
+        if hits.len() < 2 {
+            return;
+        }
+        let trs: Vec<u32> = hits.iter().map(|h| h.0).collect();
+        hits.retain(|&(t, _)| !trs.iter().any(|&o| o != t && self.is_supertrait(t, o)));
     }
 
     /// The edition of the crate whose body `bi` is.

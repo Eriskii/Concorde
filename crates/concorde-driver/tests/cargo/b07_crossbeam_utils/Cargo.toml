@@ -1,0 +1,11 @@
+[package]
+name = "b07_crossbeam_utils"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crossbeam-utils = "=0.8.23"
+
+# Not a member of the Concorde workspace.
+[workspace]

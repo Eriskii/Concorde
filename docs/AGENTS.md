@@ -99,8 +99,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after complete6: M1 30/30, M2 18/18, M3 9/9, M4 74/74, M5 15/15 (SIMD, f16, f128, i128), M6 22/22 (unwinding), M7 63/63 (drop order), M8 21/21 (coroutines, async), M10 11/11 (several crates), M11 11/11 (test programs, `--test`), hello identical,
-  flat 0 different, oracle 10724 / 99.45% / semantic 130, digest d222a740da033112):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after cargo and procmacro: M1 30/30, M2 18/18, M3 9/9, M4 105/105, M5 15/15 (SIMD, f16, f128, i128), M6 22/22 (unwinding), M7 67/67 (drop order), M8 21/21 (coroutines, async), M10 12/12 (several crates), M11 12/12 (test programs, `--test`), M12 10/10 (proc macros), cargo 7/7 (real crates, `tools/cargo_corpus.py`), hello identical,
+  flat 0 different, oracle 10724 / 99.45% / semantic 127, digest d222a740da033112):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,

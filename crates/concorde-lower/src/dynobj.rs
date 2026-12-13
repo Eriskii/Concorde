@@ -68,6 +68,14 @@ impl Cx<'_> {
                     Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
                         Some(Key { kind: kind::TRACK, def, args })
                     }
+                    // A method that takes `self` by value (`unsized_fn_params`): the call passes a pointer to the
+                    // object, the shim moves the value out of it.
+                    // (A closure's body takes its environment by pointer already.)
+                    Instance::Item { def, args }
+                        if (def as usize) < self.w.defs.len() && self.self_by_value(meth, &cargs) =>
+                    {
+                        Some(Key { kind: kind::VSHIM, def, args })
+                    }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
                     // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
                     Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
@@ -404,5 +412,20 @@ impl Fx<'_, '_, '_> {
         let a = self.ptr_v(lp);
         let (rv, _) = self.expr_t(r)?;
         self.call_def(f, vec![lt, rt], vec![(a, mref), (rv, rt)], concorde_ty::consts::ty::UNIT)
+    }
+}
+
+impl Cx<'_> {
+    /// Whether trait method `meth`, with the trait's arguments `cargs` (`Self` first, a concrete type), takes `self` by
+    /// value: its first input is `Self` itself.
+    fn self_by_value(&mut self, meth: u32, cargs: &[u32]) -> bool {
+        let sig = self.w.ty_of[meth as usize];
+        if sig == 0 || self.tkind(sig) != tk::FN_PTR {
+            return false;
+        }
+        let Ok(s) = self.mono(sig, cargs) else { return false };
+        let li = self.ent(s)[1];
+        let l = self.list(li);
+        l.len() >= 3 && cargs.first() == Some(&l[1])
     }
 }

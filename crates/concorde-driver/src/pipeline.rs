@@ -57,7 +57,12 @@ pub struct Cfg {
     /// default, makes `file!` and panic locations show the remapped path).
     pub remap: Vec<(String, String)>,
     pub remap_scope: Option<String>,
+    /// `-C metadata`: the user crate's disambiguator in symbols (`libs::disambiguator`).
+    pub metadata: Vec<String>,
     pub threads: usize,
+    /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
+    /// macros are not run.
+    pub pm_host: bool,
 }
 
 impl Cfg {
@@ -130,10 +135,31 @@ fn free_world() -> bool {
     std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
 }
 
+/// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
+/// process held it (the macro host's build reports it).
+pub static FRONT_CTX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
+/// The build of a proc-macro host (`pm.rs`): its stages, with what failed to compile reported.
+pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut sc = Score { threads: cfg.threads, ..Default::default() };
+    let r = stages(cfg, t0, &mut sc);
+    crate::codegen::join_unlinks();
+    if cfg.timings {
+        sc.print(&cfg.file, r.as_ref().err());
+    } else if sc.reach_stubs > 0 {
+        eprintln!(
+            "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
+            sc.reach_stubs
+        );
+    }
+    r
+}
+
+/// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
+pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
@@ -159,7 +185,7 @@ fn check_on_gpu() -> bool {
     std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
 }
 
-fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
+fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
     if check_on_gpu() {
         // The type checker's kernels compile on the boot threads while the front half runs.
         concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
@@ -172,7 +198,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
     let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
-    let graph = crate::libs::graph(&abs, cfg)?;
+    let mut graph = crate::libs::graph(&abs, cfg)?;
+    // Proc-macro crates: the macro host is built and started first, and each becomes a stub crate here (`pm.rs`).
+    let pm = if !cfg.pm_host && graph.libs.iter().any(crate::pm::is_pm) {
+        let span = trace::span("proc-macro host (build and start)");
+        let p = crate::pm::prepare(cfg, &mut graph, t0)?;
+        drop(span);
+        let wait = FRONT_CTX_US.load(Relaxed) as f64 / 1e3;
+        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start", p.host_ms);
+        sc.stage_sub("of which the host build's Metal context (the GPU lock's wait)", wait);
+        Some(p)
+    } else {
+        None
+    };
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -219,6 +257,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     opts.test = cfg.test.is_some()
         || names_extern_crate(&user_src, "test")
         || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
+    // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
+    opts.proc_macro = names_extern_crate(&user_src, "proc_macro")
+        || graph
+            .libs
+            .iter()
+            .any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "proc_macro")));
+    opts.pm = pm.as_ref().map(|p| p.setup.clone());
+    if cfg.pm_host {
+        opts.proc_macro = true;
+        opts.pm_host_crates = (0..graph.libs.len()).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+    }
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
     let span = trace::span("front");
@@ -249,6 +298,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
+    FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
@@ -277,18 +327,32 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let user = user_crate(&dump)?;
     // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
     let lib_ids = lib_crates(&world.ld, graph.libs.len());
+    // The files of the user crate (the loader's last crate): what its dep-info lists.
+    let user_files = {
+        let last = world.ld.crates.len().saturating_sub(1);
+        let files = world.ld.files.iter().filter(|f| f.crate_id as usize == last).map(|f| f.path.clone());
+        let data = world
+            .ld
+            .data
+            .iter()
+            .filter(|d| world.ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
+        files.chain(data.map(|d| d.path.clone())).collect()
+    };
     // The user crate's entry first (its `Location` paths), then the libraries'.
+    let name = opts.user.as_ref().map_or("", |u| u.name.as_str());
     let user_entry = concorde_lower::inst::LibKrate {
         krate: user,
         file: shown.clone(),
         root: abs.clone(),
         overflow_checks: cfg.overflow_checks,
+        disambiguator: crate::libs::disambiguator(name, &cfg.metadata),
     };
     let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
         .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
             let krate = (*id)?;
             let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
-            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks })
+            let disambiguator = crate::libs::disambiguator(&m.name, &m.metadata);
+            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator })
         }))
         .collect();
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
@@ -435,6 +499,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // check.
     let mut sig = None;
     let beside = SigBeside::default();
+    let mut ahead = Ahead::default();
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -462,6 +527,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
+                ahead = Ahead::make(&world.ctx);
                 h.join().expect("type check thread")
             });
             drop(span);
@@ -714,7 +780,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         });
     }
     let t = Instant::now();
-    let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
+    let m = match ahead.module.take() {
+        Some(m) => m,
+        None => ModuleBuf::new(&world.ctx, LOWER_CAPS)?,
+    };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
@@ -740,6 +809,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         threads: cfg.threads,
         import_check: Some(crate::codegen::missing_of),
     };
+    crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();
@@ -857,7 +927,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
     std::mem::forget((m, p.facts, p.sworld, gpu));
-    Ok(())
+    Ok(user_files)
 }
 
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
@@ -995,8 +1065,25 @@ fn check_repeat(
     }
 }
 
+/// The capacity of the module lowering merges into.
+pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
+
+/// Lowering's module, made on the driver thread (which holds the Metal context) while the check runs on its own.
+/// Empty when the check did not run beside.
+#[derive(Default)]
+struct Ahead {
+    module: Option<ModuleBuf>,
+}
+
+impl Ahead {
+    fn make(ctx: &concorde_gpu::MetalContext) -> Ahead {
+        let _span = trace::span("lowering's module (beside the check)");
+        Ahead { module: ModuleBuf::new(ctx, LOWER_CAPS).ok() }
+    }
+}
+
 /// User and system time of the process so far (ms).
-fn cpu_ms() -> f64 {
+pub(crate) fn cpu_ms() -> f64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage` fills the struct it is given.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };

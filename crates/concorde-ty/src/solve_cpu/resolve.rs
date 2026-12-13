@@ -3,6 +3,7 @@
 use super::consts::lk;
 use super::goal::*;
 use super::solver::Solver;
+use super::unify::{UState, unify_args};
 use crate::consts::{UNSET, tk, ty};
 use concorde_resolve::consts::dk;
 
@@ -193,6 +194,148 @@ impl Solver<'_> {
         first
     }
 
+    /// `leaf_impl` for an ancestor impl whose header leaves parameters that only its where-clauses' projections
+    /// determine (rustc's `translate_args` through `fulfill_implication`): `impl<T, U> Trait for T where T:
+    /// WithAssoc<Item = U>` above `impl Trait for u8 {}` gives `U = <u8 as WithAssoc>::Item`, normalized with `env`.
+    fn leaf_impl_projected(&mut self, rec: u32, sel_args: u32, item: u32, env: u32) -> Option<(u32, Vec<u32>)> {
+        use crate::consts::pk;
+        let sel = self.w.impls[rec as usize];
+        let (tref, sargs) = (self.tcx.list(sel.tref).to_vec(), self.tcx.list(sel_args).to_vec());
+        let inst = self.tcx.subst_all(&tref, &sargs);
+        let header = |s: &mut Self, r: u32| {
+            let imp = s.w.impls[r as usize];
+            let mut st = UState::new(s.w.gen_total[imp.def as usize] as usize);
+            unify_args(&s.tcx, s.tcx.list(imp.tref), &inst, &mut st, false).then_some(st.pbind)
+        };
+        // Up the specialization chain; where the index made none (an impl with no `default` items specialized by an
+        // empty one), the one other impl of the trait whose header matches and that defines the item.
+        let mut r = rec;
+        let mut searched = false;
+        for _ in 0..16 {
+            if self.w.assoc_like(self.w.impls[r as usize].def, item).is_some() {
+                break;
+            }
+            r = match self.spec_parent_of(r) {
+                Some(p) => p,
+                None => {
+                    searched = true;
+                    let (exact, blanket) = self.w.impls_for(sel.trait_def, sel.simp);
+                    let cands: Vec<u32> = exact
+                        .chain(blanket)
+                        .map(|j| self.w.tent[j][2])
+                        .filter(|&x| x != r && self.w.assoc_like(self.w.impls[x as usize].def, item).is_some())
+                        .collect();
+                    let fit: Vec<u32> = cands.into_iter().filter(|&x| header(self, x).is_some()).collect();
+                    match fit[..] {
+                        [x] => x,
+                        _ => return None,
+                    }
+                }
+            };
+        }
+        if r == rec {
+            return None;
+        }
+        let imp = self.w.impls[r as usize];
+        let mut pbind = header(self, r)?;
+        // Only the case `leaf_impl` cannot do: parameters the header leaves open. (A header that binds everything
+        // was `leaf_impl`'s to take; the index's specialization parents are by header only, so `impl<F> Pattern for F
+        // where F: FnMut(char) -> bool` is recorded above `impl Pattern for MultiCharEqPattern<C>`, whose items are
+        // the trait's defaults, not the blanket impl's.)
+        if !searched && !pbind.contains(&UNSET) {
+            return None;
+        }
+        let preds: Vec<(u32, u32)> = self
+            .w
+            .preds_of(imp.def)
+            .iter()
+            .filter(|p| p.kind == pk::PROJ && p.tags & pk::TAG_PRED != 0 && !p.neg)
+            .map(|p| (p.a, p.b))
+            .collect();
+        for _ in 0..4 {
+            if !pbind.contains(&UNSET) {
+                break;
+            }
+            let mut progress = false;
+            for &(alias, term) in &preds {
+                // A term that names unbound parameters (`U`, `&'a T`), on an alias whose parameters are bound.
+                if term & crate::consts::CONST_TAG != 0
+                    || self.params_bound(term, &pbind)
+                    || !self.params_bound(alias, &pbind)
+                {
+                    continue;
+                }
+                let a = self.tcx.subst(alias, &pbind);
+                let sol = self.normalize(a, env);
+                if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET && sol.ans.term != 0 {
+                    let t = self.term(&sol);
+                    if self.tcx.flags(t) & crate::consts::tf::HAS_INFER != 0 {
+                        continue;
+                    }
+                    let mut st = UState::new(pbind.len());
+                    st.pbind = pbind.clone();
+                    if unify_args(&self.tcx, &[term], &[t], &mut st, false) {
+                        progress |= st.pbind != pbind;
+                        pbind = st.pbind;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        if pbind.contains(&UNSET) {
+            return None;
+        }
+        // An impl found by the search (not a recorded parent) must apply: its trait where-clauses hold.
+        if searched {
+            let clauses: Vec<(u32, u32)> = self
+                .w
+                .preds_of(imp.def)
+                .iter()
+                .filter(|p| p.kind == pk::TRAIT && p.tags & pk::TAG_PRED != 0 && !p.neg && p.a != 0)
+                .map(|p| (p.b, p.a))
+                .collect();
+            for (tr, a) in clauses {
+                let l = self.tcx.list(a).to_vec();
+                let args = self.tcx.subst_all(&l, &pbind);
+                if self.select(tr, &args, env).ans.status != Status::Ok {
+                    return None;
+                }
+            }
+        }
+        Some((r, pbind))
+    }
+
+    /// The parent of impl record `r` in its specialization chain (`None` at the root).
+    fn spec_parent_of(&mut self, r: u32) -> Option<u32> {
+        let p = self.w.spec_parent[r as usize];
+        (p != crate::consts::NONE).then_some(p)
+    }
+
+    /// Whether every type parameter in `t` has a binding in `pbind` (a walk of at most 256 nodes).
+    fn params_bound(&self, t: u32, pbind: &[u32]) -> bool {
+        let mut stack = vec![t];
+        let mut kids = vec![];
+        let mut n = 0;
+        while let Some(x) = stack.pop() {
+            n += 1;
+            if n > 256 {
+                return false;
+            }
+            if x == 0 || x == UNSET || x & crate::consts::CONST_TAG != 0 {
+                continue;
+            }
+            if self.tcx.kind(x) == tk::PARAM && pbind.get(self.tcx.ent(x)[1] as usize).is_none_or(|&b| b == UNSET) {
+                return false;
+            }
+            kids.clear();
+            self.tcx.kids(x, &mut kids);
+            stack.extend(kids.iter().copied());
+        }
+        true
+    }
+
     /// Resolves `item<args>` (full argument list, parent first) the way codegen does, with `env` as param env.
     pub fn resolve_instance(&mut self, item: u32, args: &[u32], env: u32) -> Instance {
         let parent = self.w.parent(item);
@@ -206,7 +349,10 @@ impl Solver<'_> {
             return Instance::Unresolved(sel.status, sel.why);
         }
         match sel.cand {
-            CandKind::Impl => match self.leaf_impl(sel.rec, sel.args, item) {
+            CandKind::Impl => match self
+                .leaf_impl(sel.rec, sel.args, item)
+                .or_else(|| self.leaf_impl_projected(sel.rec, sel.args, item, env))
+            {
                 Some((r, mut a)) => match self.w.assoc_like(self.w.impls[r as usize].def, item) {
                     Some(leaf) => {
                         a.extend_from_slice(&args[ntr..]);

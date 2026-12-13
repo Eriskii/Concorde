@@ -202,6 +202,10 @@ impl<'a> Flattener<'a> {
             self.for_await(i, parent);
             return;
         }
+        if kd == k::E_YEET {
+            self.yeet(i, parent);
+            return;
+        }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {
@@ -275,6 +279,20 @@ impl<'a> Flattener<'a> {
             };
             self.b.litval[me as usize] =
                 part.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u64::MAX);
+        }
+        // A numeric field name (`S { 1: x }`, the pattern `S { 0: a, .. }`): its number plus one (`Body::field_pos`).
+        let num_tok = match kd {
+            k::E_FIELD_INIT if a.flags(i) & k::F_FI_NUMERIC != 0 => Some(a.payload[i]),
+            k::PAT_FIELD if a.flags(i) & k::F_SHORTHAND == 0 => Some(a.tok_lo[i]),
+            _ => None,
+        };
+        if let Some(t) = num_tok
+            && ex.toks.kind.get(t as usize) == Some(&2)
+        {
+            let txt = ex.src.text(ex.toks.lo[t as usize], ex.toks.hi[t as usize]);
+            if let Ok(v) = std::str::from_utf8(txt).unwrap_or("").parse::<u64>() {
+                self.b.litval[me as usize] = v + 1;
+            }
         }
         if kd == k::PAT_LIT {
             let mut t = a.tok_lo[i];

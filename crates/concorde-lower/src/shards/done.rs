@@ -17,6 +17,8 @@ pub(super) struct Out {
     refs: Refs,
     /// Each static the shard referenced, with the shard's function id of its initializer.
     inits: Vec<(u32, u32)>,
+    /// The statics whose rooms hold their values (`Cx::static_value`).
+    vals: Vec<u32>,
     base_roots: Vec<(u32, u32)>,
     ms: f64,
     counts: [usize; 3],
@@ -61,6 +63,8 @@ impl Shard<'_> {
             .iter()
             .filter_map(|&(def, _, _)| Some((def, cx.fids.get(&Key::item(def, vec![]))?.0)))
             .collect();
+        let mut vals: Vec<u32> = cx.static_vals.as_ref().map_or(vec![], |v| v.keys().copied().collect());
+        vals.sort_unstable();
         let mut lowered = vec![false; m.n_funcs];
         for sp in &st.spans {
             lowered[sp.fid as usize] = true;
@@ -126,7 +130,7 @@ impl Shard<'_> {
         std::mem::forget(cx);
         let prep = crate::merge_data::prepare(&m, &base, &items)?;
         let app = Appendix { m, funcs, decl, items, prep };
-        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, base_roots, ms, counts, grave, flat_check })
+        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, grave, flat_check })
     }
 
     /// Points the records of the shard's flat functions at where the emitter put them (`placed`, in the order the shard
@@ -195,7 +199,7 @@ pub(super) fn merged(
         apps.push(o.app);
         graves.push(o.grave);
         named.push((o.tcx, o.mangle, o.keys));
-        rest.push((o.st, o.names, o.refs, o.inits, o.ms, o.counts));
+        rest.push((o.st, o.names, o.refs, o.inits, o.ms, o.counts, o.vals));
     }
     // The claims in order on one thread, the rodata strings merged on this one.
     claim_order.pull(&pool);
@@ -205,32 +209,52 @@ pub(super) fn merged(
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
     let flat_out = flat_done.as_ref().map(|d| &d.0);
-    let merged = merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check)?;
+    // What `main` reaches, replayed from the shards' logs beside the merge's copy and data layout (it needs only where
+    // each shard's functions went).
+    let rest_ref = &rest;
+    let replay = move |shifts: &[Shift], n_funcs: usize| {
+        let _span = trace::span("lower: what main reaches (replay, beside the merge)");
+        let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; n_funcs];
+        for (s, (r, sh)) in rest_ref.iter().zip(shifts).enumerate() {
+            for sp in &r.0.spans {
+                lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
+            }
+        }
+        let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> =
+            shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
+        let logs: Vec<ShardLog> =
+            rest_ref.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
+        let mut init_of: FxMap<u32, u32> = FxMap::default();
+        for (r, sh) in rest_ref.iter().zip(shifts) {
+            for &(def, f) in &r.3 {
+                init_of.entry(def).or_insert(sh.func(f));
+            }
+        }
+        let (reached, statics) = crate::refs::replay(n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
+        (reached, statics, init_of)
+    };
+    let (merged, (reached, statics, init_of)) =
+        merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
     st.missing_imports = merged.missing.map(|h| (h, merged.ext_calls, m.n_ops));
     drop(span);
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
-    // What `main` reaches.
-    let span = trace::span("lower: what main reaches (replay)");
-    let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; m.n_funcs];
-    for (s, (r, sh)) in rest.iter().zip(&shifts).enumerate() {
-        for sp in &r.0.spans {
-            lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
+    // A static whose value is data has no initializer to run: the merge kept one shard's room, so every shard that gave
+    // it room must have its value there (they all evaluate it the same way). Its initializer stays in the replay above:
+    // what the value points at is what the initializer refers to.
+    let mut val_of: FxMap<u32, bool> = FxMap::default();
+    for r in &rest {
+        for &(def, _) in &r.3 {
+            let v = r.6.binary_search(&def).is_ok();
+            val_of.entry(def).and_modify(|x| *x &= v).or_insert(v);
         }
     }
-    let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> = shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
-    let logs: Vec<ShardLog> = rest.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
-    let mut init_of: FxMap<u32, u32> = FxMap::default();
-    for (r, sh) in rest.iter().zip(&shifts) {
-        for &(def, f) in &r.3 {
-            init_of.entry(def).or_insert(sh.func(f));
-        }
-    }
-    let (reached, statics) = crate::refs::replay(m.n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
-    drop(logs);
-    drop(span);
     let mut inits = vec![];
     for &def in &statics {
+        if val_of.get(&def) == Some(&true) {
+            st.data_statics += 1;
+            continue;
+        }
         let off = cx.statics.get(&def).or_else(|| merged_statics.get(&def)).copied();
         let (Some(off), Some(&f)) = (off, init_of.get(&def)) else {
             return Err(format!("lowering: static {} reached from main has no data or initializer", cx.path(def)));
@@ -387,6 +411,7 @@ impl Namer {
                     fn_once: cx.sess.lang.fn_once,
                     panic_handler: cx.panic_handler,
                     user_krate: cx.user_krate,
+                    libs: &cx.libs,
                 };
                 for (f, k) in keys.iter().filter(|(f, _)| kept.get(*f as usize) == Some(&true)) {
                     out.push((*f, sc.symbol(k)));

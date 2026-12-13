@@ -199,6 +199,8 @@ pub struct Expander {
     /// For derive text and `include!`: created on first use; `lexer1` (one thread, no pool job) for small texts.
     pub(crate) lexer: Option<concorde_lex::cpu::CpuLexer>,
     pub(crate) lexer1: Option<concorde_lex::cpu::CpuLexer>,
+    /// Proc macros (`crate::procmacro`): the host and the stub crates, when the program has any.
+    pub pm: Option<Box<crate::procmacro::ProcMacros>>,
 }
 
 pub struct ExpandInput {
@@ -269,6 +271,7 @@ impl Expander {
             linked: vec![],
             lexer: None,
             lexer1: None,
+            pm: None,
         }
     }
 

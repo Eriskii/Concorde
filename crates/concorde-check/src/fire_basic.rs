@@ -26,7 +26,7 @@ impl Chk<'_> {
 
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
     /// same type: arms, `break` values, array elements).
-    fn arm_sources(&mut self, i: usize) -> Vec<u32> {
+    pub(crate) fn arm_sources(&mut self, i: usize) -> Vec<u32> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
         let mut v = vec![];
@@ -118,9 +118,13 @@ impl Chk<'_> {
                 }
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
-            // A type parameter (or an alias) bounded by `Deref` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`,
-            // `Pin::as_ref`'s `&*self.pointer`): `<P as Deref>::Target` from the environment.
-            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
+            // A type parameter, a rigid projection or an opaque type whose where-clauses (bounds) make it `Deref`:
+            // `<P as Deref>::Target` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`, `Pin::as_ref`'s `&*self.pointer`;
+            // PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`: it was unified with the target, and
+            // `Pin::deref_mut` returned the address of the pointer).
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
+                if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
+            {
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
             _ => None,
@@ -203,7 +207,7 @@ impl Chk<'_> {
                 self.never_to.insert(p.node, p.b);
             }
             if self.is_unresolved_var(to) {
-                self.diverging.push(p.b);
+                self.diverging.push((p.b, p.body));
             }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
@@ -526,8 +530,15 @@ impl Chk<'_> {
                 let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
+                // Still unknown after phase 0, the pointee is the target's (rustc's `coerce_unsized` fails on an
+                // unresolved `?T: Unsize<dyn ..>` unless `?T` must be sized, and then unifies: `PtrWrapper<?Trait>`, the
+                // result of `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>`, against `PtrWrapper<dyn Fn(u32) -> u32>`).
+                // A literal's `{integer}` is sized and stays an unsizing (`Box<{integer}>` to `Box<dyn Bar>`).
                 if self.is_infer(sx) && self.phase == 0 {
                     return Fire::Wait;
+                }
+                if self.is_infer(sx) && !self.is_lit_var(sx) {
+                    return self.unify_coerce(from, to);
                 }
                 if self.kind(sy) == tk::DYN {
                     // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide; one that drops auto traits,
@@ -539,6 +550,12 @@ impl Chk<'_> {
                     // `Box<S<A16>>` to `Box<S<dyn Tr>>`: a struct unsizing behind the pointer.
                     self.struct_unsize_unify(bi, sx, sy);
                 }
+                self.record_adj(p.node, Adj::Unsize);
+                Fire::Done
+            }
+            // `PtrWrapper<T>` to `PtrWrapper<Trait>` in a fn with `where PtrWrapper<T>: CoerceUnsized<PtrWrapper<Trait>>`:
+            // an unsizing the where-clause (or an impl) proves; the instance does it with its arguments.
+            (tk::ADT, tk::ADT) if self.coerce_unsized_holds(bi, from, to) => {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
@@ -583,6 +600,22 @@ impl Chk<'_> {
         let (px, py) = (*self.list(ex[2]).first()?, *self.list(ey[2]).first()?);
         let (px, py) = (self.shallow(px), self.shallow(py));
         (self.kind(py) == tk::DYN && self.kind(px) != tk::DYN).then_some((px, py))
+    }
+
+    /// Two different instances of one `CoerceUnsized` ADT without unknowns, `from: CoerceUnsized<to>` proven (by a
+    /// where-clause of the body's fn, or an impl).
+    fn coerce_unsized_holds(&mut self, bi: usize, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
+            return false;
+        }
+        let (rf, rt) = (self.resolve(from), self.resolve(to));
+        let infer = concorde_ty::consts::tf::HAS_INFER;
+        if rf == rt || (self.s.tcx.arg_flags(rf) | self.s.tcx.arg_flags(rt)) & infer != 0 {
+            return false;
+        }
+        let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
+        tr != 0 && tr != concorde_ty::consts::NONE && self.solve_trait(bi, tr, &[rf, rt], false) == Status::Ok
     }
 
     fn unify_coerce(&mut self, from: u32, to: u32) -> Fire {
@@ -804,6 +837,16 @@ impl Chk<'_> {
                 }
             }
         }
+        // `(|_| {}) as for<'a> fn(&'a ())`: a closure cast to a fn pointer is a coercion (the operand's adjustment
+        // makes the pointer, and the closure's inputs come from the pointer's).
+        if self.kind(target) == tk::FN_PTR {
+            let op = base + b.kid_list(n)[0];
+            let from = self.shallow(self.ty[op as usize]);
+            if self.kind(from) == tk::CLOSURE && !self.coerce_to.contains_key(&op) {
+                self.coerce_site(bi, op, from, target);
+                return Fire::Done;
+            }
+        }
         // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
         if self.kind(target) == tk::FN_PTR {
             let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
@@ -839,6 +882,27 @@ impl Chk<'_> {
                 }
             }
         }
+        // `ptr as SmartPtr<_>`, `w as PtrWrapper<[u8]>`: a cast between values of one ADT is a coercion cast (no
+        // other cast takes an ADT target), so it unifies, or with a `CoerceUnsized` ADT gives a slice argument the
+        // array argument's element type, as rustc's cast check coerces first.
+        if self.kind(target) == tk::ADT {
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.is_infer(from) && self.phase == 0 {
+                return Fire::Wait;
+            }
+            let (ef, et) = (self.ent(from), self.ent(target));
+            if ef[0] == tk::ADT && ef[1] == et[1] {
+                if !self.adt_coerces(et[1]) {
+                    self.unify(from, target);
+                } else if let (Some(&fa), Some(&ta)) = (self.list(ef[2]).first(), self.list(et[2]).first()) {
+                    let (sf, st) = (self.shallow(fa), self.shallow(ta));
+                    if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
+                        let (fe, te) = (self.ent(sf)[1], self.ent(st)[1]);
+                        self.unify(fe, te);
+                    }
+                }
+            }
+        }
         if b.kind[x as usize] == k::E_LIT {
             let from = self.ty[(base + x) as usize];
             let sf = self.shallow(from);
@@ -871,7 +935,7 @@ impl Chk<'_> {
             self.push_proj(bi, alias, out);
             let t = self.ty[p.node as usize];
             self.unify(t, out);
-            self.diverging.push(out);
+            self.diverging.push((out, bi as u32));
             return Fire::Done;
         }
         let args = self.list(e[2]);
@@ -880,7 +944,7 @@ impl Chk<'_> {
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
         if self.is_unresolved_var(args[0]) {
-            self.diverging.push(args[0]);
+            self.diverging.push((args[0], bi as u32));
         }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);

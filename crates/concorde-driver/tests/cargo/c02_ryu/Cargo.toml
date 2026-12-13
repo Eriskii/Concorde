@@ -1,0 +1,11 @@
+[package]
+name = "c02_ryu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ryu = "=1.0.23"
+
+# Not a member of the Concorde workspace.
+[workspace]

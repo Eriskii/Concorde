@@ -73,6 +73,7 @@ impl Cx<'_> {
 
     /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
+        let _p = crate::prof::span(crate::prof::sp::MONO);
         let s = self.tcx().subst(t, args);
         let s = self.norm(s)?;
         self.eval_consts(s, args)
@@ -473,6 +474,13 @@ impl Cx<'_> {
             .flatten();
         let Some((self_ty, trait_def, tref)) = imp else {
             let own = arg_names(self, args);
+            // A fn declared inside an impl's fn (a closure's owner): named through the impl (`krate::S<_>::m::f`).
+            let k = if parent == concorde_ty::consts::UNSET { u32::MAX } else { self.w.kind(parent) };
+            if !matches!(k, concorde_resolve::consts::dk::IMPL | concorde_resolve::consts::dk::TRAIT)
+                && let Some(name) = self.impl_item_name(def, args, depth)
+            {
+                return name;
+            }
             return format!("{}{own}", self.path(def));
         };
         let np = (self.w.gen_total[parent as usize] as usize).min(args.len());
@@ -499,6 +507,7 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
+        let _p = crate::prof::span(crate::prof::sp::TL);
         self.fix_shapes(t)?;
         self.measure_coros(t)?;
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
@@ -578,6 +587,7 @@ impl Cx<'_> {
         if let Some(&r) = self.nd.get(&t) {
             return r;
         }
+        let _p = crate::prof::span(crate::prof::sp::NEEDS_DROP);
         self.nd.insert(t, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,

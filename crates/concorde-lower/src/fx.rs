@@ -140,10 +140,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
     /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
     pub super_ext: bool,
-    /// `super let` bindings of the block being lowered that outlive it as temporaries of the enclosing statement.
-    pub super_pending: Vec<DropEnt>,
-    /// A `super let` initializer outside an extending block: what it extends goes to `super_pending`.
-    pub ext_super: bool,
+    /// The statement being lowered is a `super let` in a block no `let` extends: `stmt` leaves the temporaries it made
+    /// (and its binding) to the statement around the block (`let_stmt_in`).
+    pub hold_temps: bool,
     pub scopes: Vec<Vec<DropEnt>>,
     pub loops: Vec<LoopCx>,
     pub ret_ty: u32,
@@ -238,6 +237,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         tb: std::sync::Arc<TypedBody>,
         args: Vec<u32>,
     ) -> Self {
+        let _p = crate::prof::span(crate::prof::sp::FX_NEW);
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
@@ -267,8 +267,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             guard_aliased: vec![],
             cap_ents: vec![],
             super_ext: false,
-            super_pending: vec![],
-            ext_super: false,
+            hold_temps: false,
             scopes: vec![vec![]],
             loops: vec![],
             ret_ty: 0,
@@ -382,6 +381,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
             kind::TRACK => Fx::lower_track_shim(cx, m, key, fid),
+            kind::VSHIM => Fx::lower_vtable_shim(cx, m, key, fid),
             kind::CORO => Fx::lower_coro(cx, m, key, fid),
             kind::CORO_SHIM | kind::CORO_MOVE_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             kind::CORO_MOVE => Fx::lower_coro_move(cx, m, key, fid),
@@ -409,6 +409,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
     /// block, which jumps back to the body.
     pub fn finish(mut self) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::FINISH);
         self.b.trap();
         self.b.block();
         if self.coro.is_some() {

@@ -25,7 +25,7 @@ const DEPTH: u32 = 64;
 impl Chk<'_> {
     /// The merged type of the `c = 4` sites of the variable pending coercion `i` coerces into.
     pub fn coerce_many(&mut self, i: usize) -> Many {
-        let srcs: Vec<u32> = self.arm_srcs(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
+        let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
         if srcs.is_empty() {
             return Many::Open;
         }
@@ -62,6 +62,22 @@ impl Chk<'_> {
                 m = t;
             }
         }
+        // References that all agree with the merged type at the top (the same kind, pointees of one head, no array
+        // against a slice) unify one by one: rustc's first arm meets the fresh variable by unification, with no
+        // adjustment (rule 334).
+        if matches!(self.kind(m), tk::REF | tk::REF_MUT) {
+            let (mk, mp) = (self.kind(m), self.shallow(self.ent(m)[1]));
+            let agree = srcs.iter().all(|&s| {
+                let sp = self.shallow(self.ent(s)[1]);
+                self.kind(s) == mk
+                    && self.heads_compatible(sp, mp)
+                    && !(self.kind(sp) == tk::ARRAY && self.kind(mp) != tk::ARRAY)
+                    && self.fits(sp, mp, 0)
+            });
+            if agree {
+                return Many::Open;
+            }
+        }
         Many::Ty(m)
     }
 
@@ -71,20 +87,6 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let p = b.parent[(g - self.bi[bi].base) as usize];
         p != UNSET && b.kind[p as usize] == crate::ast::k::E_ARRAY
-    }
-
-    /// The sources of the sites of item `i`'s kind (`c`) into the same variable, in order (shallow-resolved).
-    fn arm_srcs(&mut self, i: usize) -> Vec<u32> {
-        let p = self.pend[i];
-        let to = self.shallow(p.b);
-        let mut v = vec![];
-        for j in 0..self.pend.len() {
-            let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == p.c && q.body == p.body && self.shallow(q.b) == to {
-                v.push(self.shallow(q.a));
-            }
-        }
-        v
     }
 
     /// The expected type of the variable item `i` coerces into: the known target of a live coercion of that variable

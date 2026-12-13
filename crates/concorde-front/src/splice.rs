@@ -251,7 +251,14 @@ impl Cx<'_> {
         }
         let kd = ex.arena.kind(old as usize);
         let exp = self.exp_at[old as usize];
-        if kd == k::MACRO_CALL && exp != NONE {
+        // An expanded call, or an item an attribute macro replaced (its expansion has the macro's id; a derive's has
+        // none): the output follows in the call's place.
+        if exp != NONE
+            && (kd == k::MACRO_CALL
+                || ((k::MOD..=k::MACRO2).contains(&kd)
+                    && kd != k::FILE
+                    && ex.expansions[exp as usize].macro_id != NONE))
+        {
             queue.push(Reverse((self.rank[exp as usize], exp)));
             return;
         }

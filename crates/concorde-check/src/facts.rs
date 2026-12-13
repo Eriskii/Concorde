@@ -26,6 +26,8 @@ pub struct Facts {
     /// Owner -> indices (in the full argument list) of its const parameters.
     pub const_params: FxMap<u32, Vec<u32>>,
     pub param_default: FxMap<u32, u32>,
+    /// Struct, enum, union or trait def -> the number of lifetime parameters it declares (only those with some).
+    pub lifetimes: FxMap<u32, u8>,
     /// Const parameter def -> its declared type.
     pub const_param_ty: FxMap<u32, u32>,
     /// Simplified self type -> inherent impl records (index into `World::impls`).
@@ -38,8 +40,8 @@ pub struct Facts {
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
     pub module_of: Vec<u32>,
-    /// Field def -> the module def its visibility is restricted to (private fields, `pub(crate)`, `pub(in ..)`);
-    /// public fields are absent.
+    /// Field def, or associated fn / const of an inherent impl -> the module def its visibility is restricted to
+    /// (private fields and methods, `pub(crate)`, `pub(in ..)`); public ones are absent.
     pub field_vis: FxMap<u32, u32>,
     /// Per def: crate index.
     pub krate: Vec<u32>,
@@ -97,5 +99,8 @@ impl Names for Facts {
     }
     fn generics_count(&self, def: u32) -> usize {
         self.gen_total.get(def as usize).copied().unwrap_or(0) as usize
+    }
+    fn lifetimes(&self, def: u32) -> usize {
+        self.lifetimes.get(&def).copied().unwrap_or(0) as usize
     }
 }

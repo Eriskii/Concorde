@@ -253,6 +253,17 @@ impl Solver<'_> {
                 }
             }
         }
+        // A strictly more specific header specializes only an impl whose where-clauses it implies (rustc's
+        // specialization graph holds overlapping impls only): `impl Foo for Vec<Box<i32>>` is no child of `impl<T:
+        // MyCopy> Foo for Vec<T>` when `Box<i32>: MyCopy` does not hold, so `Vec<?T>: Foo` stays ambiguous until `?T`
+        // is known (it took the specific one, `?T = Box<i32>`).
+        for &a in &impls {
+            for &b in &impls {
+                if a != b && self.header_covers(b, a) && !self.header_covers(a, b) {
+                    pairs.push((a, b));
+                }
+            }
+        }
         tw.spec_last.resize(pairs.len(), None);
         let mut res: FxMap<(u32, u32), bool> = FxMap::default();
         let mut waiting = false;
@@ -272,7 +283,7 @@ impl Solver<'_> {
                 return false;
             }
             if !s.header_covers(a, b) {
-                return true;
+                return res.get(&(a, b)).copied().unwrap_or(false);
             }
             res.get(&(a, b)).copied().unwrap_or(false) && !res.get(&(b, a)).copied().unwrap_or(false)
         };

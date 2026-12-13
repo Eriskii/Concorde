@@ -163,6 +163,29 @@ impl Fx<'_, '_, '_> {
             given[fi] = true;
         }
         self.arg_ents.truncate(mark);
+        // In a closure, a base it captured only field by field (`S { a, ..s }` captures `s.b`, edition 2021): each
+        // field taken is its own capture (`s` itself is no place there: "unbound local").
+        if let Some(b) = base
+            && self.clo.is_some()
+            && let Some((var, chain)) = self.chain_of_named(b)
+            && !self.locals.contains_key(&var)
+            && self.capture_place(var, &chain)?.is_none()
+        {
+            use concorde_check::capture_place::PK;
+            for fi in (0..fields.len()).filter(|&fi| !given[fi]) {
+                let mut projs = chain.clone();
+                projs.push(PK::Field(fi as u32, 0));
+                let (fpl, _) =
+                    self.capture_place(var, &projs)?.ok_or("a struct update's base field that is not captured")?;
+                let ftl = self.tl(ftys[fi])?;
+                let off = self.field_off(&tl, vi, fi)?;
+                self.copy(p.at(off), fpl, ftl.size);
+                if self.cx.needs_drop(ftys[fi]) {
+                    self.note_cap_ent_move(var, &projs);
+                }
+            }
+            return Ok(self.load_v(p, &tl));
+        }
         if let Some(b) = base {
             // The base is not an extending context: a temporary base is the statement's.
             let ext = std::mem::replace(&mut self.extending, false);

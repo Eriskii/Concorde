@@ -609,6 +609,11 @@ impl Fb<'_, '_, '_> {
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
+            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
+            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
+            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
+                false
+            }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
             k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),

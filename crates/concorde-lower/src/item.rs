@@ -383,8 +383,19 @@ impl Fx<'_, '_, '_> {
     /// A use of a const: the value of a call of its (argument-less) initializer instance.
     pub fn const_inst(&mut self, def: u32, args: Vec<u32>, t: u32) -> R<V> {
         use concorde_ty::solve_cpu::Instance;
+        let mut args = args;
         if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == concorde_resolve::consts::dk::TRAIT {
-            return Err(format!("trait const {} without its Self type", self.cx.path(def)));
+            // `Zero::ZERO` as a pattern: the checker names no `Self`; a const of type `Self` has the use's type.
+            let decl = self.cx.w.ty_of[def as usize];
+            if decl != 0
+                && self.cx.w.gen_total[def as usize] == 1
+                && self.cx.tkind(decl) == concorde_ty::consts::tk::PARAM
+                && self.cx.ent(decl)[1] == 0
+            {
+                args = vec![t];
+            } else {
+                return Err(format!("trait const {} without its Self type", self.cx.path(def)));
+            }
         }
         let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
             Instance::Item { def, args } => (def, args),

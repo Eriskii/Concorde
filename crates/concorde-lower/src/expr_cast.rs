@@ -232,7 +232,7 @@ impl Fx<'_, '_, '_> {
     /// Whether `&n` is promoted to a static (rustc's promotion of constant expressions): literals, consts, unit and
     /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
     /// needs no drop and has no interior mutability.
-    fn promotable(&mut self, n: u32) -> R<bool> {
+    pub(crate) fn promotable(&mut self, n: u32) -> R<bool> {
         let mut nested = vec![];
         if !self.promotable_expr(n, &mut nested) {
             return Ok(false);
@@ -313,6 +313,11 @@ impl Fx<'_, '_, '_> {
                     self.cx.w.kind(def),
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
+            }
+            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
+            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
+            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
+                false
             }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
             k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
@@ -601,4 +606,11 @@ impl Fx<'_, '_, '_> {
         self.enter(done);
         Ok((res, ty))
     }
+}
+
+/// Whether the cast `n` of `op` (types `ty` per node) turns a pointer, reference or fn into an integer.
+pub(crate) fn exposes_address(tcx: &concorde_ty::solve_cpu::tcx::Tcx, ty: &[u32], n: u32, op: u32) -> bool {
+    let kind = |c: u32| tcx.kind(ty[c as usize]);
+    matches!(kind(n), tk::INT | tk::UINT)
+        && matches!(kind(op), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_PTR | tk::FN_DEF)
 }

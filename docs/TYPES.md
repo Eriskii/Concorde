@@ -1733,6 +1733,9 @@ Further items of check7's (rule numbers 320-339 being used up):
     or array the pointee's autoderef chain reaches (`&boxed as &[_]` with `boxed: Box<[i32]>`, a `Vec<T>`): rustc's
     cast check coerces first (tests/ui `iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`). The lowerer makes
     the dereferences (`LOWER.md`, "lower6").
+541. **`PointeeSized` in a trait object is no bound** (`lower_dyn.rs`): rustc removes it before the solver, so `dyn
+    PointeeSized + Send` is `dyn Send` (one `TypeId`, tests/ui `dyn-compatibility/pointeesized.rs`). Types in
+    signatures (concorde-ty's lowering) keep it.
 
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,

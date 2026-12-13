@@ -1109,7 +1109,7 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
 
 ### The lowering long tail ("lower6", 2026-12-13)
 
-Regression programs `tests/m4/f62`-`f68`, `tests/m6/u17`, `tests/m7/d34`.
+Regression programs `tests/m4/f62`-`f69`, `tests/m6/u17`, `tests/m7/d34`.
 
 - **`Fn*` methods of a closure named as methods or paths** (`zero.call_mut(())`, `f.call((x,))`,
   `FnOnce::call_once(c, args)`): the solver answers with the closure's body, whose stand-in def is past the world's
@@ -1163,6 +1163,16 @@ Regression programs `tests/m4/f62`-`f68`, `tests/m6/u17`, `tests/m7/d34`.
   different address in each (`match/match-ref-mut-stability`).
 - **Libtest from a module file**: the driver looks for `extern crate test;` (and `proc_macro`) in the program's module
   files too, not only its root (`numbers-arithmetic/saturating-float-casts.rs`).
+- **A constant scrutinee a `let` borrows** (`let [_, ref x @ .., _] = [N(1), ..];`, `pat.rs` `scrutinee`) is promoted;
+  in a const or static initializer the value goes in the data image, the const's memory (it was the evaluation's frame,
+  read back as zeros: `array-slice-vec/subslice-patterns-const-eval`). A pointer, reference or fn cast to an integer is
+  never promoted (`exposes_address`: `&(square as usize)` gave the evaluator's fake address, `mir/mir_coercions`); the
+  flat walk has the same rule.
+- **A trait const of type `Self` named without its `Self`** (`Zero::ZERO` as a pattern, `item.rs` `const_inst`) has
+  the use's type as `Self` (`consts/const_in_pattern/issue-73431`).
+- **A struct update in a closure that captured the base field by field** (`S { a, ..s }` captures `s.b` in edition
+  2021, `aggr.rs`): each field taken is its own capture, moved out of the environment of a `FnOnce` closure (`s` was
+  "unbound local", `2229_closure_analysis/run_pass/fru_syntax`).
 
 ### Coroutine layouts as rustc's ("lower5", 2026-12-13)
 

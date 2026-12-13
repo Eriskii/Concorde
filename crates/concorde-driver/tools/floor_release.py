@@ -5,27 +5,16 @@ GPU lock's wait taken out too), then every executable run `--exec` times (median
 
 usage: floor_release.py OUT [--runs N] [--exec N] [program.rs ...]
 """
-import os, re, shutil, statistics, subprocess, sys, time
+import os, re, sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
+from harness import CONCORDE, HERE, TRIP, median as med, run as run_bytes, text, tool_path
+
 BENCH = os.path.join(HERE, "floor_bench")
 
 
-def rustc_path():
-    p = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True, close_fds=False).stdout.strip()
-    return p or "rustc"
-
-
-def run(cmd, timeout=600):
-    t = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False)
-    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"), (time.perf_counter() - t) * 1e3
-
-
-def med(v):
-    return statistics.median(v) if v else float("nan")
+def run(cmd):
+    rc, out, err, ms = run_bytes(cmd)
+    return rc, text(out), text(err), ms
 
 
 def main():
@@ -44,8 +33,7 @@ def main():
             progs.append(os.path.abspath(a))
     progs = progs or sorted(os.path.join(BENCH, f) for f in os.listdir(BENCH) if f.endswith(".rs"))
     os.makedirs(out, exist_ok=True)
-    rustc = rustc_path()
-    trip = os.path.join(os.environ.get("TMPDIR", "/tmp/"), "concorde-gpu.tripped")
+    rustc, trip = tool_path("rustc"), TRIP
     print("%-14s %-6s | %9s %9s %9s | %9s %9s | %s" % ("program", "opt", "rustc ms", "conc ms", "conc-lock", "run rustc", "run conc", "same output"))
     for p in progs:
         name = os.path.splitext(os.path.basename(p))[0]

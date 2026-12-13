@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pgo.sh: builds `concorde` with profile-guided optimization (docs/SPEED.md, "Speed round four").
+# pgo.sh: builds `concorde` with profile-guided optimization (docs/SPEED.md, "How to measure").
 #
 #   crates/concorde-driver/tools/pgo.sh [OUT]    OUT: the optimized binary (default target/pgo/concorde)
 #

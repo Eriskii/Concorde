@@ -373,11 +373,11 @@ Std is built at opt-level 0 (no MIR inlining), like our pipeline; at `-O` rustc'
 
 ### std recipe
 
-`crates/concorde-oracle/mkstd.sh` builds the dependency graph that `std`'s `--extern` flags need and, with `--dump`,
-produces the dump:
+`crates/concorde-oracle/mkstd.sh` builds the dependency graph that `std`'s `--extern` flags need and, with `--dump`
+or `--check`, the dumps:
 
 ```
-crates/concorde-oracle/mkstd.sh [--force] [--dump]
+crates/concorde-oracle/mkstd.sh [--force] [--dump] [--check]
 RUSTC_BOOTSTRAP=1 cargo build --release -p concorde-oracle --features rustc    # once, and after oracle changes
 ```
 
@@ -395,11 +395,9 @@ RUSTC_BOOTSTRAP=1 cargo build --release -p concorde-oracle --features rustc    #
   feature="..."` list, `--extern priv:compiler_builtins=...` and one `--extern name=...rmeta` per direct dependency,
   `STD_ENV_ARCH=aarch64`). rustc 1.99.1: 10,320 items, 2,366 expansion lines (1,441 invocations, 925 with tokens),
   0.3 s, byte-identical on every run.
-- Why a plain `--extern` list failed before (E0460, "found possibly newer version of crate `compiler_builtins` which
-  `alloc` depends on"): rustc loads the dependencies of `alloc`, `libc`, `unwind`, `miniz_oxide`... by name and hash from
-  the `-L` search paths, never from `--extern`, and the only search path was the toolchain's sysroot, whose
-  `compiler_builtins` and `rustc_std_workspace_core` are different builds (different hash). The artifacts were not
-  stale; the oracle now adds `-L dependency=DIR` for the directory of each `--extern` file.
+- `--check` dumps `--items --typeck` of core, alloc and std into `target/oracle/check-{core,alloc,std}`: what
+  concorde-check's `check` example compares against (docs/AGENTS.md, "Type checker against the oracle"; CPU only, a few
+  minutes).
 
 ## Measured (rustc 1.99.1, release oracle, M-series Mac, one thread)
 

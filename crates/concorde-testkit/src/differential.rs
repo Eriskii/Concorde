@@ -73,8 +73,7 @@ pub fn select<'a>(cases: &'a [TestCase], filter: &Filter) -> Vec<&'a TestCase> {
 }
 
 fn short(s: &str) -> String {
-    let t: String = s.chars().take(400).collect();
-    if s.chars().count() > 400 { format!("{t}...") } else { t }
+    crate::concorde::short(s, 400)
 }
 
 fn entry(case: &TestCase, kind: &str, detail: String) -> Entry {

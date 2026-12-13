@@ -13,75 +13,38 @@ target directory holds manifests and the executables, a rustc one the dependenci
 Builds run offline (`--offline --locked`), with `CARGO_BUILD_JOBS=6`. A build that dies silently (a signal, a
 timeout, a failure without an `error` line) is retried up to twice, with a note. Prints `passed N / M` like run_m1.py.
 """
-import os, re, shutil, statistics, subprocess, sys, tempfile, time
+import os, shutil, statistics, sys, tempfile, time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+from harness import ROOT, cargo_env, first_diff, first_error, run, thread_ids_out, tool_path
+
 CORPUS = os.path.join(ROOT, "crates", "concorde-driver", "tests", "cargo")
-CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
 # The programs gates.sh builds (`--set gate`): small, and between them libraries named like std-graph crates (`memchr`,
 # `hashbrown`: the crate disambiguator), macros across crates, `#[cfg]` on call arguments (ryu), `expr` fragments
-# without separators (hex), and a build script with generated code, cfgs and env; (agent "corpus") a 2015 build
-# script dependency with a `let` struct pattern (memoffset), a static's length naming a const of its fn (crossbeam),
-# arrays without an expectation (either), an 8064-element static (unicode-ident), `Lazy<T, F>`'s deref obligation
-# (once_cell), and a `Log` impl (log); and (agent "pm2") a proc-macro crate (its manifest under rustc's dylib name, the
-# program's build with its macro host); and (agent "corpus2") syn-based derives in macro hosts (thiserror, serde_derive
-# with serde and serde_json), clap's builder, num-bigint and tinyvec; and (agent "corpus3") nom's 44-parameter tuple impls,
-# rayon's thread pool, rand_chacha (zerocopy's opaque `&impl ByteSlice`), blake3 (an impl header's const length),
-# petgraph with ordered-float (derive defaults with bindings, `self.0.$method`), smallvec's unions with arrayvec, and
-# env_logger; and (agent "corpus4") futures (`select!`'s projection on an open alias, `Pin<Box<[T]>>`, `join!` through
-# the crate's own `use`s), http with httparse (2018 `pat` fragments, nested statement macros) and flate2 with
-# miniz_oxide (`::core::..` in a signature beside an `inflate::core` module).
+# without separators (hex), a build script with generated code, cfgs and env, a 2015 build script dependency with a
+# `let` struct pattern (memoffset), a static's length naming a const of its fn (crossbeam), arrays without an
+# expectation (either), an 8064-element static (unicode-ident), `Lazy<T, F>`'s deref obligation (once_cell), a `Log`
+# impl (log), a proc-macro crate (its manifest under rustc's dylib name, the program's build with its macro host),
+# syn-based derives in macro hosts (thiserror, serde_derive with serde and serde_json), clap's builder, num-bigint,
+# tinyvec, nom's 44-parameter tuple impls, rayon's thread pool, rand_chacha (zerocopy's opaque `&impl ByteSlice`),
+# blake3 (an impl header's const length), petgraph with ordered-float (derive defaults with bindings,
+# `self.0.$method`), smallvec's unions with arrayvec, env_logger, futures (`select!`'s projection on an open alias,
+# `Pin<Box<[T]>>`, `join!` through the crate's own `use`s), http with httparse (2018 `pat` fragments, nested statement
+# macros), flate2 with miniz_oxide (`::core::..` in a signature beside an `inflate::core` module), and aho-corasick and
+# crossbeam-channel (a moved receiver part dropped again, a tuple stored short of its expected type's size).
 GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags",
         "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log",
         "p01_proc_macro", "p01_thiserror", "p02_serde_derive", "c30_serde_json", "c33_clap", "c31_num_bigint",
         "c18_tinyvec", "c25_nom", "c37_rayon", "c43_rand_chacha", "c45_blake3", "c55_petgraph_ordered_float",
         "c53_smallvec_arrayvec", "c48_env_logger", "c40_futures", "c56_http_httparse", "c57_flate2_miniz",
-        # (Guards of agent mc1's memory-corrupting miscompiles: a moved receiver part dropped again, a tuple stored
-        # short of its expected type's size.)
         "c21_aho_corasick", "c38_crossbeam_channel"]
 
 
-def cargo_path():
-    if shutil.which("cargo"):
-        return "cargo"
-    out = subprocess.run(["rustup", "which", "cargo"], capture_output=True, text=True, close_fds=False).stdout.strip()
-    return out or "cargo"
-
-
-CARGO = cargo_path()
-
-
-def run(cmd, env=None, cwd=None, timeout=600):
-    # `close_fds=False`: posix_spawn (see run_m1.py).
-    t = time.time()
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env, cwd=cwd)
-        return p.returncode, p.stdout, p.stderr, time.time() - t
-    except subprocess.TimeoutExpired:
-        return "timeout", b"", b"", time.time() - t
-
-
-def norm_err(b):
-    return re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
-
-
 def build(prog, target, concorde):
-    env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_BUILD_JOBS="6", CARGO_TERM_COLOR="never")
-    env.pop("RUSTC_BOOTSTRAP", None)
-    env["PATH"] = os.path.dirname(shutil.which(CARGO) or CARGO) + ":" + env.get("PATH", "")
-    if concorde:
-        env["RUSTC"] = CONCORDE
-    else:
-        env.pop("RUSTC", None)
-    return run([CARGO, "build", "--offline", "--locked"], env=env, cwd=os.path.join(CORPUS, prog))
-
-
-def first_error(err):
-    lines = [l for l in err.decode(errors="replace").splitlines() if l.strip()]
-    pick = [l for l in lines if "error" in l.lower()]
-    return (pick[0] if pick else (lines[-1] if lines else "?"))[:200]
+    """A clean or no-op `cargo build` of `prog`: (status, stdout, stderr, wall seconds)."""
+    rc, out, err, ms = run([tool_path("cargo"), "build", "--offline", "--locked"], 600, cargo_env(target, concorde),
+                           os.path.join(CORPUS, prog))
+    return rc, out, err, ms / 1e3
 
 
 def main():
@@ -142,21 +105,19 @@ def main():
         if not ok_build:
             continue
         exe = lambda t: os.path.join(t, "debug", p)
-        rrc, rout, rerr, _ = run([exe(rt)], timeout=60)
-        mrc, mout, merr, _ = run([exe(ct)], timeout=60)
+        rrc, rout, rerr, _ = run([exe(rt)], 60)
+        mrc, mout, merr, _ = run([exe(ct)], 60)
         med = {k: statistics.median(v) * 1e3 if v else float("nan") for k, v in times.items()}
-        if (rrc, rout, norm_err(rerr)) == (mrc, mout, norm_err(merr)):
+        if (rrc, rout, thread_ids_out(rerr)) == (mrc, mout, thread_ids_out(merr)):
             passed += 1
             rows.append((p, med))
         else:
             if mrc != rrc:
                 why = "exit %s vs %s" % (mrc, rrc)
             elif mout != rout:
-                a, b = mout.decode(errors="replace").splitlines(), rout.decode(errors="replace").splitlines()
-                k = next((i for i in range(max(len(a), len(b))) if (a[i:i + 1] or ["<none>"]) != (b[i:i + 1] or ["<none>"])), 0)
-                why = "stdout line %d: got %r want %r" % (k + 1, (a[k:k + 1] or ["<none>"])[0][:80], (b[k:k + 1] or ["<none>"])[0][:80])
+                why = "stdout " + (first_diff(mout, rout, 80) or "differs")
             else:
-                why = "stderr differs: got %r" % norm_err(merr)[-200:]
+                why = "stderr differs: got %r" % thread_ids_out(merr)[-200:]
             fails.append((p, "RUN: " + why))
         if not keep:
             shutil.rmtree(os.path.join(out, p), ignore_errors=True)

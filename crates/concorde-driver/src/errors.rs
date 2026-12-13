@@ -5,35 +5,63 @@
 //! if called, counted on the scoreboard (and warned about when main reaches it, `pipeline::build`).
 
 use concorde_check::ast::{Body, NONE};
-use concorde_check::errors::{TypeErr, ek};
+use concorde_check::errors::ek;
 use concorde_check::exec::Verdict;
 use concorde_check::facts::Facts;
 use concorde_check::typed::TypedBody;
 use concorde_expand::driver::Expander;
 use std::path::Path;
 
-/// The source location of `tok`: the first token of the outermost macro call whose expansion made it (tokens a macro
-/// copied from its arguments keep their own place), as `file:line:col` with the file as the user named it.
-fn place(ex: &Expander, tok: u32, user_file: &str) -> Option<String> {
-    let mut tok = tok;
-    let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
-    for _ in 0..256 {
-        if c == 0 {
-            break;
-        }
-        let Some(x) = ex.hyg.ctx.get(c as usize).and_then(|d| ex.hyg.expn.get(d.expn as usize)) else { break };
-        tok = x.call_tok;
-        c = x.call_ctx;
-    }
-    let (path, line, col) = ex.locate(tok as usize)?;
-    Some(format!("{}:{line}:{col}", shown(&path, user_file)))
+/// Where errors are shown: a token's place is the first token of the outermost macro call whose expansion made it
+/// (tokens a macro copied from its arguments keep their own place), as `file:line:col` with the file as the user named
+/// it.
+pub struct Places<'a> {
+    pub ex: &'a Expander,
+    /// The arena node of each node of the merged tree (`World::merged_old`).
+    pub merged_old: &'a [u32],
+    pub user_file: &'a str,
 }
 
-/// The location of arena node `node` (a def's `World::defs[..].node`): its first token, through `merged_old`.
-pub fn arena_place(ex: &Expander, merged_old: &[u32], node: u32, user_file: &str) -> Option<String> {
-    let old = *merged_old.get(node as usize)?;
-    let tok = *ex.arena.tok_lo.get(old as usize)?;
-    place(ex, tok, user_file)
+impl Places<'_> {
+    fn tok(&self, tok: u32) -> Option<String> {
+        let ex = self.ex;
+        let mut tok = tok;
+        let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
+        for _ in 0..256 {
+            if c == 0 {
+                break;
+            }
+            let Some(x) = ex.hyg.ctx.get(c as usize).and_then(|d| ex.hyg.expn.get(d.expn as usize)) else { break };
+            tok = x.call_tok;
+            c = x.call_ctx;
+        }
+        let (path, line, col) = ex.locate(tok as usize)?;
+        Some(format!("{}:{line}:{col}", shown(&path, self.user_file)))
+    }
+
+    /// The place of merged-tree node `node` (a def's `World::defs[..].node`): its first token.
+    fn arena(&self, node: u32) -> Option<String> {
+        let old = *self.merged_old.get(node as usize)?;
+        let tok = *self.ex.arena.tok_lo.get(old as usize)?;
+        self.tok(tok)
+    }
+
+    /// The place of node `n` of `b` (the nearest node up the tree that has a token; `NONE`: the body's first such
+    /// node).
+    fn node(&self, b: &Body, n: u32) -> Option<String> {
+        let mut x = n;
+        for _ in 0..4096 {
+            if x == NONE || x as usize >= b.len() {
+                break;
+            }
+            if b.tok[x as usize] != NONE {
+                return self.tok(b.tok[x as usize]);
+            }
+            x = b.parent[x as usize];
+        }
+        let t = b.tok.iter().copied().find(|&t| t != NONE)?;
+        self.tok(t)
+    }
 }
 
 /// `path` as rustc names it: the root file as given on the command line, the crate's other files relative to its
@@ -51,22 +79,6 @@ fn shown(path: &Path, user_file: &str) -> String {
         }
     }
     path.to_string_lossy().to_string()
-}
-
-/// The location of node `n` of `b` (the nearest node up the tree that has a token; `NONE`: the body's first such node).
-fn node_place(ex: &Expander, b: &Body, n: u32, user_file: &str) -> Option<String> {
-    let mut x = n;
-    for _ in 0..4096 {
-        if x == NONE || x as usize >= b.len() {
-            break;
-        }
-        if b.tok[x as usize] != NONE {
-            return place(ex, b.tok[x as usize], user_file);
-        }
-        x = b.parent[x as usize];
-    }
-    let t = b.tok.iter().copied().find(|&t| t != NONE)?;
-    place(ex, t, user_file)
 }
 
 /// One error of a body: the message and where.
@@ -88,12 +100,17 @@ fn of_node(tb: &TypedBody, n: u32) -> Found {
 }
 
 /// The errors of a typed body that is not clean (its verdict's when the body carries none).
-pub fn of_body(ex: &Expander, tb: &TypedBody, v: &Verdict, user_file: &str) -> Vec<Found> {
-    let at = |e: &TypeErr| node_place(ex, &tb.body, e.node, user_file);
+fn of_body(places: &Places, tb: &TypedBody, v: &Verdict) -> Vec<Found> {
     let mut out: Vec<Found> = tb
         .errors
         .iter()
-        .map(|e| Found { def: tb.def, kind: e.kind, msg: e.msg.clone(), at: at(e), ..of_node(tb, e.node) })
+        .map(|e| Found {
+            def: tb.def,
+            kind: e.kind,
+            msg: e.msg.clone(),
+            at: places.node(&tb.body, e.node),
+            ..of_node(tb, e.node)
+        })
         .collect();
     if out.is_empty() && *v != Verdict::Clean {
         let (kind, msg) = match v {
@@ -105,9 +122,55 @@ pub fn of_body(ex: &Expander, tb: &TypedBody, v: &Verdict, user_file: &str) -> V
             }
             Verdict::Clean => unreachable!(),
         };
-        out.push(Found { def: tb.def, kind, msg, at: node_place(ex, &tb.body, NONE, user_file), ..of_node(tb, NONE) });
+        out.push(Found { def: tb.def, kind, msg, at: places.node(&tb.body, NONE), ..of_node(tb, NONE) });
     }
     out
+}
+
+/// The errors that fail the build (docs/TYPES.md, rules 240-259): those of the crates `own` (the user crate first, then
+/// the libraries compiled from source with it, whose own `concorde rustc` compiles nothing) in the bodies that failed
+/// before the check (`fails`), the typed bodies (`typed`, with their verdicts) and the item headers. A lenient error
+/// fails nothing. `CONCORDE_TYPE_ERRORS=<file>` lists every crate's errors there (`list`; `crate_names` by crate).
+#[allow(clippy::too_many_arguments)]
+pub fn of_build<'b>(
+    places: &Places,
+    f: &Facts,
+    sw: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    fails: &[(u32, &str)],
+    typed: impl Iterator<Item = (&'b TypedBody, &'b Verdict)>,
+    own: &[u32],
+    crate_names: impl FnOnce() -> Vec<String>,
+) -> Vec<Found> {
+    let all = std::env::var_os("CONCORDE_TYPE_ERRORS").is_some();
+    let krate = |d: u32| f.krate.get(d as usize).copied().unwrap_or(u32::MAX);
+    let (mut failing, mut listed) = (vec![], vec![]);
+    let mut found = |k: u32, e: Found| {
+        if own.contains(&k) && e.kind & ek::LENIENT == 0 {
+            failing.push(e.clone());
+        }
+        if all {
+            listed.push((k, e));
+        }
+    };
+    for &(d, why) in fails {
+        let msg = format!("body not prepared: {why}");
+        found(krate(d), Found { def: d, kind: 0, msg, at: None, node: NONE, node_kind: "-" });
+    }
+    for (tb, v) in typed {
+        // (A clean body may still carry lenient errors, recorded only for the list.)
+        let k = krate(tb.def);
+        if (*v != Verdict::Clean || (all && !tb.errors.is_empty())) && (all || own.contains(&k)) {
+            of_body(places, tb, v).into_iter().for_each(|e| found(k, e));
+        }
+    }
+    for &k in own {
+        of_headers(sw, tcx, f, k, places).into_iter().for_each(|e| found(k, e));
+    }
+    if all {
+        list(&listed, f, &crate_names());
+    }
+    failing
 }
 
 /// Prints the user crate's errors (rustc's layout: the message, then where and in which item) and the build's error.
@@ -133,7 +196,7 @@ pub fn report(found: &[Found], f: &Facts) -> String {
 /// `CONCORDE_TYPE_ERRORS=<file>` (a dev aid): every error of every crate, one line each,
 /// `crate<TAB>kind<TAB>item<TAB>place<TAB>message<TAB>#node kind`; the kind of an error of a group that is off by
 /// default reads `lenient <kind>` (it fails no build).
-pub fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
+fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
     let Some(path) = std::env::var_os("CONCORDE_TYPE_ERRORS") else { return };
     use std::io::Write;
     let Ok(mut out) = std::fs::File::create(path) else { return };
@@ -150,12 +213,12 @@ pub fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
 /// The user crate's item headers that do not lower: a type that names nothing (`struct S { x: NoSuch }`, `fn f() ->
 /// NoSuch`), a bound on a trait that resolves to nothing, an impl of one. rustc rejects them whether or not a body
 /// uses the item; the checker only sees what bodies use.
-pub fn of_headers(
+fn of_headers(
     sw: &concorde_ty::solve_cpu::World,
     tcx: &concorde_ty::solve_cpu::Tcx,
     f: &Facts,
     user: u32,
-    at: &dyn Fn(u32) -> Option<String>,
+    places: &Places,
 ) -> Vec<Found> {
     use concorde_ty::consts::tf;
     let mut out = vec![];
@@ -189,7 +252,7 @@ pub fn of_headers(
     let mut push = |d: u32, how: u8, msg: String| {
         let node = sw.defs.get(d as usize).map_or(NONE, |x| x.node);
         let kind = if how == 1 { ek::ERROR_TYPE | ek::LENIENT } else { ek::ERROR_TYPE };
-        out.push(Found { def: d, kind, msg, at: at(node), node: NONE, node_kind: "-" });
+        out.push(Found { def: d, kind, msg, at: places.arena(node), node: NONE, node_kind: "-" });
     };
     for d in 0..sw.defs.len() as u32 {
         if f.krate.get(d as usize) != Some(&user) {

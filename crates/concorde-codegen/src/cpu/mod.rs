@@ -129,6 +129,8 @@ unsafe impl Send for ModRef<'_> {}
 unsafe impl Sync for ModRef<'_> {}
 
 const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
+/// An op names a block or function that does not exist (`cg_emit`'s third status word).
+pub const BAD_ID_MSG: &str = "names a block or function that does not exist";
 const NO_FIT_MSG: &str = "value does not fit its field";
 const OUT_MSG: &str = "names a block of another function";
 
@@ -141,16 +143,18 @@ pub enum CompileError {
 }
 
 impl CompileError {
-    /// The message `compile` has always given: the last op without a stencil, else the last op whose value does not
-    /// fit (the same op and text as the GPU back end reports).
+    /// The message the GPU back end gives for the same ops: the last op naming a block or function that does not exist,
+    /// else the last op without a stencil, else the last op whose value does not fit.
     pub fn message(&self, m: &ModuleBuf) -> String {
         match self {
             CompileError::Other(e) => e.clone(),
             CompileError::Ops(v) => {
                 let pick = |why: &str| v.iter().filter(|x| x.1 == why).map(|x| x.0).max();
-                let (i, why) = match pick(NO_STENCIL_MSG) {
-                    Some(i) => (i, NO_STENCIL_MSG),
-                    None => (pick(NO_FIT_MSG).unwrap_or(0), NO_FIT_MSG),
+                let (i, why) = match (pick(BAD_ID_MSG), pick(NO_STENCIL_MSG), pick(NO_FIT_MSG)) {
+                    (Some(i), ..) => (i, BAD_ID_MSG),
+                    (None, Some(i), _) => (i, NO_STENCIL_MSG),
+                    (None, None, Some(i)) => (i, NO_FIT_MSG),
+                    _ => (pick(OUT_MSG).unwrap_or(0), OUT_MSG),
                 };
                 format!("codegen error at op {i} ({:?}): {why}", m.ops()[i as usize])
             }
@@ -375,14 +379,16 @@ impl CpuBackend {
         ident: &str,
         sink: Sink<'_>,
     ) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
+        crate::macho::check_ids(m).map_err(CompileError::Other)?;
         let mr = ModRef(m);
         let t = Instant::now();
-        let funcs = self.strip.then(|| {
+        // What the frontend worked out ahead (`ModuleBuf::strip_plan`), else worked out here.
+        let funcs = (self.strip && m.strip_plan.is_none()).then(|| {
             let _span = concorde_cpu::trace::span("codegen: what the image keeps");
             Funcs::reachable(m)
         });
         let strip_ms = t.elapsed().as_secs_f64() * 1e3;
-        let fr = funcs.as_ref();
+        let fr = if self.strip { funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
         std::thread::scope(|s| {
             // The image template (host work, no pool) is built beside the measure pass.
             let h = s.spawn(move || {
@@ -433,6 +439,9 @@ impl CpuBackend {
         };
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
         let (mut img, image_ms) = image.join().map_err(|_| CompileError::Other("image template panicked".into()))?;
+        if let Some(e) = img.error.take() {
+            return Err(CompileError::Other(e));
+        }
         tm.image_ms = image_ms;
 
         // layout, static image
@@ -491,6 +500,9 @@ impl CpuBackend {
                 debug_assert!(w0 + nw <= text_words);
                 let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
                 let st = emit::emit_op(&ctx, &ops[i], words, text_vm + 4 * w0 as u64);
+                if st.bad_id {
+                    bad.push((i as u32, BAD_ID_MSG, true));
+                }
                 if st.no_stencil || st.bad {
                     bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, true));
                 }
@@ -552,6 +564,9 @@ impl CpuBackend {
                                 &mut scratch[..nw]
                             };
                             let st = emit::emit_op_id(&lctx, &ops[i], ids[i - s], words, text_vm + 4 * w0 as u64);
+                            if st.bad_id {
+                                bad.push((i as u32, BAD_ID_MSG, live));
+                            }
                             if st.no_stencil || st.bad {
                                 bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
                             }

@@ -20,6 +20,8 @@ pub struct Image {
     pub ro_pad: u32,
     pub data_pad: u32,
     pub fixups_len: u32,
+    /// Bytes of `__LINKEDIT` before the code signature: the fixups, the symbol table and its strings.
+    pub le_len: u32,
     pub hash_off: u32,
     /// Bytes of the `__DATA_CONST` segment (the GOT, 8 bytes per import, in whole 16 KiB pages; at least one page).
     pub got_size: u32,
@@ -27,8 +29,86 @@ pub struct Image {
     /// input written to `L[LF_TVARS_REL]` before the emit stage).
     pub relocs: Vec<[u32; 4]>,
     pub tvars_rel: u32,
-    /// Code-offset records of the unwind tables for `cg_unwind` (`unwind::Plan::recs`); empty without a personality.
+    /// Code-offset records for `cg_unwind`: the unwind tables' (`unwind::Plan::recs`; none without a personality), then
+    /// the symbols' addresses (`unwind::R_SYM`).
     pub unwind_recs: Vec<[u32; 4]>,
+    /// Why the image cannot be made (a landing pad naming a block that does not exist); both back ends fail with it.
+    pub error: Option<String>,
+}
+
+/// The ids the image itself reads tables with: the entry function, the personality and the functions statics point
+/// at must exist (each back end fails with the same message otherwise; ops are checked where they are emitted).
+pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let ok = |f: u32| ffo.get(f as usize).is_some_and(|&o| (o as usize) < m.n_ops);
+    if !ok(m.entry_func) {
+        return Err(format!("codegen error: the entry function {} does not exist", m.entry_func));
+    }
+    if let Some((f, _)) = m.personality
+        && !ok(f.0)
+    {
+        return Err(format!("codegen error: the personality function {} does not exist", f.0));
+    }
+    if let Some(r) = m.relocs.iter().find(|r| matches!(r.target, crate::ir::RelocTarget::Func(f) if !ok(f.0))) {
+        return Err(format!(
+            "codegen error: the static at data offset {} points at a function that does not exist",
+            r.at
+        ));
+    }
+    Ok(())
+}
+
+/// The symbol table (`LC_SYMTAB`): one local `N_SECT` symbol per function the image keeps that has a name
+/// (`ModuleBuf::names`), in code order, then the strings. It follows the chained fixups in `__LINKEDIT`.
+struct Syms {
+    /// The nlists, then the string table (16-aligned in all).
+    bytes: Vec<u8>,
+    nsyms: u32,
+    strsize: u32,
+    /// `R_SYM` records of the nlists' addresses, relative to `__LINKEDIT`.
+    recs: Vec<[u32; 4]>,
+}
+
+/// The symbols of the functions `funcs` keeps, for a symbol table at byte `at` of `__LINKEDIT`.
+fn symbols(m: &ModuleBuf, funcs: &Funcs, at: u32) -> Syms {
+    // (function, id) of each named function the image keeps, in code order (the first id of a function counts).
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
+    let mut kept: Vec<(u32, u32)> = Vec::new();
+    for (id, (name, &first)) in m.names.iter().zip(ffo).enumerate() {
+        if !name.is_empty()
+            && let Ok(r) = funcs.starts.binary_search(&first)
+            && funcs.live[r]
+        {
+            kept.push((r as u32, id as u32));
+        }
+    }
+    kept.sort_unstable();
+    kept.dedup_by_key(|x| x.0);
+    let nsyms = kept.len();
+    if nsyms == 0 {
+        return Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] };
+    }
+    // The string table starts with " \0" (as ld64's), then each name and its NUL.
+    let strlen = 2 + kept.iter().map(|&(_, id)| m.names[id as usize].len() + 1).sum::<usize>();
+    let strsize = strlen.next_multiple_of(8);
+    let total = (16 * nsyms + strsize).next_multiple_of(16);
+    let mut bytes = vec![0u8; total];
+    let (syms, strs) = bytes.split_at_mut(16 * nsyms);
+    strs[0] = b' ';
+    let mut recs = Vec::with_capacity(nsyms);
+    let mut s = 2;
+    for (i, (nl, &(r, id))) in syms.as_chunks_mut::<16>().0.iter_mut().zip(&kept).enumerate() {
+        let name = m.names[id as usize].as_bytes();
+        // n_strx; n_type N_SECT (local), n_sect 1 (`__text`), n_desc 0; n_value `VM_BASE` plus the code offset, whose
+        // low half `R_SYM` fills in.
+        nl[0..4].copy_from_slice(&(s as u32).to_le_bytes());
+        nl[4..8].copy_from_slice(&[0x0E, 1, 0, 0]);
+        nl[12..16].copy_from_slice(&((VM_BASE >> 32) as u32).to_le_bytes());
+        recs.push([at + 16 * i as u32 + 8, crate::unwind::R_SYM, funcs.starts[r as usize], 0]);
+        strs[s..s + name.len()].copy_from_slice(name);
+        s += name.len() + 1;
+    }
+    Syms { bytes, nsyms: nsyms as u32, strsize: strsize as u32, recs }
 }
 
 /// Where the unwind tables went: after the rodata (16-aligned), `__unwind_info` then `__gcc_except_tab`.
@@ -153,7 +233,7 @@ fn got_pages(m: &ModuleBuf) -> u32 {
 /// GOT entries per page: chains of binds end at page boundaries.
 const GOT_PER_PAGE: u64 = PAGE as u64 / 8;
 
-fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<UnwindSects>) {
+fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<UnwindSects>, sy: &Syms) {
     let ro = !m.rodata.is_empty();
     // `__unwind_info`, and `__gcc_except_tab` when some function has an LSDA.
     let n_usect = u.map_or(0, |u| 1 + (u.lsda_len > 0) as u32);
@@ -240,15 +320,19 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<Unw
     w.u32(16);
     w.p32(LF_LE_OFF);
     w.u32(fixups_len);
+    // The symbols follow the fixups, their strings the symbols; without symbols an empty string table of 16 bytes.
     w.u32(2); // LC_SYMTAB
     w.u32(24);
-    w.p32(LF_STR_OFF);
-    w.u32(0);
-    w.p32(LF_STR_OFF);
-    w.u32(16);
-    w.u32(0xB); // LC_DYSYMTAB
+    w.patch(4, false, LF_LE_OFF, fixups_len);
+    w.u32(sy.nsyms);
+    w.patch(4, false, LF_LE_OFF, fixups_len + 16 * sy.nsyms);
+    w.u32(if sy.nsyms == 0 { 16 } else { sy.strsize });
+    w.u32(0xB); // LC_DYSYMTAB: every symbol is local
     w.u32(80);
-    w.buf.resize(w.buf.len() + 72, 0);
+    for v in [0, sy.nsyms, sy.nsyms, 0, sy.nsyms, 0] {
+        w.u32(v);
+    }
+    w.buf.resize(w.buf.len() + 48, 0);
     w.u32(0xE); // LC_LOAD_DYLINKER
     w.u32(32);
     w.u32(12);
@@ -398,14 +482,25 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
     let it = import_table(m);
     fixups(m, &plan, &it, &mut wf);
     let fixups_len = wf.buf.len() as u32;
-    wf.buf.resize(wf.buf.len() + 16, 0); // empty string table
+    // Every function when the caller did not say which the image keeps (only looked for when needed).
+    let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
+    let fs = funcs.or(all.as_ref());
+    let sy = match fs {
+        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len),
+        _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
+    };
+    wf.buf.extend_from_slice(&sy.bytes);
+    let le_len = wf.buf.len() as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
 
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
-    let uplan = m.personality.map(|(_, at)| match funcs {
-        Some(f) => crate::unwind::plan(m, ubase, at, f),
-        None => crate::unwind::plan(m, ubase, at, &Funcs::all(m)),
+    let uplan = m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan(m, ubase, at, f));
+    let error = uplan.as_ref().and_then(|p| p.bad_pad).map(|i| {
+        format!(
+            "codegen error at op {i} ({:?}): its landing pad names a block that does not exist",
+            m.ops()[i as usize]
+        )
     });
     let usects = uplan.as_ref().map(|p| UnwindSects {
         base: ubase,
@@ -413,7 +508,7 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         lsda_len: p.bytes.len() as u32 - p.info_len,
     });
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, &plan, usects);
+    header(m, &mut wh, fixups_len, &plan, usects, &sy);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     wh.pad_to(4);
     patches.append(&mut wh.patches);
@@ -448,15 +543,19 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         let at = (blob.len() + ubase as usize) as u32;
         patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
         unwind_recs = u.recs;
+        unwind_recs.extend_from_slice(&sy.recs);
         let mut b = m.rodata.clone();
         b.resize(ubase as usize, 0);
         b.extend_from_slice(&u.bytes);
         b.resize(ro_pad as usize, 0);
         add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
-    } else if ro_pad > 0 {
-        let mut b = m.rodata.clone();
-        b.resize(ro_pad as usize, 0);
-        add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+    } else {
+        unwind_recs = sy.recs;
+        if ro_pad > 0 {
+            let mut b = m.rodata.clone();
+            b.resize(ro_pad as usize, 0);
+            add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+        }
     }
     let data_pad = plan.total;
     if data_pad > 0 {
@@ -472,10 +571,12 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         ro_pad,
         data_pad,
         fixups_len,
+        le_len,
         hash_off,
         got_size,
         relocs: plan.relocs,
         tvars_rel,
         unwind_recs,
+        error,
     }
 }

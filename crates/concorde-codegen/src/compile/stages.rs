@@ -134,7 +134,7 @@ impl Backend {
                 b.set_buffer(5, x.layout);
                 b.set_buffer(6, x.out);
                 b.set_buffer(7, x.status);
-                b.set_bytes(8, &(n as u32));
+                b.set_bytes(8, &[n as u32, m.n_funcs as u32, m.n_blocks as u32, 0]);
                 b.dispatch_threads(n, tg(p));
             }
             // Rebase fixups: one thread per record, after layout and after the data image was copied.
@@ -147,7 +147,7 @@ impl Backend {
                     b.set_buffer(2, &m.func_first_op);
                     b.set_buffer(3, x.layout);
                     b.set_buffer(4, x.out);
-                    b.set_bytes(5, &(x.n_relocs as u32));
+                    b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, n as u32, 0]);
                     b.dispatch_threads(x.n_relocs, tg(p));
                 }
             }

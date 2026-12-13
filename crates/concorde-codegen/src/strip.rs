@@ -42,6 +42,15 @@ pub struct Funcs {
 }
 
 impl Funcs {
+    /// The function whose ops start at `first` was rewritten (a trap stub, which refers to nothing and has no landing
+    /// pads): the back end measures its words where it emits it. What the image keeps stays as it was worked out.
+    pub fn forget(&mut self, first: u32) {
+        if let Ok(r) = self.starts.binary_search(&first) {
+            self.words[r] = u32::MAX;
+            self.pads[r] = false;
+        }
+    }
+
     /// The functions of `m`, keeping only what the image refers to.
     pub fn reachable(m: &ModuleBuf) -> Funcs {
         let t = std::time::Instant::now();

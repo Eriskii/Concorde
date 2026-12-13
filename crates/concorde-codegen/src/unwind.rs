@@ -37,9 +37,12 @@ const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
 /// Record kinds (`Plan::recs`, `{pos, kind | width << 8, x, y}`; `off(i)` is op `i`'s word offset, the code's total
 /// for `i == n_ops`):
 /// - `R_ABS`: little-endian `u32` at `pos` = `L[LF_TEXT_OFF] + 4 * off(x)`, the image offset of op `x`;
-/// - `R_DIFF`: `4 * (off(x) - off(y))` as a `uleb128` of exactly `width` bytes.
+/// - `R_DIFF`: `4 * (off(x) - off(y))` as a `uleb128` of exactly `width` bytes;
+/// - `R_SYM`: as `R_ABS`, but `pos` is relative to `L[LF_LE_OFF]`: the low half of a symbol's `n_value` in the symbol
+///   table (`macho.rs`; the high half, `VM_BASE >> 32`, is in the template).
 pub const R_ABS: u32 = 0;
 pub const R_DIFF: u32 = 1;
+pub const R_SYM: u32 = 2;
 
 /// The two sections, laid out at `base` (a byte offset from `L[LF_RO_OFF]`): `__unwind_info` (`info_len` bytes), then
 /// the LSDAs.
@@ -50,6 +53,8 @@ pub struct Plan {
     pub patches: Vec<[u32; 4]>,
     /// Code-offset records, `pos` relative to `L[LF_RO_OFF]`.
     pub recs: Vec<[u32; 4]>,
+    /// A landing pad that names a block that does not exist (the first such call op).
+    pub bad_pad: Option<u32>,
 }
 
 /// Bytes of a `uleb128` of `v`, minimal.
@@ -83,7 +88,8 @@ const CHUNK: usize = 1 << 15;
 /// A piece's function starts, their landing-pad flags, and whether a landing pad comes before its first start.
 type Piece = (Vec<u32>, Vec<bool>, bool);
 /// One function's LSDA bytes and records.
-type Lsda = (Vec<u8>, Vec<[u32; 4]>);
+/// An LSDA's bytes, its records and the first call op whose landing pad names a block that does not exist.
+type Lsda = (Vec<u8>, Vec<[u32; 4]>, Option<u32>);
 
 /// The function starts (op indices of `Prologue`s, in order) and, per function, whether a call in it has a landing pad:
 /// pieces of the ops scanned in parallel, then joined in order.
@@ -136,6 +142,7 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
     let bits = 64 - (4 * bound).max(1).leading_zeros();
     let w = bits.div_ceil(7).max(1) as usize;
     let catch = sites.iter().any(|x| x.1 & LPAD_CATCH != 0);
+    let bad = sites.iter().find(|x| x.1 & !LPAD_CATCH != 0 && (x.1 & !LPAD_CATCH) as usize > blocks.len()).map(|x| x.0);
     let mut lsda = vec![0xFF, 0xFF, 0x01];
     let mut recs = Vec::with_capacity(3 * sites.len());
     uleb(&mut lsda, (sites.len() * (3 * w + 1)) as u64);
@@ -148,7 +155,8 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
         recs.push([(pos + w) as u32, R_DIFF | width, end, op0]);
         let pad = v & !LPAD_CATCH;
         if pad != 0 {
-            recs.push([(pos + 2 * w) as u32, R_DIFF | width, blocks[pad as usize - 1], s]);
+            // (A block that does not exist: `plan` reports the op; the record names the function's start.)
+            recs.push([(pos + 2 * w) as u32, R_DIFF | width, blocks.get(pad as usize - 1).copied().unwrap_or(s), s]);
         } else {
             uleb_fixed(&mut lsda[pos + 2 * w..], 0, w);
         }
@@ -157,7 +165,7 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
     if catch {
         lsda.extend_from_slice(&[0x01, 0x00]);
     }
-    (lsda, recs)
+    (lsda, recs, bad)
 }
 
 /// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it), for the functions
@@ -214,8 +222,10 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
     let mut lsda = Vec::new();
     let mut lsda_at = Vec::with_capacity(lsda_funcs.len());
     let mut recs = Vec::new();
+    let mut bad_pad = None;
     for x in built {
-        let (bytes, rs) = x.into_inner().unwrap();
+        let (bytes, rs, bad) = x.into_inner().unwrap();
+        bad_pad = bad_pad.or(bad);
         let at = lsda.len() as u32;
         lsda_at.push(at);
         recs.extend(rs.into_iter().map(|r| [base + info_len + at + r[0], r[1], r[2], r[3]]));
@@ -263,18 +273,18 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
     }
     assert_eq!(b.len() as u32, info_len);
     b.extend_from_slice(&lsda);
-    Plan { bytes: b, info_len, patches, recs }
+    Plan { bytes: b, info_len, patches, recs, bad_pad }
 }
 
 /// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the emit;
 /// `off(i)` is op `i`'s word offset (the code's total for `i == n_ops`).
 pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out: *mut u8) {
     let off = |i: u32| off(i) as u64;
-    let ro = l[LF_RO_OFF as usize];
+    let (ro, le) = (l[LF_RO_OFF as usize], l[LF_LE_OFF as usize]);
     for r in recs {
-        let dest = (ro + r[0] as u64) as usize;
+        let dest = (if r[1] & 0xFF == R_SYM { le } else { ro } + r[0] as u64) as usize;
         let w = (r[1] >> 8) as usize;
-        if r[1] & 0xFF == R_ABS {
+        if r[1] & 0xFF != R_DIFF {
             let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
             unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
         } else {

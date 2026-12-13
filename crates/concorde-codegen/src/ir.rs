@@ -91,6 +91,14 @@ pub struct ModuleBuf {
     /// What a frontend measured of the functions while it wrote their ops (lowering's merge does), so the back end
     /// need not read those ops before it emits them (`Measured`).
     pub measured: Option<Box<Measured>>,
+    /// Symbol names by function id, as the symbol table spells them (the Mach-O leading underscore included; empty: no
+    /// symbol). The image gets one local symbol per function it keeps that has a name (`macho.rs`, `LC_SYMTAB`), which is
+    /// what backtraces print.
+    pub names: Vec<Box<str>>,
+    /// What the executable keeps (`Funcs::reachable`), worked out ahead by the frontend (lowering does, to name only
+    /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
+    /// after that must drop it.
+    pub strip_plan: Option<Box<crate::strip::Funcs>>,
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
@@ -166,6 +174,8 @@ impl ModuleBuf {
             personality: None,
             data_items: Vec::new(),
             measured: None,
+            names: Vec::new(),
+            strip_plan: None,
         })
     }
 

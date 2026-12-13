@@ -35,6 +35,8 @@ struct LayoutParams {
     fixups_len: u32,
     hash_off: u32,
     got_size: u32, // __DATA_CONST bytes (whole pages)
+    le_len: u32,   // __LINKEDIT bytes before the code signature
+    n_funcs: u32,
 }
 
 /// The back end's libraries (three small ones; concorde-gpu's scan is registered by `Backend::new`), for a context to
@@ -146,7 +148,11 @@ impl Backend {
         let ident: String = ident.chars().take(40).collect();
 
         let t = Instant::now();
+        crate::macho::check_ids(m)?;
         let img = build_image(m, &ident);
+        if let Some(e) = &img.error {
+            return Err(e.clone());
+        }
         tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64
@@ -155,7 +161,7 @@ impl Backend {
             + 0x4000 * 3
             + 0x4000
             + img.data_pad as u64
-            + img.fixups_len as u64
+            + img.le_len as u64
             + 64;
         let bound = pre + img.hash_off as u64 + 64 + 32 * (pre / 4096 + 2);
         let t = Instant::now();
@@ -186,6 +192,8 @@ impl Backend {
             fixups_len: img.fixups_len,
             hash_off: img.hash_off,
             got_size: img.got_size,
+            le_len: img.le_len,
+            n_funcs: m.n_funcs as u32,
         };
         let bufs = Bufs {
             sizes: &sizes,
@@ -248,8 +256,10 @@ impl Backend {
         }
 
         let st = status.as_slice();
-        if st[0] != 0 || st[1] != 0 {
-            let (op, why) = if st[0] != 0 {
+        if st[0] != 0 || st[1] != 0 || st[2] != 0 {
+            let (op, why) = if st[2] != 0 {
+                (st[2] - 1, crate::cpu::BAD_ID_MSG)
+            } else if st[0] != 0 {
                 (st[0] - 1, "no stencil for (opcode, type, variant)")
             } else {
                 (st[1] - 1, "value does not fit its field")

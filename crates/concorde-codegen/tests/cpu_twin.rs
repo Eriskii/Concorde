@@ -139,6 +139,102 @@ fn unwind_tables_identical() {
     }
 }
 
+/// The symbol table (`LC_SYMTAB`, `cg_unwind`'s symbol records): random modules with names on some of their functions,
+/// with and without a personality; the symbols must be what `nm` lists, in code order, one per named function.
+#[test]
+fn symbol_table_identical() {
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    for seed in 0..6u64 {
+        let p = Params { funcs: 5 + seed as usize * 9, ops_per_func: 80, blocks_per_func: 4, wild_one_in: 0 };
+        let mut m = random_module(&ctx, seed, &p).unwrap();
+        m.names = (0..m.n_funcs).map(|f| if f % 3 == 1 { "".into() } else { format!("_f{f}_{seed}").into() }).collect();
+        if seed % 2 == 1 {
+            // No landing pads (random `b` fields are not block ids).
+            for op in &mut m.ops.as_mut_slice()[..m.n_ops] {
+                use concorde_codegen::opcodes::{OP_CALL, OP_CALLEXT, OP_CALLIND};
+                if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
+                    op.b = 0;
+                }
+            }
+            m.set_personality(concorde_codegen::ir::FuncId(0));
+        }
+        let (path, _) = both(&ctx, &be, &cpu, &m, &format!("syms{seed}")).expect("compiles");
+        assert!(codesign_ok(&path), "syms{seed}: signature");
+        let out = Command::new("nm").args(["-n", &path]).output().unwrap();
+        let listed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+            .collect();
+        let want: Vec<String> = m.names.iter().filter(|n| !n.is_empty()).map(|n| n.to_string()).collect();
+        assert_eq!(listed, want, "syms{seed}: nm's symbols in address order");
+    }
+}
+
+/// Ids past their tables (a function or block an op names, the entry function, a static's function, a landing pad):
+/// both back ends fail with the same message, and neither reads past a table (the CPU twin would panic).
+#[test]
+fn bad_ids_fail_cleanly() {
+    use concorde_codegen::ir::{FuncId, RelocTarget};
+    use concorde_codegen::opcodes::{OP_BR, OP_CALL};
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let strip = CpuBackend::new().dead_strip(true);
+    let p = Params { funcs: 6, ops_per_func: 200, blocks_per_func: 4, wild_one_in: 0 };
+    type Break = Box<dyn Fn(&mut ModuleBuf)>;
+    let first_op = |m: &mut ModuleBuf, code: u8| -> Option<usize> { m.ops().iter().position(|o| o.code == code) };
+    let cases: Vec<(&str, Break)> = vec![
+        (
+            "call",
+            Box::new(move |m| {
+                let i = first_op(m, OP_CALL).unwrap();
+                m.ops.as_mut_slice()[i].a = m.n_funcs as u32 + 7;
+            }),
+        ),
+        (
+            "br",
+            Box::new(move |m| {
+                let i = first_op(m, OP_BR).unwrap();
+                m.ops.as_mut_slice()[i].a = m.n_blocks as u32 + 3;
+            }),
+        ),
+        ("entry", Box::new(|m| m.entry_func = m.n_funcs as u32 + 1)),
+        // (`add_reloc` refuses it; a frontend that writes the table itself might not.)
+        (
+            "reloc",
+            Box::new(|m| {
+                let target = RelocTarget::Func(FuncId(m.n_funcs as u32 + 2));
+                m.relocs.push(concorde_codegen::ir::Reloc { at: 64, target, addend: 0 })
+            }),
+        ),
+        (
+            "pad",
+            Box::new(move |m| {
+                for op in &mut m.ops.as_mut_slice()[..m.n_ops] {
+                    use concorde_codegen::opcodes::{OP_CALLEXT, OP_CALLIND};
+                    if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
+                        op.b = 0;
+                    }
+                }
+                let i = first_op(m, OP_CALL).unwrap();
+                m.ops.as_mut_slice()[i].b = m.n_blocks as u32 + 5;
+                m.set_personality(FuncId(0));
+            }),
+        ),
+    ];
+    for (name, brk) in cases {
+        let mut m = random_module(&ctx, 7, &p).unwrap();
+        brk(&mut m);
+        assert!(both(&ctx, &be, &cpu, &m, &format!("bad_{name}")).is_none(), "bad_{name} should fail on both paths");
+        // The stripping twin fails too, or leaves the bad op out with its function (a landing pad of dead code).
+        let (_, c) = dirs();
+        let r = strip.compile(&m, &format!("{c}/bad_{name}_stripped"));
+        assert!(r.is_err() || name == "pad", "bad_{name}: the stripping twin fails");
+    }
+}
+
 #[test]
 fn cpu_output_is_independent_of_thread_count() {
     let ctx = MetalContext::empty().unwrap();

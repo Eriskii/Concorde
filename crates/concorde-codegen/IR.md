@@ -219,7 +219,8 @@ __TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code),
 __DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page);
               the binds name entries of a deduplicated import table (each symbol once, see "Launch reliability")
 __DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
-__LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (CodeDirectory v0x20400, SHA-256,
+__LINKEDIT    chained fixups blob, symbol table and strings (see "Symbols"; an empty string table without names), ad-hoc
+              code signature (CodeDirectory v0x20400, SHA-256,
               4 KiB pages, linker-signed flag, no requirements)
 ```
 
@@ -295,7 +296,23 @@ driver stubs that function and reports it like any rejected one, without another
 Std hello (2026-12-12): 10,786 of 62,391 functions kept (509k of 2.47M ops; 2,598 of 9,713 data items reached), text
 23.9 -> 4.7 MB, executable 24.7 -> 5.3 MB, the back end 11-12 -> about 6.5 ms per run (docs/SPEED.md, "Dead-stripping"). That is what `main` reaches now that it unwinds and prints backtraces
 (lowering's replay finds 10,784 functions); with every data relocation a root, 14,215 functions would be kept, with none,
-2,957. std's backtraces print `<unknown>` frames as before (the string table is empty), the same frames before and after.
+2,957. A frontend may hand the back end what the image keeps, worked out ahead (`ModuleBuf::strip_plan`, from
+`Funcs::reachable`; lowering does, to name only those functions): the back end then takes it instead of walking again.
+Whatever rewrites a function after that tells the plan (`Funcs::forget`: the back end measures its words again; what the
+image keeps stays as it was, since a stub refers to less).
+
+## Symbols
+
+`ModuleBuf::names` gives function ids their symbols (lowering's are rustc's v0 mangling, `docs/LOWER.md`, "Symbols").
+The image gets `LC_SYMTAB` with one local `N_SECT` nlist (section 1, `__text`) per function it keeps that has a name,
+in code order (the first id of a function counts), then the string table (`" \0"`, then each name), both after the
+chained fixups in `__LINKEDIT`; `LC_DYSYMTAB` lists them all as local. A symbol's `n_value` is `VM_BASE` plus the
+function's code offset: the template holds the high half, and a code-offset record of kind `R_SYM` (`unwind.rs`,
+written by `cg_unwind` / `unwind::apply` like the unwind tables', but relative to `L[LF_LE_OFF]`) the low half. The
+layout reads the bytes of `__LINKEDIT` before the signature from the template (`Image::le_len`, `LayoutParams::le_len`).
+std's symbolizer (backtrace-rs) reads exactly this: the defined symbols sorted by address, the last one at or before a
+return address names its frame. Without names the image is as before (an empty string table of 16 bytes). `cpu_twin`'s
+`symbol_table_identical` checks the GPU path against the twin and what `nm` lists.
 
 ## Launch reliability
 
@@ -394,8 +411,13 @@ layout from the total) -> `cg_image_patch` + `cg_image_copy` (headers, chained f
 rodata, data copied into the output) -> `cg_emit` (stencil copy + hole patching, one thread per op) -> `cg_reloc` (rebase entries, one thread per relocation, skipped when there are none) -> `cg_unwind` (the unwind tables'
 code offsets, one thread per record, skipped without a personality) -> `cg_sha_pages` (one thread per 4 KiB page; hashes written into the CodeDirectory). The output file is mmapped
 (`create_output_file`) and wrapped as the GPU buffer; its size is a worst-case bound from the per-opcode maxima
-tracked while the IR is pushed, trimmed after completion. Errors (no stencil, value does not fit a field) are
-reported through a status buffer with the op index and the file is deleted.
+tracked while the IR is pushed, trimmed after completion. Errors (no stencil, value does not fit a field, an op that
+names a block or function past its table or whose first op is past the ops) are reported through a status buffer with
+the op index and the file is deleted; no kernel reads a table at an id it has not checked (`cg_emit`'s third status word;
+`cg_layout` and `cg_reloc` read nothing for a bad entry function or static, which `macho::check_ids` reports first, on
+the host, for both back ends). The twin fails the same way where the GPU path does (`cpu_twin`'s
+`bad_ids_fail_cleanly`), never with a panic; a landing pad naming a block that does not exist fails the image
+(`unwind::Plan::bad_pad`).
 
 Hole kinds (`src/opcodes.rs`): scaled load/store offset, add/sub immediate (low/high 12 bits), move-wide chunks,
 `b`/`bl` 26-bit, `adrp`, page offset, a whole word (`Insn`). Sources: `d`, `a`, `b`, `imm64`, block/function address, data/rodata/GOT

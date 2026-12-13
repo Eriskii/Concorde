@@ -30,9 +30,8 @@ print::layout_fields(&Layout)                  the oracle's text, field by field
   solver when they contain projections. `maybe_unsized` of a struct is derived from the generic last field and the
   `Sized` predicate rows. Closures are `CLOSURE` types whose last argument is the tupled capture types (concorde-check
   builds them; the oracle comparison takes them from rustc's `closure` records).
-* `known.rs`: the header lowering cannot express `pattern_type!` (`NonNull`'s pointer, `NonZero`'s value) and the
-  macro-made niche types of `core::num::niche_types` (`Cap`, `Nanoseconds`): those four fields are pattern types by path.
-  They disappear once concorde-expand's output is in the arena.
+* `known.rs`: `NonNull`'s field (`pattern_type!(*const T is !null)`) is set to its pattern type by path; the header
+  lowering reads the other pattern-typed fields (`core::num::niche_types`) itself.
 * The cache is `FxMap<TyId, Result<Layout>>`: errors are cached too; ADT instances (substituted fields) are cached by type.
 
 ## Tests (`tests/`)

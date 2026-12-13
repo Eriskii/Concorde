@@ -13,7 +13,7 @@ pub(super) fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
     (0..cx.w.defs.len() as u32).find(|&d| {
         cx.w.kind(d) == dk::FN
             && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-            && cx.name_of(d) == name
+            && cx.name_str(d) == name
             && at_root(d)
     })
 }

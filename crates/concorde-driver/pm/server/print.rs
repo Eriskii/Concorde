@@ -328,8 +328,8 @@ fn is_punct(t: &Tree) -> bool {
     matches!(t, Tree::Token(Tok::Op(_), _, _))
 }
 
-fn op_is(t: &Tree, s: &str) -> bool {
-    matches!(t, Tree::Token(Tok::Op(o), _, _) if o == s)
+fn op_is(t: &Tree, c: u8) -> bool {
+    matches!(t, Tree::Token(Tok::Op(o), _, _) if o.is(c))
 }
 
 /// rustc's `space_between`: whether two adjacent trees are printed with a space (when the first is `Alone`).
@@ -337,29 +337,29 @@ fn space_between(a: &Tree, b: &Tree) -> bool {
     if let Tree::Token(Tok::Doc { block: false, .. }, _, _) = a {
         return false;
     }
-    if op_is(a, ".") && !is_punct(b) {
+    if op_is(a, b'.') && !is_punct(b) {
         return false;
     }
-    if op_is(a, "$") {
+    if op_is(a, b'$') {
         if let Tree::Token(Tok::Ident { .. }, _, _) = b {
             return false;
         }
     }
-    if (op_is(b, ",") || op_is(b, ";") || op_is(b, ".")) && !is_punct(a) {
+    if (op_is(b, b',') || op_is(b, b';') || op_is(b, b'.')) && !is_punct(a) {
         return false;
     }
     if let (Tree::Token(Tok::Ident { sym, raw }, _, _), Tree::Group { delim: PAREN, .. }) = (a, b) {
-        if !is_reserved(sym) || sym == "fn" || sym == "Self" || sym == "pub" || *raw {
+        if !is_reserved(sym) || matches!(sym.as_str(), "fn" | "Self" | "pub") || *raw {
             return false;
         }
     }
     // IDENT + `!`: `println!()`, but `if !x` keeps its space.
     if let Tree::Token(Tok::Ident { sym, raw }, _, _) = a {
-        if op_is(b, "!") && (!is_reserved(sym) || *raw) {
+        if op_is(b, b'!') && (!is_reserved(sym) || *raw) {
             return false;
         }
     }
-    if op_is(a, "#") {
+    if op_is(a, b'#') {
         if let Tree::Group { delim: BRACKET, .. } = b {
             return false;
         }
@@ -392,7 +392,7 @@ pub fn tok_text(t: &Tok) -> String {
             if *raw {
                 format!("r#{sym}")
             } else {
-                sym.clone()
+                sym.to_string()
             }
         }
         Tok::Lifetime { name, raw } => {
@@ -403,7 +403,7 @@ pub fn tok_text(t: &Tok) -> String {
             }
         }
         Tok::Lit { kind, hashes, sym, suffix } => lit_text(*kind, *hashes, sym, suffix.as_deref()),
-        Tok::Op(s) => s.clone(),
+        Tok::Op(s) => s.as_str().to_string(),
         Tok::Doc { inner, block, text } => match (*block, *inner) {
             (false, false) => format!("///{text}"),
             (false, true) => format!("//!{text}"),

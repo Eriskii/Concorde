@@ -3,7 +3,6 @@
 use crate::cx::Chk;
 use crate::fire::Fire;
 use concorde_ty::consts::{tk, ty};
-use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::{Status, Why};
 
 impl Chk<'_> {
@@ -42,13 +41,6 @@ impl Chk<'_> {
         let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
-        }
-        if crate::dbg::on(crate::dbg::OBL) {
-            let rs: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
-            let pr = Printer::new(self.s.tcx.view(), self.f);
-            let t: Vec<String> = rs.iter().map(|&a| pr.ty(a)).collect();
-            let owner = &self.f.paths[self.bi[bi].def as usize];
-            eprintln!("oblig {} {:?} phase {} :: {owner}", self.f.paths[p.a as usize], t, self.phase);
         }
         // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
         let hs = self.shallow(args[0]);
@@ -92,9 +84,6 @@ impl Chk<'_> {
             let _ = self.solve_trait(bi, p.a, &args, true);
         }
         self.use_eval = false;
-        if crate::dbg::on(crate::dbg::OBL) {
-            eprintln!("  -> {st:?} ({:?})", ans.why);
-        }
         match st {
             Status::Ambig => {
                 self.pend[i].seen = fp;
@@ -103,7 +92,6 @@ impl Chk<'_> {
             // One impl whose parameters only the goal's variables can determine (`&?X: PartialEq<[{integer}; 2]>`
             // selecting `impl PartialEq<[U; N]> for &[T]` while `?X` is an index output still to normalize): rustc
             // keeps the obligation pending, and its nested `T: PartialEq<U>` decides the literal once `?X` is known.
-            // It used to be dropped, and the literal fell back to `i32`.
             Status::Err if ans.why == Why::Unbound && self.has_open_var(&args) => {
                 self.pend[i].seen = fp;
                 Fire::Wait

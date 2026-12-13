@@ -9,7 +9,7 @@ use concorde_syntax::ast;
 use concorde_ty::consts::NONE;
 use concorde_ty::dump::{Dump, pattern, repr};
 use concorde_ty::solve_cpu::World;
-use std::collections::HashMap;
+use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// A field: its generic type, or a pattern type over a generic base (a field written as `pattern_type!(..)`, whose
 /// base the header lowering gives and whose range `concorde_ty::dump::pattern` reads; and the std types of
@@ -37,7 +37,7 @@ pub struct AdtInfo {
 
 #[derive(Clone)]
 pub struct AdtTable {
-    pub adts: HashMap<u32, AdtInfo>,
+    pub adts: FxMap<u32, AdtInfo>,
 }
 
 fn int_type_of(name: &str) -> Option<IntegerType> {
@@ -105,7 +105,7 @@ fn parse_repr(d: &Dump, n: u32) -> Repr {
 
 impl AdtTable {
     pub fn build(d: &Dump, w: &World) -> AdtTable {
-        let mut adts = HashMap::new();
+        let mut adts = FxMap::default();
         for def in &d.defs {
             let kind = match def.kind {
                 dk::STRUCT => AdtKind::Struct,

@@ -126,7 +126,7 @@ fn start_watchdog() {
 }
 
 /// Registers a wait with the watchdog; dropping the returned token ends the watch. Public for command buffers made
-/// outside `CommandBatch` (`concorde-mk`'s raw Metal and Metal 4 probes): hold one across every wait on such a buffer.
+/// outside `CommandBatch`: hold one across every wait on such a buffer.
 pub struct WaitWatch(u64);
 
 impl WaitWatch {

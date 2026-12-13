@@ -1,6 +1,6 @@
 //! Development aids of the build (docs/SPEED.md, "Knobs"): hashes of the stages' results (`CONCORDE_BODY_HASH`), the
 //! check and lowering timed alone (`CONCORDE_CHECK_REPEAT`, `CONCORDE_LOWER_REPEAT`), typed bodies printed
-//! (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`), the lowered module dumped (`CONCORDE_DUMP_MODULE`).
+//! (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`).
 
 use crate::check::{WAVE_BODIES, WAVE_NODES};
 use crate::pipeline::{LOWER_CAPS, ms};
@@ -23,41 +23,9 @@ pub(crate) fn body_hash() -> bool {
 /// Development aid (`CONCORDE_BODY_HASH=1`): a hash of a lowered module (its ops, data and counts; the hash
 /// `CONCORDE_LOWER_REPEAT` prints).
 pub(crate) fn module_fingerprint(at: &str, m: &concorde_codegen::ir::ModuleBuf) {
-    if at == "lower" {
-        module_dump(m);
-    }
     if body_hash() {
         eprintln!("[hash] {at}: ops {} funcs {} hash {:016x}", m.n_ops, m.n_funcs, module_hash(m));
         solver_overflows(at);
-    }
-}
-
-/// Development aid (`CONCORDE_DUMP_MODULE=<file>`): the lowered module's ops and the first op of every function and
-/// block, raw, for `concorde-hw`'s probes on real control flow (`examples/hw_proof.rs`). Layout: `b"CCMOD1\0\0"`, the
-/// op, function and block counts (u64 each), the ops (16 bytes each), the functions' first ops, the blocks' first ops
-/// (u32 each), little-endian.
-fn module_dump(m: &concorde_codegen::ir::ModuleBuf) {
-    let Some(path) = std::env::var_os("CONCORDE_DUMP_MODULE") else { return };
-    let ops = m.ops();
-    let funcs = &m.func_first_op.as_slice()[..m.n_funcs];
-    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-    let mut out = Vec::with_capacity(32 + ops.len() * 16 + (funcs.len() + blocks.len()) * 4);
-    out.extend_from_slice(b"CCMOD1\0\0");
-    for n in [ops.len(), funcs.len(), blocks.len()] {
-        out.extend_from_slice(&(n as u64).to_le_bytes());
-    }
-    for op in ops {
-        out.extend_from_slice(&[op.code, op.ty]);
-        out.extend_from_slice(&op.flags.to_le_bytes());
-        for w in [op.d, op.a, op.b] {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    for &w in funcs.iter().chain(blocks) {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    if let Err(e) = std::fs::write(&path, out) {
-        eprintln!("CONCORDE_DUMP_MODULE: {e}");
     }
 }
 
@@ -149,55 +117,8 @@ fn spread(v: &mut [f64]) -> (f64, f64, f64) {
     (v[0], v[v.len() / 2], v[v.len() - 1])
 }
 
-/// Development aid (`CONCORDE_CHECK_REPEAT=N[,threads..]` with `CONCORDE_ENV_TABLE=first`, so the check starts on the
-/// final world): before the real check, checks copies of `bodies` N times per thread count (default the build's) and
-/// prints each run's wall time and a hash of everything the results hold (every field of every typed body, the
-/// interner they are in), so a change to the checker's machinery can be timed alone and shown to give the same results.
-pub(crate) fn check_repeat(
-    f: &concorde_check::facts::Facts,
-    w: &concorde_ty::solve_cpu::World,
-    tcx: &concorde_ty::solve_cpu::Tcx,
-    bodies: &[concorde_check::ast::Body],
-    threads: usize,
-) {
-    let Some((n, ts)) = repeat_spec("CONCORDE_CHECK_REPEAT", threads) else { return };
-    for &t in &ts {
-        let (mut walls, mut cpus) = (vec![], vec![]);
-        for i in 0..n {
-            let copy = bodies.to_vec();
-            let c0 = cpu_ms();
-            let t0 = Instant::now();
-            let (tr, sh, dst) = run_typed_shared(f, w, tcx, copy, t, WAVE_NODES, WAVE_BODIES, None, None);
-            let wall = ms(t0);
-            let cpu = cpu_ms() - c0;
-            walls.push(wall);
-            cpus.push(cpu);
-            let hash = results_hash(&tr, &sh, &dst);
-            eprintln!(
-                "[repeat] threads {t} run {i}: {wall:.2} ms (check {:.2}, cpu {cpu:.1}), {} results, types {} pool {}, \
-                 hash {:016x}",
-                tr.check_ms,
-                sh.ordered.len(),
-                dst.ents.len(),
-                dst.pool.len(),
-                hash
-            );
-            drop((tr, sh, dst));
-            // The check's own leftovers (the interner it replaced, the emptied bodies) are freed on threads of their own.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if n > 0 {
-            let ((w0, wm, w1), (c0, cm, _)) = (spread(&mut walls), spread(&mut cpus));
-            eprintln!(
-                "[repeat] threads {t}: wall min {w0:.2} median {wm:.2} max {w1:.2} ms, cpu min {c0:.1} median {cm:.1} ms, \
-                 {n} runs"
-            );
-        }
-    }
-}
-
 /// A hash of everything a check's results hold (every field of every typed body, the verdicts, the interner they are
-/// in): `check_repeat` and `check_repeat_beside`.
+/// in): `check_repeat_beside`.
 fn results_hash(
     tr: &concorde_check::exec::TypedRun,
     sh: &concorde_check::exec::Shared,
@@ -408,7 +329,7 @@ pub(crate) fn lower_repeat(
         );
         walls.push(wall);
         cpus.push(cpu);
-        std::mem::forget(m);
+        drop((m, ls));
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     if !walls.is_empty() {

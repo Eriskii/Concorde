@@ -10,7 +10,6 @@
 
 use crate::R;
 use crate::fx::{DropEnt, Fx, Pl};
-use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;

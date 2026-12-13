@@ -12,7 +12,7 @@ everything").
 
 | stage | crate | where | ms | document |
 | --- | --- | --- | --- | --- |
-| boot: Metal device, shader libraries, clock pump | `concorde-gpu` | CPU threads, from a process-start constructor | overlapped with the load | `ARCHITECTURE.md` |
+| boot: Metal device, shader libraries | `concorde-gpu` | CPU threads, from a process-start constructor | overlapped with the load | `ARCHITECTURE.md` |
 | load: discover, read, lex, header-parse every file; cfg | `concorde-load` | CPU, all cores | 20 | `concorde-load/FORMAT.md` |
 | adapt, item-position expansion | `concorde-front`, `concorde-expand` | CPU, all cores | 1 + 24 | `concorde-expand/EXPAND.md` |
 | every body parsed and expanded | `concorde-front`, `concorde-expand`, `concorde-syntax` | GPU parse, CPU expansion and twin | 32 | `concorde-front/FRONT.md` |
@@ -25,9 +25,7 @@ everything").
 | lowering: every non-generic body and every needed instance | `concorde-lower` | CPU, 16 shards | 40 | `docs/LOWER.md` |
 | codegen, link, sign | `concorde-codegen` | CPU | 6 | `concorde-codegen/IR.md` |
 
-Off by default, kept to be made faster (their twin tests stay green): the GPU type check (`CONCORDE_CHECK_GPU=1`),
-lowering on the GPU (`CONCORDE_FLAT`), the GPU codegen back end (`CONCORDE_CG=gpu`), the GPU lexer and macro
-expander (`CONCORDE_GPU_UNBOUNDED=1`) and the GPU trait solver (`concorde-ty/quarantine/`).
+Off by default, kept for GPU-first work (their twin tests stay green): the data-parallel GPU checker kernels (`concorde_check::gpu::punify`, `concorde_check::gpu2`), the GPU codegen back end (`CONCORDE_CG=gpu`), and the GPU macro expander (`CONCORDE_GPU_UNBOUNDED=1`). The GPU lexer (`concorde-lex`) is time-bounded by construction; `concorde_gpu::stage` and `concorde_gpu::awake` provide the bounded GPU stage interpreter and keep-awake lease.
 
 ## Crates and their contracts
 

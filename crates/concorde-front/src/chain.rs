@@ -13,8 +13,8 @@
 //! the header pass and collect are then run again on the final tables, as without the chain.
 //!
 //! Every body's paths, which the caller waits for after the front (`World::body_paths`), are started here too, so the
-//! GPU goes on to them right after collect: their counting pass reads the arena only and is committed first, where it
-//! runs beside the resolver (Metal runs two command buffers of a queue at once when neither may
+//! GPU goes on to them right after collect: their counting pass reads the arena only and is committed right after the
+//! resolver (whose encoding is shorter: the chain's GPU work starts sooner), where it runs beside it (Metal runs two command buffers of a queue at once when neither may
 //! write a buffer the other binds, `concorde-gpu/examples/queues.rs`); their paths pass is committed once the
 //! resolver's tables are final and reads collect's status words first, so it starts when collect is done
 //! (`Resolved::body_paths_begin`: beside collect it made collect as slow as itself). The largest bodies (`CPU_SHARE`
@@ -100,14 +100,15 @@ pub fn resolve_and_collect(
     let (rin, arena, flags, leaves) = (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves);
     let paths = path_leaves.unwrap_or(leaves);
     let mut f = InFlight::default();
+    // The resolver first: the chain's GPU work starts with it, and every later part of the chain waits for it.
+    let span = trace::span("front: chain: commit resolve");
+    let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
+    f.resolve = Some(begun);
+    drop(span);
     // The largest bodies' paths on the CPU twin while the GPU runs collect, the rest on the GPU behind it.
     let mut split = BodySplit::by_size(&arena, paths, CPU_SHARE);
     let span = trace::span("front: chain: commit body count");
     f.count = Resolved::body_count_begin(ctx, &arena, split.as_ref().map_or(paths, |s| &s.gpu[..]))?;
-    drop(span);
-    let span = trace::span("front: chain: commit resolve");
-    let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
-    f.resolve = Some(begun);
     drop(span);
     let span = trace::span("front: chain: commit header paths");
     f.heads = Some(resolved.body_heads_begin(ctx, &arena, rin.hygiene, flags, leaves, merged.head_cap)?);

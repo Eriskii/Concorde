@@ -3,7 +3,6 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::Fx;
-use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
@@ -11,7 +10,6 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn stmt(&mut self, c: u32) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::STMT);
         let mark = self.temps.len();
         self.coro_stmt_begin();
         match self.nk(c) {
@@ -298,6 +296,16 @@ impl Fx<'_, '_, '_> {
                 continue;
             }
             self.match_arm(arm, pat, pl, sty, origin.clone(), dst, end)?;
+            // An unguarded `_` or binding matches everything: rustc lowers no arm after it, so no binding there moves
+            // a part of the scrutinee (`match [a, b] { _ => .., [x, y] => .. }` drops the array in order).
+            let irrefutable = match self.nk(top) {
+                k::PAT_WILD => true,
+                k::PAT_IDENT => self.tb.body.res[top as usize] == 0 && self.fl(top) & k::F_HAS_SUB == 0,
+                _ => false,
+            };
+            if irrefutable && self.fl(arm) & k::F_HAS_GUARD == 0 {
+                break;
+            }
         }
         self.b.trap();
         self.b.block();

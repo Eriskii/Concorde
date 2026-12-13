@@ -5,7 +5,7 @@ use crate::cx::Cx;
 use concorde_codegen::opcodes::*;
 use concorde_layout::TyCx;
 use concorde_layout::abi::{Integer, Primitive};
-use concorde_layout::data::{BackendRepr, Layout};
+use concorde_layout::data::BackendRepr;
 use concorde_layout::tycx::Kind;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, tf, tk, ty};
@@ -17,7 +17,7 @@ use std::rc::Rc;
 /// A concrete type with its layout.
 pub struct TL {
     pub ty: u32,
-    pub l: Rc<Layout>,
+    pub l: concorde_layout::L,
     pub size: u32,
     pub align: u32,
     /// The IR type when the layout is a single scalar.
@@ -68,7 +68,6 @@ impl Cx<'_> {
 
     /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
-        let _p = crate::prof::span(crate::prof::sp::MONO);
         let s = self.tcx().subst(t, args);
         let s = self.norm(s)?;
         self.eval_consts(s, args)
@@ -507,7 +506,6 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
-        let _p = crate::prof::span(crate::prof::sp::TL);
         self.fix_shapes(t)?;
         self.measure_coros(t)?;
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
@@ -641,7 +639,6 @@ impl Cx<'_> {
         if let Some(&r) = self.nd.get(&t) {
             return r;
         }
-        let _p = crate::prof::span(crate::prof::sp::NEEDS_DROP);
         self.nd.insert(t, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,

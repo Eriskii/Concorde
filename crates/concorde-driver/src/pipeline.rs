@@ -3,13 +3,11 @@
 //! non-generic function lowered with the generic instances they need, then the CPU code generator.
 
 use crate::back::back;
-use crate::check::check_on_gpu;
 use crate::score::Score;
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
 use concorde_load::{LibCrate, UserCrate};
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 #[derive(Default)]
@@ -101,9 +99,6 @@ pub(crate) const LOWER_SHARDS: usize = 16;
 /// process held it (the macro host's build reports it).
 pub static FRONT_CTX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
-pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// The build of a proc-macro host (`pm.rs`): its stages, with what failed to compile reported.
 pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
@@ -132,7 +127,6 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
-    TOTAL_NS.store(trace::uptime_ns(), Relaxed);
     let lock = concorde_gpu::lock_wait_ms();
     if lock > 0.0 {
         sc.notes.push(format!("GPU lock: waited {lock:.1} ms for another process's GPU work (in the total)"));
@@ -226,10 +220,6 @@ pub(crate) fn front_options(
 }
 
 fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
-    if check_on_gpu() {
-        // The type checker's kernels compile on the boot threads while the front half runs.
-        concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
-    }
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless

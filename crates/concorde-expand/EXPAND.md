@@ -188,13 +188,18 @@ crate and then among the dependencies' exported macros (`io::const_error!`), and
 the crate a path names (`icu_locale_core::subtags::script!`) or else the caller's; a path into a crate (`krate::m!`,
 `$crate::m!`, an `extern crate krate as alias;`'s `alias::m!`) is that crate's own macro, then what its `use`s bring in,
 then a dependency's export (std first), each `use` leaf followed once; `resolve_path` is the one function
-`concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
-(`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
+`concorde-resolve` replaces) on the pool, expands, parses all outputs of the round as pseudo-files in one parser call,
+merges (`append_parsed`, parallel; a big parse's buffers are dropped on a thread of their own: round 0's unmapping was
+1 ms) and scans. The table of renaming `use` leaves is built lazily, by the first resolution that needs it, over the
+nodes added since; the `USE_TREE` and `EXTERN_CRATE` nodes among many new ones are found ahead on the pool
+(`prescan_uses`, before a round resolves its calls) and taken (dead marks, crates) when the lazy scan reaches them, so
+the table is the one a scan then gives. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
 rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there). No build path does: the
 kernels are not time-bounded (`GpuExpander::new` needs `CONCORDE_GPU_UNBOUNDED=1`), and measured on the CPU the work
-they would take is 13,624 invocations in 99 dependent waves of a std build, 3.9 ms of wall in all, most waves under
+they would take was 13,624 invocations in 99 dependent waves of a std build, 3.9 ms of wall in all, most waves under
 0.1 ms, against a command buffer round trip per wave and a one-thread-per-job interpreter about 100 times slower per
-step than a core (`docs/SPEED.md`, "The front, ninth round").
+step than a core (`docs/SPEED.md`, "The front, ninth round"). With the item rounds depth first (below) a std build has
+30 such waves: one pool job per item round (6) and one planning pass per body round (24).
 
 On the CPU (`jobs.rs`, `outs.rs`) the `macro_rules!` invocations of a round run on `Expander::pool` (an
 `concorde_cpu::Pool`; default the shared one, tests and benches pass their own): hygiene contexts are allocated in job
@@ -204,6 +209,19 @@ thread timing, fixes the layout. Invocations that need the host (`${concat(..)}`
 path. The calls an output ends with are expanded in further waves of the same round (`chain.rs`: `tt`-munchers
 such as `array_impl_default!` and `tuple_impls!` would take 30 rounds); the nested call is found again in the parsed
 tree and gets its expansion attached as a later round would have.
+
+The waves run depth first (`dfs.rs`): a worker takes a call of the round, writes its output into a scratch buffer of
+its own (`Lane`, kept from round to round) and expands the calls of that output at once, and theirs, while the others
+do the same with other calls: one pool job a round instead of up to 35 dependent waves. A nested expansion gets
+*provisional* hygiene contexts (bit 31, the lane, a running number; a `$crate` path's crate is read from the
+provisional context's expansion); then this thread replays the waves in their order (contexts allocated, places given,
+records pushed exactly as the waves do; a call's base is the one `Hygiene::begin` gives it, which for a macro without
+context classes is none of its provisional ones) and every output is copied to its place with its contexts made real,
+so tokens, contexts and expansions come out byte-identical to the waves' (`tests/depth_first.rs`). A call of the first wave that needs the host is
+expanded where the waves expand it, after the wave's other outputs are in place, and its output's calls go depth first
+on this thread; a nested one that needs it sends the round back to the waves (`ExpandOptions::depth_first` off always
+does: the twin `tests/depth_first.rs` compares with). Matching and transcribing read the definition from the expander's buffer and the arguments
+from wherever they are (`match_arm_in`, `plan_rules_in`, `write_plan_raw_in`).
 
 Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
 tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __concorde_body }`).
@@ -228,10 +246,15 @@ per expansion (one match of its arguments for all its bodies), derived bodies ar
 call, their text and new symbols are added in leaf order as the one-at-a-time path (`stage_bodies_serial`, the twin and
 the fallback for a deferred body listed twice) adds them, and all pieces are written in parallel after a scan of their
 sizes. Tokens, source and symbols come out byte-identical (`tests/defer.rs`); for the std graph 81 ms serial becomes
-11-12 ms.
+11-12 ms. The front runs staging in steps (`stage_pieces`, then
+`plan_deferred_bodies` and `derived_lexed`, then `plan_stage_rest_lexed`): the derived bodies' texts, their lexing and
+the lookups of their symbols only read the expander, as do the deferred bodies' planning and their GPU batch, so they
+run on a scoped thread of their own meanwhile; only the derived texts' source and new symbols are added in order
+after.
 
-A body round's macro calls (`driver/calls.rs`) are planned on the pool in one job, `macro_rules!` calls and builtins
-alike, each for the context base predicted from the calls before it; the serial commit then only begins expansions and
+A body round's macro calls (`driver/calls.rs`) are planned on the pool in one job (up to 32k calls; predictions do not
+fail on the std graph), `macro_rules!` calls and builtins alike, each for the context base predicted from the calls
+before it; the serial commit then only begins expansions and
 applies builtin effects in node order and gives each output its place, and the outputs are written afterwards (in
 parallel from 32k tokens on). A call whose base was predicted wrong is expanded in place after the outputs placed
 before it are written, and the calls after it are planned again. The CPU parser's result is read in place by
@@ -264,7 +287,10 @@ appears, since an exported macro may be named by path before its definition). A 
 (`expand_attrs`; the first attribute that resolves through `resolve_path` to a macro with attribute rules or to an
 attribute proc macro, `attr_macro_of`): the item's insides are marked dead, its derives are skipped, and the output
 replaces it. A derive list naming custom derives (`custom_derives_of`) gives one expansion of the item: the builtin
-derives' output, then each custom derive's in list order (`custom_derives`).
+derives' output, then each custom derive's in list order (`custom_derives`). A bare derive name that `resolve_path`
+finds as no custom derive is tried through the `use`s of the item's module first (`resolve_imported`: an import
+shadows what a bare name finds otherwise, `use derive_more::From;` against core's unstable builtin `From`). M12
+`p21_derive_name_imported`.
 
 **Statement position** (`stmt_position`: an item in a block, or among the statements a body macro's or an attribute's
 output made): the output is a statement list (`Out::stmts`), parsed with `ENTRY_STMTS` (a round parses each run of
@@ -361,7 +387,8 @@ build starts from while the host is still being built. `quote!` is `builtins/quo
 `macro_rules!` expansion of core, alloc and std with concorde-oracle's exact traced output (`CONCORDE_ORACLE_DIR`: a
 directory with `{core,alloc,std}/expansions.txt`, such as the main checkout's `target/oracle`; without it the test
 builds the dumps with `target/release/concorde-oracle`); `oracle_derives.rs` compares derived impl headers;
-`defer.rs` checks deferred against eager expansion and parallel against serial staging; `compile_time.rs` asserts the
+`defer.rs` checks deferred against eager expansion and parallel against serial staging; `depth_first.rs` the
+depth-first rounds against the waves; `compile_time.rs` asserts the
 Metal libraries build in under a second cold.
 
 The Metal interpreters' twin tests need `CONCORDE_GPU_UNBOUNDED=1` and skip without it: `frag_rules.rs`'s

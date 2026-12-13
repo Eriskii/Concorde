@@ -47,6 +47,16 @@ kernel void lex_plan(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid != 0u) return;
+    if ((status[0] & 4u) != 0u) {
+        n_tokens[0] = 0u;
+        args[0] = 0u;
+        args[1] = 1u;
+        args[2] = 1u;
+        args[3] = 0u;
+        args[4] = 1u;
+        args[5] = 1u;
+        return;
+    }
     uint n = n_tokens[0];
     if (n > cap) {
         status[0] |= 2u;

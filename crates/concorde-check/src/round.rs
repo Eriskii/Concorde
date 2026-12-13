@@ -4,7 +4,6 @@ use crate::ast::Body;
 use crate::cx::{BodyInfo, Chk, Lang};
 use crate::facts::Facts;
 use crate::fire::Fire;
-use crate::gpu::prof::{self, sp};
 use crate::infer::Infer;
 use crate::stats::WaveStats;
 use concorde_resolve::consts::dk;
@@ -20,13 +19,7 @@ impl<'w> Chk<'w> {
         let mut n = 0u32;
         for b in &bodies {
             let def = b.def;
-            if crate::dbg::on(crate::dbg::DEBUG) {
-                eprintln!("new body {}", f.paths[def as usize]);
-            }
-            let env = {
-                let _p = prof::span(sp::ENV);
-                s.env_of_def(def)
-            };
+            let env = s.env_of_def(def);
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
             if b.ret_override != 0 {
@@ -34,7 +27,6 @@ impl<'w> Chk<'w> {
             } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
                 ret = sig;
                 if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
-                    let _p = prof::span(sp::NORMALIZE);
                     let sol = s.normalize(sig, env);
                     if matches!(sol.ans.status, Status::Ok | Status::Rigid)
                         && sol.ans.term != UNSET
@@ -51,7 +43,6 @@ impl<'w> Chk<'w> {
                     if s.tcx.flags(t) & tf::HAS_PROJ == 0 {
                         return t;
                     }
-                    let _p = prof::span(sp::NORMALIZE);
                     let sol = s.normalize(t, env);
                     match sol.ans.status {
                         Status::Ok | Status::Rigid if sol.ans.term != UNSET && sol.ans.term != 0 => s.term(&sol),
@@ -61,7 +52,6 @@ impl<'w> Chk<'w> {
                 params = l[1..l.len() - 1].iter().map(|&t| norm(&mut s, t)).collect();
                 ret = norm(&mut s, l[l.len() - 1]);
             }
-            let _ps = prof::span(sp::SCOPE);
             let mut scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
             // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
             let mut o = def;
@@ -131,7 +121,6 @@ impl<'w> Chk<'w> {
             }
             bound_traits.sort_unstable();
             bound_traits.dedup();
-            drop(_ps);
             bi.push(BodyInfo {
                 base: n,
                 len: b.len() as u32,
@@ -148,21 +137,7 @@ impl<'w> Chk<'w> {
         }
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
-        let mut inf = Infer::new(nn);
-        if crate::gpu::punify_metal::capture().is_some() {
-            inf.track_owner = true;
-            inf.n_bodies = bi.len() as u32;
-            for (i, b) in bi.iter().enumerate() {
-                inf.owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
-            }
-        }
-        if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
-            let mut owner = Vec::with_capacity(nn);
-            for (i, b) in bi.iter().enumerate() {
-                owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
-            }
-            inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, drains: 0 }));
-        }
+        let inf = Infer::new(nn);
         let ents0 = s.tcx.ents.len() as u32;
         let coerce_adts = Chk::coerce_unsized_adts(w, &s.tcx);
         Chk {
@@ -213,7 +188,6 @@ impl<'w> Chk<'w> {
             coerce_to: FxMap::default(),
             expect_at: FxMap::default(),
             opaque_vars: vec![],
-            census: None,
             ents0,
             errs: vec![],
             coerce_adts,
@@ -230,12 +204,10 @@ impl<'w> Chk<'w> {
 
     /// Rounds until nothing fires. Returns the number of rounds run.
     fn rounds(&mut self) -> usize {
-        let _p = prof::span(sp::ROUND_LOOP);
         let mut r = 0;
         while r < MAX_ROUNDS {
-            self.drain_timed();
+            self.inf.drain(&mut self.s.tcx);
             let live = self.live();
-            prof::round(self.phase, live);
             self.stats.max_pending = self.stats.max_pending.max(live);
             let len = self.pend.len();
             let mut fired = 0u32;
@@ -243,26 +215,16 @@ impl<'w> Chk<'w> {
                 if !self.pend[i].alive {
                     continue;
                 }
-                if self.census.is_some() {
-                    self.census_item(i);
-                }
-                let done = self.fire(i) == Fire::Done;
-                if self.census.is_some() {
-                    self.census_fired(i, done);
-                }
-                if done {
+                if self.fire(i) == Fire::Done {
                     self.pend[i].alive = false;
                     fired += 1;
                 }
             }
             let new_items = self.pend.len() > len;
-            self.drain_timed();
+            self.inf.drain(&mut self.s.tcx);
             self.deferred_aliases();
             self.stats.pending_per_round.push(live);
             self.stats.fired_per_round.push(fired);
-            if self.census.is_some() {
-                self.census_round_end();
-            }
             r += 1;
             if fired == 0 && !new_items {
                 break;
@@ -277,13 +239,7 @@ impl<'w> Chk<'w> {
         r
     }
 
-    fn drain_timed(&mut self) {
-        let _p = prof::span(sp::DRAIN);
-        self.inf.drain(&mut self.s.tcx);
-    }
-
     fn deferred_aliases(&mut self) {
-        let _p = prof::span(sp::DEFER);
         self.deferred_unify();
         self.inf.drain(&mut self.s.tcx);
     }
@@ -295,10 +251,7 @@ impl<'w> Chk<'w> {
         let orgs = if orgs.len() == d.len() { orgs } else { vec![UNSET; d.len()] };
         for ((a, b), o) in d.into_iter().zip(orgs) {
             let ra = self.resolve(a);
-            let sol = {
-                let _p = prof::span(sp::NORMALIZE);
-                self.s.normalize(ra, 0)
-            };
+            let sol = self.s.normalize(ra, 0);
             if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {
                 let t = self.s.term(&sol);
                 if t != ra {
@@ -308,10 +261,9 @@ impl<'w> Chk<'w> {
         }
     }
 
-    /// Between phases 1 and 2 (`gpu::driver::Stepper` runs it too): integer and float variables, then diverging
-    /// type variables fall back to `()`, or to `!` in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
+    /// Between phases 1 and 2: integer and float variables, then diverging type variables fall back to `()`, or to `!`
+    /// in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
     pub(crate) fn fallback(&mut self) {
-        let _p = prof::span(sp::FALLBACK);
         self.int_fallback();
         for (v, bi) in std::mem::take(&mut self.diverging) {
             if self.is_unresolved_var(v) {
@@ -343,20 +295,16 @@ impl<'w> Chk<'w> {
     }
 
     pub fn run(&mut self) {
-        prof::chunk();
-        prof::nodes(self.n_nodes);
-        {
-            let _p = prof::span(sp::OPAQUE);
-            self.define_opaque_returns();
+        self.define_opaque_returns();
+        self.gen_all();
+        let mut r0 = self.rounds();
+        // Expectations that never come, released in rustc's order (rule 1046, `expect_late.rs`).
+        for _ in 0..64 {
+            if !self.release_first_waits() {
+                break;
+            }
+            r0 += self.rounds();
         }
-        {
-            let _p = prof::span(sp::GEN);
-            self.gen_all();
-        }
-        if crate::gpu::census::enabled() {
-            self.census_begin();
-        }
-        let r0 = self.rounds();
         self.stats.rounds = r0;
         let mut total = r0;
         self.phase = 1;
@@ -370,44 +318,13 @@ impl<'w> Chk<'w> {
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
         self.settle_consts();
-        self.census_end();
         for p in &self.pend {
             if p.alive {
                 self.stats.stuck[p.kind as usize] += 1;
             }
         }
         self.collect_errs();
-        if crate::dbg::on(crate::dbg::STUCK) {
-            for i in 0..self.pend.len() {
-                let p = self.pend[i];
-                if !p.alive
-                    || self.bi[p.body as usize].unsupported.is_some()
-                    || !matches!(p.kind, crate::cx::pk::PROJ | crate::cx::pk::OBLIG)
-                {
-                    continue;
-                }
-                let t = if p.kind == crate::cx::pk::PROJ {
-                    self.resolve(p.a)
-                } else {
-                    let l = self.list(p.b);
-                    let r: Vec<u32> = l.iter().map(|&x| self.resolve(x)).collect();
-                    let li = self.s.tcx.intern_list(&r);
-                    self.mk(tk::TUPLE, li, 0)
-                };
-                let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
-                let owner = self.f.paths[self.bi[p.body as usize].def as usize].clone();
-                eprintln!(
-                    "STUCK {} {} {} :: {owner}",
-                    crate::cx::pk::NAMES[p.kind as usize],
-                    if p.kind == crate::cx::pk::OBLIG { self.f.paths[p.a as usize].clone() } else { String::new() },
-                    pr.ty(t)
-                );
-            }
-        }
-        {
-            let _p = prof::span(sp::CAPTURES);
-            self.analyze_captures();
-        }
+        self.analyze_captures();
         let st = &self.inf.st;
         self.stats.unify_steps = st.steps;
         self.stats.unify_passes = st.passes;

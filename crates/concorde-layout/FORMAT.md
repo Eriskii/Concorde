@@ -9,7 +9,8 @@ The randomization seed (`-Zrandomize-layout`) is not modelled. Target: pointers 
 aggregates 1, `c_enum_min_size` `I32`.
 
 ```
-LayoutCx<C: TyCx>::layout_of(ty) -> Result<Rc<Layout>, LayoutError>     cache keyed by the type (C::Ty)
+LayoutCx<C: TyCx>::layout_of(ty) -> Result<L, LayoutError>     cache keyed by the type (C::Ty); L = Arc<Layout>
+LayoutCx::table: Option<Arc<LayoutTable>>      layouts shared with other contexts, by TyCx::shared_index
 TyCx::kind(ty) -> Kind<Ty>      structural view; ADT field types already substituted and normalized
 HeaderCx::new(&Dump, &solve_cpu::World)        provider over concorde-ty: T1 field types, CPU solver
 fed::FedCx::new(&records)                      provider over the oracle's `layout` records
@@ -33,13 +34,17 @@ print::layout_fields(&Layout)                  the oracle's text, field by field
 * `known.rs`: `NonNull`'s field (`pattern_type!(*const T is !null)`) is set to its pattern type by path; the header
   lowering reads the other pattern-typed fields (`core::num::niche_types`) itself.
 * The cache is `FxMap<TyId, Result<Layout>>`: errors are cached too; ADT instances (substituted fields) are cached by type.
+* `LayoutTable`: layouts by type index shared by contexts whose providers give an index the same type
+  (`TyCx::shared_index`; `HeaderCx::shared_below`): lowering's shards share one for their interners' common prefix. A
+  context looks a type up there before computing it and puts what it computes there; only layouts without error.
 
 ## Tests (`tests/`)
 
 * `toy`: hand-built types with known answers (no oracle, no GPU).
 * `fed`: the algorithm on rustc's own field types: every record of every dump in `target/oracle/layout/`
-  (`crates/concorde-oracle/layout.sh`), no GPU. 124,825 records: size, align, ABI, offsets, tag, niche all exact;
-  56 SVE scalable-vector types are out of scope.
+  (`crates/concorde-oracle/layout.sh`; without dumps the test passes as skipped), no GPU. 124,825 records: size,
+  align, ABI, offsets, tag, niche all exact. The 56 SVE scalable-vector records (`prims=scalable`, sizeless in rustc,
+  the largest vector length here) are left out of the comparison and counted apart.
 * `header`: the proven GPU front half (std graph plus the 40 `examples/*.rs` as crates, one `lower_headers`, run with
   `--test-threads=1`), oracle type texts parsed into the CPU interner, layouts computed from T1 and compared. Types the
   front end cannot supply are reported by reason, never counted as agreement.

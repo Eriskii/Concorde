@@ -3,7 +3,6 @@
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
 use crate::moves::VAR_STEP;
-use crate::nodes::Body;
 use crate::pat::Origin;
 use concorde_check::ast::k;
 use concorde_check::capture_place::PK;
@@ -14,7 +13,6 @@ impl Fx<'_, '_, '_> {
     /// Binds the variables of `pat`, matched (`test_pat`) against the place `pl` of type `ty`. A binding that moves a
     /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::BIND_PAT);
         if let Some(Origin::Captured(var, projs)) = &origin {
             let mut projs = projs.clone();
             return self.bind_captured(pat, *var, &mut projs, ty);

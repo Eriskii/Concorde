@@ -38,7 +38,6 @@
 //! invariants that make that sound (units end inside the token array, set and table ids are checked when the
 //! program is decoded) are stated at each use.
 
-mod capture;
 mod classify;
 #[cfg(target_arch = "aarch64")]
 mod classify_neon;

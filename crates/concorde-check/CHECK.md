@@ -3,8 +3,8 @@
 `docs/TYPES.md` "T4" is the design and holds the numbered rules the code cites. The build path is the CPU checker:
 bodies prepared from the front's world (`prep/`), checked in chunks on worker threads (`exec`, `typed_run`), the typed
 results merged into the caller's interner (`merge`) and handed to lowering (`session`). The only GPU work on that path
-is the front's (parse, expand, resolve, collect) and the batched body parse of preparation. The GPU checker (`gpu/`,
-`CONCORDE_CHECK_GPU=1`) and the GPU-first prototype (`gpu2/`) are off the build path by default.
+is the front's (parse, expand, resolve, collect) and the batched body parse of preparation. The GPU-first building
+blocks (`gpu::punify*`, `gpu2/`) live beside it as standalone data-parallel kernels.
 
 ## Layout
 
@@ -25,8 +25,8 @@ is the front's (parse, expand, resolve, collect) and the batched body parse of p
 | `qpath`, `lower_ty`, `lower_dyn`, `opaque_body`, `binder_body` | `<T as Tr>::f` / `T::Assoc` paths, types written in bodies, `dyn Trait<..>`, the hidden type of `-> impl Trait` in its defining body, higher-ranked binders. |
 | `errors` | type errors per body (`docs/TYPES.md` rules 240-259, 500-519, 660-679): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. The groups that are off by default carry `ek::LENIENT` (`Chk::type_err_off`): listed, never making a body unclean (rule 500). |
 | `result`, `oracle`, `compare`, `compare_closure` | printing in the oracle's syntax, the `--typeck` parser, the per-construct report with SEMANTIC / non-semantic tags. |
-| `gpu` | the GPU checker: the item rules as kernels in lockstep rounds with the CPU (`gpu::lockstep`), their twins, the GPU-resident round's pieces (`resident`, `punify`) and the param envs built ahead (`gpu::env`, on the build path). Its module doc lists the modules. |
-| `gpu2` | the GPU-first checker's core operations as whole-build passes (`docs/GPU-FIRST.md`): bulk interning, method probing as a join, their twins and kernels, the real-build workloads (`CONCORDE_GPU2_DUMP`). |
+| `gpu` | param envs built ahead (`gpu::env`, also re-exported at crate root), deterministic type/list import (`gpu::import`), and parallel unification (`gpu::punify`, `gpu::punify_metal`). |
+| `gpu2` | GPU-first bulk checker kernels (`docs/GPU-FIRST.md`): bulk hash-consing (`intern`, `intern_metal`), method probing as a join (`probe`, `probe_src`, `probe_metal`). |
 
 ## Rounds
 
@@ -184,35 +184,19 @@ cargo run --release -p concorde-check --example check -- --max-nodes 400 --limit
     --oracle core=$O/check-core --oracle alloc=$O/check-alloc --oracle std=$O/check-std [--only SUBSTR --dump]
 cargo run --release -p concorde-check --example check -- --oracle prog=DIR --prog path/to/prog.rs --max-nodes 100000
 # the check example's other modes: --sweep (results independent of the chunks a solver saw), --per-body (one body
-# per chunk), --envs (the param env table), --twin / --gpu / --lockstep (the GPU checker against the CPU)
+# per chunk), --envs (the param env table)
 CONCORDE_CHECK_ORACLE=$O/check-core cargo test --release -p concorde-check -- --test-threads=1
-# the GPU tests also need CONCORDE_CHECK_GPU=1 (first runs with CONCORDE_GPU_MAX_MS=100)
 # std hello's check alone, N runs per thread count, with a hash of every result (docs/SPEED.md, "How to measure")
 CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=7,1,16 target/release/concorde build examples/hello_m3.rs -o <out>
 ```
 
 Diagnostics (stderr):
 
-* `ECHK_DEBUG=<topics>`: the checker's traces, a comma-separated list of `obl` (obligations and projections as they
-  fire), `coerce` (coercion sites), `cap` (capture events), `stuck` (items still pending after the rounds), and any
-  other word (`1`) for the general trace (generation, probes). `ECHK_BODY=<part of a def path>` limits them to the
-  matching bodies.
 * `CONCORDE_DUMP_BODY=<def path part>`: the matching bodies as prepared, with their resolutions.
-* `CONCORDE_CHECK_PROF=1` (`=2` also times every `Tcx::mk` and `intern_list`): in-process spans and counters of the
-  check (`gpu::prof`), ending with the cost per body node of each span and its calls per node (`Prof::per_node`).
 * The oracle report of the check example: `ECHK_UNSUP` (every unsupported body), `ECHK_EX=N` (examples per mismatch
   category).
 * Driver: `CONCORDE_TYPE_ERRORS=<file>` lists every type error of every crate (`lenient <kind>` for the groups that are
   off by default); `CONCORDE_STRICT_ALL=1` makes those errors too (rules 253-254, 500).
-
-GPU checker switches (`gpu/`, all off by default): `CONCORDE_CHECK_GPU=1` (the item rules on the GPU, `gpu::lockstep`),
-`CONCORDE_CHECK_GPU_VERIFY=1` (every record also computed by the twin and compared), `CONCORDE_CHECK_GPU_WINDOW=n`
-(chunks per worker group, 12), `CONCORDE_CHECK_GPU_RESOLVE=1|2` (node types resolved on the GPU, `gpu::resolve`),
-`CONCORDE_CHECK_GPU_TRACE=1`; on the CPU path the twins of the resident round's pieces: `ECHK_RESOLVE` /
-`ECHK_RESOLVE_TWIN` (the resolve twin), `ECHK_DRAIN_TWIN` (the drain per body), `ECHK_DRAIN_GPU=N`,
-`ECHK_DRAIN_GPU_ROUND=k`, `ECHK_DRAIN_GPU_FAST=1` (the drain lanes on the GPU), `ECHK_PAR_DRAIN` / `ECHK_PAR_CHECK`
-(the drain as parallel unification, checked against the sequential one), `ECHK_PUNIFY_GPU=all|k` (it on the GPU),
-`ECHK_CENSUS` (what a resident round must reproduce). `docs/TYPES.md` describes them.
 
 ## Seams outside this crate
 

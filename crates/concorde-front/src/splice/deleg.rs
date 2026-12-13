@@ -11,10 +11,10 @@
 //! The `FN` keeps the node's children (the callee path, the rename, the target block, which the front parses as a
 //! body), its visibility, and `F_HAS_BODY`: a delegated fn always has a body.
 
+use concorde_cpu::FxMap;
 use concorde_expand::arena::NONE;
 use concorde_expand::driver::Expander;
 use concorde_syntax::ast as k;
-use std::collections::HashMap;
 
 /// `(head, payload)` of the `FN` that old node `i` (a `REUSE` or a `REUSE_ITEM`) becomes, if it becomes one.
 pub(super) fn as_fn(ex: &Expander, i: u32) -> Option<(u32, u32)> {
@@ -59,13 +59,13 @@ pub(super) fn is_reuse(kd: u16) -> bool {
 #[derive(Default)]
 pub(super) struct Globs {
     /// Live traits by name (empty without glob delegations).
-    traits: HashMap<u32, Vec<u32>>,
+    traits: FxMap<u32, Vec<u32>>,
 }
 
 impl Globs {
     /// The index, if the arena has a glob delegation (`any`, found by `dirty`).
     pub(super) fn new(ex: &Expander, any: bool) -> Globs {
-        let mut traits: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut traits: FxMap<u32, Vec<u32>> = FxMap::default();
         if any {
             let a = &ex.arena;
             for i in 0..a.len() {

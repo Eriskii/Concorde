@@ -1,17 +1,17 @@
 //! `cfg` predicates over tokens: `all(..)`, `any(..)`, `not(..)`, `name`, `name = "value"`, `true`, `false`.
 
 use crate::tok::*;
-use std::collections::HashSet;
+use concorde_cpu::FxSet;
 
 /// The enabled configuration of one crate: entries are `name` or `name=value`.
 #[derive(Clone, Default, Debug)]
 pub struct CfgSet {
-    pub set: HashSet<String>,
+    pub set: FxSet<String>,
 }
 
 impl CfgSet {
     pub fn from_lines<'a>(it: impl IntoIterator<Item = &'a str>) -> CfgSet {
-        let mut set = HashSet::new();
+        let mut set = FxSet::default();
         for l in it {
             // `rustc --print cfg` writes `key="value"`; normalize to `key=value`.
             set.insert(l.trim().replace('"', ""));

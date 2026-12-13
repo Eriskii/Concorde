@@ -89,15 +89,3 @@ pub fn spent(name: &str, what: &str, pool: u32, left: u32) -> Result<u64, String
     }
     Ok(pool.saturating_sub(left) as u64)
 }
-
-/// Whether to print the steps every command buffer took (`CONCORDE_RESOLVE_FUEL_STATS=1`).
-pub fn stats_on() -> bool {
-    std::env::var_os("CONCORDE_RESOLVE_FUEL_STATS").is_some_and(|v| v == "1")
-}
-
-/// One line per command buffer: its name, the steps taken of its pool, and its worst case.
-pub fn print(rows: &[(&'static str, u64, u64, f64)]) {
-    for &(name, used, pool, ms) in rows {
-        eprintln!("resolver fuel: {name}: {used} of {pool} pool steps, worst case {ms:.1} ms");
-    }
-}

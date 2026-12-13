@@ -8,7 +8,6 @@ use crate::inst::Key;
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
-use std::time::Instant;
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
 /// aid, off by default) the stub first writes `concorde stub: <name>` to stderr.
@@ -36,14 +35,10 @@ fn stub(cx: &mut Cx, m: &mut ModuleBuf, fid: FuncId, name: &str) {
 }
 
 pub(crate) struct Drain {
-    /// The slowest function lowered so far (ms, name), with `CONCORDE_LOWER_TRACE` set.
-    pub slow: (f64, String),
     pub qi: usize,
     pub statics_done: usize,
     pub phase_a: bool,
     pub stencils: StencilCheck,
-    /// The flat path of the shard (`flat`), when `CONCORDE_FLAT` asks for it.
-    pub flat: Option<Box<crate::flat::Shard>>,
 }
 
 impl Drain {
@@ -58,27 +53,8 @@ impl Drain {
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
                 let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
                 let log0 = log_at(cx);
-                let data0 = m.data.len();
-                if let Some(fl) = self.flat.as_mut().filter(|f| f.mode.emits())
-                    && let Some(i) = fl.try_build(cx, m, &key, fid.0)
-                {
-                    let c = class_of(cx, &key);
-                    st.ok[c] += 1;
-                    let (ops, blocks) = ((i, i), (0, 0));
-                    let log = (log0, log_at(cx));
-                    st.spans.push(Span { fid: fid.0, ops, blocks, class: c as u8, stubbed: false, log, flat: true });
-                    continue;
-                }
-                let t_fn = Instant::now();
-                let psp = crate::prof::span(crate::prof::sp::FN);
                 let r =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
-                drop(psp);
-                let fn_ms = t_fn.elapsed().as_secs_f64() * 1e3;
-                if fn_ms > self.slow.0 && super::trace_on() {
-                    self.slow = (fn_ms, describe(cx, &key));
-                }
-                let psp = crate::prof::span(crate::prof::sp::STENCIL);
                 let err = match r {
                     Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
                         let op = m.ops()[saved.0 + i];
@@ -93,7 +69,6 @@ impl Drain {
                         Some(format!("lowerer panicked: {}", msg.unwrap_or_default()))
                     }
                 };
-                drop(psp);
                 let c = class_of(cx, &key);
                 let log = (log0, log_at(cx));
                 let span = |m: &ModuleBuf, stubbed| Span {
@@ -103,12 +78,8 @@ impl Drain {
                     class: c as u8,
                     stubbed,
                     log,
-                    flat: false,
                 };
                 let Some(e) = err else {
-                    if let Some(fl) = self.flat.as_mut().filter(|f| f.mode == crate::flat::Mode::Check) {
-                        fl.check(cx, m, &key, saved.0, saved.1, saved.2, data0, (fn_ms * 1e6) as u64);
-                    }
                     st.ok[c] += 1;
                     st.spans.push(span(m, false));
                     continue;

@@ -82,17 +82,6 @@ pub fn with_gpu<R>(chunk_bytes: u32, f: impl FnOnce(&MetalContext, &Lexer) -> R)
     })
 }
 
-/// Whether the GPU lexer is gated (`CONCORDE_GPU_UNBOUNDED` unset, docs/GPU-SAFETY.md): tests of the GPU lexer itself
-/// skip, and `lex_files` runs the CPU lexer (its twin) instead.
-pub fn gpu_lexer_gated() -> bool {
-    let gated = concorde_gpu::safety::unbounded("the GPU lexer").is_err();
-    if gated {
-        static NOTE: std::sync::Once = std::sync::Once::new();
-        NOTE.call_once(|| eprintln!("the GPU lexer is gated (set CONCORDE_GPU_UNBOUNDED=1): testing the CPU lexer"));
-    }
-    gated
-}
-
 pub fn lex_files(files: &[&[u8]]) -> Lexed {
     lex_files_chunked(files, 2048)
 }
@@ -103,9 +92,6 @@ pub fn lex_files_chunked(files: &[&[u8]], chunk_bytes: u32) -> Lexed {
     for f in files {
         src.extend_from_slice(f);
         file_start.push(src.len() as u32);
-    }
-    if gpu_lexer_gated() {
-        return cpu_lexed(src, file_start);
     }
     with_gpu(chunk_bytes, |ctx, lexer| {
         let buf = ctx.upload_slice(&src).unwrap();
@@ -132,28 +118,4 @@ pub fn lex(src: &str) -> Lexed {
 
 pub fn lex_chunked(src: &str, chunk_bytes: u32) -> Lexed {
     lex_files_chunked(&[src.as_bytes()], chunk_bytes)
-}
-
-/// `lex_files` on the CPU lexer, its output wrapped as a `LexOutput`.
-fn cpu_lexed(src: Vec<u8>, file_start: Vec<u32>) -> Lexed {
-    let c = cpu::lexer().lex_blocking(&src, &file_start).unwrap();
-    let toks = cpu::tokens_of(&c);
-    let sym_text = (0..c.symbol_count() as u32).map(|id| c.symbol_text(&src, id).to_vec()).collect();
-    let out = GPU.with(|g| {
-        let mut g = g.borrow_mut();
-        let ctx = g.get_or_insert_with(|| MetalContext::empty().unwrap());
-        let up32 = |v: &[u32]| ctx.upload_slice(v).unwrap();
-        LexOutput::from_columns(
-            ctx.upload_slice(c.kind()).unwrap(),
-            ctx.upload_slice(c.flags()).unwrap(),
-            up32(c.lo()),
-            up32(c.hi()),
-            up32(c.aux()),
-            up32(&[c.token_count() as u32]),
-            up32(c.sym_lo()),
-            up32(c.sym_hi()),
-            up32(&c.status()),
-        )
-    });
-    Lexed { src, file_start, toks, sym_text, out }
 }

@@ -340,11 +340,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     mut host: Option<H>,
 ) -> Result<(Front, R), String> {
     let mut tm = Timings::default();
-    // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
-    let pump = std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0");
-    if pump {
-        concorde_gpu::boot::pump_start();
-    }
     // Helper: the expansion parser's grammar (the Metal device is created by `concorde_gpu::boot_at_start!` in a binary
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
@@ -386,7 +381,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let t = Instant::now();
     let span = trace::span("front: adapt");
     let mut map = CrateMap::new(&ld);
-    let mut ex = adapt::expander(&mut ld, &map);
+    let mut ex = adapt::expander(&ld, &map);
     adapt::link_empty_roots(&mut ld, &map, &ex);
     configure(opts, &map, &mut ex, beside);
     // A world shared with the host: the program's crates start after the host's root (expander ids).
@@ -416,9 +411,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
     let warm_tables = upload::make_resident(&ctx, &[], &[], reserve.buffers())?;
     let mut reserve = Some(reserve);
-    if pump {
-        concorde_gpu::boot::pump_start();
-    }
 
     let t = Instant::now();
     let w = Instant::now();
@@ -487,10 +479,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // What the splice and the GPU stages of the (first) world take: the columns, the token buffers, the type stage's
     // tables, and the batches that make them resident.
     let mut tail = Some(Tail { cols, tb, reserve: reserve.take(), warm: Some((warm, warm_tables)), est });
-    // While the early body batch runs, the GPU is busy anyway.
-    if pump && early.is_none() {
-        concorde_gpu::boot::pump_start();
-    }
     let span = trace::span("front: item expansion rounds 1..");
     let mut rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     drop(span);
@@ -544,10 +532,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             tail = next.finish(&ctx);
             map = CrateMap::new(&ld);
             tm.host = ms(tw);
-            // The GPU idled while the host's back end ran on the CPU: its clocks climb again before the program's world.
-            if pump {
-                concorde_gpu::boot::pump_start();
-            }
         }
         let _span = trace::span("front: proc macros and the rounds after them");
         // From here on the program's build is the one that matters.

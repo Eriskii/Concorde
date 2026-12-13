@@ -4,11 +4,9 @@
 //! * `worklist`: `lower_all` (roots, the start, trap stubs for what fails to lower); `shards` lowers on many threads
 //!   and `merge` joins their modules.
 //! * `cx`: per-shard state (instance table, caches, data logs); `ty`: type queries over the solver's interner.
-//! * `fx`: per-function state (frame, places, scopes and drop entries); `nodes`: the decisions read off the body,
-//!   shared with the flat walk.
+//! * `fx`: per-function state (frame, places, scopes and drop entries); `nodes`: body queries on `Fx`.
 //! * `expr*`, `pat`, `stmt`, `call`, `closure`, `drop`, `dynobj`, `coro`: the lowering of the typed tree.
 //! * `ceval`, `interp`: consts and statics evaluated at compile time.
-//! * `flat`: the flat lowering path (`CONCORDE_FLAT`, off by default).
 
 pub mod abi;
 pub mod adt;
@@ -21,6 +19,7 @@ pub mod call;
 pub mod caller;
 pub mod canon;
 pub mod ceval;
+pub mod ceval_share;
 pub mod closure;
 pub mod colour;
 pub mod coro;
@@ -33,7 +32,6 @@ pub mod expr;
 pub mod expr_cast;
 pub mod expr_ctl;
 pub mod expr_ops;
-pub mod flat;
 pub mod fmt;
 pub mod fx;
 pub mod half;
@@ -56,10 +54,10 @@ pub mod pat_bind;
 pub mod place;
 pub mod place_expr;
 pub mod prior;
-pub mod prof;
 pub mod quad;
 pub mod refs;
 pub mod shards;
+pub mod shared;
 pub mod simd;
 pub mod simd_lanes;
 pub mod stmt;
@@ -75,3 +73,5 @@ pub use inst::Env;
 pub use worklist::{Opts, Stats, Stub, class, lower_all};
 
 pub type R<T> = Result<T, String>;
+
+pub(crate) use concorde_cpu::FxMap;

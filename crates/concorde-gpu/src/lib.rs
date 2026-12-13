@@ -7,6 +7,7 @@
 //! Startup: a driver binary invokes `boot_at_start!` to create the device on a thread from a constructor, before
 //! `main` (see `boot`); `MetalContext::wrap_pages` wraps CPU-written page-aligned memory without a copy.
 
+pub mod awake;
 pub mod boot;
 mod buffer;
 mod build;
@@ -26,6 +27,7 @@ pub mod safety;
 pub mod scan;
 mod scratch;
 mod sendable;
+pub mod stage;
 mod wrap;
 
 pub use buffer::GpuBuffer;
@@ -36,8 +38,8 @@ pub use len::Len;
 pub use registry::{LibraryReport, PipelineReport, format_report};
 pub use scratch::{IdleScratch, Scratch, ScratchStats};
 
-/// Registers a command buffer made outside `CommandBatch` (raw Metal: `concorde-mk`'s probes) in the record of command
-/// buffers in flight under `label`, right before its commit, so the watchdog's report names it. It counts against
+/// Registers a command buffer made outside `CommandBatch` (e.g. [`awake::Awake`]) in the record of command buffers in
+/// flight under `label`, right before its commit, so the watchdog's report names it. It counts against
 /// `flight::MAX_LIVE` like any other (a commit beyond it waits for the oldest). Returns the id `WaitWatch::start` takes.
 pub fn register_command_buffer(
     cmd: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,

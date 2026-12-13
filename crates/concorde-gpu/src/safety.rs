@@ -89,3 +89,44 @@ pub fn branchy_buffer_ms(caps: &[u64], free: u64, pool: u64) -> f64 {
     let latency: f64 = caps.iter().map(|&c| c as f64 * BRANCHY_STEP_NS / 1e6).sum();
     latency + (free + pool) as f64 * BRANCHY_DERATE / STEPS_PER_US / 1e3
 }
+
+/// Nanoseconds charged per step of a polling loop or gate dispatch (one thread): twice the branchy step cost.
+pub const POLL_STEP_NS: f64 = 1000.0;
+
+/// Longest lease a resident or keep-awake kernel may hold by construction: half the target, so two back to back fit.
+pub const LEASE_MAX_MS: f64 = TARGET_MS / 2.0;
+
+/// Fuel (poll steps) of a lease of `ms` milliseconds for one polling thread.
+pub fn lease_fuel(ms: f64) -> u32 {
+    assert!(ms > 0.0 && ms <= LEASE_MAX_MS, "a lease of {ms} ms is over LEASE_MAX_MS ({LEASE_MAX_MS} ms)");
+    (ms * 1e6 / POLL_STEP_NS) as u32
+}
+
+/// Worst case (ms) of a dispatch whose `threads` threads each take at most `steps` poll/gate steps.
+pub fn poll_ms(threads: u64, steps: u64) -> f64 {
+    let latency = steps as f64 * POLL_STEP_NS / 1e6;
+    let throughput = (threads * steps) as f64 * BRANCHY_DERATE / STEPS_PER_US / 1e3;
+    latency.max(throughput)
+}
+
+/// Fails unless a command buffer's worst-case bound `ms` is within [`TARGET_MS`].
+pub fn check_budget(what: &str, ms: f64) -> Result<(), String> {
+    if ms <= TARGET_MS {
+        Ok(())
+    } else {
+        Err(format!("{what}: worst case {ms:.1} ms is over the target {TARGET_MS} ms; refusing to commit"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leases_fit_the_target() {
+        assert_eq!(lease_fuel(LEASE_MAX_MS), 25_000);
+        assert!(poll_ms(1, lease_fuel(LEASE_MAX_MS) as u64) <= LEASE_MAX_MS);
+        assert!(check_budget("x", poll_ms(1, 25_000)).is_ok());
+        assert!(check_budget("x", poll_ms(1, 60_000)).is_err());
+    }
+}

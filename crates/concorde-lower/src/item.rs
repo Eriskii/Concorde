@@ -117,7 +117,6 @@ impl Fx<'_, '_, '_> {
 
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
-        let _p = crate::prof::span(crate::prof::sp::INCOMING);
         let rabi = self.abi_of_ty(ret)?;
         let mut irtys = vec![];
         if rabi == Abi::Ind {
@@ -368,7 +367,7 @@ impl Fx<'_, '_, '_> {
                 let f = fx.cx.func_id(fx.b.m, ck);
                 vals.insert(0, (V::Sc(data, TY_PTR), ptr_t));
                 let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
-                if fx.cx.name_of(key.def) == "call_once" {
+                if fx.cx.name_str(key.def) == "call_once" {
                     fx.drop_value(Pl { b: Base::Ptr(data), off: 0, meta: None }, st)?;
                 }
                 v

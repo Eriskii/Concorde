@@ -330,45 +330,17 @@ impl Parser {
         self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;
         self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
         let ms = b.commit_and_wait()?;
-        Self::check_fuel(pass, Some(ms))?;
+        Self::check_fuel(pass)?;
         Ok(ms)
     }
 
     /// `Err` if a kernel loop of the pass ran out of fuel (GPU safety, docs/GPU-SAFETY.md): a record chain walk
     /// (`ctl[CTL_FUEL]`), a unit's budget (`ERR_FUEL`) or the command buffer's pool (`ctl[CTL_POOL]` emptied, also when
-    /// a unit ran out of the path budget). Running out is never a syntax error. `CONCORDE_SYN_FUEL=1` prints what the
-    /// command buffer took of both, and its GPU time (`gpu_ms`): divided by the path, an upper bound on what one step
-    /// of the critical path costs on real input.
-    pub(crate) fn check_fuel(pass: &Pass, gpu_ms: Option<f64>) -> Result<(), String> {
+    /// a unit ran out of the path budget). Running out is never a syntax error.
+    pub(crate) fn check_fuel(pass: &Pass) -> Result<(), String> {
         let ctl = pass.ctl.as_slice();
         let budget = pass.path_budget.min(crate::isa::PATH_MAX);
         let path = (ctl[7] as u64 + ctl[6] as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
-        if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
-            // The command buffers of a deep batch before the last (`syn_fuel_arm`).
-            let used0 = crate::isa::CTL_USED0 as usize;
-            for k in 0..crate::isa::CTL_SLOTS as usize {
-                let (p, left) = (ctl[used0 + 2 * k], ctl[used0 + 2 * k + 1]);
-                if p == 0 && left == 0 {
-                    break;
-                }
-                let p = (p as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
-                eprintln!(
-                    "[syntax fuel] command buffer {k}: path {p} of {budget} steps, {left} steps of its pool left"
-                );
-            }
-            eprintln!(
-                "[syntax fuel] path {path} of {budget} steps (the longest unit of each level, added up), pool {} of {} \
-                 steps taken, longest record chain {} of {} links, {}",
-                pass.pool_budget - ctl[5].min(pass.pool_budget),
-                pass.pool_budget,
-                ctl[8],
-                crate::isa::REC_WALK_MAX,
-                gpu_ms.map_or(String::new(), |ms| format!(
-                    "{ms:.2} ms of GPU: at most {:.0} ns per path step",
-                    ms * 1e6 / path.max(1) as f64
-                ))
-            );
-        }
         if ctl[4] != 0 {
             return Err(format!(
                 "{} {} record chain walks ran out of fuel (syn_rec_pos, syn_deep_queue)",
@@ -420,7 +392,7 @@ impl Parser {
         retries: usize,
         lim: ParseLimits,
     ) -> Result<ParseResult, String> {
-        Self::check_fuel(&pass, Some(gpu_ms))?;
+        Self::check_fuel(&pass)?;
         let lvl = pass.lvl.as_slice();
         let ctl = pass.ctl.as_slice();
         let (units, chunks) = (ctl[0] as usize, ctl[1] as usize);

@@ -7,18 +7,23 @@
 //! here), which they wait for. A host's own build is built the same way when its crates use proc macros themselves (a
 //! proc-macro crate that derives with another, or uses a library that does): those get a host of their own.
 //!
-//! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), and as dev aids
-//! `CONCORDE_PM_LOG` (each invocation, its input, time and requests; the host says how far its start got),
-//! `CONCORDE_PM_TIMINGS` (the host build's scoreboard), `CONCORDE_PM_KEEP` (keep the scratch directory: host sources
-//! and executable, stub roots).
+//! The host runs as several processes of its executable (`hosts.rs`): a round's proc-macro invocations are dealt to
+//! them and run side by side, and their outputs applied in invocation order (`concorde-expand` `procmacro/turn.rs`).
+//!
+//! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), `CONCORDE_PM_HOSTS` (the
+//! most host processes a round runs on, default half the cores; `1` for macros that keep state between invocations),
+//! and as dev aids `CONCORDE_PM_LOG` (each invocation, its input, time, host and requests; each turn; the host's
+//! bridge calls and its server's time per method), `CONCORDE_PM_TIMINGS` (the host build's scoreboard), and
+//! `CONCORDE_PM_KEEP` (keep the scratch directory: host sources and executable, stub roots).
 
 pub mod host;
+pub mod hosts;
 pub mod share;
 
 use crate::libs::{Graph, Manifest};
 use crate::pipeline::Cfg;
 use concorde_cpu::trace;
-use concorde_expand::procmacro::{PmDecl, PmHost, PmOut, PmServices, PmSetup, PmSpan, PmTok};
+use concorde_expand::procmacro::{PmDecl, PmHost, PmJob, PmOut, PmServices, PmSetup, PmSpan, PmTok};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -27,7 +32,10 @@ use std::time::Instant;
 const SERVER: &[(&str, &str)] = &[
     ("server.rs", include_str!("../../pm/server.rs")),
     ("server/bridge.rs", include_str!("../../pm/server/bridge.rs")),
+    ("server/methods.rs", include_str!("../../pm/server/methods.rs")),
     ("server/print.rs", include_str!("../../pm/server/print.rs")),
+    ("server/state.rs", include_str!("../../pm/server/state.rs")),
+    ("server/stream.rs", include_str!("../../pm/server/stream.rs")),
     ("server/tokens.rs", include_str!("../../pm/server/tokens.rs")),
     ("server/wire.rs", include_str!("../../pm/server/wire.rs")),
 ];
@@ -121,7 +129,7 @@ static SCRATCH_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// The macro host as the program's build sees it: being built (on a thread of its own), running, or failed.
 enum State {
     Building,
-    Ready(Box<host::Host>),
+    Ready(Box<hosts::Hosts>),
     Failed(String),
 }
 
@@ -167,6 +175,21 @@ impl Shared {
 /// still being built), then goes to it.
 struct Pending(Arc<Shared>);
 
+impl Pending {
+    /// The hosts once they run (or why they do not).
+    fn ready(&mut self) -> Result<MutexGuard<'_, State>, String> {
+        let t = Instant::now();
+        let st = self.0.wait();
+        let waited = t.elapsed();
+        self.0.waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        match &*st {
+            State::Ready(_) => Ok(st),
+            State::Failed(e) => Err(e.clone()),
+            State::Building => Err("internal error: a proc macro was invoked before its host was built".into()),
+        }
+    }
+}
+
 impl PmHost for Pending {
     fn expand(
         &mut self,
@@ -176,19 +199,19 @@ impl PmHost for Pending {
         input: &[PmTok],
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String> {
-        let t = Instant::now();
-        let mut st = self.0.wait();
-        let waited = t.elapsed();
-        self.0.waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        // The GPU idled while the host's back end ran: its clocks climb again before the front's GPU stages (resolve
-        // measured 17-21 ms instead of 7-9 without this).
-        if waited.as_millis() > 0 {
-            concorde_gpu::boot::pump_start();
-        }
-        match &mut *st {
+        match &mut *self.ready()? {
             State::Ready(h) => h.expand(index, g, attr, input, cx),
-            State::Failed(e) => Err(e.clone()),
-            State::Building => Err("internal error: a proc macro was invoked before its host was built".into()),
+            _ => unreachable!(),
+        }
+    }
+
+    fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
+        match self.ready() {
+            Ok(mut st) => match &mut *st {
+                State::Ready(h) => h.expand_many(jobs, cx),
+                _ => unreachable!(),
+            },
+            Err(e) => jobs.iter().map(|_| Err(e.clone())).collect(),
         }
     }
 }
@@ -294,7 +317,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     // The host's build runs on a thread of its own, with the driver thread's stack (`main.rs`).
     std::thread::Builder::new()
         .name("proc-macro host build".into())
-        .stack_size(1 << 30)
+        .stack_size(64 << 20)
         .spawn(move || {
             let _span = trace::span("proc-macro host (build and start)");
             let th = Instant::now();
@@ -308,8 +331,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
                     Err(format!("building the proc-macro host: the compiler panicked: {}", crate::panic_message(&p)))
                 }
             };
-            let r = r.and_then(|_| host::Host::start(&exe, &env)).and_then(|h| {
-                let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
+            let r = r.and_then(|_| hosts::Hosts::start(&exe, &env)).and_then(|h| {
+                let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
                 match sh.listed.get() {
                     Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),
                     _ => Ok(h),

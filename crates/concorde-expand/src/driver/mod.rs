@@ -13,6 +13,7 @@ mod calls;
 mod chain;
 mod defer;
 mod defs;
+mod dfs;
 mod files;
 mod harness;
 mod jobs;
@@ -28,7 +29,6 @@ use crate::hygiene::Hygiene;
 use crate::matcher::{MatchCaps, MatchScratch};
 use crate::program::Program;
 use crate::tok::*;
-use std::collections::HashMap;
 
 pub use body::{BodyStats, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
@@ -36,7 +36,7 @@ pub use files::FileMeta;
 pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
-pub use stage::{StagePart, StagePlan};
+pub use stage::{DerivedLexed, StagePart, StagePlan};
 
 #[derive(Clone)]
 pub struct CrateInfo {
@@ -121,11 +121,14 @@ pub struct ExpandOptions {
     /// Leave the bodies of functions written in item-position templates (and of derived methods) out of the
     /// output; they are produced by `materialize_bodies` when something asks for them.
     pub defer_bodies: bool,
+    /// Expand a round's `macro_rules!` calls and their chained calls depth first (`dfs.rs`), not wave by wave (the
+    /// same result: `tests/depth_first.rs` compares the two).
+    pub depth_first: bool,
 }
 
 impl Default for ExpandOptions {
     fn default() -> Self {
-        ExpandOptions { defer_bodies: true }
+        ExpandOptions { defer_bodies: true, depth_first: true }
     }
 }
 
@@ -189,9 +192,9 @@ pub struct Expander {
     /// `use` leaves that rename (`use std::unreachable as never;`), by crate and new name, over the arena as far as it
     /// was scanned: where a macro name no definition has is looked up (`scope.rs`, `renamed`).
     pub(crate) renames: std::sync::Mutex<scope::Renames>,
-    root_crate: HashMap<u32, u16>,
-    by_name: HashMap<u32, Vec<u32>>,
-    exports: HashMap<(u16, u32), u32>,
+    root_crate: concorde_cpu::FxMap<u32, u16>,
+    by_name: concorde_cpu::FxMap<u32, Vec<u32>>,
+    exports: concorde_cpu::FxMap<(u16, u32), u32>,
     pending: Vec<u32>,
     derive_pending: Vec<u32>,
     scr: MatchScratch,
@@ -213,14 +216,16 @@ pub struct Expander {
     pub pm: Option<Box<crate::procmacro::ProcMacros>>,
     /// Names of the `macro_rules!` with attribute rules and with derive rules (`attrs.rs`: a quick test before
     /// resolving an attribute's or a derive's path).
-    pub(crate) attr_rule_names: std::collections::HashSet<u32>,
-    pub(crate) derive_rule_names: std::collections::HashSet<u32>,
+    pub(crate) attr_rule_names: concorde_cpu::FxSet<u32>,
+    pub(crate) derive_rule_names: concorde_cpu::FxSet<u32>,
     /// `attr_rule_names.len()` when the scan last looked for attribute macros (`attr_scan`).
     attr_names_scanned: usize,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
     /// Per crate: `#![feature(generic_assert)]` (`builtins/asserting.rs`), read on the first `assert!`.
     pub(crate) generic_assert: std::sync::OnceLock<Vec<bool>>,
+    /// The workers' scratch of the depth-first rounds (`dfs.rs`), kept from round to round.
+    pub(crate) lanes: Vec<dfs::Lane>,
 }
 
 pub struct ExpandInput {
@@ -282,8 +287,8 @@ impl Expander {
             env_sealed: vec![],
             renames: Default::default(),
             root_crate,
-            by_name: HashMap::new(),
-            exports: HashMap::new(),
+            by_name: Default::default(),
+            exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
             scr: MatchScratch::new(MatchCaps::default()),
@@ -301,6 +306,7 @@ impl Expander {
             attr_names_scanned: 0,
             attr_pending: vec![],
             generic_assert: Default::default(),
+            lanes: vec![],
         }
     }
 
@@ -365,6 +371,7 @@ impl Expander {
             attr_names_scanned: self.attr_names_scanned,
             attr_pending: vec![],
             generic_assert: self.generic_assert.clone(),
+            lanes: vec![],
         }
     }
 

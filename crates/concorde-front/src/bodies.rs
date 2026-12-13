@@ -23,7 +23,7 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
 
 /// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id).
 fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
-    let roots: std::collections::HashSet<u32> = ex
+    let roots: concorde_cpu::FxSet<u32> = ex
         .crates
         .iter()
         .enumerate()
@@ -56,7 +56,7 @@ fn declares_macro(ex: &Expander, i: usize) -> bool {
 const LEAF_CHUNK: usize = 1 << 16;
 
 /// `unparsed_leaves` among the nodes `lo..hi`.
-fn leaves_in(ex: &Expander, roots: &std::collections::HashSet<u32>, lo: usize, hi: usize) -> Vec<u32> {
+fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usize) -> Vec<u32> {
     let a = &ex.arena;
     let mut out = vec![];
     for i in lo..hi {
@@ -125,17 +125,33 @@ fn expand_round(
         Some((t, n)) => (Some(crate::adapt::room(ex, t, 0)), Some(crate::adapt::room(ex, 0, n))),
         None => (None, None),
     };
-    let part = ex.plan_stage_part(leaves, &mut || {
+    let mut part = ex.stage_pieces(leaves, &mut || {
         if let Some(r) = toks_room.take() {
             r.join();
         }
     })?;
-    // With the early batch on the GPU, the deferred bodies' parse is committed now, beside the derived bodies.
-    let deferred = match (&early, gpu) {
-        (Some(_), Some(g)) => crate::deferred::Deferred::start(ex, g, &part)?,
-        _ => None,
-    };
-    let plan = ex.plan_stage_rest(part)?;
+    // The derived bodies are generated and lexed on a thread of their own (its pool jobs take the pool between this
+    // thread's) while this one plans the deferred template bodies and, with the early batch on the GPU, commits their
+    // parse: all of it only reads the expander.
+    // The symbol index the derived bodies' lookups read (built once; interning keeps it up to date).
+    ex.syms.prepare(&ex.src);
+    let (side, lexed) = std::thread::scope(|s| {
+        let (exr, partr) = (&*ex, &part);
+        let lex = s.spawn(move || exr.derived_lexed(partr));
+        let side = (|| {
+            let plans = exr.plan_deferred_bodies(partr)?;
+            let deferred = match (&early, gpu) {
+                (Some(_), Some(g)) => crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans))?,
+                _ => None,
+            };
+            Ok::<_, String>((plans, deferred))
+        })();
+        (side, lex.join())
+    });
+    let (plans, deferred) = side?;
+    let lexed = lexed.map_err(|_| "the derived bodies' thread panicked".to_string())??;
+    part.set_plans(plans);
+    let plan = ex.plan_stage_rest_lexed(part, lexed)?;
     if let Some(r) = toks_room {
         r.join();
     }

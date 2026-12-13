@@ -1,11 +1,6 @@
-//! Read-only views the kernels (and their CPU twin) work on: the type table, and a round's snapshot of one wave.
-//! Every loop here is bounded by fuel; running out sets `Fuel::out` and the caller hands the item to the CPU path.
+//! Read-only view of the interner's type table and structural child accessors for parallel unification.
 
-use super::flat::{FlatAst, Statics};
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
-
-/// Longest variable chain `shallow` follows (the CPU checker measured 13 on the std selection).
-pub const FUEL_CHAIN: u32 = 64;
 
 /// The interner's entries `[kind, a, b, flags]` and list pool (a list id points just past its length word).
 #[derive(Clone, Copy)]
@@ -50,108 +45,62 @@ impl Tys<'_> {
     }
 }
 
-/// Set when a bounded loop ran out (the item then goes to the CPU path; a drain reports a budget overflow).
-/// Also counts the loop iterations of one item (the twin records the maximum, which sizes the kernel's fuel).
-#[derive(Default)]
-pub struct Fuel {
-    pub out: bool,
-    pub iters: u32,
+/// Number of children of `t` (`Tcx::kids`).
+pub fn nkids(tys: &Tys, t: u32) -> u32 {
+    let [k, a, b, _] = tys.ents[t as usize];
+    match k {
+        tk::TUPLE => tys.list_len(a),
+        tk::ARRAY => 2,
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => 1,
+        tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ADT
+        | tk::ALIAS_PROJ
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE => {
+            if b != 0 && b != UNSET {
+                tys.list_len(b)
+            } else {
+                0
+            }
+        }
+        tk::FN_PTR => tys.list_len(a).saturating_sub(1),
+        tk::DYN => {
+            let (nargs, _, nb, _) = dyn_layout(tys, a);
+            nargs + nb
+        }
+        _ => 0,
+    }
 }
 
-/// The state every item of a round reads: types and variables as of the round's start.
-pub struct Snap<'a> {
-    pub tys: Tys<'a>,
-    pub ivar: &'a [u32],
-    /// Per node (wave numbering): its type variable, its pattern's expected type, its binding mode (255 unknown).
-    pub ty: &'a [u32],
-    pub pexp: &'a [u32],
-    pub bm: &'a [u8],
-    pub ast: &'a FlatAst,
-    pub st: &'a Statics,
-    /// Per body of the wave: the declared return type (after opaque types were opened).
-    pub body_ret: &'a [u32],
-    pub phase: u8,
+/// `(number of args, first arg index, number of bindings, first binding index)` of a `DYN` list.
+fn dyn_layout(tys: &Tys, l: u32) -> (u32, u32, u32, u32) {
+    let na = tys.elem(l, 1);
+    let p = 2 + na;
+    let nargs = tys.elem(l, p);
+    let q = p + 1 + nargs;
+    (nargs, p + 1, tys.elem(l, q), q + 1)
 }
 
-impl Snap<'_> {
-    #[inline]
-    pub fn kind(&self, t: u32) -> u32 {
-        self.tys.kind(t)
-    }
-    #[inline]
-    pub fn ent(&self, t: u32) -> [u32; 4] {
-        self.tys.ent(t)
-    }
-
-    /// Follows variable bindings at the head of `t` (`Chk::shallow`).
-    pub fn shallow(&self, t: u32, f: &mut Fuel) -> u32 {
-        if t == UNSET || t & CONST_TAG != 0 {
-            return t;
-        }
-        let mut t = t;
-        for _ in 0..FUEL_CHAIN {
-            let e = self.tys.ent(t);
-            if e[0] != tk::INFER {
-                return t;
+/// Child `j` of `t` (`Tcx::kids`).
+pub fn kid(tys: &Tys, t: u32, j: u32) -> u32 {
+    let [k, a, b, _] = tys.ents[t as usize];
+    match k {
+        tk::TUPLE => tys.elem(a, j),
+        tk::ARRAY => {
+            if j == 0 {
+                a
+            } else {
+                CONST_TAG | b
             }
-            let b = self.ivar[e[1] as usize];
-            if b == UNSET {
-                return t;
-            }
-            t = b;
-            f.iters += 1;
         }
-        f.out = true;
-        t
-    }
-
-    #[inline]
-    pub fn is_infer(&self, t: u32) -> bool {
-        self.kind(t) == tk::INFER
-    }
-
-    /// `Chk::head`: the shallow-resolved type unless it is a variable.
-    pub fn head(&self, t: u32, f: &mut Fuel) -> Option<u32> {
-        let s = self.shallow(t, f);
-        (!self.is_infer(s)).then_some(s)
-    }
-
-    /// `Chk::is_unresolved_var`: a variable of no literal class.
-    pub fn is_unresolved_var(&self, t: u32, f: &mut Fuel) -> bool {
-        let s = self.shallow(t, f);
-        self.is_infer(s) && self.ent(s)[2] == 0
-    }
-
-    /// `Chk::scalar_kind`: 1 integral, 2 floating, 3 bool, 4 char, 5 pointer, 0 none.
-    pub fn scalar_kind(&self, t: u32, f: &mut Fuel) -> u32 {
-        let s = self.shallow(t, f);
-        let e = self.ent(s);
-        match e[0] {
-            tk::INT | tk::UINT => 1,
-            tk::FLOAT => 2,
-            tk::BOOL => 3,
-            tk::CHAR => 4,
-            tk::PTR_CONST | tk::PTR_MUT => 5,
-            tk::INFER if e[2] == 1 => 1,
-            tk::INFER if e[2] == 2 => 2,
-            _ => 0,
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => a,
+        tk::FN_PTR => tys.elem(a, 1 + j),
+        tk::DYN => {
+            let (nargs, args, _, binds) = dyn_layout(tys, a);
+            if j < nargs { tys.elem(a, args + j) } else { tys.elem(a, binds + 2 * (j - nargs) + 1) }
         }
-    }
-
-    /// `Chk::heads_compatible`: can two shallow-resolved heads unify at the top?
-    pub fn heads_compatible(&self, x: u32, y: u32) -> bool {
-        let (ex, ey) = (self.ent(x), self.ent(y));
-        if ex[0] == tk::INFER || ey[0] == tk::INFER || ex[0] == tk::ERROR || ey[0] == tk::ERROR {
-            return true;
-        }
-        if ex[0] != ey[0] {
-            return false;
-        }
-        match ex[0] {
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::FOREIGN | tk::PARAM => ex[1] == ey[1],
-            tk::INT | tk::UINT | tk::FLOAT => ex[1] == ey[1],
-            tk::TUPLE => self.tys.list_len(ex[1]) == self.tys.list_len(ey[1]),
-            _ => true,
-        }
+        _ => tys.elem(b, j),
     }
 }

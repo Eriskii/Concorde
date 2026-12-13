@@ -185,8 +185,9 @@ chunk order). `Chk::run` (`round.rs`):
 2. `rounds` (at most `MAX_ROUNDS`): drain the equality stack (`Infer::drain`), fire every live item in order
    (`Chk::fire`: `Done`, `Wait`, or new equalities and items), drain, normalize the alias pairs the drain deferred
    (`deferred_unify`), drain; until a round fires nothing and makes no item.
-3. Phase 0 runs rounds to that fixpoint. Phase 1 runs them twice, first with `pat_hold` (patterns of an unknown type
-   wait, rule 563); items that waited for an expectation that never came decide now (a coercion site with an unknown
+3. Phase 0 runs rounds to that fixpoint, then releases each body's earliest site that waits for an expected type and
+   runs them again, until none waits (rule 1046). Phase 1 runs them twice, first with `pat_hold` (patterns of an
+   unknown type wait, rule 563); items that still wait for an expectation decide now (a coercion site with an unknown
    target unifies). `fallback`: integer variables to `i32`, float variables to `f64`, diverging variables to `()`, or
    `!` in an edition-2024 body (rule 320). Phase 2 runs rounds again (casts, rule 261; operators on general variables,
    rule 46). `settle_consts` makes undetermined const variables the error const; `collect_errs` turns failures and items
@@ -461,11 +462,11 @@ coercions and tuple fields. Solver rules need no kernel but change the answers t
 ### Rules by topic
 
 - **Coercion sites, waits and order:** 3, 16, 17, 19, 30, 32-34, 50, 51, 62, 94, 322, 420, 460, 503, 507, 517, 542, 562,
-  563, 568, 569, 571, 600-603, 704, 720, 751, 780-783.
+  563, 568, 569, 571, 600-603, 704, 720, 751, 780-783, 1040, 1042, 1045-1050.
 - **Unsizing and pointer coercions:** 6, 20, 22, 23, 36, 39, 63, 83, 85, 100, 102, 163, 247, 257, 332, 335, 510, 624,
-  641, 748.
+  641, 748, 1041.
 - **Arms, `CoerceMany`, least upper bounds, expected types:** 33, 49, 86, 88, 200, 243, 259, 327, 334, 515, 571,
-  780, 781.
+  780, 781, 1040, 1042, 1043, 1045.
 - **Calls:** 2, 60, 141, 220, 516, 519, 602, 720, 782. **Method probing:** 1, 43, 51, 59, 71, 87, 184, 329, 330, 333,
   338, 465, 566, 567, 640.
 - **Paths:** 11-13, 21, 25, 26, 36, 38, 54, 56, 68, 265, 326, 565, 661, 749. **Struct literals:** 10, 29, 54, 325, 326.
@@ -475,7 +476,7 @@ coercions and tuple fields. Solver rules need no kernel but change the answers t
   written in bodies:** 37, 38, 41, 55, 85, 505, 622, 641.
 - **Projections and normalization:** 13-15, 38, 72, 91, 92, 463, 574, 750.
 - **Obligations:** 52, 57, 65, 67, 82, 256, 461. **Divergence:** 33, 146, 242, 243, 508, 660.
-- **Closures and captures:** 10, 16, 28, 58, 86, 120, 121, 143, 160, 400, 784.
+- **Closures and captures:** 10, 16, 28, 58, 86, 120, 121, 143, 160, 400, 784, 1043, 1046.
 - **Coroutines and async:** 76-83, 140-146, 189.
 - **Solver:** 5-7, 9, 18, 24, 42, 44, 45, 48, 53, 57, 64, 69, 73, 74, 84, 93, 164, 250, 251, 263, 266, 336, 463, 466,
   521, 621, 664, 666, 700, 702, 740, 745, 750.
@@ -1122,7 +1123,7 @@ gets a pointer without bound regions), closures' signatures; signatures longer t
 514. **Libraries outside Cargo's registry fail the build like the user crate** (driver `pipeline.rs`, `own_libs`;
     `libs::in_registry`): path dependencies, workspace members and `--extern` sources. A registry crate compiles with
     rustc, so its errors are checker gaps: listed by `CONCORDE_TYPE_ERRORS`, counted like the std graph's. With it,
-    rustc's expected inputs for pointer inputs (`expect.rs`, `expected_pointee_inputs`:
+    rustc's expected inputs for pointer inputs (`expect_late.rs`, `expected_pointee_inputs`:
     `Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>`).
 515. **One `CoerceMany`** (`lub.rs`): rules 259, 327 and 334 together; arms that all agree at the top still unify one by
     one (no adjustment on the first), array elements and `break` values take the merged type at once (a later use in the
@@ -1375,18 +1376,18 @@ more root goals) and the waits of rules 507, 660 and `CoerceMany`.
 The differential fuzzer (`crates/concorde-driver/tools/fuzz/`, `docs/LOWER.md` "Differential fuzzing") checks these.
 
 780. **The operand of a borrow has the borrow's expected referent as its expected type, when that is sized**
-    (`expect.rs`, `ref_operand_expects`; `fire_coerce`; rustc's `check_expr_addr_of`, `rvalue_hint`): a block, `if` or
+    (`expect_late.rs`, `ref_operand_expects`; `fire_coerce`; rustc's `check_expr_addr_of`, `rvalue_hint`): a block, `if` or
     `match` under `&` / `&mut` is marked (`Chk::ref_expect`); its tail or arms wait in phase 0 when they could coerce
     (`c = 1`, `arm_of_ref_operand`); a borrow coercing to `&Y` with `Y` known and no slice, `str`, `dyn` or parameter
     gives the operand `Y` first (`borrow_of_ref_operand`): `h(&mut { Box::new(D(1)) })`. M4
     `f91_borrow_operand_expected`.
 781. **An `if` / `match` / block in an expected position takes the position's type before its arms decide it**
-    (`genr_ctl.rs`, `gen_block`, `gen_if`, `gen_match`; `expect.rs`, `expected_node`; rustc's `ExpectHasType`): an
+    (`genr_ctl.rs`, `gen_block`, `gen_if`, `gen_match`; `expect_late.rs`, `expected_node`; rustc's `ExpectHasType`): an
     argument, field value, array or tuple element, assignment value. A block's tail is a `c = 7` site; tails and arms
     that could unsize wait in phase 0; the site the node meets unifies its type with a known target first.
     `f(if c { Box::new(D(1)) } else { Box::new(S("x")) })` against `Box<dyn Debug>`. M4 `f91_arms_expected_type`.
 782. **A call in an expected position coerces an argument to the input its expected output gives** (`fire_call.rs`,
-    `call_args`, `c = 8`; `expect.rs`, `arg_of_expected_call`, `release_expected_call`; rustc's
+    `call_args`, `c = 8`; `expect_late.rs`, `arg_of_expected_call`, `release_expected_call`; rustc's
     `expected_inputs_for_expected_output`): an argument whose input is an output variable `?T` (`Some(x)`,
     `Box::new(x)`) waits through phase 0 and the first half of phase 1, when it could unsize, for the output to meet its
     expected type (`h(gid(Some(gbox(D(5)))))` against `Option<Box<dyn Tr>>`); a site that decides nothing of `?T`
@@ -1399,6 +1400,77 @@ The differential fuzzer (`crates/concorde-driver/tools/fuzz/`, `docs/LOWER.md` "
     rustc's `walk_local`): `let (_, b) = v;` captures `v.1` only; a `let`-`else` still reads. Lowering binds such a
     `let` through the captures of the parts (`pat_bind.rs`, `bind_captured`, `Origin::Captured`). M7
     `d38_closure_let_partial_captures`, M4 `f91_closure_uncaptured_scrutinee`.
+
+### Fuzzer false positives: expectations that never come (1040-1059)
+
+Programs rustc accepts that strict checking rejected (the differential fuzzer, `tools/fuzz`). Most were a wait for an
+expected type that rustc never has, so the decision fell to the second phase, where sites decide in item order.
+
+1040. **A call released by an unsizing site releases what waited through it** (`expect_late.rs`, `release_expected_call`,
+    `release_expected`; rustc's `rvalue_hint`): when rule 782's call meets a site that decides nothing of its `?T` (an
+    unsizing to `Box<dyn Tr>`; through a closure body's or block's tail), the expected nodes whose expectation would
+    have come only through it decide too: its arguments whose target is a variable its output holds (or a reference to
+    one, `c = 5`), and in turn their arguments, a block's tail (`c = 7` waits only while its block is expected,
+    `tail_of_expected_block`), an `if`'s or `match`'s arms, a borrow's operand. `Box::new(Clone::clone(&v[0]))`
+    against `Box<dyn Tr>` expects nothing of the `clone`, so `&v[0]` makes `Self` the `String`; waiting for the box's
+    expected output made it `dyn Tr`. M4 `f92_unsized_expected_input`.
+1041. **A reference coerces by unifying the whole referent at each autoderef step** (`fire_basic.rs`, `coerce_ref_ref`,
+    `deref_fits`; rustc's `coerce_borrowed_pointer`): a step whose head matches the target's but whose referent does
+    not fit (`fits`) derefs on when a later step fits. `&mut v` with `v: Box<Box<D>>` as `&mut Box<D>` derefs once;
+    `Box<D>` met `D`. M4 `f92_ref_deref_whole_referent`.
+1042. **What has no expectation passes none on** (`expect.rs`, `surely_unexpected`): through a plain block's tail, an
+    `if`'s branches, a `match` arm's body, a tuple's elements and an array's first element (a later one has the type the
+    earlier ones decided), an array under a `let` without a type has elements that meet as arms do (`c = 4`, rule
+    460) instead of waiting for an expected element type (`c = 1`). `let [b] = if c { [Box::new(E::A)] } else { .. };`
+    then `h(b)` against `Box<dyn Tr>`: the elements waited, and `h`'s coercion decided `b` first. M4
+    `f92_unexpected_arms_elements`.
+1043. **A closure with a return type checks a plain block body against it** (`closure.rs`): the block has the return
+    type and its tail coerces to it, as a fn body's (rustc checks the body against the declared return type), so a
+    `match` or `if` tail's arms each coerce to it. `|| -> Box<dyn Tr> { match k { 0 => Box::new(a), _ => gbox(b) } }`:
+    the body's coercion waited for the `match`'s type and the arms for the body's, and they met by unification in the
+    second phase. M4 `f92_closure_ret_body_expected`.
+1044. Superseded by rule 1046 (a closure's body released as soon as its `Fn*` bound normalized decided before earlier
+    expressions that rustc checks first: `Some(gpick(c, a as Box<dyn Tr>, b)).get_or_insert_with(|| gbox(D(1)))`).
+1045. **An argument no earlier argument and no expected output decides is typed by its own tail or arms**
+    (`fire_basic.rs`, `coerce_unknown_source`; `expect_late.rs`, `is_call_arg`): an expected block, `if` or `match` (rule
+    781) given as an argument whose target is a still unknown variable at a plain site (`c = 0`) is released
+    (`release_expected`), as rustc checks it against that variable. `gapply({ let t = Box::new(x); t }, |v| v)` waited
+    for a type only it gives. M4 `f92_closure_ret_from_bound`.
+1046. **At the first phase's fixpoint, each body's earliest site waiting for an expected type decides** (`round.rs`;
+    `expect_late.rs`, `release_first_waits`): rustc checks expressions in order, each with the expectation it has then,
+    so the first whose expectation is still open is checked without one. A tail or arm of an expected block, `if` or
+    `match` (`c = 7`, `4`) and an argument of an expected call (`c = 5`, `6`, `8`) release the node they wait through
+    (`release_expected`); an array element (`c = 1`) meets the others as arms do (`c = 4`); a closure's body and other
+    `c = 1` sites decide by their source (`c = 0`). The rounds run again, at most 64 times, before phase 1. On std
+    hello 276 sites in about 250 bodies; the oracle unchanged. `gapply(x, |v| v)` (the body's `Fn*` output is the
+    caller's unknown `R`), `gid([Box::new(a), ..])` under a `let` pattern, `Some(gpick(c, a as Box<dyn Tr>, b))`
+    before a closure whose body that type is expected for. M4 `f92_first_wait_released`, `f92_closure_ret_from_bound`.
+1047. **A `loop` in an expected position passes the position's type on to its `break` values** (`genr.rs`, `E_LOOP`;
+    `expect.rs`, `expectation_of`; rustc's `check_expr_break`): a loop with a `break` in an expected position is an
+    expected node (rule 781), its `break` values wait for its type when they could unsize (`arm_of_ref_operand`), and
+    a `break` value's expectation is the loop's or labeled block's (rule 720 reads it): in `let v: Box<Box<dyn Tr>> =
+    match k { .., _ => loop { break Box::new(gbox(D(26))); } }` the inner box unsizes; the value decided the loop's type
+    `Box<Box<D>>`, whose coercion to `Box<Box<dyn Tr>>` was taken for an unsizing lowering rejects. M4
+    `f92_loop_break_expected`.
+1048. **An input is in the output through bindings, and a call of rule 782 meets its target through its own type**
+    (`expect_late.rs`, `input_in_output`; `fire_basic.rs`, `coerce_unknown_source`): the output may hold a variable
+    bound to the input's `?T` (it read the output without following bindings, so most rule 782 calls were missed:
+    `gunbox(Box::new(gid(Box::new(gbox(483u32)))))` against `Box<Box<dyn Tr>>` made the inner `T` a `Box<u32>`). A
+    call in an expected position whose site fires before its own item waits for that item; then a type that is still
+    the output variable (`gid(x)`) takes the target, as rustc's expected input, while `Box::new`'s `Box<?T>` meets an
+    unsizing site that releases it (`show(Box::new('r'))` against `Box<dyn Display>`). M4 `f92_expected_output_chain`.
+1049. **A deref coercion whose source derefs to a type not known yet waits** (`fire_basic.rs`, `coerce_ref_ref`): in
+    phase 0 and the first half of phase 1 a deref step that reaches an unresolved variable returns `Wait` (rustc has
+    checked the statement that made the source first). `let mut g = guard(dst.as_bytes_mut(), ..); fill(&mut g)`
+    with `ScopeGuard<T, F>: DerefMut<Target = T>` made `T` the target's `[u8]`, not the `&mut [u8]` (encoding_rs). M4
+    `f92_deref_coercion_waits`.
+1050. **The body of a closure given as an argument that ends in a call is in an expected position** (`expect.rs`,
+    `in_expected_position`, `ends_in_call`; `expect_late.rs`, `release_first_waits`): its `Fn*` bound gives the return
+    type rustc checks it against before the body, so rule 782 holds the call's arguments for it:
+    `OnceBox::get_or_init(|| Box::new(Box::new(src)))` with `F: FnOnce() -> Box<T>`, `T = Box<dyn RandomSource>`,
+    unsizes the inner box (ahash). Tuple and array bodies stay as they were (their elements would coerce to the
+    bound's unknown output). Rule 1046 releasing a closure's body also releases what waited through it. M4
+    `f92_closure_body_expected`.
 
 ## T5: const eval
 

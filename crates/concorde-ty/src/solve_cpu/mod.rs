@@ -18,7 +18,6 @@ mod opaque;
 pub mod oracle;
 mod resolve;
 pub mod solver;
-pub mod span;
 mod stats;
 mod step_cand;
 mod step_proj;

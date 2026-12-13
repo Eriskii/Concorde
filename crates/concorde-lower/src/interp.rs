@@ -28,8 +28,10 @@ pub const ZST_BASE: u64 = 0x0000_6F60_0000_0000;
 const REGION: u64 = 1 << 36;
 /// The stack's fake addresses end at `STACK_TOP`; its memory covers the top `mem.len()` bytes below: `STACK_SIZE` at
 /// first, grown (doubled, the contents kept at the top) up to `STACK_MAX` when a frame or a result needs more (a
-/// `[u8; 32 << 20]` built in a const's frame, tests/ui `mir/mir_heavy_promoted.rs`).
-const STACK_SIZE: usize = 8 << 20;
+/// `[u8; 32 << 20]` built in a const's frame, tests/ui `mir/mir_heavy_promoted.rs`). No evaluation of std hello's
+/// grows it; a new stack is zeroed memory, so a larger first size costs every new one (the shards make about 60:
+/// at 8 MiB each, about 3% of lowering's CPU went to zeroing them).
+const STACK_SIZE: usize = 256 << 10;
 /// The page size (`stack_ahead`).
 const PAGE: usize = 16 << 10;
 const STACK_MAX: usize = 256 << 20;

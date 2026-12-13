@@ -9,7 +9,6 @@ use crate::data::*;
 use crate::repr::*;
 use crate::tycx::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::rc::Rc;
 
 const MAX_DEPTH: u32 = 400;
 
@@ -17,6 +16,33 @@ pub struct LayoutCx<C: TyCx> {
     pub tcx: C,
     cache: FxMap<C::Ty, Result<L, LayoutError>>,
     depth: u32,
+    /// Layouts shared with other contexts (`LayoutTable`): looked up before one is computed, and a computed one put
+    /// there, for the types `TyCx::shared_index` gives a place in it.
+    pub table: Option<std::sync::Arc<LayoutTable>>,
+}
+
+/// Layouts by type index, shared by the contexts whose type providers give the same index the same type (lowering's
+/// shards, for the types of their common interner prefix). A type's layout is a function of the type, so whichever
+/// context computes it first, every context reads the same one; only layouts computed without error are put here.
+pub struct LayoutTable {
+    slots: Box<[std::sync::OnceLock<L>]>,
+}
+
+impl LayoutTable {
+    /// A table for type indices below `n`.
+    pub fn new(n: usize) -> LayoutTable {
+        LayoutTable { slots: (0..n).map(|_| std::sync::OnceLock::new()).collect() }
+    }
+
+    fn get(&self, i: usize) -> Option<&L> {
+        self.slots.get(i)?.get()
+    }
+
+    fn put(&self, i: usize, l: &L) {
+        if let Some(s) = self.slots.get(i) {
+            let _ = s.set(l.clone());
+        }
+    }
 }
 
 /// The unsized tail of a type: what a pointer to it carries as metadata.
@@ -29,7 +55,7 @@ enum Tail {
 
 impl<C: TyCx> LayoutCx<C> {
     pub fn new(tcx: C) -> Self {
-        LayoutCx { tcx, cache: FxMap::default(), depth: 0 }
+        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None }
     }
 
     pub fn cache_len(&self) -> usize {
@@ -45,12 +71,21 @@ impl<C: TyCx> LayoutCx<C> {
         if let Some(r) = self.cache.get(&t) {
             return r.clone();
         }
+        let shared = self.table.as_ref().and_then(|tb| Some((tb, self.tcx.shared_index(t)?)));
+        if let Some(l) = shared.and_then(|(tb, i)| tb.get(i)) {
+            let l = l.clone();
+            self.cache.insert(t, Ok(l.clone()));
+            return Ok(l);
+        }
         if self.depth >= MAX_DEPTH {
             return Err(LayoutError::TooDeep);
         }
         self.depth += 1;
-        let r = self.uncached(t).map(Rc::new);
+        let r = self.uncached(t).map(std::sync::Arc::new);
         self.depth -= 1;
+        if let (Ok(l), Some(tb), Some(i)) = (&r, &self.table, self.tcx.shared_index(t)) {
+            tb.put(i, l);
+        }
         self.cache.insert(t, r.clone());
         r
     }

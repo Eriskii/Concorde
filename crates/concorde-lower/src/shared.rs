@@ -1,0 +1,228 @@
+//! What every lowering context of one build shares (`Cx::sh`): facts of the world that the shards would otherwise each
+//! work out again, each computed once, by whichever shard first needs it, and read by all. Each is a function of the
+//! world alone, so which shard computes it changes nothing.
+//!
+//! * Attribute bits per def (`attr_bits`): the attributes lowering asks about, found by one walk of the def's
+//!   attributes in the expander's arena and one in the header AST, and whether instances of a fn take the hidden caller
+//!   location (`Cx::track_caller`). Asked per call site, they were a walk of the def's attribute nodes in each shard
+//!   (about 5% of lowering's CPU).
+//! * Line tables per file (`lines`): the byte offset of every line start, for `Location`s (`Cx::line_col`), made with
+//!   NEON (`newlines`) once per file per build rather than once per file per shard.
+//! * File names as `Location`s print them (`names`), per file.
+//! * The externally implementable items of the user crates (`eii`).
+//! * Layouts of the types every shard has the same id for (`layouts`): the shards' common interner prefix, the
+//!   checker's types and what the start added. Each such type is laid out once per build, not once per shard.
+//! * Const values (`consts`): a const or static of that prefix evaluated by one shard is read by the others
+//!   (`ceval_share.rs`).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Attribute bits (`Shared::attr_bits`).
+pub mod ab {
+    /// In the expander's arena (`Cx::has_attr`).
+    pub const TRACK_CALLER: u32 = 1 << 0;
+    pub const INHERIT_OVF: u32 = 1 << 1;
+    pub const INTRINSIC: u32 = 1 << 2;
+    pub const PROMOTABLE: u32 = 1 << 3;
+    pub const PANIC_HANDLER: u32 = 1 << 4;
+    /// The arena's bits are set.
+    pub const ARENA: u32 = 1 << 15;
+    /// In the header AST (`Cx::item_attr`).
+    pub const H_NOUNWIND: u32 = 1 << 16;
+    pub const H_LEGACY_CONST: u32 = 1 << 17;
+    pub const H_INTRINSIC: u32 = 1 << 18;
+    pub const H_THREAD_LOCAL: u32 = 1 << 19;
+    pub const H_NO_MANGLE: u32 = 1 << 20;
+    pub const H_EXPORT_NAME: u32 = 1 << 21;
+    pub const H_UNSAFE: u32 = 1 << 22;
+    pub const H_GLOBAL_ALLOC: u32 = 1 << 23;
+    pub const H_USED: u32 = 1 << 24;
+    pub const H_LINK_NAME: u32 = 1 << 25;
+    /// The header's bits are set.
+    pub const HEADER: u32 = 1 << 26;
+    /// `Cx::track_caller`'s answer (inherited from the trait's method, or an EII declaration's), once it is known.
+    pub const TC: u32 = 1 << 27;
+    pub const TC_KNOWN: u32 = 1 << 28;
+
+    /// The arena's bit of attribute `name`, if it is one of them.
+    pub fn arena(name: &str) -> Option<u32> {
+        Some(match name {
+            "track_caller" => TRACK_CALLER,
+            "rustc_inherit_overflow_checks" => INHERIT_OVF,
+            "rustc_intrinsic" => INTRINSIC,
+            "rustc_promotable" => PROMOTABLE,
+            "panic_handler" => PANIC_HANDLER,
+            _ => return None,
+        })
+    }
+
+    /// The header's bit of attribute `name`, if it is one of them.
+    pub fn header(name: &str) -> Option<u32> {
+        Some(match name {
+            "rustc_nounwind" => H_NOUNWIND,
+            "rustc_legacy_const_generics" => H_LEGACY_CONST,
+            "rustc_intrinsic" => H_INTRINSIC,
+            "thread_local" => H_THREAD_LOCAL,
+            "no_mangle" => H_NO_MANGLE,
+            "export_name" => H_EXPORT_NAME,
+            "unsafe" => H_UNSAFE,
+            "global_allocator" => H_GLOBAL_ALLOC,
+            "used" => H_USED,
+            "link_name" => H_LINK_NAME,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Shared {
+    /// Per def (`ab`); 0 until a shard asks.
+    attrs: Box<[AtomicU32]>,
+    /// Per file of the corpus: its line starts, and its name in a `Location` (`Cx::file_name`).
+    pub lines: Box<[OnceLock<Box<[u32]>>]>,
+    pub names: Box<[OnceLock<Box<str>>]>,
+    pub eii: OnceLock<crate::eii::Eii>,
+    /// The layouts of the types of the shards' common interner prefix (`concorde_layout::LayoutTable`), made when the
+    /// shards start.
+    pub layouts: OnceLock<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
+    /// That prefix (`Cx::shares`).
+    pub prefix: OnceLock<crate::canon::Prefix>,
+    /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
+    pub consts: Stripes<crate::ceval_share::Shared>,
+}
+
+/// A map from words to values, in stripes with a lock each (a key is asked for by one or a few shards, rarely at once).
+pub struct Stripes<V> {
+    stripes: Box<[Stripe<V>]>,
+}
+
+#[repr(align(128))]
+struct Stripe<V>(std::sync::Mutex<crate::FxMap<Box<[u32]>, V>>);
+
+const STRIPES: usize = 64;
+
+impl<V: Clone> Stripes<V> {
+    fn new() -> Stripes<V> {
+        Stripes { stripes: (0..STRIPES).map(|_| Stripe(Default::default())).collect() }
+    }
+
+    fn stripe(&self, key: &[u32]) -> &std::sync::Mutex<crate::FxMap<Box<[u32]>, V>> {
+        let h = key.iter().fold(0u32, |h, &w| h.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9);
+        &self.stripes[(h >> 26) as usize % STRIPES].0
+    }
+
+    pub fn get(&self, key: &[u32]) -> Option<V> {
+        self.stripe(key).lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    /// Puts `v` under `key` unless a value is there already (every shard's is the same).
+    pub fn put(&self, key: &[u32], v: V) {
+        self.stripe(key).lock().unwrap_or_else(|e| e.into_inner()).entry(key.into()).or_insert(v);
+    }
+}
+
+impl crate::cx::Cx<'_> {
+    /// The shards' common interner prefix, when this context shares the build's tables of it (a lowering shard).
+    pub fn shares(&self) -> Option<crate::canon::Prefix> {
+        if self.lc.tcx.shared_below == 0 {
+            return None;
+        }
+        self.sh.prefix.get().copied()
+    }
+}
+
+impl Shared {
+    pub fn new(n_defs: usize, n_files: usize) -> Shared {
+        Shared {
+            attrs: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
+            lines: (0..n_files).map(|_| OnceLock::new()).collect(),
+            names: (0..n_files).map(|_| OnceLock::new()).collect(),
+            eii: OnceLock::new(),
+            layouts: OnceLock::new(),
+            prefix: OnceLock::new(),
+            consts: Stripes::new(),
+        }
+    }
+
+    /// The bits of def `d` that `done` says are set, made with `make` (all of that group's bits, and `done`) when they
+    /// are not. `None` for a def past the table.
+    pub fn attr_bits(&self, d: u32, done: u32, make: impl FnOnce() -> u32) -> Option<u32> {
+        let a = self.attrs.get(d as usize)?;
+        let v = a.load(Ordering::Acquire);
+        if v & done != 0 {
+            return Some(v);
+        }
+        let made = make() | done;
+        Some(a.fetch_or(made, Ordering::AcqRel) | made)
+    }
+
+    /// Records bits of def `d` (`attr_bits`' groups, or `ab::TC_KNOWN` with `ab::TC`).
+    pub fn set_bits(&self, d: u32, bits: u32) {
+        if let Some(a) = self.attrs.get(d as usize) {
+            a.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    /// The bits of def `d` as they are.
+    pub fn bits(&self, d: u32) -> u32 {
+        self.attrs.get(d as usize).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+}
+
+/// Pushes `at + i` for every newline `s[i]`: one 64-bit mask per 64 bytes from NEON compares, skipped when zero (most
+/// blocks of source text have no newline), else its set bits written out (simdjson's way). Measured on std's sources
+/// (`concorde-hw` `neon.rs`, TRANSISTORS.md): 3.1-3.3x the eight-bytes-at-a-time scan it replaced.
+pub fn newlines(s: &[u8], at: u32, out: &mut Vec<u32>) {
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every load reads 16 bytes inside `s[i..i + 64]`, which `i + 64 <= s.len()` keeps in bounds.
+    unsafe {
+        use std::arch::aarch64::*;
+        let nl = vdupq_n_u8(b'\n');
+        let bitw = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        while i + 64 <= s.len() {
+            let p = s.as_ptr().add(i);
+            let m0 = vandq_u8(vceqq_u8(vld1q_u8(p), nl), bitw);
+            let m1 = vandq_u8(vceqq_u8(vld1q_u8(p.add(16)), nl), bitw);
+            let m2 = vandq_u8(vceqq_u8(vld1q_u8(p.add(32)), nl), bitw);
+            let m3 = vandq_u8(vceqq_u8(vld1q_u8(p.add(48)), nl), bitw);
+            let s4 = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
+            let mut mask = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(s4, s4)));
+            let base = at + i as u32;
+            while mask != 0 {
+                out.push(base + mask.trailing_zeros());
+                mask &= mask - 1;
+            }
+            i += 64;
+        }
+    }
+    for (k, &b) in s[i..].iter().enumerate() {
+        if b == b'\n' {
+            out.push(at + (i + k) as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn newlines_equal_a_byte_scan() {
+        // Every byte value around newlines, every alignment of the input and of its tail, blocks with many newlines.
+        let mut s: Vec<u8> = (0..=255u8).collect();
+        s.extend(b"\n\n\x0a\x8a\x0b\x09\n");
+        s.extend([b'\n'; 130]);
+        for k in 0..300 {
+            s.push(if k % 7 == 0 { b'\n' } else { (k * 37 % 251) as u8 });
+        }
+        for lo in 0..70 {
+            for hi in s.len() - 70..=s.len() {
+                let t = &s[lo..hi];
+                let mut fast = vec![];
+                super::newlines(t, 5, &mut fast);
+                let slow: Vec<u32> =
+                    t.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| 5 + i as u32).collect();
+                assert_eq!(fast, slow, "lo {lo} hi {hi}");
+            }
+        }
+    }
+}

@@ -2,8 +2,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Fx, Pl};
-use crate::nodes::Body;
+use crate::fx::{DropEnt, Fx, Pl};
 use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
@@ -426,9 +425,19 @@ impl Fx<'_, '_, '_> {
             let ptl = self.tl(pt)?;
             let old = self.obj(ptl.size, ptl.align);
             self.copy(old, pl, ptl.size);
+            // (A `FnOnce` closure's by-value capture: its flag says whether the old value is there, before the store
+            // sets it.)
+            let was = self.cap_ent_flag(kids[0]).map(|f| {
+                let s = self.flag_slot();
+                self.b.copy(TY_I8, s, f);
+                s
+            });
             self.store_v(pl, v, &tl);
             self.set_flag_for(kids[0]);
-            self.drop_assigned(kids[0], old, pt)?;
+            match was {
+                Some(flag) => self.drop_ent(DropEnt { pl: old, ty: pt, flag, seq: 0, depth: 0 })?,
+                None => self.drop_assigned(kids[0], old, pt)?,
+            }
             return Ok(V::Zst);
         }
         if self.cx.needs_drop(pt) {

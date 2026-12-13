@@ -63,7 +63,6 @@ impl Fx<'_, '_, '_> {
 
     /// Marshals `vals` (value, type) and calls `target`; returns the result of type `ret`.
     pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
-        let _p = crate::prof::span(crate::prof::sp::EMIT_CALL);
         let rtl = self.tl(ret)?;
         let rabi = Abi::of(&rtl);
         // The call of a `become` (taken first: the drops below make calls of their own).
@@ -327,7 +326,7 @@ impl Fx<'_, '_, '_> {
                 if self.cx.tkind(raw) != tk::FN_PTR
                     && let Some((def, a)) = self.tb.callee.get(&n).cloned()
                     && a.len() == 2
-                    && matches!(self.cx.name_of(def).as_str(), "call" | "call_mut" | "call_once")
+                    && matches!(self.cx.name_str(def), "call" | "call_mut" | "call_once")
                 {
                     let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
                     if args[0] == ct {
@@ -482,7 +481,7 @@ impl Fx<'_, '_, '_> {
             // An `async` closure called through `Fn*` / `AsyncFnOnce`: its by-move future.
             tk::CLOSURE if self.is_by_move(ret) => {
                 let by_value = match self.tb.callee.get(&n) {
-                    Some(&(d, _)) => matches!(self.cx.name_of(d).as_str(), "call_once" | "async_call_once"),
+                    Some(&(d, _)) => matches!(self.cx.name_str(d), "call_once" | "async_call_once"),
                     None => false,
                 };
                 let vals = self.eval_args(argn)?;
@@ -536,7 +535,7 @@ impl Fx<'_, '_, '_> {
                 }
                 let def = self.dyn_call_method(t, def)?;
                 if let Some(bp) = owned_box
-                    && self.cx.name_of(def) == "call_once"
+                    && self.cx.name_str(def) == "call_once"
                 {
                     self.note_box_contents_moved(callee, bp);
                 }
@@ -568,7 +567,7 @@ impl Fx<'_, '_, '_> {
                     *a0 = t;
                 }
                 let tup_t = *args.get(1).ok_or("Fn* call without an argument tuple")?;
-                let recv = match self.cx.name_of(def).as_str() {
+                let recv = match self.cx.name_str(def) {
                     "call_once" => {
                         let tl = self.tl(t)?;
                         self.note_move(callee);
@@ -721,14 +720,14 @@ impl Fx<'_, '_, '_> {
         }
         // A program's own declaration of an intrinsic with its indices as a const parameter
         // (`#[rustc_intrinsic] unsafe fn simd_shuffle_const_generic<T, U, const I: &'static [u32]>(a: T, b: T) -> U`).
-        if self.cx.name_of(def) == "simd_shuffle_const_generic"
+        if self.cx.name_str(def) == "simd_shuffle_const_generic"
             && self.cx.item_attr(def, "rustc_intrinsic")
             && let [_, _, c] = args[..]
         {
             return self.shuffle_const_generic(c, &vals, ret);
         }
         if self.cx.is_foreign(def) {
-            if self.cx.name_of(def) == "panic_impl" {
+            if self.cx.name_str(def) == "panic_impl" {
                 return self.panic_impl_call(&vals, ret);
             }
             if let Some(v) = self.allocator_shim(def, &vals, ret)? {
@@ -745,7 +744,7 @@ impl Fx<'_, '_, '_> {
             }
             return self.extern_call(def, &vals, ret);
         }
-        let path = self.cx.path(def);
+        let path = self.cx.path_str(def);
         // A `#[rustc_intrinsic]` fn the program or one of its libraries declares (`#![feature(intrinsics)]`) is the
         // intrinsic of its name.
         let own_name = (self.cx.in_user_crates(def) && self.cx.has_attr(def, "rustc_intrinsic"))
@@ -784,9 +783,7 @@ impl Fx<'_, '_, '_> {
             self.variadic_args(&vals[n..], stk)?;
             vals.truncate(n);
         }
-        let psp = crate::prof::span(crate::prof::sp::RESOLVE);
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
-        drop(psp);
         match inst {
             // `Fn*::call*` of a closure named as a method (`zero.call_mut(())`, `FnOnce::call_once(c, args)`): the
             // solver answers with the closure's body (a stand-in def past the world's); the arguments tuple untupled,
@@ -1036,7 +1033,7 @@ impl Fx<'_, '_, '_> {
         if !self.cx.is_unadjusted(def) {
             return Ok(None);
         }
-        match self.cx.name_of(def).as_str() {
+        match self.cx.name_str(def) {
             "isb" => Ok(Some(V::Zst)),
             "dmb" | "dsb" => {
                 self.b.fence(ORD_ACQREL);

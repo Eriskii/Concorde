@@ -27,11 +27,10 @@ impl Cx<'_> {
         self.eii_table().decl.get(&def).copied()
     }
 
-    fn eii_table(&mut self) -> &Eii {
-        if self.eii.is_none() {
-            self.eii = Some(Box::new(self.eii_build()));
-        }
-        self.eii.as_deref().unwrap()
+    /// The table, made once per build (`shared.rs`).
+    fn eii_table(&self) -> &Eii {
+        let sh = &self.sh;
+        sh.eii.get_or_init(|| self.eii_build())
     }
 
     fn eii_build(&self) -> Eii {

@@ -8,7 +8,6 @@
 
 use super::consts::{MAX_DEPTH, STEP_BUDGET};
 use super::goal::*;
-use super::span;
 use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
@@ -310,7 +309,6 @@ impl<'w> Solver<'w> {
             self.stats.root_hits += 1;
             return root;
         }
-        let _s = span::span(span::k::DRIVE);
         let (mut steps, mut qmax) = (0u32, 1usize);
         let mut stack = std::mem::take(&mut self.dstack);
         stack.clear();
@@ -396,7 +394,6 @@ impl<'w> Solver<'w> {
     /// A root goal asked before with the same arguments: its finished root node.
     fn raw_hit(&mut self, rk: &[u32; 7]) -> Option<Solution> {
         let (g, vars) = self.raw.get(rk)?.clone();
-        let _s = span::span(span::k::KEY);
         self.cur_root += 1;
         self.stats.root_hits += 1;
         let n = &self.nodes[g as usize];
@@ -410,17 +407,10 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let (canon, vars) = {
-            let _s = span::span(span::k::CANON);
-            self.tcx.canonicalize(elems)
-        };
+        let (canon, vars) = self.tcx.canonicalize(elems);
         // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
         // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
-        let env = {
-            let _s = span::span(span::k::OPAQUE_ENV);
-            self.env_with_opaques(env, &canon)
-        };
-        let _s = span::span(span::k::KEY);
+        let env = self.env_with_opaques(env, &canon);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
         if let Some(k) = rk {
@@ -451,15 +441,8 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let (canon, vars) = {
-            let _s = span::span(span::k::CANON);
-            self.tcx.canonicalize(&[ty])
-        };
-        let env = {
-            let _s = span::span(span::k::OPAQUE_ENV);
-            self.env_with_opaques(env, &canon)
-        };
-        let _s = span::span(span::k::KEY);
+        let (canon, vars) = self.tcx.canonicalize(&[ty]);
+        let env = self.env_with_opaques(env, &canon);
         let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
         if let Some(k) = rk {
             self.raw.insert(k, (g, vars.clone()));
@@ -472,7 +455,6 @@ impl<'w> Solver<'w> {
         if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
             return Vec::new();
         }
-        let _s = span::span(span::k::UNCANON);
         let b = self.tcx.list(s.ans.binds).to_vec();
         let mut out = Vec::new();
         for (k, &t) in b.iter().enumerate() {
@@ -485,7 +467,6 @@ impl<'w> Solver<'w> {
 
     /// The `term` of a projection or norm solution in the caller's variable numbering.
     pub fn term(&mut self, s: &Solution) -> u32 {
-        let _s = span::span(span::k::UNCANON);
         self.tcx.uncanon(s.ans.term, &s.vars)
     }
 }

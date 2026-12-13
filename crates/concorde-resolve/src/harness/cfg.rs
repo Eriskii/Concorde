@@ -1,19 +1,19 @@
 //! A small `#[cfg(..)]` evaluator over lexer tokens, for aarch64-apple-darwin and the std build. Test harness only:
 //! `concorde-load` evaluates cfg for the real pipeline.
 
-use std::collections::HashSet;
+use concorde_cpu::FxSet;
 
 /// The cfg set of one crate.
 #[derive(Clone, Debug)]
 pub struct CfgSet {
-    names: HashSet<String>,
-    pairs: HashSet<(String, String)>,
+    names: FxSet<String>,
+    pairs: FxSet<(String, String)>,
 }
 
 impl CfgSet {
     /// aarch64-apple-darwin, release std build (no `test`, no `debug_assertions`), with the given crate features.
     pub fn darwin_aarch64(features: &[&str]) -> Self {
-        let mut c = CfgSet { names: HashSet::new(), pairs: HashSet::new() };
+        let mut c = CfgSet { names: FxSet::default(), pairs: FxSet::default() };
         for n in ["unix", "target_thread_local", "panic_unwind", "reliable_f16", "reliable_f128"] {
             c.names.insert(n.to_string());
         }

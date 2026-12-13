@@ -6,7 +6,8 @@ mod sets;
 
 use crate::classes;
 use crate::isa::*;
-use std::collections::{BTreeMap, HashMap};
+use concorde_cpu::FxMap;
+use std::collections::BTreeMap;
 
 pub use sets::{
     dyn_2015_bound_classes, ident_like_classes, item_start_classes, path_segment_classes, stmt_after_brace_classes,
@@ -89,7 +90,7 @@ pub struct Asm {
     code: Vec<[u32; 2]>,
     sets: Vec<[u32; 4]>,
     set_classes: Vec<Vec<u8>>,
-    set_ids: HashMap<[u32; 4], Set>,
+    set_ids: FxMap<[u32; 4], Set>,
     labels: Vec<Option<u32>>,
     fixups: Vec<(usize, usize, u8)>,
     tables: Vec<[u32; 128]>,
@@ -104,7 +105,7 @@ impl Asm {
             code: Vec::new(),
             sets: Vec::new(),
             set_classes: Vec::new(),
-            set_ids: HashMap::new(),
+            set_ids: FxMap::default(),
             labels: Vec::new(),
             fixups: Vec::new(),
             tables: Vec::new(),

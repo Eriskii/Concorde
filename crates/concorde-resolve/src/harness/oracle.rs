@@ -5,8 +5,8 @@ use super::Corpus;
 use crate::consts::{NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, pf, res, seg, slot};
 use crate::query::Query;
 use crate::tables::Resolved;
+use concorde_cpu::{FxMap, FxSet};
 use concorde_gpu::MetalContext;
-use std::collections::{HashMap, HashSet};
 
 /// A resolution in canonical text: `kind def::path` (disambiguators, constructor suffixes and macro `!` removed),
 /// `prim u32`, `self_ty ...`, `err`, `local`, `none`.
@@ -170,9 +170,9 @@ impl Compare<'_> {
     }
 
     /// Container index by module path text, for the modules of crate `krate`.
-    fn modules(&self) -> HashMap<String, u32> {
+    fn modules(&self) -> FxMap<String, u32> {
         let n = &|id| self.name(id);
-        let mut m = HashMap::new();
+        let mut m = FxMap::default();
         for c in 0..self.r.n(slot::CONTS) as u32 {
             let d = self.r.def(self.r.cont_def(c));
             if d.kind == crate::consts::dk::MOD && d.krate as usize == self.krate {
@@ -201,7 +201,7 @@ impl Compare<'_> {
         let mut diff = Diff::default();
         let mods = self.modules();
         let syms = self.corpus.symbols();
-        let our_defs: HashSet<String> = {
+        let our_defs: FxSet<String> = {
             let n = &|id| self.name(id);
             (0..self.r.n(slot::DEFS) as u32)
                 .map(|d| {
@@ -264,9 +264,9 @@ impl Compare<'_> {
             }
         }
         // Visibilities of explicit entries.
-        let by_key: HashMap<(&str, &str, u32), &NameRec> =
+        let by_key: FxMap<(&str, &str, u32), &NameRec> =
             dump.names.iter().map(|r| ((r.module.as_str(), r.ident.as_str(), r.ns), r)).collect();
-        let mod_of: HashMap<u32, &str> = mods.iter().map(|(k, v)| (*v, k.as_str())).collect();
+        let mod_of: FxMap<u32, &str> = mods.iter().map(|(k, v)| (*v, k.as_str())).collect();
         for (c, ns, name, val, vis) in self.r.entries() {
             let (Some(module), true) = (mod_of.get(&c), val != 0 && val != crate::consts::ABSENT && ns != NS_MACRO)
             else {
@@ -295,14 +295,14 @@ impl Compare<'_> {
         let parsed = &self.corpus.parsed;
         let (tlo, thi) = (parsed.ast.tok_lo.as_slice(), parsed.ast.tok_hi.as_slice());
         let (lo, hi) = (parsed.lex.lo.as_slice(), parsed.lex.hi.as_slice());
-        let mut want: HashMap<&str, Vec<&PathRec>> = HashMap::new();
+        let mut want: FxMap<&str, Vec<&PathRec>> = FxMap::default();
         for p in &dump.paths {
             if !p.span.contains('^') && matches!(p.ctx.as_str(), "ty" | "trait_ref") {
                 want.entry(p.span.split('@').next().unwrap_or("")).or_default().push(p);
             }
         }
         let n = &|id| self.name(id);
-        let our_defs: HashSet<String> = (0..self.r.n(slot::DEFS) as u32)
+        let our_defs: FxSet<String> = (0..self.r.n(slot::DEFS) as u32)
             .map(|d| {
                 canon_res(&format!(
                     "def:{}:{}",
@@ -368,7 +368,7 @@ impl Compare<'_> {
         let parsed = &self.corpus.parsed;
         let (tlo, thi) = (parsed.ast.tok_lo.as_slice(), parsed.ast.tok_hi.as_slice());
         let (lo, hi) = (parsed.lex.lo.as_slice(), parsed.lex.hi.as_slice());
-        let mut want: HashMap<&str, Vec<&PathRec>> = HashMap::new();
+        let mut want: FxMap<&str, Vec<&PathRec>> = FxMap::default();
         for p in &dump.paths {
             if !p.span.contains('^')
                 && matches!(p.ctx.as_str(), "expr" | "struct_expr" | "pat" | "ty" | "trait_ref" | "binding")
@@ -377,7 +377,7 @@ impl Compare<'_> {
             }
         }
         let n = &|id| self.name(id);
-        let our_defs: HashSet<String> = (0..self.r.n(slot::DEFS) as u32)
+        let our_defs: FxSet<String> = (0..self.r.n(slot::DEFS) as u32)
             .map(|d| {
                 canon_res(&format!(
                     "def:{}:{}",

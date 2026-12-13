@@ -11,7 +11,6 @@ use concorde_layout::{HeaderCx, LayoutCx};
 use concorde_resolve::consts::dk;
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Cx<'a> {
@@ -26,7 +25,7 @@ pub struct Cx<'a> {
     pub nad: FxMap<u32, bool>,
     pub fids: FxMap<Key, FuncId>,
     pub queue: Vec<Key>,
-    pub strs: HashMap<Vec<u8>, u32>,
+    pub strs: FxMap<Vec<u8>, u32>,
     pub vtables: FxMap<(u32, u32), u32>,
     pub statics: FxMap<u32, u32>,
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`, but for those
@@ -54,25 +53,27 @@ pub struct Cx<'a> {
     /// crate's (`inherit_ctx`): the generic and inheriting std instances it requests are marked (`Key::inh`).
     pub inh_ctx: bool,
     /// The exported fns of the user crate and its libraries by symbol (`exported_fn`), once looked up.
-    pub exported: Option<HashMap<String, u32>>,
+    pub exported: Option<FxMap<String, u32>>,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
-    /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).
-    pub tc: FxMap<u32, bool>,
+    /// The trait of each trait impl (for inherited `#[track_caller]`).
     pub impl_trait: FxMap<u32, u32>,
-    /// Externally implementable items of the user crate, once looked up (`eii.rs`).
-    pub eii: Option<Box<crate::eii::Eii>>,
-    /// `Location` constants: (file, line, column) -> data offset.
-    pub locs: HashMap<(String, u32, u32), u32>,
-    /// Line start offsets per file of the corpus.
-    pub line_starts: FxMap<u32, Rc<Vec<u32>>>,
+    /// `def_at`'s answers, and `loc_ref_ty`'s.
+    pub fixed_defs: FxMap<(&'static str, &'static str), Option<u32>>,
+    pub loc_ref: Option<u32>,
+    /// What every context of the build shares (`shared.rs`): attribute bits per def, line tables, the EII table.
+    pub sh: std::sync::Arc<crate::shared::Shared>,
+    /// `Location` constants: (file, line, column) -> data offset (`Cx::location_data`).
+    pub locs: FxMap<(u32, u32, u32), u32>,
     /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
-    pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
+    pub const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
     /// Consts being evaluated (a cycle is an error, not a stack overflow).
     pub const_active: Vec<(u32, u32, Vec<u32>)>,
     pub evald: FxMap<(u32, u32), u32>,
+    /// Whether a type holds an unevaluated const (`has_uneval`).
+    pub uneval: FxMap<u32, bool>,
     /// Types whose ADT shapes `fix_shapes` looked at.
-    pub shapes_seen: std::collections::HashSet<u32>,
+    pub shapes_seen: concorde_cpu::FxSet<u32>,
     pub bodies: usize,
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
@@ -149,7 +150,7 @@ impl<'a> Cx<'a> {
             nad: FxMap::default(),
             fids: FxMap::default(),
             queue: vec![],
-            strs: HashMap::new(),
+            strs: FxMap::default(),
             vtables: FxMap::default(),
             statics: FxMap::default(),
             static_list: vec![],
@@ -165,14 +166,15 @@ impl<'a> Cx<'a> {
             inh_ctx: false,
             exported: None,
             panic_handler: None,
-            tc: FxMap::default(),
             impl_trait: FxMap::default(),
-            eii: None,
-            locs: HashMap::new(),
-            line_starts: FxMap::default(),
-            const_vals: HashMap::new(),
+            fixed_defs: FxMap::default(),
+            loc_ref: None,
+            sh: std::sync::Arc::new(crate::shared::Shared::new(w.defs.len(), prov.refs.corpus.parsed.paths.len())),
+            locs: FxMap::default(),
+            const_vals: FxMap::default(),
             const_active: vec![],
             evald: FxMap::default(),
+            uneval: FxMap::default(),
             shapes_seen: Default::default(),
             bodies: 0,
             check_ms: 0.0,
@@ -197,7 +199,6 @@ impl<'a> Cx<'a> {
     /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
     /// it is a root, see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, mut key: Key) -> FuncId {
-        let _p = crate::prof::span(crate::prof::sp::FUNC_ID);
         // A use of an implemented EII declaration is a use of its implementation.
         if key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
@@ -238,7 +239,6 @@ impl<'a> Cx<'a> {
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
-        let _p = crate::prof::span(crate::prof::sp::BODY_OF);
         let tb = match self.sess.body(def) {
             Some(tb) => tb,
             None => {
@@ -260,9 +260,32 @@ impl<'a> Cx<'a> {
         self.f.paths.get(def as usize).cloned().unwrap_or_else(|| format!("def{def}"))
     }
 
+    /// The path of `def` borrowed from the facts (empty for a def without one), for comparisons: `path` makes a copy.
+    pub fn path_str(&self, def: u32) -> &'a str {
+        let f: &'a Facts = self.f;
+        f.paths.get(def as usize).map_or("", |s| s.as_str())
+    }
+
     pub fn name_of(&self, def: u32) -> String {
+        self.name_str(def).to_string()
+    }
+
+    /// The name of `def` borrowed from the facts, for comparisons (`name_of` makes a copy).
+    pub fn name_str(&self, def: u32) -> &'a str {
         let n = self.w.defs.get(def as usize).map_or(0, |d| d.name);
-        self.f.syms.get(n as usize).cloned().unwrap_or_default()
+        let f: &'a Facts = self.f;
+        f.syms.get(n as usize).map_or("", |s| s.as_str())
+    }
+
+    /// The def at the fixed path `prefix` + `name` (`core::panicking::` and a lang item's name, say), looked up once per
+    /// context: per call site, the path's hash and comparison were a noticeable part of lowering.
+    pub fn def_at(&mut self, prefix: &'static str, name: &'static str) -> Option<u32> {
+        if let Some(&d) = self.fixed_defs.get(&(prefix, name)) {
+            return d;
+        }
+        let d = self.f.def(&format!("{prefix}{name}"));
+        self.fixed_defs.insert((prefix, name), d);
+        d
     }
 
     pub fn is_foreign(&self, def: u32) -> bool {
@@ -325,15 +348,37 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)?
+    /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)? The attributes lowering asks
+    /// about are read once per def per build (`shared.rs`).
     pub fn has_attr(&self, def: u32, name: &str) -> bool {
+        use crate::shared::ab;
+        if let Some(bit) = ab::arena(name)
+            && let Some(v) = self.sh.attr_bits(def, ab::ARENA, || {
+                let mut v = 0;
+                self.arena_attrs(def, |s| v |= ab::arena(s).unwrap_or(0));
+                v
+            })
+        {
+            return v & bit != 0;
+        }
+        let mut found = false;
+        self.arena_attrs(def, |s| found |= s == name);
+        found
+    }
+
+    /// Calls `f` with the name of every attribute of the fn `def` in the expander's arena.
+    fn arena_attrs(&self, def: u32, mut f: impl FnMut(&str)) {
         let node = self.w.defs[def as usize].node;
         let tl = self.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
-        let Some(&fnode) = self.prov.src.fn_by_tok.get(&tl) else { return false };
+        let Some(&fnode) = self.prov.src.fn_by_tok.get(&tl) else { return };
         let a = &self.prov.ex.arena;
-        a.children(fnode as usize).any(|c| {
-            a.kind(c) == concorde_syntax::ast::ATTR && self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == name)
-        })
+        for c in a.children(fnode as usize) {
+            if a.kind(c) == concorde_syntax::ast::ATTR
+                && let Some(s) = self.f.syms.get(a.payload[c] as usize)
+            {
+                f(s);
+            }
+        }
     }
 
     /// Whether instance `key` checks its arithmetic for overflow (`Cx::ovf`). rustc's MIR building checks where the
@@ -475,9 +520,9 @@ impl<'a> Cx<'a> {
     }
 
     /// The fns and statics of the user crate and its libraries exported by symbol (`exported_def`).
-    pub fn exports(&mut self) -> &HashMap<String, u32> {
+    pub fn exports(&mut self) -> &FxMap<String, u32> {
         if self.exported.is_none() {
-            let mut m = HashMap::new();
+            let mut m = FxMap::default();
             for d in 0..self.w.defs.len() as u32 {
                 if !self.in_user_crates(d)
                     || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN | dk::STATIC)
@@ -585,16 +630,42 @@ impl<'a> Cx<'a> {
 
     /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?
     pub fn item_attr(&self, def: u32, name: &str) -> bool {
-        self.item_attr_node(def, name).is_some()
+        match self.header_bit(def, name) {
+            Some(b) => b,
+            None => self.item_attr_nodes(def, name).next().is_some(),
+        }
+    }
+
+    /// Whether the item `def` carries the attribute `name` by the header's attribute bits (`shared.rs`), when `name` is
+    /// one of them.
+    fn header_bit(&self, def: u32, name: &str) -> Option<bool> {
+        use crate::shared::ab;
+        let bit = ab::header(name)?;
+        let v = self.sh.attr_bits(def, ab::HEADER, || {
+            let mut v = 0;
+            for c in self.item_attr_nodes(def, "") {
+                v |= self
+                    .f
+                    .syms
+                    .get(self.prov.refs.corpus.parsed.ast.payload.as_slice()[c] as usize)
+                    .and_then(|s| ab::header(s))
+                    .unwrap_or(0);
+            }
+            v
+        })?;
+        Some(v & bit != 0)
     }
 
     /// The `ATTR` node `name` of the item `def` in the spliced header AST, where `concorde-front` applied `cfg_attr`
     /// (a `cfg_attr` whose predicate holds is the attribute it stands for).
     fn item_attr_node(&self, def: u32, name: &str) -> Option<usize> {
+        if self.header_bit(def, name) == Some(false) {
+            return None;
+        }
         self.item_attr_nodes(def, name).next()
     }
 
-    /// Every `ATTR` node `name` of the item `def` (`item_attr_node`).
+    /// Every `ATTR` node `name` of the item `def` (`item_attr_node`; every one for an empty `name`).
     fn item_attr_nodes<'s>(&'s self, def: u32, name: &'s str) -> impl Iterator<Item = usize> + 's {
         let ast = &self.prov.refs.corpus.parsed.ast;
         let node = self.w.defs[def as usize].node as usize;
@@ -607,7 +678,7 @@ impl<'a> Cx<'a> {
                 let at = c;
                 c += size[at].max(1) as usize;
                 if concorde_syntax::ast::kind_of(head[at]) == concorde_syntax::ast::ATTR
-                    && self.f.syms.get(payload[at] as usize).is_some_and(|s| s == name)
+                    && (name.is_empty() || self.f.syms.get(payload[at] as usize).is_some_and(|s| s == name))
                 {
                     return Some(at);
                 }

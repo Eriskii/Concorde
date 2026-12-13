@@ -1,19 +1,19 @@
 //! Shared helpers of the integration tests: build a corpus, resolve it, and ask path questions in text.
 #![allow(dead_code)]
 
+use concorde_cpu::FxMap;
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::{NONE, NS_TYPE, res, seg};
 use concorde_resolve::harness::{Corpus, CrateSpec, Stack, stdgraph, write_crate};
 use concorde_resolve::query::{Query, QueryResult};
 use concorde_resolve::{Resolved, resolve_headers};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub struct World {
     pub stack: Stack,
     pub corpus: Corpus,
     pub r: Resolved,
-    pub syms: HashMap<Vec<u8>, u32>,
+    pub syms: FxMap<Vec<u8>, u32>,
 }
 
 impl World {

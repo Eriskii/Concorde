@@ -4,11 +4,8 @@
 //! once the copy is made). Each imported chunk is then finished by whichever thread is free (`Finish`: the workers take such jobs
 //! before their next chunk): its results rewritten into the caller's ids, their bodies moved in, each put in an `Arc`,
 //! and added in chunk order to the maps lowering's session takes (`Shared`). The workers read the caller's interner,
-//! which stays as it was until they are all done; the copy then takes its place. The ids are those of
-//! `exec::finish_typed` (same order of imports; a chunk's map does not change once made), so the results are identical.
-//! Std hello on 16 threads: what follows the last chunk is that chunk's import and finishing (until the seventh round,
-//! the import thread also rewrote every result, about 14 ms, and lagged 5 ms behind the workers at the end; then the
-//! bodies were moved in and the session filled after the check, 6 ms).
+//! which stays as it was until they are all done; the copy then takes its place. Chunks are imported in fixed chunk
+//! order, so results and interned type ids are deterministic across thread counts.
 //!
 //! The param env table can be built beside the check (`run_typed_beside` with an `EnvLater`, filled by
 //! `gpu::env::build_beside`): workers start on the caller's interner and build the envs they need themselves; at its
@@ -137,8 +134,7 @@ struct Job {
 /// The finishing of imported chunks, by whichever thread is free (the workers before each chunk they check and after
 /// the last, the import thread after the last import): each result rewritten into the destination's ids, its body
 /// moved in, put in an `Arc`; the chunks are then added to `Shared` in chunk order, by the thread that finishes the
-/// earliest one missing. Std hello: about 14 ms of rewriting and 6 of moving and `Arc`s, after the last chunk until
-/// the seventh round (one import thread rewriting, then two passes over every result), now beside the check.
+/// earliest one missing.
 struct Finish<'a> {
     /// Jobs not yet taken, and whether the import is done.
     queue: Mutex<(VecDeque<Job>, bool)>,
@@ -508,8 +504,6 @@ pub fn run_typed_shared<'w>(
                     if let Some(s) = solver.take() {
                         graves.lock().unwrap().push(s.into_owned());
                     }
-                    crate::gpu::prof::flush();
-                    crate::gpu::census::flush();
                     if left.fetch_sub(1, Ordering::AcqRel) == 1 {
                         check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
@@ -576,18 +570,6 @@ pub fn run_typed_shared<'w>(
         let _span = concorde_cpu::trace::span("check: free the workers' solvers");
         drop(graves)
     });
-    if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
-        eprint!("[check] {}", crate::gpu::census::report());
-    }
-    if crate::dbg::on(crate::dbg::PAR_DRAIN) {
-        eprint!("[check] {}", crate::gpu::punify::report());
-        eprint!("{}", crate::gpu::punify_metal::report());
-    }
-    if crate::gpu::prof::enabled() {
-        let pr = crate::gpu::prof::take();
-        eprint!("[check] cpu {}", pr.report());
-        eprint!("[check] {}", pr.goal_report(12, &|d| f.paths.get(d as usize).cloned().unwrap_or_default()));
-    }
     let setup_ms = *setup.lock().unwrap();
     let run = TypedRun {
         typed: vec![],

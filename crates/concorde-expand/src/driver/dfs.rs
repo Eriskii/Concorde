@@ -1,0 +1,458 @@
+//! The `macro_rules!` calls of a round and the calls their outputs end with (`chain.rs`), depth first. Wave by wave,
+//! the outputs of a wave are searched for the calls they end with and those are expanded as the next wave: a dependent
+//! chain of up to 35 waves a round, most of them a handful of calls, each a pool job or three. Here a worker takes a
+//! call of the round, expands it into a scratch buffer of its own, finds the calls of its output and expands those at
+//! once, depth first, while the other workers do the same with other calls: one pool job for the whole round.
+//!
+//! The result must be what the waves give, token for token: they allocate hygiene contexts in wave order and place
+//! every wave's outputs after the one before. So a nested expansion is made with *provisional* contexts (`PROV`, the
+//! worker's id and a running number) in the worker's scratch; afterwards the waves are replayed on this thread in their
+//! order (contexts allocated, outputs given their places, records made: no matching, no tokens), and every output is
+//! copied to its place with its provisional contexts replaced by the real ones. Nothing an expansion computes depends
+//! on the contexts or the place it gets: the matcher and the transcriber read token kinds, symbols and text, the scan
+//! for calls too, and a `$crate` path's crate is read from the provisional context's expansion.
+//!
+//! A call that needs the host (`${concat(..)}`, which interns symbols in order) is expanded where the waves expand it:
+//! one of the first wave in the replay, after the wave's other outputs are in place (the calls in its output then go
+//! depth first on this thread); a nested one makes the round go wave by wave, from the start if no worker's result
+//! was used yet, else from the wave where it is.
+
+use super::chain::{TokCall, item_calls_in};
+use super::jobs::{Planned, RuleJob, error_message};
+use super::outs::{MAX_CHAIN, Out};
+use super::*;
+use crate::builtins::Call;
+use crate::expand::{ExpandCaps, ExpandError, plan_rules_in};
+use crate::isa::PS_NEEDS_HOST;
+use crate::matcher::{MatchCaps, MatchScratch};
+use crate::plan::{Cols, write_plan_raw_in};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Provisional contexts: this bit, the lane in the bits from `W_SHIFT`, a running number below.
+const PROV: u32 = 1 << 31;
+const W_SHIFT: u32 = 24;
+const LOCAL: u32 = (1 << W_SHIFT) - 1;
+
+/// Where a call's text is: a call of the first wave, or one in the output of a call of the first wave that needed the
+/// host (`Out(x)`: `outs[x]`), is in the expander's buffer; a nested call in the output of another call of the same
+/// lane (its scratch).
+#[derive(Clone, Copy)]
+enum Parent {
+    Root,
+    Out(u32),
+    Spec(u32),
+}
+
+/// One call: of the first wave (`Parent::Root`), or nested.
+struct Spec {
+    parent: Parent,
+    /// The node of the first wave's output the call descends from (the waves' `RuleJob::scope`).
+    scope: u32,
+    m: u32,
+    /// First token of the path and the arguments, where the parent's text is.
+    path_tok: u32,
+    args: (u32, u32),
+    /// `None`: a call past the last wave (its contexts are allocated, it is not expanded: as the waves do).
+    planned: Option<Planned>,
+    /// The output in the lane's scratch (`Planned::Done`).
+    lo: u32,
+    hi: u32,
+    /// First provisional context (the running number).
+    prov: u32,
+    kids: Vec<u32>,
+}
+
+/// One worker's calls, their outputs, and its provisional contexts (running number -> call). Kept from round to round
+/// (`Expander::lanes`): the scratch's pages are faulted in once.
+#[derive(Default)]
+pub(crate) struct Lane {
+    toks: Toks,
+    specs: Vec<Spec>,
+    prov_spec: Vec<u32>,
+    /// A nested call needs the host.
+    host: bool,
+}
+
+impl Lane {
+    fn clear(&mut self) {
+        let t = &mut self.toks;
+        (t.kind.clear(), t.flags.clear(), t.lo.clear(), t.hi.clear(), t.aux.clear(), t.ctx.clear());
+        self.specs.clear();
+        self.prov_spec.clear();
+        self.host = false;
+    }
+}
+
+/// Fewer calls than this are expanded on the calling thread (as `jobs.rs`'s `PAR_MIN`: under load a pool job waits for
+/// workers the scheduler took off their cores, and a round's few calls rarely hold more work than a wake costs).
+const DFS_PAR_MIN: usize = 64;
+
+/// What `rules_depth_first` did.
+pub(super) enum Dfs {
+    /// All of it.
+    Done,
+    /// Nothing: the waves do it all.
+    Waves,
+    /// The first wave and the waves before `outs[x..]`: the waves go on from the calls in those outputs.
+    WavesFrom(usize),
+}
+
+/// A context: its real value (`real`: per lane, per provisional running number).
+fn map(real: &[Vec<u32>], c: u32) -> u32 {
+    if c & PROV != 0 { real[(c >> W_SHIFT & 0x7F) as usize][(c & LOCAL) as usize] } else { c }
+}
+
+impl Expander {
+    /// The crate of a `$crate` token with context `c` (in the expander's buffer, or a lane's scratch whose provisional
+    /// contexts `lane` has).
+    fn dollar_crate(&self, c: u32, lane: &Lane) -> Option<u16> {
+        let m = if c & PROV != 0 {
+            let s = *lane.prov_spec.get((c & LOCAL) as usize)?;
+            lane.specs[s as usize].m
+        } else {
+            self.hyg.dollar_crate_macro(c)?
+        };
+        Some(self.macros[m as usize].crate_id)
+    }
+
+    /// The round's `macro_rules!` calls `jobs` (their contexts taken) and the calls their outputs end with, and so on:
+    /// expanded depth first on the pool, then replayed in wave order (module comment), the records pushed to `outs`.
+    pub(super) fn rules_depth_first(&mut self, jobs: &[RuleJob], outs: &mut Vec<Out>, st: &mut RoundStats) -> Dfs {
+        let span = concorde_cpu::trace::span_with(|| format!("rules: {} calls, depth first", jobs.len()));
+        let n = jobs.len();
+        let threads = self.pool.threads().clamp(1, 126);
+        let mut kept = std::mem::take(&mut self.lanes);
+        kept.resize_with(threads, Lane::default);
+        let lanes: Vec<Mutex<Lane>> = kept.into_iter().map(|mut l| (l.clear(), Mutex::new(l)).1).collect();
+        // Per call: the worker that took it and its index in that worker's lane.
+        let roots: Vec<Mutex<(usize, u32)>> = (0..n).map(|_| Mutex::new((0, 0))).collect();
+        // Big arguments first: the longest jobs then do not start last.
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
+        let next = AtomicUsize::new(0);
+        let defer = self.opts.defer_bodies;
+        {
+            let this = &*self;
+            let work = |id: usize| {
+                let id = id.min(threads - 1);
+                let mut lane = lanes[id].lock().unwrap();
+                let mut scr = MatchScratch::new(MatchCaps::default());
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= n {
+                        break;
+                    }
+                    let j = order[k] as usize;
+                    let job = &jobs[j];
+                    let w = (&mut *lane, &mut scr, id, job.scope, defer);
+                    let s = this.expand_spec(w, Parent::Root, job.m, job.call, job.ctx_base, 0);
+                    *roots[j].lock().unwrap() = (id, s);
+                }
+            };
+            if n >= DFS_PAR_MIN && threads > 1 {
+                this.pool.run_claimed(&work);
+            } else {
+                work(0);
+            }
+        }
+        let mut lanes: Vec<Lane> = lanes.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        drop(span);
+        let r = if lanes.iter().any(|l| l.host) {
+            Dfs::Waves
+        } else {
+            let _span = concorde_cpu::trace::span("rules: replay");
+            let roots: Vec<(usize, u32)> = roots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+            self.replay(jobs, &mut lanes, &roots, outs, st)
+        };
+        self.lanes = lanes;
+        r
+    }
+
+    /// Takes call `c`, found in the text of `parent` (`depth`: its wave): resolves it and expands it (`expand_spec`)
+    /// with provisional contexts. Returns its index in the lane, `None` if it is not one (a later round takes it, as
+    /// the waves leave it).
+    fn nested(&self, w: Worker, parent: Parent, c: &TokCall, depth: usize) -> Option<u32> {
+        let (lane, scr, id, scope, defer) = w;
+        let src: &Toks = match parent {
+            Parent::Spec(_) => &lane.toks,
+            _ => &self.toks,
+        };
+        // As the waves: doc comments in the arguments leave the call to a later round.
+        if src.kind[c.args.0..c.args.1].contains(&kind::DOC) {
+            return None;
+        }
+        let dollar = match c.segs[0].0 {
+            DOLLAR_CRATE => Some(self.dollar_crate(src.ctx[c.segs[0].1 as usize], lane)?),
+            _ => None,
+        };
+        let m = self.resolve_path_with(scope, &c.segs, dollar)?;
+        if self.macros[m as usize].builtin != 0 {
+            return None;
+        }
+        let prov = lane.prov_spec.len() as u32;
+        lane.prov_spec.extend(std::iter::repeat_n(lane.specs.len() as u32, self.prog.macro_classes(m).len()));
+        let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };
+        let base = PROV | (id as u32) << W_SHIFT | prov;
+        Some(self.expand_spec((lane, scr, id, scope, defer), parent, m, call, base, depth))
+    }
+
+    /// Expands call `c` of macro `m` (`depth`: its wave; its text where `parent` says) with contexts from `ctx_base`
+    /// into the lane's scratch, then the calls of its output. Returns its index in the lane.
+    fn expand_spec(&self, w: Worker, parent: Parent, m: u32, c: Call, ctx_base: u32, depth: usize) -> u32 {
+        let (lane, scr, id, scope, defer) = w;
+        let idx = lane.specs.len() as u32;
+        let prov = ctx_base & LOCAL;
+        let args = (c.args.0 as u32, c.args.1 as u32);
+        let spec =
+            Spec { parent, scope, m, path_tok: c.path_tok, args, planned: None, lo: 0, hi: 0, prov, kids: vec![] };
+        lane.specs.push(spec);
+        if depth >= MAX_CHAIN {
+            return idx;
+        }
+        let src: &Toks = match parent {
+            Parent::Spec(_) => &lane.toks,
+            _ => &self.toks,
+        };
+        let caps = ExpandCaps::default();
+        let r = plan_rules_in(&self.prog, m, src, &self.toks, &self.src, c.args, ctx_base, scr, caps, None, defer);
+        let planned = match r {
+            Ok((arm, plan)) => Planned::Done { arm, plan },
+            Err(ExpandError::Plan(PS_NEEDS_HOST)) => {
+                // The first wave's are expanded in the replay (module comment).
+                lane.host |= depth > 0;
+                Planned::Host
+            }
+            Err(e) => Planned::Fail(error_message(e)),
+        };
+        let Planned::Done { plan, .. } = &planned else {
+            lane.specs[idx as usize].planned = Some(planned);
+            return idx;
+        };
+        let lo = lane.toks.len();
+        let n = plan.n_tok as usize;
+        let cols = Cols::spare(&mut lane.toks, n);
+        let args_src: &Toks = match parent {
+            Parent::Spec(_) => &lane.toks,
+            _ => &self.toks,
+        };
+        // SAFETY: `cols` is the scratch's spare capacity past its length, written by this plan alone; the sources are
+        // the expander's buffer (not written while the lanes are made) and the scratch below its length.
+        unsafe { write_plan_raw_in(&plan.ops, &self.toks, args_src, &cols, 0) };
+        // SAFETY: the plan wrote all `n` tokens.
+        unsafe { lane.toks.set_len(lo + n) };
+        let s = &mut lane.specs[idx as usize];
+        (s.lo, s.hi) = (lo as u32, (lo + n) as u32);
+        s.planned = Some(planned);
+        let calls = item_calls_in(&lane.toks, lo, lo + n);
+        let mut kids = Vec::with_capacity(calls.len());
+        for k in calls {
+            if let Some(s) = self.nested((&mut *lane, &mut *scr, id, scope, defer), Parent::Spec(idx), &k, depth + 1) {
+                kids.push(s);
+            }
+        }
+        lane.specs[idx as usize].kids = kids;
+        idx
+    }
+
+    /// The waves, from the lanes: contexts allocated (the first wave has its own) and outputs placed in wave order,
+    /// records pushed to `outs` as the waves push them, then every output copied to its place.
+    fn replay(
+        &mut self,
+        jobs: &[RuleJob],
+        lanes: &mut Vec<Lane>,
+        roots: &[(usize, u32)],
+        outs: &mut Vec<Out>,
+        st: &mut RoundStats,
+    ) -> Dfs {
+        let host_roots = roots.iter().any(|&(w, i)| matches!(lanes[w].specs[i as usize].planned, Some(Planned::Host)));
+        // Per lane and call: its output's place; per lane and provisional context: its real one.
+        let mut place: Vec<Vec<u32>> = lanes.iter().map(|l| vec![NONE; l.specs.len()]).collect();
+        let base = self.toks.len();
+        let mut end = base;
+        // The outputs to copy to their places, in order: (lane, call).
+        let mut copies: Vec<(usize, u32)> = vec![];
+        for &(w, i) in roots {
+            if let Some(Planned::Done { plan, .. }) = &lanes[w].specs[i as usize].planned {
+                place[w][i as usize] = end as u32;
+                end += plan.n_tok as usize;
+                copies.push((w, i));
+            }
+        }
+        if host_roots {
+            // A call that needs the host is expanded after the wave's other outputs: they go to their places first.
+            self.copy_outputs(lanes, &place, &[], &copies, base, end);
+            copies.clear();
+        }
+        // The first wave's records, in job order; the calls of the outputs of the ones that needed the host, depth
+        // first in a lane of their own.
+        let first = outs.len();
+        let extra = lanes.len();
+        lanes.push(Lane::default());
+        place.push(vec![]);
+        let mut wave = vec![];
+        let mut scr = MatchScratch::new(MatchCaps::default());
+        for (j, &(w, i)) in roots.iter().enumerate() {
+            let job = &jobs[j];
+            let args = (job.call.args.0 as u32, job.call.args.1 as u32);
+            let s = &mut lanes[w].specs[i as usize];
+            match s.planned.take().expect("a call of the first wave is planned") {
+                Planned::Done { arm, plan } => {
+                    let lo = place[w][i as usize];
+                    let mut o = Out::new(lo, lo + plan.n_tok, job.node, job.m, arm, job.ctx_base, args);
+                    (o.defers, o.stack) = (plan.defers, plan.stack);
+                    (o.scope, o.chain_of, o.path_tok) = (job.scope, job.chain_of, job.call.path_tok);
+                    outs.push(o);
+                    st.invocations += 1;
+                    wave.extend(s.kids.iter().map(|&k| (w, k)));
+                }
+                Planned::Fail(msg) => {
+                    self.diags.push(Diag { node: job.scope, msg });
+                    st.failed += 1;
+                }
+                Planned::Host => {
+                    let start = self.toks.len();
+                    match self.expand_call(job.m, &job.call, Some(job.ctx_base), true) {
+                        Ok(arm) => {
+                            let mut o = self.out_of(start, job.node, job.m, arm);
+                            (o.scope, o.chain_of, o.path_tok) = (job.scope, job.chain_of, job.call.path_tok);
+                            let (x, lo, hi) = (outs.len() as u32, o.lo as usize, o.hi as usize);
+                            outs.push(o);
+                            st.invocations += 1;
+                            st.fallbacks += 1;
+                            let lane = &mut lanes[extra];
+                            for c in item_calls_in(&self.toks, lo, hi) {
+                                let wk = (&mut *lane, &mut scr, extra, job.scope, self.opts.defer_bodies);
+                                if let Some(k) = self.nested(wk, Parent::Out(x), &c, 1) {
+                                    wave.push((extra, k));
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            self.truncate_toks(start);
+                            self.diags.push(Diag { node: job.scope, msg });
+                            st.failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if lanes[extra].host {
+            // A nested call needs the host: the first wave is in place, the waves go on from its outputs.
+            return Dfs::WavesFrom(first);
+        }
+        place[extra] = vec![NONE; lanes[extra].specs.len()];
+        let mut real: Vec<Vec<u32>> = lanes.iter().map(|l| vec![0; l.prov_spec.len()]).collect();
+        // Per lane and call: the context base `Hygiene::begin` gave it (a macro without context classes takes none,
+        // so its base is not among `real`).
+        let mut bases: Vec<Vec<u32>> = lanes.iter().map(|l| vec![0; l.specs.len()]).collect();
+        let base = self.toks.len();
+        let mut end = if host_roots { base } else { end };
+        for depth in 1..=MAX_CHAIN {
+            if wave.is_empty() {
+                break;
+            }
+            // Contexts, in wave order.
+            for &(w, i) in &wave {
+                let s = &lanes[w].specs[i as usize];
+                let (path, call_ctx) = match s.parent {
+                    Parent::Spec(p) => (
+                        place[w][p as usize] + (s.path_tok - lanes[w].specs[p as usize].lo),
+                        map(&real, lanes[w].toks.ctx[s.path_tok as usize]),
+                    ),
+                    _ => (s.path_tok, self.toks.ctx[s.path_tok as usize]),
+                };
+                let opaque = self.prog.macros[s.m as usize][2] & crate::program::MF_OPAQUE != 0;
+                let transp = if opaque { crate::hygiene::TRANSP_OPAQUE } else { crate::hygiene::TRANSP_SEMI };
+                let classes = self.prog.macro_classes(s.m);
+                let b = self.hyg.begin(s.m, transp, classes, path, call_ctx).1;
+                bases[w][i as usize] = b;
+                for c in 0..classes.len() as u32 {
+                    real[w][(s.prov + c) as usize] = b + c;
+                }
+            }
+            if depth == MAX_CHAIN {
+                // The calls past the last wave: contexts only.
+                break;
+            }
+            let mut next = vec![];
+            for &(w, i) in &wave {
+                let lane = &mut lanes[w];
+                // Where the parent's text starts (in the buffer, as it will be) and its first token where it is now: a
+                // place in its text is the same offset from the start.
+                let (chain_of, from) = match lane.specs[i as usize].parent {
+                    Parent::Spec(p) => (place[w][p as usize], lane.specs[p as usize].lo),
+                    Parent::Out(x) => (outs[x as usize].lo, outs[x as usize].lo),
+                    Parent::Root => unreachable!("a nested call has a parent"),
+                };
+                let reloc = |t: u32| chain_of + (t - from);
+                let s = &mut lane.specs[i as usize];
+                match s.planned.take().expect("planned below the last wave") {
+                    Planned::Done { arm, plan } => {
+                        let lo = end as u32;
+                        end += plan.n_tok as usize;
+                        place[w][i as usize] = lo;
+                        let b = bases[w][i as usize];
+                        let mut o = Out::new(lo, end as u32, NONE, s.m, arm, b, (reloc(s.args.0), reloc(s.args.1)));
+                        (o.defers, o.stack) = (plan.defers, plan.stack);
+                        (o.scope, o.chain_of, o.path_tok) = (s.scope, chain_of, reloc(s.path_tok));
+                        outs.push(o);
+                        st.invocations += 1;
+                        copies.push((w, i));
+                        next.extend(s.kids.iter().map(|&k| (w, k)));
+                    }
+                    Planned::Fail(msg) => {
+                        self.diags.push(Diag { node: s.scope, msg });
+                        st.failed += 1;
+                    }
+                    Planned::Host => unreachable!("a lane with a nested call that needs the host goes wave by wave"),
+                }
+            }
+            wave = next;
+        }
+        self.copy_outputs(lanes, &place, &real, &copies, base, end);
+        Dfs::Done
+    }
+
+    /// Copies the outputs `copies` (lane, call) from the lanes' scratch to their places `base..end` (the end of the
+    /// buffer), their provisional contexts made real (`real`).
+    fn copy_outputs(
+        &mut self,
+        lanes: &[Lane],
+        place: &[Vec<u32>],
+        real: &[Vec<u32>],
+        copies: &[(usize, u32)],
+        base: usize,
+        end: usize,
+    ) {
+        if end == base {
+            return;
+        }
+        debug_assert_eq!(self.toks.len(), base);
+        let cols = Cols::spare(&mut self.toks, end - base);
+        self.par_each(copies.len(), copies.len(), |j| {
+            let (w, i) = copies[j];
+            let s = &lanes[w].specs[i as usize];
+            let (from, to, n) = (s.lo as usize, place[w][i as usize] as usize - base, (s.hi - s.lo) as usize);
+            let t = &lanes[w].toks;
+            // SAFETY: output `j` owns its place `to..to + n` in the spare range (places come from a running sum).
+            unsafe {
+                cols.kind.slice_mut(to, to + n).copy_from_slice(&t.kind[from..from + n]);
+                cols.flags.slice_mut(to, to + n).copy_from_slice(&t.flags[from..from + n]);
+                cols.lo.slice_mut(to, to + n).copy_from_slice(&t.lo[from..from + n]);
+                cols.hi.slice_mut(to, to + n).copy_from_slice(&t.hi[from..from + n]);
+                cols.aux.slice_mut(to, to + n).copy_from_slice(&t.aux[from..from + n]);
+                let ctx = cols.ctx.slice_mut(to, to + n);
+                for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
+                    *d = map(real, c);
+                }
+            }
+        });
+        // SAFETY: every token of `base..end` was copied by exactly one output.
+        unsafe { self.toks.set_len(end) };
+    }
+}
+
+/// What a lane's work needs: the lane, the matcher's scratch, the lane's id, the scope (the node of the first wave's
+/// output the calls descend from) and whether bodies are deferred.
+type Worker<'a> = (&'a mut Lane, &'a mut MatchScratch, usize, u32, bool);

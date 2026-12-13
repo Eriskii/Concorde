@@ -97,7 +97,6 @@ pub(crate) fn back(
     let span = trace::span("world");
     let mut world = front.into_world()?;
     concorde_syntax::register(&mut world.ctx)?;
-    concorde_lower::flat::gpu::register(&mut world.ctx)?;
     sc.stage("world", ms(t));
     drop(span);
 
@@ -108,24 +107,12 @@ pub(crate) fn back(
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
     let span_w = trace::span("tables: prepare_world");
-    // The param envs of every def with a body are elaborated on threads of their own (`concorde_check::gpu::env`; they
-    // need only the solver world and the interner) into a copy of the interner, from the moment the tables' thread
-    // puts those into `early` (with the crates the program links and the defs with a body, from the facts), while this
-    // thread still makes every body's paths on the GPU (`World::body_paths`), then beside the body preparation and the
-    // check. The CPU type check starts as soon as the bodies are prepared, before the table is done: its workers take
-    // the table at their next chunk once it is, and the results and the interner are those of building the table
-    // first (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=first` builds it before the check (the check's repeats
-    // on the final world, `devaids::check_repeat`, and the gpu2 kernels' workload dump, `concorde_check::gpu2::dump`).
-    let table_first = std::env::var("CONCORDE_ENV_TABLE").is_ok_and(|v| v == "first");
     let user = user_crate(&dump)?;
-    // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
     let lib_krates = lib_krates(cfg, cr, user, &lib_ids);
-    // The libraries whose type errors fail the build as the user crate's do: those outside Cargo's registry (path
-    // dependencies, workspace members, `--extern` sources). A registry crate compiles with rustc, so an error the
-    // checker finds in one is the checker's gap: it is listed and counted like the std graph's (docs/TYPES.md, rule
-    // 514).
+    // Libraries outside Cargo's registry fail the build on type errors like the user crate; registry crates are
+    // counted like std (docs/TYPES.md, rule 514).
     let own_libs: Vec<u32> = cr
         .libs
         .iter()
@@ -136,10 +123,8 @@ pub(crate) fn back(
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
-    // The env workers (16 threads, 55-65 ms of CPU) start at the tables' serial tail's end, while the tables' last,
-    // narrow part still runs, which the check waits for: until the tables are done they run at the utility class, on
-    // the cores the tables leave idle. (At the default class the tables took 1.5-2.3 ms longer, 21 runs at load 22-27;
-    // held back until the tables' end, the table came later and the check took as much longer.)
+    // Elaborate param envs (`concorde_check::gpu::env`) beside the tables, body prep, and type check; run at utility
+    // QoS until the tables finish so the tables' serial tail keeps full cores.
     let tables_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let env_thread = {
         let (early, later, threads, tables_done) = (early.clone(), later.clone(), cfg.threads, tables_done.clone());
@@ -255,15 +240,9 @@ pub(crate) fn back(
         bodies: world.bodies.as_ref(),
         merged_old: &world.merged_old,
     };
-    // The param env table (started above) runs beside.
-    let mut on_gpu = check_on_gpu();
-    let overlap = !on_gpu && !table_first;
     let facts = &tables.facts;
-    let mut t_check = None;
-    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared beside the check (they need the expander and
-    // the facts only), checked into the check's interner, evaluated by lowering. With the CPU check, the check's import
-    // thread checks them after its middle chunk's import, where it has time to spare (`SigBeside`); else after the
-    // check.
+    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared beside the check and handed to the check's
+    // import thread (`SigBeside`).
     let mut sig = None;
     let beside = SigBeside::default();
     let mut ahead = Ahead::default();
@@ -273,11 +252,7 @@ pub(crate) fn back(
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
-        let mut checked = None;
-        // The bodies are prepared: the CPU check starts here, unless the table must go in first.
-        if let Ok(b) = batch.as_mut()
-            && overlap
-        {
+        let checked = batch.as_mut().ok().map(|b| {
             let prep_ms = ms(t);
             let tc = Instant::now();
             let span = trace::span("type check");
@@ -285,66 +260,47 @@ pub(crate) fn back(
             check_repeat_beside(facts, sw, tcx, &bodies, cfg.threads, &later);
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
             let fails: Vec<u32> = b.fails.iter().map(|x| x.0).collect();
-            // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
-            // the GPU, stays on this thread with the Metal context.
+            // Run the check on a scoped thread so signature const prep (which uses the GPU) stays on the driver thread.
             let (later, inputs, threads) = (Some(&*later), AdtInputs(&dump, sw), cfg.threads);
             let after =
                 |tcx: &mut concorde_ty::solve_cpu::Tcx, envs, next: &mut u32| beside.check(facts, sw, envs, tcx, next);
             let after: &AfterImport<'_> = &after;
             let (tr, adts) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later, Some(after)));
-                // (The import thread waits for the bodies: they are handed over however the preparation ends.)
                 let give = SigGive(&beside);
                 let span = trace::span("signature consts: prepare (beside the check)");
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw, &from_host_def);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
                 ahead = Ahead::make(&world.ctx, cfg.threads);
-                // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
                 let _sp = trace::span("lowering's roots (beside the check)");
                 pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
                 drop(_sp);
-                // The macro host of a shared world: the copy of the expander its lowering of the rest reads beside the
-                // program's front (`Handoff`), made while the check runs (nothing changes the expander after the
-                // signature consts' preparation).
                 if split_copy {
-                    let _sp =
-                        trace::span("the expander copied, for the host's lowering of everything (beside the check)");
+                    let _sp = trace::span("copy expander for host lowering (beside the check)");
                     ex_copy = Some(world.ex.reading_copy());
                 }
                 h.join().expect("type check thread")
             });
             drop(span);
-            t_check = Some((prep_ms, ms(tc)));
-            checked = Some((tr, adts, defs));
-        }
+            (tr, adts, defs.len(), prep_ms, ms(tc))
+        });
         let _sp = trace::span("back: join the param envs");
         let env_ms = env_thread.join().expect("param env thread");
         (batch, checked, env_ms)
     };
-    // The env thread is done: the solver world and the interner come back.
     let (sworld, tcx, _) = Arc::into_inner(early).and_then(|e| e.into_inner()).expect("the solver world");
     let mut p = tables.with(Some((sworld, tcx)));
-    let mut batch = batch?;
-    let later = Arc::into_inner(later).expect("the env table");
-    let (env_tcx, mut env_tab) = match later.into_inner().flatten() {
-        Some((t, e)) => (Some(t), Some(e)),
-        None => (None, None),
-    };
-    // Without the overlap (the GPU check, `CONCORDE_ENV_TABLE=first`), the table goes in before the check.
-    if checked.is_none()
-        && let Some(t) = env_tcx
-    {
-        p.tcx = t;
-    }
+    let batch = batch?;
+    let (((tr, shared, new_tcx), adts, prepared, prep_ms, check_ms), (body_kind, roots), sig) =
+        (checked.unwrap(), pre_roots.unwrap(), sig.unwrap());
+    p.tcx = new_tcx;
     if let Some(pre) = &src.pre {
         let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
         sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
     }
-    let prep_ms = t_check.map_or_else(|| ms(t), |x| x.0);
     sc.stage("bodies: parse+expand, flatten, resolve", prep_ms);
-    let how = if checked.is_some() { "overlapped with preparation and the check" } else { "overlapped" };
-    sc.stage_sub(&format!("param envs of all defs, {how} [cpu, threads]"), env_ms);
+    sc.stage_sub("param envs of all defs, overlapped with preparation and the check [cpu, threads]", env_ms);
     for (k, v) in &batch.ms {
         sc.stage_sub(k, *v);
     }
@@ -352,92 +308,22 @@ pub(crate) fn back(
         sc.notes.push(format!("body parse: {:.1} ms of GPU time", batch.parse_gpu_ms));
     }
     sc.take_batch(&batch);
-    let span_roots = trace::span("back: the roots");
-    sc.prepared = match &checked {
-        Some((_, _, defs)) => defs.len(),
-        None => batch.bodies.len(),
-    };
-    let (body_kind, roots) = match pre_roots {
-        Some(r) => r,
-        None => {
-            let defs: Vec<u32> = match &checked {
-                Some((_, _, defs)) => defs.clone(),
-                None => batch.bodies.iter().map(|b| b.def).collect(),
-            };
-            let fails: Vec<u32> = batch.fails.iter().map(|x| x.0).collect();
-            roots_of(&defs, host_defs, &fails, &p.sworld, &p.tcx, dump.l.abits.as_slice())
-        }
-    };
+    sc.prepared = prepared;
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
     for &(_, why) in &batch.fails {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
     }
-    drop(span_roots);
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
 
-    // Type check: one parallel batch over every prepared body (done above, beside the env table, unless the GPU check
-    // or `CONCORDE_ENV_TABLE=first` asked for the table first).
-    let (tr, shared, adts, check_ms) = match checked {
-        Some(((tr, shared, new), adts, _)) => {
-            // The interner the workers read is replaced by the one the chunks were imported into (which holds the env
-            // table's types); freeing it is left to a thread of its own.
-            let old = std::mem::replace(&mut p.tcx, new);
-            std::thread::spawn(move || drop(old));
-            (tr, shared, adts, t_check.map_or(0.0, |x| x.1))
-        }
-        None => {
-            let t = Instant::now();
-            let span = trace::span("type check");
-            if let Some(et) = env_tab.take() {
-                let st = concorde_check::gpu::env::install(&mut p.sworld, et);
-                sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
-            }
-            let mut bodies = std::mem::take(&mut batch.bodies);
-            let mut out = None;
-            if on_gpu {
-                // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU
-                // (`concorde_check::gpu::lockstep`). If the GPU cannot be set up, the CPU checks everything.
-                let (r, b) = check_gpu(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, sc);
-                on_gpu = r.is_some();
-                (out, bodies) = (r, b);
-            }
-            let (tr, shared, adts) = match out {
-                Some(mut tr) => {
-                    let t_adt = Instant::now();
-                    let shared = Shared::of(std::mem::take(&mut tr.typed), cfg.threads);
-                    (tr, shared, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
-                }
-                None => {
-                    check_repeat(&p.facts, &p.sworld, &p.tcx, &bodies, cfg.threads);
-                    concorde_check::gpu2::dump::maybe_write(
-                        &p.facts,
-                        &p.sworld,
-                        &p.tcx,
-                        &bodies,
-                        cfg.threads,
-                        (crate::check::WAVE_NODES, crate::check::WAVE_BODIES),
-                    );
-                    let ((tr, shared, new), adts) =
-                        check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
-                    let old = std::mem::replace(&mut p.tcx, new);
-                    std::thread::spawn(move || drop(old));
-                    (tr, shared, adts)
-                }
-            };
-            drop(span);
-            (tr, shared, adts, ms(t))
-        }
-    };
-    // The table of the overlapped check goes in now (the check's interner already holds its types).
-    if let Some(et) = env_tab.take() {
+    let later = Arc::into_inner(later).expect("the env table");
+    if let Some((_, et)) = later.into_inner().flatten() {
         let _sp = trace::span("back: install the param envs");
         let st = concorde_check::gpu::env::install(&mut p.sworld, et);
         sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
     }
-    let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
-    sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), check_ms);
+    sc.stage(&format!("type check (T4) [cpu, {} threads]", cfg.threads), check_ms);
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types, chunk by chunk beside the workers [cpu, 1 thread]", tr.import_ms);
     sc.stage_sub("finish results (rewrite, bodies in, Arcs), chunk by chunk beside [cpu, summed]", tr.fix_ms);
@@ -487,22 +373,14 @@ pub(crate) fn back(
         }
         sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
     }
-    std::thread::spawn(move || drop(ordered));
-    // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were
-    // prepared beside the check (else they are here) and are checked now, into the interner after the chunks' types.
+    drop(ordered);
     let t = Instant::now();
     let span_sess = trace::span("back: the session");
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
     sess.lazy = taken.lazy;
     sess.put_sig_consts(taken.sig_consts);
-    let sig = match sig {
-        Some(s) => s,
-        None => {
-            let _span = trace::span("signature consts: prepare");
-            prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &from_host_def)
-        }
-    }?;
+    let sig = sig?;
     drop(span_sess);
     let span = trace::span("signature consts: check");
     // Checked during the check (`SigBeside`), else here.
@@ -511,7 +389,6 @@ pub(crate) fn back(
             sess.put_sig_consts(done);
             vec![]
         }
-        // (The bodies the import thread did not take, if it had them.)
         None if sig.is_empty() => beside.left().unwrap_or_default(),
         None => sig,
     };
@@ -521,16 +398,7 @@ pub(crate) fn back(
     sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
     drop(span);
 
-    // The front's type stage and the body paths left about 240 MB of Metal scratch buffers in the context's pool, idle
-    // since the signature consts' preparation (the last GPU work before code generation; a later GPU stage would make
-    // its own): released on a thread of its own while lowering runs, rather than by the kernel's teardown at exit
-    // (docs/SPEED.md, "Exit").
-    let scratch = world.ctx.take_scratch();
-    std::thread::spawn(move || {
-        concorde_cpu::Qos::Utility.set_current();
-        let _s = trace::span("free the GPU scratch");
-        drop(scratch);
-    });
+    drop(world.ctx.take_scratch());
     let t = Instant::now();
     // The program of a shared world starts from the macro host's lowering: its module (`concorde_lower::prior`).
     let (m, prior) = match taken.lowered {
@@ -545,18 +413,13 @@ pub(crate) fn back(
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
     let shards = LOWER_SHARDS;
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
-    // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
-    // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
-        // (Also when the program does not start from the host's lowering, `Handoff::lowering`.)
         let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
         HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
     });
-    // The macro host of a shared world, its lowering in two parts (`Handoff`): what its `main` reaches, which its
-    // executable is made from and started with (the program's front then goes on); then, beside the program's front,
-    // everything else on top of it, for the program's lowering to start from.
-    let flat_off = concorde_lower::flat::Mode::from_env() == concorde_lower::flat::Mode::Off;
-    if let Some(ho) = host.filter(|_| shards > 1 && flat_off) {
+    // The macro host of a shared world lowers in two parts (`Handoff`): first what its `main` reaches (its executable
+    // is made and handed over so the program's front resumes), then everything else beside the program's front.
+    if let Some(ho) = host.filter(|_| shards > 1) {
         let mut typed = typed_out;
         let (pending_tx, pending_rx) = std::sync::mpsc::channel();
         if let Some(t) = typed.as_mut().filter(|_| ho.lowering) {
@@ -564,8 +427,6 @@ pub(crate) fn back(
         }
         let env_a = lw.env(p.tcx, &world.ctx, adts.0.clone(), None, ahead.lower.take());
         let lo_a = lw.opts(vec![], shards, ho.lowering);
-        // The expander goes back to the program's front: the second part reads a copy of it (made beside the check, or
-        // here beside the first part).
         let span = trace::span("lower (what the macro host's main reaches)");
         let (ra, ex_copy) = std::thread::scope(|s| {
             let ex = &world.ex;
@@ -586,26 +447,19 @@ pub(crate) fn back(
         sc.blocks = ma.n_blocks;
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
-        // What code generation changes in the module is undone after it: the second part starts from it.
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
         let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut())?;
         crate::codegen::join_unlinks();
-        let Lowered { m: mut ma, ls: lsa, .. } = a;
-        std::mem::forget(lsa);
+        let Lowered { m: mut ma, .. } = a;
         if let Some(u) = undo {
             u.apply(&mut ma);
         }
-        // The program's front goes on with the context, the loader's output and the expander.
         if !ho.send(Ok(Handed { back: (world.ctx, world.ld, world.ex), typed })) {
             return Err("proc-macro host: its back end handed over twice".into());
         }
-        // Everything else, on top of the first part and on a context of its own (its modules' buffers; the GPU is not
-        // used), for the program's lowering to start from (`HostTyped::pending`).
         if let (Some(ex), Some(prior_a)) = (ex_copy, prior_a) {
             let t = Instant::now();
-            // Half the shards: the program's front runs beside (its proc macros, the host's process and the splice
-            // need cores; with as many shards as the first part the front lost more than this part gained).
             let shards = (shards / 2).max(2);
             let span = trace::span("lower (the macro host's, the rest: for the program's)");
             let r = (|| {
@@ -627,15 +481,12 @@ pub(crate) fn back(
                 if ls.prior_funcs == 0 {
                     return Err("proc-macro host: its lowering of the rest did not start from the first part".into());
                 }
-                std::mem::forget((ls, ctx));
                 Ok((prior, m))
             })();
             drop(span);
             sc.notes.push(format!("lowering of the rest, beside the program's front: {:.1} ms", ms(t)));
             let _ = pending_tx.send(r.map(|(prior, m)| HostLowered(prior, m)));
-            std::mem::forget(ex);
         }
-        std::mem::forget(dump);
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
     let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
@@ -670,10 +521,6 @@ pub(crate) fn back(
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
-    if ls.flat.0 > 0 {
-        let (f, o, mode) = ls.flat;
-        sc.notes.push(format!("lowering: flat path ({mode}) lowered {f} functions, {o} ops"));
-    }
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
     sc.blocks = m.n_blocks;
@@ -682,10 +529,7 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    // Nothing reads the front's world after lowering (codegen needs none of it; the dump borrowed it): it is freed on
-    // a thread of its own while codegen runs, all but the Metal context, so that the kernel's teardown at exit has
-    // about 1 GB less to walk (docs/SPEED.md, "Exit").
-    std::mem::forget(dump);
+    drop(dump);
     let lowered = Lowered { m, ls, root_const, missing };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out)?;
     Ok(BackOut { user_files, keep, typed })

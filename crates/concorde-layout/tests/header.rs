@@ -13,6 +13,7 @@ use concorde_ty::harness::World;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::oracle::parse::{Ast, Parser};
 use concorde_ty::solve_cpu::oracle::{PathMap, Rec as IRec};
+use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -151,12 +152,12 @@ fn header_matches_rustc() {
     for (k, why) in &parse_blocked {
         rep.blocked(k, &format!("not parsed: {why}"));
     }
-    let mut why_parse: HashMap<&String, String> = HashMap::new();
+    let mut why_parse: FxMap<&String, String> = FxMap::default();
     for (k, w) in parse_blocked.iter().map(|(k, w)| (*k, w.clone())).chain(unparsed.iter().map(|(k, w)| (k, w.clone())))
     {
         why_parse.insert(k, w);
     }
-    let mut ids: HashMap<&String, u32> = HashMap::new();
+    let mut ids: FxMap<&String, u32> = FxMap::default();
     for (k, id) in &keyed {
         ids.insert(*k, *id);
     }

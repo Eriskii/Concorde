@@ -1,16 +1,12 @@
-//! A fast non-cryptographic hasher for maps keyed by small integers (node, token and def indices): std's SipHash costs
-//! about 20 ns per `u32` key, which made the per-node maps of the front's body step (body roots, expansions) a few ms
-//! of its serial path. `concorde_ty`'s `FxMap` uses it too. Maps with it iterate in an order fixed by their
-//! history (std's `RandomState` maps iterate in a random order), so users that sort before iterating stay as they are.
+//! A fast non-cryptographic hasher for maps keyed by small integers (node, token and def indices). Maps with it
+//! iterate in an order fixed by their history (unlike std's randomized `RandomState`), so callers that require
+//! deterministic output still sort before iterating.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-/// The map hasher: one CRC32C step per word (3 cycles, one per cycle in flight on the M5 Pro's cores), the 32-bit state
-/// in both halves of the hash so hashbrown's bucket index (low bits) and tag (top bits) both come from it. Against the
-/// multiply-rotate hash it replaced it is about as fast on dense ids, faster on tuples, and has no pathological keys
-/// (keys that are multiples of 16, 128 or 4096 put the old one's probe sequences at 4.5, 32 and 1,024:
-/// `concorde-silicon`'s `silicon_hash`). A map key's hash only ever selects a bucket: equal hashes are compared.
+/// Map hasher using one hardware CRC32C step per word (with a multiply-rotate fallback without CRC), duplicating
+/// the 32-bit state into both halves so hashbrown's bucket index (low bits) and tag (top bits) both come from it.
 #[derive(Clone, Copy)]
 pub struct Fx(u32);
 

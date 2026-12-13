@@ -5,7 +5,6 @@ use crate::expr::{St, V};
 use crate::expr_ops::bits;
 use crate::fx::{Fx, Pl};
 use crate::inst::Key;
-use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;

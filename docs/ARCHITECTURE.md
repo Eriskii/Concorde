@@ -1,7 +1,7 @@
-# Concorde v2 architecture
+# Concorde architecture
 
-Concorde is a Rust compiler with rustc 1.99.1 semantics that runs on the GPU (Metal, Apple M5 Pro, macOS ARM64,
-Mach-O output). The v1 code in `src/` is frozen: nothing new goes into it, and its binary is never run.
+Concorde is a Rust compiler with rustc 1.99.1 semantics that runs on Apple Silicon (Metal GPU + CPU, macOS ARM64,
+Mach-O output).
 
 ## The metric
 
@@ -12,7 +12,7 @@ representations, get weird. Correctness is judged end to end against `rustc 1.99
 
 Decisions:
 - Generated code only needs to be correct and roughly `rustc -O0`/`-O1` quality. Every millisecond goes to compile
-  time. v1's optimizer is not ported.
+  time.
 - Checks that don't change the output program (borrowck, lints, most diagnostics) run off the critical path,
   concurrently with codegen. They still fail the build, and the binary is deleted on error. Type errors fail the build
   as rustc's do (docs/TYPES.md, rules 240-259).
@@ -37,16 +37,15 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
   expanded, resolved and type-checked. Every non-generic function is lowered and code-generated, plus every generic
   instance the program and std need. Doing less work for a smaller program is not a speed strategy. Dead-stripping
   the final image is allowed, as `ld` does it, after everything has been compiled.
-- **GPU first.** Per-body and per-item work runs on the GPU where the GPU wins. CPU versions exist as the twins GPU
-  safety rule 0 requires, and for glue that is inherently serial. The CPU's cores work alongside the GPU, not instead
-  of it. Paths that lose to the CPU today (the GPU checker, flat lowering on the GPU, the GPU back end, the GPU lexer
-  and expander) stay, off by default, to be made faster (docs/GPU-FIRST.md, docs/FLOOR.md).
+- **GPU first.** Per-body and per-item work runs on the GPU where the GPU wins, using flat unified-memory columns and
+  the bounded GPU stage interpreter (`concorde_gpu::stage`) with `concorde_gpu::awake` keep-awake leases. CPU versions
+  exist as the twins GPU safety rule 0 requires, and for glue that is inherently serial. The CPU's cores work alongside
+  the GPU, not instead of it (`docs/GPU-FIRST.md`, `docs/FLOOR.md`).
 - **Overlap fixed costs.** The Metal device is created with `MTLCopyAllDevices` (`MTLCreateSystemDefaultDevice`
   blocks on tccd and WindowServer) from a process-start constructor thread (`concorde_gpu::boot`,
-  `boot_at_start!`), beside helper threads that pre-touch what Metal needs; a tiny blit wakes the GPU and a small FMA
-  "pump" ramps its clocks while the CPU runs the early stages. Boot-window CPU workers run at utility QoS (at default
-  QoS they delay device creation from about 5.5 to 20 ms); after the boot the pools go up to user-initiated
-  (`concorde_cpu::after_boot`).
+  `boot_at_start!`), beside helper threads that pre-touch what Metal needs and prewarm pipelines. Boot-window CPU
+  workers run at utility QoS (at default QoS they delay device creation from about 5.5 to 20 ms); after the boot the
+  pools go up to user-initiated (`concorde_cpu::after_boot`).
 - **Overlap stages.** Whatever does not depend on a stage's end runs beside it: every body flattened beside the
   front's last GPU stages, the tables beside every body's paths, the param env table beside the check, lowering's
   allocations beside the check, the front's world freed beside codegen (docs/SPEED.md, "The schedule").
@@ -98,25 +97,23 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
 ```
 crates/
   concorde-gpu       Metal context, buffers, batches, the guard; primitives (scan, compaction, radix sort, segmented
-                     ops); boot (`boot_at_start!` constructor, device, helpers, wake, clock pump)
-  concorde-cpu       CPU-side shared pieces: page-aligned buffers, the thread pool, the process allocator, the timeline
-                     tracer (`CONCORDE_TRACE`), the exit (`exit::release_and_exit`), crash reports
+                     ops); stage interpreter (`stage`) & keep-awake lease (`awake`); boot (`boot_at_start!`)
+  concorde-cpu       CPU-side shared pieces: page-aligned buffers, the thread pool, CRC32C hash maps (`FxMap`/`FxSet`),
+                     the timeline tracer (`CONCORDE_TRACE`), crash reports
   concorde-load      the crate graph, cfg, module discovery, lex and header parse of the whole std graph (boot window)
-  concorde-lex       source bytes to tokens and symbols (GPU, CPU twin)
+  concorde-lex       source bytes to tokens and symbols (bounded GPU lexer + CPU twin)
   concorde-syntax    token trees, the AST arena, the header and body parsers (GPU, CPU twin)
   concorde-expand    macro expansion: macro_rules, builtins, derives, proc macros, the test harness
   concorde-resolve   DefIds, module name tables, the import fixpoint, header and body paths
   concorde-ty        the type interner, item signatures (collect), the impl index, the CPU solver
   concorde-front     the front half in one driver: load, expansion, parse, splice, resolve, collect
-  concorde-check     body type checking (CPU; the GPU lockstep and gpu2 kernels off by default)
+  concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2`)
   concorde-layout    type layouts matching rustc 1.99 on aarch64-apple-darwin
   concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation
-  concorde-codegen   copy-and-patch ARM64 (CPU twin; GPU path off by default), Mach-O writer, code signing
+  concorde-codegen   copy-and-patch ARM64 (CPU twin + GPU path), Mach-O writer, code signing
   concorde-driver    the `concorde` binary: the stages of a build, rustc's command line, libraries, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
   concorde-testkit   corpora (rust-src, tests/ui, crates), the rustc differential runner, reports
-  concorde-mk, concorde-hw, concorde-silicon
-                     measurement probes of the machine (docs/MEGAKERNEL.md, TRANSISTORS.md, SILICON.md)
 ```
 
 Each crate's shaders live in `crates/<name>/shaders/`, registered into the shared `MetalContext` by a `register`
@@ -262,6 +259,17 @@ span's syntax context. The host is a child process: requests go to its stdin, an
 macro's printing reaches the compiler's stdout and stderr. While a macro runs the host asks the compiler only what
 needs it: lexing text, where a span is, a span's parent, whether a string is an identifier, and an expression's
 expansion (`TokenStream::expand_expr`).
+
+**Several hosts.** The host runs as several processes of its executable (`pm/hosts.rs`; `CONCORDE_PM_HOSTS`, default
+half the cores), started together when it is built. A round's proc-macro turn (`concorde-expand` `procmacro/turn.rs`)
+prepares every invocation in the order the turn expands them (hygiene contexts, inputs, the items attribute macros
+consume), deals them out in that order (each to the host with the least input so far, so a host runs its share in
+order), and makes the expansions in that order once their outputs are in: an item's builtin derives, then each proc
+macro's output. A request that changes the compiler (`expand_expr`) is answered only once every earlier invocation has
+its output; the others are answered as they come. So the output does not depend on the host count or on which host
+finished first; a macro that keeps state between invocations sees only its host's share (`CONCORDE_PM_HOSTS=1` runs
+them all on one host, in order), and what macros print while they run side by side may interleave. A turn with a `macro_rules!` attribute or derive, and the proc macros in bodies, run
+one at a time on the first host.
 
 **Spans and hygiene.** Each expansion takes two contexts: mixed site (a semi-transparent mark on the call's context)
 and def site (an opaque mark); call-site spans keep the call's own context; `quote!`'s tokens get the def site's span.

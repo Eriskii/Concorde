@@ -176,8 +176,7 @@ pub mod pk {
 }
 
 /// Coercion site codes (`Pending::c` of a `pk::COERCE` item, `fire_coerce`): which wait the site takes for rustc's
-/// order (docs/TYPES.md, "Waits stand for rustc's order"). The GPU item rules use the same values (`gpu::rules`,
-/// `check_rules.metal`: `EXPECT` is their `1`).
+/// order (docs/TYPES.md, "Waits stand for rustc's order").
 pub mod cm {
     /// A plain site.
     pub const PLAIN: u32 = 0;
@@ -346,8 +345,6 @@ pub struct Chk<'w> {
     /// The variables that stand for the opaque return types of the wave's bodies (`define_opaque_returns`): an expected
     /// type that holds one gives no expected inputs (rustc's opaque type in its defining body).
     pub opaque_vars: Vec<u32>,
-    /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).
-    pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
     /// The interner's length when the chunk started: the types the chunk made have ids from here on.
     pub ents0: u32,
     /// Type errors found (`errors.rs`): a body with one is not clean.

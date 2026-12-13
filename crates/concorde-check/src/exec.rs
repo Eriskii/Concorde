@@ -5,8 +5,7 @@
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
 use crate::facts::Facts;
-use crate::gpu::prof::{self, sp};
-use crate::merge::{Base, Delta, Export, Import};
+use crate::merge::{Base, Delta, Export};
 use crate::result::BodyResult;
 use crate::stats::WaveStats;
 use crate::typed::TypedBody;
@@ -55,15 +54,9 @@ fn attempt<'w>(
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
     let s = solver.take().unwrap_or_else(|| Solver::new(w, tcx.clone()));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = {
-            let _p = prof::span(sp::SETUP);
-            Chk::new(f, w, s, lang, refs)
-        };
+        let mut chk = Chk::new(f, w, s, lang, refs);
         chk.run();
-        let res = {
-            let _p = prof::span(sp::RESULTS);
-            chk.results()
-        };
+        let res = chk.results();
         let st = chk.stats.clone();
         (res, st, chk.into_solver())
     }));
@@ -129,20 +122,8 @@ pub fn run(
             }
             out.lock().unwrap().push((c, done, st));
         }
-        if let Some(s) = &mut solver {
-            prof::roots(&s.stats.log);
-        }
-        prof::flush();
-        crate::gpu::census::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;
-    if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
-        eprint!("[check] {threads} threads {}", crate::gpu::census::report());
-    }
-    if crate::dbg::on(crate::dbg::PAR_DRAIN) {
-        eprint!("[check] {threads} threads {}", crate::gpu::punify::report());
-        eprint!("{}", crate::gpu::punify_metal::report());
-    }
     let mut all = out.into_inner().unwrap();
     all.sort_by_key(|x| x.0);
     let mut results: Vec<BodyResult> = (0..bodies.len()).map(|_| BodyResult::default()).collect();
@@ -254,18 +235,13 @@ pub(crate) struct Part {
 }
 
 /// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
-/// `pre`: the chunk's node types as `gpu::resolve` resolved them.
-pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base, pre: Option<&crate::gpu::resolve::Pre>) -> Part {
-    let (mut typed, verdicts) = {
-        let _p = prof::span(sp::TYPED);
-        chk.typed_with_verdicts(false, pre)
-    };
+pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
+    let (mut typed, verdicts) = chk.typed_with_verdicts(false);
     if cfg!(debug_assertions) {
         for ((tb, b), v) in typed.iter().zip(&chk.bodies).zip(&verdicts) {
             debug_assert_eq!(&verdict(&chk.s.tcx, tb, b), v);
         }
     }
-    let _p = prof::span(sp::EXPORT);
     let mut ex = Export::new(&chk.s.tcx, base);
     ex.closure_min = chk.w.defs.len() as u32;
     for tb in typed.iter_mut() {
@@ -340,10 +316,7 @@ fn attempt_typed<'w>(
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new(f, w, s, lang, refs);
         chk.run();
-        let twin = crate::dbg::on(crate::dbg::RESOLVE_TWIN)
-            .then(|| crate::gpu::resolve::twin_pre(&chk.s.tcx.ents, &chk.inf.ivar, &chk.ty, &chk.pexp));
-        let pre = twin.as_ref().map(|(ty, pexp)| crate::gpu::resolve::Pre { ty, pexp });
-        let part = part_of(&mut chk, idx, base, pre.as_ref());
+        let part = part_of(&mut chk, idx, base);
         let st = chk.stats.clone();
         (part, st, chk.into_solver())
     }));
@@ -356,91 +329,4 @@ fn attempt_typed<'w>(
     }
 }
 
-/// `run_typed` imports each chunk beside the workers (`typed_run.rs`); `finish_typed` below is the import after the
-/// fact, for the GPU path.
 pub use crate::typed_run::{AfterImport, EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared};
-
-/// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
-/// parallel on `threads` threads.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finish_typed(
-    w: &World,
-    tcx: &mut Tcx,
-    bodies: Vec<Body>,
-    all: Vec<ChunkOut>,
-    threads: usize,
-    check_ms: f64,
-    setup_ms: f64,
-    panics: usize,
-) -> TypedRun {
-    if crate::dbg::on(crate::dbg::RESOLVE) {
-        let m = &crate::gpu::resolve::MISMATCH;
-        let (bad, all) = (m[0].load(Ordering::Relaxed), m[1].load(Ordering::Relaxed));
-        eprintln!("[check] resolve: {all} precomputed node types compared with the CPU path, {bad} differ");
-    }
-    let chunks = all.len();
-    let n = bodies.len();
-    let t = Instant::now();
-    let span = concorde_cpu::trace::span("check: import types (serial)");
-    let n_before = tcx.ents.len() + tcx.pool.len();
-    let mut stats = WaveStats::default();
-    let mut maps = vec![];
-    {
-        let base = Base::of(tcx);
-        let mut imp = Import::new(tcx, base, w.defs.len() as u32);
-        for (parts, st) in &all {
-            stats.merge(st);
-            for p in parts {
-                maps.push(imp.chunk(&p.delta));
-            }
-        }
-        // Closures the process makes from now on get numbers past those the import gave out.
-        crate::closure::note_closures_used(imp.state().closures_taken());
-    }
-    let new_types = tcx.ents.len() + tcx.pool.len() - n_before;
-    let import_ms = t.elapsed().as_secs_f64() * 1e3;
-    drop(span);
-    let t = Instant::now();
-    let _span = concorde_cpu::trace::span("check: rewrite results");
-    let mut parts: Vec<Part> = all.into_iter().flat_map(|(p, _)| p).collect();
-    {
-        let per = parts.len().div_ceil(threads.max(1)).max(1);
-        std::thread::scope(|sc| {
-            for (ps, ms) in parts.chunks_mut(per).zip(maps.chunks(per)) {
-                sc.spawn(move || {
-                    let _span = concorde_cpu::trace::span("check: rewrite results (thread)");
-                    for (p, m) in ps.iter_mut().zip(ms) {
-                        for tb in p.typed.iter_mut() {
-                            m.body(tb);
-                        }
-                    }
-                });
-            }
-        });
-    }
-    let mut typed: Vec<Option<TypedBody>> = (0..n).map(|_| None).collect();
-    let mut verdicts: Vec<Verdict> = vec![Verdict::Clean; n];
-    let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
-    for p in parts {
-        for ((i, mut tb), v) in p.idx.into_iter().zip(p.typed).zip(p.verdicts) {
-            if p.body_later {
-                tb.body = bodies[i].take().unwrap_or_default();
-            }
-            typed[i] = Some(tb);
-            verdicts[i] = v;
-        }
-    }
-    let fix_ms = t.elapsed().as_secs_f64() * 1e3;
-    TypedRun {
-        typed: typed.into_iter().map(|t| t.unwrap_or_default()).collect(),
-        verdicts,
-        stats,
-        check_ms,
-        import_ms,
-        fix_ms,
-        setup_ms,
-        panics,
-        chunks,
-        new_types,
-    }
-}

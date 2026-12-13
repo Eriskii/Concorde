@@ -27,8 +27,9 @@ use crate::parse::FragParser;
 use crate::plan::{Cols, PlanOut, write_plan_raw};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Calls planned in one pass: a failed prediction plans at most this many again.
-const PLAN_CHUNK: usize = 4096;
+/// Calls planned in one pass: a failed prediction plans at most this many again. Predictions do not fail on the std
+/// graph (its first body round has 7,333 calls, the next 4,620): a round is one pass, one pool job.
+const PLAN_CHUNK: usize = 1 << 15;
 
 /// Outputs of fewer tokens than this are written on the calling thread (`flush`).
 const FLUSH_PAR_TOKENS: usize = 1 << 15;
@@ -145,10 +146,11 @@ impl Expander {
         let mut nodes = nodes;
         if self.pm.as_ref().is_some_and(|p| !p.body_targets.is_empty()) {
             // A macro statement an attribute macro stands on is queued twice (as a call and as the attribute's target).
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = concorde_cpu::FxSet::default();
             nodes.retain(|&n| seen.insert(n));
         }
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
+        self.prescan_uses();
         // Resolved on the pool (nothing is written), then taken in node order.
         let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
         self.par_each(found.len(), found.len() * PAR_PER_BLOCK, |b| {

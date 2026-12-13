@@ -195,7 +195,7 @@ pub fn build(
             let threads = cfg.threads;
             let h = std::thread::Builder::new()
                 .name("proc-macro host's back end".into())
-                .stack_size(1 << 30)
+                .stack_size(64 << 20)
                 .spawn_scoped(s, move || {
                     let job = job;
                     let HostJob(front, side) = job;
@@ -204,7 +204,7 @@ pub fn build(
                     let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None);
                     crate::codegen::join_unlinks();
                     crate::pipeline::host_report(host_cfg, &hsc, out.as_ref().err());
-                    // Handed over by now unless the back end ran whole (one shard, or the flat path) or failed.
+                    // Handed over by now unless the back end ran whole (one shard) or failed.
                     match out {
                         Ok(o) => {
                             if let Some(back) = o.keep {
@@ -234,11 +234,8 @@ pub fn build(
                 .into_iter()
                 .map(|(k, d)| (k, d.kind, d.name))
                 .collect();
-            // The GPU idled through the host's back end: its clocks climb again while the host starts and the
-            // program's proc macros run, before the program's world goes to the GPU.
-            concorde_gpu::boot::pump_start();
-            let h = host::Host::start(&exe, &cfg.env_set)?;
-            let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
+            let h = hosts::Hosts::start(&exe, &cfg.env_set)?;
+            let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
             if has != listed {
                 return Err("the proc-macro host lists other macros than its build".into());
             }

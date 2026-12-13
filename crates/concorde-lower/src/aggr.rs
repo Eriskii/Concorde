@@ -18,8 +18,19 @@ pub(crate) fn lit_text_of(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::Ty
 /// The bits of an `f32` float literal (node `n`, its value as the flat body keeps it `f`): rounded once from its text,
 /// as rustc does (`9007199791611905.0` through an `f64` rounds twice, to `9007199000000000`).
 pub(crate) fn lit_f32_bits(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::TypedBody, n: u32, f: f64) -> u64 {
-    let b = lit_text_of(cx, tb, n).and_then(|s| crate::quad::float_bits(&s, 23, 8));
+    let b = lit_text_of(cx, tb, n).and_then(|s| f32_text_bits(&s).or_else(|| crate::quad::float_bits(&s, 23, 8)));
     b.map_or((f as f32).to_bits() as u64, |b| b as u64)
+}
+
+/// The bits of the `f32` a decimal literal's text names, rounded once (std's parser rounds correctly, as
+/// `quad::float_bits` does, at a fraction of its cost: that one works on big integers).
+fn f32_text_bits(text: &str) -> Option<u128> {
+    let t: String = text.chars().filter(|&c| c != '_').collect();
+    let t = t.strip_suffix("f32").unwrap_or(&t);
+    if !t.bytes().next()?.is_ascii_digit() {
+        return None;
+    }
+    t.parse::<f32>().ok().map(|x| x.to_bits() as u128)
 }
 
 impl Fx<'_, '_, '_> {
@@ -378,6 +389,51 @@ impl Fx<'_, '_, '_> {
                 }
             }
             c => Err(format!("literal class {c}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// std's parse of an `f32` literal's text equals `quad::float_bits`' exact rounding.
+    #[test]
+    fn f32_text_bits_equal_float_bits() {
+        let mut texts: Vec<String> = [
+            "0.0",
+            "1.0",
+            "0.1",
+            "1e10",
+            "1E-10",
+            "3.4028235e38",
+            "3.4028236e38",
+            "1.17549435e-38",
+            "1.4e-45",
+            "7e-46",
+            "9007199791611905.0",
+            "16777217.0",
+            "16777216.5",
+            "0.30000001192092896",
+            "1_000.000_1",
+            "2.5f32",
+            "123456789012345678901234567890.0",
+            "1.00000005960464477539062500001",
+            "1.000000059604644775390625",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let m = x % 100_000_000_000;
+            let e = (x >> 40) % 90;
+            texts.push(format!("{m}.{}e{}", x % 1000, e as i64 - 45));
+            texts.push(format!("{}.{}", m / 1000, m % 1000));
+        }
+        for t in &texts {
+            assert_eq!(super::f32_text_bits(t), crate::quad::float_bits(t, 23, 8), "{t}");
         }
     }
 }

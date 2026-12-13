@@ -1,22 +1,16 @@
 //! Seam 1: `concorde-load` output to `concorde-expand` input.
 //!
-//! The expander owns `Vec`s of the token, source and arena columns (it appends to all of them). The loader's token
-//! and arena columns become those `Vec`s without a copy when the process allocator can adopt their mappings
-//! (`Loaded::take_columns`, `concorde_cpu::big::adopt`; the binary's allocator can); otherwise, and for the sources,
-//! they are copied (about 80 MB, 5 ms of page faults for the std graph). The symbols' text index is built from the
-//! loaded source on another thread meanwhile. Crates that were not
-//! loaded (`proc_macro` and its dependency unless asked for) are left out and the crate ids are compacted
-//! (`CrateMap`). `mod name;` declarations, in the arena or made by expansion, find their file through the loader's
-//! `(parent module, name)` table (`ModResolver`).
+//! Copies the loader's token, source, and arena columns in parallel into the expander's growable `Vec`s, builds the
+//! symbol text index concurrently, compacts crate ids (`CrateMap`), and wires the `mod name;` file resolver.
 
-use crate::upload::{self, Pending};
+use crate::upload;
+use concorde_cpu::FxMap;
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::cfg::CfgSet;
 use concorde_expand::driver::{CrateInfo, ExpandInput, Expander, FileMeta, ModResolver};
 use concorde_expand::tok::{Source, Symbols, Toks};
 use concorde_load::Loaded;
 use concorde_load::output::FileKind;
-use std::collections::HashMap;
 
 /// Compact expander crate id of each loader crate (`NONE` for crates that were not loaded) and back.
 pub struct CrateMap {
@@ -53,66 +47,28 @@ impl CrateMap {
     }
 }
 
-/// A column the expander starts from: handed over by the loader, or a copy being made.
-enum Column<T> {
-    Taken(Vec<T>),
-    Copy(Pending<T>),
-}
-
-impl<T> Column<T> {
-    fn finish(self) -> Vec<T> {
-        match self {
-            Column::Taken(v) => v,
-            Column::Copy(p) => p.finish(),
-        }
-    }
-}
-
-/// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started). The token and
-/// arena columns move from `ld` into the expander when they can (`Loaded::take_columns`).
-pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
+/// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started).
+pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
-    let taken = ld.take_columns();
-    // The source moves too (25 MB on the std graph); `ld.src()` is gone from here on.
-    let taken_src = ld.take_src();
-    let ld = &*ld;
-    // The columns that did not move (about 80 MB in all), copied by all cores into `Vec`s with room for what expansion
-    // appends (about 0.65x the tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
     let mut tasks = vec![];
-    macro_rules! cp {
-        ($taken:expr, $s:expr, $room:expr) => {
-            match $taken {
-                Some(v) => Column::Taken(v),
-                None => Column::Copy(upload::pending($s(ld), $room, &mut tasks)),
-            }
-        };
-    }
-    let kind = cp!(taken.kind, Loaded::kind, n * 2);
-    let flags = cp!(taken.flags, Loaded::flags, n * 2);
-    let lo = cp!(taken.lo, Loaded::lo, n * 2);
-    let hi = cp!(taken.hi, Loaded::hi, n * 2);
-    let aux = cp!(taken.aux, Loaded::aux, n * 2);
-    let src_base = match taken_src {
-        Some(v) => Column::Taken(v),
-        None => Column::Copy(upload::pending(ld.src(), 0, &mut tasks)),
-    };
+    let kind = upload::pending(ld.kind(), n * 2, &mut tasks);
+    let flags = upload::pending(ld.flags(), n * 2, &mut tasks);
+    let lo = upload::pending(ld.lo(), n * 2, &mut tasks);
+    let hi = upload::pending(ld.hi(), n * 2, &mut tasks);
+    let aux = upload::pending(ld.aux(), n * 2, &mut tasks);
+    let src_base = upload::pending(ld.src(), 0, &mut tasks);
     let arena_cols = [
-        cp!(taken.head, Loaded::head, na * 2),
-        cp!(taken.parent, Loaded::parent, na * 2),
-        cp!(taken.size, Loaded::size, na * 2),
-        cp!(taken.tok_lo, Loaded::tok_lo, na * 2),
-        cp!(taken.tok_hi, Loaded::tok_hi, na * 2),
-        cp!(taken.payload, Loaded::payload, na * 2),
+        upload::pending(ld.head(), na * 2, &mut tasks),
+        upload::pending(ld.parent(), na * 2, &mut tasks),
+        upload::pending(ld.size(), na * 2, &mut tasks),
+        upload::pending(ld.tok_lo(), na * 2, &mut tasks),
+        upload::pending(ld.tok_hi(), na * 2, &mut tasks),
+        upload::pending(ld.payload(), na * 2, &mut tasks),
     ];
-    // Zero-filled by the allocator (fresh pages are zero; nothing is touched until used), with the same room.
     let mut ctx = vec![0u32; n];
     ctx.reserve(n);
-    // The symbols' text index (about 2 ms, serial) is built from the loaded source meanwhile.
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
-    let text = match &src_base {
-        Column::Taken(v) => &v[..],
-        Column::Copy(_) => ld.src(),
-    };
+    let text = ld.src();
     std::thread::scope(|s| {
         s.spawn(|| syms.prepare_over(text));
         upload::par(tasks);
@@ -179,14 +135,14 @@ pub fn link_empty_roots(ld: &mut Loaded, map: &CrateMap, ex: &Expander) {
 /// `mod name;` node -> root `FILE` node of the loaded file, by the module the declaration sits in.
 fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static + use<> {
     // Root `FILE` node of every module file -> its module.
-    let mut file_module: HashMap<u32, u32> = HashMap::new();
+    let mut file_module: FxMap<u32, u32> = FxMap::default();
     for (fi, f) in ld.files.iter().enumerate() {
         if matches!(f.kind, FileKind::Root | FileKind::Module) && ld.file_node[fi] != NONE {
             file_module.insert(ld.file_node[fi], f.module);
         }
     }
     // (parent module, name) -> module; a cfg-true row wins over a cfg-false one of the same name.
-    let mut child: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut child: FxMap<(u32, u32), u32> = FxMap::default();
     for (i, m) in ld.modules.iter().enumerate() {
         if m.parent == NONE || m.name == NONE {
             continue;

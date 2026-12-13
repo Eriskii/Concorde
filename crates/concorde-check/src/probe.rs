@@ -2,7 +2,6 @@
 //! traits in scope. Candidate tests are read-only matches (impl and trait parameters bind in a scratch state).
 
 use crate::cx::{Adj, Chk};
-use crate::gpu::prof::{self, sp};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{NONE, UNSET, tk};
 use concorde_ty::solve_cpu::Status;
@@ -26,7 +25,6 @@ pub struct Pick {
 impl Chk<'_> {
     /// Autoderef chain of a resolved type: `(type, produced by an overloaded deref)`, plus whether it ended at an unknown.
     pub fn autoderef(&mut self, bi: usize, t: u32) -> (Vec<(u32, bool)>, bool) {
-        let _p = prof::span(sp::AUTODEREF);
         let mut steps = vec![(t, false)];
         let mut cur = t;
         let mut stuck = false;
@@ -167,9 +165,6 @@ impl Chk<'_> {
         let ans = self.solve_trait_ans(bi, tr, &args, false);
         let st = ans.status;
         self.use_eval = false;
-        if crate::dbg::on(crate::dbg::DEBUG) {
-            eprintln!("  applicable {} -> {st:?} ({:?})", self.f.paths[tr as usize], ans.why);
-        }
         match st {
             Status::Ok => Some(true),
             Status::Ambig => Some(false),
@@ -179,7 +174,6 @@ impl Chk<'_> {
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
     pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
-        let _p = prof::span(sp::PROBE);
         let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
         let mut traits = self.traits_for(bi, g);
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
@@ -212,20 +206,6 @@ impl Chk<'_> {
             .map(|v| v.iter().copied().filter(|(t, _)| traits.binary_search(t).is_ok()).collect())
             .unwrap_or_default();
         // Methods of the principal trait of a `dyn` receiver count like inherent ones (in scope or not).
-        if crate::dbg::on(crate::dbg::DEBUG) {
-            let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
-            for (s, ov) in &steps {
-                eprintln!("  step {} overloaded={ov}", pr.ty(*s));
-            }
-            eprintln!(
-                "probe name={} steps={} traits_in_scope={} tcands={:?} bound={}",
-                self.f.syms[name as usize],
-                steps.len(),
-                traits.len(),
-                tcands,
-                self.bi[bi].bound_traits.len()
-            );
-        }
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
         let mut inh_all: Vec<(u32, u32)> = vec![];
@@ -567,15 +547,6 @@ impl Chk<'_> {
     }
 
     pub fn record_receiver_adjust(&mut self, node: u32, pick: &Pick) {
-        if crate::dbg::on(crate::dbg::CAP) {
-            eprintln!(
-                "recv adjust node {node}: item {} step {} mode {} steps {}",
-                self.f.paths[pick.item as usize],
-                pick.step,
-                pick.mode,
-                pick.steps.len()
-            );
-        }
         for (j, &(_, ov)) in pick.steps.iter().enumerate().take(pick.step + 1).skip(1) {
             let _ = j;
             self.record_adj(node, Adj::Deref { overloaded: ov });

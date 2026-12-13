@@ -6,7 +6,6 @@ use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
-use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
 
 impl Chk<'_> {
@@ -210,12 +209,6 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let from = self.shallow(p.a);
-        if crate::dbg::on(crate::dbg::COERCE) {
-            let (a, b) = (self.resolve(p.a), self.resolve(p.b));
-            let pr = Printer::new(self.s.tcx.view(), self.f);
-            let owner = &self.f.paths[self.bi[bi].def as usize];
-            eprintln!("coerce node {} phase {} from {} to {} :: {owner}", p.node, self.phase, pr.ty(a), pr.ty(b));
-        }
         if self.is_infer(from) {
             return self.coerce_unknown_source(i, from);
         }
@@ -414,8 +407,34 @@ impl Chk<'_> {
         // target is its expected type, which its arms or tail coerce to (rustc checks it with that expectation).
         let to0 = self.shallow(p.b);
         if !self.is_infer(to0) && self.expected_node(p.node) {
+            // A call of rule 782 meets the target by this coercion once its own item has given it its type (an
+            // unsizing to `Box<dyn Tr>` decides nothing of `Box::new`'s `?T`: `show(Box::new('r'))`); a type that is
+            // still the output variable then (`gid(x)`) takes the target, as rustc's expected input (rule 1048).
+            let g = self.unparen_g(p.node);
+            if matches!(self.node_kind(g), k::E_CALL | k::E_METHOD) {
+                let mut k = 0;
+                while let Some(j) = self.body_item(p.body, k) {
+                    k += 1;
+                    let q = self.pend[j];
+                    if q.alive && q.node == g && matches!(q.kind, pk::CALL | pk::METHOD) {
+                        return Fire::Wait;
+                    }
+                }
+                self.inf.drain_own(&mut self.s.tcx);
+                let from = self.shallow(p.a);
+                if !self.is_infer(from) {
+                    return self.fire_coerce(i);
+                }
+            }
             self.unify_now(p.a, p.b);
             return self.fire_coerce(i);
+        }
+        // An argument whose input is a variable no earlier argument and no expected output decides (`c = 0`): rustc
+        // checks it against that variable, which its tail or arms then decide (rule 1045). `gapply({ let t =
+        // Box::new(x); t }, |v| v)` waited for a type only it gives.
+        if p.c == cm::PLAIN && self.is_unresolved_var(to0) && self.expected_node(p.node) && self.is_call_arg(p.node) {
+            let n = p.node - self.bi[bi].base;
+            self.release_expected(bi, n);
         }
         // Both sides unknown, or only the target known: the source decides when it is known.
         if self.phase >= 1 {
@@ -490,7 +509,11 @@ impl Chk<'_> {
         let unsizes = (matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]))))
             && !self.points_to_unsized(from);
-        if self.phase == 0 && unsizes && (p.c == cm::TAIL || (p.c == cm::ARM && self.arm_of_ref_operand(p.node))) {
+        if self.phase == 0
+            && unsizes
+            && ((p.c == cm::TAIL && self.tail_of_expected_block(p.node))
+                || (p.c == cm::ARM && self.arm_of_ref_operand(p.node)))
+        {
             return Fire::Wait;
         }
         // An argument of a call in an expected position whose input is in the output (rule 782, `cm::ARG_EXPECTED`): it waits for
@@ -663,7 +686,11 @@ impl Chk<'_> {
         // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and
         // the object's trait decides it (`unsize_hint`) or the fallback does.
         let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
-        if self.heads_compatible(sa, sb) && !arr_slice && !lit_to_dyn {
+        // rustc's `coerce_borrowed_pointer` unifies the whole referent at each autoderef step, not its head: `&mut
+        // v` with `v: Box<Box<D>>` as `&mut Box<D>` derefs once (rule 1041). A head that matches but a referent that
+        // does not fit derefs when a later step fits.
+        let top = self.heads_compatible(sa, sb) && (self.fits(sa, sb, 0) || !self.deref_fits(bi, sa, sb));
+        if top && !arr_slice && !lit_to_dyn {
             if self.is_infer(sb) || self.is_infer(sa) {
                 // The target pointee (or, from phase 1 on, the source's) is decided here: the next sites of
                 // this round see it, as rustc checks arguments in order (the drain takes the last pair first:
@@ -698,8 +725,14 @@ impl Chk<'_> {
             let Some((n, ov)) = self.deref_step(bi, cur) else { break };
             let n = self.resolve(n);
             let sn = self.shallow(n);
+            // A step that reaches a type not known yet (`&mut g` with `g: ScopeGuard<?T, F>`, its `Target` `?T`): rustc
+            // has checked the statement that made the source first, so the coercion waits for it (rule 1049); unifying
+            // made `?T` the target's pointee (`[u8]` where `guard(dst.as_bytes_mut(), ..)` gives `&mut [u8]`).
+            if self.is_unresolved_var(sn) && (self.phase == 0 || self.pat_hold) {
+                return Fire::Wait;
+            }
             steps.push(Adj::Deref { overloaded: ov });
-            if self.heads_compatible(sn, sb) {
+            if self.heads_compatible(sn, sb) && (self.fits(sn, sb, 0) || !self.deref_fits(bi, sn, sb)) {
                 self.unify(n, b);
                 steps.push(Adj::Borrow { mutable: m });
                 for s in steps {
@@ -721,6 +754,24 @@ impl Chk<'_> {
         }
         self.unify(from, to);
         Fire::Done
+    }
+
+    /// Whether a deref step of `t` (one or more, as `coerce_ref_ref` takes them) fits the target pointee `to`, or
+    /// reaches an array of `to`'s slice.
+    fn deref_fits(&mut self, bi: usize, t: u32, to: u32) -> bool {
+        let mut cur = t;
+        for _ in 0..64 {
+            let Some((n, _)) = self.deref_step(bi, cur) else { return false };
+            let sn = self.shallow(n);
+            if self.heads_compatible(sn, to) && self.fits(sn, to, 0) {
+                return true;
+            }
+            if self.kind(sn) == tk::ARRAY && self.kind(to) == tk::SLICE {
+                return true;
+            }
+            cur = sn;
+        }
+        false
     }
 
     /// `fire_coerce` from a reference to a raw pointer.
@@ -963,12 +1014,6 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let res = self.solve_proj_resolved(bi, e[1], &ra);
-        if crate::dbg::on(crate::dbg::OBL) {
-            let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
-            let t: Vec<String> = ra.iter().map(|&a| pr.ty(a)).collect();
-            let got = res.map(|t| pr.ty(t));
-            eprintln!("proj {} {:?} phase {} -> {got:?}", self.f.paths[e[1] as usize], t, self.phase);
-        }
         match res {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a

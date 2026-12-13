@@ -18,8 +18,9 @@ mod input;
 mod invoke;
 mod output;
 mod services;
+mod turn;
 
-use std::collections::HashMap;
+use concorde_cpu::{FxMap, FxSet};
 
 pub(crate) use input::Piece;
 pub use input::literal_parts;
@@ -139,6 +140,25 @@ pub trait PmServices {
     /// `TokenStream::expand_expr`: `toks` (an expression) with its macro calls expanded, if that gives a literal
     /// (rustc: only literals succeed).
     fn expand_expr(&mut self, toks: &[PmTok]) -> Option<Vec<PmTok>>;
+    /// The requests that follow are those of the invocation at `node` (`PmHost::expand_many`).
+    fn set_node(&mut self, _node: u32) {}
+}
+
+/// Whether a request of the host (`PmServices`, by its tag on the pipe) changes the compiler's state: only
+/// `expand_expr` (it expands macros: hygiene contexts, symbols). The others read it, in any order.
+pub fn changes_state(request: u8) -> bool {
+    request == 5
+}
+
+/// One invocation, prepared: the macro (its number in the host), the expansion's spans (def site, call site, mixed
+/// site), an attribute macro's arguments, the input, and the node it was made for (`PmServices::set_node`).
+#[derive(Clone, Debug)]
+pub struct PmJob {
+    pub index: u32,
+    pub globals: [PmSpan; 3],
+    pub attr: Option<Vec<PmTok>>,
+    pub input: Vec<PmTok>,
+    pub node: u32,
 }
 
 /// The running host: expands one invocation of its macro `index` (`attr`: an attribute macro's arguments).
@@ -151,6 +171,19 @@ pub trait PmHost: Send {
         input: &[PmTok],
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String>;
+
+    /// The invocations `jobs` (independent of each other's outputs), their outputs in the same order. A host may run
+    /// them side by side; the requests that change the compiler's state (`changes_state`) are answered in invocation
+    /// order (those of job `j` once every job before it has its output), the others as they come, so the compiler's
+    /// state and the outputs do not depend on which ran first.
+    fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
+        jobs.iter()
+            .map(|j| {
+                cx.set_node(j.node);
+                self.expand(j.index, j.globals, j.attr.as_deref(), &j.input, cx)
+            })
+            .collect()
+    }
 }
 
 /// The program build's proc macros: the host, and the macros of each stub crate (by its index among the libraries).
@@ -170,13 +203,13 @@ impl std::fmt::Debug for PmSetup {
 pub struct ProcMacros {
     pub host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
     /// Expander crate id of a stub crate -> its macros.
-    pub crates: HashMap<u16, Vec<PmDecl>>,
+    pub crates: FxMap<u16, Vec<PmDecl>>,
     /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
-    pub attr_names: std::collections::HashSet<u32>,
-    pub derive_names: std::collections::HashSet<u32>,
+    pub attr_names: FxSet<u32>,
+    pub derive_names: FxSet<u32>,
     /// Statements and expressions in bodies an attribute macro stands on, found by the scan, not expanded yet: the
     /// body rounds expand them (`calls.rs`), before anything inside them.
-    pub(crate) body_targets: std::collections::HashSet<u32>,
+    pub(crate) body_targets: FxSet<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
     /// No invocation goes to the host (`Expander::pm_hold`): the rounds stop where only proc macros are left.
@@ -219,17 +252,21 @@ impl crate::driver::Expander {
     pub fn pm_setup(
         &mut self,
         host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
-        crates: HashMap<u16, Vec<PmDecl>>,
+        crates: FxMap<u16, Vec<PmDecl>>,
     ) {
-        let mut attr_names = std::collections::HashSet::new();
-        let mut derive_names = std::collections::HashSet::new();
-        for d in crates.values().flatten() {
-            let s = self.syms.intern(&mut self.src, d.name.as_bytes());
-            match d.kind {
-                ATTR => attr_names.insert(s),
-                DERIVE => derive_names.insert(s),
-                _ => true,
-            };
+        let mut attr_names = FxSet::default();
+        let mut derive_names = FxSet::default();
+        let mut ids: Vec<u16> = crates.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            for d in &crates[&id] {
+                let s = self.syms.intern(&mut self.src, d.name.as_bytes());
+                match d.kind {
+                    ATTR => attr_names.insert(s),
+                    DERIVE => derive_names.insert(s),
+                    _ => true,
+                };
+            }
         }
         self.pm = Some(Box::new(ProcMacros {
             host,

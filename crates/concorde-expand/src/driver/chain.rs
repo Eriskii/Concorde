@@ -27,78 +27,82 @@ pub(crate) struct TokCall {
 impl Expander {
     /// The calls of output tokens `lo..hi` that can be expanded without parsing them (see the module comment).
     pub(crate) fn item_calls(&self, lo: usize, hi: usize) -> Vec<TokCall> {
-        let t = &self.toks;
-        let v = t.view();
-        let punct = |j: usize, c: u8| t.kind[j] == kind::PUNCT && t.aux[j] == c as u32;
-        let mut calls = vec![];
-        let mut i = lo;
-        let (mut item_start, mut attr) = (true, false);
-        while i < hi {
-            let k = t.kind[i];
-            if kind::is_open(k) {
-                let c = group_end(&v, i, hi);
-                if c >= hi {
-                    return vec![];
-                }
-                // `#[..]` keeps the state; a brace group ends an item.
-                let is_attr = k == kind::OPEN_BRACKET && i > lo && punct(i - 1, b'#');
-                if !is_attr {
-                    item_start = k == kind::OPEN_BRACE;
-                    if item_start {
-                        attr = false;
-                    }
-                }
-                i = c + 1;
-                continue;
-            }
-            if k == kind::DOC {
-                i += 1;
-                continue;
-            }
-            if k == kind::IDENT && t.aux[i] != DOLLAR_CRATE && matches!(t.aux[i], MACRO_RULES | KW_MACRO) {
+        item_calls_in(&self.toks, lo, hi)
+    }
+}
+
+/// `Expander::item_calls` over tokens `lo..hi` of `t` (the expander's buffer, or a worker's scratch: `dfs.rs`).
+pub(crate) fn item_calls_in(t: &Toks, lo: usize, hi: usize) -> Vec<TokCall> {
+    let v = t.view();
+    let punct = |j: usize, c: u8| t.kind[j] == kind::PUNCT && t.aux[j] == c as u32;
+    let mut calls = vec![];
+    let mut i = lo;
+    let (mut item_start, mut attr) = (true, false);
+    while i < hi {
+        let k = t.kind[i];
+        if kind::is_open(k) {
+            let c = group_end(&v, i, hi);
+            if c >= hi {
                 return vec![];
             }
-            if punct(i, b'#') {
-                // An attribute (outer `#[..]` or inner `#![..]`).
-                attr |= item_start;
-                i += 1;
+            // `#[..]` keeps the state; a brace group ends an item.
+            let is_attr = k == kind::OPEN_BRACKET && i > lo && punct(i - 1, b'#');
+            if !is_attr {
+                item_start = k == kind::OPEN_BRACE;
+                if item_start {
+                    attr = false;
+                }
+            }
+            i = c + 1;
+            continue;
+        }
+        if k == kind::DOC {
+            i += 1;
+            continue;
+        }
+        if k == kind::IDENT && t.aux[i] != DOLLAR_CRATE && matches!(t.aux[i], MACRO_RULES | KW_MACRO) {
+            return vec![];
+        }
+        if punct(i, b'#') {
+            // An attribute (outer `#[..]` or inner `#![..]`).
+            attr |= item_start;
+            i += 1;
+            continue;
+        }
+        if item_start && k == kind::IDENT {
+            let (mut j, mut segs) = (i, vec![]);
+            loop {
+                if j < hi && t.kind[j] == kind::IDENT {
+                    segs.push((t.aux[j], j as u32));
+                    j += 1;
+                    if j + 1 < hi && punct(j, b':') && punct(j + 1, b':') {
+                        j += 2;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if !segs.is_empty() && j + 1 < hi && punct(j, b'!') && kind::is_open(t.kind[j + 1]) {
+                let close = group_end(&v, j + 1, hi);
+                if close >= hi {
+                    return vec![];
+                }
+                if !attr {
+                    calls.push(TokCall { segs, args: (j + 2, close), path_tok: i as u32 });
+                }
+                i = close + 1;
+                if i < hi && punct(i, b';') {
+                    i += 1;
+                }
+                attr = false;
                 continue;
             }
-            if item_start && k == kind::IDENT {
-                let (mut j, mut segs) = (i, vec![]);
-                loop {
-                    if j < hi && t.kind[j] == kind::IDENT {
-                        segs.push((t.aux[j], j as u32));
-                        j += 1;
-                        if j + 1 < hi && punct(j, b':') && punct(j + 1, b':') {
-                            j += 2;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if !segs.is_empty() && j + 1 < hi && punct(j, b'!') && kind::is_open(t.kind[j + 1]) {
-                    let close = group_end(&v, j + 1, hi);
-                    if close >= hi {
-                        return vec![];
-                    }
-                    if !attr {
-                        calls.push(TokCall { segs, args: (j + 2, close), path_tok: i as u32 });
-                    }
-                    i = close + 1;
-                    if i < hi && punct(i, b';') {
-                        i += 1;
-                    }
-                    attr = false;
-                    continue;
-                }
-            }
-            item_start = punct(i, b';');
-            if item_start {
-                attr = false;
-            }
-            i += 1;
         }
-        calls
+        item_start = punct(i, b';');
+        if item_start {
+            attr = false;
+        }
+        i += 1;
     }
+    calls
 }

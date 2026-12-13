@@ -324,46 +324,7 @@ pub struct Loaded {
     pub(crate) st: State,
 }
 
-/// The token and arena columns handed over by `Loaded::take_columns`: each `Some` is the column's memory as a `Vec`
-/// (with the whole reservation as capacity); each `None` stayed in the `Loaded` (copy it).
-#[derive(Default)]
-pub struct TakenColumns {
-    pub kind: Option<Vec<u8>>,
-    pub flags: Option<Vec<u8>>,
-    pub lo: Option<Vec<u32>>,
-    pub hi: Option<Vec<u32>>,
-    pub aux: Option<Vec<u32>>,
-    pub head: Option<Vec<u32>>,
-    pub parent: Option<Vec<u32>>,
-    pub size: Option<Vec<u32>>,
-    pub tok_lo: Option<Vec<u32>>,
-    pub tok_hi: Option<Vec<u32>>,
-    pub payload: Option<Vec<u32>>,
-}
-
 impl Loaded {
-    /// Hands the token and arena columns that the expander continues (`kind`, `flags`, `lo`, `hi`, `aux` and the six
-    /// arena columns) over as `Vec`s, without copying them, when the process allocator can take their mappings
-    /// (`Col::into_vec`). A column handed over is empty here afterwards: reading it through `Loaded` panics, and
-    /// loading lazy modules into it fails.
-    pub fn take_columns(&mut self) -> TakenColumns {
-        let (t, n) = (self.n_tokens, self.n_nodes);
-        let Some(c) = Arc::get_mut(&mut self.cols) else { return TakenColumns::default() };
-        TakenColumns {
-            kind: c.kind.into_vec(t),
-            flags: c.flags.into_vec(t),
-            lo: c.lo.into_vec(t),
-            hi: c.hi.into_vec(t),
-            aux: c.aux.into_vec(t),
-            head: c.head.into_vec(n),
-            parent: c.parent.into_vec(n),
-            size: c.size.into_vec(n),
-            tok_lo: c.tok_lo.into_vec(n),
-            tok_hi: c.tok_hi.into_vec(n),
-            payload: c.payload.into_vec(n),
-        }
-    }
-
     pub fn kind(&self) -> &[u8] {
         self.cols.kind.head(self.n_tokens)
     }
@@ -416,35 +377,8 @@ impl Loaded {
         self.syms.sym_hi.head(self.syms.count())
     }
     /// The bytes of all loaded source files.
-    /// The source bytes; not after `take_src`.
     pub fn src(&self) -> &[u8] {
-        assert!(self.src.len() >= self.src_len, "the source buffer was taken (Loaded::take_src)");
         &self.src.bytes()[..self.src_len]
-    }
-
-    /// The source bytes as a `Vec` whose capacity is the whole mapping, handed to the process allocator
-    /// (`concorde_cpu::big::adopt`, as `take_columns` does with the columns), so the next stage owns them without a
-    /// copy. Afterwards `src` panics. `None`, and nothing changes, when the region is shared or the allocator cannot
-    /// take the mapping.
-    pub fn take_src(&mut self) -> Option<Vec<u8>> {
-        let empty = concorde_lex::cpu::SrcRegion::alloc(0).ok()?;
-        let region = match std::mem::replace(&mut self.src, empty).into_region() {
-            Ok(r) => r,
-            Err(shared) => {
-                self.src = shared;
-                return None;
-            }
-        };
-        let (p, map_len) = region.into_raw_parts();
-        if !concorde_cpu::big::adopt(p.as_ptr(), map_len) {
-            // Not taken: a copy, and the mapping goes.
-            // SAFETY: the mapping holds `map_len >= src_len` bytes written by the loader; it is ours to unmap.
-            let v = unsafe { std::slice::from_raw_parts(p.as_ptr(), self.src_len) }.to_vec();
-            unsafe { libc::munmap(p.as_ptr().cast(), map_len) };
-            return Some(v);
-        }
-        // SAFETY: the allocator owns the mapping now; its first `src_len` bytes are the source.
-        Some(unsafe { Vec::from_raw_parts(p.as_ptr(), self.src_len, map_len) })
     }
     pub fn n_files(&self) -> usize {
         self.files.len()

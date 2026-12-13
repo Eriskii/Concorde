@@ -67,7 +67,7 @@ inline Tok from_scan(thread const Src& s, uint cls, uint ckind, uint flags, Scan
 
 inline Tok lex_ws(thread const Src& s, uint p) {
     uint i = p;
-    while (i < s.fe) {
+    while (i < s.ce) {
         uint c = uint(s.b[i]);
         if (ws_ascii(c)) {
             i++;
@@ -92,7 +92,7 @@ inline Tok lex_line_comment(thread const Src& s, uint p) {
     uint c2 = rd(s, p + 2u);
     bool doc = c2 == '!' || (c2 == '/' && rd(s, p + 3u) != '/');
     uint i = p + 2u;
-    i = find2(s, i, s.fe, '\n', '\n');
+    i = find2(s, i, s.ce, '\n', '\n');
     if (!doc) return mk(K_SKIP, i, 0u, 0u);
     return mk(TK_DOC_COMMENT, i, c2 == '!' ? TF_DOC_INNER : 0u, 0u);
 }
@@ -116,7 +116,7 @@ inline Tok lex_block_comment(thread const Src& s, uint p) {
 inline Tok lex_raw_string(thread const Src& s, uint i0, uint kind) {
     uint i = i0;
     uint n = 0u;
-    while (rd(s, i) == '#') {
+    while (i < s.ce && s.b[i] == '#') {
         n++;
         i++;
     }
@@ -126,8 +126,8 @@ inline Tok lex_raw_string(thread const Src& s, uint i0, uint kind) {
 
 inline bool eat_dec(thread const Src& s, thread uint& i) {
     bool any = false;
-    while (true) {
-        uint c = rd(s, i);
+    while (i < s.ce) {
+        uint c = uint(s.b[i]);
         if (c == '_') {
             i++;
         } else if (is_digit(c)) {
@@ -137,12 +137,13 @@ inline bool eat_dec(thread const Src& s, thread uint& i) {
             return any;
         }
     }
+    return any;
 }
 
 inline bool eat_hex(thread const Src& s, thread uint& i) {
     bool any = false;
-    while (true) {
-        uint c = rd(s, i);
+    while (i < s.ce) {
+        uint c = uint(s.b[i]);
         if (c == '_') {
             i++;
         } else if (is_digit(c) || ((c | 32u) - 97u) < 6u) {
@@ -152,6 +153,7 @@ inline bool eat_hex(thread const Src& s, thread uint& i) {
             return any;
         }
     }
+    return any;
 }
 
 inline bool eat_exponent(thread const Src& s, thread uint& i) {

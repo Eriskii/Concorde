@@ -44,6 +44,9 @@ mod tag {
     pub const HASHED: u32 = 7;
     /// A list of plain words (a binder signature, `concorde_ty::binder`).
     pub const WORDS: u32 = 8;
+    /// A type the form spelled out before, by its number among the types spelled out so far (in the order they were
+    /// finished: a type's parts before it).
+    pub const AGAIN: u32 = 9;
 }
 
 /// The size of the shared prefix of the shards' interners.
@@ -101,6 +104,10 @@ struct W<'a, 'm, O: Olds> {
     tcx: &'a Tcx,
     o: &'a O,
     out: Vec<u32>,
+    /// The types spelled out so far, numbered in the order they were finished (`tag::AGAIN`): a type met again is
+    /// written as its number, so a key whose types repeat a part (rayon's nested closures) stays short. Not for
+    /// `type_hash`, whose nested types go in by hash.
+    again: FxMap<u32, u32>,
     /// `type_hash`: the hashes of the types seen so far. Every type below the one being written (the first `ty` call,
     /// while `top` is set) goes in by its hash.
     hashes: Option<&'m mut FxMap<u32, u128>>,
@@ -135,6 +142,22 @@ impl<O: Olds> W<'_, '_, O> {
             }
             return Some(());
         }
+        if self.hashes.is_none()
+            && let Some(&n) = self.again.get(&t)
+        {
+            self.push(tag::AGAIN)?;
+            return self.push(n);
+        }
+        self.ty_parts(t, d)?;
+        if self.hashes.is_none() {
+            let n = self.again.len() as u32;
+            self.again.insert(t, n);
+        }
+        Some(())
+    }
+
+    /// Type `t` spelled out: its kind and payload.
+    fn ty_parts(&mut self, t: u32, d: u32) -> Option<()> {
         let [k, a, b, _] = self.tcx.ent(t);
         self.push(tag::TY)?;
         self.push(k)?;
@@ -320,7 +343,14 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
 /// `canon_key` with the old ids and the defs named by `o` (`prior.rs`: a key of one world in the terms of another's
 /// forms).
 pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec<u32>> {
-    let mut w = W { tcx, o, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
+    let mut w = W {
+        tcx,
+        o,
+        out: Vec::with_capacity(4 + key.args.len() * 2),
+        again: FxMap::default(),
+        hashes: None,
+        top: false,
+    };
     // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
     w.push(key.kind as u32 | (key.inh as u32) << 8)?;
     match key.kind {
@@ -361,7 +391,7 @@ fn hash_at(tcx: &Tcx, t: u32, d: u32, hs: &mut FxMap<u32, u128>) -> Option<u128>
         return Some(h);
     }
     let none = Prefix { types: 0, pool: 0 };
-    let mut w = W { tcx, o: &none, out: vec![], hashes: Some(&mut *hs), top: true };
+    let mut w = W { tcx, o: &none, out: vec![], again: FxMap::default(), hashes: Some(&mut *hs), top: true };
     w.ty(t, d)?;
     let h = words_hash(&w.out);
     hs.insert(t, h);
@@ -429,6 +459,36 @@ mod tests {
         assert!(decanon(&mut y, &[kind::ITEM as u32, 12, 1]).is_none(), "a truncated form");
     }
 
+    /// A type a key repeats is spelled out once and named again after (`tag::AGAIN`); the form is the same in a shard
+    /// that interned the types in another order, and reads back there.
+    #[test]
+    fn repeated_types_are_named_again() {
+        let b = base();
+        let p = Prefix::of(&b);
+        let build = |t: &mut Tcx, flip: bool| {
+            if flip {
+                let _ = t.mk(tk::PTR_MUT, 2, 0);
+            }
+            let r = t.mk(tk::REF, 2, 0);
+            let adt = t.adt(700, &[r, 1]);
+            let inner = t.tuple(&[adt, adt, r]);
+            let outer = t.adt(701, &[inner, adt]);
+            Key::item(12, vec![outer, inner, adt])
+        };
+        let (mut x, mut y) = (b.clone(), b.clone());
+        let (kx, ky) = (build(&mut x, false), build(&mut y, true));
+        assert_ne!(kx, ky, "other ids");
+        let (fx, fy) = (canon_key(&x, p, &kx).unwrap(), canon_key(&y, p, &ky).unwrap());
+        assert_eq!(fx, fy);
+        assert_eq!(fx.iter().filter(|&&w| w == tag::AGAIN).count(), 5, "{fx:?}");
+        let mut z = b.clone();
+        let _ = z.intern_list(&[7, 7]);
+        let back = decanon(&mut z, &fx).expect("read back");
+        assert_eq!(canon_key(&z, p, &back), Some(fx));
+        let again = canon_key(&x, p, &kx).unwrap();
+        assert_eq!(decanon(&mut x, &again), Some(kx));
+    }
+
     /// Fn pointers that differ only in their binder signatures (`for<'a> fn(&'a u8)`, `fn(&'static u8)`) are distinct
     /// instances and `TypeId`s, and their forms read back into another shard.
     #[test]
@@ -475,7 +535,7 @@ mod tests {
         let ha: Vec<u128> = a.iter().map(|&t| type_hash(&x, t)).collect();
         let hb: Vec<u128> = b.iter().map(|&t| type_hash(&y, t)).collect();
         assert_eq!(ha, hb);
-        let distinct: std::collections::HashSet<u128> = ha.iter().copied().collect();
+        let distinct: concorde_cpu::FxSet<u128> = ha.iter().copied().collect();
         assert_eq!(distinct.len(), ha.len(), "distinct types, distinct hashes");
     }
 }

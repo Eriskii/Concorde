@@ -280,7 +280,7 @@ impl Parser {
             }
             if let Some(e) = err {
                 // A GPU error after running out of fuel (a kernel that ran on what a unit left unwritten) is the fuel.
-                if Self::check_fuel(&att.pass, None).is_err() {
+                if Self::check_fuel(&att.pass).is_err() {
                     return self.deep_on_cpu(ctx, tokens, entries, &e);
                 }
                 return Err(e);
@@ -306,10 +306,6 @@ impl Parser {
         entries: &GpuBuffer<u32>,
         why: &str,
     ) -> Result<(ParseResult, usize), String> {
-        if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
-            eprintln!("[syntax fuel] deep batch of {} tokens on the CPU twin: {why}", tokens.n);
-        }
-        let t = std::time::Instant::now();
         let n = tokens.n;
         let starts = &tokens.file_start.as_slice()[..tokens.n_files];
         let inp = crate::frags::FragInput {
@@ -333,9 +329,6 @@ impl Parser {
         }
         let ast = crate::parse::Ast::upload(ctx, &out.ast)?;
         let stats = crate::parse::ParseStats { on_cpu: true, ..Default::default() };
-        if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
-            eprintln!("[syntax fuel] the CPU twin parsed it in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-        }
         Ok((ParseResult { ast, errors: out.errors, stats, state: None }, passes))
     }
 
@@ -450,7 +443,7 @@ impl Parser {
         let Attempt { mut pass, pool, lay, mut lim } = att;
         let (passes, mut lb) = (lay.passes, lay.lb);
         // Running out of fuel first: then the capacities below are not what the input needs.
-        Self::check_fuel(&pass, Some(gpu_ms))?;
+        Self::check_fuel(&pass)?;
         let ctl = pass.ctl.as_slice();
         let (rank_over, probe) = (ctl[2], ctl[3]);
         if rank_over != 0 {

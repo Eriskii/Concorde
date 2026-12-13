@@ -11,10 +11,10 @@ pub mod stdgraph;
 
 use crate::input::{ArenaView, CrateInfo, ModFile, ResolveInput, WellKnown};
 use cfg::{CfgSet, eval_cfg_attr};
+use concorde_cpu::FxMap;
 use concorde_gpu::GpuBuffer;
 use concorde_syntax::ast;
 pub use parsed::{Parsed, Stack};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// One crate to load.
@@ -287,7 +287,7 @@ impl Corpus {
     }
 
     /// Symbol ids by text of the final lex.
-    pub fn symbols(&self) -> HashMap<Vec<u8>, u32> {
+    pub fn symbols(&self) -> FxMap<Vec<u8>, u32> {
         self.parsed.symbol_map()
     }
 }

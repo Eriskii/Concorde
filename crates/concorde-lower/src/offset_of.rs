@@ -133,7 +133,7 @@ impl Fx<'_, '_, '_> {
                     let vs = self.cx.f.variants.get(&def).cloned().unwrap_or_default();
                     let vi = vs
                         .iter()
-                        .position(|&v| self.cx.name_of(v) == *name)
+                        .position(|&v| self.cx.name_str(v) == *name)
                         .ok_or_else(|| format!("offset_of: no variant {name}"))?;
                     let field = it.next().ok_or("offset_of: a variant without a field")?;
                     let (fi, ft) = self.offset_of_field(t, vi, field)?;
@@ -347,7 +347,7 @@ impl Fx<'_, '_, '_> {
         let module = self.cx.f.module_of.get(body_def as usize).copied();
         let mut cands: Vec<u32> = (0..w.defs.len() as u32)
             .filter(|&d| kinds.contains(&w.kind(d)))
-            .filter(|&d| self.cx.name_of(d) == last)
+            .filter(|&d| self.cx.name_str(d) == last)
             .collect();
         if names.len() > 1 {
             // The written path starts the def's (`libc::sockaddr_un`; std's re-export core's and alloc's items) or
@@ -425,7 +425,7 @@ impl Fx<'_, '_, '_> {
             Ok(i) if i < fields.len() => i,
             _ => fields
                 .iter()
-                .position(|&f| self.cx.name_of(f) == name)
+                .position(|&f| self.cx.name_str(f) == name)
                 .ok_or_else(|| format!("offset_of: no field {name}"))?,
         };
         let tys = self.field_tys(t, vi)?;

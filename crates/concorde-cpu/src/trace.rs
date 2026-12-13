@@ -1,6 +1,5 @@
 //! A whole-process timeline (`CONCORDE_TRACE=<file>`): spans of work per thread, GPU command buffers, and samples of
-//! the process's CPU time, all on one clock that starts at `exec`, written as text when the process ends
-//! (`docs/SPEED.md` reads it).
+//! the process's CPU time, all on one clock that starts at `exec`, written as text when the process ends.
 //!
 //! - Spans: [`span`] returns a guard that records `(thread, name, start, end)` when dropped. Off (no env variable),
 //!   a span is one relaxed load.
@@ -9,23 +8,12 @@
 //! - CPU: [`start_sampler`] reads `getrusage` (user + system time of all threads, idle spinning included) every
 //!   500 us on a thread of its own.
 //!
-//! Format, one event per line, tab-separated: `span <tid> <thread> <name> <start_us> <end_us> <user_us> <sys_us>`
-//! (the thread's CPU time inside the span),
-//! `gpu - - <name> <start_us> <end_us>` (named after the span that committed it), `commit - - <name> <commit_us>
-//! <gpu_start_us>` (time queued), `cb - - <kernels> <commit_us> <gpu_end_us> <scheduled_us> <gpu_start_us>` (the same
-//! command buffer with the kernels encoded in it and when Metal scheduled it), `mark <tid> <thread> <name> <t_us> <t_us>`, `cpu - - - <t_us> <cpu_us>`
-//! (cumulative CPU time of the process, user + system), `sys - - - <t_us> <sys_us>` (system time alone),
-//! `flt - - - <t_us> <page reclaims>`, `idle <tid> <thread> <pool> <start_us> <end_us> <user_us> <sys_us>` (an idle
-//! pool worker: spinning, yielding, parked; [`Idle`]) and `meta - - barrier-wait-cpu 0 0 <user_us> <sys_us>` (threads
-//! waiting at barriers inside jobs, summed), `meta - - sampler-cpu 0 0 <user_us> <sys_us>` (the sampler's own).
-//!
-//! With `CONCORDE_MEM=1` as well (`crate::mem`): spans carry three more fields, the thread's allocation calls, bytes
-//! allocated and bytes moved by `realloc` inside the span; the sampler adds `fp - - - <t_us> <footprint bytes>`,
-//! `live - - - <t_us> <bytes allocated and not freed>` and `vm - - <tag> <t_us> <resident bytes>` per VM tag (at the
-//! end of the process; with `CONCORDE_MEM=vm` also every 16 ms: the walk over every VM region takes the VM map's
-//! locks, and one run that walked every 4 ms coincided with a GPU watchdog trip) (plus 1000 for memory shared with other tasks, such as the GPU driver's); large allocations are written as
-//! `big <tid> <thread> <span> <t_us> <bytes> <kind> <old bytes> <return addresses, hex, comma-separated>`; and
-//! `meta - - <key> 0 0 <value>` gives the executable and its slide (to symbolize the addresses).
+//! Format, one event per line, tab-separated: `span <tid> <thread> <name> <start_us> <end_us> <user_us> <sys_us>`,
+//! `gpu - - <name> <start_us> <end_us>`, `commit - - <name> <commit_us> <gpu_start_us>`,
+//! `cb - - <kernels> <commit_us> <gpu_end_us> <scheduled_us> <gpu_start_us>`,
+//! `mark <tid> <thread> <name> <t_us> <t_us>`, `cpu - - - <t_us> <cpu_us>`, `sys - - - <t_us> <sys_us>`,
+//! `flt - - - <t_us> <page reclaims>`, `idle <tid> <thread> <pool> <start_us> <end_us> <user_us> <sys_us>`,
+//! `meta - - barrier-wait-cpu 0 0 <user_us> <sys_us>`, and `meta - - sampler-cpu 0 0 <user_us> <sys_us>`.
 
 use std::cell::Cell;
 use std::io::Write;
@@ -64,8 +52,6 @@ struct Event {
     end: u64,
     /// Spans: the thread's user and system time during the span (microseconds).
     cpu: (u64, u64),
-    /// Spans, with `CONCORDE_MEM`: the thread's allocation calls, bytes and bytes moved by realloc during the span.
-    alloc: (u64, u64, u64),
 }
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -143,17 +129,12 @@ fn tid() -> u32 {
     })
 }
 
-/// The calling thread's id in the trace if it has one already (0 otherwise); safe inside the allocator.
-pub(crate) fn thread_id_quiet() -> u32 {
-    TID.try_with(Cell::get).unwrap_or(0)
-}
-
 fn push(kind: &'static str, tid: u32, name: String, start: u64, end: u64) {
-    push_cpu(kind, tid, name, start, end, (0, 0), (0, 0, 0));
+    push_cpu(kind, tid, name, start, end, (0, 0));
 }
 
-fn push_cpu(kind: &'static str, tid: u32, name: String, start: u64, end: u64, cpu: (u64, u64), alloc: (u64, u64, u64)) {
-    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Event { kind, tid, name, start, end, cpu, alloc });
+fn push_cpu(kind: &'static str, tid: u32, name: String, start: u64, end: u64, cpu: (u64, u64)) {
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Event { kind, tid, name, start, end, cpu });
 }
 
 /// The calling thread's user and system time so far, in microseconds.
@@ -189,7 +170,6 @@ pub struct Span {
     name: Option<String>,
     start: u64,
     cpu: (u64, u64),
-    alloc: (u64, u64, u64),
 }
 
 impl Drop for Span {
@@ -198,23 +178,21 @@ impl Drop for Span {
             OPEN.with(|o| o.borrow_mut().pop());
             let (u, s) = thread_times();
             let cpu = (u.saturating_sub(self.cpu.0), s.saturating_sub(self.cpu.1));
-            let (c, b, m) = crate::mem::thread_counts();
-            let alloc = (c - self.alloc.0, b - self.alloc.1, m - self.alloc.2);
-            push_cpu("span", tid(), name, self.start, now(), cpu, alloc);
+            push_cpu("span", tid(), name, self.start, now(), cpu);
         }
     }
 }
 
 fn open(name: String) -> Span {
     OPEN.with(|o| o.borrow_mut().push(name.clone()));
-    Span { name: Some(name), start: now(), cpu: thread_times(), alloc: crate::mem::thread_counts() }
+    Span { name: Some(name), start: now(), cpu: thread_times() }
 }
 
 /// Starts a span named `name` on the calling thread.
 #[inline]
 pub fn span(name: &str) -> Span {
     if !enabled() {
-        return Span { name: None, start: 0, cpu: (0, 0), alloc: (0, 0, 0) };
+        return Span { name: None, start: 0, cpu: (0, 0) };
     }
     open(name.to_string())
 }
@@ -223,7 +201,7 @@ pub fn span(name: &str) -> Span {
 #[inline]
 pub fn span_with(name: impl FnOnce() -> String) -> Span {
     if !enabled() {
-        return Span { name: None, start: 0, cpu: (0, 0), alloc: (0, 0, 0) };
+        return Span { name: None, start: 0, cpu: (0, 0) };
     }
     open(name())
 }
@@ -285,7 +263,7 @@ impl Drop for Idle {
             WAIT_CPU[0].fetch_add(cpu.0, Ordering::Relaxed);
             WAIT_CPU[1].fetch_add(cpu.1, Ordering::Relaxed);
         } else {
-            push_cpu("idle", tid(), pool.to_string(), self.start, now(), cpu, (0, 0, 0));
+            push_cpu("idle", tid(), pool.to_string(), self.start, now(), cpu);
         }
     }
 }
@@ -322,7 +300,7 @@ pub fn command_buffer(kernels: &str, committed: u64, scheduled: u64, start_s: f6
     let epoch = EPOCH.load(Ordering::Relaxed);
     let at = |s: f64| ((s * 1e9) as u64).saturating_sub(epoch);
     let fields = (scheduled / 1000, at(start_s) / 1000);
-    push_cpu("cb", 0, kernels.to_string(), committed, at(end_s), fields, (0, 0, 0));
+    push_cpu("cb", 0, kernels.to_string(), committed, at(end_s), fields);
 }
 
 /// Samples the process's CPU time every 500 us on a thread of its own, until [`finish`].
@@ -332,15 +310,8 @@ pub fn start_sampler() {
     }
     let _ = std::thread::Builder::new().name("trace-sampler".into()).spawn(|| {
         let me = tid();
-        let mem = crate::mem::enabled();
-        let walk = mem && std::env::var_os("CONCORDE_MEM").is_some_and(|v| v == "vm");
-        let mut n = 0u32;
         while SAMPLING.load(Ordering::Acquire) {
             sample(me);
-            if mem {
-                sample_mem(me, walk && n.is_multiple_of(32));
-                n += 1;
-            }
             let (u, s) = thread_times();
             SAMPLER_CPU[0].store(u, Ordering::Relaxed);
             SAMPLER_CPU[1].store(s, Ordering::Relaxed);
@@ -368,18 +339,6 @@ fn sample(me: u32) {
     push("flt", me, String::new(), t, flt * 1000);
 }
 
-/// With `CONCORDE_MEM`: the footprint, and every `vm`-th call the resident memory by VM tag.
-fn sample_mem(me: u32, vm: bool) {
-    let t = now();
-    push("fp", me, String::new(), t, crate::mem::footprint().0);
-    push("live", me, String::new(), t, crate::mem::live().max(0) as u64);
-    if vm {
-        for (tag, bytes) in crate::mem::vm_resident() {
-            push("vm", me, tag.to_string(), t, bytes);
-        }
-    }
-}
-
 /// Writes the trace to the file `CONCORDE_TRACE` names. Call once, at the end of the process.
 pub fn finish() {
     if !enabled() {
@@ -387,29 +346,20 @@ pub fn finish() {
     }
     SAMPLING.store(false, Ordering::Release);
     sample(0);
-    if crate::mem::enabled() {
-        sample_mem(0, true);
-    }
     let Some(path) = std::env::var_os("CONCORDE_TRACE") else { return };
     let threads = std::mem::take(&mut *THREADS.lock().unwrap_or_else(|e| e.into_inner()));
     let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let name_of = |id: u32| threads.iter().find(|t| t.0 == id).map_or("-", |t| t.1.as_str());
     let mut out = Vec::with_capacity(events.len() * 48);
     for e in &events {
-        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit" | "cb" | "fp" | "live" | "vm")
-        {
+        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit" | "cb") {
             ("-".to_string(), "-")
         } else {
             (e.tid.to_string(), name_of(e.tid))
         };
         let name = if e.name.is_empty() { "-" } else { e.name.as_str() };
-        // `fp` and `vm` carry bytes, not nanoseconds.
-        let end = if matches!(e.kind, "fp" | "live" | "vm") { e.end } else { e.end / 1000 };
-        let _ = write!(out, "{}\t{tid}\t{thread}\t{name}\t{}\t{end}", e.kind, e.start / 1000);
+        let _ = write!(out, "{}\t{tid}\t{thread}\t{name}\t{}\t{}", e.kind, e.start / 1000, e.end / 1000);
         let _ = match e.kind {
-            "span" if crate::mem::enabled() => {
-                writeln!(out, "\t{}\t{}\t{}\t{}\t{}", e.cpu.0, e.cpu.1, e.alloc.0, e.alloc.1, e.alloc.2)
-            }
             "span" | "idle" | "cb" => writeln!(out, "\t{}\t{}", e.cpu.0, e.cpu.1),
             _ => writeln!(out),
         };
@@ -418,43 +368,7 @@ pub fn finish() {
     let _ = writeln!(out, "meta\t-\t-\tbarrier-wait-cpu\t0\t0\t{wu} {ws}");
     let (su, ss) = (SAMPLER_CPU[0].load(Ordering::Relaxed), SAMPLER_CPU[1].load(Ordering::Relaxed));
     let _ = writeln!(out, "meta\t-\t-\tsampler-cpu\t0\t0\t{su} {ss}");
-    if crate::mem::enabled() {
-        write_mem(&mut out, &name_of);
-    }
     if let Err(e) = std::fs::write(&path, out) {
         eprintln!("concorde: trace: {}: {e}", path.to_string_lossy());
-    }
-}
-
-/// The large allocations and what symbolizing their addresses needs (`CONCORDE_MEM`).
-fn write_mem<'a>(out: &mut Vec<u8>, name_of: &dyn Fn(u32) -> &'a str) {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    #[allow(deprecated)] // as `thread_times`: not worth the `mach2` dependency.
-    let slide = unsafe { libc::_dyld_get_image_vmaddr_slide(0) };
-    let _ = writeln!(out, "meta\t-\t-\texe\t0\t0\t{exe}");
-    let _ = writeln!(out, "meta\t-\t-\tslide\t0\t0\t{slide:x}");
-    let _ = writeln!(out, "meta\t-\t-\tvm-regions\t0\t0\t{}", crate::mem::vm_regions());
-    for (name, v) in crate::big::STAT_NAMES.iter().zip(&crate::big::STATS) {
-        let _ = writeln!(out, "meta\t-\t-\tbig-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
-    }
-    for (name, v) in crate::small::STAT_NAMES.iter().zip(&crate::small::STATS) {
-        let _ = writeln!(out, "meta\t-\t-\tsmall-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
-    }
-    for b in crate::mem::take_bigs() {
-        let span = if b.span.is_empty() { "-" } else { b.span.as_str() };
-        let _ = write!(
-            out,
-            "big\t{}\t{}\t{span}\t{}\t{}\t{}\t{}\t",
-            b.tid,
-            name_of(b.tid),
-            b.t_ns / 1000,
-            b.bytes,
-            b.kind.name(),
-            b.old
-        );
-        for (i, f) in b.frames.iter().take_while(|&&f| f != 0).enumerate() {
-            let _ = write!(out, "{}{f:x}", if i > 0 { "," } else { "" });
-        }
-        let _ = writeln!(out, "\t{:x}\t{:x}", b.addr, b.old_addr);
     }
 }

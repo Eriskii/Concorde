@@ -107,7 +107,19 @@ impl Chk<'_> {
             // An `async` closure returns its body's coroutine.
             self.unify(ret, bt);
         } else if annotated {
-            self.coerce_site(bi, self.g(bi, body), bt, ret);
+            // A plain block body has the return type, its tail coerces to it (rule 1043, as a fn body's): rustc checks
+            // a closure's body against its declared return type, so a `match` tail's arms unsize to `Box<dyn Tr>` one
+            // by one (`|| -> Box<dyn Tr> { match k { 0 => Box::new(a), _ => gbox(b) } }`).
+            let gb = self.g(bi, body);
+            if marker.is_none()
+                && b.kind[body as usize] == k::E_BLOCK
+                && b.fl(body) & (k::F_TRY | k::F_CONST) == 0
+                && Self::coro_block_flavor(b, body).is_none()
+            {
+                self.unify(bt, ret);
+                self.tail_coerce[gb as usize] = true;
+            }
+            self.coerce_site(bi, gb, bt, ret);
         } else {
             // The body coerces to the return type the pending `Fn*` bound gives (rustc deduces the expected
             // signature first: `|buf| slot.insert(..)` against `-> &mut dyn Write` unsizes); in the first phase the

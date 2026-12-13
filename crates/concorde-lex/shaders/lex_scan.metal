@@ -79,7 +79,7 @@ __attribute__((noinline)) Scan scan_raw(thread const Src& s, uint i, uint n) {
         if (i >= s.ce) return scan_stop(s, i, n);
         i++;
         uint h = 0u;
-        while (h < n && rd(s, i) == '#') {
+        while (h < n && i < s.ce && s.b[i] == '#') {
             h++;
             i++;
         }

@@ -64,7 +64,7 @@ fn lower_from(
             Some(r) => r.into_alloc(ctx),
             None => TyAlloc::Fresh(ctx),
         };
-        let l = run_in(ctx, input, lim, caps, &mut al).and_then(|l| verdict(&l, lim).map(|fits| (l, fits)));
+        let l = run_in(ctx, input, lim, caps, &mut al).and_then(|l| verdict(&l).map(|fits| (l, fits)));
         match l {
             Ok((mut l, fits)) => {
                 l.stats.retries = retry;
@@ -85,9 +85,6 @@ fn lower_from(
 /// `e`.
 fn widen(lim: Limits, e: String) -> Result<Limits, String> {
     if e.starts_with(fuel::FUEL_ERR) && !lim.wide {
-        if buffers_on() {
-            eprintln!("{e}; again with the wide caps");
-        }
         return Ok(lim.widened());
     }
     Err(e)
@@ -96,7 +93,7 @@ fn widen(lim: Limits, e: String) -> Result<Limits, String> {
 /// Whether a finished run fits its tables (`false`: run again with larger ones); an error if a loop or a command
 /// buffer ran out of fuel (not an overflow: no retry, the stage fails; a retry's bigger tables change only thread
 /// counts, which the per-buffer bounds do not depend on).
-fn verdict(l: &Lowered, lim: Limits) -> Result<bool, String> {
+fn verdict(l: &Lowered) -> Result<bool, String> {
     crate::fuel::check(l.interner.fuel.as_slice())?;
     let st = l.status.as_slice()[0] | l.interner.status();
     // Larger tables do not widen a predicate row: fail, never cut the list.
@@ -105,18 +102,6 @@ fn verdict(l: &Lowered, lim: Limits) -> Result<bool, String> {
             "header lowering: a projection bound's trait ref has more than {} arguments (wider than a predicate row)",
             crate::LK - 1
         ));
-    }
-    if st != 0 && buffers_on() {
-        eprintln!(
-            "overflow: status {:?} interner {} lim {:?} counts w {} p {} o {} k {}",
-            &l.status.as_slice()[..2],
-            l.interner.status(),
-            lim,
-            l.cw.as_slice()[0],
-            l.cp.as_slice()[0],
-            l.co.as_slice()[0],
-            l.ck.as_slice()[0]
-        );
     }
     Ok(st == 0)
 }
@@ -145,7 +130,7 @@ impl LowerBegun {
     /// `input`, which must read the same buffers as the one `lower_headers_begin` was given.
     pub fn finish(self, ctx: &MetalContext, input: &TyInput) -> Result<Lowered, String> {
         let LowerBegun { l, run, lim, caps } = self;
-        match finish_run(ctx, input, l, run).and_then(|l| verdict(&l, lim).map(|fits| (l, fits))) {
+        match finish_run(ctx, input, l, run).and_then(|l| verdict(&l).map(|fits| (l, fits))) {
             Ok((l, true)) => Ok(l),
             Ok((_, false)) => lower_from(ctx, input, None, lim.doubled(), caps.doubled(), 1),
             Err(e) => lower_from(ctx, input, None, widen(lim, e)?, caps, 0),
@@ -670,21 +655,9 @@ fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run)
     }
     let (gpu_ms, bound_ms) = (std::mem::take(&mut run.sub.gpu_ms), std::mem::take(&mut run.sub.bound_ms));
     let Run { alloc_ms, encode_ms, batches, rounds_encode_ms, .. } = run;
-    if buffers_on() {
-        eprintln!("command buffers: gpu {gpu_ms:.2?} ms, worst cases {bound_ms:.1?} ms");
-        for (k, taken, pool, stopped) in fuel::pools(l.interner.fuel.as_slice()) {
-            eprintln!("  buffer {k}: {taken} of its pool of {pool} steps{}", if stopped { " (stopped)" } else { "" });
-        }
-    }
     let st = &mut l.stats;
     (st.alloc_ms, st.encode_ms, st.rounds, st.rounds_encode_ms) =
         (alloc_ms, encode_ms, ROUNDS * batches, rounds_encode_ms);
     (st.gpu_ms, st.wall_ms, st.bound_ms) = (gpu_ms, wall_ms, bound_ms);
     Ok(l)
-}
-
-/// `CONCORDE_TY_BUFFERS=1`: print each run's command buffers, their worst cases and pools, and why a run is repeated
-/// (an overflow, or the wide caps after running out of fuel).
-fn buffers_on() -> bool {
-    std::env::var_os("CONCORDE_TY_BUFFERS").is_some()
 }

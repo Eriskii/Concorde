@@ -15,7 +15,6 @@
 //! Metal kernel `g2p_probe` mirrors it), `reference` (today's structures: the facts' hash maps, `Tcx::mk`,
 //! `canonicalize`, `unify_args`) and the GPU (`probe_metal`).
 
-use super::file::Sections;
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
@@ -106,40 +105,6 @@ pub struct ProbeData {
 }
 
 impl ProbeData {
-    pub fn load(s: &Sections) -> Result<ProbeData, String> {
-        let g = |n: &str| s.get(n).map(|v| v.to_vec());
-        Ok(ProbeData {
-            ents: super::dump::get_ents(s, "ents")?,
-            pool: g("pool")?,
-            recv: g("pb_recv")?,
-            name: g("pb_name")?,
-            env: g("pb_env")?,
-            pick: g("pb_pick")?,
-            flags: g("pb_flags")?,
-            scope_off: g("pb_scope_off")?,
-            scope: g("scope")?,
-            chain_off: g("pb_chain_off")?,
-            chain: g("chain")?,
-            dr_env: g("dr_env")?,
-            dr_ty: g("dr_ty")?,
-            dr_val: g("dr_val")?,
-            sl_key: g("sl_key")?,
-            sl_val: g("sl_val")?,
-            ih_simp: g("ih_simp")?,
-            ih_name: g("ih_name")?,
-            ih_off: g("ih_off")?,
-            ih_impl: g("ih_impl")?,
-            ih_item: g("ih_item")?,
-            mb_name: g("mb_name")?,
-            mb_off: g("mb_off")?,
-            mb_trait: g("mb_trait")?,
-            mb_item: g("mb_item")?,
-            def_input0: g("def_input0")?,
-            def_ngen: g("def_ngen")?,
-            boxed: s.get("consts")?[0],
-        })
-    }
-
     pub fn n(&self) -> usize {
         self.recv.len()
     }

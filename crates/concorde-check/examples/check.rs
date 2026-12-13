@@ -4,8 +4,8 @@
 //! `cargo run --release -p concorde-check --example check -- [--max-nodes N] [--limit N] [--threads N] [--oracle DIR]`
 
 use concorde_check::{compare::Report, exec, oracle, prep};
+use concorde_cpu::{FxMap, FxSet};
 use concorde_front::{Options, run};
-use std::collections::HashSet;
 use std::time::Instant;
 
 fn arg(name: &str, default: usize) -> usize {
@@ -107,7 +107,7 @@ fn real_main() {
     let mut p = prep::prepare(&mut world, &items, &strips, &want).expect("prepare");
     drop(world);
     eprintln!("[check] prep: {:?} ({:?})", p.stats, t0.elapsed());
-    let wanted: HashSet<String> = p.body_paths.iter().cloned().collect();
+    let wanted: FxSet<String> = p.body_paths.iter().cloned().collect();
     let ob = oracle::parse(&typeck, &wanted);
     drop(typeck);
 
@@ -123,14 +123,6 @@ fn real_main() {
             p.bodies.len() as f64 / (r.wall_ms / 1e3),
             nodes as f64 / (r.wall_ms / 1e3)
         );
-        if concorde_check::gpu::prof::enabled() {
-            let pr = concorde_check::gpu::prof::take();
-            eprintln!("[check] {threads} threads {}", pr.report());
-            eprintln!(
-                "[check] {}",
-                pr.goal_report(25, &|d| p.facts.paths.get(d as usize).cloned().unwrap_or_default())
-            );
-        }
         if threads != 1 || arg("--threads", 16) == 1 {
             report(&p, &r, &ob);
         }
@@ -140,7 +132,7 @@ fn real_main() {
     if args.iter().any(|x| x == "--sweep") {
         for t in [2, 3, 5, 6, 7, 9, 12, 16, 17, 31] {
             let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, t, 4000, 64);
-            let d = concorde_check::gpu::run::diff(&cpu_runs[0].1, &r.results);
+            let d = diff(&cpu_runs[0].1, &r.results);
             eprintln!(
                 "[sweep] {t} threads vs 1: {} bodies differ {:?}",
                 d.len(),
@@ -148,12 +140,11 @@ fn real_main() {
             );
         }
     }
-    // Body independence (docs/TYPES.md, "The GPU-resident check"): every body checked as a chunk of its own must give
-    // the results of the 64-body chunks.
+    // Body independence: every body checked as a chunk of its own must give the results of the 64-body chunks.
     if args.iter().any(|x| x == "--per-body") {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 1);
         let base = &cpu_runs[cpu_runs.len() - 1].1;
-        let d = concorde_check::gpu::run::diff(base, &r.results);
+        let d = diff(base, &r.results);
         eprintln!(
             "[per-body] {threads} threads, one body per chunk vs 64: {} bodies differ ({:.1} ms)",
             d.len(),
@@ -163,22 +154,17 @@ fn real_main() {
             eprintln!("  differs: {}\n    chunked  {:?}\n    per body {:?}", p.body_paths[i], base[i], r.results[i]);
         }
     }
-    if args.iter().any(|x| x == "--twin") {
-        gpu_twin(&p, &cpu_runs);
-    }
-    if args.iter().any(|x| x == "--lockstep") {
-        lockstep(&p);
-    }
-    if args.iter().any(|x| x == "--gpu") {
-        gpu_metal(&p, &cpu_runs[0].1);
-    }
     if args.iter().any(|x| x == "--envs") {
         envs_ahead(&mut p, &cpu_runs);
     }
     p.stats.ms.clear();
 }
 
-fn report(p: &prep::Prepared, r: &exec::Run, ob: &std::collections::HashMap<String, oracle::OBody>) {
+fn diff(a: &[concorde_check::result::BodyResult], b: &[concorde_check::result::BodyResult]) -> Vec<usize> {
+    a.iter().zip(b).enumerate().filter(|(_, (x, y))| format!("{x:?}") != format!("{y:?}")).map(|(i, _)| i).collect()
+}
+
+fn report(p: &prep::Prepared, r: &exec::Run, ob: &FxMap<String, oracle::OBody>) {
     let mut rep = Report::default();
     if std::env::args().any(|x| x == "--dump") {
         for (i, b) in p.bodies.iter().enumerate() {
@@ -253,66 +239,14 @@ fn report(p: &prep::Prepared, r: &exec::Run, ob: &std::collections::HashMap<Stri
     println!("round-count distribution over chunks (rounds before fallback -> chunks): {dist:?}");
 }
 
-/// The hybrid checker with the kernels' CPU twin, against `exec::run` on the same thread count.
-fn gpu_twin(p: &prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
-    use concorde_check::gpu::{driver::Twin, flat::Statics, run};
-    let lang = concorde_check::cx::Lang::new(&p.facts);
-    let st = Statics::new(&p.facts, &p.sworld, &lang);
-    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
-    if cpu_runs.len() == 2 {
-        let d = run::diff(&cpu_runs[0].1, &cpu_runs[1].1);
-        eprintln!("[twin] exec::run on 1 vs {} threads: {} bodies differ", cpu_runs[1].0, d.len());
-        for &i in d.iter().take(3) {
-            eprintln!("  differs: {}", p.body_paths[i]);
-        }
-    }
-    for (threads, cpu) in cpu_runs {
-        let (r, rec) = run::run(&e, *threads, 4000, 64, &|| Twin);
-        let d = run::diff(cpu, &r.results);
-        eprintln!(
-            "[twin] {threads} threads: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
-            r.wall_ms,
-            d.len(),
-            r.panics,
-            rec.report()
-        );
-        for &i in d.iter().take(5) {
-            eprintln!("  differs: {}\n    cpu  {:?}\n    twin {:?}", p.body_paths[i], cpu[i], r.results[i]);
-        }
-    }
-}
-
-/// The hybrid checker with the Metal kernels (one worker, every dispatch verified against the twin), against
-/// `exec::run` on one thread.
-fn gpu_metal(p: &prep::Prepared, cpu: &[concorde_check::result::BodyResult]) {
-    use concorde_check::gpu::{flat::Statics, metal::Metal, run};
-    let lang = concorde_check::cx::Lang::new(&p.facts);
-    let st = Statics::new(&p.facts, &p.sworld, &lang);
-    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
-    let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_none_or(|v| v != "0");
-    let (r, rec) = run::run(&e, 1, 4000, 64, &|| Metal::new(&p.tcx, &st, verify).expect("Metal backend"));
-    let d = run::diff(cpu, &r.results);
-    eprintln!(
-        "[gpu] 1 thread: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
-        r.wall_ms,
-        d.len(),
-        r.panics,
-        rec.report()
-    );
-    for &i in d.iter().take(5) {
-        eprintln!("  differs: {}\n    cpu {:?}\n    gpu {:?}", p.body_paths[i], cpu[i], r.results[i]);
-    }
-}
-
 /// Param envs built ahead of time for every body (`gpu::env`), then `exec::run` again: results must not change.
 fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
-    use concorde_check::gpu::{env, prof, run};
+    use concorde_check::gpu::env;
     let mut all: Vec<u32> = (0..p.sworld.defs.len() as u32)
         .filter(|&d| {
             matches!(p.sworld.kind(d), concorde_resolve::consts::dk::FN | concorde_resolve::consts::dk::ASSOC_FN)
         })
         .collect();
-    // What every fn of the std graph would cost (on a copy, so the run below sees only the bodies' table).
     let mut tcx_all = p.tcx.clone();
     let t_all = env::build(&p.sworld, &mut tcx_all, &all, 1);
     eprintln!("[envs] all {} fns of the world, 1 thread: {:?}", all.len(), t_all.stats);
@@ -327,7 +261,7 @@ fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::re
     eprintln!("[envs] the {} bodies: {:?}", defs.len(), st);
     for (threads, cpu) in cpu_runs {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, *threads, 4000, 64);
-        let d = run::diff(cpu, &r.results);
+        let d = diff(cpu, &r.results);
         eprintln!(
             "[envs] exec::run {threads} threads with the table: {:.1} ms wall, {} bodies differ",
             r.wall_ms,
@@ -341,70 +275,5 @@ fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::re
                 eprintln!("    before {x}\n    after  {y}");
             }
         }
-        if prof::enabled() {
-            eprintln!("[envs] {}", prof::take().report());
-        }
     }
-}
-
-/// `run_typed` with the item rules on the GPU (`gpu::lockstep`) against `run_typed` on the CPU, both on `--threads`.
-fn lockstep(p: &prep::Prepared) {
-    use concorde_check::gpu::lockstep::{Opts, no_def_digits, run_typed_gpu, typed_text};
-    let threads = arg("--threads", 8);
-    let mut tc = p.tcx.clone();
-    let cpu = exec::run_typed(&p.facts, &p.sworld, &mut tc, p.bodies.clone(), threads, 4000, 64);
-    let mut tg = p.tcx.clone();
-    let opts = Opts::from_env();
-    let (gpu, rec, gs) = run_typed_gpu(&p.facts, &p.sworld, &mut tg, p.bodies.clone(), threads, 4000, 64, opts)
-        .map_err(|e| e.1)
-        .expect("GPU checker");
-    let diff: Vec<usize> = (0..p.bodies.len())
-        .filter(|&i| {
-            typed_text(&cpu.typed[i]) != typed_text(&gpu.typed[i])
-                || no_def_digits(&format!("{:?}", cpu.verdicts[i])) != no_def_digits(&format!("{:?}", gpu.verdicts[i]))
-        })
-        .collect();
-    eprintln!(
-        "[lockstep] {threads} threads, window {}: CPU check {:.1} ms, GPU path check {:.1} ms (setup {:.1} ms); {} bodies \
-         differ; interners equal: {}\n  {:?}\n  {}",
-        opts.window,
-        cpu.check_ms,
-        gpu.check_ms,
-        gs.setup_ms,
-        diff.len(),
-        tc.ents == tg.ents && tc.pool == tg.pool,
-        gs,
-        rec.report()
-    );
-    for &i in diff.iter().take(3) {
-        let (a, b) = (typed_text(&cpu.typed[i]), typed_text(&gpu.typed[i]));
-        let k = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
-        let lo = k.saturating_sub(80);
-        eprintln!(
-            "  differs: {} (verdicts {:?} / {:?})\n    cpu ..{}\n    gpu ..{}",
-            p.body_paths[i],
-            cpu.verdicts[i],
-            gpu.verdicts[i],
-            &a[lo..(k + 80).min(a.len())],
-            &b[lo..(k + 80).min(b.len())]
-        );
-    }
-    let fe = (0..tc.ents.len().min(tg.ents.len())).find(|&i| tc.ents[i] != tg.ents[i]);
-    let fp = (0..tc.pool.len().min(tg.pool.len())).find(|&i| tc.pool[i] != tg.pool[i]);
-    eprintln!(
-        "  interners: ents {} / {} (first difference {:?}), pool {} / {} (first difference {:?}), base {} / {}",
-        tc.ents.len(),
-        tg.ents.len(),
-        fe,
-        tc.pool.len(),
-        tg.pool.len(),
-        fp,
-        p.tcx.ents.len(),
-        p.tcx.pool.len()
-    );
-    let d: Vec<_> = (0..tc.ents.len().min(tg.ents.len())).filter(|&i| tc.ents[i] != tg.ents[i]).collect();
-    for &i in d.iter().take(4) {
-        eprintln!("  ent {i}: cpu {:?} gpu {:?}", tc.ents[i], tg.ents[i]);
-    }
-    eprintln!("  {} entries differ", d.len());
 }

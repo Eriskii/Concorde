@@ -6,7 +6,6 @@ use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
 use crate::inst::{Key, kind};
-use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
 use concorde_codegen::ir::{FuncId, ModuleBuf, Slot};
@@ -206,8 +205,8 @@ impl Fx<'_, '_, '_> {
             vals.push((fx.load_v(pl, &tl), t));
         }
         let byte = fx.def_site_byte();
-        let (file, line, col) = fx.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
-        let off = fx.cx.location_data(fx.b.m, &file, line, col)?;
+        let at = fx.cx.line_col(byte);
+        let off = fx.cx.location_data(fx.b.m, at)?;
         let p = fx.tmp(TY_PTR);
         fx.b.global_addr(p, false, off);
         vals.push((V::Sc(p, TY_PTR), fx.cx.loc_ref_ty()?));
@@ -368,9 +367,10 @@ impl Fx<'_, '_, '_> {
         }
         fx.clo = Some(CloEnv { info: cl.clone(), env_ptr, offs: offs.clone() });
         fx.begin_body();
-        // A `FnOnce` closure owns its by-value captures.
+        // A `FnOnce` closure owns its by-value captures: dropped at its end in capture order (rustc drops the
+        // environment's fields in order).
         if cl.kind == 2 {
-            fx.own_captures(&cl, env_ptr, &offs, false)?;
+            fx.own_captures(&cl, env_ptr, &offs, true)?;
         }
         let kids = fx.kids(node);
         let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
@@ -405,7 +405,8 @@ impl Fx<'_, '_, '_> {
     /// The by-value captures that need drop become drop entries of the body's outermost scope, their flags set (a
     /// `FnOnce` closure's body, a coroutine's): the body drops them at its end unless it moves them out. Returns the
     /// entries.
-    /// `rev`: the entries are made last capture first, so they are dropped in capture order (a coroutine's upvars).
+    /// `rev`: the entries are made last capture first, so they are dropped in capture order (a coroutine's upvars, a
+    /// `FnOnce` closure's).
     pub fn own_captures(
         &mut self,
         cl: &concorde_check::typed::ClosT,

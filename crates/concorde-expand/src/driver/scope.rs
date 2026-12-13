@@ -18,15 +18,24 @@ const NAME: u16 = 38;
 #[derive(Default)]
 pub struct Renames {
     upto: usize,
-    map: HashMap<(u16, u32), Vec<u32>>,
+    map: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     /// The leaves that import a name as it is (`use proc_macro::{quote, ..}`), by `(crate, name)`.
-    plain: HashMap<(u16, u32), Vec<u32>>,
+    plain: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     /// The glob leaves (`use proc_macro::*;`), by crate.
-    globs: HashMap<u16, Vec<u32>>,
+    globs: concorde_cpu::FxMap<u16, Vec<u32>>,
     /// `extern crate name as alias;` items: `(crate, alias) -> name` (serde_derive's `extern crate serde as _serde;`
     /// in a `const _` block).
-    externs: HashMap<(u16, u32), u32>,
+    externs: concorde_cpu::FxMap<(u16, u32), u32>,
+    /// Found ahead on the pool (`prescan_uses`): the `USE_TREE` and `EXTERN_CRATE` nodes of `upto..ahead`, in order.
+    /// They are taken (their dead marks read, their crates found) when the scan reaches them, as if found then.
+    ahead: usize,
+    cands: Vec<u32>,
 }
+
+/// New nodes worth a pool job for `prescan_uses` (a serial scan takes about 0.5 ns a node).
+const PRESCAN_MIN: usize = 1 << 17;
+/// Nodes per unit of work of `prescan_uses`.
+const PRESCAN_CHUNK: usize = 1 << 15;
 
 impl Expander {
     /// Ancestors of `n` from the root down to `n`, following `FILE` links to declarations and invocations.
@@ -136,7 +145,47 @@ impl Expander {
     /// name no definition has may be a `use` rename of one (`use std::unreachable as never;`, `pub use m::a as b;`):
     /// the renamed path is resolved instead.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
-        self.resolve_path_in(at, segs, global, 0, &mut Vec::new())
+        self.resolve_path_in(at, segs, global, 0, &mut Vec::new(), None)
+    }
+
+    /// `resolve_path` for a path whose tokens are not in the expander's buffer (a nested call in a worker's scratch,
+    /// `dfs.rs`): `dollar` is the crate a leading `$crate` names (its token's context says so, which the caller
+    /// read).
+    pub(crate) fn resolve_path_with(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>) -> Option<u32> {
+        self.resolve_path_in(at, segs, false, 0, &mut Vec::new(), dollar)
+    }
+
+    /// The nearest `mod` item around node `n`, else its crate's root.
+    fn module_node(&self, mut n: u32) -> u32 {
+        loop {
+            let p = self.arena.parent[n as usize];
+            if p == NONE || self.arena.kind(p as usize) == k::MOD {
+                return p;
+            }
+            n = p;
+        }
+    }
+
+    /// A bare macro name through the calling crate's `use`s of it only: an import shadows the preludes and the
+    /// dependencies' `macro` items (`use derive_more::From;` then `#[derive(From)]` is derive_more's derive, not core's
+    /// unstable builtin `From`, which `resolve_path` finds first).
+    /// Only the `use`s of the module around `at` count (a module's imports are its own: derive_more's `pub use
+    /// derive_more_impl::Debug;` in one module is no `Debug` of another).
+    pub(crate) fn resolve_imported(&self, at: u32, name: u32) -> Option<u32> {
+        let (renamed, plain, _) = self.renamed(self.crate_of(at), name);
+        let module = self.module_node(at);
+        let mut seen = vec![];
+        for t in renamed.into_iter().chain(plain) {
+            if seen.contains(&t) || seen.len() >= 256 || self.module_node(t) != module {
+                continue;
+            }
+            seen.push(t);
+            let (path, glob) = self.use_path(t);
+            if let Some(m) = self.resolve_path_in(t, &path, glob, 1, &mut seen, None) {
+                return Some(m);
+            }
+        }
+        None
     }
 
     /// `seen`: the `use` leaves followed so far; each is followed once (a crate's `use`s of a name may lead back to
@@ -148,8 +197,9 @@ impl Expander {
         global: bool,
         depth: u32,
         seen: &mut Vec<u32>,
+        dollar: Option<u16>,
     ) -> Option<u32> {
-        if let Some(m) = self.resolve_direct(at, segs, global) {
+        if let Some(m) = self.resolve_direct(at, segs, global, dollar) {
             return Some(m);
         }
         if depth >= 8 {
@@ -158,7 +208,7 @@ impl Expander {
         let last = segs.last()?.0;
         // The renames of the crate the path names (`icu_locale_core::subtags::script!` is that crate's
         // `pub use subtags_script as script;`), else of the calling crate.
-        let rc = if segs.len() > 1 { self.path_crate(at, segs) } else { None };
+        let rc = if segs.len() > 1 { self.path_crate(at, segs, dollar) } else { None };
         let (renamed, plain, globs) = self.renamed(rc.unwrap_or(self.crate_of(at)), last);
         // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
         // a dependency: `exported`), after the renames.
@@ -172,7 +222,7 @@ impl Expander {
             }
             seen.push(t);
             let (path, glob) = self.use_path(t);
-            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen) {
+            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None) {
                 return Some(m);
             }
         }
@@ -186,7 +236,7 @@ impl Expander {
                 seen.push(t);
                 let (mut path, glob) = self.use_path(t);
                 path.push(segs[0]);
-                if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen) {
+                if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None) {
                     return Some(m);
                 }
             }
@@ -212,31 +262,20 @@ impl Expander {
         let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
         let a = &self.arena;
         let n = a.len().min(self.dead.len());
-        for i in r.upto..n {
-            if a.kind(i) == k::EXTERN_CRATE && !self.is_dead(i) {
-                if let Some(alias) = a.children(i).find(|&c| a.kind(c) == NAME) {
-                    r.externs.insert((self.crate_of(i as u32), a.payload[alias]), a.payload[i]);
+        if r.upto < n {
+            let mut memo = Default::default();
+            for i in std::mem::take(&mut r.cands) {
+                self.take_use(&mut r, i as usize, &mut memo);
+            }
+            let from = r.upto.max(r.ahead);
+            for i in from..n {
+                if matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE) {
+                    self.take_use(&mut r, i, &mut memo);
                 }
-                continue;
-            }
-            if a.kind(i) != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
-                continue;
-            }
-            if a.flags(i) & F_GLOB != 0 && a.flags(i) & F_GROUP == 0 {
-                r.globs.entry(self.crate_of(i as u32)).or_default().push(i as u32);
-                continue;
-            }
-            if a.flags(i) & (F_GLOB | F_GROUP) != 0 {
-                continue;
-            }
-            let cr = self.crate_of(i as u32);
-            if a.payload[i] != NONE {
-                r.map.entry((cr, a.payload[i])).or_default().push(i as u32);
-            } else if let Some(seg) = a.children(i).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
-                r.plain.entry((cr, a.payload[seg])).or_default().push(i as u32);
             }
         }
         r.upto = r.upto.max(n);
+        r.ahead = r.ahead.max(r.upto);
         if want_extern {
             return (r.externs.get(&(c, name)).map(|&x| vec![x]).unwrap_or_default(), vec![], vec![]);
         }
@@ -245,6 +284,86 @@ impl Expander {
             r.plain.get(&(c, name)).cloned().unwrap_or_default(),
             r.globs.get(&c).cloned().unwrap_or_default(),
         )
+    }
+
+    /// `crate_of(n)`, with the crates of the `FILE` nodes on the way up kept in `memo` (the `use` leaves of a file
+    /// share them; the parent links do not change while it is used).
+    fn crate_of_memo(&self, n: u32, memo: &mut concorde_cpu::FxMap<u32, u16>) -> u16 {
+        let a = &self.arena;
+        let (mut x, mut files) = (n, vec![]);
+        let c = loop {
+            if a.kind(x as usize) == k::FILE {
+                if let Some(&c) = memo.get(&x) {
+                    break c;
+                }
+                files.push(x);
+            }
+            let p = a.parent[x as usize];
+            if p == NONE {
+                break self.root_crate.get(&x).copied().unwrap_or(0);
+            }
+            x = p;
+        };
+        for f in files {
+            memo.insert(f, c);
+        }
+        c
+    }
+
+    /// What the scan of the renaming `use` leaves makes of node `i` (an `EXTERN_CRATE` or a `USE_TREE`).
+    fn take_use(&self, r: &mut Renames, i: usize, memo: &mut concorde_cpu::FxMap<u32, u16>) {
+        let a = &self.arena;
+        if a.kind(i) == k::EXTERN_CRATE && !self.is_dead(i) {
+            if let Some(alias) = a.children(i).find(|&c| a.kind(c) == NAME) {
+                r.externs.insert((self.crate_of_memo(i as u32, memo), a.payload[alias]), a.payload[i]);
+            }
+            return;
+        }
+        if a.kind(i) != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
+            return;
+        }
+        if a.flags(i) & F_GLOB != 0 && a.flags(i) & F_GROUP == 0 {
+            r.globs.entry(self.crate_of_memo(i as u32, memo)).or_default().push(i as u32);
+            return;
+        }
+        if a.flags(i) & (F_GLOB | F_GROUP) != 0 {
+            return;
+        }
+        let cr = self.crate_of_memo(i as u32, memo);
+        if a.payload[i] != NONE {
+            r.map.entry((cr, a.payload[i])).or_default().push(i as u32);
+        } else if let Some(seg) = a.children(i).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
+            r.plain.entry((cr, a.payload[seg])).or_default().push(i as u32);
+        }
+    }
+
+    /// Finds, on the pool, the nodes the scan of `use` leaves (`scan_uses`) will look at among the nodes it has not
+    /// reached, when there are many: the first resolution that needs the renames otherwise scans them all on one
+    /// thread, inside a pool job whose other workers wait for its lock (0.8 ms after the first body round's parse).
+    /// Not from inside a pool job.
+    pub(crate) fn prescan_uses(&self) {
+        let start = {
+            let r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
+            r.upto.max(r.ahead)
+        };
+        let n = self.arena.len().min(self.dead.len());
+        if n < start + PRESCAN_MIN {
+            return;
+        }
+        let a = &self.arena;
+        let chunks = (n - start).div_ceil(PRESCAN_CHUNK);
+        let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
+        self.pool.for_each_claimed(chunks, 2, |ch| {
+            let lo = start + ch * PRESCAN_CHUNK;
+            let hi = (lo + PRESCAN_CHUNK).min(n);
+            *found[ch].lock().unwrap() =
+                (lo..hi).filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE)).map(|i| i as u32).collect();
+        });
+        let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
+        for f in found {
+            r.cands.extend(f.into_inner().unwrap());
+        }
+        r.ahead = n;
     }
 
     /// The full path of a `USE_TREE` leaf: the segments of the trees it is nested in, then its own; and whether it
@@ -270,9 +389,12 @@ impl Expander {
 
     /// The crate a path of several segments starts in: `$crate`'s (by hygiene), this crate for `crate`, `self`,
     /// `super`, a dependency or a crate of that name; `None` for a module path.
-    fn path_crate(&self, at: u32, segs: &[(u32, u32)]) -> Option<u16> {
+    fn path_crate(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>) -> Option<u16> {
         let first = segs[0].0;
         if first == DOLLAR_CRATE {
+            if dollar.is_some() {
+                return dollar;
+            }
             let ctx = self.toks.ctx[segs[0].1 as usize];
             let m = self.hyg.dollar_crate_macro(ctx)?;
             return Some(self.macros[m as usize].crate_id);
@@ -294,7 +416,7 @@ impl Expander {
         }
     }
 
-    fn resolve_direct(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
+    fn resolve_direct(&self, at: u32, segs: &[(u32, u32)], global: bool, dollar: Option<u16>) -> Option<u32> {
         let call = at;
         let last = segs.last()?.0;
         let first = segs[0].0;
@@ -342,10 +464,10 @@ impl Expander {
         if first == DOLLAR_CRATE {
             // As for a path into a named crate (below): futures-util's `$crate::join_internal!` is its `pub use
             // futures_macro::join_internal;`, not core's `join_internal`.
-            let c = self.path_crate(call, segs)?;
+            let c = self.path_crate(call, segs, dollar)?;
             return self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last));
         }
-        match self.path_crate(call, segs) {
+        match self.path_crate(call, segs, dollar) {
             // That crate's own macros; its `use`s and then its dependencies' exports come after (`resolve_path_in`).
             Some(c) => self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last)),
             // A module path: the macro is this crate's, or one of its dependencies' that a `use` brought in

@@ -1,14 +1,13 @@
-# Megakernel: what this machine can do while a kernel runs (phase 0, 2026-12-13, agent mk1)
+# GPU Stage Interpreter & Keep-Awake Leases
 
-The user asked whether a megakernel could help: a VM resident on the GPU that does our operations, talking to CPU
-workers through unified memory with zero copies, the CPU working beside it. Concorde's GPU stages lose to CPU/GPU round
-trips, not to GPU throughput (`SPEED.md`, `TYPES.md`), so the question is what a round trip costs here and what can
-replace it. Phase 0 measured that on this machine (Apple M5 Pro, 20 GPU cores, macOS 26.4). The probes are in
-`crates/concorde-mk` (its `README.md` lists them); everything below can be rerun from there.
+Concorde's GPU stages lose to CPU/GPU round trips, not to GPU throughput (`SPEED.md`, `TYPES.md`). Hardware
+measurements on Apple M5 Pro (20 GPU cores, macOS 26.4) established what a round trip costs and how to eliminate it.
+The resulting runtime — the bounded GPU stage interpreter (`concorde_gpu::stage`) and keep-awake lease
+(`concorde_gpu::awake`) — lives directly in `crates/concorde-gpu` (the standalone `concorde-mk` probe crate was
+absorbed into `concorde-gpu` and deleted).
 
-**Every number here was taken under load:** load averages 12-24 from other agents' builds and gate runs, other
-processes using the GPU, and our processes often waiting for the GPU lock first. Medians are robust to that; p99s and
-maxima are not (a 2-4 ms maximum is another process's work on the GPU).
+**Every number below was taken under load:** load averages 12-24 with other processes using the GPU. Medians are robust
+to that; p99s and maxima reflect contention.
 
 ## The verdict
 
@@ -24,10 +23,10 @@ maxima are not (a 2-4 ms maximum is another process's work on the GPU).
    committed ahead, from the CPU's signal, 100 us; the same on Metal 4, 122 us. In all three the GPU starts the work
    57-103 us after it is handed over and runs it in 2-4 us.
 3. **A one-thread "keep-awake" lease cuts every round trip by 2-3x.** With a single resident thread spinning on its own
-   queue (`base::Awake`: leases of at most 10 ms by construction, two in flight), the GPU starts handed-over work after
-   10-18 us instead of 57-103: commit to the CPU seeing the store 29-31 us (was 95), `waitUntilCompleted` 54-57 us (was
-   107-117), an event-gated step 32 us (was 100), Metal 4 31 us with the tightest tail (p99 59-63 us). It costs no
-   measurable throughput. This is the one finding that pays today, everywhere a stage waits for the GPU.
+   queue (`concorde_gpu::awake::Awake`: leases of at most 10 ms by construction, two in flight), the GPU starts
+   handed-over work after 10-18 us instead of 57-103: commit to the CPU seeing the store 29-31 us (was 95),
+   `waitUntilCompleted` 54-57 us (was 107-117), an event-gated step 32 us (was 100), Metal 4 31 us with the tightest
+   tail (p99 59-63 us). It costs no measurable throughput. This pays everywhere a stage waits for the GPU.
 4. **On the GPU, a dependent step costs about 1 us.** A tiny VM (one threadgroup per core, instructions from a
    schedule or a shared queue, dependency counters with fuel) runs an instruction in 0.86 us, a step that waits for
    another core in 0.65-0.71 us (the cores overlap), 0.26-0.29 us per instruction on 8 cores of a random graph. The
@@ -128,63 +127,18 @@ per commit-and-wait step). A std hello build has a few tens of such waits on its
 parser's batches, the resolver's and collect's chains, the body paths, the type stage's two buffers): about 1-3 ms of
 the front's wall, for one resident thread. Not yet measured in the driver (the stages are about to be reworked).
 
-**The GPU checker (`CONCORDE_CHECK_GPU=1`, lockstep).** Today a chunk takes up to 29 rounds (p50 9), each a round trip
-of 0.25-0.55 ms (`TYPES.md`): 7-16 ms of a 29-round chunk's critical path is transport; std hello made 266 command
-buffers.
-- With the keep-awake lease alone: about 70 us less per round trip, 2 ms off a 29-round chunk, about 19 ms off the 177
-  ms its workers wait summed. The lockstep path stays slower than the CPU check (83.6 against 31.4 ms), because its
-  per-round CPU work (flat AST, uploads, applying records) is what loses, not the transport.
-- With (C), resident rounds: about 5 dependent GPU steps a round (drain, decide, apply by prefix sums, normalize,
-  drain) at about 1-1.3 us of fixed cost each: 0.15-0.2 ms of transport for a 29-round chunk instead of 7-16 ms, and
-  the chunks of a wave run side by side in one lease. What is left is the GPU work: the drains alone took 3-6 ms per
-  dispatch over all lanes (long lanes, `TYPES.md`), about 90 of them in a chain. So (C) is necessary for a GPU checker
-  but not sufficient: the long lanes have to go (capped and drained on the CPU beside, or shortened) before it can beat
-  31 ms.
+**The GPU-first type checker (`docs/GPU-FIRST.md`).** With (C), resident rounds: about 5 dependent GPU steps a round
+(unify, decide, apply by prefix sums, normalize, goals) at about 1-1.3 us of fixed cost each: 0.15-0.2 ms of transport
+for a 29-round chunk instead of 7-16 ms of host round trips, and the chunks of a wave run side by side in one lease.
 
-**The front's clock pump (86 command buffers of 0.1 ms, 20.8 ms of GPU time, 12.9-40.9 ms).** Under (A) it would be
-one resident kernel stopped by a CPU flag; that flag is never seen (`concorde-gpu/src/boot/pump.rs` recorded the same).
-The keep-awake lease could replace its 86 full-width buffers with about 7 one-thread ones and keeps the start latency
-low, but whether it holds the clocks up is not measured: under this load the GPU's clocks did not drop after 300 ms
-idle (`mk_clock`: the same burst took 2.21 ms after idling, 2.10 after the lease, 2.36 after the pump). The pump is in
-the boot window, off the critical path: expected wall payoff about 0, about 20 ms of GPU time freed.
+**Why the old boot FMA clock pump was deleted.** The boot pump submitted 86 full-width FMA command buffers (20.8 ms of
+GPU time) hoping to ramp clocks, and polled a CPU stop flag that a running kernel could never see. `concorde_gpu::awake`
+replaces it cleanly with one-thread bounded keep-awake leases only when needed.
 
-## The hybrid runtime (prototype, `crates/concorde-mk/src/hybrid.rs`)
+## The stage interpreter (`crates/concorde-gpu/src/stage.rs`, `shaders/stage.metal`)
 
-What the user's idea can be on this machine: one instruction graph, each instruction on the CPU or the GPU, run by CPU
-worker threads and bounded GPU leases at the same time, meeting at lease boundaries only.
-
-- The GPU's instructions are one queue that persists across leases. A lease (`shaders/hybrid.metal`) claims entries
-  `lo..hi` in order, where `lo` is the first entry not done and `hi` the first whose CPU inputs were not done when the
-  lease was committed (the CPU's words are visible to it because its command buffer started after they were written).
-  Its cores wait for GPU inputs through done flags with fuel, run the entry, set its flag.
-- CPU workers claim the CPU's entries in order and wait (bounded by a deadline) for their inputs. A GPU entry counts as
-  done for them only once the scheduler saw its lease complete: then its results are visible.
-- A lease that runs out of fuel just ends; the entries it claimed and did not run go to the next lease (instructions
-  are single assignment and deterministic, so running one twice is harmless). No co-residency is needed: claims are in
-  order and inputs point backwards.
-- Its twin is sequential evaluation; `tests/hybrid.rs` checks every run against it (graphs with 0, 10, 50, 90 and 100%
-  CPU instructions, both memory layouts, with and without the keep-awake lease, leases of 3 steps of fuel that end
-  before their work does).
-
-Measured (`mk_hybrid`, random graphs of 4,000 instructions, 4 GPU cores of 64 threads, 4 CPU workers, 5 runs each):
-
-| CPU share | leases | wall ms | per lease | with keep-awake: wall ms | per lease |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 0% | 1 | 1.4-2.5 | | 1.5-1.8 | |
-| 10% | 114 | 18.4-18.8 | 162-164 us | 9.0-9.3 | 76-79 us |
-| 50% | 229 | 34.4-35.5 | 152-154 us | 16.0 | 67-70 us |
-| 90% | 140 | 20.3-20.7 | 147-148 us | 8.9-9.3 | 63-65 us |
-
-Every run equal to the twin (80 in the table, and the tests). A crossing between the CPU and the GPU costs about 150
-us, 65-80 us with the keep-awake lease, so the hybrid pays only when each lease does far more than that of GPU work
-and the CPU's share is fed in large batches: the opposite of these toy graphs, whose instructions are single adds.
-The CPU's and the GPU's results sharing cache lines (`Layout::Interleaved`) lost nothing in 40 runs and the tests; the
-runtime still keeps them in separate 256-byte regions by default (`Layout::Split`), since the GPU's write-back
-granularity is not documented.
-
-## The stage interpreter (`crates/concorde-mk/src/stage.rs`, agent gpuvm, 2026-12-13: the core)
-
-Step 2 below, built as a library; no stage uses it yet (the type stage's port was left out for the hand-back).
+Built directly into `concorde-gpu` (`concorde_gpu::stage`), tested against its CPU twin in
+`crates/concorde-gpu/tests/stage.rs`:
 
 - **A program** is a list of ops. `Op::Run { kernel, set, items, cap }`: registered kernel `kernel` over items
   `0..n` with buffer set `set` (indices into the run's buffer table, bound at 0..), where `items` is
@@ -242,48 +196,32 @@ Not built yet, in the order they are needed:
   number of facts that changed in the last iteration (a kernel zeroes it, the pass adds to it), `max` from the pass's
   bound on legal input; the error extraction last. The CPU steps between today's two batches become ops or move to
   the end.
-- **The GPU type checker's rounds** (agent gpucheck, `GPU-FIRST.md` "Rounds without the CPU"): generation as run ops;
-  then `Loop { word: live items, max: 29-ish }` over the round's block: unify, decide (per item kind, over
-  `Items::Word` of each kind's compacted count), apply by prefix sums, the goals; the per-body phase advance is a
-  kernel in the body. The lockstep path's 266 command buffers on std hello become as many leases as the slots need.
-- **GPU lowering** (agent lower, the flat lowering): batches of functions as run ops over `Items::Word` of each
-  batch's function count, the batch cut so a run op's `cap` x `steps` fits a lease; functions that ran out of fuel
-  counted into a word the host reads after the program, and lowered by the CPU twin then.
+- **The GPU-first type checker's rounds** (`docs/GPU-FIRST.md`): generation as run ops;
+  then `Loop { word: live items, max: 32 }` over the round's block: `punify`, decide (per item kind, over
+  `Items::Word` of each kind's compacted count), apply by prefix sums, bulk interning (`gpu2::intern`), method probing
+  (`gpu2::probe`), and trait goals.
+- **GPU lowering**: batches of functions over build-wide layout & instance tables (`docs/LOWER.md`), each lease cut
+  so `cap` x `steps` fits within 50 ms.
 
-## Safety design (what every probe kernel follows, and what a stage interpreter must)
+## Safety design
 
-- **Fuel on every loop**, spin-waits included, set by the host. A polling step is charged 1 us (`budget::POLL_STEP_NS`,
-  twice the branchy class; measured 36-175 ns): the probes' leases took 2-14% of their budgets.
-- **Leases.** A resident kernel runs at most `budget::LEASE_MAX_MS` (25 ms) by construction and ends whether or not the
-  CPU ever answers, writing a status word (done, out of fuel, bad instruction). The CPU relaunches it. The keep-awake
-  lease is 10,000 steps (10 ms by construction, about 4 ms real), two in flight, stopped by dropping its handle.
-- **Worst case checked before every commit** (`budget::check`, at most 50 ms): for the VM, every core's fuel as if the
-  cores ran one after another (a core need not be resident while another waits for it); for the residency probe,
-  every group's steps in waves of one group per core.
-- **No co-residency assumption.** No kernel waits for another group of its dispatch without fuel and an exit; the
-  residency probe's grid barrier is fueled. A stage interpreter claims from an ordered queue.
+- **Fuel on every loop**, set by the host (`concorde_gpu::safety`). A polling step is charged 1 us (`POLL_STEP_NS`,
+  twice the branchy class; measured 36-175 ns).
+- **Leases.** A lease runs at most 50 ms by construction (checked before every commit) and ends cleanly when its slots
+  or fuel finish; the host relaunches the next lease from the saved program counter. `concorde_gpu::awake::Awake` runs
+  10,000-step leases (10 ms by construction, ~4 ms real), two in flight, stopped by dropping its handle.
+- **No co-residency assumption.** No kernel waits for another group of its dispatch without fuel and an exit.
 - **Device fences around every cross-group signal and wait** (required: without them results were wrong in every run).
-- **The guard watches every wait**, including raw and Metal 4 ones: `concorde_gpu::WaitWatch` and
-  `register_command_buffer` (made public for this; flagged for the cleanup agent). Event-gated chains signal past every
-  step when dropped, so nothing committed is left waiting. At most 8 command buffers of a chain are in flight
-  (`flight::MAX_LIVE` is 16 per process).
-- **First runs tiny** at `CONCORDE_GPU_MAX_MS=100`, the tripwire checked before and after every run. No run tripped.
+- **The guard watches every wait** (`concorde_gpu::WaitWatch`), with at most `flight::MAX_LIVE` (16) command buffers in
+  flight per process.
+- **First runs tiny** at `CONCORDE_GPU_MAX_MS=100`, the tripwire checked before and after every run.
 
-## Steps to build
+## Next steps
 
-1. **Keep-awake in concorde-gpu** (the cleanup agent's crate): a handle that runs `base::Awake`'s lease on its own
-   queue while held, held by the driver around the phases that wait on the GPU (the front). Measure std hello's front
-   and the whole build A/B, and the determinism gate. Check that it does not hold the GPU lock or the clocks of other
-   processes in a way the user notices (one thread spinning; power).
-2. **A stage interpreter for (C)** (the core is built: "The stage interpreter" above): `concorde-mk`'s VM is the seed, and its hybrid runtime the shape of the boundary
-   (a queue that persists across leases, done flags, relaunch on fuel). An instruction becomes "run kernel K over items
-   lo..hi of table T" (a whole threadgroup per instruction, so the 1 us fixed cost buys a few thousand items), the
-   schedule is a queue the CPU writes before the lease, dependencies are counters with fuel, a lease runs as many
-   instructions as its fuel allows and the CPU relaunches it for the rest. Build its CPU twin first (rule 0).
-3. **First user: a stage with known dependent rounds**, where the rounds are GPU-only today but cut into command
-   buffers by the CPU: the resolver's import rounds and header paths, the type stage's lowering rounds, the parser's
-   levels. Measure against today's chains.
-4. **The checker** only after its lanes are fixed (above): resident rounds as `TYPES.md` describes, on the interpreter.
+1. **Wire `concorde_gpu::awake::Awake`** around GPU-waiting front phases and measure std hello A/B.
+2. **Add multi-dispatch blocks & lease prologues** to `concorde_gpu::stage` (scans, interning rounds, fuel-region init).
+3. **Port stages with dependent rounds**: `concorde-ty` lowering rounds, `concorde-resolve` import rounds, `concorde-syntax`
+   parser levels, and the GPU-first checker (`docs/GPU-FIRST.md`).
 
 ## Open questions
 

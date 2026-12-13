@@ -28,14 +28,6 @@ use concorde_layout::calc_coro::{CoroLayout, CoroShape, SavedLocal, coroutine_la
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
-/// Debugging aid (`CONCORDE_CORO_DEBUG`): `1` prints each coroutine's layout, saved locals and conflicts and each
-/// coloured function's objects, room, conflicts and events (and why a function was not coloured, `colour.rs`); `2` also
-/// a coroutine's ops with their events and folded branches (and on an analysis error); `3` the conflict observations.
-pub fn debug_level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("CONCORDE_CORO_DEBUG").map_or(0, |v| v.parse().unwrap_or(1)))
-}
-
 /// A read of the object.
 pub const EV_USE: u8 = 0;
 /// A write of all of it.
@@ -298,28 +290,7 @@ impl Fx<'_, '_, '_> {
             return Err("a coroutine local aligned to more than 16 bytes".into());
         }
         let (flow, entry) = self.body_flow();
-        let an = match Analysis::run(self, &flow, entry) {
-            Ok(a) => a,
-            Err(e) => {
-                if debug_level() == 2 {
-                    for (i, op) in flow.ops.iter().enumerate() {
-                        let blk = flow.blocks.iter().position(|b| b.0 == i).map_or(String::new(), |b| format!("B{b}:"));
-                        let ev: Vec<String> = c_events_at(self, flow.base + i);
-                        eprintln!(
-                            "{blk:>6} {i:5} op{:<3} t{} f{} d{} a{} b{} {}",
-                            op.code,
-                            op.ty,
-                            op.flags,
-                            op.d,
-                            op.a,
-                            op.b,
-                            ev.join(" ")
-                        );
-                    }
-                }
-                return Err(e);
-            }
-        };
+        let an = Analysis::run(self, &flow, entry)?;
         let shape = Rc::new(an.shape.clone());
         let cty = c.cty;
         match self.cx.lc.tcx.coro_body.get(&cty) {
@@ -338,30 +309,6 @@ impl Fx<'_, '_, '_> {
             ul.push(self.tl(u)?.l.clone());
         }
         let lay = coroutine_layout(&ul, &shape).map_err(|e| format!("coroutine layout: {e}"))?;
-        if debug_level() > 0 {
-            an.debug(self, &lay);
-            if debug_level() == 2 {
-                for (i, op) in flow.ops.iter().enumerate() {
-                    let blk = flow.blocks.iter().position(|b| b.0 == i).map_or(String::new(), |b| format!("B{b}:"));
-                    let ev: Vec<String> = c_events_at(self, flow.base + i);
-                    let f = match an.folds.get(&i) {
-                        Some(Fold::Taken) => " FOLD-taken",
-                        Some(Fold::NotTaken) => " FOLD-not",
-                        None => "",
-                    };
-                    eprintln!(
-                        "{blk:>6} {i:5} op{:<3} t{} f{} d{} a{} b{} {}{f}",
-                        op.code,
-                        op.ty,
-                        op.flags,
-                        op.d,
-                        op.a,
-                        op.b,
-                        ev.join(" ")
-                    );
-                }
-            }
-        }
         self.coro_patch(&flow, &an, &lay)
     }
 
@@ -537,8 +484,6 @@ struct Analysis {
     /// Branches on flags whose value is known (relative op index).
     folds: FxMap<usize, Fold>,
     shape: CoroShape,
-    /// For the debug print: the objects saved per suspension point.
-    saved_objs: Vec<Vec<usize>>,
 }
 
 impl Analysis {
@@ -1031,12 +976,8 @@ impl Analysis {
         }
         let saved_list: Vec<usize> = (fixed..n_objs).filter(|&o| any_obj[o]).collect();
         if !saved_list.is_empty() {
-            let dbg3 = debug_level() == 3;
             let observe = |rs: &[u64], conflicts: &mut Vec<u64>| {
                 let cur: Vec<usize> = saved_list.iter().copied().filter(|&o| bit(rs, o)).collect();
-                if dbg3 && cur.len() > 1 {
-                    eprintln!("  observe {cur:?}");
-                }
                 for &a in &cur {
                     for &b in &cur {
                         let i = obj_local[a] as usize * n + obj_local[b] as usize;
@@ -1049,9 +990,6 @@ impl Analysis {
                 let (s, _) = flow.blocks[b];
                 let (mut rs, mut bo, mut dd) = (rs0, bo_in[b].clone(), dd_in[b].clone());
                 let mut pend = vec![0u64; w];
-                if dbg3 {
-                    eprintln!(" block {b} at {s}");
-                }
                 // (As rustc, at each op after its early effects and at the block's end, not at its entry: a landing
                 // pad's entry joins states its storage-ending marker cuts down.)
                 for i in s..stop[b] {
@@ -1101,59 +1039,6 @@ impl Analysis {
             saved_units,
             folds,
             shape: CoroShape { locals, variant_fields, conflicts },
-            saved_objs,
         })
     }
-
-    fn debug(&self, fx: &mut Fx, lay: &CoroLayout) {
-        let name = fx.cx.show(fx.coro.as_ref().unwrap().cty);
-        let c = fx.coro.as_ref().unwrap();
-        eprintln!(
-            "coro {}: size {} align {}, {} objects, {} saved locals, tag {:?} at {}",
-            name,
-            lay.layout.size,
-            lay.layout.align,
-            c.objs.len(),
-            self.shape.locals.len(),
-            lay.tag,
-            lay.tag_offset
-        );
-        for (k, (objs, units)) in self.saved_objs.iter().zip(&self.saved_units).enumerate() {
-            let o: Vec<String> = objs
-                .iter()
-                .map(|&o| format!("obj{o}({}B@{})", c.objs[o].size, lay.local_offsets[self.obj_local[o] as usize]))
-                .collect();
-            let u: Vec<String> = units
-                .iter()
-                .map(|&u| {
-                    format!(
-                        "slot{}({}B@{})",
-                        self.units[u].off, self.units[u].size, lay.local_offsets[self.unit_local[u] as usize]
-                    )
-                })
-                .collect();
-            eprintln!("  suspend {k}: {} | {}", o.join(" "), u.join(" "));
-        }
-        let n = self.shape.locals.len();
-        let mut pairs = vec![];
-        for a in 0..n {
-            for b in a + 1..n {
-                if self.shape.conflict(a, b) {
-                    pairs.push(format!("{a}-{b}"));
-                }
-            }
-        }
-        eprintln!("  conflicts: {}", pairs.join(" "));
-    }
-}
-
-fn c_events_at(fx: &Fx, at: usize) -> Vec<String> {
-    let c = fx.coro.as_ref().unwrap();
-    c.events
-        .iter()
-        .filter(|e| e.0 as usize == at)
-        .map(|e| {
-            format!("{}:{}", ["use", "def", "part", "borrow", "dead", "move", "alloc", "deadall"][e.1 as usize], e.2)
-        })
-        .collect()
 }

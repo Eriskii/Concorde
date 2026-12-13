@@ -1,0 +1,220 @@
+//! The server's state for one expansion: its handles (token streams, spans, saved spans), its diagnostics, and what it
+//! asks the compiler. Handles are valid within the expansion, as the bridge's are.
+
+use super::stream::{get_sp, put_sp};
+use super::tokens::*;
+use super::wire::{R, W};
+use super::Io;
+use std::collections::HashMap;
+
+/// What the compiler says about a span (`span_info`).
+#[derive(Clone)]
+pub(super) struct SpanInfo {
+    pub file: String,
+    pub local: Option<String>,
+    pub line: u32,
+    pub col: u32,
+    pub byte_lo: u32,
+    pub byte_hi: u32,
+    pub text: Option<String>,
+}
+
+pub(super) struct Diag {
+    pub level: u8,
+    pub msg: String,
+    pub spans: Vec<Sp>,
+}
+
+/// Bridge calls by method (`with_api!`'s number) and the server's time in each (`CONCORDE_PM_LOG`, a dev aid).
+#[derive(Default)]
+pub(super) struct Stats {
+    pub calls: [u64; 32],
+    pub ns: [u64; 32],
+}
+
+pub(super) struct Server<'a> {
+    pub io: &'a mut Io,
+    pub env: &'a [(String, String)],
+    streams: Vec<Option<Ts>>,
+    spans: Spans,
+    pub saved: Vec<Sp>,
+    pub diags: Vec<Diag>,
+    pub call_site: Sp,
+    info: HashMap<Sp, SpanInfo>,
+    pub stats: Option<Box<Stats>>,
+    /// The answer to the client's last request (`bridge::Dispatch`).
+    pub reply: W,
+}
+
+impl<'a> Server<'a> {
+    pub fn new(io: &'a mut Io, env: &'a [(String, String)], call_site: Sp) -> Server<'a> {
+        Server {
+            io,
+            env,
+            streams: vec![],
+            spans: Spans::new(),
+            saved: vec![],
+            diags: vec![],
+            call_site,
+            info: HashMap::new(),
+            stats: std::env::var_os("CONCORDE_PM_LOG").map(|_| Box::default()),
+            reply: W::with_capacity(1 << 12),
+        }
+    }
+
+    /// A new handle for `ts`.
+    pub fn ts(&mut self, ts: Ts) -> u32 {
+        self.streams.push(Some(ts));
+        self.streams.len() as u32
+    }
+
+    /// The stream of handle `h`, which ends.
+    pub fn take(&mut self, h: u32) -> Ts {
+        self.streams
+            .get_mut((h as usize).wrapping_sub(1))
+            .and_then(Option::take)
+            .expect("use-after-free in `proc_macro` handle")
+    }
+
+    /// The stream of handle `h`, which stays.
+    pub fn get(&self, h: u32) -> Ts {
+        self.streams
+            .get((h as usize).wrapping_sub(1))
+            .and_then(Clone::clone)
+            .expect("use-after-free in `proc_macro` handle")
+    }
+
+    /// The handle of span `s`.
+    pub fn span(&mut self, s: Sp) -> u32 {
+        self.spans.intern(s)
+    }
+
+    /// The span of handle `h`.
+    pub fn sp(&self, h: u32) -> Sp {
+        self.spans.get(h)
+    }
+
+    /// A request to the compiler, answered at once (the compiler serves it from its own state).
+    pub fn ask(&mut self, w: &W) -> Vec<u8> {
+        let mut m = W::with_capacity(w.len() + 1);
+        m.u8(b'C');
+        m.raw(w.as_slice());
+        self.io.send(&m);
+        self.io.recv()
+    }
+
+    /// `Span::parent`, asked of the compiler (which knows the expansions).
+    pub fn parent(&mut self, s: Sp) -> Option<Sp> {
+        if s.ctx == 0 {
+            return None;
+        }
+        let mut w = W::new();
+        w.u8(4);
+        put_sp(&mut w, s);
+        let b = self.ask(&w);
+        let mut r = R::new(&b);
+        if r.u8() == 0 {
+            Some(get_sp(&mut r))
+        } else {
+            None
+        }
+    }
+
+    pub fn span_info(&mut self, s: Sp) -> SpanInfo {
+        if let Some(i) = self.info.get(&s) {
+            return i.clone();
+        }
+        let mut w = W::new();
+        w.u8(2);
+        put_sp(&mut w, s);
+        let b = self.ask(&w);
+        let mut r = R::new(&b);
+        let i = SpanInfo {
+            file: r.str().to_string(),
+            local: r.opt_str().map(str::to_string),
+            line: r.u32(),
+            col: r.u32(),
+            byte_lo: r.u32(),
+            byte_hi: r.u32(),
+            text: r.opt_str().map(str::to_string),
+        };
+        self.info.insert(s, i.clone());
+        i
+    }
+}
+
+/// The expansion's spans by handle (handle `h` is `all[h - 1]`), and from a span to its handle: open addressing over
+/// a power-of-two table of handles (0: empty, at most half full), read and written through raw addresses (a span's
+/// handle is asked for every token the client gets).
+struct Spans {
+    all: Vec<Sp>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl Spans {
+    fn new() -> Spans {
+        Spans { all: Vec::with_capacity(256), slots: vec![0; 1024], mask: 1023 }
+    }
+
+    fn hash(s: Sp) -> usize {
+        let a = (s.lo as u64 | (s.hi as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let b = (s.ctx as u64 | (s.file as u64) << 32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        let h = a ^ b;
+        (h ^ h >> 29) as usize
+    }
+
+    fn get(&self, h: u32) -> Sp {
+        let i = (h as usize).wrapping_sub(1);
+        if i >= self.all.len() {
+            panic!("proc-macro server: span handle {h} unknown");
+        }
+        // SAFETY: `i` is in `all`.
+        unsafe { *((self.all.as_ptr() as usize + i * std::mem::size_of::<Sp>()) as *const Sp) }
+    }
+
+    fn intern(&mut self, s: Sp) -> u32 {
+        if (self.all.len() + 1) * 2 > self.mask + 1 {
+            self.grow();
+        }
+        let (slots, all) = (self.slots.as_mut_ptr() as usize, self.all.as_ptr() as usize);
+        let mut i = Spans::hash(s) & self.mask;
+        // At most half full: an empty slot ends the walk.
+        loop {
+            let at = slots + i * 4;
+            // SAFETY: `i <= mask`, inside `slots`; a handle in a slot is in `all`.
+            let h = unsafe { *(at as *const u32) };
+            if h == 0 {
+                self.all.push(s);
+                let h = self.all.len() as u32;
+                // SAFETY: as above (`slots` did not move).
+                unsafe { *(at as *mut u32) = h };
+                return h;
+            }
+            // SAFETY: as above.
+            let t = unsafe { *((all + (h as usize - 1) * std::mem::size_of::<Sp>()) as *const Sp) };
+            if t.lo == s.lo && t.hi == s.hi && t.ctx == s.ctx && t.file == s.file {
+                return h;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let size = (self.mask + 1) * 2;
+        self.slots = vec![0; size];
+        self.mask = size - 1;
+        let slots = self.slots.as_mut_ptr() as usize;
+        for (k, s) in self.all.iter().enumerate() {
+            let mut i = Spans::hash(*s) & self.mask;
+            // SAFETY: `i <= mask`; the new table is at most a quarter full.
+            unsafe {
+                while *((slots + i * 4) as *const u32) != 0 {
+                    i = (i + 1) & self.mask;
+                }
+                *((slots + i * 4) as *mut u32) = k as u32 + 1;
+            }
+        }
+    }
+}

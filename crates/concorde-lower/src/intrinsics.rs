@@ -14,7 +14,7 @@ impl Fx<'_, '_, '_> {
     /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`); an impl that constrains lifetimes does
     /// not apply (`Cx::implements_dyn_reflect`).
     pub fn trait_info_of(&mut self, def: u32, args: &[u32], argn: &[u32], ret: u32) -> R<Option<V>> {
-        if self.cx.name_of(def) != "trait_info_of" || !self.cx.path(def).starts_with("core::any::") {
+        if self.cx.name_str(def) != "trait_info_of" || !self.cx.path(def).starts_with("core::any::") {
             return Ok(None);
         }
         let mut r = *argn.first().ok_or("trait_info_of without a receiver")?;
@@ -30,7 +30,7 @@ impl Fx<'_, '_, '_> {
             return Err(not_const());
         }
         let e = self.cx.ent(ct);
-        if !matches!(self.cx.name_of(e[1]).as_str(), "type_id" | "of") {
+        if !matches!(self.cx.name_str(e[1]), "type_id" | "of") {
             return Err(not_const());
         }
         let t0 = *self.cx.list(e[2]).first().ok_or_else(not_const)?;

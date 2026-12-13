@@ -1,6 +1,6 @@
 //! `concorde-oracle --typeck` records, parsed for the comparison.
 
-use std::collections::{HashMap, HashSet};
+use concorde_cpu::{FxMap, FxSet};
 
 #[derive(Clone, Debug)]
 pub struct ORec {
@@ -23,13 +23,13 @@ pub struct OBody {
     pub nodes: usize,
     pub errors: bool,
     /// Span key (`file:lo-hi`) -> expression / pattern records.
-    pub recs: HashMap<String, Vec<ORec>>,
-    pub callees: HashMap<String, Vec<OCallee>>,
-    pub adjusts: HashMap<String, Vec<String>>,
+    pub recs: FxMap<String, Vec<ORec>>,
+    pub callees: FxMap<String, Vec<OCallee>>,
+    pub adjusts: FxMap<String, Vec<String>>,
     /// Closure def path -> inferred kind (`Fn`, `FnMut`, `FnOnce`).
-    pub closures: HashMap<String, String>,
+    pub closures: FxMap<String, String>,
     /// Closure def path -> captures `(place, kind, type)` in order.
-    pub captures: HashMap<String, Vec<(String, String, String)>>,
+    pub captures: FxMap<String, Vec<(String, String, String)>>,
 }
 
 pub fn strip_ctor(s: &str) -> String {
@@ -65,8 +65,8 @@ pub fn select(text: &str, max_nodes: usize) -> Vec<(String, usize)> {
     v
 }
 
-pub fn parse(text: &str, want: &HashSet<String>) -> HashMap<String, OBody> {
-    let mut out: HashMap<String, OBody> = HashMap::new();
+pub fn parse(text: &str, want: &FxSet<String>) -> FxMap<String, OBody> {
+    let mut out: FxMap<String, OBody> = FxMap::default();
     for l in text.lines() {
         let mut it = l.split('\t');
         let (Some(tag), Some(key)) = (it.next(), it.next()) else { continue };
@@ -89,7 +89,7 @@ pub fn parse(text: &str, want: &HashSet<String>) -> HashMap<String, OBody> {
                 }
             }
             if want.contains(body) {
-                let fields: HashMap<&str, &str> = it.filter_map(|f| f.split_once('=')).collect();
+                let fields: FxMap<&str, &str> = it.filter_map(|f| f.split_once('=')).collect();
                 let f = |n: &str| fields.get(n).unwrap_or(&"").to_string();
                 let b = out.entry(body.to_string()).or_default();
                 b.captures.entry(key.to_string()).or_default().push((f("place"), f("kind"), f("ty")));
@@ -102,7 +102,7 @@ pub fn parse(text: &str, want: &HashSet<String>) -> HashMap<String, OBody> {
         }
         // Records are sorted by tag, so `adjust` and `callee` lines come before the `body` line of their body.
         let b = out.entry(body.to_string()).or_default();
-        let fields: HashMap<&str, &str> = it.filter_map(|f| f.split_once('=')).collect();
+        let fields: FxMap<&str, &str> = it.filter_map(|f| f.split_once('=')).collect();
         match tag {
             "expr" | "pat" | "block" => {
                 let t: &'static str = match tag {

@@ -1,8 +1,5 @@
-//! Digests of large outputs (the front's digest, the stage hashes of `CONCORDE_BODY_HASH`): 128 bits from AES rounds,
-//! eight 16-byte lanes over 128-byte strides, each block entering as the round key of its lane's state, the lanes
-//! folded and finished with keyed rounds (as gxhash does). 67-133 GB/s on one core against FNV-1a's 0.9
-//! (`concorde-silicon`'s `silicon_hash`). The keys are fixed: the same bytes always digest the same. Not a
-//! cryptographic hash: a fingerprint of the compiler's own data.
+//! Non-cryptographic 128-bit digests of large compiler outputs using eight 16-byte AES-round lanes over 128-byte
+//! strides with fixed keys. The same bytes always produce the same digest.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 mod hw {

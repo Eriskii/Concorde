@@ -37,7 +37,7 @@ use concorde_layout::{AdtTable, HeaderCx};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -55,7 +55,7 @@ struct Phase<'a> {
     table: &'a Arc<AdtTable>,
     fids: &'a FxMap<Key, FuncId>,
     queue: &'a [Key],
-    strs: &'a HashMap<Vec<u8>, u32>,
+    strs: &'a FxMap<Vec<u8>, u32>,
     vtables: &'a FxMap<(u32, u32), u32>,
     statics: &'a FxMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
@@ -66,7 +66,8 @@ struct Phase<'a> {
     panic_abort: bool,
     user_ovf: bool,
     panic_handler: Option<u32>,
-    locs: &'a HashMap<(String, u32, u32), u32>,
+    locs: &'a FxMap<(u32, u32, u32), u32>,
+    sh: &'a Arc<crate::shared::Shared>,
 }
 
 /// Everything one shard starts from.
@@ -156,8 +157,12 @@ fn start_cx<'a>(
         let _s = trace::span("lower: shard setup: interner");
         ph.tcx.clone()
     };
-    let hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
-    Cx {
+    let mut hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
+    let layouts = ph.sh.layouts.get().cloned();
+    if layouts.is_some() {
+        hcx.shared_below = ph.tcx.ents.len() as u32;
+    }
+    let mut cx = Cx {
         fids: ph.fids.clone(),
         queue: ph.queue.to_vec(),
         strs: ph.strs.clone(),
@@ -171,11 +176,14 @@ fn start_cx<'a>(
         user_ovf: ph.user_ovf,
         panic_handler: ph.panic_handler,
         locs: ph.locs.clone(),
+        sh: ph.sh.clone(),
         owners,
         static_vals: ph.static_vals.clone(),
         prior,
         ..Cx::new(f, w, sess, prov, hcx)
-    }
+    };
+    cx.lc.table = layouts;
+    cx
 }
 
 impl<'a> Shard<'a> {
@@ -197,17 +205,7 @@ impl<'a> Shard<'a> {
         cx.deferred = Some(vec![]);
         cx.refs = Some(Box::default());
         let qi = if j.index == 0 { 0 } else { cx.queue.len() };
-        let dr = Drain {
-            slow: Default::default(),
-            qi,
-            statics_done: cx.static_list.len(),
-            phase_a: false,
-            stencils: StencilCheck::new(),
-            flat: match crate::flat::Mode::from_env() {
-                crate::flat::Mode::Off => None,
-                mode => Some(Box::new(crate::flat::Shard::new(mode))),
-            },
-        };
+        let dr = Drain { qi, statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::new() };
         Ok(Shard {
             index: j.index,
             cx,
@@ -256,12 +254,6 @@ pub(crate) struct Lowered {
     pub kept: Option<crate::prior::Kept>,
 }
 
-/// The flat output once emitted, with its batches, GPU and thread time and `gpucheck` differences.
-type FlatDone = (crate::flat::FlatOut, usize, f64, f64, Vec<String>);
-
-/// Where the emitter put each shard's flat functions and their code bound (`CONCORDE_FLAT` twin, gpu, gpucheck).
-type FlatPlaced = Result<(Vec<Vec<crate::flat::Placed>>, Vec<u64>), String>;
-
 /// Lowers `opts.roots` and everything they need over `opts.shards` shards started from the state in `cx` and `m`
 /// (`main` and the `#[panic_handler]` declared, nothing lowered), then merges the shards' modules after `m`. Adds the
 /// shards' counts, stubs (reached from `main` or not) and roots to `st`.
@@ -293,7 +285,7 @@ pub(crate) fn run<'a>(
     // prior's functions are not queued: its log has them all, in order (`lower_all`).
     let start: Vec<u32> = match cx.refs.as_deref() {
         Some(r) => {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = concorde_cpu::FxSet::default();
             r.log
                 .iter()
                 .filter_map(|e| if let crate::refs::Ev::Func(f) = *e { Some(f) } else { None })
@@ -309,6 +301,10 @@ pub(crate) fn run<'a>(
         base.sort_unstable_by_key(|x| x.1);
         (Prefix::of(&cx.lc.tcx.solver.tcx), base)
     });
+    // The shards' common interner prefix is this context's interner now: its types' layouts are shared.
+    let _ = cx.sh.prefix.set(Prefix::of(&cx.lc.tcx.solver.tcx));
+    let _ =
+        cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(cx.lc.tcx.solver.tcx.ents.len())));
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),
@@ -326,6 +322,7 @@ pub(crate) fn run<'a>(
         user_ovf: cx.user_ovf,
         panic_handler: cx.panic_handler,
         locs: &cx.locs,
+        sh: &cx.sh,
     };
     let mut jobs: Vec<Option<Job>> = vec![];
     let (base_copy, owners) = (&bm, &owners);
@@ -355,48 +352,23 @@ pub(crate) fn run<'a>(
     let fault = Fault::default();
     let (outs, outs_ready): (Mutex<Vec<Option<R<Out>>>>, _) =
         (Mutex::new((0..n).map(|_| None).collect()), Condvar::new());
-    let flat_mode = crate::flat::Mode::from_env();
-    let (flat_placed, flat_ready): (Mutex<Option<FlatPlaced>>, _) = (Mutex::new(None), Condvar::new());
-    let mut flat_done: Option<FlatDone> = None;
     let mut err: Option<String> = None;
     let mut t_work = 0.0;
-    let (flat_tx, flat_rx) = std::sync::mpsc::channel::<(usize, Option<crate::flat::emit::Sealed>)>();
     // One shard per thread, started in a tree (each thread start is serial): this thread starts `FAN` threads, each of
     // which starts its share of the others before its own shard.
     let body = |i: usize| {
         let (jobs, outs, outs_ready, pool, fault) = (&jobs, &outs, &outs_ready, &pool, &fault);
-        let (flat_placed, flat_ready) = (&flat_placed, &flat_ready);
-        let flat_tx = flat_tx.clone();
-        let mut sent = false;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Out> {
             let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
             let mut sh = Shard::new(j)?;
             let span = trace::span_with(|| format!("lower: shard {i} work"));
-            crate::prof::enabled();
             sh.claim_work(pool, i, opts, fault)?;
             drop(span);
-            crate::prof::flush();
-            let (placed, bound) = if flat_mode.emits() {
-                let sealed = sh.dr.flat.as_mut().and_then(|f| f.seal());
-                sent = true;
-                let _ = flat_tx.send((i, sealed));
-                let mut g = flat_placed.lock().unwrap();
-                while g.is_none() {
-                    g = flat_ready.wait(g).unwrap();
-                }
-                let (placed, bound) = g.as_ref().unwrap_or_else(|| unreachable!()).clone()?;
-                (placed[i].clone(), bound[i])
-            } else {
-                (vec![], 0)
-            };
-            sh.finish(placed, bound)
+            sh.finish()
         }))
         .unwrap_or_else(|_| Err("lowering shard panicked".into()));
         if r.is_err() {
             pool.abort();
-        }
-        if !sent && flat_mode.emits() {
-            let _ = flat_tx.send((i, None));
         }
         outs.lock().unwrap()[i] = Some(r);
         outs_ready.notify_all();
@@ -411,31 +383,6 @@ pub(crate) fn run<'a>(
             let fault = &fault;
             s.spawn(move || fault.run(ops, blocks))
         };
-        // The flat functions each shard walked are emitted on a thread of their own once the shard is done.
-        let flat_h = flat_mode.emits().then(|| {
-            let sc = crate::flat::emit::SendCtx(ctx);
-            let (flat_placed, flat_ready) = (&flat_placed, &flat_ready);
-            s.spawn(move || -> Result<FlatDone, String> {
-                let sc = sc;
-                let _span = trace::span("lower: flat emission");
-                // (The shards wait for the placements: they are published whatever happens here.)
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut em = crate::flat::emit::Emitter::new(flat_mode, Some(sc.0), n);
-                    let mut r = Ok(());
-                    for (i, sealed) in flat_rx.iter().take(n) {
-                        if let (Ok(()), Some(x)) = (&r, sealed) {
-                            r = em.run(i, x);
-                        }
-                    }
-                    r.and_then(|()| em.finish()).map(|()| em.done())
-                }))
-                .unwrap_or_else(|_| Err("flat emission panicked".into()));
-                *flat_placed.lock().unwrap() =
-                    Some(r.as_ref().map(|d| (d.placed.clone(), d.bound.clone())).map_err(|e| e.clone()));
-                flat_ready.notify_all();
-                r.map(|d| (d.out, d.batches, d.gpu_ms, d.ms, d.mismatches))
-            })
-        });
         let fan = FAN.min(n);
         for g in 0..fan {
             std::thread::Builder::new()
@@ -461,13 +408,6 @@ pub(crate) fn run<'a>(
         }
         drop(g);
         t_work = t0.elapsed().as_secs_f64() * 1e3;
-        if let Some(h) = flat_h {
-            match h.join() {
-                Ok(Ok(d)) => flat_done = Some(d),
-                Ok(Err(e)) => err = Some(e),
-                Err(_) => err = Some("flat emission panicked".into()),
-            }
-        }
         fault.done.store(true, Ordering::Release);
         pf.thread().unpark();
     });
@@ -483,10 +423,7 @@ pub(crate) fn run<'a>(
         return Err(e);
     }
     drop(jobs);
-    if crate::prof::enabled() {
-        eprint!("{}", crate::prof::report());
-    }
-    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, flat_done, &start, keep_start, t0, t_work)
+    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, &start, keep_start, t0, t_work)
 }
 
 /// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base the shards hold so far,

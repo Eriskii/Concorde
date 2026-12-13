@@ -5,8 +5,8 @@
 #
 # Builds the driver, check and front examples, then runs M1-M8, M10 (several crates), M11 (test programs built with
 # `--test`), M12 (proc macros), the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the
-# fuzzer's fixed seeds, the std hello (byte-identical builds, the program's output), determinism, the flat lowering
-# path, the oracle check, the kernels' twin tests and the front digest. Stops before anything touches the GPU if the
+# fuzzer's fixed seeds, the std hello (byte-identical builds, the program's output), determinism, the oracle check, the
+# kernels' twin tests and the front digest. Stops before anything touches the GPU if the
 # tripwire is set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
 
@@ -102,11 +102,6 @@ case "$rep" in *"check: 1 distinct"*"lower: 1 distinct"*) ;; *) fail=1 ;; esac
 case "$frep" in *" 1 distinct"*) ;; *) fail=1 ;; esac
 
 tripped
-# The flat lowering path (off by default) against the lowerer, function by function: it must stay equal.
-flat=$(CONCORDE_FLAT=check target/release/concorde build "$hello" -o "$OUT/flat-hello" 2>&1 | grep -E '^flat check:')
-echo "flat: ${flat:-no flat check line}"
-
-tripped
 target/release/examples/check --max-nodes 400 --limit 100000 --threads 8 --oracle "core=$ORACLE/check-core" \
     --oracle "alloc=$ORACLE/check-alloc" --oracle "std=$ORACLE/check-std" >"$OUT/check.log" 2>&1
 printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")" \
@@ -141,7 +136,7 @@ echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (fron
 # the logs stay, unless CONCORDE_GATES_KEEP is set.
 if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
     for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo fuzz; do rm -rf "$OUT/$set"; done
-    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello" "$OUT/det" "$OUT/rep"
+    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/det" "$OUT/rep"
 fi
 tripped
 exit "$fail"

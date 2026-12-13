@@ -7,7 +7,7 @@ index) -> the `World` the checker and the lowering read. Every seam between two 
 
 | module | seam | what the receiving stage needs |
 | --- | --- | --- |
-| `adapt` | load -> expand | the token, source and arena columns (handed over without a copy when the allocator can adopt them, `Loaded::take_columns` / `take_src`; else copied on all cores), compact crate ids (`CrateMap`; crates not loaded left out; a user crate whose root file has no tokens gets a `FILE` node over none, `empty_user_root`), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or an expansion) to its loaded file through the loader's `(parent module, name)` table |
+| `adapt` | load -> expand | the token, source and arena columns (copied in parallel on all cores), compact crate ids (`CrateMap`; crates not loaded left out; a user crate whose root file has no tokens gets a `FILE` node over none, `empty_user_root`), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or an expansion) to its loaded file through the loader's `(parent module, name)` table |
 | `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`: one contiguous range per crate, expansion outputs under the node the call was a child of (after the written children, in rustc's expansion order: `order.rs`, a pre-order walk of the expansion tree, which numbers `{impl#N}` and `{extern#N}` as rustc does), a crate root's own expansion (the `--test` harness) after the root's items, expanded calls and cfg-dead subtrees dropped, `FILE` roots separate with `ModFile` pairs; clean subtrees are copied as runs of old nodes (`place.rs`) |
 | `splice/body` | expand -> resolve, ty | each parsed body under its leaf: macro nodes replaced by their expansion roots (a `field_of!` `TY_MACRO` stays over its container type), an attribute macro's or derive's output on a statement or expression in its place, items inside bodies as in headers, item-free body subtrees flagged `NOT_HEADER` (the type stage skips them) |
 | `splice/deleg` | expand -> resolve, ty | fn delegation (`reuse`): each delegated fn an `FN` (named by its rename or last segment), a list's `REUSE` kept with an `FN` per `REUSE_ITEM`, a glob's with an `FN` per fn of its trait (found by name before resolve, checked after); `concorde-check` `prep/deleg.rs` gives them signatures and bodies |
@@ -21,7 +21,6 @@ index) -> the `World` the checker and the lowering read. Every seam between two 
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |
 | `world`, `errors` | front -> caller | `world_of` (the splice through collect, for every crate or for the host's crates of a shared world), `World`, `WorldRest`; the front's errors |
 | `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of collect (the driver flattens every body there, `concorde_check::prep::preflat`) |
-| `replay` | -> tests | the front with no GPU work and the GPU stages' CPU twins with their loop counts, for inputs that misbehaved on the GPU (`examples/cpu_replay.rs`, `tests/replay.rs`) |
 
 `concorde-lex` pre-seeds the names the stages look for (`sym::S_*`; the dynamic symbols start at `FIRST_DYNAMIC`), and
 `LexOutput::from_columns` wraps the front's buffers.
@@ -92,8 +91,7 @@ What is final when, with the deferral:
 (about 4 ms for the 150 MB of staged columns, 4 more for the type stage's tables). So the type stage's tables
 (`concorde_ty::Reserve`), the splice's columns and the token buffers are allocated before the expansion, faulted in on
 threads of their own, and made resident by a command buffer that touches one element of each while the CPU expands;
-the resolver's tables likewise during the splice (`concorde_resolve::reserve`). The GPU's clocks are kept up during the
-long CPU stages (`concorde_gpu::boot::pump_start`).
+the resolver's tables likewise during the splice (`concorde_resolve::reserve`).
 
 **Threads.** The expander's pool and the item parser's leave the utility class for user-initiated once the device is up
 (`concorde_cpu::note_boot_done`; at utility they lose the cores to other processes: the build 229 -> 217 ms at load
@@ -132,32 +130,13 @@ header paths 7.2, collect 6.2 ms; the front 110 ms of a 213 ms build. On the std
 
 - `cargo run --release -p concorde-front --example front_timing -- [--bodies [--defer]] [--digest] [--repeat N]
   [--unresolved N] [--diags] [--lazy]`: the per-stage breakdown on the std graph. `--digest` hashes every output the
-  later stages read (gates.sh hashes its lines: `de4134c4cbfafdc5`); a refactor must leave it unchanged. `--repeat N`
-  counts the distinct digests of N fronts in one process (gates.sh's determinism line).
-- `--example expand_timing [-- --runs N]`: the load and the item rounds alone on the CPU, on the driver's allocator.
-- `--example body_twin [-- --lazy] [--threads N] [--unresolved N] [--dump FILE]`: the body resolver's twin over every
-  body, with the loop maxima the fuel budgets come from. `--example resolve_fuel`, `--example cpu_replay <file.rs>` (no GPU work), `--example
-  parse_cache FILE` (the tokens in `cpu_bench`'s cache format, `docs/SPEED.md`).
+  later stages read; `--repeat N` counts the distinct digests of N fronts in one process (gates.sh's determinism line).
 - Tests: `cargo test --release -p concorde-front -- --test-threads=1` (the std graph through the front; the oracle tests
   need `CONCORDE_ORACLE_DUMPS`, a directory with `{core,alloc,std}/{resolve,sigs,items}.txt` from `concorde-oracle`).
 - Environment: `CONCORDE_FRONT_TRACE=1` prints each stage's and round's numbers on stderr (the loader's included);
   its comma-separated words add `files` (a line per loaded file), `imports` (imports that found nothing) and `errors`
   (every syntax error, not just the first). `CONCORDE_FRONT_BODY_PATHS=0` leaves every body's paths and the header pass
-  out (for the first runs of a changed body kernel, GPU safety rule 0). `CONCORDE_BODY_PARSE=cpu` parses the bodies with
-  the CPU twin. `CONCORDE_FRONT_PUMP=0` (read by the driver too) turns off the GPU clock pump.
-
-## Tried and not kept
-
-- The header pass without the deferral only adds its own time, so without `defer_body_paths` the full body pass runs
-  before collect. The header pass over only the 3,593 bodies that hold items: no faster (the longest walks are among
-  them).
-- Every body's paths beside collect instead of behind it: the two took 19-20 ms together and collect, which the front
-  waits for, was as slow as the body paths (last in `26211dcc` as `CONCORDE_FRONT_EARLY_BODY_PATHS=beside`).
-- Loader scheduling discovery first, more loader workers, the big files' walk split across workers, each spliced file
-  emitted once into rows, macro_rules waves of few tokens on the calling thread: no gain (`docs/SPEED.md`).
-- The A/B switches of the front's overlaps (the chain, the early and deferred batches, the rooms and prefaults,
-  buffer recycling, the reserves, the next world's buffers, the pipeline prewarm; each measured in `docs/SPEED.md`)
-  were removed once they won; the last commit with them is `26211dcc`.
+  out. `CONCORDE_BODY_PARSE=cpu` parses the bodies with the CPU twin.
 
 ## Known gaps
 

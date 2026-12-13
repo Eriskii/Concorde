@@ -186,9 +186,6 @@ impl Resolved {
             out.gpu_ms.push(self.merge_body_paths(ctx, arena, &out)?);
         }
         out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if bound::stats_on() {
-            bound::print(&out.fuel);
-        }
         Ok(out)
     }
 
@@ -206,9 +203,6 @@ impl Resolved {
             Err(e) if is_fuel(&e) && self.limits.redo => e,
             r => return r,
         };
-        if bound::stats_on() {
-            eprintln!("{e}; the CPU twin resolves the {} bodies", bodies.len());
-        }
         let ta = crate::twin::arena(arena, hyg);
         let t = match heads {
             Some(fl) => crate::twin::resolve_heads(self, &ta, fl.as_slice(), bodies, twin_threads()),

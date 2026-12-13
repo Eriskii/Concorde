@@ -10,7 +10,6 @@ use crate::abi::*;
 use crate::calc::{StructKind, univariant};
 use crate::data::*;
 use crate::repr::*;
-use std::rc::Rc;
 
 /// A saved local of a coroutine: its size, alignment and largest niche (at its offset 0).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -66,7 +65,7 @@ fn saved_layout(l: &SavedLocal) -> L {
     lay.align = l.align.max(1);
     lay.unadjusted_abi_align = lay.align;
     lay.largest_niche = l.niche;
-    Rc::new(lay)
+    std::sync::Arc::new(lay)
 }
 
 /// `coroutine_saved_local_eligibility`: which saved locals go to the prefix, and the variant of the others.
@@ -131,7 +130,7 @@ pub fn coroutine_layout(upvars: &[L], sh: &CoroShape) -> R<CoroLayout> {
     };
     let promoted: Vec<usize> = (0..n).filter(|&l| inel[l]).collect();
     let mut prefix_fields: Vec<L> = upvars.to_vec();
-    prefix_fields.push(Rc::new(Layout::scalar(tag)));
+    prefix_fields.push(std::sync::Arc::new(Layout::scalar(tag)));
     prefix_fields.extend(promoted.iter().map(|&l| locals[l].clone()));
     let prefix = univariant(&prefix_fields, &Repr::default(), StructKind::AlwaysSized)?;
     let FieldsShape::Arbitrary { offsets, in_memory_order } = &prefix.fields else { unreachable!() };

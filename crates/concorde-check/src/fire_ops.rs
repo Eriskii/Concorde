@@ -286,9 +286,6 @@ impl Chk<'_> {
             }
             _ => false,
         };
-        if crate::dbg::on(crate::dbg::DEBUG) {
-            eprintln!("binop op={op} sl={sl:?} sr={sr:?} builtin={builtin} phase={}", self.phase);
-        }
         if builtin {
             let (lk, rk) = (self.shallow(l), self.shallow(r));
             if cmp && sl == Some(5) && sr == Some(5) && self.kind(lk) != self.kind(rk) {

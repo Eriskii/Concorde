@@ -1,10 +1,8 @@
-//! The symbols of what the executable keeps, and the functions listing of `CONCORDE_LOWER_FUNCS` (`lower_all`).
+//! The symbols of what the executable keeps (`lower_all`).
 
-use super::Stats;
 use crate::cx::Cx;
 use crate::inst::Key;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
-use concorde_ty::dump::DefPaths;
 
 /// The symbols of the functions the executable keeps (`mangle.rs`; `ModuleBuf::names`), each made by the context that
 /// lowered it (the shards' by `namer`), and what the executable keeps (`ModuleBuf::strip_plan`, worked out here for
@@ -60,48 +58,4 @@ pub(super) fn symbols(
     }
     m.names = names;
     m.strip_plan = Some(Box::new(plan));
-}
-
-/// `CONCORDE_LOWER_FUNCS`: one line per function (id, name, op count, hash of the ops' codes, types and flags, hash of
-/// the whole ops), then the sizes and hashes of the images.
-pub(super) fn funcs_listing(m: &ModuleBuf, st: &Stats, paths: &DefPaths, inits: &[(FuncId, u32, u32)]) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-    let mut starts: Vec<u32> = ffo.to_vec();
-    starts.sort_unstable();
-    let ops = &m.ops.as_slice()[..m.n_ops];
-    let mut out = String::new();
-    for (f, &lo) in ffo.iter().enumerate() {
-        let hi = starts.get(starts.partition_point(|&s| s <= lo)).map_or(m.n_ops, |&s| s as usize);
-        let (mut shape, mut all) = (DefaultHasher::new(), DefaultHasher::new());
-        for o in &ops[(lo as usize).min(hi)..hi] {
-            (o.code, o.ty, o.flags).hash(&mut shape);
-            (o.code, o.ty, o.flags, o.d, o.a, o.b).hash(&mut all);
-        }
-        let name = st.name(f, paths);
-        let n = hi.saturating_sub(lo as usize);
-        let reached = if st.reachable.get(f) == Some(&true) { "reached" } else { "-" };
-        out.push_str(&format!("{f}\t{name}\t{n}\t{:016x}\t{:016x}\t{reached}\n", shape.finish(), all.finish()));
-    }
-    for (f, _, _) in inits {
-        out.push_str(&format!("static init {}\n", st.name(f.0 as usize, paths)));
-    }
-    let h = |b: &[u8]| {
-        let mut x = DefaultHasher::new();
-        b.hash(&mut x);
-        x.finish()
-    };
-    out.push_str(&format!(
-        "rodata {} {:016x} data {} {:016x} tdata {} {:016x} imports {} relocs {} tlvs {}\n",
-        m.rodata.len(),
-        h(&m.rodata),
-        m.data.len(),
-        h(&m.data),
-        m.tdata.len(),
-        h(&m.tdata),
-        m.imports.len(),
-        m.relocs.len(),
-        m.tlvs.len()
-    ));
-    out
 }

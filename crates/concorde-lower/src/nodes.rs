@@ -1,32 +1,22 @@
-//! Decisions read off the typed body alone, shared by the lowerer (`Fx`) and the flat walk (`flat::build::Fb`): the
-//! walk must decide exactly as the lowerer does, so both take them from here.
+//! Decisions read off the typed body (`Fx`).
 
-use crate::cx::Cx;
+use crate::R;
+use crate::fx::Fx;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
-use concorde_check::typed::TypedBody;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
-/// A walk over one typed body in the world of `Cx`.
-pub trait Body<'a> {
-    /// What a failed query gives: the lowerer's error, or the walk's stop.
-    type Err;
-    fn world(&self) -> &Cx<'a>;
-    fn world_mut(&mut self) -> &mut Cx<'a>;
-    fn typed(&self) -> &TypedBody;
-    /// The type of node `n` before adjustments, in the instance (`Fx::nty`).
-    fn node_ty(&mut self, n: u32) -> Result<u32, Self::Err>;
-
+impl Fx<'_, '_, '_> {
     /// The `i`-th child of `n` that is not an attribute.
     fn kid_at(&self, n: u32, i: usize) -> Option<u32> {
-        let b = &self.typed().body;
+        let b = &self.tb.body;
         b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).nth(i)
     }
 
     /// Whether node `n` makes its value where `expr_dest` says (else that place would be an object nothing uses).
-    fn takes_dest(&self, n: u32) -> bool {
-        let b = &self.typed().body;
+    pub(crate) fn takes_dest(&self, n: u32) -> bool {
+        let b = &self.tb.body;
         match b.kind[n as usize] {
             k::E_CALL | k::E_METHOD | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_IF | k::E_MATCH => {
                 true
@@ -39,8 +29,8 @@ pub trait Body<'a> {
     }
 
     /// Whether node `n` is a place expression (a local, a static, a field, an index, a deref).
-    fn is_place(&self, n: u32) -> bool {
-        let b = &self.typed().body;
+    pub(crate) fn is_place(&self, n: u32) -> bool {
+        let b = &self.tb.body;
         match b.kind[n as usize] {
             // A shorthand field init names a local (or an item: below, as `E_PATH`).
             k::E_FIELD_INIT if self.kid_at(n, 0).is_some() => false,
@@ -48,7 +38,7 @@ pub trait Body<'a> {
                 let r = b.res[n as usize];
                 match res::class(r) {
                     res::LOCAL => true,
-                    res::DEF => self.world().w.kind(res::payload(r)) == dk::STATIC,
+                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
                     _ => false,
                 }
             }
@@ -60,8 +50,8 @@ pub trait Body<'a> {
     }
 
     /// Whether an assignment target destructures (`(a, b) = ..`, `[x, _] = ..`, `S { f, .. } = ..`, `T(a, b) = ..`).
-    fn is_assignee_pattern(&self, lhs: u32) -> bool {
-        match self.typed().body.kind[lhs as usize] {
+    pub(crate) fn is_assignee_pattern(&self, lhs: u32) -> bool {
+        match self.tb.body.kind[lhs as usize] {
             k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER => true,
             k::E_PAREN => self.kid_at(lhs, 0).is_some_and(|c| self.is_assignee_pattern(c)),
             _ => false,
@@ -70,8 +60,8 @@ pub trait Body<'a> {
 
     /// The binding a binding node stands for by the body's alias table: itself, or for a name an or-pattern repeats
     /// (`(x, 0) | (0, x)`), the first alternative's binding.
-    fn alias_root(&self, node: u32) -> u32 {
-        let al = &self.typed().body.alias;
+    pub(crate) fn alias_root(&self, node: u32) -> u32 {
+        let al = &self.tb.body.alias;
         let mut d = node;
         for _ in 0..al.len() {
             match al.get(d as usize) {
@@ -85,25 +75,25 @@ pub trait Body<'a> {
     /// Whether `&n` is promoted to a static (rustc's promotion of constant expressions): literals, consts, unit and
     /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
     /// needs no drop and has no interior mutability.
-    fn promotable(&mut self, n: u32) -> Result<bool, Self::Err> {
+    pub(crate) fn promotable(&mut self, n: u32) -> R<bool> {
         let mut nested = vec![];
         if !self.promotable_expr(n, &mut nested) {
             return Ok(false);
         }
         // The operand, and the operand of each `&` inside it (`&&D(..)` makes a `D` temporary).
         for m in std::iter::once(n).chain(nested) {
-            let t = self.node_ty(m)?;
-            if self.world_mut().needs_drop(t) || !self.world_mut().freeze(t) {
+            let t = self.nty(m)?;
+            if self.cx.needs_drop(t) || !self.cx.freeze(t) {
                 return Ok(false);
             }
             // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
             // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
             let mut b = m;
-            while matches!(self.typed().body.kind[b as usize], k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+            while matches!(self.tb.body.kind[b as usize], k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
                 let Some(c) = self.kid_at(b, 0) else { return Ok(false) };
                 b = c;
-                let bt = self.node_ty(b)?;
-                if self.world_mut().needs_drop(bt) {
+                let bt = self.nty(b)?;
+                if self.cx.needs_drop(bt) {
                     return Ok(false);
                 }
             }
@@ -113,18 +103,17 @@ pub trait Body<'a> {
 
     /// How binding `node` binds a value of type `ty`: 0 by value, 1 by reference, 2 by mutable reference (read off the
     /// binding variable's type, which covers default binding modes).
-    fn binding_mode(&mut self, node: u32, ty: u32) -> Result<u8, Self::Err> {
-        if self.typed().ty[node as usize] == 0 {
+    pub(crate) fn binding_mode(&mut self, node: u32, ty: u32) -> R<u8> {
+        if self.tb.ty[node as usize] == 0 {
             return Ok(0);
         }
-        let bt = self.node_ty(node)?;
+        let bt = self.nty(node)?;
         if bt == ty {
             return Ok(0);
         }
-        let cx = self.world_mut();
-        Ok(match cx.tkind(bt) {
-            tk::REF if cx.pointee(bt) == Some(ty) => 1,
-            tk::REF_MUT if cx.pointee(bt) == Some(ty) => 2,
+        Ok(match self.cx.tkind(bt) {
+            tk::REF if self.cx.pointee(bt) == Some(ty) => 1,
+            tk::REF_MUT if self.cx.pointee(bt) == Some(ty) => 2,
             _ => 0,
         })
     }
@@ -133,7 +122,7 @@ pub trait Body<'a> {
     /// consts, unit and tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those.
     /// The operands of `&`s inside it go to `nested`.
     fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
-        let (cx, tb) = (self.world(), self.typed());
+        let (cx, tb) = (&*self.cx, &self.tb);
         let tcx = &cx.lc.tcx.solver.tcx;
         let (kind, fl) = (tb.body.kind[n as usize], tb.body.flags[n as usize]);
         // Adjustments that keep a constant constant: a fn item reified to a fn pointer, an unsizing, and the reborrow
@@ -212,37 +201,5 @@ pub trait Body<'a> {
             }
             _ => false,
         }
-    }
-}
-
-impl<'a> Body<'a> for crate::fx::Fx<'_, 'a, '_> {
-    type Err = String;
-    fn world(&self) -> &Cx<'a> {
-        self.cx
-    }
-    fn world_mut(&mut self) -> &mut Cx<'a> {
-        self.cx
-    }
-    fn typed(&self) -> &TypedBody {
-        &self.tb
-    }
-    fn node_ty(&mut self, n: u32) -> crate::R<u32> {
-        self.nty(n)
-    }
-}
-
-impl<'a> Body<'a> for crate::flat::build::Fb<'_, '_, 'a> {
-    type Err = crate::flat::build::Bail;
-    fn world(&self) -> &Cx<'a> {
-        self.cx
-    }
-    fn world_mut(&mut self) -> &mut Cx<'a> {
-        self.cx
-    }
-    fn typed(&self) -> &TypedBody {
-        self.tb
-    }
-    fn node_ty(&mut self, n: u32) -> crate::flat::build::B<u32> {
-        self.nty(n)
     }
 }

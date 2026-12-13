@@ -2,7 +2,6 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
-use crate::nodes::Body;
 use crate::ty::TL;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
@@ -44,8 +43,9 @@ impl Fx<'_, '_, '_> {
     pub fn fl(&self, n: u32) -> u32 {
         self.tb.body.flags[n as usize]
     }
-    pub fn kids(&self, n: u32) -> Vec<u32> {
-        self.tb.body.kids(n)
+    /// The children of `n` but its attributes, inline up to eight (a `Vec` each cost an allocation per node).
+    pub fn kids(&self, n: u32) -> concorde_check::ast::Kids {
+        self.tb.body.kid_list(n)
     }
     pub fn mono(&mut self, t: u32) -> R<u32> {
         if let Some(&r) = self.tmemo.get(&t) {
@@ -155,7 +155,6 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn adjusted(&mut self, n: u32) -> R<St> {
-        let _p = crate::prof::span(crate::prof::sp::ADJ);
         // Calls and checks emitted for `n` itself (after its operands) have `n` as their site.
         let outer = std::mem::replace(&mut self.site, n);
         let r = self.adjusted_at(n);
@@ -164,13 +163,19 @@ impl Fx<'_, '_, '_> {
     }
 
     fn adjusted_at(&mut self, n: u32) -> R<St> {
-        let adjs = self.tb.adj.get(&n).cloned().unwrap_or_default();
+        // (Most nodes have no adjustments: then the node's state is all. The others borrow the list through their own
+        // handle on the body instead of copying it.)
+        if !self.tb.adj.contains_key(&n) {
+            return self.raw_state(n);
+        }
+        let tb = std::sync::Arc::clone(&self.tb);
+        let adjs: &[Adj] = tb.adj.get(&n).map_or(&[], Vec::as_slice);
         // In a closure, a local used through builtin derefs may be captured as the dereferenced place only
         // (`|f| value.fmt(f)` captures `*value`): start from that place.
-        let (mut st, skip) = match self.captured_deref_base(n, &adjs)? {
+        let (mut st, skip) = match self.captured_deref_base(n, adjs)? {
             Some((pl, t, k)) => (St::P(pl, t), k),
             // A const borrowed by an autoref (`Borrow`, after an array's steps to its slice): promoted.
-            None if self.borrows_place(&adjs) => match self.promoted_borrowed_const(n)? {
+            None if self.borrows_place(adjs) => match self.promoted_borrowed_const(n)? {
                 Some((pl, t)) => (St::P(pl, t), 0),
                 None => (self.raw_state(n)?, 0),
             },
@@ -512,7 +517,6 @@ impl Fx<'_, '_, '_> {
     }
 
     fn expr_kind(&mut self, n: u32) -> R<V> {
-        let _p = crate::prof::span(crate::prof::sp::EXPR + crate::prof::expr_slot(self.nk(n)));
         match self.nk(n) {
             k::E_LIT => self.lit(n),
             k::E_FIELD_INIT if self.kids(n).is_empty() => self.path_value(n),

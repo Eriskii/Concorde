@@ -137,41 +137,6 @@ impl Fx<'_, '_, '_> {
             area = area.max(shared_base + off + size);
             placed.push(o);
         }
-        if crate::coro_live::debug_level() > 0 {
-            let first = flow.base;
-            eprintln!("colour: {} objects, area {area}", n);
-            for o in 0..n {
-                eprintln!("  obj{o} {}B at {} {}", c.objs[o].size, at[o], if borrowed[o] { "borrowed" } else { "" });
-            }
-            let mut ps: Vec<_> = conflicts.keys().collect();
-            ps.sort();
-            eprintln!("  conflicts {ps:?}");
-            for (i, op) in flow.ops.iter().enumerate() {
-                let ev: Vec<String> = c
-                    .events
-                    .iter()
-                    .filter(|e| e.0 as usize == first + i)
-                    .map(|e| {
-                        format!(
-                            "{}:{}",
-                            ["use", "def", "part", "borrow", "dead", "move", "alloc", "deadall"][e.1 as usize],
-                            e.2
-                        )
-                    })
-                    .collect();
-                let blk = flow.blocks.iter().position(|b| b.0 == i).map_or(String::new(), |b| format!("B{b}:"));
-                eprintln!(
-                    "{blk:>6} {i:5} op{:<3} t{} f{} d{} a{} b{} {}",
-                    op.code,
-                    op.ty,
-                    op.flags,
-                    op.d,
-                    op.a,
-                    op.b,
-                    ev.join(" ")
-                );
-            }
-        }
         let base = if area > 0 { self.b.slot_bytes(area.max(32), 16) } else { 0 };
         let addr_ops = c.addr_ops.clone();
         let ops = self.b.m.ops.as_mut_slice();

@@ -27,7 +27,7 @@ impl Expander {
         let f = self.file_of_tok(tok)?;
         let (lo, start) = (self.toks.lo[tok] as usize, self.files[f].start as usize);
         let text = &self.src.base[start..lo];
-        let line = 1 + text.iter().filter(|&&b| b == b'\n').count() as u32;
+        let line = 1 + newlines(text) as u32;
         let col = 1 + text.iter().rev().take_while(|&&b| b != b'\n').count() as u32;
         Some((self.files[f].path.clone(), line, col))
     }
@@ -187,5 +187,62 @@ impl Expander {
         parts.push(self.crates[self.crate_of(node) as usize].name.clone());
         parts.reverse();
         parts.join("::")
+    }
+}
+
+/// The `\n` bytes of `text`: 16 bytes a step on NEON (8-11x the byte loop on the std graph's files, docs/TRANSISTORS.md:
+/// `locate` and the test harness count from the start of a file).
+pub(crate) fn newlines(text: &[u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut n = 0usize;
+        let mut chunks = text.chunks_exact(16 * 255);
+        let nl = unsafe { vdupq_n_u8(b'\n') };
+        for big in chunks.by_ref() {
+            // SAFETY: NEON is always present on aarch64; each load reads 16 bytes of `big` (whose length is 16 * 255).
+            unsafe {
+                let mut acc = vdupq_n_u8(0);
+                for k in 0..255 {
+                    let v = vld1q_u8(big.as_ptr().add(16 * k));
+                    acc = vsubq_u8(acc, vceqq_u8(v, nl));
+                }
+                n += vaddlvq_u8(acc) as usize;
+            }
+        }
+        let rest = chunks.remainder();
+        let mut blocks = rest.chunks_exact(16);
+        // SAFETY: as above, for at most 254 blocks of 16 bytes (each lane counts at most 254).
+        unsafe {
+            let mut acc = vdupq_n_u8(0);
+            for b in blocks.by_ref() {
+                acc = vsubq_u8(acc, vceqq_u8(vld1q_u8(b.as_ptr()), nl));
+            }
+            n += vaddlvq_u8(acc) as usize;
+        }
+        n + blocks.remainder().iter().filter(|&&b| b == b'\n').count()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        text.iter().filter(|&&b| b == b'\n').count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn newlines_counts_like_the_byte_loop() {
+        let mut text = vec![];
+        let mut x = 12345u32;
+        for len in [0usize, 1, 15, 16, 17, 4079, 4080, 4081, 9000, 70000] {
+            text.clear();
+            for _ in 0..len {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                text.push(if x >> 28 < 3 { b'\n' } else { (x >> 16) as u8 });
+            }
+            assert_eq!(super::newlines(&text), text.iter().filter(|&&b| b == b'\n').count(), "length {len}");
+        }
+        let all = vec![b'\n'; 16 * 255 * 3 + 7];
+        assert_eq!(super::newlines(&all), all.len());
     }
 }

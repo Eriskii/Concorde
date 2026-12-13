@@ -224,7 +224,7 @@ pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
         };
         out.push(site);
     }
-    let local: std::collections::HashSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
+    let local: concorde_cpu::FxSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
     let mut defs = Vec::with_capacity(n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];

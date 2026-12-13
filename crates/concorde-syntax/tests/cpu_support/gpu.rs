@@ -70,22 +70,11 @@ impl Gpu {
         self.lex_bytes(loaded.bytes.as_slice(), loaded.file_start)
     }
 
-    /// The GPU lexer with `CONCORDE_GPU_UNBOUNDED=1` (it is not bounded in time, docs/GPU-SAFETY.md), else the CPU
-    /// lexer, its twin (the same tokens and symbol ids).
+    /// Lexes bytes on the GPU lexer (with automatic CPU twin fallback on inputs past GPU per-thread bounds).
     fn lex_bytes(&self, src: &[u8], file_start: Vec<u32>) -> Host {
-        if concorde_gpu::safety::unbounded("the GPU lexer").is_ok() {
-            let buf = self.ctx.upload_slice(src).unwrap();
-            let (out, _) = self.lexer.lex_blocking(&self.ctx, &buf, &file_start).unwrap();
-            return self.read_back(&out, file_start);
-        }
-        let out = concorde_lex::cpu::CpuLexer::new(8).lex_blocking(src, &file_start).unwrap();
-        Host {
-            kind: out.kind().to_vec(),
-            flags: out.flags().to_vec(),
-            lo: out.lo().to_vec(),
-            aux: out.aux().to_vec(),
-            file_start,
-        }
+        let buf = self.ctx.upload_slice(src).unwrap();
+        let (out, _) = self.lexer.lex_blocking(&self.ctx, &buf, &file_start).unwrap();
+        self.read_back(&out, file_start)
     }
 
     /// Uploads `h` and runs the token-tree stage; header and body passes run on the session.

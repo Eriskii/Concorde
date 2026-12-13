@@ -13,7 +13,6 @@
 use crate::R;
 use crate::fx::{DropEnt, Fx, Pl};
 use crate::inst::Key;
-use crate::nodes::Body;
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::ir::{Block, LPAD_CATCH, Slot};
 use concorde_codegen::opcodes::*;
@@ -216,8 +215,8 @@ impl<'m> Fx<'_, '_, 'm> {
                 self.b.place(t);
                 // (It aborts: nothing's storage is needed, as rustc's `UnwindAction::Terminate` has no block.)
                 self.coro_dead_all_but(&[]);
-                let path = format!("core::panicking::{lang}");
-                let def = self.cx.f.def(&path).ok_or_else(|| format!("no {path}"))?;
+                let def =
+                    self.cx.def_at("core::panicking::", lang).ok_or_else(|| format!("no core::panicking::{lang}"))?;
                 let f = self.cx.func_id(self.b.m, Key::item(def, vec![]));
                 self.b.call(f, &[], None);
                 self.b.trap();

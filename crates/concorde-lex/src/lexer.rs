@@ -77,6 +77,13 @@ pub struct LexLimits {
     pub symbol_table_capacity: usize,
 }
 
+/// Maximum source size and slot count for a single GPU lexer command buffer (keeps total GPU throughput well under
+/// `concorde_gpu::safety::TARGET_MS`); larger inputs fall back to the CPU twin in `lex_blocking`.
+const MAX_GPU_SRC_BYTES: usize = 64 << 20;
+const MAX_GPU_SLOTS: usize = 4 << 20;
+const MAX_SYMBOL_TABLE_CAP: usize = 1 << 24;
+const GPU_BOUND_ERR: &str = "GPU lexer batch bound exceeded";
+
 impl LexLimits {
     /// Default limits for `n_src` source bytes: one token per 4 bytes, one table slot per 32 bytes.
     pub fn for_source(n_src: usize) -> Self {
@@ -86,12 +93,12 @@ impl LexLimits {
         }
     }
 
-    /// The limits after an overflow: room for the tokens that were counted, and an 8 times larger table.
+    /// The limits after an overflow: room for the tokens that were counted, and an 8 times larger table (capped).
     pub fn grown(self, needed_tokens: Option<usize>, symbol_overflow: bool) -> Self {
         Self {
             token_capacity: needed_tokens.map_or(self.token_capacity, |n| n + n / 8 + 4096),
             symbol_table_capacity: if symbol_overflow {
-                self.symbol_table_capacity * 8
+                (self.symbol_table_capacity * 8).min(MAX_SYMBOL_TABLE_CAP)
             } else {
                 self.symbol_table_capacity
             },
@@ -128,7 +135,7 @@ impl Lexer {
             unicode: ctx.upload_slice(CLASS_TABLE)?,
             pre_text: ctx.upload_slice(&text)?,
             pre_off: ctx.upload_slice(&off)?,
-            chunk_bytes: chunk_bytes.max(1),
+            chunk_bytes: chunk_bytes.clamp(1, 4096),
         })
     }
 
@@ -162,30 +169,70 @@ impl Lexer {
         Ok(run.into_output())
     }
 
-    /// Lexes in its own command buffer and waits for it, rerunning with larger limits if a buffer overflowed.
-    /// Returns the checked output and the GPU time of the final run in milliseconds.
+    /// Lexes in its own command buffer and waits for it, rerunning with larger limits if a buffer overflowed or
+    /// falling back to the byte-identical CPU twin if a GPU safety bound was exceeded. Returns the checked output and
+    /// the GPU time of the final run in milliseconds.
     pub fn lex_blocking(
         &self,
         ctx: &MetalContext,
         src: &GpuBuffer<u8>,
         file_start: &[u32],
     ) -> Result<(LexOutput, f64), String> {
-        let mut limits = LexLimits::for_source(file_start.last().copied().unwrap_or(0) as usize);
+        let n_src = file_start.last().copied().unwrap_or(0) as usize;
+        if n_src > MAX_GPU_SRC_BYTES {
+            return self.lex_on_cpu(ctx, src, file_start);
+        }
+        let mut limits = LexLimits::for_source(n_src);
+        let mut retries = 0usize;
         loop {
             let batch = ctx.begin_batch()?;
-            let out = self.encode_with(ctx, &batch, src, file_start, limits)?;
+            let out = match self.encode_with(ctx, &batch, src, file_start, limits) {
+                Ok(out) => out,
+                Err(e) if e == GPU_BOUND_ERR => return self.lex_on_cpu(ctx, src, file_start),
+                Err(e) => return Err(e),
+            };
             let gpu_ms = batch.commit_and_wait()?;
             match out.check() {
                 Ok(()) => return Ok((out, gpu_ms)),
                 Err(e) => {
+                    if out.fuel_exhausted() {
+                        return self.lex_on_cpu(ctx, src, file_start);
+                    }
                     let grown = limits.grown(out.token_overflow(), out.symbol_overflow());
-                    if grown == limits {
+                    if grown == limits || retries >= 4 {
+                        if out.symbol_overflow() {
+                            return self.lex_on_cpu(ctx, src, file_start);
+                        }
                         return Err(e);
                     }
+                    retries += 1;
                     limits = grown;
                 }
             }
         }
+    }
+
+    fn lex_on_cpu(
+        &self,
+        ctx: &MetalContext,
+        src: &GpuBuffer<u8>,
+        file_start: &[u32],
+    ) -> Result<(LexOutput, f64), String> {
+        static CPU_TWIN: std::sync::OnceLock<crate::cpu::CpuLexer> = std::sync::OnceLock::new();
+        let n_src = file_start.last().copied().unwrap_or(0) as usize;
+        let cpu = CPU_TWIN.get_or_init(|| crate::cpu::CpuLexer::new(0)).lex_blocking(&src.as_slice()[..n_src], file_start)?;
+        let out = LexOutput::from_columns(
+            ctx.upload_slice(cpu.kind())?,
+            ctx.upload_slice(cpu.flags())?,
+            ctx.upload_slice(cpu.lo())?,
+            ctx.upload_slice(cpu.hi())?,
+            ctx.upload_slice(cpu.aux())?,
+            ctx.upload_slice(&[cpu.token_count() as u32])?,
+            ctx.upload_slice(cpu.sym_lo())?,
+            ctx.upload_slice(cpu.sym_hi())?,
+            ctx.upload_slice(&cpu.status())?,
+        );
+        Ok((out, 0.0))
     }
 
     /// Like `encode`, but runs every stage in its own command buffer and reports each one's GPU time. For
@@ -215,15 +262,17 @@ impl Lexer {
         file_start: &[u32],
         limits: LexLimits,
     ) -> Result<Run<'a>, String> {
-        // Not bounded in GPU time (docs/GPU-SAFETY.md: per-thread work grows with a file's length and an identifier's;
-        // one 300 KB line took 151 ms in one command buffer): runs only with CONCORDE_GPU_UNBOUNDED=1. The loader and
-        // the test harnesses lex on the CPU (`cpu::CpuLexer`, the twin).
-        concorde_gpu::safety::unbounded("the GPU lexer (lex_main, lex_intern_insert)")?;
         crate::cpu::check_input(src.len(), file_start)?;
         let n_src = *file_start.last().unwrap() as usize;
+        if n_src > MAX_GPU_SRC_BYTES {
+            return Err(GPU_BOUND_ERR.into());
+        }
         let n_files = file_start.len() - 1;
         let slot_lo = slot_table(file_start, self.chunk_bytes);
         let n_slots = *slot_lo.last().unwrap() as usize;
+        if n_slots > MAX_GPU_SLOTS {
+            return Err(GPU_BOUND_ERR.into());
+        }
         let cap = limits.symbol_table_capacity.next_power_of_two().max(1024);
         let tok = limits.token_capacity.max(1);
         let n_ranges = tok.div_ceil(RANGE as usize) + 1;

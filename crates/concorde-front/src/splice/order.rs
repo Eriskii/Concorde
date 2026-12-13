@@ -15,24 +15,33 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     let n = ex.expansions.len();
     let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
     let root_exp = RootMap::new(roots);
-    // Parent expansion (the one whose output holds the call); NONE for a call in a source file.
-    let parent: Vec<u32> = ex
-        .expansions
-        .iter()
-        .map(|e| {
-            let mut x = e.node;
-            while x != NONE {
-                let p = ex.arena.parent[x as usize];
-                if p != NONE
-                    && let Some(pe) = root_exp.get(x)
-                {
-                    return pe;
-                }
-                x = p;
+    // Parent expansion (the one whose output holds the call); NONE for a call in a source file. Walks up the arena
+    // from every call, so it is cut over a few threads (`PARENT_THREADS`; the order of the result does not depend on
+    // them).
+    let parent_of = |e: &concorde_expand::driver::Exp| {
+        let mut x = e.node;
+        while x != NONE {
+            let p = ex.arena.parent[x as usize];
+            if p != NONE
+                && let Some(pe) = root_exp.get(x)
+            {
+                return pe;
             }
-            NONE
-        })
-        .collect();
+            x = p;
+        }
+        NONE
+    };
+    let mut parent = vec![NONE; n];
+    let per = n.div_ceil(PARENT_THREADS).max(1);
+    std::thread::scope(|s| {
+        for (part, out) in ex.expansions.chunks(per).zip(parent.chunks_mut(per)) {
+            s.spawn(move || {
+                for (e, o) in part.iter().zip(out) {
+                    *o = parent_of(e);
+                }
+            });
+        }
+    });
     // Children of each expansion (slot n: the calls in source files), in document order, as one CSR table.
     let slot = |i: usize| if parent[i] == NONE { n } else { parent[i] as usize };
     let mut start = vec![0u32; n + 3];
@@ -71,6 +80,9 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     debug_assert!(rank.iter().all(|&r| r != NONE));
     rank
 }
+
+/// Threads of `ranks`' walks up the arena.
+const PARENT_THREADS: usize = 4;
 
 /// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
 /// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).

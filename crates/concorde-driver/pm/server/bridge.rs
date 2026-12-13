@@ -84,16 +84,16 @@ pub struct BridgeConfig {
 /// The `run` function of a `proc_macro::bridge::client::Client`.
 pub type RunFn = extern "C" fn(BridgeConfig) -> Buffer;
 
-/// What serves the client's requests: one encoded request in, one encoded `Result<_, PanicMessage>` out.
+/// What serves the client's requests: one encoded request in, one encoded `Result<_, PanicMessage>` out (valid until
+/// the next request).
 pub trait Dispatch {
-    fn dispatch(&mut self, req: &[u8]) -> Vec<u8>;
+    fn dispatch(&mut self, req: &[u8]) -> &[u8];
 }
 
 extern "C" fn call<D: Dispatch>(env: *mut u8, buf: Buffer) -> Buffer {
     // SAFETY: `env` is the `&mut D` `run` was given, alive for the whole call.
     let d = unsafe { &mut *(env as *mut D) };
-    let req = buf.bytes().to_vec();
-    let reply = d.dispatch(&req);
+    let reply = d.dispatch(buf.bytes());
     buf.rewrite(&reply)
 }
 

@@ -106,9 +106,6 @@ impl Resolved {
                 err = err.or(Some(e));
             }
             fuel += w[st::FUEL] - fuel0;
-            if bound::stats_on() {
-                bound::print(&[(b.name, p.saturating_sub(w[st::POOL0]) as u64, b.pool, b.ms())]);
-            }
         }
         if let Some(e) = err {
             return Err(e);

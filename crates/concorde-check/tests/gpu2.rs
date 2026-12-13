@@ -1,5 +1,4 @@
-//! The gpu2 kernels against their twins (docs/GPU-FIRST.md): tiny hand-made inputs here; the std hello's workloads
-//! through `examples/gpu2_bench.rs --gpu` (every result compared there too). First runs at `CONCORDE_GPU_MAX_MS=100`.
+//! The gpu2 kernels against their twins (`docs/GPU-FIRST.md`). First runs at `CONCORDE_GPU_MAX_MS=100`.
 
 use concorde_check::gpu2::intern::{self, Base, KIND_LIST, KIND_TY, Requests, wr};
 use concorde_ty::consts::tk;

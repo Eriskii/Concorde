@@ -68,7 +68,7 @@ __attribute__((noinline)) bool emoji_at(thread const Src& s, uint i) {
 
 // Skips id_continue characters from `i`.
 __attribute__((noinline)) uint eat_id_cont(thread const Src& s, uint i) {
-    while (i < s.fe) {
+    while (i < s.ce) {
         uint c = uint(s.b[i]);
         if (c < 0x80u) {
             if (!id_cont_ascii(c)) break;
@@ -90,7 +90,7 @@ __attribute__((noinline)) uint eat_identifier(thread const Src& s, uint i) {
 
 // Skips id_continue, emoji or zero-width-joiner characters from `i` (rustc_lexer's `invalid_ident`).
 __attribute__((noinline)) uint eat_id_or_emoji(thread const Src& s, uint i) {
-    while (i < s.fe) {
+    while (i < s.ce) {
         uint c = uint(s.b[i]);
         if (c < 0x80u) {
             if (!id_cont_ascii(c)) break;

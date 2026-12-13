@@ -1,7 +1,6 @@
 //! Layout data (`rustc_abi::LayoutData` without the randomization seed, which only `-Zrandomize-layout` uses).
 
 use crate::abi::*;
-use std::rc::Rc;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BackendRepr {
@@ -120,7 +119,9 @@ pub struct Layout {
 }
 
 /// A shared, immutable layout (what the cache hands out).
-pub type L = Rc<Layout>;
+/// A computed layout, shared: by the cache of one context and, for the types every lowering shard has the same id
+/// for, by every shard (`ty::LayoutTable`).
+pub type L = std::sync::Arc<Layout>;
 
 impl Layout {
     pub fn is_unsized(&self) -> bool {

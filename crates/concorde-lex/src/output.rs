@@ -21,7 +21,8 @@ pub struct LexOutput {
     pub sym_lo: GpuBuffer<u32>,
     pub sym_hi: GpuBuffer<u32>,
     /// `[0]` bit 0: symbol table overflow, bit 1: token buffer overflow (rerun with more capacity, see
-    /// `LexLimits`); `[1]`: number of non-pre-seeded symbols; `[3]`: the true token count after a token overflow.
+    /// `LexLimits`), bit 2: GPU per-thread bound exceeded (`fuel_exhausted`); `[1]`: number of non-pre-seeded
+    /// symbols; `[3]`: the true token count after a token overflow.
     pub status: GpuBuffer<u32>,
     pub token_capacity: usize,
     pub symbol_table_capacity: usize,
@@ -108,10 +109,14 @@ impl LexOutput {
         sym::FIRST_DYNAMIC as usize + self.status.as_slice()[1] as usize
     }
 
-    /// Fails, naming the limit, if the token buffer or the symbol table overflowed; the output is then incomplete
-    /// and the lex must be rerun with larger `LexLimits`. Valid after the batch completed.
+    /// Fails, naming the limit, if a GPU bound was exceeded or the token buffer or symbol table overflowed; the output
+    /// is then incomplete and the lex must be rerun with larger `LexLimits` or via `Lexer::lex_blocking`. Valid after
+    /// the batch completed.
     pub fn check(&self) -> Result<(), String> {
         let status = self.status.as_slice();
+        if status[0] & 4 != 0 {
+            return Err("GPU lexer bound exceeded (long line, prologue, chain, or identifier)".into());
+        }
         if status[0] & 2 != 0 {
             return Err(format!(
                 "token buffer overflow: {} tokens do not fit in the capacity of {}",
@@ -126,6 +131,11 @@ impl LexOutput {
             ));
         }
         Ok(())
+    }
+
+    /// Whether `check` failed because a GPU per-thread safety bound was exceeded.
+    pub fn fuel_exhausted(&self) -> bool {
+        self.status.as_slice()[0] & 4 != 0
     }
 
     /// Whether `check` failed because of the token buffer, and the capacity that would have sufficed.

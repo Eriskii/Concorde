@@ -97,9 +97,6 @@ impl Chk<'_> {
     fn gen_body(&mut self, bi: usize) {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
-        if crate::dbg::body_filter().is_some() {
-            crate::dbg::set_body(self.f.paths.get(self.bi[bi].def as usize).map(String::as_str));
-        }
         // Parameters and the body block.
         let params = self.bi[bi].params.clone();
         let mut pi = 0;
@@ -292,6 +289,10 @@ impl Chk<'_> {
             k::E_LOOP => {
                 if !self.has_break[g as usize] {
                     self.unify(t, ty::NEVER);
+                } else if self.in_expected_position(bi, n) {
+                    // In an expected position its `break` values wait for the type the position gives, as an `if`'s
+                    // arms do (rules 781, 1047).
+                    self.ref_expect.insert(g, ());
                 }
                 self.loop_body_unit(bi, n);
             }

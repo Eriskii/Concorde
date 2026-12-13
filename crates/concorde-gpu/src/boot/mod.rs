@@ -9,17 +9,15 @@
 //! - four helper threads that prime system services device creation would otherwise wait for in turn (`helpers`:
 //!   1.7 ms hot, 3 ms idle),
 //! - `prewarm`: library and pipeline builds that start the moment the device exists,
-//! - a one-kilobyte blit fill committed right after queue creation, which wakes the GPU (0.15 ms hot, 0.7 ms idle),
-//! - the clock pump (`pump_start` / `pump_stop`), which keeps the GPU busy while the CPU prepares real work so the
-//!   clocks are up when it arrives.
+//! - a one-kilobyte blit fill committed right after queue creation, which wakes the GPU (0.15 ms hot, 0.7 ms idle).
 //!
 //! # Use
 //!
 //! The constructor is opt-in per binary: invoke [`boot_at_start!`](crate::boot_at_start) once at the top level of
 //! the driver. Libraries, tests and other binaries are not affected. `CONCORDE_BOOT=0` in the environment turns the
 //! constructor off at run time (for A/B timing). Everything else works with or without the constructor:
-//! `MetalContext::empty()` takes the boot device whenever boot was started, and the first call of `device()`,
-//! `prewarm` or `pump_start` starts it if the constructor did not.
+//! `MetalContext::empty()` takes the boot device whenever boot was started, and the first call of `device()` or
+//! `prewarm` starts it if the constructor did not.
 //!
 //! ```ignore
 //! concorde_gpu::boot_at_start!(concorde_gpu::all_specs); // top level of the binary; the argument is optional
@@ -34,7 +32,6 @@
 
 mod helpers;
 mod prewarm;
-mod pump;
 mod threads;
 
 use std::sync::OnceLock;
@@ -50,8 +47,6 @@ use objc2_metal::{
 
 pub(crate) use prewarm::adopt;
 pub use prewarm::prewarm;
-pub(crate) use pump::pump_handover;
-pub use pump::{PumpConfig, PumpStats, pump_start, pump_start_with, pump_stats, pump_stop};
 
 use crate::build::LibrarySpec;
 use crate::context::MetalContext;
@@ -119,7 +114,7 @@ pub fn start() {
 
 /// Called first thing in `main` by a binary with `boot_at_start!`: the threads the constructor made start their work
 /// (device creation, the helper tasks) now, when dyld has finished starting the process (`threads.rs`, "The gate").
-/// Without the call they start at the first `start`, `device`, `prewarm` or `pump_start`.
+/// Without the call they start at the first `start`, `device`, or `prewarm`.
 pub fn main_entered() {
     threads::open_gate();
 }
@@ -130,8 +125,7 @@ pub fn main_entered() {
 #[doc(hidden)]
 pub fn __ctor(specs: Option<SpecsFn>, when: Option<fn() -> bool>) {
     concorde_cpu::crash::install_early();
-    // A launcher (`CONCORDE_DETACH=1`) only starts the build in a child, which boots its own device.
-    if !env_is_zero() && !concorde_cpu::exit::launcher() && when.is_none_or(|f| f()) {
+    if !env_is_zero() && when.is_none_or(|f| f()) {
         start_with(specs);
     }
 }

@@ -168,9 +168,10 @@ impl Fx<'_, '_, '_> {
             Some(c) => self.expr_t(self.kids(c)[0])?,
             None => (V::Zst, concorde_ty::consts::ty::UNIT),
         };
-        let tr = self.cx.f.def("core::ops::try_trait::Try").ok_or("no core::ops::try_trait::Try")?;
-        let fns = self.cx.w.trait_fns.get(&tr).cloned().unwrap_or_default();
-        let from = fns.into_iter().find(|&d| self.cx.name_of(d) == "from_output").ok_or("no Try::from_output")?;
+        let tr = self.cx.def_at("core::ops::try_trait::", "Try").ok_or("no core::ops::try_trait::Try")?;
+        let w = self.cx.w;
+        let fns = w.trait_fns.get(&tr).map_or(&[][..], |v| &v[..]);
+        let from = fns.iter().copied().find(|&d| self.cx.name_str(d) == "from_output").ok_or("no Try::from_output")?;
         self.site = n;
         let v = self.call_def(from, vec![r], vec![val], r)?;
         // The result must outlive the temporaries of the tail.

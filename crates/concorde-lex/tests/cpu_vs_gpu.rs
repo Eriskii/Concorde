@@ -21,9 +21,6 @@ fn same(label: &str, files: &[&[u8]], limits: Option<LexLimits>) {
 
 #[test]
 fn rust_src_every_file_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     let paths = rs_files(&library_dir());
     let contents: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let files: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
@@ -60,9 +57,6 @@ fn rust_src_every_file_identical() {
 
 #[test]
 fn fuzz_corpus_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     let batches: u64 = std::env::var("FUZZ_BATCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let chunk_sizes = [1u32, 2, 3, 5, 13, 100, 256];
@@ -85,9 +79,6 @@ fn fuzz_corpus_identical() {
 /// answers are the reference.
 #[test]
 fn malformed_utf8_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let pieces: &[&[u8]] = &[
         b"\xC0\x80",
@@ -127,21 +118,45 @@ fn malformed_utf8_identical() {
 
 #[test]
 fn degenerate_inputs_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     same("no files", &[], None);
     same("one empty file", &[b""], None);
     same("three empty files", &[b"", b"", b""], None);
     same("whitespace", &[b"\n\n\n   \t\r\n"], None);
     same("mixed", &[b"x", b"", b"y", b"\n", b"z"], None);
     same("bom and shebang", &[b"\xEF\xBB\xBF#!/bin/x\nfn a(){}", b"#![a]\n", b"#! /* c */ [b]", b"#!x"], None);
+    // Within the per-thread GPU bounds (< 64 KiB): pure GPU matches the CPU twin byte for byte.
+    let mid_line = "a + ".repeat(10_000);
+    same("medium long line", &[mid_line.as_bytes()], None);
+    let mid_comment = format!("/* {} */ x", "word ".repeat(10_000));
+    same("medium long comment", &[mid_comment.as_bytes(), mid_comment.as_bytes()], None);
+    let mid_str = format!("\"{}\" y", "line\n".repeat(10_000));
+    same("medium long string", &[mid_str.as_bytes()], None);
+    // Past the per-thread GPU bounds: encode_with reports fuel_exhausted fast, and lex_blocking falls back cleanly.
     let long_line = "a + ".repeat(50_000);
-    same("long line", &[long_line.as_bytes()], None);
     let comment = format!("/* {} */ x", "word ".repeat(40_000));
-    same("long comment", &[comment.as_bytes(), comment.as_bytes()], None);
     let big_str = format!("\"{}\" y", "line\n".repeat(30_000));
-    same("long string", &[big_str.as_bytes()], None);
+    let huge_ident = format!("{} + 1", "a".repeat(20_000));
+    let huge_prologue = format!("#!{}[attr]\nfn f() {{}}", " ".repeat(20_000));
+    for (label, data) in [
+        ("long line", long_line.as_bytes()),
+        ("long comment", comment.as_bytes()),
+        ("long string", big_str.as_bytes()),
+        ("huge ident", huge_ident.as_bytes()),
+        ("huge prologue", huge_prologue.as_bytes()),
+    ] {
+        let (src, file_start) = concat(&[data]);
+        let limits = LexLimits::for_source(src.len());
+        let raw = gpu_lex(&src, &file_start, limits, 256);
+        assert!(raw.fuel_exhausted(), "{label}: expected GPU bound flag");
+        let (out, _) = common::with_gpu(256, |ctx, lex| {
+            let buf = ctx.upload_slice(&src).unwrap();
+            lex.lex_blocking(ctx, &buf, &file_start).unwrap()
+        });
+        let cpu = lexer().lex_blocking(&src, &file_start).unwrap();
+        assert_eq!(cpu.token_count(), out.token_count(), "{label}: token count");
+        assert_eq!(cpu.kind(), &out.kind.as_slice()[..out.token_count()], "{label}: kind");
+        assert_eq!(cpu.aux(), &out.aux.as_slice()[..out.token_count()], "{label}: aux");
+    }
     let many: Vec<String> = (0..2000).map(|i| format!("fn f{i}() {{ let x{i} = {i}u{}; }}", i % 7)).collect();
     let refs: Vec<&[u8]> = many.iter().map(|f| f.as_bytes()).collect();
     same("many small files", &refs, None);
@@ -149,9 +164,6 @@ fn degenerate_inputs_identical() {
 
 #[test]
 fn token_overflow_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     // Dense input: one token per byte; cut at several capacities, including inside and between files.
     let a = ";".repeat(3000);
     let b = "ident1 ident2 'x' 5u8 r#fn ".repeat(300);
@@ -174,9 +186,6 @@ fn token_overflow_identical() {
 
 #[test]
 fn symbol_overflow_status_identical() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     // More distinct symbols than three quarters of the smallest table (1024 slots). Which symbols get slots when
     // the GPU's table overflows depends on thread timing, so only the status words and the token arrays other
     // than `aux` are compared.
@@ -209,9 +218,6 @@ fn symbol_overflow_status_identical() {
 
 #[test]
 fn lex_paths_matches_lex_of_the_loaded_bytes() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     let root = library_dir().join("core/src/num");
     let paths = rs_files(&root);
     let loaded = lexer().lex_paths(&paths).unwrap();
@@ -251,9 +257,6 @@ fn output_wraps_without_copy() {
 
 #[test]
 fn a_panic_in_a_reader_ends_the_lex_instead_of_hanging_it() {
-    if common::gpu_lexer_gated() {
-        return;
-    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let lexer = CpuLexer::new(6);

@@ -5,6 +5,9 @@ constant uint EMPTY = 0xFFFFFFFFu;
 constant uint NONE_NAME = 0xFFFFFFFFu;
 constant uint PRE = 0x80000000u;  // table refs with this bit are pre-seeded symbols (the rest of the bits is the id)
 constant uint RANGE = 128u;       // tokens per range in the ranking passes
+constant uint MAX_PROBES = 4096u;
+constant uint MAX_INTERN_BYTES = 16384u;
+constant uint LEX_STATUS_FUEL = 4u;
 
 struct InternCtx {
     device const uchar* src;
@@ -33,8 +36,9 @@ inline uint hash_bytes(device const uchar* p, uint n) {
     return h;
 }
 
-// Does the text of table ref `r` equal `n` bytes at `p`?
-inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p, uint n) {
+// Does the text of table ref `r` equal `n` bytes at `p`? Charges each comparison against `budget`; sets `budget = 0`
+// if the byte budget runs out.
+inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p, uint n, thread uint& budget) {
     device const uchar* q;
     uint m;
     if ((r & PRE) != 0u) {
@@ -47,20 +51,27 @@ inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p,
         m = c.t_hi[r] - lo;
     }
     if (m != n) return false;
+    if (n > budget) {
+        budget = 0u;
+        return false;
+    }
+    budget -= n;
     for (uint i = 0u; i < n; i++) {
         if (q[i] != p[i]) return false;
     }
     return true;
 }
 
-// Finds or claims the slot for the text; returns EMPTY if the table is full. A failed weak CAS retries the same slot and
-// spends a probe (GPU safety rule 0: at most `mask + 1` steps; a retry storm reads as a full table, which the host
-// handles like one).
+// Finds or claims the slot for the text; returns EMPTY if the table is full or the probe/byte cap is reached. A failed
+// weak CAS retries the same slot and spends a probe (at most `min(mask + 1, MAX_PROBES)` probes and `MAX_INTERN_BYTES`
+// compared bytes per thread; hitting either reads as a full table so the host retries with a larger table or falls back).
 inline uint table_slot(
     thread const InternCtx& c, device atomic_uint* tab_ref, uint mask, device const uchar* p, uint n, uint my_ref
 ) {
     uint slot = hash_bytes(p, n) & mask;
-    for (uint probes = 0u; probes <= mask; probes++) {
+    uint max_probes = min(mask + 1u, MAX_PROBES);
+    uint budget = MAX_INTERN_BYTES;
+    for (uint probes = 0u; probes < max_probes; probes++) {
         uint cur = atomic_load_explicit(&tab_ref[slot], memory_order_relaxed);
         if (cur == EMPTY) {
             uint expected = EMPTY;
@@ -71,7 +82,8 @@ inline uint table_slot(
             if (expected == EMPTY) continue;
             cur = expected;
         }
-        if (ref_equals(c, cur, p, n)) return slot;
+        if (ref_equals(c, cur, p, n, budget)) return slot;
+        if (budget == 0u) return EMPTY;
         slot = (slot + 1u) & mask;
     }
     return EMPTY;
@@ -132,10 +144,20 @@ kernel void lex_intern_insert(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= n_tokens[0]) return;
+    if ((atomic_load_explicit(&status[0], memory_order_relaxed) & LEX_STATUS_FUEL) != 0u) {
+        tok_slot[gid] = EMPTY;
+        return;
+    }
     uint lo = name_lo(t_kind, t_aux, gid);
     if (lo == NONE_NAME) return;
+    uint len = t_hi[gid] - lo;
+    if (len > MAX_INTERN_BYTES) {
+        atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+        tok_slot[gid] = EMPTY;
+        return;
+    }
     InternCtx c = {src, pre_text, pre_off, t_kind, t_hi, t_aux};
-    uint r = table_slot(c, tab_ref, cap - 1u, src + lo, t_hi[gid] - lo, gid);
+    uint r = table_slot(c, tab_ref, cap - 1u, src + lo, len, gid);
     if (r == EMPTY) {
         atomic_fetch_or_explicit(&status[0], 1u, memory_order_relaxed);
         tok_slot[gid] = EMPTY;

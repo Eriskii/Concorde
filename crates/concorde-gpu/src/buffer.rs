@@ -13,6 +13,9 @@ use crate::scratch::RawBuffer;
 /// `len` may be smaller than the Metal buffer's byte length (scratch size classes, page-rounded file mappings).
 pub struct GpuBuffer<T: Copy> {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The buffer's `contents()`, fixed for a shared buffer's life: asked once, not on every CPU access (an
+    /// Objective-C message each, about 3% of lowering's CPU, whose every op went through `as_mut_slice`).
+    ptr: usize,
     len: usize,
     _marker: PhantomData<T>,
 }
@@ -21,7 +24,8 @@ impl<T: Copy> GpuBuffer<T> {
     /// Wraps an existing Metal buffer holding at least `len` elements.
     pub(crate) fn from_raw(raw: RawBuffer, len: usize) -> Self {
         debug_assert!(raw.length() >= len * std::mem::size_of::<T>());
-        Self { raw, len, _marker: PhantomData }
+        let ptr = raw.contents().as_ptr() as usize;
+        Self { raw, ptr, len, _marker: PhantomData }
     }
 
     pub(crate) fn retained(&self) -> RawBuffer {
@@ -36,7 +40,12 @@ impl<T: Copy> GpuBuffer<T> {
     /// page-aligned).
     pub fn reinterpret<U: Copy>(&self) -> GpuBuffer<U> {
         assert!(std::mem::align_of::<U>() <= 16, "reinterpret: alignment of the target type exceeds 16");
-        GpuBuffer { raw: self.raw.clone(), len: self.byte_len() / std::mem::size_of::<U>(), _marker: PhantomData }
+        GpuBuffer {
+            raw: self.raw.clone(),
+            ptr: self.ptr,
+            len: self.byte_len() / std::mem::size_of::<U>(),
+            _marker: PhantomData,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -65,7 +74,7 @@ impl<T: Copy> GpuBuffer<T> {
         if self.len == 0 {
             return &[];
         }
-        let ptr = self.raw.contents().as_ptr() as *const T;
+        let ptr = self.ptr as *const T;
         unsafe { std::slice::from_raw_parts(ptr, self.len) }
     }
 
@@ -74,7 +83,7 @@ impl<T: Copy> GpuBuffer<T> {
         if self.len == 0 {
             return &mut [];
         }
-        let ptr = self.raw.contents().as_ptr() as *mut T;
+        let ptr = self.ptr as *mut T;
         unsafe { std::slice::from_raw_parts_mut(ptr, self.len) }
     }
 
@@ -82,7 +91,7 @@ impl<T: Copy> GpuBuffer<T> {
         if self.len == 0 {
             return;
         }
-        let ptr = self.raw.contents().as_ptr() as *mut u8;
+        let ptr = self.ptr as *mut u8;
         unsafe {
             std::ptr::write_bytes(ptr, 0, self.byte_len());
         }

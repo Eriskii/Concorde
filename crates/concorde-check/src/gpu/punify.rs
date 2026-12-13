@@ -16,8 +16,7 @@
 //! class, occurs) or defers an alias pair through a variable marks its body, and the caller drains that body again on
 //! the CPU from its state before the drain.
 
-use super::tys::Tys;
-use super::unify::{kid, nkids};
+use super::tys::{Tys, kid, nkids};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 
 /// What one pair's thread may use in one pass.
@@ -395,84 +394,4 @@ pub fn drain_par(tys: &Tys, ivar: &mut [u32], pairs: &[(u32, u32, u32)], caps: P
     o.marked.sort_unstable();
     o.marked.dedup();
     o
-}
-
-/// What the parallel drains of a run did (`ECHK_PAR_DRAIN=1`), summed over threads.
-#[derive(Default, Clone, Debug)]
-pub struct Totals {
-    pub drains: u64,
-    pub redone: u64,
-    pub pairs: u64,
-    pub steps: u64,
-    pub carried: u64,
-    pub max_steps: u32,
-    pub max_chain: u32,
-    /// Drains by passes: 1, 2, .., 16.
-    pub passes: [u64; 17],
-    /// `ECHK_PAR_CHECK`: drains compared with the sequential drain, and those where a variable resolved differently.
-    pub checked: u64,
-    pub differ: u64,
-    /// Drains marked by: a mismatch, a loose equality through a variable, an alias through a variable, a cycle (the
-    /// first of these the drain met, in this order of precedence).
-    pub why: [u64; 4],
-}
-
-static TOTAL: std::sync::Mutex<Option<Totals>> = std::sync::Mutex::new(None);
-
-/// Variables that resolved differently from the sequential drain (`ECHK_PAR_CHECK=1`), and drains checked.
-pub fn note_check(bad: u64) {
-    let mut t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
-    let t = t.get_or_insert_with(Totals::default);
-    t.checked += 1;
-    t.differ += (bad > 0) as u64;
-}
-
-/// Adds one drain to the run's totals.
-pub fn note(o: &POut, redone: bool) {
-    let mut t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
-    let t = t.get_or_insert_with(Totals::default);
-    t.drains += 1;
-    t.redone += redone as u64;
-    t.pairs += o.pairs;
-    t.steps += o.steps;
-    t.carried += o.carried;
-    t.max_steps = t.max_steps.max(o.max_steps);
-    t.max_chain = t.max_chain.max(o.max_chain);
-    t.passes[(o.passes as usize).min(16)] += 1;
-    if let Some(i) = (0..4).find(|&i| o.why[i] > 0) {
-        t.why[i] += 1;
-    }
-}
-
-static LAST: std::sync::Mutex<Option<Totals>> = std::sync::Mutex::new(None);
-
-/// The totals `report` printed last.
-pub fn last() -> Totals {
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
-}
-
-/// Takes the totals as a printable line (empty when nothing ran).
-pub fn report() -> String {
-    let Some(t) = TOTAL.lock().unwrap_or_else(|e| e.into_inner()).take() else { return String::new() };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
-    format!(
-        "parallel drains: {} ({} redone sequentially: a body met a mismatch), {} pairs, {} steps, {} pairs carried to a \
-         later pass; per thread at most {} steps, chain {}; drains by passes (0, 1, 2, ..): {:?}; checked against the \
-         sequential drain: {} ({} differ); redone because of a mismatch {}, a loose equality {}, an alias {}, a cycle \
-         {}\n",
-        t.drains,
-        t.redone,
-        t.pairs,
-        t.steps,
-        t.carried,
-        t.max_steps,
-        t.max_chain,
-        t.passes,
-        t.checked,
-        t.differ,
-        t.why[0],
-        t.why[1],
-        t.why[2],
-        t.why[3]
-    )
 }

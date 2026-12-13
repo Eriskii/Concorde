@@ -216,11 +216,6 @@ impl<'w> Chk<'w> {
     }
 
     fn finish_closure(&mut self, bi: usize, is_move: bool, evs: Vec<(Place, u8)>, owned: &[Place]) -> ClosureInfo {
-        if crate::dbg::on(crate::dbg::CAP) {
-            for (p, k) in &evs {
-                eprintln!("  cap event {} kind {k}", self.place_text(p));
-            }
-        }
         let mut kind = 0u8;
         let mut processed: Vec<(Place, u8)> = vec![];
         // Before 2021 a closure captures whole variables (rustc's `enable_precise_capture`): every place is

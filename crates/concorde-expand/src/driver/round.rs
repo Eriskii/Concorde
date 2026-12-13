@@ -46,6 +46,9 @@ pub struct RoundStats {
     pub scan_ms: f64,
 }
 
+/// Parsed nodes from which a round's parse is dropped on a thread of its own.
+const DROP_BESIDE_NODES: usize = 1 << 17;
+
 impl Expander {
     /// Applies cfg to and scans the crate roots, queuing everything expansion starts from.
     pub fn start(&mut self) {
@@ -73,6 +76,19 @@ impl Expander {
             args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1),
             path_tok: a.tok_lo[first_seg],
         })
+    }
+
+    /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
+    fn resolve_calls(&self, calls: &[u32], take: &(dyn Fn(u32) -> bool + Sync)) -> Vec<Option<u32>> {
+        const BLOCK: usize = 64;
+        let blocks: Vec<std::sync::Mutex<Vec<Option<u32>>>> =
+            (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+        self.par_each(blocks.len(), calls.len() / 16, |b| {
+            let block = &calls[b * BLOCK..((b + 1) * BLOCK).min(calls.len())];
+            *blocks[b].lock().unwrap() =
+                block.iter().map(|&n| take(n).then(|| self.resolve_call(n)).flatten()).collect();
+        });
+        blocks.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
     }
 
     /// Expands one invocation on the CPU, appending its output tokens. With `ctx_base` the hygiene contexts were
@@ -290,7 +306,7 @@ impl Expander {
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
         // round's outputs, so no copy sits in the range parsed below.
-        let mut doc_args: std::collections::HashMap<u32, (usize, usize)> = Default::default();
+        let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
         for &node in &calls {
             let Some(call) = self.call_of(node) else { continue };
             if self.dead[node as usize] != 0 || !self.has_docs(call.args.0, call.args.1) {
@@ -313,13 +329,16 @@ impl Expander {
         let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
         self.expand_attrs(&mut outs, &mut st, false);
         // The items they replaced take no derive any more (their expansions are recorded at the end of the round).
-        let replaced: std::collections::HashSet<u32> = outs.iter().map(|o| o.node).collect();
+        let replaced: concorde_cpu::FxSet<u32> = outs.iter().map(|o| o.node).collect();
         // Proc macros (`crate::procmacro`) go last: a round expands them only when nothing else is left (so their
         // order does not depend on when the host comes up). Nothing inside an item an attribute macro will consume
         // expands before it.
         let held = self.pm_held_items();
         let span = trace::span("expand: resolve calls");
-        for node in calls {
+        // Resolved on the pool (nothing is written), then taken in order.
+        self.prescan_uses();
+        let resolved = self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held));
+        for (node, m) in calls.into_iter().zip(resolved) {
             if self.dead[node as usize] != 0 {
                 continue;
             }
@@ -327,7 +346,7 @@ impl Expander {
                 still.push(node);
                 continue;
             }
-            let Some(m) = self.resolve_call(node) else {
+            let Some(m) = m else {
                 still.push(node);
                 continue;
             };
@@ -411,10 +430,9 @@ impl Expander {
             let pm_turn = outs.is_empty() && self.pm.as_ref().is_some_and(|p| !p.hold);
             if pm_turn {
                 let _span = trace::span("expand: proc macros");
-                // Attribute macros first (the items they consume expand nothing else), then calls, then derives.
-                self.expand_attrs(&mut outs, &mut st, true);
-                self.pm_calls(&pm_jobs, &mut outs, &mut st);
-                self.custom_derives(&pm_derives, &mut outs, &mut st);
+                // Attribute macros first (the items they consume expand nothing else), then calls, then derives
+                // (`procmacro/turn.rs`: on the hosts at once).
+                self.pm_turn(&pm_jobs, &pm_derives, &mut outs, &mut st);
             } else {
                 still.extend(pm_jobs.iter().map(|j| j.0));
                 derive_still.extend(pm_derives);
@@ -476,7 +494,16 @@ impl Expander {
             self.append_parsed(parsed.arena.seg(), *lo as u32, NONE);
             st.nodes += parsed.arena.len();
         }
-        drop(runs);
+        // A big parse's buffers (round 0's, before the parser recycles them: 1 ms of unmapping) go on a thread of
+        // their own.
+        if st.nodes >= DROP_BESIDE_NODES {
+            std::thread::spawn(move || {
+                let _span = trace::span("expand: drop parse (beside)");
+                drop(runs);
+            });
+        } else {
+            drop(runs);
+        }
         drop(span);
         let span = trace::span("expand: link outputs");
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
@@ -507,7 +534,7 @@ impl Expander {
             }
         }
         for (pj, js) in by_parent {
-            let mut nodes: std::collections::HashMap<u32, u32> = Default::default();
+            let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
             if root_of[pj] != NONE {
                 let a = &self.arena;
                 let r = root_of[pj] as usize;

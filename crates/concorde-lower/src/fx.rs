@@ -312,7 +312,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         tb: std::sync::Arc<TypedBody>,
         args: Vec<u32>,
     ) -> Self {
-        let _p = crate::prof::span(crate::prof::sp::FX_NEW);
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
@@ -426,15 +425,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         cx.colour_retry = false;
         match rc {
             Ok(Ok(())) => Ok(()),
-            e => {
-                if crate::coro_live::debug_level() > 0 {
-                    let why = match &e {
-                        Ok(Err(e)) => e.clone(),
-                        Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".into()),
-                        _ => String::new(),
-                    };
-                    eprintln!("[colour] {}: not coloured: {why}", crate::worklist::describe(cx, &key));
-                }
+            _ => {
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
             }
@@ -483,9 +474,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        // Not in const evaluation: its interpreter does not call libSystem.
-        let trace = call_trace() && cx.const_active.is_empty();
-        TRACE_NAME.set(trace.then(|| crate::worklist::describe(cx, &key)));
         // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
         let ovf = std::mem::replace(&mut cx.ovf, true);
         cx.ovf = cx.overflow_checks(&key);
@@ -519,16 +507,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// Starts the real body: `Br init` ends the entry run (prologue and parameters; the init block, emitted by
     /// `finish`, zeroes the drop flags and jumps to the body), then the body block begins.
     pub fn begin_body(&mut self) {
-        if let Some(name) = TRACE_NAME.take() {
-            let msg = format!("> {name}\n");
-            let off = self.cx.rodata(self.b.m, msg.as_bytes());
-            let imp = self.b.m.import("_write");
-            let fd = self.b.konst_new(TY_I64, 2);
-            let p = self.b.slot(TY_PTR);
-            self.b.global_addr(p, true, off);
-            let n = self.b.konst_new(TY_I64, msg.len() as u64);
-            self.b.call_ext(imp, &[(TY_I64, fd), (TY_PTR, p), (TY_I64, n)], Some(TY_I64));
-        }
         self.b.br(self.init_blk);
         self.b.place(self.body_blk);
     }
@@ -536,7 +514,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
     /// block, which jumps back to the body.
     pub fn finish(mut self) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::FINISH);
         self.b.trap();
         self.b.block();
         if self.in_coro() {
@@ -651,16 +628,4 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> LoopCx {
         LoopCx { label, brk, cont, res, depth, node, marks: (self.temps.len(), self.arg_ents.len()) }
     }
-}
-
-/// Debugging aid (`CONCORDE_CALL_TRACE=1`, off by default): every lowered function writes `> <name>` to stderr when it
-/// is entered, so the last lines before a crash name where it happened.
-pub(crate) fn call_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
-}
-
-thread_local! {
-    /// The name `begin_body` writes for the function being lowered (`call_trace`).
-    static TRACE_NAME: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }

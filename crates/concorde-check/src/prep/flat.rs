@@ -257,9 +257,7 @@ fn stage(ex: &mut Expander, w: &WorldRefs<'_>, src: &mut BodySrc, p: &mut Picks)
 }
 
 /// Flatten on worker threads (the expander is read-only from here on), or take the body flattened ahead (`pre`): a
-/// lookup and a move, on the same threads (serially, taking 54k bodies and moving them twice took 9 ms of the critical
-/// path, much of it the page faults of the vectors they went through). `bad`: the picks with a parse error; `own` as
-/// `on_threads` takes it.
+/// lookup and a move, on the same threads. `bad`: the picks with a parse error; `own` as `on_threads` takes it.
 fn take(
     own: bool,
     exr: &Expander,

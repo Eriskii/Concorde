@@ -34,8 +34,8 @@ impl Fx<'_, '_, '_> {
         for p in std::mem::take(&mut self.panics) {
             self.b.place(p.blk);
             self.site = p.site;
-            let path = format!("core::panicking::{}", p.lang);
-            let def = self.cx.f.def(&path).ok_or_else(|| format!("no lang item fn {path}"))?;
+            let def =
+                self.cx.def_at("core::panicking::", p.lang).ok_or_else(|| format!("no lang item fn {}", p.lang))?;
             let usize_ty = ty::UINT0 + 5;
             let vals: Vec<(V, u32)> = p.args.iter().map(|&s| (V::Sc(s, TY_I64), usize_ty)).collect();
             let saved = self.unwind_override.replace(p.unwind);

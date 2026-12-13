@@ -71,9 +71,6 @@ fn resolve_from(
 /// The limits to run again with after the error `e`: the wide caps after a tight run ran out of fuel; else `e`.
 fn widen(lim: Limits, e: String) -> Result<Limits, String> {
     if is_fuel(&e) && lim.redo && !lim.wide {
-        if bound::stats_on() {
-            eprintln!("resolver: {e}; again with the wide caps");
-        }
         return Ok(lim.widened());
     }
     Err(e)
@@ -576,8 +573,5 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
     }
     let s = r.status.as_slice();
     r.stats.rounds = (0..done_rounds).filter(|&i| s[st::CHANGED0 + i] != 0).count();
-    if bound::stats_on() {
-        bound::print(&r.stats.fuel);
-    }
     Ok((r, more))
 }

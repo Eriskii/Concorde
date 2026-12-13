@@ -17,7 +17,7 @@ use crate::isa::*;
 use crate::program::Program;
 use crate::tok::*;
 use wrap::*;
-pub use write::{Cols, write_plan, write_plan_raw};
+pub use write::{Cols, write_plan, write_plan_raw, write_plan_raw_in};
 
 pub type PlanOp = [u32; 8];
 pub const CH: u32 = 64;
@@ -155,12 +155,31 @@ pub fn plan_entry(
     src: &Source,
     ctx_base: u32,
     op_cap: usize,
+    host: Option<Intern>,
+    defer: bool,
+    entry: &Entry,
+) -> PlanOut {
+    plan_entry_in(prog, arm, tab, t, t, src, ctx_base, op_cap, host, defer, entry)
+}
+
+/// `plan_entry` with the arguments in `t` and the macro's definition in `def`: `P_COPY_ARG` ops then copy from `t`,
+/// `P_COPY_DEF` ops from `def` (`write_plan_raw_in`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_entry_in(
+    prog: &Program,
+    arm: u32,
+    tab: &Tables,
+    t: &Toks,
+    def: &Toks,
+    src: &Source,
+    ctx_base: u32,
+    op_cap: usize,
     mut host: Option<Intern>,
     defer: bool,
     entry: &Entry,
 ) -> PlanOut {
     let mut p = P { out: PlanOut::default(), t, cap: op_cap, defer };
-    let st = run(prog, arm, tab, t, src, ctx_base, &mut p, &mut host, entry);
+    let st = run(prog, arm, tab, t, def, src, ctx_base, &mut p, &mut host, entry);
     p.out.status = if p.out.status != PS_OK { p.out.status } else { st };
     p.out
 }
@@ -171,6 +190,7 @@ fn run(
     arm: u32,
     tab: &Tables,
     t: &Toks,
+    def: &Toks,
     src: &Source,
     ctx_base: u32,
     p: &mut P,
@@ -276,7 +296,7 @@ fn run(
                 depth = d;
             }
             T_CRATE => {
-                ok!(p.emit(kind::IDENT, 0, t.lo[i[2] as usize], t.hi[i[2] as usize], DOLLAR_CRATE, ctx_base + i[1]))
+                ok!(p.emit(kind::IDENT, 0, def.lo[i[2] as usize], def.hi[i[2] as usize], DOLLAR_CRATE, ctx_base + i[1]))
             }
             T_IDX | T_LEN | T_COUNT => {
                 let v = match op(&i) {
@@ -305,8 +325,8 @@ fn run(
                 let mut k = i[1] as usize;
                 let end = k + i[2] as usize;
                 while k < end {
-                    if t.kind[k] == kind::PUNCT && t.aux[k] == b'$' as u32 && k + 1 < end {
-                        let x = (0..prog.arm_bindings(arm)).find(|&x| prog.bind_name(arm, x) == t.aux[k + 1]);
+                    if def.kind[k] == kind::PUNCT && def.aux[k] == b'$' as u32 && k + 1 < end {
+                        let x = (0..prog.arm_bindings(arm)).find(|&x| prog.bind_name(arm, x) == def.aux[k + 1]);
                         let Some(x) = x else { return PS_BAD_REPEAT };
                         let [lo, hi] = match tab.lookup(prog, x, &idx[..depth]) {
                             Ok(r) => r,
@@ -316,16 +336,16 @@ fn run(
                             name.push_str(&piece_text(t, src, q as usize));
                         }
                         k += 2;
-                    } else if t.kind[k] == kind::PUNCT && t.aux[k] == b',' as u32 {
+                    } else if def.kind[k] == kind::PUNCT && def.aux[k] == b',' as u32 {
                         k += 1;
                     } else {
-                        name.push_str(&piece_text(t, src, k));
+                        name.push_str(&piece_text(def, src, k));
                         k += 1;
                     }
                 }
                 let sym = intern(name.as_bytes());
                 let first = i[1] as usize;
-                ok!(p.emit(kind::IDENT, 0, t.lo[first], t.hi[first], sym, ctx_base + i[3]));
+                ok!(p.emit(kind::IDENT, 0, def.lo[first], def.hi[first], sym, ctx_base + i[3]));
             }
             T_BODY if p.defer => {
                 let rec = DeferRec {

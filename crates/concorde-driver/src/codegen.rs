@@ -184,8 +184,7 @@ pub fn check_imports(
 /// The threads unlinking previous outputs (`compile`).
 static UNLINKS: std::sync::Mutex<Vec<std::thread::JoinHandle<std::io::Result<()>>>> = std::sync::Mutex::new(Vec::new());
 
-/// Waits for the previous outputs' unlinking (long done by the end of code generation): the process ends with every
-/// other thread stopped (`concorde_cpu::exit`), which would leave a file behind.
+/// Waits for the previous outputs' unlinking before returning so no temporary `.old-*` file is left behind.
 pub fn join_unlinks() {
     for h in std::mem::take(&mut *UNLINKS.lock().unwrap_or_else(|e| e.into_inner())) {
         let _ = h.join();

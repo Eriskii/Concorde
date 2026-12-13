@@ -547,8 +547,7 @@ pub(crate) fn take<'a>(
     opts: &crate::worklist::Opts,
 ) -> crate::R<Option<Taken>> {
     let Some(on) = env_prior else { return Ok(None) };
-    let flat = crate::flat::Mode::from_env() != crate::flat::Mode::Off;
-    let ok = on.prior.settings == cx.settings() && opts.shards > 1 && ctx.is_some() && !flat;
+    let ok = on.prior.settings == cx.settings() && opts.shards > 1 && ctx.is_some();
     if !ok {
         let caps = concorde_codegen::ir::Caps {
             ops: m.ops.len(),

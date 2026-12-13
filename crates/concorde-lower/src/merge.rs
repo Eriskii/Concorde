@@ -9,9 +9,6 @@
 //! the same order; base functions a shard lowered keep their ids and go first. Every reference in a shard's ops (a
 //! function a shard lowered or only declared, a block, a data or rodata offset, an import) is rewritten to its merged
 //! form while its ops are copied, on one thread per shard.
-//!
-//! A function the flat path lowered (`flat/`) has its ops and blocks in the build's flat output instead of its shard's
-//! module; its record says so (`FnRec::flat`).
 
 use crate::merge_data::Maps;
 use concorde_codegen::cpu::StencilCheck;
@@ -104,8 +101,6 @@ pub struct FnRec {
     pub fid: u32,
     pub ops: (u32, u32),
     pub blocks: (u32, u32),
-    /// Lowered by the flat path: `ops` and `blocks` are in the build's flat output (`flat::FlatOut`).
-    pub flat: bool,
     pub ident: Ident,
 }
 
@@ -157,7 +152,6 @@ pub fn merge<T: Send>(
     shards: &[Appendix],
     order: &Order<'_>,
     ro: Vec<crate::merge_data::Spots>,
-    flat: Option<&crate::flat::FlatOut>,
     import_check: Option<crate::worklist::ImportCheck>,
     beside: impl FnOnce(&[Shift], usize) -> T + Send,
 ) -> Result<(Merged, T), String> {
@@ -271,9 +265,7 @@ pub fn merge<T: Send>(
         .iter()
         .map(|sh| {
             let m = &sh.m;
-            let mods = (&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]);
-            let fl = flat.map_or((&[][..], &[][..]), |f| (&f.ops[..], &f.blocks[..]));
-            ([mods, fl], &m.func_first_op.as_slice()[..m.n_funcs])
+            ((&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]), &m.func_first_op.as_slice()[..m.n_funcs])
         })
         .collect();
     let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
@@ -379,8 +371,8 @@ unsafe impl Send for Cols {}
 unsafe impl Sync for Cols {}
 
 /// A shard's source columns as plain slices (the Metal buffers stay on the merging thread): the module's ops and block
-/// starts, then the build's flat output's.
-type Src<'s> = [(&'s [Op], &'s [u32]); 2];
+/// starts.
+type Src<'s> = (&'s [Op], &'s [u32]);
 
 /// What `copy_ops` works on: one shard's functions (`funcs`) and their places (`pl`, and `seq`: their positions in op
 /// order), the shard's function map and imports, its source columns, and the stencil table that measures the ops.
@@ -413,25 +405,24 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
     let CopyCx { base, funcs, pl, sf, imports, src, ffo, stencils, seq, shard } = *cx;
     let (mut addrs, mut addr_refs, mut exts, mut refs) = (vec![], vec![], vec![], vec![]);
     // Each lowered function by its blocks, for references to a block outside the function being copied.
-    let mut by_block: Vec<(bool, u32, u32)> =
-        funcs.iter().enumerate().map(|(r, f)| (f.flat, f.blocks.0, r as u32)).collect();
+    let mut by_block: Vec<(u32, u32)> = funcs.iter().enumerate().map(|(r, f)| (f.blocks.0, r as u32)).collect();
     by_block.sort_unstable();
-    let block_of = |flat: bool, b: u32| -> u32 {
-        let i = by_block.partition_point(|x| (x.0, x.1) <= (flat, b));
+    let block_of = |b: u32| -> u32 {
+        let i = by_block.partition_point(|x| x.0 <= b);
         i.checked_sub(1)
             .map(|i| by_block[i])
-            .filter(|x| x.0 == flat && b < funcs[x.2 as usize].blocks.1)
-            .map_or(u32::MAX, |x| pl[x.2 as usize].2 + (b - funcs[x.2 as usize].blocks.0))
+            .filter(|x| b < funcs[x.1 as usize].blocks.1)
+            .map_or(u32::MAX, |x| pl[x.1 as usize].2 + (b - funcs[x.1 as usize].blocks.0))
     };
+    let (ops, bls) = *src;
     for (r, (rec, &(mf, new_op, new_block))) in funcs.iter().zip(pl).enumerate() {
-        let (ops, bls) = src[rec.flat as usize];
         let block = |b: u32| -> u32 {
-            if !rec.flat && (b as usize) < base.blocks {
+            if (b as usize) < base.blocks {
                 b
             } else if (rec.blocks.0..rec.blocks.1).contains(&b) {
                 new_block + (b - rec.blocks.0)
             } else {
-                block_of(rec.flat, b)
+                block_of(b)
             }
         };
         let shift = |p: u32| p.wrapping_sub(rec.ops.0).wrapping_add(new_op);

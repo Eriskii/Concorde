@@ -31,9 +31,9 @@ use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_load::Loaded;
 use concorde_load::output::FileKind;
 use concorde_resolve::ModFile;
+use concorde_cpu::FxMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -134,10 +134,10 @@ pub struct Merged {
     /// records of the body resolver's header pass (`Resolved::body_heads_begin`).
     pub head_cap: usize,
     /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
-    pub opaque_defs: HashMap<u32, u32>,
+    pub opaque_defs: FxMap<u32, u32>,
     /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
     /// `inputs::ctx_tables`: where such a macro's body sees the locals).
-    pub local_rules_defs: HashMap<u32, u32>,
+    pub local_rules_defs: FxMap<u32, u32>,
 }
 
 /// The definitions (expander nodes) of the `macro_rules!` declared inside a body (`FN_BODY`, `CONST_INIT`): their
@@ -412,54 +412,62 @@ pub fn splice(
     if cols.cap() < n_old {
         return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
     }
-    // The expansion order on a thread of its own while this one fills the flat table (about 2 and 1 ms).
-    let (rank, exp_at) = std::thread::scope(|s| {
+    // The expansion order (`ranks`, about 1 ms on its threads) beside the flat table of expansions, the files, the
+    // nodes the walk keeps and the dirty marks (`dirty`, on the expander's pool) here: pass 1 needs them all.
+    let ((exp_at, order, want, opaque, local, dirty, any_glob), rank) = std::thread::scope(|s| {
         let h = s.spawn(|| ranks(ex));
         let mut exp_at = vec![NONE; n_old];
         for (&node, &e) in &ex.exp_of {
             exp_at[node as usize] = e;
         }
-        (h.join().expect("splice: ranks thread panicked"), exp_at)
+        // Files by crate, in load order.
+        let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
+        for (fi, f) in ld.files.iter().enumerate() {
+            let c = map.to_ex[f.crate_id as usize];
+            let root = ld.file_node[fi];
+            if c == NONE
+                || c as usize >= n_crates
+                || root == NONE
+                || !matches!(f.kind, FileKind::Root | FileKind::Module)
+            {
+                continue;
+            }
+            // A module file the expander never linked (its `mod` is dead or was never reached) is not part of the
+            // crate.
+            if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
+                continue;
+            }
+            if ex.dead[root as usize] != 0 {
+                continue;
+            }
+            by_crate[c as usize].push(fi as u32);
+        }
+        let order: Vec<(usize, u32)> =
+            by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
+        // The `mod name;` nodes that module files hang under, and the definitions of opaque macros.
+        let mut want = vec![0u64; n_old.div_ceil(64)];
+        let opaque: Vec<u32> =
+            ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
+        let local = local_rules(ex);
+        for &d in opaque.iter().chain(&local) {
+            let d = d as usize;
+            if d < n_old {
+                want[d >> 6] |= 1 << (d & 63);
+            }
+        }
+        for &(_, fi) in &order {
+            if !f_is_root(ld, fi) {
+                let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
+                want[d >> 6] |= 1 << (d & 63);
+            }
+        }
+        let (dirty, any_glob) = {
+            let _span = concorde_cpu::trace::span("splice: dirty");
+            dirty(ex, &exp_at)
+        };
+        let rank = h.join().expect("splice: ranks thread panicked");
+        ((exp_at, order, want, opaque, local, dirty, any_glob), rank)
     });
-    // Files by crate, in load order.
-    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
-    for (fi, f) in ld.files.iter().enumerate() {
-        let c = map.to_ex[f.crate_id as usize];
-        let root = ld.file_node[fi];
-        if c == NONE || c as usize >= n_crates || root == NONE || !matches!(f.kind, FileKind::Root | FileKind::Module) {
-            continue;
-        }
-        // A module file the expander never linked (its `mod` is dead or was never reached) is not part of the crate.
-        if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
-            continue;
-        }
-        if ex.dead[root as usize] != 0 {
-            continue;
-        }
-        by_crate[c as usize].push(fi as u32);
-    }
-    let order: Vec<(usize, u32)> =
-        by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
-    // The `mod name;` nodes that module files hang under, and the definitions of opaque macros.
-    let mut want = vec![0u64; n_old.div_ceil(64)];
-    let opaque: Vec<u32> = ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
-    let local = local_rules(ex);
-    for &d in opaque.iter().chain(&local) {
-        let d = d as usize;
-        if d < n_old {
-            want[d >> 6] |= 1 << (d & 63);
-        }
-    }
-    for &(_, fi) in &order {
-        if !f_is_root(ld, fi) {
-            let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
-            want[d >> 6] |= 1 << (d & 63);
-        }
-    }
-    let (dirty, any_glob) = {
-        let _span = concorde_cpu::trace::span("splice: dirty");
-        dirty(ex, &exp_at)
-    };
     let globs = deleg::Globs::new(ex, any_glob);
     let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..], &globs);
     // Biggest files first (by the loaded size; expansions only add to it).
@@ -474,7 +482,7 @@ pub fn splice(
             Box::new(move || *slot.lock().unwrap() = Some(emit(&shared, ld, fi))) as upload::Task
         })
         .collect();
-    upload::par(tasks);
+    on_pool(&ex.pool, tasks);
     let walked: Vec<Walked> = walked.into_iter().map(|m| m.into_inner().unwrap().expect("every file walked")).collect();
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
         let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
@@ -539,7 +547,7 @@ pub fn splice(
                 }) as upload::Task
             })
             .collect();
-        upload::par(tasks);
+        on_pool(&ex.pool, tasks);
         // SAFETY: every element below `total` was written (`par` returned).
         unsafe { old.set_len(total as usize) };
     }
@@ -577,9 +585,9 @@ pub fn splice(
     ] {
         c.truncate(n);
     }
-    let decl_new: HashMap<u32, u32> = decls.into_iter().flatten().collect();
-    let opaque_defs: HashMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
-    let local_rules_defs: HashMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
+    let decl_new: FxMap<u32, u32> = decls.into_iter().flatten().collect();
+    let opaque_defs: FxMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
+    let local_rules_defs: FxMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
     let bodies = n_bodies > 0;
     // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
@@ -618,6 +626,18 @@ pub fn splice(
         m.range.push((lo, end));
     }
     Ok((m, cols))
+}
+
+/// Runs `tasks` on the expander's pool (its threads are idle while the splice runs; spawning threads for each pass
+/// cost more).
+fn on_pool(pool: &concorde_cpu::Pool, tasks: Vec<upload::Task<'_>>) {
+    let slots: Vec<Mutex<Option<upload::Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    pool.for_each_claimed(slots.len(), 0, |i| {
+        let t = slots[i].lock().unwrap().take();
+        if let Some(t) = t {
+            t();
+        }
+    });
 }
 
 /// Checks one file's placed nodes (`parent`, `size` of its range, which starts at node `b`): the root is a root, every

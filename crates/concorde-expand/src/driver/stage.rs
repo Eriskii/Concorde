@@ -47,6 +47,18 @@ struct Rows {
     ctx: Vec<u32>,
 }
 
+/// The derived bodies of a batch, generated and lexed (`Expander::derived_lexed`): which pieces they are, their texts
+/// and the lexer's output over them.
+pub struct DerivedLexed {
+    which: Vec<usize>,
+    texts: Vec<String>,
+    bytes: Vec<u8>,
+    fs: Vec<u32>,
+    out: Option<concorde_lex::cpu::CpuLexOutput>,
+    /// Per text, its symbols as `lex_derived`'s serial pass takes them.
+    firsts: Vec<Firsts>,
+}
+
 /// Pieces per unit of work in the parallel write.
 const WRITE_BLOCK: usize = 64;
 
@@ -111,15 +123,25 @@ pub struct StagePart {
 }
 
 impl StagePart {
-    /// The deferred template bodies, in piece order: their leaf and plan (the tokens `write_stage` will write for
-    /// them, `plan::write_plan_raw`).
-    pub fn deferred(&self) -> Vec<(u32, &PlanOut)> {
+    /// Puts in the deferred template bodies' plans (`Expander::plan_deferred_bodies`).
+    pub fn set_plans(&mut self, plans: Vec<Option<PlanOut>>) {
+        self.plans = plans;
+    }
+
+    /// `deferred`, with the plans not put in yet.
+    pub fn deferred_with<'a>(&'a self, plans: &'a [Option<PlanOut>]) -> Vec<(u32, &'a PlanOut)> {
         self.pieces
             .iter()
             .enumerate()
             .filter(|(_, p)| matches!(p, Piece::Plan(_)))
-            .filter_map(|(i, _)| self.plans[i].as_ref().map(|plan| (self.st.order[i], plan)))
+            .filter_map(|(i, _)| plans[i].as_ref().map(|plan| (self.st.order[i], plan)))
             .collect()
+    }
+
+    /// The deferred template bodies, in piece order: their leaf and plan (the tokens `write_stage` will write for
+    /// them, `plan::write_plan_raw`).
+    pub fn deferred(&self) -> Vec<(u32, &PlanOut)> {
+        self.deferred_with(&self.plans)
     }
 }
 
@@ -149,6 +171,25 @@ impl Expander {
     /// (`StagePart::deferred`), before the derived bodies are generated and lexed (`plan_stage_rest`). Nothing is
     /// written to the token buffer unless the serial path stages everything (then `StagePart::deferred` is empty).
     pub fn plan_stage_part(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePart, String> {
+        let mut part = self.stage_pieces(leaves, settle)?;
+        if part.done.is_none() {
+            part.plans = self.plan_deferred_bodies(&part)?;
+        }
+        Ok(part)
+    }
+
+    /// The deferred template bodies' plans of `part` (`stage_pieces`), for `StagePart::set_plans`: read-only, so the
+    /// derived bodies can be generated and lexed meanwhile (`derived_lexed`).
+    pub fn plan_deferred_bodies(&self, part: &StagePart) -> Result<Vec<Option<PlanOut>>, String> {
+        if part.done.is_some() {
+            return Ok(vec![]);
+        }
+        let _span = concorde_cpu::trace::span("stage: plan deferred bodies");
+        self.plan_deferred(&part.pieces)
+    }
+
+    /// The pieces of `plan_stage_part`, without the deferred template bodies' plans (`plan_deferred_bodies`).
+    pub fn stage_pieces(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePart, String> {
         let serial = |st: StagedBodies| {
             let plan = StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true };
             StagePart { st: StagedBodies::default(), pieces: vec![], plans: vec![], done: Some(plan) }
@@ -206,20 +247,25 @@ impl Expander {
             pieces.push(piece);
         }
         drop(span);
-        let span = concorde_cpu::trace::span("stage: plan deferred bodies");
-        let plans = self.plan_deferred(&pieces)?;
-        drop(span);
-        Ok(StagePart { st, pieces, plans, done: None })
+        Ok(StagePart { st, pieces, plans: vec![], done: None })
     }
 
     /// The second half of `plan_stage_settled`: the derived bodies generated and lexed, and the layout.
     pub fn plan_stage_rest(&mut self, part: StagePart) -> Result<StagePlan, String> {
+        self.syms.prepare(&self.src);
+        let lexed = self.derived_lexed(&part)?;
+        self.plan_stage_rest_lexed(part, lexed)
+    }
+
+    /// `plan_stage_rest` with the derived bodies generated and lexed already (`derived_lexed`, which may run on
+    /// another thread beside `plan_deferred_bodies`).
+    pub fn plan_stage_rest_lexed(&mut self, part: StagePart, lexed: DerivedLexed) -> Result<StagePlan, String> {
         let StagePart { st, mut pieces, plans, done } = part;
         if let Some(plan) = done {
             return Ok(plan);
         }
         let span = concorde_cpu::trace::span("stage: derived bodies");
-        let rows = self.lex_derived(&mut pieces)?;
+        let rows = self.lex_derived(&mut pieces, lexed)?;
         drop(span);
         // Layout: piece sizes, scanned.
         let mut at: Vec<usize> = Vec::with_capacity(pieces.len() + 1);
@@ -344,16 +390,16 @@ impl Expander {
         Ok(plan)
     }
 
-    /// Generates the deferred derived bodies among `pieces` on the pool, lexes them in one call and adds their text
-    /// and new symbols in piece order (as `derive_body_tokens` does one body at a time). Sets the row range of each
-    /// `Piece::Lexed`.
-    fn lex_derived(&mut self, pieces: &mut [Piece]) -> Result<Rows, String> {
+    /// The deferred derived bodies of `part`'s pieces generated on the pool and lexed in one call (read-only), for
+    /// `plan_stage_rest_lexed`.
+    pub fn derived_lexed(&self, part: &StagePart) -> Result<DerivedLexed, String> {
+        let pieces = &part.pieces;
         let which: Vec<usize> =
             pieces.iter().enumerate().filter(|(_, p)| matches!(p, Piece::Lexed(..))).map(|(i, _)| i).collect();
-        let mut rows = Rows::default();
-        if which.is_empty() {
-            return Ok(rows);
+        if which.is_empty() || part.done.is_some() {
+            return Ok(DerivedLexed { which, texts: vec![], bytes: vec![], fs: vec![], out: None, firsts: vec![] });
         }
+        let _span = concorde_cpu::trace::span("stage: derived bodies, generate and lex");
         // One job per item: its derive list and fields are looked at once for all its bodies.
         let mut jobs: Vec<(u32, u32, usize)> = which
             .iter()
@@ -393,21 +439,16 @@ impl Expander {
         }
         // A megabyte of text: lexed on several threads (a lexer of its own starts in about 0.05 ms).
         let out = CpuLexer::new(self.pool.threads().clamp(1, LEX_THREADS)).lex_blocking(&bytes, &fs)?;
-        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
-        let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
-        let mut interned = vec![false; out.symbol_count()];
-        let first_dyn = concorde_lex::sym::FIRST_DYNAMIC;
-        let n = out.token_count();
-        rows.kind.extend_from_slice(&out.kind()[..n]);
-        rows.flags.extend_from_slice(&out.flags()[..n]);
         // Each text's symbols in order of first occurrence in it, with the id of a symbol of that text the table has
-        // already, found on the pool: the serial pass below adds each text and then interns just those the earlier
-        // texts have not, as the serial path does token by token (`intern` gives an existing symbol's id and adds no
-        // text, so taking it from the lookup is the same).
+        // already (`Symbols::peek`: none if its index is not built), found on the pool: the serial pass of
+        // `lex_derived` adds each text and then interns just those the earlier texts have not, as the serial path does
+        // token by token (`intern` gives an existing symbol's id and adds no text, so taking it from the lookup is the
+        // same, and a symbol the lookup missed is found by `intern`).
+        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
+        let first_dyn = concorde_lex::sym::FIRST_DYNAMIC;
         let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
         let firsts: Vec<Mutex<Firsts>> = (0..texts.len()).map(|_| Mutex::new(vec![])).collect();
         let next = AtomicUsize::new(0);
-        self.syms.ensure_index(&self.src);
         let (syms, src) = (&self.syms, &self.src);
         let work = |_id: usize| {
             loop {
@@ -431,6 +472,23 @@ impl Expander {
             }
         };
         self.par(texts.len() / FIRSTS_BLOCK, &work);
+        let firsts = firsts.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        Ok(DerivedLexed { which, texts, bytes, fs, out: Some(out), firsts })
+    }
+
+    /// Adds the derived bodies' text and new symbols in piece order (as `derive_body_tokens` does one body at a
+    /// time) and makes their token rows. Sets the row range of each `Piece::Lexed`.
+    fn lex_derived(&mut self, pieces: &mut [Piece], lexed: DerivedLexed) -> Result<Rows, String> {
+        let DerivedLexed { which, texts, bytes, fs, out, firsts } = lexed;
+        let mut rows = Rows::default();
+        let Some(out) = out else { return Ok(rows) };
+        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
+        let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
+        let mut interned = vec![false; out.symbol_count()];
+        let n = out.token_count();
+        rows.kind.extend_from_slice(&out.kind()[..n]);
+        rows.flags.extend_from_slice(&out.flags()[..n]);
+        let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
         // Each text's shift (where its text lands in the source) and context; the rows are filled on the pool after.
         let mut shift_ctx: Vec<(u32, u32)> = Vec::with_capacity(texts.len());
         for (j, text) in texts.iter().enumerate() {
@@ -438,7 +496,7 @@ impl Expander {
             // (those seen in earlier texts are already there).
             let (base, _) = self.src.add(text.as_bytes());
             let (t0, t1) = tok_range(j);
-            for &(a, known) in firsts[j].lock().unwrap().iter() {
+            for &(a, known) in firsts[j].iter() {
                 if !interned[a as usize] {
                     interned[a as usize] = true;
                     map[a as usize] = match known {

@@ -207,22 +207,17 @@ impl VarRes {
 
 impl Chk<'_> {
     pub fn typed(&mut self) -> Vec<TypedBody> {
-        self.typed_with(true, None)
+        self.typed_with(true)
     }
 
-    /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in. `pre`:
-    /// node types the GPU resolved already (`gpu::resolve`; `UNSET` where the CPU path has to run). The checker's
-    /// callee, adjustment and coercion maps are moved into the results: it is dropped after this.
-    pub fn typed_with(&mut self, clone_bodies: bool, pre: Option<&crate::gpu::resolve::Pre>) -> Vec<TypedBody> {
-        self.typed_with_verdicts(clone_bodies, pre).0
+    /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in. The
+    /// checker's callee, adjustment and coercion maps are moved into the results: it is dropped after this.
+    pub fn typed_with(&mut self, clone_bodies: bool) -> Vec<TypedBody> {
+        self.typed_with_verdicts(clone_bodies).0
     }
 
     /// `typed_with`, and each result's verdict (`exec::verdict`), decided while the node types are made.
-    pub fn typed_with_verdicts(
-        &mut self,
-        clone_bodies: bool,
-        pre: Option<&crate::gpu::resolve::Pre>,
-    ) -> (Vec<TypedBody>, Vec<Verdict>) {
+    pub fn typed_with_verdicts(&mut self, clone_bodies: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
         // Closure upvar tuples, inner closures first.
         let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
         gs.sort_by_key(|&g| {
@@ -322,20 +317,13 @@ impl Chk<'_> {
             for l in 0..len {
                 let g = base + l;
                 if self.ty[g] != UNSET {
-                    let t = match pre.map(|p| p.ty[g]) {
-                        Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
-                        p => {
-                            let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.ty[g]);
-                            if self.kind(t) == tk::NEVER
-                                && let Some(&to) = self.never_to.get(&(g as u32))
-                            {
-                                t = self.resolve(to);
-                            }
-                            let t = self.norm_now(bi, t);
-                            crate::gpu::resolve::check(p, t);
-                            t
-                        }
-                    };
+                    let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.ty[g]);
+                    if self.kind(t) == tk::NEVER
+                        && let Some(&to) = self.never_to.get(&(g as u32))
+                    {
+                        t = self.resolve(to);
+                    }
+                    let t = self.norm_now(bi, t);
                     let t = cc.complete(&mut self.s.tcx, t);
                     tb.ty[l] = t;
                     let fl = self.s.tcx.flags(t);
@@ -351,15 +339,8 @@ impl Chk<'_> {
                     }
                 }
                 if self.pexp[g] != UNSET {
-                    let t = match pre.map(|p| p.pexp[g]) {
-                        Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
-                        p => {
-                            let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.pexp[g]);
-                            let t = self.norm_now(bi, t);
-                            crate::gpu::resolve::check(p, t);
-                            t
-                        }
-                    };
+                    let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.pexp[g]);
+                    let t = self.norm_now(bi, t);
                     tb.pexp[l] = cc.complete(&mut self.s.tcx, t);
                 }
                 tb.bm[l] = self.bm[g];

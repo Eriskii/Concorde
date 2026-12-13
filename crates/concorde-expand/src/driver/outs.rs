@@ -6,8 +6,8 @@ use super::*;
 use crate::builtins::Call;
 use std::sync::Mutex;
 
-/// Longest chain of nested calls expanded in one round.
-const MAX_CHAIN: usize = 64;
+/// Longest chain of nested calls expanded in one round (waves, the first included).
+pub(super) const MAX_CHAIN: usize = 64;
 
 /// One finished expansion of a round: the output tokens `lo..hi`, what was expanded and how, and the bodies left
 /// out of the output.
@@ -68,10 +68,11 @@ pub(crate) struct LastExpand {
 impl Expander {
     /// Expands the `macro_rules!` invocations of a round on the pool: hygiene contexts in job order, then
     /// match + transcribe in parallel, then one parallel write of all outputs (see `jobs.rs`). The calls that
-    /// the outputs end with are expanded in further waves of the same round (see `chain.rs`).
+    /// the outputs end with are expanded in further waves of the same round (see `chain.rs`), depth first
+    /// (`dfs.rs`) unless one of them needs the host.
     pub(super) fn rules_on_cpu(&mut self, rules: &[(u32, u32, Call)], outs: &mut Vec<Out>, st: &mut RoundStats) {
         let span = concorde_cpu::trace::span("rules: hygiene contexts");
-        let mut jobs: Vec<RuleJob> = rules
+        let jobs: Vec<RuleJob> = rules
             .iter()
             .map(|&(node, m, call)| RuleJob {
                 node,
@@ -83,91 +84,110 @@ impl Expander {
             })
             .collect();
         drop(span);
-        for _wave in 0..MAX_CHAIN {
-            if jobs.is_empty() {
+        let dfs = if self.opts.depth_first { self.rules_depth_first(&jobs, outs, st) } else { super::dfs::Dfs::Waves };
+        let mut first = match dfs {
+            super::dfs::Dfs::Done => return,
+            super::dfs::Dfs::WavesFrom(x) => x,
+            super::dfs::Dfs::Waves => {
+                let x = outs.len();
+                self.rules_wave(&jobs, outs, st);
+                x
+            }
+        };
+        // Wave by wave. After the last one the scan still runs (its calls take their contexts and are left).
+        for wave in 1..=MAX_CHAIN {
+            let jobs = self.chained_jobs(&outs[first..]);
+            if jobs.is_empty() || wave == MAX_CHAIN {
                 break;
             }
-            let span = concorde_cpu::trace::span_with(|| format!("rules: match and transcribe {}", jobs.len()));
-            let mut planned = self.plan_jobs(&jobs, self.opts.defer_bodies);
-            drop(span);
-            let span = concorde_cpu::trace::span("rules: write");
-            let starts = self.write_planned(&planned);
-            drop(span);
-            let span = concorde_cpu::trace::span("rules: records");
-            let first = outs.len();
-            for (j, p) in planned.iter_mut().enumerate() {
-                let job = &jobs[j];
-                let args = (job.call.args.0 as u32, job.call.args.1 as u32);
-                let push = |o: Out, outs: &mut Vec<Out>| {
-                    let mut o = o;
-                    o.scope = job.scope;
-                    o.chain_of = job.chain_of;
-                    o.path_tok = job.call.path_tok;
-                    outs.push(o);
-                };
-                match p {
-                    Planned::Done { arm, plan } => {
-                        let mut o =
-                            Out::new(starts[j], starts[j] + plan.n_tok, job.node, job.m, *arm, job.ctx_base, args);
-                        o.defers = std::mem::take(&mut plan.defers);
-                        o.stack = std::mem::take(&mut plan.stack);
-                        push(o, outs);
-                        st.invocations += 1;
-                    }
-                    Planned::Host => {
-                        let start = self.toks.len();
-                        match self.expand_call(job.m, &job.call, Some(job.ctx_base), true) {
-                            Ok(arm) => {
-                                let o = self.out_of(start, job.node, job.m, arm);
-                                push(o, outs);
-                                st.invocations += 1;
-                                st.fallbacks += 1;
-                            }
-                            Err(msg) => {
-                                self.truncate_toks(start);
-                                self.diags.push(Diag { node: job.scope, msg });
-                                st.failed += 1;
-                            }
+            first = outs.len();
+            self.rules_wave(&jobs, outs, st);
+        }
+    }
+
+    /// One wave: every job matched and transcribed on the pool, the outputs written in job order, the records pushed
+    /// to `outs` (the jobs that need the host expanded here, after the others' outputs).
+    fn rules_wave(&mut self, jobs: &[RuleJob], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        let span = concorde_cpu::trace::span_with(|| format!("rules: match and transcribe {}", jobs.len()));
+        let mut planned = self.plan_jobs(jobs, self.opts.defer_bodies);
+        drop(span);
+        let span = concorde_cpu::trace::span("rules: write");
+        let starts = self.write_planned(&planned);
+        drop(span);
+        let _span = concorde_cpu::trace::span("rules: records");
+        for (j, p) in planned.iter_mut().enumerate() {
+            let job = &jobs[j];
+            let args = (job.call.args.0 as u32, job.call.args.1 as u32);
+            let push = |o: Out, outs: &mut Vec<Out>| {
+                let mut o = o;
+                o.scope = job.scope;
+                o.chain_of = job.chain_of;
+                o.path_tok = job.call.path_tok;
+                outs.push(o);
+            };
+            match p {
+                Planned::Done { arm, plan } => {
+                    let mut o = Out::new(starts[j], starts[j] + plan.n_tok, job.node, job.m, *arm, job.ctx_base, args);
+                    o.defers = std::mem::take(&mut plan.defers);
+                    o.stack = std::mem::take(&mut plan.stack);
+                    push(o, outs);
+                    st.invocations += 1;
+                }
+                Planned::Host => {
+                    let start = self.toks.len();
+                    match self.expand_call(job.m, &job.call, Some(job.ctx_base), true) {
+                        Ok(arm) => {
+                            let o = self.out_of(start, job.node, job.m, arm);
+                            push(o, outs);
+                            st.invocations += 1;
+                            st.fallbacks += 1;
+                        }
+                        Err(msg) => {
+                            self.truncate_toks(start);
+                            self.diags.push(Diag { node: job.scope, msg });
+                            st.failed += 1;
                         }
                     }
-                    Planned::Fail(msg) => {
-                        self.diags.push(Diag { node: job.scope, msg: std::mem::take(msg) });
-                        st.failed += 1;
-                    }
                 }
-            }
-            drop(span);
-            // The next wave: calls at the top level of the outputs just written.
-            let _span = concorde_cpu::trace::span("rules: chained calls");
-            jobs = vec![];
-            let wave = &outs[first..];
-            let found: Vec<Mutex<Vec<TokCall>>> = (0..wave.len()).map(|_| Mutex::new(vec![])).collect();
-            self.par_each(wave.len(), wave.len(), |x| {
-                *found[x].lock().unwrap() = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
-            });
-            for (o, calls) in wave.iter().zip(found) {
-                for c in calls.into_inner().unwrap() {
-                    // Doc comments in the arguments become attributes in a copy (`docs_as_attrs`), which cannot go
-                    // between this round's outputs: a later round expands the call.
-                    if self.has_docs(c.args.0, c.args.1) {
-                        continue;
-                    }
-                    let Some(m) = self.resolve_path(o.scope, &c.segs, false) else { continue };
-                    if self.macros[m as usize].builtin != 0 {
-                        continue;
-                    }
-                    let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };
-                    jobs.push(RuleJob {
-                        node: NONE,
-                        scope: o.scope,
-                        chain_of: o.lo,
-                        m,
-                        call,
-                        ctx_base: self.begin_rules(m, &call),
-                    });
+                Planned::Fail(msg) => {
+                    self.diags.push(Diag { node: job.scope, msg: std::mem::take(msg) });
+                    st.failed += 1;
                 }
             }
         }
+    }
+
+    /// The next wave: the calls at the top level of the outputs `wave` (`chain.rs`), resolved, with their contexts.
+    fn chained_jobs(&mut self, wave: &[Out]) -> Vec<RuleJob> {
+        let _span = concorde_cpu::trace::span("rules: chained calls");
+        let mut jobs = vec![];
+        let found: Vec<Mutex<Vec<TokCall>>> = (0..wave.len()).map(|_| Mutex::new(vec![])).collect();
+        self.par_each(wave.len(), wave.len(), |x| {
+            *found[x].lock().unwrap() = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
+        });
+        for (o, calls) in wave.iter().zip(found) {
+            for c in calls.into_inner().unwrap() {
+                // Doc comments in the arguments become attributes in a copy (`docs_as_attrs`), which cannot go
+                // between this round's outputs: a later round expands the call.
+                if self.has_docs(c.args.0, c.args.1) {
+                    continue;
+                }
+                let Some(m) = self.resolve_path(o.scope, &c.segs, false) else { continue };
+                if self.macros[m as usize].builtin != 0 {
+                    continue;
+                }
+                let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };
+                jobs.push(RuleJob {
+                    node: NONE,
+                    scope: o.scope,
+                    chain_of: o.lo,
+                    m,
+                    call,
+                    ctx_base: self.begin_rules(m, &call),
+                });
+            }
+        }
+        jobs
     }
 
     /// The record of the expansion that `expand_call` just appended from token `start` on.

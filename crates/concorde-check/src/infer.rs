@@ -50,15 +50,8 @@ pub struct Infer {
     own_q: (Vec<(u32, u32)>, Vec<u32>),
     /// `occurs`'s stack, kept between calls.
     occ: Vec<u32>,
-    /// Drains of this chunk so far.
-    pub n_drains: u32,
-    /// The body of every variable and the chunk's bodies, kept only when `track_owner` (the GPU drain's check needs
-    /// them: `gpu::punify_metal`).
-    pub owner: Vec<u32>,
-    pub n_bodies: u32,
-    pub track_owner: bool,
     /// Alias pairs whose equality waits for normalization (`(a, b)`), and the origin of each (`deferred_org`, as
-    /// `eq_org`; shorter when a GPU drain added pairs).
+    /// `eq_org`).
     pub deferred: Vec<(u32, u32)>,
     pub deferred_org: Vec<u32>,
     /// Where each pair of `eqs` comes from (`org`: the node whose generation or item queued it, else its body with
@@ -76,8 +69,6 @@ pub struct Infer {
     pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
     pub step_budget: u64,
-    /// Variable ownership for the round census (`gpu::census`, `ECHK_CENSUS=1`); `None` otherwise.
-    pub census: Option<Box<crate::gpu::census::InferCensus>>,
 }
 
 impl Infer {
@@ -93,10 +84,6 @@ impl Infer {
             kids: (vec![], vec![]),
             own_q: (vec![], vec![]),
             occ: vec![],
-            n_drains: 0,
-            owner: vec![],
-            n_bodies: 0,
-            track_owner: false,
             deferred: vec![],
             deferred_org: vec![],
             eq_org: vec![],
@@ -106,7 +93,6 @@ impl Infer {
             gaps: vec![],
             st: InferStats::default(),
             step_budget: 50_000_000,
-            census: None,
         }
     }
 
@@ -114,12 +100,6 @@ impl Infer {
         let v = self.ivar.len() as u32;
         self.ivar.push(UNSET);
         self.class.push(class);
-        if let Some(c) = self.census.as_mut() {
-            c.owner.push(self.cur_body);
-        }
-        if self.track_owner {
-            self.owner.push(self.cur_body);
-        }
         tcx.infer(v, class as u32)
     }
 
@@ -356,26 +336,10 @@ impl Infer {
 
     /// Processes `eqs` until empty (one "pass" per drain). Failures are counted and recorded, processing continues.
     pub fn drain(&mut self, tcx: &mut Tcx) -> bool {
-        self.n_drains += 1;
-        if self.census.is_some() {
-            return self.drain_census(tcx);
-        }
-        if !self.eqs.is_empty()
-            && crate::dbg::on(crate::dbg::PAR_DRAIN)
-            && let Some(ok) = self.drain_parallel(tcx)
-        {
-            return ok;
-        }
-        self.drain_seq(tcx)
-    }
-
-    /// The sequential drain (the stack, last pair first).
-    pub(crate) fn drain_seq(&mut self, tcx: &mut Tcx) -> bool {
         self.st.passes += 1;
         let mut ok = true;
         let (mut kp, mut kt) = std::mem::take(&mut self.kids);
         let mut n = 0u64;
-        // The origins stay in step with the stack (a GPU drain or the census may have left them out: none then).
         if self.eq_org.len() != self.eqs.len() {
             self.eq_org.clear();
             self.eq_org.resize(self.eqs.len(), UNSET);
@@ -448,78 +412,6 @@ impl Infer {
         } else if self.fails.len() < MAX_FAILS {
             self.fails.push((o, p, t));
         }
-    }
-
-    /// The drain as parallel unification (`gpu::punify`, `ECHK_PAR_DRAIN=1`): `None` when a body met a mismatch or the
-    /// passes ran out, after restoring the table (the sequential drain then runs, exactly as without the switch).
-    fn drain_parallel(&mut self, tcx: &mut Tcx) -> Option<bool> {
-        use crate::gpu::punify;
-        let pairs: Vec<(u32, u32, u32)> = self
-            .eqs
-            .iter()
-            .enumerate()
-            .map(|(k, &(a, b))| (a, b, self.eq_body.get(k).copied().unwrap_or(self.cur_body)))
-            .collect();
-        let snap = self.ivar.clone();
-        if self.track_owner {
-            // A pair belongs to the body of the first variable in it (the GPU redoes marked bodies by these).
-            let owned: Vec<(u32, u32, u32)> =
-                pairs.iter().map(|&(a, b, _)| (a, b, self.pair_owner(tcx, a, b))).collect();
-            crate::gpu::punify_metal::note_drain(self.n_drains - 1, &snap, &owned, &self.owner, self.n_bodies);
-        }
-        let tys = crate::gpu::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
-        let o = punify::drain_par(&tys, &mut self.ivar, &pairs, punify::PCaps::DEFAULT);
-        let redo = o.status != 0 || !o.marked.is_empty();
-        punify::note(&o, redo);
-        if redo {
-            self.ivar = snap;
-            return None;
-        }
-        if std::env::var_os("ECHK_PAR_CHECK").is_some() {
-            // The sequential drain on a copy: every variable must resolve to the same type.
-            let mut seq = Infer::new(0);
-            seq.ivar = snap;
-            seq.eqs = self.eqs.clone();
-            seq.drain_seq(tcx);
-            let mut bad = 0;
-            for v in 0..self.ivar.len() as u32 {
-                let t = tcx.infer(v, 0);
-                let (a, b) = (tcx.resolve_all(t, &self.ivar), tcx.resolve_all(t, &seq.ivar));
-                if a != b {
-                    bad += 1;
-                    if bad <= 3 {
-                        let pr = |x: u32| format!("{x} {:?}", tcx.ent(x));
-                        eprintln!("par drain differs at variable {v}: parallel {} sequential {}", pr(a), pr(b));
-                    }
-                }
-            }
-            punify::note_check(bad);
-        }
-        self.eqs.clear();
-        self.queue_drained();
-        self.deferred.extend(o.deferred.iter().map(|d| (d.0, d.1)));
-        self.st.passes += 1;
-        self.st.steps += o.steps;
-        Some(true)
-    }
-
-    /// The body of the first variable in `a` or `b` (`UNSET`: neither holds one).
-    fn pair_owner(&self, tcx: &Tcx, a: u32, b: u32) -> u32 {
-        let (mut stack, mut kids) = (vec![a, b], vec![]);
-        let mut n = 0;
-        while let Some(x) = stack.pop() {
-            n += 1;
-            if n > 256 || x == UNSET || x == 0 || x & CONST_TAG != 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
-                continue;
-            }
-            if let Some((w, _)) = tcx.as_infer(x) {
-                return self.owner.get(w as usize).copied().unwrap_or(UNSET);
-            }
-            kids.clear();
-            tcx.kids(x, &mut kids);
-            stack.extend(kids.iter().rev());
-        }
-        UNSET
     }
 
     pub(crate) fn step(&mut self, tcx: &mut Tcx, p: u32, t: u32, kp: &mut Vec<u32>, kt: &mut Vec<u32>) -> bool {

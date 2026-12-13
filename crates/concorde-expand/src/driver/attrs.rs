@@ -206,7 +206,7 @@ impl Expander {
 
     /// The `#[derive]` attributes of item `n` when all of them come before its attribute `attr` (none otherwise: a
     /// derive after the attribute is part of the attribute's input).
-    fn derives_before(&self, n: usize, attr: u32) -> Vec<u32> {
+    pub(crate) fn derives_before(&self, n: usize, attr: u32) -> Vec<u32> {
         let (mut before, mut after) = (vec![], false);
         for c in self.arena.children(n) {
             if self.arena.kind(c) != k::ATTR || self.arena.flags(c) & 1 != 0 || self.dead[c] != 0 {
@@ -331,9 +331,16 @@ impl Expander {
                     continue;
                 }
                 let (segs, global, _) = self.pm_attr_path(a, b);
+                let custom = |m: u32| {
+                    self.pm_decl(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
+                };
                 if let Some(&(last, _)) = segs.last()
                     && self.derive_name(last)
-                    && let Some(m) = self.resolve_path(item as u32, &segs, global)
+                    && let Some(m) = self.resolve_path(item as u32, &segs, global).and_then(|m| {
+                        // (A bare name the crate imports: the import first, `resolve_imported`.)
+                        let imported = || self.resolve_imported(item as u32, last).filter(|&i| custom(i));
+                        if custom(m) || segs.len() > 1 || global { Some(m) } else { imported().or(Some(m)) }
+                    })
                 {
                     if self.pm_decl(m).is_some_and(|d| d.kind == DERIVE) {
                         out.push((k, Custom::Pm(m), a as u32));

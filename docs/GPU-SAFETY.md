@@ -172,14 +172,8 @@ that every node nests in its parent (`concorde-front/src/splice.rs`, `nested`) b
 ## Unbounded paths (`CONCORDE_GPU_UNBOUNDED=1`)
 
 Paths whose kernels are not bounded yet run only with `CONCORDE_GPU_UNBOUNDED=1` on top of their own switch
-(`concorde_gpu::safety::unbounded`); their tests skip with the reason otherwise (the GPU lexer's tests test its CPU twin
-instead):
+(`concorde_gpu::safety::unbounded`); their tests skip with the reason otherwise:
 
-- the GPU lexer (concorde-lex; inventory below);
-- the GPU type check (`concorde-check`, `CONCORDE_CHECK_GPU=1` or the check example's `--gpu` / `--lockstep`):
-  `chk_fire` and `chk_fire_pat` 4.3e9 steps per thread (a child walk's fuel is fresh on every call, inside other walks),
-  `chk_fire_field` field scans without fuel, `chk_drain` 4e9 steps and a loop with no fuel, `chk_resolve` parked chunks
-  uncapped per buffer;
 - the GPU macro expander (`concorde-expand`, `GpuExpander`, reached only from tests and `bench_expand`): `exp_match` has
   no fuel (per thread `J * R * (L + 1,024) * 2,176` steps, input-derived), `exp_plan` 2^24 steps per job.
 
@@ -188,7 +182,7 @@ instead):
 `T` is a dispatch's thread count, `n` tokens, `N` arena nodes; std-graph values are measured or derived from the limits
 (`Limits::for_nodes` at 2.5M nodes). "Default" means it runs in every `concorde build`.
 
-### concorde-gpu (primitives, boot)
+### concorde-gpu (primitives, stage interpreter, keep-awake, boot)
 
 | kernel | loops and bounds | cap | threads | worst per dispatch |
 | --- | --- | --- | --- | --- |
@@ -198,31 +192,18 @@ instead):
 | `ops_fill/iota/copy/gather/scatter` | none | 2 | n | 2n / 3.85e6 ms |
 | `ops_plan_chain` | `l < levels` (at most 4) | 4 | 1 | 0; clamps a device count to its capacity (a count past it would size every grid of the chain: 1.1 s for a scan) |
 | `radix_hist`, `radix_scatter` (u32, u64) | constants of at most 16 | 17, 35 | n/16 | a pass about 3.3n / 3.85e6 ms; a u64 sort 27n / 3.85e6 ms |
-| `boot_pump_fma` (default) | `i < 90` (host constant) | 90 FMA | 2^20 | 0.1 ms measured; at most 2 buffers queued, 250 ms of pumping at most; takes the GPU lock first |
+| `vm_gate` (`concorde_gpu::stage`) | none | 1 | 1 | a lease's slots summed (gate 1 us + each run op's steps at its cap, branchy class), checked against 50 ms before each commit |
+| `mk_count_0` (`concorde_gpu::awake`) | 10,000 steps | 10,000 | 1 | 10 ms by construction (~4 ms real), two leases in flight, stopped on drop |
 | boot wake (blit) | none | - | 1 KiB fill | about 0 |
 
 Lengths are at most 2^31 - 1 (`Len::validate`); these run inside their callers' command buffers and count there.
 
-### concorde-lex (GPU lexer: gated)
+### concorde-lex (GPU lexer: bounded)
 
-Not on the build path: the loader lexes on the CPU (`concorde-load`, `CpuLexer`), and so does the resolve / ty test
-harness (`concorde_resolve::harness::Stack`; the CPU lexer is the twin: same tokens and symbol ids) unless
-`CONCORDE_GPU_UNBOUNDED=1` (concorde-resolve's `fuel_bound` input, a 300 KB line of 4,096 structs, put **151 ms** into
-one lexer command buffer). Without the opt-in the GPU lexer refuses to run (`Lexer` checks it): its own tests and
-concorde-syntax's test support test the CPU lexer instead, and `lex_bench` needs the opt-in. **Not bounded by
-construction:**
-
-| kernel | loops and bounds | worst |
-| --- | --- | --- |
-| `lex_main` STARTS | binary search (log files), backward scan of at most 256 | 6.8 ms |
-| `lex_main` COUNT / EMIT | the chunk, but the last token's whitespace (`lex_ws`) and `file_prologue` run to the file's end | about file length per thread: 629 ms at a 2.7 MB file |
-| `lex_main` CHAIN | walks every slot of one file | at least file length |
-| `lex_intern_insert`, `lex_preseed` | up to `mask + 1` = 2^20 probes, each a byte comparison | over 733 ms |
-| `lex_rank_*`, `lex_scan_tg`, `lex_tab_init`, `lex_plan`, `lex_intern_final` | constants | under 6 ms each |
-
-Fixes: stop `lex_ws` at the chunk end (whitespace is never emitted), cap the probes at about 1,024 and report a full
-table (`lex_blocking` already reruns with a larger one; ids are ranks, so results are identical), and charge the byte
-comparisons and the chain walk to a `GpuFuel`.
+Not on the default build path (the boot-window loader uses `CpuLexer`, the byte-identical twin), but time-bounded by
+construction: `lex_ws` / `file_prologue` / `CHAIN` loops are capped per chunk/file, and `lex_intern_insert` /
+`lex_preseed` cap linear probes (setting table-overflow so `lex_blocking` retries with a larger table or errors
+cleanly). Every command buffer stays under 50 ms.
 
 ### concorde-syntax (the parser: default, the front's body batches)
 
@@ -273,33 +254,16 @@ checks the load class only; in the conservative class its throughput side would 
 Fixes: a `GpuFuel` per thread (cap 2^16, 4,096 free, pool 2^25) charged by every loop, a job that runs out falls back to
 the CPU (as any job without `PS_OK` does); `PLAN_FUEL` down to 2^14 with its inner loops charged.
 
-### concorde-check (GPU type check: opt-in, gated)
+### concorde-check (GPU-first data-parallel kernels: off the default path)
 
-| kernel | loops and bounds | worst per thread |
-| --- | --- | --- |
-| `chk_fire` | child walks of 65,536 (fresh fuel per call) inside a child walk of 65,536; `FUEL_UP` 4,096 x child walks | 4.3e9 steps |
-| `chk_fire_pat` | the same nesting, plus field scans without fuel | 4.3e9 |
-| `chk_fire_field` | field scans without fuel (bounded by the field table) | 67,283 + 22 x fields |
-| `chk_drain` | 65,536 pops x (chains of 1,024, occurs checks of 4,097), one loop bounded only by a pool word | 4e9 |
-| `chk_resolve` | 64-link chains | 260; but parked chunks per buffer are uncapped (up to 170 ms) |
-
-The driver's lockstep buffer holds one dispatch per kernel per ready submission (up to 2^20 items) plus a
-`chk_resolve` per parked chunk. Fixes: one `GpuFuel` in the checker's context (cap 8,192, free `min(32, 2^25 / items)`,
-pool 2^25), charged in the shallow chain, the child walks, the up walks, the peel loop and the field scans, with a
-running-out item sent to the CPU rule (as `V_CPU` items are); cap the parked chunks per buffer; drop `chk_drain` (the
-lockstep path drains on the CPU already).
-
-**Resident drain** (`check_resident.metal`, `chk_drain_lanes`; opt-in): at most 4,096 lanes per buffer, a lane's fuel
-2^14 at its own 1.5 us a step (24.6 ms), 1,024 free steps a lane plus a pool of 2^20 derated 8x (10.9 ms): **35.5 ms**
-added up (24.6 ms as the larger of the two, its own convention). Within the target.
-
-**gpu2** (the GPU-first checker's proofs: off the build path, `examples/gpu2_bench.rs --gpu` and `tests/gpu2.rs` only,
-docs/GPU-FIRST.md). Every loop step of every thread is charged to one `GpuFuel` with no free steps, from a pool per
-command buffer, and each buffer's worst case is checked in the conservative class before its commit (at most 45 ms,
-else the twin runs instead):
+The old unbounded host-roundtrip lockstep and resident-drain kernels were deleted. The surviving data-parallel kernels
+(`gpu::punify` and `gpu2::{intern, probe}`, `tests/gpu2.rs`, `docs/GPU-FIRST.md`) charge every loop step of every thread
+to one `GpuFuel` with no free steps, from a pool per command buffer, and check each buffer's worst case in the
+conservative class before commit (at most 45 ms, else the twin runs instead):
 
 | kernel | loops and bounds | worst case |
 | --- | --- | --- |
+| `chk_punify` (parallel unification) | bounded union-find & composite pair pass; order-dependent bodies marked for exact redo | checked per batch; std hello 0.60 ms |
 | `g2i_base`, `g2i_resolve`, `g2i_insert`, `g2i_emit` (bulk interning) | hash, probe and compare loops, cap `intern_metal::CAP` = 128 steps a thread (std: at most 11 probe and compare steps plus 10 words), probes at most 64, words at most 64; pool twice an over-estimate from the input (std: 9.3M of 23.8M taken) | checked: caps of every dispatch in a row (2 + 2 x levels) at 500 ns, the pool derated 4x, two scans in the load class; std hello 28.7 ms |
 | `g2i_fill`, `g2i_canon`, `g2i_mark`, `g2i_ids` | none | in the above |
 | `g2i_plan` (one thread) | the levels, at most 64 | in the above |
@@ -365,57 +329,13 @@ On the 6,000-term chain the tight run runs out in classify; the wide run takes 3
 the header pass and the body passes go to the twin where they run out, and the tables equal the tight run's on inputs
 both finish (`concorde-front/tests/chain.rs`, `body_twin.rs`, `head_pass.rs`).
 
-### concorde-lower (flat lowering on the GPU: opt-in)
-
-`shaders/flat*.metal`, `fl_run`; `CONCORDE_FLAT=gpu` or `gpucheck`, not on the default path. Its own fuel (`FUEL_MSL`:
-cap `2 * MAX_FN_WORDS` = 16,384 per thread, 256 free, pool `4 * words + 4096`), batches cut so that `flat::gpu::worst_ms`
-(the larger of the cap at 6 x 233 ns, 22.9 ms, and the throughput) stays under 25 ms. In the conservative class
-(latency and throughput added, the throughput 4x slower) a batch at that limit is 22.9 + 4 x 25 = **123 ms**: its
-batches would have to be cut at `branchy_buffer_ms` (with its free steps counted) to be held to the same line as the
-default path.
-
-### concorde-mk (megakernel probes and the hybrid runtime prototype: off the build path)
-
-Every loop is fueled by the host, a polling step charged 1 us (`budget::POLL_STEP_NS`, twice the branchy class; the
-probes measured 36-175 ns), and the worst case checked before each commit (`budget::check`, docs/MEGAKERNEL.md):
-
-| kernel | loops and bounds | worst case |
-| --- | --- | --- |
-| `mk_ping_V`, `mk_count_V` (one thread) | a lease's polls or steps, at most 25,000 (`LEASE_MAX_MS`) | 25 ms |
-| keep-awake lease (`base::Awake`, `mk_count_0`) | 10,000 steps, two leases in flight | 10 ms each |
-| `mk_tiny`, `mk_vm_one` | none | about 0 |
-| `mk_resident_N` (thread 0 of each group) | `spin` steps of two loads; the groups in waves of one per core | checked: waves x 2 x spin x 1 us |
-| `mk_vm`, `mk_hy` (thread 0 of each core polls; groups of at most 256) | one step per claim, poll and instruction, `fuel` per core | checked: cores x fuel x 1 us (as if the cores ran one after another) |
-| `vm_gate` (stage interpreter, one thread) and the test kernels `vm_t_*` | none | a lease's slots summed (a gate 1 us, a run op its kernel's steps at its cap, branchy class), checked against 50 ms before each commit |
-| `mk_burn` (`mk_clock`) | at most 400 FMA pairs per thread, 1M threads, 4 dispatches | 2.1 ms measured at full clocks |
-
-Event-gated chains (`chain.rs`, `mtl4.rs`) commit buffers that wait for events the CPU signals; dropping a chain signals
-past every step, and at most 8 command buffers of one are in flight. Waits on raw and Metal 4 command buffers are
-watched (`concorde_gpu::WaitWatch`, `register_command_buffer`).
-
-### concorde-hw (the chip's units measured, docs/TRANSISTORS.md: off the build path)
-
-Every loop has a count the host sets and a cap in the shader (`HW_MAX_ROUNDS`, 16,384); the tensor-op matmuls have no
-loop of their own; each command buffer's worst case is its arithmetic at 0.5 TFLOP/s (`gpumx::WORST_FLOPS_PER_MS`,
-10-60x below the measured rates), checked against the 50 ms target before the commit, and the tripwire is checked
-before and after every command buffer:
-
-| kernel | loops and bounds | worst case |
-| --- | --- | --- |
-| `hw_alu_f32`, `hw_alu_f16` | `rounds` (at most 16,384) steps of 8 fma (16 on `half2`) | checked; the probe's 81,920 x 2,048: 5.4 ms (measured 0.9-1.6) |
-| `hw_sg_f16` | `rounds` (at most 16,384) steps of four 8x8x8 products | checked; the probe's 2,560 groups x 256: 21 ms (measured 1.3) |
-| `hw_tmm_f16`, `hw_tmm_i8` (Metal 4 tensor ops) | none in the kernel (matmul2d loops over K) | checked; at most 2048^3 in the probes: 34 ms (measured 0.7-1.2) |
-| `hw_bool_i32`, `hw_bool_f32` | none | about 0 |
-| closures (`closure_i8`), repeats (`repeat_i8`) | as many dependent dispatches per buffer as fit 50 ms in the model | at most 50 ms |
-
 ## Status: every default-path command buffer
 
-Worst case by construction in the conservative class, and what the std graph measured (std hello,
-`CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCORDE_TY_BUFFERS=1`):
+Worst case by construction in the conservative class, and what the std graph measured:
 
 | stage | command buffer | worst case | std: measured (margin) |
 | --- | --- | --- | --- |
-| boot | clock pump (`boot_pump_fma`), wake blit | 0.1 ms | - |
+| boot | wake blit | ~0 ms | - |
 | parser, per deep batch | token trees | 36.7 ms (load class, 942,686 tokens) | 20.8 ms of GPU for the early batch's three buffers |
 | | units pass | 49.1 ms | path 15,086 of 32,768 (2.2x), pool 7.5M of 31.5M (4.2x; runs up to 64) |
 | | body passes, final count, relocation | 43.3 ms | path 6,973 (4.7x), pool 0.80M of 8.4M (10x) |
@@ -435,8 +355,7 @@ Worst case by construction in the conservative class, and what the std graph mea
 largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms), on
 any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a type-stage
 group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default path: the
-parser's `run_pass` (test harnesses, 200+ ms), the flat lowering (123 ms at its batch limit), codegen (load class only),
-and the gated lexer, expander and checker.
+parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), and the gated expander.
 
 ## Tests
 
@@ -444,9 +363,8 @@ and the gated lexer, expander and checker.
   units at the cap: 26-37 ms) and one that scans level after level past the path budget (10 levels of 65,536
   identifiers: 23 ms wall); the parse fails with the fuel error. `tests/deep_fallback.rs`: a 6,000-term chain in a body
   and a batch over the token limit go to the CPU twin and equal it (also through `begin_frags`).
-- `crates/concorde-gpu/src/flight.rs` (unit tests): a command buffer queued behind one that waits for the CPU is
-  reported as queued with its kernel's name, then as completed with its queue and GPU times; no more than `MAX_LIVE`
-  command buffers are in flight.
+- `crates/concorde-gpu/src/flight.rs` (unit tests) & `crates/concorde-gpu/tests/stage.rs`: flight tracking, `MAX_LIVE`,
+  and the bounded stage interpreter vs its CPU twin.
 - `crates/concorde-gpu/tests/call_conv.rs`: no out-of-line function of any crate's shaders writes its caller's memory
   through a `thread` reference (no GPU), the allowed call forms equal their twin on every thread (GPU, about 1 s), and
   `--ignored` probes the forbidden ones. `crates/concorde-resolve/tests/determinism.rs`: 60 header resolutions of the
@@ -462,4 +380,3 @@ and the gated lexer, expander and checker.
   in both runs. `tests/heads.rs` (tiny, first run at `CONCORDE_GPU_MAX_MS=100`).
 - `crates/concorde-front/tests/deep_nesting.rs`: the 6,000-term chain resolves and collects (the wide runs, the CPU twin
   of the parser), and `Deep` resolves.
-- `crates/concorde-gpu/examples/branch_cost.rs`, `pool_cost.rs`, `step_cost.rs`: the cost model's measurements.

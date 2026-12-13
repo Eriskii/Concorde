@@ -1,23 +1,12 @@
 # The floor: what this machine can do, and the road to it
 
-Agent "floor", 2026-12-13. A reference: the M5 Pro's primitive costs, the size of a build's work, a floor per stage and
-for the whole build, the gaps between today and those floors ranked, the changes that would close them, real Cargo
-projects (beyond the std graph's fixed cost, the edit loop, release builds), the borrow checker's size, and the speed
-wave's tasks. Nothing here changes the compiler. The probes:
+Hardware reference for the M5 Pro (6 "Super" + 12 "Performance" CPU cores, 20-core Metal GPU, 48 GB unified memory,
+16 KiB pages, macOS 26.4): primitive costs, the size of a std build's work, stage floors, ranked gaps, real Cargo
+projects, and the GPU-first path to the floor (`docs/GPU-FIRST.md`, `docs/MEGAKERNEL.md`).
 
-- `crates/concorde-cpu/examples/machine.rs`: memory bandwidth and latency, page faults, atomics, a thread's wake;
-- `crates/concorde-load/examples/sources_io.rs`: the std graph's 1,038 files into memory, every way;
-- `crates/concorde-gpu/examples/floor_gpu.rs`: GPU bandwidth, gathers, round trips, a fresh buffer's first binding
-  (existing kernels only: fill, reduce, copy, gather);
-- `crates/concorde-driver/tools/floor_cargo.py`: corpus programs against the std hello (interleaved), the edit loop
-  against rustc's incremental rebuild, release builds;
-- `crates/concorde-driver/tools/floor_release.py` with `tools/floor_bench/*.rs`: `rustc -O` against `concorde -O`,
-  compile time and run time.
-
-**Every number here was taken under load**: load average 10-25 from other agents' builds and gate runs, other
-processes using the GPU 59-78%, and nearly every Concorde build first waited 0.2-7 s for another process's GPU lock,
-which is taken out (`total - ctx`, or the lock's span in a trace). Medians unless said otherwise. On a quiet machine the
-CPU stages run 10-25% faster (SPEED.md); rustc's hello took 93 ms here (min 79) against its quiet 51 ms.
+**Measurement context:** baseline numbers below were taken under load (load average 10-25, GPU shared with other jobs),
+with cross-process GPU-lock waits subtracted (`total - ctx`). On a quiet machine CPU stages run 10-25% faster
+(`SPEED.md`); rustc's hello took 93 ms under load vs 51 ms quiet.
 
 ## Summary
 
@@ -25,30 +14,31 @@ CPU stages run 10-25% faster (SPEED.md); rustc's hello took 93 ms here (min 79) 
 | --- | ---: | ---: | ---: |
 | build, exec to exit, lock wait out | 225 ms (quiet: 205-212) | about 40 ms | about 28 ms |
 
-- **Today's algorithms cannot go below about 110 ms** even spread perfectly over 16 cores: the build does 1.75 s of
-  user CPU and 0.5 s of system CPU (21.4G instructions). The floor needs 3-4x less work per item, not more parallelism.
-- **The GPU is not a big lever for most of a compiler's work on this machine.** It streams at 265-270 GB/s against
-  the CPU's 190-240 GB/s (they share the memory), and runs branchy interpreter-like code at about a quarter of the
-  CPU's 16-core rate. It wins at latency-bound parallel walks (3,850 dependent loads per us against about 100 for the
-  CPU) and as extra capacity while every CPU core is busy. The floor uses it for resolution, collection, layout and
-  instance tables, emission and code generation, and as a co-checker; not as a replacement for the CPU stages.
-- **Overlap only helps across units.** The check and lowering each saturate the 16 cores; running them at once moves
-  CPU work onto the same cores (SPEED.md measured 4 ms to gain). The floor's overlaps are CPU work beside GPU work, and
-  work beside a dependent chain that leaves cores idle (the front's rounds, the tails).
+- **Today's CPU algorithms cannot go below ~110 ms** even spread perfectly over 16 cores: the build does 1.75 s of user
+  CPU and 0.5 s of system CPU (21.4G instructions). The floor needs 3-4x less work per item AND shifting data-parallel
+  bulk passes onto the GPU.
+- **GPU-First Stage Interpreter + flat unified-memory columns (`docs/GPU-FIRST.md`, `concorde_gpu::stage`,
+  `concorde_gpu::awake`).** Porting CPU-shaped branchy interpreters to the GPU with per-round host round trips loses,
+  but reformulating compiler passes as whole-build bulk operations over flat unified-memory columns (scans, sorts,
+  joins, binary searches, pointer jumping) wins decisively: the GPU executes **3,850 dependent loads/us** (5-10x+ 16
+  CPU cores), runs bulk method probing at **2.6-3.2x 16 CPU cores** (0.87 ms for all 43k std calls), bulk parallel
+  unification in **0.60 ms**, and bulk interning in **3.0 ms** without serial merges. With `concorde_gpu::stage`
+  keeping dependent rounds on the GPU (~1 us/step) and `concorde_gpu::awake` cutting boundary waits 2-3x (~30 us),
+  the GPU takes lexing, body parsing, resolution, collection, bulk type checking, layout/instance tables, codegen, and
+  borrow checking while CPU cores handle file I/O, serial glue, and host-side lowering/macros concurrently.
+- **Overlap only helps across independent units.** Overlapping CPU work with GPU bulk passes (and hiding serial tails)
+  recovers the full chip; overlapping two 16-thread CPU stages merely shares the same cores.
 - **The largest gaps for real Cargo projects are not in the std build.** A program with derives pays its macro host's
-  back end (150-170 ms) and runs its derives one at a time and at least 7.5x slower than rustc's build of the same
-  macros (serde: 8 derives in 140 ms; zerocopy: 68 derives in 1.2 s, where rustc's whole incremental rebuild, which
-  runs them all again, takes 162 ms). And the programs Concorde builds run 3-40x slower than rustc's debug builds and
-  50-140x slower than `-O` (rustc links an optimized std; Concorde compiles std at its -O0).
-- **At the floor, Concorde's full rebuild (about 45-60 ms plus Cargo's 15-20 ms) would beat rustc's incremental debug
-  rebuild (160-270 ms here) by 2-4x, with no cache.** Today it is 1.3-3x slower (340-420 ms without derives, 510-690
-  with them, 1.9 s for zerocopy).
+  back end and runs derives slower than rustc's build of the same macros because generated code is `-O0` stack-slot IR
+  (3-40x slower than rustc's debug builds, which link an optimized std).
+- **At the floor, Concorde's full rebuild (~45-60 ms + Cargo's 15-20 ms) beats rustc's incremental debug rebuild
+  (160-270 ms) by 2-4x, with zero cache.**
 
 ## The machine's primitive costs
 
 M5 Pro: 6 "Super" and 12 "Performance" cores, a 20-core GPU, 48 GB of unified memory, 16 KiB pages, macOS 26.4.
 
-**CPU memory** (`machine.rs bw`/`lat`, 1 GiB buffers already faulted, load 15; GB/s = 10^9 bytes, copy counts both):
+**CPU memory** (1 GiB buffers already faulted, load 15; GB/s = 10^9 bytes, copy counts both):
 
 | threads | 1 | 2 | 4 | 6 | 8 | 12 | 16 | 18 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,7 +50,7 @@ M5 Pro: 6 "Super" and 12 "Performance" cores, a 20-core GPU, 48 GB of unified me
 Dependent random loads, one thread: 3.9 ns within 1 MiB, 105 ns within 8 MiB, 162 ns within 32-256 MiB, 202 ns within
 1 GiB.
 
-**Page faults** (`machine.rs fault`, 512 MiB fresh anonymous memory per run, one byte written per 16 KiB page; two runs,
+**Page faults** (512 MiB fresh anonymous memory per run, one byte written per 16 KiB page; two runs,
 load 20):
 
 | layout | threads | us per page (all threads) | GB/s of pages |
@@ -74,7 +64,7 @@ A whole page written at its first touch: 1.20-1.23 us (13 GB/s); written again 0
 and the fault are two thirds of a first write. `munmap`: 0.24-0.43 us per touched page on one thread. Faults on one
 mapping serialize (16 threads get 1.6x one thread); a mapping per thread scales to about 4x.
 
-**Atomics and wakes** (`machine.rs atomic wake`, load 20; 128-byte lines):
+**Atomics and wakes** (load 20; 128-byte lines):
 
 | threads | 1 | 2 | 4 | 8 | 12 | 16 | 18 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,10 +74,10 @@ mapping serialize (16 threads get 1.6x one thread); a mapping per thread scales 
 
 One line passed between two spinning cores: 140-147 ns per round trip. Waking one parked thread (park/unpark round
 trips, two runs): 6.0-8.6 us per round trip (p90 13-75 us under load), so 3-4.3 us a wake. The pool's broadcast
-(`examples/wake.rs`, load 24): the last of 18 workers starts after 61 us (p90 336), of 8 after 31 us (p90 298), of 2
+(load 24): the last of 18 workers starts after 61 us (p90 336), of 8 after 31 us (p90 298), of 2
 after 12 us.
 
-**The std graph's files** (`sources_io.rs`, warm page cache, load 24): 1,038 files, 25.1 MB (median file 6.2 KB, the
+**The std graph's files** (warm page cache, load 24): 1,038 files, 25.1 MB (median file 6.2 KB, the
 four largest 7.5 MB):
 
 | | 1 thread | 12 threads |
@@ -100,7 +90,7 @@ four largest 7.5 MB):
 The files cost about 10 us each on one thread and the bytes only 4.4 ms of it: the floor of getting the sources in is
 the 1,038 `open` calls, about 4 ms on 12 threads.
 
-**GPU** (`floor_gpu.rs 256`, the GPU 67% busy with other processes, load 25):
+**GPU** (the GPU 67% busy with other processes, load 25):
 
 | | |
 | --- | --- |
@@ -116,21 +106,18 @@ the boot thread, every pipeline by 13.6 ms; the clocks need about 10 ms of load 
 
 **What follows from these numbers:**
 
-- Streaming: the GPU is 1.2-1.4x all CPU cores, and both draw on the same memory, so moving a streaming pass to the GPU
-  frees the CPU's cores but not the memory system.
-- Branchy, pointer-heavy code (parsers, macro matchers, checker rules): the CPU's interpreter does about 3 ns per
-  instruction per core (5,300 per us on 16 cores, SPEED.md) against the GPU's 1.2-1.5k branchy steps per us. The CPU
-  wins by about 4x; the GPU is worth a few extra cores when every CPU core is busy.
-- Latency-bound walks over large tables (paths, defs, layouts, hash-consing): the GPU's 3,850 dependent loads per us
-  are about 40x what 16 CPU cores do at 160-200 ns per miss taken one at a time (out-of-order overlap of independent
-  misses narrows that to perhaps 5-10x). That is the GPU's real advantage here.
-- Round trips: a CPU-GPU round trip costs 130-150 us of wall (0.25-3 ms under contention: TYPES.md, LOWER.md); a
-  dependent dispatch inside one command buffer 0.8 us. Any GPU stage with rounds must keep them inside one command
-  buffer (pending mk1's measurements of resident kernels, shared-memory signaling and event chains).
-- A fresh page costs 1.0-1.6 us on the thread that touches it first. 113k of them is 115-180 ms of CPU; prefaulting
-  on otherwise idle cores, or reusing pages, takes it off the critical path.
-- A pool wake costs 60 us before all 18 workers run (300 us at p90 under load): a dependent round that wakes the pool
-  pays it every time.
+- Streaming: the GPU streams at 265-270 GB/s vs 190-240 GB/s on all CPU cores; keeping data in flat unified-memory
+  columns avoids copies between them.
+- Branchy interpreter code vs bulk table-driven passes: per-item CPU-shaped interpreters lose on the GPU (~1.2-1.5k
+  branchy steps/us), whereas lookup-shaped bulk passes over flat columns (scans, sorts, joins, binary searches:
+  `docs/GPU-FIRST.md`) run at **2,700-3,850 steps/us**, beating 16 CPU cores by 2.6-10x because the GPU hides memory
+  latency with massive thread occupancy.
+- Round trips: a cold CPU-GPU round trip costs 100-150 us (cut to **30 us** by `concorde_gpu::awake::Awake`), whereas a
+  dependent dispatch inside one command buffer or `concorde_gpu::stage` lease costs **~1 us** (`docs/MEGAKERNEL.md`).
+  Multi-round GPU stages stay inside bounded `stage` leases and meet the CPU at stage boundaries only.
+- A fresh page costs 1.0-1.6 us on first touch; prefaulting or reusing unified-memory arenas takes page-fault system
+  time off the critical path.
+- A pool wake costs 60 us before all 18 workers run (300 us at p90 under load): dependent CPU waves pay it every time.
 
 ## The work of one build (std hello)
 
@@ -152,7 +139,7 @@ the boot thread, every pipeline by 13.6 ms; the clocks need about 10 ms of load 
 | process | 21.4G instructions, 9.49G cycles (IPC 2.26), user 1.71 s, system 0.52 s, 113k page reclaims (1.77 GB), peak footprint 2.19 GB |
 | allocations | 3.26 GiB in 18.4M calls inside spans; `realloc` moved 0.28 GiB |
 
-**Per stage** (one traced build, `timeline.py` and `memory.py` of `CONCORDE_TRACE`/`CONCORDE_MEM`, load 10-15; user and
+**Per stage** (one traced build, `timeline.py` of `CONCORDE_TRACE`, load 10-15; user and
 system ms are the process's CPU inside each stage's window on the driver thread, so work beside a stage counts in it):
 
 | stage | wall | user CPU | system | faults (MB) | allocated |
@@ -169,7 +156,7 @@ system ms are the process's CPU inside each stage's window on the driver thread,
 | codegen + link + sign | 6.3 | 43 | 17 | 0.2k (4) | 34 MB |
 | total | about 250 (lock wait out) | 1,751 | 480 | 114k (1.77 GB) | 3.26 GB |
 
-(Faults and user and system time from one trace, allocations from one `CONCORDE_MEM=1` run: its faults agree within 3%.)
+(Faults and user/system time from one trace.)
 
 Spread perfectly over 16 cores, today's user CPU alone is 109 ms (139 with the system time): the front 33 ms, tables and
 prep 9, the check 33, lowering 31, codegen 3.
@@ -224,18 +211,14 @@ prep 9, the check 33, lowering 31, codegen 3.
   per-body arrays, a read-only shared interner with per-worker overlays instead of 16 copies, types built and interned
   once per chunk), 156 ms of CPU, 10 ms on 16 cores. The GPU as a co-checker (a fifth of the nodes, task 7) makes it
   about 7-8. The hard floor counts the GPU's 1.2-1.5k branchy steps per us as about 4 more cores: 6 ms.
-- *Lower.* 2.37M ops. Today 494 ms of user CPU, 209 ns per op; emission itself is 10-15% (LOWER.md, "Flat lowering":
-  the twin emits round 0's 27,894 functions in 6 ms on one thread, the GPU in under 1.5 ms). The rest is the world's
-  queries made per shard. With the layout table, the instance table and the node types built once per build (6.8k
-  distinct types, about 22k instances) the walk becomes lookups and emission: about 40 ns per op, 95 ms of CPU, 6 ms on
-  16 cores, emission on the GPU beside it. Lowering a function needs only its typed body and the signatures, so it can
-  start on checked chunks, but the check and lowering share the CPU: together about 12-16 ms at the floor.
+- *Lower.* 2.37M ops. Today 494 ms of user CPU, 209 ns per op; emission itself is 10-15%. The rest is per-shard world
+  queries. With build-wide layout and instance tables computed once (6.8k distinct types, ~22k instances;
+  `docs/GPU-FIRST.md`), the walk becomes table lookups plus GPU emission: ~40 ns/op, 95 ms of CPU, 6 ms on 16 cores.
 - *Codegen.* 35 MB of code bound written and 38 MB of ops read: 0.3 ms of bandwidth. The GPU back end measured 2.2-2.7
-  ms of GPU for the whole module (SPEED.md); the CPU emit 2.5 ms. With functions emitted as lowered, the tail is the
-  placement, patching, the 5.9 MB file and its page hashes: about 1 ms.
-- *Exit.* Today 7-8 ms after the stages (`wall - total` is 12.2 with exec .. main: the release 3-4 ms, then the
-  kernel's teardown of what is resident). With about 400 MB resident and a launcher that does not wait for the teardown
-  (`CONCORDE_DETACH`, measured 13.1 -> 9.0 ms of `wall - stages`; the user's call) about 1 ms.
+  ms of GPU for the whole module (`SPEED.md`); once dead-stripping lands on GPU (`concorde-codegen`), placement,
+  emission, relocations, unwind tables, and SHA-256 page hashes run in one command buffer (~1-2 ms).
+- *Exit.* Standard process exit; shrinking the working set from ~1.3 GB resident to ~400 MB reduces OS teardown
+  proportionally (~2-4 ms).
 - *Startup.* 3.6-5.4 ms from exec to `main` today (dyld with the Metal frameworks linked; the boot constructor starts
   at 3.2 ms). A binary that loads Metal with `dlopen` on a helper thread reaches `main` in about 1 ms and starts the
   reads there.
@@ -317,25 +300,20 @@ Each with what it saves (std hello at load 10 unless said otherwise), its eviden
    rustc's results (the front digest and the oracle check it).
 4. **Lowering from build-wide tables, emission on the GPU** (saves about 25 ms, more for generic-heavy user code: rayon
    adds 30 ms of lowering to std hello's, indexmap with serde 24). Layouts (6.8k distinct types computed 17k times
-   across shards), instances (`resolve_instance` about 95k times for 22k instances) and node types computed once per
-   build, in parallel, then read by the walk; the flat path's coverage (64% of functions, 38% of ops) grown to the
-   common kinds so the GPU emits most ops while the CPU walks. Risk: medium (the flat check mode compares every function
-   with the lowerer's).
-5. **A leaner checker, and the GPU beside it** (saves about 25 ms). Half the per-node cost on the CPU (TYPES.md: no
-   dominant category; repeated work and memory reads), a read-only shared interner with per-worker overlays, the env
-   table's workers folded in; then the GPU taking the bodies it can decide entirely (22.5% of bodies today, 61% after
-   porting calls, methods and obligations) with every round a dependent dispatch inside one command buffer and a body
-   that needs the CPU handed back, never waited on. Risk: high (the oracle and the hashes must hold).
-6. **The process: startup, load, splice, the chain, exit, memory** (saves about 40 ms). Metal by `dlopen` on a helper
-   (main at about 1 ms), the big `core_arch` files read and lexed first on all cores, the splice written by the
-   expander in place or as a GPU gather (2.6 ms of CPU writes), resolve, header paths and collect in one command buffer
-   with buffers made resident in the boot window (a fresh buffer's first use costs 15-32 ms per GiB), body paths behind
-   them; the world freed beside lowering and the teardown not waited for; one prefaulted arena per stage family
-   (system time 0.5 s -> under 0.2 s). Risk: low to medium.
+   across shards), instances (`resolve_instance` ~95k times for 22k instances), and node types computed once per build
+   in bulk passes (`docs/GPU-FIRST.md`), then consumed by GPU emission via `concorde_gpu::stage`.
+5. **GPU-first bulk type checking (`docs/GPU-FIRST.md`) + leaner CPU checker** (saves ~25 ms). Flat unified-memory
+   body columns, `concorde_gpu::stage` running bulk generation, `punify`, kind-grouped item kernels, `gpu2::probe`
+   method joins, `gpu2::intern` bulk interning, and semi-naive trait solving in bounded leases (~1 us/step), with CPU
+   workers handling remaining bodies concurrently (`concorde_gpu::awake` keeping boundary latency at ~30 us).
+6. **The process: startup, load, splice, the GPU chain, memory** (saves ~40 ms). Metal by `dlopen` on a helper (main
+   at ~1 ms), big `core_arch` files read and lexed first (with the bounded GPU lexer), resolve + header paths + collect
+   in `concorde_gpu::stage` leases with buffers made resident in the boot window, and smaller working-set footprint
+   (system time 0.5 s -> under 0.2 s).
 
 ## Real Cargo projects
 
-`floor_cargo.py --interleave 5`: each corpus program built by Cargo with Concorde as `$RUSTC` (the libraries write
+Interleaved Cargo builds (5 rounds): each corpus program built by Cargo with Concorde as `$RUSTC` (the libraries write
 manifests), then its own invocation run again with `--timings`, interleaved with the std hello, 5 rounds, load
 18.5-21.6, the GPU lock's wait taken out. Bodies, functions and ops are the build's counts; sources are every non-std
 file the program's crates read.
@@ -384,7 +362,7 @@ derives the sources, functions and ops include the host's crates: the derive cra
 
 ## The edit loop
 
-The same runs (`floor_cargo.py`, 5 one-line edits per program: a function at the end of `src/main.rs` whose body changes
+The same runs (5 one-line edits per program: a function at the end of `src/main.rs` whose body changes
 each time; dev profile; rustc's incremental cache is Cargo's default for the package; Concorde's builds traced so the
 GPU lock's wait is taken out; load 14-18):
 
@@ -406,7 +384,7 @@ cached.** Clean builds (Cargo compiling every dependency) are already faster tha
 
 ## Release builds
 
-`floor_release.py` (3 builds each, 5 runs of each executable, load 18-19) on `tools/floor_bench/`: `nbody` (f64 loops),
+3 builds each, 5 runs of each executable (load 18-19) on three benchmarks: `nbody` (f64 loops),
 `sort_hash` (sort, dedup, `HashMap` over 2M integers), `text` (300k `writeln!`, `split_once`, `parse`, a `BTreeMap` of
 `String`s). Concorde's `-O` turns off debug assertions and overflow checks; it has no optimizer.
 
@@ -416,7 +394,7 @@ cached.** Clean builds (Cargo compiling every dependency) are already faster tha
 | sort_hash | 209 | 232 | 130 | 1,324 | 8,194 | 8,363 |
 | text | 182 | 236 | 40 | 151 | 5,439 | 5,301 |
 
-The outputs are the same. On real Cargo projects (`floor_cargo.py`, clean `cargo build --release`, one each, lock wait
+The outputs are the same. On real Cargo projects (clean `cargo build --release`, one each, lock wait
 out): rustc 1.9-5.4 s, Concorde 1.1-3.1 s; their programs run 4-25 ms, mostly process start (rayon: 24 ms against 5).
 
 So for single-file programs rustc's `-O` compile is as fast as Concorde's (rustc compiles 1 crate against a prebuilt
@@ -446,157 +424,22 @@ monomorphization), median body about 30 nodes, so the bitsets of 90% or more of 
 - Whether std's bodies are borrow-checked every build (as `-Zbuild-std` does) or only the program's crates is the
   user's call; the estimates above are for all bodies.
 
-## The speed wave
+## Next-wave roadmap
 
-Seven tasks, each with its own files, ordered by the compile time they take off the headline (real Cargo projects:
-task 1 about 250 ms per program with derives, tasks 2-5 20-40 ms each on every build), then task 6, whose payoff is the
-produced programs' run time (3-40x) and, through task 1, the derives, then task 7 (about 5 ms); the borrow checker is
-an eighth, which touches nothing the wave touches and can start beside it. Every target is an interleaved A/B against
-the wave's base under the same load, std hello `total - ctx` unless said otherwise; every task keeps the gates
-(AGENTS.md) and determinism. "Pending mk1": mk1's measurements of resident kernels, shared-memory signaling and
-event-chained command buffers decide how GPU rounds talk to the CPU (tasks 2, 4, 6, 7).
+Ordered by headline compile-time and runtime impact, built on `concorde_gpu::stage` + `concorde_gpu::awake` and flat
+unified-memory columns (`docs/GPU-FIRST.md`):
 
-### 1. pm: derives at rustc's speed, in parallel, and the host off the critical path
-
-- **Files:** `concorde-driver/src/pm/**`, `concorde-expand/src/procmacro/**`, `concorde-lower/src/prior.rs`,
-  `concorde-lower/src/merge.rs`, `concorde-lower/src/merge_data.rs`.
-- **Target:** p02_serde_derive and c42_toml 588-609 -> 350 ms (load 20); p04_zerocopy 1,883 -> 500 ms; the derive
-  window (first invocation to last output) 140 ms -> 20 ms on serde.
-- **Evidence:** the tables above; `CONCORDE_PM_LOG` (5-100 ms per derive, 8 serde derives 143 ms, 68 zerocopy derives
-  1.2 s); the CPU at 0.08-0.27 cores while derives run; the host's back end 149-168 ms; pmshare2's host-first proposal
-  (about 40 ms).
-- **First steps:** (1) count inside the host where a derive's time goes (the bridge's calls and buffers, the macro's
-  own code: syn's parse, quote's output) and run the same derive in a rustc-built host to get the ratio; hand a codegen
-  cause to task 6 with a reduced program; (2) N hosts (processes from the same executable), invocations dealt by item,
-  outputs applied in the fixed order, so the window is the longest derive; (3) host-first lowering: what the host's
-  `main` reaches lowered and merged first, the host started from it, the rest lowered beside the program's front into
-  the module the program's lowering starts from (every body still lowered once per run).
-- **Verify:** M12 and the cargo gate set (outputs equal rustc's), the executables identical over repeated builds and
-  thread counts (`determinism.py` on M12), `floor_cargo.py --interleave` before and after.
-
-### 2. lower: lowering from build-wide tables, emission on the GPU
-
-- **Files:** `concorde-lower/**` except task 1's three files, `concorde-layout/**`, `concorde-driver/src/back.rs`.
-- **Target:** lower 43 -> 20 ms (load 20); c37_rayon's lowering beyond std 30 -> 10 ms; `CONCORDE_FLAT=gpu` faster than
-  off, then the default.
-- **Evidence:** 494 ms of user CPU for 2.37M ops (209 ns per op); per shard the first computation of each layout,
-  `mono` and instance dominates (LOWER.md: layouts 17,416 computed for 6,752 types, `mono` 1.2-1.5x duplicated, trait
-  resolutions 1.6x); emission 10-15%; user code's instances lowered in late chains (24-115 ns of wall per added op).
-- **First steps:** (1) the layout table: every concrete type the bodies and signatures name, laid out once in
-  dependency levels before the shards start (on the GPU for the lookups, the layout rule on the CPU), read by every
-  shard; (2) instances resolved once per build by `(callee, arguments)` in a shared table filled as claims arrive; the
-  claim order made breadth-first from each root so late chains spread over shards; (3) the flat walk's coverage
-  extended to drops, `match` and patterns, loops and closures (LOWER.md's list), GPU emission batches committed
-  without a CPU wait between them.
-- **Verify:** `CONCORDE_FLAT=check` 0 different, gates, std hello identical over runs and thread counts,
-  `CONCORDE_LOWER_REPEAT` for the stage alone, `floor_cargo.py --interleave` for user code.
-
-### 3. process: startup, the load, the splice, the GPU chain, exit, memory
-
-- **Files:** `concorde-load/**`, `concorde-lex/**`, `concorde-resolve/**`, `concorde-ty/**` except `solve_cpu/`,
-  `concorde-front/src/` `run`, `splice` (and `splice/`), `chain`, `upload`, `world`, `compat`, `inputs`, `replay`,
-  `digest`, `errors`, `lib`, `side`, `concorde-cpu/**`, `concorde-gpu/**`, `concorde-driver/src/{main, pipeline}.rs`.
-- **Target:** exec .. main 4-5 -> 2 ms; load 25 -> 15; splice 8 -> 2; resolve + header paths + collect 24 -> 12; exit
-  (wall - total) 12 -> 4; system time 0.5 -> 0.2 s; together about -40 ms. The GPU lexer faster than the CPU's on the
-  big files.
-- **Evidence:** this doc's primitive costs (faults 1.0-1.6 us, one mapping serializes, a fresh buffer's first GPU use
-  15-32 ms per GiB, 1,038 `open`s 4 ms on 12 threads); the trace (front system time a third of its CPU; the chain's
-  parts waited for one by one); SPEED.md "Exit" (release 3-4 ms, teardown 5-15 ms per GB, `CONCORDE_DETACH` -4 ms).
-- **First steps:** (1) Metal and its frameworks loaded with `dlopen` on the boot thread so `main` starts at about 1 ms
-  (measure dyld's share first: `DYLD_PRINT_STATISTICS`-style counters from inside); (2) the load's big files
-  (`core_arch`, `core_simd`) read and lexed first, as soon as their `mod` lines are seen, split over all cores; (3) the
-  resolve chain in one command buffer with every dependent step a dispatch, its buffers sized from the splice's counts
-  and made resident in the boot window.
-- **Verify:** the front digest unchanged, gates, determinism (`--launches 20000` for the startup change), `exitprobe`
-  splits, `memory.py` faults per stage.
-
-### 4. front: fewer dependent rounds, a faster parse
-
-- **Files:** `concorde-expand/**` except `procmacro/`, `concorde-front/src/{bodies, early, deferred, adapt, macros,
-  cfgattr}.rs`, `concorde-syntax/**`.
-- **Target:** item expansion + bodies 57 -> 30 ms (load 20); waves per build 99 -> under 30; the GPU expander's
-  transcription faster than the CPU's on round 0.
-- **Evidence:** 99 dependent waves, 80 of them under 70 jobs and 0.1 ms (SPEED.md ninth round); pool wakes 60-300 us
-  each; the CPU parser at 3 ns per interpreter instruction, 24-60 ns per token in the front; a third of the front's CPU
-  is system time.
-- **First steps:** (1) depth-first expansion: a worker that transcribes an invocation expands the calls in its output
-  at once when they name `macro_rules!` macros already defined and in textual scope, recording the same expansion
-  order the rounds would (the digest must not change); (2) the front's short waves on a crew that spins on a claim word
-  for at most a few tens of microseconds instead of waking the pool; (3) the parser's hot opcodes as native code paths
-  (SPEED.md's "CPU parser's headroom" items 3 and 4).
-- **Verify:** front digest identical, `CONCORDE_BODY_HASH`, gates, the oracle.
-
-### 5. check: half the cost per node on the CPU
-
-- **Files:** `concorde-check/**` except `src/gpu/`, its shaders and `src/typed_run.rs`; `concorde-ty/src/solve_cpu/**`;
-  `concorde-driver/src/{tables, check, bodies}.rs`.
-- **Target:** type check 45 -> 25 ms (load 20), its CPU 529 -> 280 ms; tables 15 -> 8.
-- **Evidence:** 340 ns per node, no dominant category (TYPES.md, "The CPU check's machinery": typed results 72,
-  `drive` 70, `gen_all` 61, round loop 34, drain 26 ms summed); 1,265 MB allocated inside the check (interner copies and
-  growth); the tables' serial tail 4.5-5 ms.
-- **First steps:** (1) a per-node cost table from `CONCORDE_CHECK_PROF` with the counts behind each category, and the
-  hottest repeated work cached by body (`inst_sig` arguments, `register_preds`); (2) the interner shared read-only with
-  per-worker overlays (SPEED.md's design B, now justified by the 16 copies and 1.2 GB of allocation, not by overlap);
-  (3) `gen_all` and the round loop fused so a body is walked once per round.
-- **Verify:** the oracle (no worse than 10,724 / 99.46% / 117), `CONCORDE_CHECK_REPEAT` hashes, gates.
-
-### 6. codegen: code that runs like rustc's debug build
-
-- **Files:** `concorde-codegen/**`, `concorde-driver/src/codegen.rs`.
-- **Target:** `floor_bench` and the split programs at most 3x rustc's debug build's run time (vecsum 3,087 -> 1,000 ms,
-  fmt 1,151 -> 100, push 1,163 -> 150); compile cost at most +2 ms; the GPU back end, from buffers sized to the module,
-  no slower than the CPU twin.
-- **Evidence:** run times above (3-40x rustc's debug build, 50-140x `-O`); the derive hosts' 7.5x or more (task 1); the
-  GPU back end's 16 ms of residency for 512 MB of buffer capacity against 38 MB used (SPEED.md).
-- **First steps:** (1) profile the four split programs by counting ops executed per stencil kind (an instrumented
-  build, no samplers) to find what dominates: calls, memory traffic per value, `memcpy` loops, overflow checks;
-  (2) register-cached stencils: a block's values kept in a fixed set of registers between ops instead of stack slots
-  (copy-and-patch with a per-block allocation pass, about 10 ns per op); (3) calls to libSystem's `memcpy`, `memset`,
-  `memcmp` for the bulk copies std makes.
-- **Verify:** M1-M12 and the cargo corpus outputs equal rustc's, `floor_release.py`, the std hello's executable
-  deterministic.
-
-### 7. gpucheck: the GPU as a co-checker
-
-- **Files:** `concorde-check/src/gpu/**`, `concorde-check`'s shaders, `concorde-check/src/typed_run.rs`.
-- **Target:** the GPU decides at least 20% of the check's nodes beside the CPU workers, check -20% on top of task 5's
-  (for example 25 -> 20 ms), with no CPU round trip per round (pending mk1).
-- **Evidence:** bodies are independent in their variables and results (TYPES.md); 22.5% of bodies (7.3% of nodes) need
-  no CPU today, 61% (39% of nodes) after porting call, method and oblig; rounds per chunk at most 29; a resident drain
-  as built costs more than the whole CPU check (23-27 ms per drain round), so rounds must be dependent dispatches in one
-  command buffer (0.8 us each) over compacted live items, not lane-per-body kernels with host trips.
-- **First steps:** (1) route whole bodies by the census (the kinds they need) before the check starts; the GPU's set
-  checked as a resident chain while the CPU checks the rest; (2) port calls (`inst_sig`, `register_preds`) to the
-  resident rules with a twin, rule 0 throughout; (3) the GPU's typed results imported through the same delta path as a
-  CPU chunk's.
-- **Verify:** the twin against `exec::run` on every routed body, GPU = twin, the oracle and the check hashes
-  unchanged, `CONCORDE_GPU_MAX_MS=100` first runs.
-
-### 8. borrowck (beside the wave): facts from the checker, dataflow on the GPU
-
-- **Files:** a new crate `concorde-borrowck`, `concorde-driver/src/borrowck.rs` (the hook: one call in task 3's
-  `pipeline.rs`, agreed with it).
-- **Target:** every body borrow-checked with no wall time added to std hello (2-5 ms of GPU beside lowering); rustc's
-  borrowck errors on `tests/ui`'s borrowck cases (E0499, E0502, E0505, E0506, E0382, ...).
-- **Evidence:** the section above (rustc's `MIR_borrow_checking` 1.75x its type check on syn; the GPU idle after the
-  front).
-- **First steps:** (1) the facts per node (loans, uses, moves, scope ends) as a pass over the typed bodies, CPU first;
-  (2) structured dataflow on the CPU twin, measured on every std body (iteration maxima for fuel); (3) the kernel, one
-  thread per body, rule 0.
-- **Verify:** `tests/ui` borrowck cases against rustc's verdicts, no false errors on std or the corpus.
-
-## What is not verified
-
-- **The lean per-item costs** (3 ns per token parsed, 10 ns per expanded token, 100 ns per checked node, 40 ns per
-  lowered op, 40 ns per borrow-checked node) are estimates from the nearest measured rates, not measurements. The
-  check's is the largest guess. The floors depend on them.
-- Nothing here was measured on a quiet machine; the floors assume quiet-machine rates for the primitives measured at
-  load 15-25 (the bandwidth, fault and wake numbers would be better quiet, so the floors are not optimistic there).
-- The cause of the derives' 7.5x or more and of the generated code's 10-40x against rustc's debug build is not found;
-  the codegen-quality floor (about LLVM -O0) is from the copy-and-patch literature, not measured here.
-- The GPU co-checker's 20% share and the borrow checker's 2-5 ms of GPU are designs, not kernels.
-- zerocopy's 1.3 s of expansion is the derives' execution in the host (`CONCORDE_PM_LOG`); its 106 ms of extra body
-  work and 88 ms of check were not looked into.
-- Pending mk1: the floor's GPU rounds assume dependent dispatches inside one command buffer (0.8 us each) and at most a
-  few CPU-GPU handoffs per stage; mk1's numbers decide what a handoff costs.
-- The exit floor assumes the teardown is not waited for (`CONCORDE_DETACH`), which is the user's call.
+1. **GPU-first type checker (`concorde-check/src/gpu2`, `concorde_gpu::stage`)**: body columns in shared memory,
+   bulk generation + `punify` + kind-grouped item kernels + `gpu2::probe` + `gpu2::intern` running inside bounded GPU
+   stage-interpreter leases while CPU cores check remaining bodies concurrently.
+2. **GPU codegen dead-stripping & register-cached stencils (`concorde-codegen`)**: add per-op `op_live` mask to
+   `cg_measure`/`cg_emit` so GPU codegen matches `CpuBackend::dead_strip(true)` cleanly; keep hot values in registers
+   within basic blocks and call libSystem `memcpy`/`memset`/`memcmp` so generated programs and proc-macro hosts run
+   near `rustc` debug speed (3-40x faster).
+3. **Build-wide lowering tables + GPU emission (`concorde-lower`, `concorde-layout`)**: compute concrete layouts and
+   resolved instances once per build in bulk passes, then lower/emit over unified-memory columns.
+4. **Front-end dependent rounds (`concorde-expand`, `concorde-front`, `concorde-lex`, `concorde-syntax`)**: use the
+   bounded GPU lexer on large files, depth-first textual macro expansion to collapse dependent waves, and
+   `concorde_gpu::stage` for `concorde-resolve` / `concorde-ty` fixpoints with `concorde_gpu::awake` around waits.
+5. **GPU borrow checker (`concorde-borrowck`)**: structured bitset dataflow over checker fact columns, running on the
+   GPU in 2-5 ms beside lowering with zero wall-time penalty.

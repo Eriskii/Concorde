@@ -55,22 +55,11 @@ fn wants_gpu() -> bool {
     !library
 }
 
-/// The system allocator, counted when `CONCORDE_MEM=1` (with `CONCORDE_TRACE`; docs/SPEED.md, "Memory").
-#[global_allocator]
-static ALLOC: concorde_cpu::mem::Counting = concorde_cpu::mem::Counting;
-
 /// The front half's libraries plus the parser's (bodies are parsed on the GPU), built on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let mut v = concorde_front::specs();
     if !v.is_empty() {
         v.extend(concorde_syntax::specs());
-        // Lowering's kernels, when the flat path runs on the GPU (`CONCORDE_FLAT=gpu`).
-        if matches!(
-            concorde_lower::flat::Mode::from_env(),
-            concorde_lower::flat::Mode::Gpu | concorde_lower::flat::Mode::GpuCheck
-        ) {
-            v.push(concorde_lower::flat::gpu::spec());
-        }
         // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
         if crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
@@ -272,27 +261,10 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-/// Development aid (`CONCORDE_EXIT_STAMP=1`): prints the uptime clock at `main`, at the end of the stages and right
-/// before the process exits, so a parent that reads the same clock around the launch splits the external wall into
-/// exec .. `main`, the build, the printing after it, and the kernel's teardown after `exit` (docs/SPEED.md, "Exit").
-fn stamp(main_ns: u64) {
-    if std::env::var_os("CONCORDE_EXIT_STAMP").is_some() {
-        let total = pipeline::TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[stamp] main {main_ns} total {total} exit {}", concorde_cpu::trace::uptime_ns());
-    }
-}
-
 fn main() {
-    // `CONCORDE_DETACH=1` (an experiment): this process only runs the build in a child and ends when the child reports
-    // its end, leaving the child's teardown behind (docs/SPEED.md, "Exit").
-    if let Some(code) = concorde_cpu::exit::detach() {
-        // SAFETY: ends the launcher, which started nothing else.
-        unsafe { libc::_exit(code) };
-    }
     // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
-    let main_ns = concorde_cpu::trace::uptime_ns();
     // A report on stderr if the process dies of a fault (`CONCORDE_CRASH_TRACE=1` names the frames).
     concorde_cpu::crash::install();
     // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
@@ -308,7 +280,7 @@ fn main() {
                 let _ = std::io::stdout().flush();
                 std::process::exit(code);
             }
-            Ok(rustc::Job::Build(cfg, out)) => return run(*cfg, None, Some(out), t0, main_ns),
+            Ok(rustc::Job::Build(cfg, out)) => return run(*cfg, None, Some(out), t0),
             Err((report, e)) => {
                 report.error(&e);
                 std::process::exit(1);
@@ -360,7 +332,7 @@ fn main() {
         }
         _ => usage(),
     }
-    run(cfg, scratch, None, t0, main_ns)
+    run(cfg, scratch, None, t0)
 }
 
 /// The build of `cfg` on a big stack, then the exit: `scratch` is removed, `outputs` (rustc's command line) are written
@@ -370,7 +342,6 @@ fn run(
     scratch: Option<std::path::PathBuf>,
     outputs: Option<rustc::Outputs>,
     t0: std::time::Instant,
-    main_ns: u64,
 ) {
     // Lowering and checking catch panics per function / chunk and count them; keep their messages off stderr
     // (`CONCORDE_PANICS=1` prints them). A panic that escapes is reported below from its payload.
@@ -383,8 +354,8 @@ fn run(
         }
     }));
     rss::watchdog();
-    // The expansion and lowering recurse over deep trees: run on a big stack.
-    let h = std::thread::Builder::new().stack_size(1 << 30).spawn(move || pipeline::build(&cfg, t0)).unwrap();
+    // The expansion and lowering recurse over deep trees: run on a 64 MiB stack.
+    let h = std::thread::Builder::new().stack_size(64 << 20).spawn(move || pipeline::build(&cfg, t0)).unwrap();
     let r = h.join();
     if let Some(d) = &scratch {
         let _ = std::fs::remove_dir_all(d);
@@ -403,27 +374,15 @@ fn run(
                 error(&e);
                 std::process::exit(1);
             }
-            stamp(main_ns);
-            // The executable is written and closed, the scoreboard printed: a launcher waiting for this process
-            // (`CONCORDE_DETACH`) is told so, then the allocator's memory is given back on several threads and the
-            // process ends, instead of leaving it all to the kernel's teardown on one (docs/SPEED.md, "Exit").
-            // `CONCORDE_EXIT_RELEASE=0` returns from `main` instead.
             use std::io::Write;
             let _ = std::io::stdout().flush();
-            concorde_cpu::exit::report(0);
-            if concorde_cpu::exit::enabled() {
-                concorde_cpu::exit::release_and_exit(0);
-            }
         }
         Ok(Err(e)) => {
             error(&e);
-            stamp(main_ns);
-            concorde_cpu::exit::report(1);
             std::process::exit(1);
         }
         Err(p) => {
             error(&format!("internal error: {}", panic_message(&p)));
-            concorde_cpu::exit::report(101);
             std::process::exit(101);
         }
     }

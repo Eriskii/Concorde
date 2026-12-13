@@ -190,6 +190,10 @@ impl PmServices for Services<'_> {
         r
     }
 
+    fn set_node(&mut self, node: u32) {
+        self.node = node;
+    }
+
     fn span_parent(&mut self, s: PmSpan) -> Option<PmSpan> {
         let ex = &*self.ex;
         let c = *ex.hyg.ctx.get(s.ctx as usize).filter(|_| s.ctx != 0)?;

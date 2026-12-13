@@ -15,8 +15,8 @@ use concorde_gpu::MetalContext;
 use concorde_lex::sym;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{NS_MACRO, dk, res, seg};
+use concorde_cpu::FxMap;
 use concorde_resolve::query::Query;
-use std::collections::HashMap;
 
 #[derive(Debug, Default, Clone)]
 pub struct MacroCheck {
@@ -31,7 +31,7 @@ pub struct MacroCheck {
 
 pub fn check(ctx: &MetalContext, ex: &Expander, m: &Merged, st: &Staged, r: &Resolved) -> Result<MacroCheck, String> {
     let defs = r.defs();
-    let mod_cidx: HashMap<u32, u32> = defs.iter().filter(|d| d.kind == dk::MOD).map(|d| (d.node, d.cidx)).collect();
+    let mod_cidx: FxMap<u32, u32> = defs.iter().filter(|d| d.kind == dk::MOD).map(|d| (d.node, d.cidx)).collect();
     let a = &ex.arena;
     let new_of = m.new_of(a.len());
     let mut out = MacroCheck::default();

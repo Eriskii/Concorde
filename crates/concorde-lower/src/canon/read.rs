@@ -33,6 +33,8 @@ struct Rd<'a, 'f, 'm, M: OldsIn> {
     f: &'f [u32],
     i: usize,
     m: &'m mut M,
+    /// The types spelled out so far, in the order they were finished (`tag::AGAIN`).
+    again: Vec<u32>,
 }
 
 impl<M: OldsIn> Rd<'_, '_, '_, M> {
@@ -68,6 +70,10 @@ impl<M: OldsIn> Rd<'_, '_, '_, M> {
                 let w = self.word()?;
                 self.m.ty(self.tcx, w)
             }
+            tag::AGAIN => {
+                let n = self.word()?;
+                self.again.get(n as usize).copied()
+            }
             tag::TY => {
                 let k = self.word()?;
                 let (a, b) = match k {
@@ -102,7 +108,9 @@ impl<M: OldsIn> Rd<'_, '_, '_, M> {
                     tk::DYN => (self.dyn_list(d)?, self.words()?),
                     _ => return None,
                 };
-                Some(self.tcx.mk(k, a, b))
+                let t = self.tcx.mk(k, a, b);
+                self.again.push(t);
+                Some(t)
             }
             _ => None,
         }
@@ -232,7 +240,7 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
 
 /// `decanon` with the form's old ids and defs read by `m` (`prior.rs`: a form of another world's lowering).
 pub(crate) fn decanon_with<M: OldsIn>(tcx: &mut Tcx, form: &[u32], m: &mut M) -> Option<Key> {
-    let mut r = Rd { tcx, f: form, i: 0, m };
+    let mut r = Rd { tcx, f: form, i: 0, m, again: vec![] };
     // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
     let word = r.word()?;
     let (kind, inh) = (u8::try_from(word & 0xFF).ok()?, word >> 8 == 1);

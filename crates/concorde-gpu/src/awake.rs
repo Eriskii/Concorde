@@ -1,0 +1,152 @@
+//! GPU keep-awake lease: keeps a tiny bounded one-thread kernel (`mk_count_0`: 10,000 steps, 10 ms worst case by
+//! construction, ~4 ms in practice) running back to back on its own command queue, two in flight, until dropped.
+//! Keeps the GPU awake without saturating compute cores or interfering with real work.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+use objc2::Message;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice,
+    MTLSize,
+};
+
+use crate::build::LibrarySpec;
+use crate::context::MetalContext;
+use crate::guard::{self, WaitWatch};
+use crate::safety;
+use crate::sendable::Shared;
+
+pub const MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct AwakeParams {
+    uint steps;
+    uint burn;
+};
+
+kernel void mk_count_0(device atomic_uint* outbox [[buffer(0)]], device uint* log [[buffer(1)]],
+                       constant AwakeParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) {
+        return;
+    }
+    float x = 1.0f, y = 0.5f;
+    uint burn = min(p.burn, 32u);
+    for (uint i = 1u; i <= p.steps; i++) {
+        for (uint k = 0u; k < burn; k++) {
+            x = fma(x, 1.0000001f, y);
+        }
+        atomic_store_explicit(outbox, i, memory_order_relaxed);
+    }
+    log[0] = p.steps;
+    log[1] = as_type<uint>(x);
+}
+"#;
+
+pub const SPEC: LibrarySpec<'static> =
+    LibrarySpec { label: "awake", sources: &[("awake", MSL)], kernels: &["mk_count_0"] };
+
+const STEPS: u32 = 10_000;
+const BURN: u32 = 32;
+
+/// Keeps a bounded one-thread keep-awake lease (`mk_count_0`) running back to back on a dedicated command queue,
+/// two command buffers in flight, until [`Awake::finish`] or drop.
+pub struct Awake {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<usize, String>>>,
+}
+
+impl Awake {
+    pub fn start(ctx: &mut MetalContext) -> Result<Self, String> {
+        if !ctx.has_library(SPEC.label) {
+            ctx.add_libraries(&[SPEC])?;
+        }
+        let pso = ctx.pipeline("mk_count_0").retain();
+        let queue = ctx.metal_device().newCommandQueue().ok_or_else(|| "no command queue".to_string())?;
+        let out = ctx.alloc_zeroed::<u32>(4)?;
+        let log = ctx.alloc_zeroed::<u32>(4)?;
+        safety::check_budget("awake lease", STEPS as f64 * safety::POLL_STEP_NS / 1e6)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let kit = Shared((pso, queue, out, log));
+        let thread = std::thread::Builder::new()
+            .name("concorde-gpu-awake".into())
+            .spawn(move || {
+                let kit = kit;
+                let (pso, queue, out, log) = &kit.0;
+                let mut live: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, u64)> = VecDeque::new();
+                let mut leases = 0usize;
+                let params = [STEPS, BURN];
+                while !s.load(Ordering::Relaxed) {
+                    let cmd = queue.commandBuffer().ok_or_else(|| "no command buffer".to_string())?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| "no compute encoder".to_string())?;
+                    enc.setComputePipelineState(pso);
+                    // SAFETY: buffers are retained by the command buffer once bound; params is 8 bytes.
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(out.raw()), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(log.raw()), 0, 1);
+                        enc.setBytes_length_atIndex(
+                            NonNull::from(&params).cast::<c_void>(),
+                            std::mem::size_of_val(&params),
+                            2,
+                        );
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize { width: 1, height: 1, depth: 1 },
+                        MTLSize { width: 32, height: 1, depth: 1 },
+                    );
+                    enc.endEncoding();
+                    let flight = crate::register_command_buffer(&cmd, "awake lease");
+                    cmd.commit();
+                    leases += 1;
+                    live.push_back((cmd, flight));
+                    while live.len() >= 2 {
+                        let (old, id) = live.pop_front().unwrap();
+                        wait_cmd(&old, id)?;
+                    }
+                }
+                for (cmd, id) in live {
+                    wait_cmd(&cmd, id)?;
+                }
+                Ok(leases)
+            })
+            .map_err(|e| format!("failed to spawn awake thread: {e}"))?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    /// Stops the keep-awake thread, waits for in-flight leases to finish, and returns how many leases ran.
+    pub fn finish(mut self) -> Result<usize, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().map_err(|_| "the awake thread panicked".to_string())?
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn wait_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>, flight: u64) -> Result<(), String> {
+    let _watch = WaitWatch::start(flight);
+    cmd.waitUntilCompleted();
+    if cmd.status() == MTLCommandBufferStatus::Error {
+        let msg = cmd.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+        return Err(format!("Metal command buffer failed: {msg}"));
+    }
+    let (start, end) = (cmd.GPUStartTime(), cmd.GPUEndTime());
+    let ms = if end > start { (end - start) * 1000.0 } else { 0.0 };
+    if ms > guard::max_gpu_ms() {
+        return Err(format!("awake lease ran {ms:.1} ms on the GPU, over CONCORDE_GPU_MAX_MS"));
+    }
+    Ok(())
+}

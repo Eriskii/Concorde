@@ -4,8 +4,7 @@
 #   crates/concorde-driver/tools/pgo.sh [OUT]    OUT: the optimized binary (default target/pgo/concorde)
 #
 # 1. builds an instrumented compiler (`-Cprofile-generate`) in target/pgo/gen;
-# 2. trains it on known inputs: std hello twice, a `--test` build (M11) and an M4 program, each a whole std graph
-#    (`CONCORDE_EXIT_RELEASE=0`: the process returns from `main`, so the profile runtime writes its counts at exit);
+# 2. trains it on known inputs: std hello twice, a `--test` build (M11) and an M4 program, each a whole std graph;
 # 3. merges the counts with rustup's `llvm-profdata` (component llvm-tools) into target/pgo/concorde.profdata;
 # 4. builds the compiler with `-Cprofile-use` in target/pgo/use and copies it to OUT.
 #
@@ -47,7 +46,7 @@ gen="$PGO/gen/release/concorde"
 tests="$ROOT/crates/concorde-driver/tests"
 train() {
     tripped
-    CONCORDE_EXIT_RELEASE=0 "$gen" build "$@" -o "$PGO/train-out" >/dev/null 2>&1 || {
+    "$gen" build "$@" -o "$PGO/train-out" >/dev/null 2>&1 || {
         echo "pgo: training build failed: $*" >&2
         exit 1
     }

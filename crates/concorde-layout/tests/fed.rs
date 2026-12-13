@@ -32,6 +32,9 @@ fn fed_matches_rustc() {
     let mut total = Report::default();
     let (mut n_layouts, mut secs) = (0usize, 0f64);
     let mut worst = Report::default();
+    // rustc's SVE scalable vectors (`prims=scalable`: sizeless in rustc) take the largest vector length here (FORMAT.md,
+    // docs/LOWER.md "Layout"), so their records are left out of the comparison and counted apart.
+    let mut scalable = 0usize;
     for (name, text) in &all {
         let recs = parse_records(text);
         let mut cx = LayoutCx::new(FedCx::new(&recs));
@@ -53,6 +56,10 @@ fn fed_matches_rustc() {
             if k.starts_with("{pattern ") {
                 continue;
             }
+            if recs[k].get("prims") == "scalable" {
+                scalable += 1;
+                continue;
+            }
             let t = cx.tcx.ty(k);
             match cx.layout_of(t) {
                 Ok(l) => {
@@ -71,12 +78,13 @@ fn fed_matches_rustc() {
         rep.print(name);
     }
     total.print("all dumps");
+    println!("{scalable} SVE scalable vector records left out");
     println!(
         "fed mode: {n_layouts} layouts (text parsing included) in {:.1} ms = {:.0} layouts/s",
         secs * 1e3,
         n_layouts as f64 / secs
     );
     assert_eq!(total.exact, total.total, "layouts differ from rustc's");
-    // Only SVE scalable vectors are out of scope.
+    // Nothing is blocked but SVE scalable vectors (whose records are left out above).
     assert!(total.blocked.keys().all(|k| k.contains("scalable vector")), "{:?}", total.blocked.keys());
 }

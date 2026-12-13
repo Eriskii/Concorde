@@ -3,8 +3,8 @@
 
 use crate::bindings::Tables;
 use crate::isa::*;
-use crate::matcher::{MatchScratch, match_arm};
-use crate::plan::{DeferRec, Entry, PlanOut, plan_entry, write_plan};
+use crate::matcher::{MatchScratch, match_arm, match_arm_in};
+use crate::plan::{DeferRec, Entry, PlanOut, plan_entry, plan_entry_in, write_plan};
 use crate::program::Program;
 use crate::tok::*;
 
@@ -103,20 +103,39 @@ pub fn plan_rules(
     ctx_base: u32,
     scr: &mut MatchScratch,
     caps: ExpandCaps,
+    host: Option<crate::plan::Intern>,
+    defer: bool,
+) -> Result<(u32, PlanOut), ExpandError> {
+    plan_rules_in(prog, mac, t, t, src, args, ctx_base, scr, caps, host, defer)
+}
+
+/// `plan_rules` with the arguments in `t` and the macro's definition in `def` (`plan::plan_entry_in`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rules_in(
+    prog: &Program,
+    mac: u32,
+    t: &Toks,
+    def: &Toks,
+    src: &Source,
+    args: (usize, usize),
+    ctx_base: u32,
+    scr: &mut MatchScratch,
+    caps: ExpandCaps,
     mut host: Option<crate::plan::Intern>,
     defer: bool,
 ) -> Result<(u32, PlanOut), ExpandError> {
     let mut statuses = vec![];
     for arm in prog.macro_arms(mac) {
-        let m = match_arm(prog, arm, t, src, args.0, args.1, scr);
+        let m = match_arm_in(prog, arm, t, def, src, args.0, args.1, scr);
         match m.status {
             MS_OK => {
                 let tab = Tables::build(prog, arm, &scr.log, m.head, caps.tab).map_err(ExpandError::Plan)?;
-                let plan = plan_entry(
+                let plan = plan_entry_in(
                     prog,
                     arm,
                     &tab,
                     t,
+                    def,
                     src,
                     ctx_base,
                     caps.ops,

@@ -73,16 +73,21 @@ inline RangeResult lex_range(thread const Src& s, thread const Emit& e, uint4 st
     return out;
 }
 
-// Where lexing of a file starts: after a UTF-8 BOM, and after a shebang line. `s.ce` must be the file end.
-inline uint file_prologue(thread const Src& s, uint a) {
+// Where lexing of a file starts: after a UTF-8 BOM, and after a shebang line. `s.ce` bounds how far the prologue may
+// scan; sets `fuel_hit` if the prologue runs past `s.ce` before the file ends.
+inline uint file_prologue(thread const Src& s, uint a, thread bool& fuel_hit) {
     uint p = a;
     if (a + 3u <= s.fe && s.b[a] == 0xEFu && s.b[a + 1u] == 0xBBu && s.b[a + 2u] == 0xBFu) p += 3u;
     if (rd(s, p) == '#' && rd(s, p + 1u) == '!') {
         // Not a shebang if the first token after `#!` (skipping whitespace and plain comments) is `[`.
         uint i = p + 2u;
         bool bracket = false;
-        while (i < s.fe) {
+        while (i < s.ce) {
             Tok t = lex_one(s, i);
+            if (t.kind == K_CROSS) {
+                fuel_hit = true;
+                return p;
+            }
             if (t.kind == K_SKIP) {
                 i = t.end;
                 continue;
@@ -90,9 +95,13 @@ inline uint file_prologue(thread const Src& s, uint a) {
             bracket = t.kind == TK_OPEN_BRACKET;
             break;
         }
+        if (i >= s.ce && s.ce < s.fe) {
+            fuel_hit = true;
+            return p;
+        }
         if (!bracket) {
-            p += 2u;
-            while (p < s.fe && s.b[p] != '\n') p++;
+            p = find2(s, p + 2u, s.ce, '\n', '\n');
+            if (p >= s.ce && s.ce < s.fe) fuel_hit = true;
         }
     }
     return p;

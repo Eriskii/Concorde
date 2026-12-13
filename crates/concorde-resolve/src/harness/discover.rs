@@ -3,8 +3,8 @@
 
 use super::cfg::{CfgSet, eval_cfg_attr, eval_pred};
 use super::parsed::{Parsed, Stack};
+use concorde_cpu::FxMap;
 use concorde_syntax::ast;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// A `mod name;` declaration found in file `parent` at (file-local) token `tok`, loading file `child`.
@@ -47,7 +47,7 @@ fn attrs(p: &Parsed, i: usize) -> Vec<(usize, usize)> {
 }
 
 /// Whether node `i` and all its inline `mod` ancestors survive cfg; also collects the inline ancestors' names.
-fn live_with_ancestors(p: &Parsed, i: usize, cfg: &CfgSet, memo: &mut HashMap<usize, bool>) -> (bool, Vec<String>) {
+fn live_with_ancestors(p: &Parsed, i: usize, cfg: &CfgSet, memo: &mut FxMap<usize, bool>) -> (bool, Vec<String>) {
     let parent = p.ast.parent.as_slice();
     let mut names = Vec::new();
     let mut live = true;
@@ -100,7 +100,7 @@ pub fn discover(stack: &Stack, root: &Path, cfg: &CfgSet) -> Result<Discovered, 
         let paths: Vec<PathBuf> = level.iter().map(|&f| metas[f].path.clone()).collect();
         let p = stack.parse_files(&paths)?;
         let mut next = Vec::new();
-        let mut memo = HashMap::new();
+        let mut memo = FxMap::default();
         let (kinds, flags_of) = (p.ast.head.as_slice(), |i: usize| ast::flags_of(p.ast.head.as_slice()[i]));
         #[allow(clippy::needless_range_loop)]
         for i in 0..p.ast.n_nodes {

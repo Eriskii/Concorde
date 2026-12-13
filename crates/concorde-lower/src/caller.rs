@@ -15,42 +15,19 @@ use concorde_codegen::opcodes::*;
 use concorde_layout::data::FieldsShape;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
-use std::rc::Rc;
 
 /// Where std's sources are (the loader's paths) and what rustc prints for them.
 const RUST_SRC: &str = env!("CONCORDE_RUST_SRC");
 const RUSTC_COMMIT: &str = env!("CONCORDE_RUSTC_COMMIT");
 
-/// Pushes `at + i` for every newline `s[i]`, eight bytes at a time (a file is scanned once per lowering context, and
-/// the shards scan megabytes).
-fn newlines(s: &[u8], at: u32, out: &mut Vec<u32>) {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let (chunks, tail) = s.as_chunks::<8>();
-    let mut i = 0u32;
-    for c in chunks {
-        let x = u64::from_le_bytes(*c) ^ (ONES * b'\n' as u64);
-        // A byte of `x` is zero exactly where `c` has a newline; this marks the high bit of exactly those bytes.
-        let mut z = !(((x & !HIGH) + !HIGH) | x) & HIGH;
-        while z != 0 {
-            out.push(at + i + z.trailing_zeros() / 8);
-            z &= z - 1;
-        }
-        i += 8;
-    }
-    for (k, &b) in tail.iter().enumerate() {
-        if b == b'\n' {
-            out.push(at + i + k as u32);
-        }
-    }
-}
-
 impl Cx<'_> {
     /// Whether instances of `def` take the hidden caller location: the attribute on the fn, or (inherited, as in
     /// rustc) on the trait method an impl method implements (`SliceIndex::index`).
     pub fn track_caller(&mut self, def: u32) -> bool {
-        if let Some(&b) = self.tc.get(&def) {
-            return b;
+        use crate::shared::ab;
+        let v = self.sh.bits(def);
+        if v & ab::TC_KNOWN != 0 {
+            return v & ab::TC != 0;
         }
         let mut b = matches!(self.w.kind(def), dk::FN | dk::ASSOC_FN) && self.has_attr(def, "track_caller");
         if !b && self.w.kind(def) == dk::ASSOC_FN && self.w.kind(self.w.parent(def)) == dk::IMPL {
@@ -66,15 +43,20 @@ impl Cx<'_> {
         if !b && let Some(d) = self.eii_decl(def) {
             b = self.has_attr(d, "track_caller");
         }
-        self.tc.insert(def, b);
+        self.sh.set_bits(def, ab::TC_KNOWN | if b { ab::TC } else { 0 });
         b
     }
 
     /// `&'static core::panic::Location<'static>`.
     pub fn loc_ref_ty(&mut self) -> R<u32> {
-        let d = self.f.def("core::panic::location::Location").ok_or("no core::panic::location::Location")?;
+        if let Some(t) = self.loc_ref {
+            return Ok(t);
+        }
+        let d = self.def_at("core::panic::location::", "Location").ok_or("no core::panic::location::Location")?;
         let t = self.tcx().adt(d, &[]);
-        Ok(self.tcx().mk(tk::REF, t, 0))
+        let r = self.tcx().mk(tk::REF, t, 0);
+        self.loc_ref = Some(r);
+        Ok(r)
     }
 
     /// The byte offset a location for token `tok` names: the first token of the outermost macro call whose expansion
@@ -95,8 +77,9 @@ impl Cx<'_> {
         ex.toks.lo.get(tok as usize).map_or(NONE, |&lo| ex.site_of(lo))
     }
 
-    /// `(file as rustc prints it, line, column)` of a byte offset: 1-based line, column in chars plus one.
-    pub fn line_col(&mut self, byte: u32) -> Option<(String, u32, u32)> {
+    /// `(file, line, column)` of a byte offset: the file's index in the corpus (`file_name` is what rustc prints for
+    /// it), 1-based line, column in chars plus one.
+    pub fn line_col(&mut self, byte: u32) -> Option<(u32, u32, u32)> {
         let parsed = &self.prov.refs.corpus.parsed;
         let base = &self.prov.ex.src.base;
         let nf = parsed.paths.len().min(parsed.file_start.len());
@@ -106,20 +89,31 @@ impl Cx<'_> {
         if byte as usize >= hi {
             return None;
         }
-        let lines = match self.line_starts.get(&(f as u32)) {
-            Some(l) => l.clone(),
+        let make = || {
+            let mut v = vec![lo as u32];
+            crate::shared::newlines(&base[lo..hi], lo as u32 + 1, &mut v);
+            v.into_boxed_slice()
+        };
+        let own;
+        let lines: &[u32] = match self.sh.lines.get(f) {
+            Some(l) => l.get_or_init(make),
             None => {
-                let mut v = vec![lo as u32];
-                newlines(&base[lo..hi], lo as u32 + 1, &mut v);
-                let v = Rc::new(v);
-                self.line_starts.insert(f as u32, v.clone());
-                v
+                own = make();
+                &own
             }
         };
         let li = lines.partition_point(|&s| s <= byte) - 1;
         let start = lines[li] as usize;
         let col = std::str::from_utf8(&base[start..byte as usize]).map_or(byte as usize - start, |s| s.chars().count());
-        Some((self.display_path(f), li as u32 + 1, col as u32 + 1))
+        Some((f as u32, li as u32 + 1, col as u32 + 1))
+    }
+
+    /// The name a `Location` gives file `f` of the corpus (`display_path`), made once per build (`shared.rs`).
+    pub fn file_name(&self, f: u32) -> String {
+        match self.sh.names.get(f as usize) {
+            Some(n) => n.get_or_init(|| self.display_path(f as usize).into()).to_string(),
+            None => self.display_path(f as usize),
+        }
     }
 
     /// The path rustc puts in a `Location`: std's sources remapped to `/rustc/<commit>/`, the root file of the user
@@ -147,12 +141,18 @@ impl Cx<'_> {
         best.map_or(p, |b| b.1)
     }
 
-    /// The data offset of a `Location` constant (deduplicated); its `filename` is NUL-terminated in rodata.
-    pub fn location_data(&mut self, m: &mut ModuleBuf, file: &str, line: u32, col: u32) -> R<u32> {
-        let key = (file.to_string(), line, col);
+    /// The data offset of a `Location` constant (deduplicated) for `at` (`line_col`'s file, line and column; `None`:
+    /// `<unknown>`, 0, 0); its `filename` is NUL-terminated in rodata.
+    pub fn location_data(&mut self, m: &mut ModuleBuf, at: Option<(u32, u32, u32)>) -> R<u32> {
+        let key = at.unwrap_or((u32::MAX, 0, 0));
         if let Some(&o) = self.locs.get(&key) {
             return Ok(o);
         }
+        let (_, line, col) = key;
+        let file = match at {
+            Some((f, _, _)) => self.file_name(f),
+            None => "<unknown>".to_string(),
+        };
         let rt = self.loc_ref_ty()?;
         let lt = self.ent(rt)[1];
         let tl = self.tl(lt)?;
@@ -193,33 +193,10 @@ impl Fx<'_, '_, '_> {
         } else {
             NONE
         };
-        let (file, line, col) = self.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
-        let off = self.cx.location_data(self.b.m, &file, line, col)?;
+        let at = self.cx.line_col(byte);
+        let off = self.cx.location_data(self.b.m, at)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(p)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn newlines_equal_a_byte_scan() {
-        // Every byte value around newlines, every alignment of the input and of its tail.
-        let mut s: Vec<u8> = (0..=255u8).collect();
-        s.extend(b"\n\n\x0a\x8a\x0b\x09\n");
-        for k in 0..300 {
-            s.push(if k % 7 == 0 { b'\n' } else { (k * 37 % 251) as u8 });
-        }
-        for lo in 0..16 {
-            for hi in s.len() - 16..=s.len() {
-                let t = &s[lo..hi];
-                let mut fast = vec![];
-                super::newlines(t, 5, &mut fast);
-                let slow: Vec<u32> =
-                    t.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| 5 + i as u32).collect();
-                assert_eq!(fast, slow, "lo {lo} hi {hi}");
-            }
-        }
     }
 }

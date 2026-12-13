@@ -20,7 +20,6 @@ pub mod early;
 mod errors;
 pub mod inputs;
 pub mod macros;
-pub mod replay;
 pub mod run;
 mod side;
 pub mod splice;

@@ -4,8 +4,7 @@
 //! goals of every receiver's autoderef chain (the build-wide goal table the GPU would read), with the `[T]` of every
 //! array that ends a chain.
 
-use super::file::Sections;
-use super::probe::flag;
+use super::probe::{ProbeData, flag};
 use crate::ast::k;
 use crate::cx::Lang;
 use crate::facts::Facts;
@@ -130,8 +129,8 @@ fn deref_step(s: &mut Solver, lang: &Lang, env: u32, t: u32, table: &mut FxMap<(
 /// A key of a method table and its `(impl or trait, item)` pairs.
 type MethodsOf<'a, K> = (&'a K, &'a Vec<(u32, u32)>);
 
-/// Builds `probe.bin`'s sections from a check's results (`dst` is the interner they are in).
-pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Result<Sections, String> {
+/// Builds `ProbeData` from a check's results (`dst` is the interner they are in).
+pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> ProbeData {
     let lang = Lang::new(f);
     let mut s = Solver::new(w, dst.clone());
     let mut deref: FxMap<(u32, u32), u32> = FxMap::default();
@@ -208,29 +207,12 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Res
             ch_off.push(chain.len() as u32);
         }
     }
-    let mut out = Sections::default();
     let tcx = &s.tcx;
-    super::dump::put_ents(&mut out, "ents", &tcx.ents);
-    out.put("pool", tcx.pool.clone());
-    out.put("pb_recv", recv);
-    out.put("pb_name", name);
-    out.put("pb_env", env);
-    out.put("pb_pick", pick);
-    out.put("pb_flags", flags);
-    out.put("pb_scope_off", sc_off);
-    out.put("scope", scope);
-    out.put("pb_chain_off", ch_off);
-    out.put("chain", chain);
     // The deref table, sorted by (env, type).
     let mut d: Vec<((u32, u32), u32)> = deref.into_iter().collect();
     d.sort_unstable();
-    out.put("dr_env", d.iter().map(|x| x.0.0).collect());
-    out.put("dr_ty", d.iter().map(|x| x.0.1).collect());
-    out.put("dr_val", d.iter().map(|x| x.1).collect());
     let mut sl: Vec<(u32, u32)> = slices.into_iter().collect();
     sl.sort_unstable();
-    out.put("sl_key", sl.iter().map(|x| x.0).collect());
-    out.put("sl_val", sl.iter().map(|x| x.1).collect());
     // Inherent methods by (simplified self type, name), trait methods by name: sorted keys, ranges of values (each
     // key's values in the order the facts list them).
     let mut ih: Vec<MethodsOf<'_, (u32, u32)>> = f.inherent_methods.iter().collect();
@@ -243,11 +225,6 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Res
         i_item.extend(v.iter().map(|x| x.1));
         i_off.push(i_item.len() as u32);
     }
-    out.put("ih_simp", ik_s);
-    out.put("ih_name", ik_n);
-    out.put("ih_off", i_off);
-    out.put("ih_impl", i_imp);
-    out.put("ih_item", i_item);
     let mut mb: Vec<MethodsOf<'_, u32>> = f.methods_by_name.iter().collect();
     mb.sort_unstable_by_key(|x| *x.0);
     let (mut m_name, mut m_off, mut m_tr, mut m_item) = (vec![], vec![0u32], vec![], vec![]);
@@ -257,10 +234,6 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Res
         m_item.extend(v.iter().map(|x| x.1));
         m_off.push(m_item.len() as u32);
     }
-    out.put("mb_name", m_name);
-    out.put("mb_off", m_off);
-    out.put("mb_trait", m_tr);
-    out.put("mb_item", m_item);
     // Per def: the method's first input (its receiver type, over its parameters) and its generics' count.
     let n_defs = w.ty_of.len();
     let mut input0 = vec![UNSET; n_defs];
@@ -272,8 +245,34 @@ pub fn extract(f: &Facts, w: &World, dst: &Tcx, typed: &[Arc<TypedBody>]) -> Res
             }
         }
     }
-    out.put("def_input0", input0);
-    out.put("def_ngen", w.gen_total.clone());
-    out.put("consts", vec![lang.boxed]);
-    Ok(out)
+    ProbeData {
+        ents: tcx.ents.clone(),
+        pool: tcx.pool.clone(),
+        recv,
+        name,
+        env,
+        pick,
+        flags,
+        scope_off: sc_off,
+        scope,
+        chain_off: ch_off,
+        chain,
+        dr_env: d.iter().map(|x| x.0.0).collect(),
+        dr_ty: d.iter().map(|x| x.0.1).collect(),
+        dr_val: d.iter().map(|x| x.1).collect(),
+        sl_key: sl.iter().map(|x| x.0).collect(),
+        sl_val: sl.iter().map(|x| x.1).collect(),
+        ih_simp: ik_s,
+        ih_name: ik_n,
+        ih_off: i_off,
+        ih_impl: i_imp,
+        ih_item: i_item,
+        mb_name: m_name,
+        mb_off: m_off,
+        mb_trait: m_tr,
+        mb_item: m_item,
+        def_input0: input0,
+        def_ngen: w.gen_total.clone(),
+        boxed: lang.boxed,
+    }
 }

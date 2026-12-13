@@ -55,11 +55,10 @@ non-negotiable.
    kernel is time-bounded.)
 4. **Run GPU tests serially** (`cargo test ... -- --test-threads=1`), one GPU process of yours at a time. Other agents
    and the user's own jobs share the GPU, so waiting for it is normal.
-5. **Inputs on the GPU** (2026-12-12): every default-path command buffer has a worst case within 50 ms in the
+5. **Inputs on the GPU**: every default-path command buffer has a worst case within 50 ms in the
    conservative model (`docs/GPU-SAFETY.md`), and the wait-abort is 60 s, so any input may go through `concorde`,
-   including the tests/ui sweep. Opt-in paths over that bound stay off except on known small inputs: the flat lowering
-   on the GPU (`CONCORDE_FLAT=gpu|gpucheck`, 123 ms at its batch limit), the parser's `run_pass` test harness, and the
-   kernels gated behind `CONCORDE_GPU_UNBOUNDED=1` (GPU lexer, expander, checker).
+   including the tests/ui sweep. Opt-in paths over that bound stay off except on known small inputs: the parser's
+   `run_pass` test harness and the GPU expander gated behind `CONCORDE_GPU_UNBOUNDED=1`.
 6. **Never attach debuggers or samplers** (lldb, gdb, sample, dtrace, Instruments, xctrace, spindump, leaks, vmmap).
    They pop a dialog on the user's screen. Never open apps or windows. Debug with logging, counters and status words.
 7. **Keep Metal libraries small.** If one takes more than ~2 s to compile, stop and shrink it (use small kernels; check
@@ -78,7 +77,6 @@ non-negotiable.
   crash at launch from a thread injector on this machine that has nothing to do with Concorde.
 - **Timing:** numbers are noisy while other agents run. Report medians of several runs, and say they were taken
   under load.
-- **v1:** never run the v1 binary (`target/release/erisrustcompiler`), and never edit `src/` (frozen v1).
 - **`ls` is aliased to `eza` in this shell, and `eza` can hang without a terminal** (twice on 2026-12-12, once for 38
   minutes). Use `/bin/ls` (or `find`) in commands.
 - **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
@@ -124,9 +122,6 @@ non-negotiable.
     std hello's check and lowering repeated under `CONCORDE_CHAOS` (one hash each) and the front repeated (one
     digest). For a change to threads, pools, shards or the boot: `tools/determinism.py --set m4 --runs 4` and
     `--launches 20000` (docs/SPEED.md, "Determinism").
-  - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
-    the flat path walks must equal the lowerer's ("0 different"). The walk (`concorde-lower/src/flat/build/`) mirrors
-    the lowerer's paths it covers: a change there either goes into the walk too or makes the walk stop at it.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

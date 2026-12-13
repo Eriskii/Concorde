@@ -67,7 +67,7 @@ impl Expander {
 
     /// The items an attribute macro will consume (found by the scan, not expanded yet): nothing in them expands
     /// before it does, as in rustc, where the outer attribute goes first.
-    pub(crate) fn pm_held_items(&self) -> std::collections::HashSet<u32> {
+    pub(crate) fn pm_held_items(&self) -> concorde_cpu::FxSet<u32> {
         let Some(pm) = self.pm.as_ref() else { return Default::default() };
         // The items waiting for an attribute proc macro (`attrs.rs`; a `macro_rules!` attribute's are expanded at the
         // start of every round) and the statements and expressions waiting for one.
@@ -84,7 +84,7 @@ impl Expander {
     }
 
     /// Whether `node` is one of `held` or inside one.
-    pub(crate) fn pm_in_held(&self, node: u32, held: &std::collections::HashSet<u32>) -> bool {
+    pub(crate) fn pm_in_held(&self, node: u32, held: &concorde_cpu::FxSet<u32>) -> bool {
         if held.is_empty() {
             return false;
         }
@@ -116,7 +116,7 @@ impl Expander {
     /// site) and the expansion's def-site, call-site and mixed-site spans.
     /// The call site's span runs from `call_tok` to `end_tok` (a call's closing delimiter), as rustc's covers the
     /// whole invocation.
-    fn pm_begin(&mut self, m: u32, call_tok: u32, end_tok: u32) -> [PmSpan; 3] {
+    pub(super) fn pm_begin(&mut self, m: u32, call_tok: u32, end_tok: u32) -> [PmSpan; 3] {
         let call_ctx = self.toks.ctx[call_tok as usize];
         let (_, mixed) = self.hyg.begin(m, TRANSP_SEMI, &[call_ctx], call_tok, call_ctx);
         let (_, def) = self.hyg.begin(m, TRANSP_OPAQUE, &[0], call_tok, call_ctx);
@@ -145,6 +145,17 @@ impl Expander {
             let mut cx = Services { ex: self, node };
             h.expand(d.index, g, attr.as_deref(), &input, &mut cx)
         };
+        self.pm_received(node, d, out)
+    }
+
+    /// What the host made of an invocation of `d` at `node`: the output tokens, or the error (reported as `pm_run`
+    /// says).
+    pub(super) fn pm_received(
+        &mut self,
+        node: u32,
+        d: &PmDecl,
+        out: Result<PmOut, String>,
+    ) -> Result<Vec<PmTok>, String> {
         let fail = |ex: &mut Expander, msg: String| {
             let token = ex.arena.tok_lo.get(node as usize).copied().unwrap_or(0);
             // `error: `: the front reports it as it is, not as a parse error.

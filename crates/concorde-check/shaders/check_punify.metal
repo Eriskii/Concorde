@@ -481,9 +481,6 @@ kernel void chk_punify_args(device atomic_uint* ctl [[buffer(7)]],
     atomic_store_explicit(&ctl[1], 0u, memory_order_relaxed);
 }
 
-// ---- the exact redo of marked bodies ---------------------------------------------------------------------------------
-// caps3 (the lane kernels): y body slots, z lane stack capacity (pairs), w lanes at most.
-
 // A marked body's binds are undone (every bind started from UNSET): one thread per logged bind.
 kernel void chk_punify_restore(device uint* ivar [[buffer(2)]],
                                device const uint* ctl [[buffer(7)]],
@@ -494,63 +491,4 @@ kernel void chk_punify_restore(device uint* ivar [[buffer(2)]],
     if (tid >= min(ctl[4], caps2.y)) return;
     uint2 u = undo[tid];
     if (u.y != P_NO_BODY && marks[u.y] != 0u) ivar[u.x] = UNSET;
-}
-
-// Mirrors `struct LaneD` in check_resident.metal.
-struct PLaneD { uint chunk, stack_off, n, cap, occ_off, def_off, pad0, pad1; };
-
-// One thread per body slot: a marked body's pairs (in their order) become a lane of chk_drain_lanes. lctl: [0] lanes,
-// [1] stack pairs used, [2] status (1: a body too long or no room; its drain goes to the CPU).
-kernel void chk_punify_lanes(device const uint2* bpairs [[buffer(17)]],
-                             device const uint4* bodies [[buffer(18)]],
-                             device const uint* marks [[buffer(10)]],
-                             device atomic_uint* lctl [[buffer(19)]],
-                             device uint* lstack [[buffer(20)]],
-                             device PLaneD* lanes [[buffer(21)]],
-                             device uint* cpu [[buffer(23)]],
-                             constant uint4& caps2 [[buffer(24)]],
-                             uint tid [[thread_position_in_grid]]) {
-    if (tid >= caps2.y || marks[tid] == 0u) return;
-    uint4 b = bodies[tid];
-    uint need = b.y + P_LANE_GROW;
-    if (b.y > P_LANE_MAX) {
-        cpu[b.z] = 1u;
-        return;
-    }
-    uint off = atomic_fetch_add_explicit(&lctl[1], need, memory_order_relaxed);
-    uint li = atomic_fetch_add_explicit(&lctl[0], 1u, memory_order_relaxed);
-    if (off + need > caps2.z || li >= caps2.w) {
-        cpu[b.z] = 1u;
-        atomic_fetch_or_explicit(&lctl[2], 1u, memory_order_relaxed);
-        return;
-    }
-    for (uint i = 0u; i < b.y; i++) {
-        uint2 q = bpairs[b.x + i];
-        lstack[2u * (off + i)] = q.x;
-        lstack[2u * (off + i) + 1u] = q.y;
-    }
-    PLaneD d;
-    d.chunk = b.z;
-    d.stack_off = off;
-    d.n = b.y;
-    d.cap = need;
-    d.occ_off = li * P_LANE_OCC;
-    d.def_off = li * P_LANE_DEFER;
-    d.pad0 = tid;
-    d.pad1 = 0u;
-    lanes[li] = d;
-}
-
-// The lanes' count and threadgroups (args[3..6]).
-kernel void chk_punify_lane_args(device atomic_uint* lctl [[buffer(19)]],
-                                 device uint* args [[buffer(13)]],
-                                 device uint* nl [[buffer(22)]],
-                                 constant uint4& caps2 [[buffer(24)]],
-                                 uint tid [[thread_position_in_grid]]) {
-    if (tid != 0u) return;
-    uint n = min(atomic_load_explicit(&lctl[0], memory_order_relaxed), caps2.w);
-    nl[0] = n;
-    args[3] = (n + 63u) / 64u;
-    args[4] = 1u;
-    args[5] = 1u;
 }

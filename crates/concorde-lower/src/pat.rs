@@ -2,7 +2,6 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
-use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
@@ -36,6 +35,9 @@ impl Fx<'_, '_, '_> {
         {
             return Some(Origin::Local(v, Some(path)));
         }
+        if let Some(o) = self.cap_ent_origin(n) {
+            return Some(o);
+        }
         let mut c = n;
         loop {
             match self.nk(c) {
@@ -52,6 +54,30 @@ impl Fx<'_, '_, '_> {
                 _ => return None,
             }
         }
+    }
+
+    /// A place in a by-value capture of a `FnOnce` closure's body (`cap_ents`) that is not a whole local: the capture
+    /// as a temporary with its flag, so a binding that moves a part of it sets a part flag and the body's end drops
+    /// the rest (`let S0 { c, .. } = w.0;` with `w.0` captured whole dropped `w.0.c` again).
+    fn cap_ent_origin(&mut self, n: u32) -> Option<Origin> {
+        if self.cap_ents.is_empty() {
+            return None;
+        }
+        let (var, projs) = self.chain_of_named(n)?;
+        let v = self.binding_root(var);
+        let path = self.cap_path(v, &projs)?;
+        let (_, cp, flag) = self.cap_ents.iter().find(|(cv, cp, _)| *cv == v && path.starts_with(cp)).cloned()?;
+        let caps = self.clo.as_ref()?.info.caps.clone();
+        for cap in caps {
+            if cap.kind != concorde_check::capture_place::VALUE || self.binding_root(cap.var) != v {
+                continue;
+            }
+            if self.cap_path(cap.var, &cap.projs).as_deref() == Some(&cp[..]) {
+                let t = self.mono(cap.place_ty).ok()?;
+                return Some(Origin::Temp(flag, t, Some(path[cp.len()..].to_vec())));
+            }
+        }
+        None
     }
 
     /// The place of the scrutinee `scr` of a `let`, `match`, `if let` or `while let`, its type, and what owns it: a
@@ -276,7 +302,7 @@ impl Fx<'_, '_, '_> {
         let kids = self.kids(pat);
         match kids.first() {
             Some(&p) if self.nk(p) == k::PAT_PATH => kids[1..].to_vec(),
-            _ => kids,
+            _ => kids.to_vec(),
         }
     }
 
@@ -308,7 +334,6 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn test_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::TEST_PAT);
         let (pl, ty) = self.peel(pat, pl, ty)?;
         // A scrutinee of type `!` (`match return 1 { 2 => .. }`) is never reached.
         if self.cx.tkind(ty) == tk::NEVER {

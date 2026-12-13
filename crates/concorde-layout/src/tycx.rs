@@ -65,4 +65,8 @@ pub trait TyCx {
     fn kind(&mut self, t: Self::Ty) -> Kind<Self::Ty>;
     /// Readable text of a type, for diagnostics.
     fn text(&mut self, t: Self::Ty) -> String;
+    /// The place of `t` in a `LayoutTable` this context shares with others, if it has one there.
+    fn shared_index(&self, _t: Self::Ty) -> Option<usize> {
+        None
+    }
 }

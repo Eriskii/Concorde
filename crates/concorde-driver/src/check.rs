@@ -1,8 +1,6 @@
-//! The type check's runs (on the CPU, or with the GPU's lockstep kernels), the chunk sizes, and the ADT table built
-//! beside them.
+//! The CPU type check, its chunk sizes, and the ADT table built beside it.
 
 use crate::pipeline::ms;
-use crate::score::Score;
 use concorde_check::exec::run_typed_shared;
 use concorde_check::exec::{AfterImport, EnvLater, Shared};
 use concorde_cpu::trace;
@@ -14,17 +12,9 @@ pub(crate) const WAVE_NODES: usize = 4000;
 
 pub(crate) const WAVE_BODIES: usize = 64;
 
-/// Whether the type checker's rounds run on the GPU (`CONCORDE_CHECK_GPU=1`). Off by default until the lockstep
-/// kernels implement the typing rules the CPU checker has (const inference variables, bindings from ambiguous answers,
-/// operator and probe changes; docs/TYPES.md): they decide items with older rules, so their results differ from
-/// `run_typed`, and the CPU path is also faster. The GPU path comes back on when it equals the CPU path again.
-pub(crate) fn check_on_gpu() -> bool {
-    std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
-}
-
 /// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built
-/// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's results (shared,
-/// as the session takes them) and interner, and the ADT table with the time it took.
+/// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's
+/// results (shared, as the session takes them) and interner, and the ADT table with the time it took.
 pub(crate) fn check_cpu<'w>(
     f: &'w concorde_check::facts::Facts,
     inputs: AdtInputs<'w>,
@@ -44,48 +34,6 @@ pub(crate) fn check_cpu<'w>(
         let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later, after);
         (r, adts.join().expect("ADT table thread"))
     })
-}
-
-/// The type check with the item rules of every round on the GPU (`concorde_check::gpu::lockstep`): the results, or
-/// the bodies back if the GPU cannot be set up (the CPU then checks everything).
-pub(crate) fn check_gpu(
-    f: &concorde_check::facts::Facts,
-    w: &concorde_ty::solve_cpu::World,
-    tcx: &mut concorde_ty::solve_cpu::Tcx,
-    bodies: Vec<concorde_check::ast::Body>,
-    threads: usize,
-    sc: &mut Score,
-) -> (Option<concorde_check::exec::TypedRun>, Vec<concorde_check::ast::Body>) {
-    let opts = concorde_check::gpu::lockstep::Opts::from_env();
-    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, opts) {
-        Ok((r, rec, gs)) => {
-            sc.notes.push(format!(
-                "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
-                 setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
-                gs.gpu_ms,
-                gs.cmd_buffers,
-                gs.submits,
-                gs.items,
-                rec.rounds,
-                gs.setup_ms,
-                gs.cpu_ms,
-                gs.wait_ms,
-                gs.cpu_chunks,
-                gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
-            ));
-            if opts.verify {
-                sc.notes.push(format!(
-                    "check on the GPU, verified: {} item records, {} differ from the twin",
-                    rec.verify[0], rec.verify[1]
-                ));
-            }
-            (Some(r), vec![])
-        }
-        Err((b, e)) => {
-            sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
-            (None, b)
-        }
-    }
 }
 
 /// What the ADT table is built from, sent to the thread that builds it (and with the type check to the thread that runs

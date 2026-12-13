@@ -100,14 +100,15 @@ fn closure(prog: &Program, s: &mut MatchScratch, base: u32, pc: u32, link: u32, 
     MS_OK
 }
 
-fn token_matches(prog: &Program, i: &Ins, t: &Toks, src: &Source, pos: usize, g: usize) -> bool {
+/// `def` holds the macro's definition (a literal of the matcher is compared with its token there); `t` the arguments.
+fn token_matches(prog: &Program, i: &Ins, t: &Toks, def: &Toks, src: &Source, pos: usize, g: usize) -> bool {
     let k = t.kind[pos];
     match op(i) {
         M_TOKI => k == kind::IDENT && t.aux[pos] == i[1] && ((t.flags[pos] & F_RAW != 0) as u32 == i[2]),
         M_TOKLT => k == kind::LIFETIME && t.aux[pos] == i[1],
         M_TOKL => {
             let d = i[1] as usize;
-            k == t.kind[d] && src.text(t.lo[pos], t.hi[pos]) == src.text(t.lo[d], t.hi[d])
+            k == def.kind[d] && src.text(t.lo[pos], t.hi[pos]) == src.text(def.lo[d], def.hi[d])
         }
         M_TOKP => {
             k == kind::PUNCT
@@ -130,6 +131,22 @@ pub fn match_arm(
     prog: &Program,
     arm: u32,
     t: &Toks,
+    src: &Source,
+    lo: usize,
+    hi: usize,
+    s: &mut MatchScratch,
+) -> MatchOut {
+    match_arm_in(prog, arm, t, t, src, lo, hi, s)
+}
+
+/// `match_arm` with the arguments in `t` and the macro's definition in `def` (a nested call's arguments in a scratch
+/// buffer: `driver/dfs.rs`).
+#[allow(clippy::too_many_arguments)]
+pub fn match_arm_in(
+    prog: &Program,
+    arm: u32,
+    t: &Toks,
+    def: &Toks,
     src: &Source,
     lo: usize,
     hi: usize,
@@ -180,7 +197,7 @@ pub fn match_arm(
                     }
                 }
                 M_TOKI | M_TOKL | M_TOKLT | M_TOKP | M_OPEN | M_CLOSE => {
-                    if !at_end && token_matches(prog, &i, t, src, pos, g) {
+                    if !at_end && token_matches(prog, &i, t, def, src, pos, g) {
                         let st = closure(prog, s, base, pc + 1, link, false);
                         if st != MS_OK {
                             return fail(st);

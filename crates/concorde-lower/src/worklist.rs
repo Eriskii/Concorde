@@ -26,7 +26,7 @@ mod names;
 
 pub(crate) use drain::Drain;
 use entry::{imported_main, rustc_main, user_fn};
-use names::{funcs_listing, symbols};
+use names::symbols;
 
 pub struct Opts {
     /// Defs to lower besides what `main` reaches: non-generic fns, assoc fns, consts and statics, in order.
@@ -43,13 +43,6 @@ pub struct Opts {
     pub import_check: Option<ImportCheck>,
     /// Keep what a later lowering of the same world starts from (`Stats::prior`, `prior.rs`).
     pub keep: bool,
-}
-
-/// Debugging aid (`CONCORDE_LOWER_TRACE=1`): each shard's counts and time, the slowest function, the merge and replay
-/// times; with `CONCORDE_FLAT`, the flat path's times, maxima, batches and where its walks stopped.
-pub(crate) fn trace_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_LOWER_TRACE").is_some())
 }
 
 /// Which of the named imports the system lacks (`Opts::import_check`).
@@ -83,7 +76,8 @@ pub struct Stub {
     pub fid: u32,
 }
 
-/// What a function is, enough to name it (`What::name`): its instance kind and def, and a closure's owner. Functions are
+/// What a function is, enough to name it (`What::name`): its instance kind and def (for drop glue, 32 bits of its type's
+/// structural hash, `canon::type_hash`), and a closure's owner. Functions are
 /// named only when a diagnostic needs it: naming all of them (60k for std hello, each path built and copied) cost
 /// about 2 ms on the shards and the driver.
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +95,7 @@ impl What {
         let path = |d: u32| paths.get(d as usize).cloned().unwrap_or_else(|| format!("def{d}"));
         match self.kind {
             u8::MAX => String::new(),
-            kind::DROP => format!("drop glue #{}", self.def),
+            kind::DROP => format!("drop glue #{:08x}", self.def),
             kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM
                 if self.owner != u32::MAX =>
             {
@@ -145,8 +139,6 @@ pub struct Stats {
     pub claims: [usize; 3],
     /// Sharded lowering: each shard's time lowering (not waiting for work).
     pub shard_ms: Vec<f64>,
-    /// Functions and ops the flat path lowered (`flat`; kept and left-out copies both), and its mode.
-    pub flat: (usize, usize, &'static str),
     /// Thread-local statics whose initializer could not be evaluated (each thread starts with zeros): why.
     pub tls_zeroed: Vec<String>,
     /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`), in order, once each.
@@ -167,8 +159,6 @@ pub struct Span {
     pub class: u8,
     pub stubbed: bool,
     pub log: (u32, u32),
-    /// Lowered by the flat path (`flat`): `ops` and `blocks` are in the shard's flat output.
-    pub flat: bool,
 }
 
 pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
@@ -340,14 +330,6 @@ pub fn lower_all<'a>(
     st.user = user;
     drop(span);
     symbols(&mut cx, &mut m, namer, entry, taken.map(|t| t.names));
-    let paths = &cx.f.paths;
-    // Development aid: every function of the module in id order (name, ops, hashes of its ops' shape and of the ops
-    // themselves, whether `main` reaches it), the statics initialized before `main` and the images, to find what
-    // differs between two builds that should give the same bytes, or between serial and sharded lowering (`refs.rs`).
-    // (A lowering kept for a later one, the macro host's, writes `<path>.host`.)
-    if let Ok(path) = std::env::var("CONCORDE_LOWER_FUNCS").map(|p| if opts.keep { format!("{p}.host") } else { p }) {
-        let _ = std::fs::write(path, funcs_listing(&m, &st, paths, &inits));
-    }
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.
     if let Some(k) = kept.filter(|_| opts.keep) {
@@ -364,9 +346,6 @@ pub fn lower_all<'a>(
         };
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings)));
     }
-    // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
-    // of ms (39 ms measured for a std hello world) for nothing.
-    std::mem::forget(cx);
     Ok((m, st))
 }
 
@@ -380,14 +359,7 @@ fn lower_serial(
     st: &mut Stats,
     t0: Instant,
 ) -> R<Vec<(FuncId, u32, u32)>> {
-    let mut dr = Drain {
-        slow: Default::default(),
-        qi: 0,
-        statics_done: 0,
-        phase_a: true,
-        stencils: StencilCheck::new(),
-        flat: None,
-    };
+    let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
     dr.run(cx, m, opts, st)?;
     let t_a = t0.elapsed().as_secs_f64() * 1e3;
     st.reach_funcs = cx.queue.len();
@@ -438,7 +410,12 @@ pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
         }
         _ => u32::MAX,
     };
-    What { kind: key.kind, def: key.def, owner }
+    // Drop glue is named by a hash of its type's structure: the type's id is the shard's own, which varies run to run.
+    let def = match key.kind {
+        kind::DROP => crate::canon::type_hash(&cx.lc.tcx.solver.tcx, key.def) as u32,
+        _ => key.def,
+    };
+    What { kind: key.kind, def, owner }
 }
 
 pub(crate) fn describe(cx: &Cx, key: &Key) -> String {

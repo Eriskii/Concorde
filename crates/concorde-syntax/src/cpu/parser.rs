@@ -107,7 +107,6 @@ impl<'p> CpuParser<'p> {
     pub fn parse(&self, pool: &Pool, toks: &Tokens, opts: &CpuOptions) -> Result<CpuSyntax, String> {
         let t_call = Instant::now();
         toks.validate()?;
-        super::capture::call(toks, &opts.file_entry, pool.threads());
         let trees = CpuTrees::alloc(toks.n(), toks.n_files())?;
         let mut tally = Tally::default();
         // The header pass's job goes on to make the arena.
@@ -124,8 +123,6 @@ impl<'p> CpuParser<'p> {
     pub fn parse_deep(&self, pool: &Pool, toks: &Tokens, opts: &CpuOptions) -> Result<(CpuSyntax, usize), String> {
         let t_call = Instant::now();
         toks.validate()?;
-        super::capture::call(toks, &opts.file_entry, pool.threads());
-        super::capture::deep();
         let trees = CpuTrees::alloc(toks.n(), toks.n_files())?;
         let mut tally = Tally::default();
         // The header pass's job goes on to make the arena when it found no body to parse.
@@ -184,7 +181,6 @@ impl<'p> CpuParser<'p> {
         opts: &CpuOptions,
     ) -> Result<(CpuSyntax, usize), String> {
         let t_call = Instant::now();
-        super::capture::deep();
         Self::check_prior(toks, &prior)?;
         if prior.leaves.is_empty() {
             let mut prior = prior;

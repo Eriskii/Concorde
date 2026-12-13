@@ -4,9 +4,9 @@
 use crate::header_adt::{AdtInfo, Field};
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::Tcx;
-use std::collections::HashMap;
+use concorde_ty::solve_cpu::tcx::FxMap;
 
-pub fn apply(adts: &mut HashMap<u32, AdtInfo>, tcx: &mut Tcx) {
+pub fn apply(adts: &mut FxMap<u32, AdtInfo>, tcx: &mut Tcx) {
     let param0 = tcx.mk(tk::PARAM, 0, 0);
     let base = tcx.mk(tk::PTR_CONST, param0, 0);
     for a in adts.values_mut().filter(|a| a.path == "core::ptr::non_null::NonNull") {

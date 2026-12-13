@@ -1,7 +1,6 @@
-//! Boot: the constructor, context adoption, wrapping page-aligned memory, and the clock pump.
+//! Boot: the constructor, context adoption, and wrapping page-aligned memory.
 //!
-//! This test binary invokes `boot_at_start!`, so boot starts before `main`, as in the driver. The tests share the
-//! process-wide pump (and a committed batch stops it), so they run one at a time.
+//! This test binary invokes `boot_at_start!`, so boot starts before `main`, as in the driver.
 
 mod common;
 
@@ -10,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use concorde_cpu::PageBuf;
-use concorde_gpu::boot::{self, PumpConfig};
+use concorde_gpu::boot;
 use concorde_gpu::{GpuBuffer, MetalContext, ops};
 use objc2_metal::{MTLDevice, MTLResourceOptions};
 
@@ -121,51 +120,6 @@ fn from_metal_buffer_rejects_a_buffer_that_is_too_small() {
     let ctx = common::ctx();
     let raw = ctx.metal_device().newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared).unwrap();
     let _ = GpuBuffer::<u32>::from_metal_buffer(raw, 1000);
-}
-
-#[test]
-fn the_pump_runs_until_stopped_and_never_commits_after() {
-    let _g = serial();
-    boot::pump_start();
-    wait_for("the first pump command buffer", || boot::pump_stats().command_buffers >= 3);
-    let stats = boot::pump_stop();
-    assert!(stats.command_buffers >= 3 && stats.first_commit_ms > 0.0 && stats.ran_ms >= stats.first_commit_ms);
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(boot::pump_stats().command_buffers, stats.command_buffers, "committed after pump_stop returned");
-    assert_eq!(boot::pump_stop().command_buffers, stats.command_buffers, "stopping twice is harmless");
-}
-
-#[test]
-fn real_work_stops_the_pump_and_the_pump_can_restart() {
-    let _g = serial();
-    let ctx = common::ctx();
-    let out = ctx.alloc_buffer::<u32>(1000).unwrap();
-    for round in 0..3 {
-        boot::pump_start();
-        wait_for("pump commits", || boot::pump_stats().command_buffers >= 2);
-        // Committing a batch is the hand-over: the pump stops by itself.
-        common::run(&ctx, |b| ops::encode_fill_u32(&ctx, b, &out, out.len(), round));
-        let n = boot::pump_stats().command_buffers;
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(boot::pump_stats().command_buffers, n, "round {round}: the pump kept committing");
-        assert!(out.as_slice().iter().all(|&v| v == round));
-    }
-}
-
-#[test]
-fn the_pump_ends_itself_after_max_ms() {
-    let _g = serial();
-    boot::pump_start_with(PumpConfig { max_ms: 30, ..PumpConfig::default() });
-    wait_for("the pump to start", || boot::pump_stats().command_buffers > 0);
-    std::thread::sleep(Duration::from_millis(100));
-    let a = boot::pump_stats().command_buffers;
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(boot::pump_stats().command_buffers, a);
-    assert!(boot::pump_stats().ran_ms < 200.0);
-    // A new run after the deadline works.
-    boot::pump_start();
-    wait_for("the second run", || boot::pump_stats().command_buffers > 0);
-    boot::pump_stop();
 }
 
 #[test]

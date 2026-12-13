@@ -5,7 +5,7 @@
 //! waited for with a deadline, so a macro that never ends fails the build instead of hanging it. The host never
 //! touches the GPU: it is a plain program.
 
-use concorde_expand::procmacro::{PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
+use concorde_expand::procmacro::{PmDecl, PmHost, PmJob, PmOut, PmServices, PmSpan, PmTok, tag};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
@@ -23,8 +23,11 @@ impl W {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn str(&mut self, s: &str) {
-        self.0.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        self.0.extend_from_slice(s.as_bytes());
+        self.bytes(s.as_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        self.0.extend_from_slice(b);
     }
     fn opt_str(&mut self, s: Option<&str>) {
         match s {
@@ -145,9 +148,8 @@ pub struct Host {
 }
 
 impl Host {
-    /// Starts the host at `exe` and reads its macros; `env` is what `proc_macro::tracked::env_var` sees first
-    /// (`--env-set`).
-    pub fn start(exe: &std::path::Path, env: &[(String, String)]) -> Result<Host, String> {
+    /// Starts the host process at `exe`; it lists its macros once it is up (`handshake`).
+    pub fn spawn(exe: &std::path::Path) -> Result<Host, String> {
         let mut fds = [0i32; 2];
         // SAFETY: `pipe` fills two descriptors.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -169,7 +171,13 @@ impl Host {
         // SAFETY: the read end of the pipe, owned here from now on.
         let out = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let secs = std::env::var("CONCORDE_PROC_MACRO_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
-        let mut h = Host { child, stdin, out, timeout: Duration::from_secs(secs), decls: vec![] };
+        Ok(Host { child, stdin, out, timeout: Duration::from_secs(secs), decls: vec![] })
+    }
+
+    /// Reads the macros the started host lists, and sends it `env` (what `proc_macro::tracked::env_var` sees first:
+    /// `--env-set`).
+    pub fn handshake(&mut self, env: &[(String, String)]) -> Result<(), String> {
+        let h = self;
         let m = h.recv(Instant::now() + h.timeout, "starting")?;
         let mut r = R(&m, 0);
         if r.u8()? != b'D' {
@@ -190,11 +198,74 @@ impl Host {
             w.str(k);
             w.str(v);
         }
-        h.send(&w.0)?;
-        Ok(h)
+        h.send(&w.0)
     }
 
-    fn send(&mut self, b: &[u8]) -> Result<(), String> {
+    /// The descriptor the host's answers come on (`poll`).
+    pub(super) fn fd(&self) -> i32 {
+        self.out.as_raw_fd()
+    }
+
+    pub(super) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The name of macro `index`, for messages.
+    pub(super) fn name(&self, index: u32) -> String {
+        self.decls.get(index as usize).map_or(String::new(), |d| format!("`{}`", d.1.name))
+    }
+
+    /// Sends an invocation: macro `index`, the expansion's spans, an attribute's arguments, the input.
+    pub(super) fn send_job(
+        &mut self,
+        index: u32,
+        g: [PmSpan; 3],
+        attr: Option<&[PmTok]>,
+        input: &[PmTok],
+    ) -> Result<(), String> {
+        let mut w = W(vec![b'E']);
+        w.u32(index);
+        for s in g {
+            w.span(s);
+        }
+        w.u8(attr.is_some() as u8);
+        if let Some(a) = attr {
+            w.stream(a);
+        }
+        w.stream(input);
+        self.send(&w.0)
+    }
+
+    /// An answer the host sent (`recv`, its tag read): `Ok` an output (`O`), `Err` a request of the compiler (`C`),
+    /// its tag in `r`.
+    pub(super) fn reply(m: &[u8]) -> Result<Result<PmOut, ()>, String> {
+        let mut r = R(m, 0);
+        match r.u8()? {
+            b'C' => Ok(Err(())),
+            b'O' => {
+                let tokens = if r.u8()? == 0 { Ok(r.stream()?) } else { Err(r.opt_str()?) };
+                let n = r.u32()?;
+                let mut diags = vec![];
+                for _ in 0..n {
+                    let level = r.u8()?;
+                    let msg = r.str()?;
+                    let k = r.u32()?;
+                    let spans = (0..k).map(|_| r.span()).collect::<Result<Vec<_>, _>>()?;
+                    diags.push((level, msg, spans));
+                }
+                Ok(Ok(PmOut { tokens, diags }))
+            }
+            t => Err(format!("proc-macro host: unexpected message {t}")),
+        }
+    }
+
+    /// Answers the request `m` (`C`, its first byte) and sends the answer.
+    pub(super) fn answer(&mut self, m: &[u8], cx: &mut dyn PmServices) -> Result<(), String> {
+        let reply = self.serve(&mut R(m, 1), cx)?;
+        self.send(&reply)
+    }
+
+    pub(super) fn send(&mut self, b: &[u8]) -> Result<(), String> {
         let mut m = (b.len() as u32).to_le_bytes().to_vec();
         m.extend_from_slice(b);
         self.stdin.write_all(&m).map_err(|_| self.died())
@@ -205,7 +276,7 @@ impl Host {
         format!("the proc-macro host stopped ({st})")
     }
 
-    fn recv(&mut self, deadline: Instant, what: &str) -> Result<Vec<u8>, String> {
+    pub(super) fn recv(&mut self, deadline: Instant, what: &str) -> Result<Vec<u8>, String> {
         let mut n = [0u8; 4];
         self.read_exact(&mut n, deadline, what)?;
         let mut b = vec![0u8; u32::from_le_bytes(n) as usize];
@@ -325,7 +396,7 @@ impl PmHost for Host {
         input: &[PmTok],
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String> {
-        let name = self.decls.get(index as usize).map_or(String::new(), |d| format!("`{}`", d.1.name));
+        let name = self.name(index);
         // A dev aid: each invocation, its input, and (below) its time and the requests it made of the compiler.
         let log = std::env::var_os("CONCORDE_PM_LOG").is_some();
         if log {
@@ -333,52 +404,38 @@ impl PmHost for Host {
             eprintln!("[pm] {name} attr {:?} input {}", attr.map(|a| a.len()), text.join(" "));
         }
         let t0 = Instant::now();
-        let mut asks = 0;
-        let mut w = W(vec![b'E']);
-        w.u32(index);
-        for s in g {
-            w.span(s);
-        }
-        w.u8(attr.is_some() as u8);
-        if let Some(a) = attr {
-            w.stream(a);
-        }
-        w.stream(input);
-        self.send(&w.0)?;
+        self.send_job(index, g, attr, input)?;
         let deadline = Instant::now() + self.timeout;
+        let mut asks = 0;
         loop {
             let m = self.recv(deadline, &name)?;
-            let mut r = R(&m, 0);
-            match r.u8()? {
-                b'C' => {
+            match Host::reply(&m)? {
+                Err(()) => {
                     asks += 1;
-                    let reply = self.serve(&mut r, cx)?;
-                    self.send(&reply)?;
+                    self.answer(&m, cx)?;
                 }
-                b'O' => {
-                    let tokens = if r.u8()? == 0 { Ok(r.stream()?) } else { Err(r.opt_str()?) };
-                    let n = r.u32()?;
-                    let mut diags = vec![];
-                    for _ in 0..n {
-                        let level = r.u8()?;
-                        let msg = r.str()?;
-                        let k = r.u32()?;
-                        let spans = (0..k).map(|_| r.span()).collect::<Result<Vec<_>, _>>()?;
-                        diags.push((level, msg, spans));
-                    }
+                Ok(out) => {
                     if log {
-                        let n = tokens.as_ref().map_or(0, |t| t.len());
+                        let n = out.tokens.as_ref().map_or(0, |t| t.len());
                         eprintln!(
                             "[pm] {name}: {:.3} ms, {asks} requests to the compiler, {} tokens in, {n} out",
                             t0.elapsed().as_secs_f64() * 1e3,
                             input.len()
                         );
                     }
-                    return Ok(PmOut { tokens, diags });
+                    return Ok(out);
                 }
-                t => return Err(format!("proc-macro host: unexpected message {t}")),
             }
         }
+    }
+
+    fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
+        jobs.iter()
+            .map(|j| {
+                cx.set_node(j.node);
+                self.expand(j.index, j.globals, j.attr.as_deref(), &j.input, cx)
+            })
+            .collect()
     }
 }
 

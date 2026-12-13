@@ -401,7 +401,7 @@ pub struct FuelOpts {
 
 impl FuelOpts {
     pub fn from_env() -> FuelOpts {
-        FuelOpts { stats: std::env::var_os("CONCORDE_TY_FUEL_STATS").is_some_and(|v| v != "0"), ..Default::default() }
+        FuelOpts::default()
     }
 
     /// The budget of `class` under these options.

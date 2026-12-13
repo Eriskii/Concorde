@@ -23,10 +23,8 @@ pub(super) struct Out {
     base_roots: Vec<(u32, u32)>,
     ms: f64,
     counts: [usize; 3],
-    /// What of the shard's context is dead once it finished and big enough to free (`Grave`).
-    grave: Grave,
-    /// `CONCORDE_FLAT=check`: what the comparison found.
-    flat_check: Option<crate::flat::CheckStats>,
+    /// The shard's const evaluator scratch, reused for the entry wrapper or freed on a background thread.
+    ceval: crate::ceval::Scratch,
 }
 
 /// What the merge reads of a finished shard (`Out`) beside its module.
@@ -40,19 +38,16 @@ struct Finished {
     counts: [usize; 3],
 }
 
-/// The large owned parts of a finished shard's context, freed on a thread of their own: its const evaluator's scratch
-/// (8 MiB interpreter stacks, scratch modules) after the merge, its interner copy once its functions are named
-/// (`Namer`). The rest of the context is left to the process's end. Freeing these before the exit takes them out of the
-/// kernel's teardown (docs/SPEED.md, "Exit"). Held only to be freed.
-#[allow(dead_code)]
-struct Grave {
-    ceval: crate::ceval::Scratch,
-}
+/// The shards' const-eval scratch, modules, reference logs and counts once merged, the claims and the base's copy,
+/// sent to the thread that frees them.
+struct Dead(Vec<crate::ceval::Scratch>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, ModuleBuf);
 
-/// The shards' graves, modules, reference logs and counts once merged, the claims and the base's copy, sent to the
-/// thread that frees them.
-#[allow(dead_code)]
-struct Dead(Vec<Grave>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, ModuleBuf);
+impl Dead {
+    fn dispose(self) {
+        let Self(a, b, c, d, e, f, g) = self;
+        drop((a, b, c, d, e, f, g));
+    }
+}
 
 // SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more: the merge
 // copied what it needed from the modules, and the graves were taken out of contexts that are never used again.
@@ -64,10 +59,8 @@ unsafe impl Send for Out {}
 impl Shard<'_> {
     /// The shard's module and what the merge and the replay need: the functions it lowered in the order of their ops,
     /// those it only declared, each with what it is, and its data items.
-    pub(super) fn finish(mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<Out> {
+    pub(super) fn finish(mut self) -> R<Out> {
         let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
-        self.place_flat(placed, bound)?;
-        let flat_check = self.dr.flat.as_ref().map(|f| f.check.clone());
         let (base, mut st) = (self.base, std::mem::take(&mut self.st));
         let (cx, m) = (&self.cx, &self.m);
         let inits: Vec<(u32, u32)> = cx
@@ -101,7 +94,6 @@ impl Shard<'_> {
                 decl.push((f.0, id));
             }
         }
-        let m = &self.m;
         let funcs: Vec<FnRec> = st
             .spans
             .iter()
@@ -109,59 +101,22 @@ impl Shard<'_> {
                 fid: sp.fid,
                 ops: sp.ops,
                 blocks: sp.blocks,
-                flat: sp.flat,
                 ident: if (sp.fid as usize) < base.funcs { Ident::Base } else { ident[sp.fid as usize - base.funcs] },
             })
             .collect();
-        if crate::worklist::trace_on() {
-            eprintln!(
-                "[shard {}] lowered {} functions ({} ops, {} stubs, {} panics, {} without a canonical form) in {:.1} ms; \
-                 claimed {}, took {} claims from other shards and {} runs of roots",
-                self.index,
-                st.spans.len(),
-                m.n_ops - base.ops,
-                st.stubs.len(),
-                st.stubs.iter().filter(|s| s.reason.starts_with("lowerer panicked")).count(),
-                funcs.iter().filter(|f| f.ident == Ident::Local).count(),
-                self.ms,
-                self.counts[0],
-                self.counts[1],
-                self.counts[2],
-            );
-        }
         let refs = self.cx.refs.take().map(|r| *r).unwrap_or_default();
         st.stages.clear();
         let (ms, counts, base_roots) = (self.ms, self.counts, std::mem::take(&mut self.base_roots));
         let Shard { mut cx, m, .. } = self;
         let items = std::mem::take(&mut cx.items);
-        let grave = Grave { ceval: std::mem::take(&mut cx.ceval) };
+        let ceval = std::mem::take(&mut cx.ceval);
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
         let mangle = std::mem::take(&mut cx.mangle);
-        // The process ends soon: freeing the rest of the shard's caches would only cost time.
-        std::mem::forget(cx);
+        drop(cx);
         let prep = crate::merge_data::prepare(&m, &base, &items)?;
         let app = Appendix { m, funcs, decl, items, prep };
-        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, grave, flat_check })
-    }
-
-    /// Points the records of the shard's flat functions at where the emitter put them (`placed`, in the order the shard
-    /// walked them).
-    fn place_flat(&mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<()> {
-        let mut it = placed.into_iter();
-        for sp in self.st.spans.iter_mut().filter(|sp| sp.flat) {
-            let (fid, ops, blocks) = it.next().ok_or("flat lowering: a function the shard walked was not emitted")?;
-            if fid != sp.fid {
-                return Err("flat lowering: the emitter's functions and the shard's records disagree".into());
-            }
-            (sp.ops, sp.blocks) = (ops, blocks);
-            self.m.func_first_op.as_mut_slice()[fid as usize] = ops.0;
-        }
-        if it.next().is_some() {
-            return Err("flat lowering: the emitter emitted functions the shard did not walk".into());
-        }
-        self.m.bound_words += bound;
-        Ok(())
+        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, ceval })
     }
 }
 
@@ -174,21 +129,15 @@ pub(super) fn merged(
     base: Base,
     opts: &Opts,
     st: &mut Stats,
-    mut outs: Vec<Out>,
+    outs: Vec<Out>,
     pool: Pool,
     mut claim_order: ClaimOrder,
     bm: ModuleBuf,
-    flat_done: Option<FlatDone>,
     start: &[u32],
     keep_start: Option<(Prefix, Vec<(Key, u32)>)>,
     t0: Instant,
     t_work: f64,
 ) -> R<Lowered> {
-    let flat_mode = crate::flat::Mode::from_env();
-    let flat_checks: Vec<_> = outs.iter_mut().filter_map(|o| o.flat_check.take()).collect();
-    if !flat_checks.is_empty() {
-        crate::flat::report_check(&flat_checks);
-    }
     // The order of the functions the shards lowered: the roots in order (but the base's), the claims by canonical form.
     let span = trace::span("lower: merge order");
     let mut root_pos = vec![0u32; opts.roots.len()];
@@ -206,11 +155,11 @@ pub(super) fn merged(
     }
     let mut apps = vec![];
     let mut rest = vec![];
-    let mut graves = vec![];
+    let mut cevals = vec![];
     let mut named = vec![];
     for o in outs {
         apps.push(o.app);
-        graves.push(o.grave);
+        cevals.push(o.ceval);
         named.push((o.tcx, o.mangle, o.keys));
         rest.push(Finished {
             st: o.st,
@@ -224,12 +173,14 @@ pub(super) fn merged(
     }
     // The claims in order on one thread, the rodata strings merged on this one.
     claim_order.pull(&pool);
+    if claim_order.forms.len() != pool.claims.len() {
+        return Err("lowering: a claim's canonical form was not set".into());
+    }
     let claim_pos = claim_order.positions();
     let ro = merge::rodata(m, &apps)?;
     drop(span);
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
-    let flat_out = flat_done.as_ref().map(|d| &d.0);
     // What `main` reaches, replayed from the shards' logs beside the merge's copy and data layout (it needs only where
     // each shard's functions went).
     let rest_ref = &rest;
@@ -274,7 +225,7 @@ pub(super) fn merged(
         (reached, statics, init_of, lowered, namer)
     };
     let (merged, (reached, statics, init_of, lowered, namer)) =
-        merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check, replay)?;
+        merge::merge(m, base, &apps, &order, ro, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
     let mut ext_calls = merged.ext_calls;
     if let Some(p) = prior {
@@ -311,7 +262,7 @@ pub(super) fn merged(
     }
     st.reach_funcs = reached.iter().filter(|&&r| r).count();
     st.reach_statics = statics.len();
-    let mut all_statics: std::collections::HashSet<u32> = cx.static_list.iter().map(|s| s.0).collect();
+    let mut all_statics: concorde_cpu::FxSet<u32> = cx.static_list.iter().map(|s| s.0).collect();
     all_statics.extend(merged_statics.keys().copied());
     // (A prior lowering's, but its thread-locals.)
     all_statics.extend(prior.iter().flat_map(|p| &p.statics).filter(|x| x.1 & crate::item::TLV == 0).map(|x| *x.0));
@@ -323,19 +274,6 @@ pub(super) fn merged(
     for r in &rest {
         for k in 0..3 {
             st.claims[k] += r.counts[k];
-        }
-    }
-    let flat_fns = rest.iter().map(|r| r.st.spans.iter().filter(|sp| sp.flat).count()).sum();
-    st.flat = (flat_fns, flat_done.as_ref().map_or(0, |d| d.0.ops.len()), flat_mode.name());
-    if let Some((_, batches, gpu_ms, ms, mism)) = &flat_done {
-        if crate::worklist::trace_on() {
-            eprintln!("flat emission: {batches} batches, {ms:.1} ms on its thread, GPU {gpu_ms:.2} ms");
-        }
-        if flat_mode == crate::flat::Mode::GpuCheck {
-            eprintln!("flat gpucheck: {} functions differ between the GPU and the twin", mism.len());
-            for x in mism.iter().take(20) {
-                eprintln!("  {x}");
-            }
         }
     }
     let mut stubs = vec![];
@@ -368,27 +306,19 @@ pub(super) fn merged(
         ("  of which: merge", t_merge - t_work),
         ("  of which: what main reaches (replayed)", t_reach - t_merge),
     ];
-    if crate::worklist::trace_on() {
-        eprintln!(
-            "[shards] {} shards: work done {t_work:.1} ms, merged {t_merge:.1} ms, replayed {t_reach:.1} ms; {} claims, \
-             {} taken from other shards, {} runs of roots",
-            st.shard_ms.len(),
-            st.claims[0],
-            st.claims[1],
-            st.claims[2]
-        );
-    }
-    // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own.
     // The entry wrapper is built next on this context, whose const evaluator has not run yet: it takes a shard's
     // scratch (modules and stacks already faulted in) instead of making its own (about 0.5 ms of page faults).
-
-    if let Some(g) = graves.iter_mut().find(|g| !g.ceval.is_empty()) {
-        cx.ceval = g.ceval.reuse();
+    if let Some(c) = cevals.iter_mut().find(|c| !c.is_empty()) {
+        cx.ceval = c.reuse();
     }
     // What a later lowering of the same world takes (`Opts::keep`): the claims' forms, the logs, the statics.
     let kept = match keep_start {
         Some((prefix, start_keys)) => {
-            let claims = std::mem::take(&mut *pool.claims.lock().unwrap_or_else(|e| e.into_inner()));
+            let forms: Vec<Vec<u32>> = claim_order.forms.iter().map(|f| f.to_vec()).collect();
+            let mut by_hash: FxMap<u64, Vec<u32>> = FxMap::default();
+            for (g, f) in forms.iter().enumerate() {
+                by_hash.entry(form_hash(f)).or_default().push(g as u32);
+            }
             let claim_fid: Vec<u32> =
                 (0..claim_pos.len() as u32).map(|g| (base.funcs as u32 + n_roots) + claim_pos[g as usize]).collect();
             let logs = std::mem::take(&mut logs).into_iter().zip(shifts.iter().cloned()).collect();
@@ -398,7 +328,7 @@ pub(super) fn merged(
             Some(crate::prior::Kept {
                 prefix,
                 start_keys,
-                claims: (claims.forms, claims.by_hash, claim_fid),
+                claims: (forms, by_hash, claim_fid),
                 roots,
                 statics,
                 init_of,
@@ -410,14 +340,14 @@ pub(super) fn merged(
         }
         None => None,
     };
-    let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
+    let dead = Dead(cevals, apps, logs, spans, pool, claim_order, bm);
     std::thread::spawn(move || {
         // At the pool workers' class (`Utility`): at `Background` it often had not run when the process ended (code
         // generation takes about 6 ms), and what it had not freed went to the kernel's teardown at exit (docs/SPEED.md,
         // "Exit").
         concorde_cpu::Qos::Utility.set_current();
-        let _s = trace::span("lower: free the shards' graves and modules");
-        drop(dead)
+        let _s = trace::span("lower: free the shards' scratch and modules");
+        dead.dispose();
     });
     Ok(Lowered { names, inits, namer, kept })
 }
@@ -430,6 +360,8 @@ pub(crate) struct Namer {
     /// The thread naming what `main` reaches, and what it reaches (by merged id).
     early: Option<std::thread::JoinHandle<Vec<(NamerShard, Symbols)>>>,
     reached: Arc<OnceLock<Vec<bool>>>,
+    /// The shards, until that thread takes them: when it could not be started, `name` names everything from here.
+    shards: Arc<Mutex<Option<Vec<NamerShard>>>>,
 }
 
 /// A shard's interner, its naming cache, the instances it lowered (merged id, key).
@@ -496,7 +428,8 @@ impl<'a> SymShared<'a> {
     }
 }
 
-/// `n` jobs on as many threads (at most 16), each taking the next job: the results in job order.
+/// `n` jobs on as many threads (at most 16), each taking the next job: the results in job order. (A thread that cannot
+/// be started leaves its share to the others: this thread works too.)
 fn on_threads<T: Send>(jobs: Vec<T>, run: impl Fn(&mut T) + Sync) -> Vec<T> {
     let jobs: Vec<Mutex<T>> = jobs.into_iter().map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
@@ -507,7 +440,7 @@ fn on_threads<T: Send>(jobs: Vec<T>, run: impl Fn(&mut T) + Sync) -> Vec<T> {
             }
         };
         for _ in 1..jobs.len().min(16) {
-            s.spawn(work);
+            let _ = std::thread::Builder::new().spawn_scoped(s, work);
         }
         work();
     });
@@ -529,10 +462,13 @@ impl Namer {
         // within `lower_all`, whose caller owns them), and they are joined before the namer is gone (`name`, `Drop`).
         let shared: SymShared<'static> = unsafe { std::mem::transmute::<SymShared<'_>, SymShared<'static>>(shared) };
         let want = reached.clone();
+        let slot = Arc::new(Mutex::new(Some(shards)));
+        let take = slot.clone();
         // At the utility class: the merge's data layout and copies, beside, are what the build waits for.
         let early = std::thread::Builder::new()
             .name("concorde-names".into())
             .spawn(move || {
+                let shards = take.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
                 let jobs: Vec<(NamerShard, Symbols)> = shards.into_iter().map(|x| (x, vec![])).collect();
                 on_threads(jobs, |(sh, out)| {
                     concorde_cpu::Qos::Utility.set_current();
@@ -542,7 +478,7 @@ impl Namer {
                 })
             })
             .ok();
-        Namer { early, reached }
+        Namer { early, reached, shards: slot }
     }
 
     /// What `main` reaches, by merged id (`start`'s threads wait for it); none if it is never given (the replay
@@ -556,10 +492,15 @@ impl Namer {
     /// interners on a thread of their own.
     pub(crate) fn name(mut self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
         let _span = trace::span("lower: symbols of what the executable keeps");
+        // (Without the early thread nothing is named yet: every kept function is named below.)
+        let none_early = self.early.is_none();
         let early = match self.early.take().map(|h| h.join()) {
             Some(Ok(done)) => done,
             Some(Err(p)) => std::panic::resume_unwind(p),
-            None => vec![],
+            None => {
+                let shards = self.shards.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+                shards.into_iter().map(|x| (x, vec![])).collect()
+            }
         };
         let mut shards = Vec::with_capacity(early.len());
         for (sh, out) in early {
@@ -574,7 +515,8 @@ impl Namer {
         }
         // What the executable keeps that `main` does not reach (some 200 functions: vtables' methods, say).
         let reached = self.reached.get().map_or(&[][..], |r| &r[..]);
-        let want = |f: u32| kept.get(f as usize) == Some(&true) && reached.get(f as usize) != Some(&true);
+        let want =
+            |f: u32| kept.get(f as usize) == Some(&true) && (none_early || reached.get(f as usize) != Some(&true));
         let shared = SymShared::of(cx);
         let left: usize = shards.iter().map(|s| s.2.iter().filter(|(f, _)| want(*f)).count()).sum();
         let jobs: Vec<(NamerShard, Symbols)> = shards.into_iter().map(|x| (x, vec![])).collect();
@@ -619,7 +561,7 @@ impl Drop for Namer {
 /// once the work is done.
 #[derive(Default)]
 pub(super) struct ClaimOrder {
-    forms: Vec<Vec<u32>>,
+    forms: Vec<Arc<[u32]>>,
     key: Vec<u64>,
     sorted: Vec<u32>,
 }

@@ -2,7 +2,6 @@
 
 use crate::ast::NONE;
 use crate::cx::{Chk, pk};
-use crate::gpu::prof::{self, sp};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 use concorde_ty::solve_cpu::{Answer, Status};
 
@@ -16,16 +15,10 @@ impl Chk<'_> {
     /// Tries pending item `i` against the current (snapshot) state.
     pub fn fire(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
-        let _p = prof::span(sp::FIRE + p.kind as usize);
         self.inf.set_body(p.body);
         self.inf.cur_node = p.node;
-        if crate::dbg::body_filter().is_some() {
-            let def = self.bi[p.body as usize].def;
-            crate::dbg::set_body(self.f.paths.get(def as usize).map(String::as_str));
-        }
         let r = self.fire_kind(i);
         self.inf.set_body(NONE);
-        prof::attempt(p.kind, self.phase, r == Fire::Done);
         r
     }
 
@@ -91,11 +84,7 @@ impl Chk<'_> {
     pub fn solve_proj_resolved(&mut self, bi: usize, item: u32, r: &[u32]) -> Result<u32, Status> {
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
-        let sol = {
-            let _p = prof::span(sp::SOLVE_PROJ);
-            prof::goal(sp::SOLVE_PROJ, item);
-            self.s.project(item, r, env)
-        };
+        let sol = self.s.project(item, r, env);
         match sol.ans.status {
             Status::Ok | Status::Rigid => {
                 let t = self.s.term(&sol);
@@ -129,11 +118,7 @@ impl Chk<'_> {
     fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
-        let sol = {
-            let _p = prof::span(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT });
-            prof::goal(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT }, trait_def);
-            if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) }
-        };
+        let sol = if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) };
         // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
         // obligations that held): rustc's fulfillment makes that progress too.
         if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {

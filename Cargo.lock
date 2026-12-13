@@ -69,22 +69,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "concorde-exotic"
-version = "0.1.0"
-dependencies = [
- "block2",
- "concorde-codegen",
- "concorde-gpu",
- "concorde-hw",
- "concorde-mk",
- "concorde-silicon",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
-]
-
-[[package]]
 name = "concorde-expand"
 version = "0.1.0"
 dependencies = [
@@ -114,22 +98,6 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "concorde-cpu",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
-]
-
-[[package]]
-name = "concorde-hw"
-version = "0.1.0"
-dependencies = [
- "block2",
- "concorde-codegen",
- "concorde-cpu",
- "concorde-gpu",
- "concorde-lex",
- "concorde-mk",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -186,19 +154,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "concorde-mk"
-version = "0.1.0"
-dependencies = [
- "block2",
- "concorde-cpu",
- "concorde-gpu",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
-]
-
-[[package]]
 name = "concorde-oracle"
 version = "0.1.0"
 
@@ -206,25 +161,10 @@ version = "0.1.0"
 name = "concorde-resolve"
 version = "0.1.0"
 dependencies = [
- "concorde-gpu",
- "concorde-lex",
- "concorde-syntax",
-]
-
-[[package]]
-name = "concorde-silicon"
-version = "0.1.0"
-dependencies = [
- "block2",
  "concorde-cpu",
  "concorde-gpu",
  "concorde-lex",
- "concorde-load",
- "concorde-mk",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
+ "concorde-syntax",
 ]
 
 [[package]]
@@ -262,16 +202,6 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
  "objc2",
-]
-
-[[package]]
-name = "erisrustcompiler"
-version = "0.1.0"
-dependencies = [
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
 ]
 
 [[package]]

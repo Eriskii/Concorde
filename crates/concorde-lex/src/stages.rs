@@ -129,6 +129,7 @@ impl Run<'_> {
         b.set_buffer(14, &self.out.aux);
         b.set_buffer(15, &self.params);
         b.set_bytes(16, &mode);
+        b.set_buffer(17, &self.out.status);
         b.dispatch_threads(threads, 32);
     }
 

@@ -3,6 +3,14 @@
 // really start inside a string or comment) -> scan of the per-slot counts -> emit.
 
 constant uint NONE = 0xFFFFFFFFu;
+// Per-thread GPU safety caps (docs/GPU-SAFETY.md): a single chunk, prologue or serial chain exceeding these sets
+// `LEX_STATUS_FUEL` in `status[0]` so the host falls back to the CPU twin instead of running an unbounded loop.
+constant uint MAX_CHUNK_BYTES = 65536u;
+constant uint MAX_PROLOGUE_BYTES = 16384u;
+constant uint MAX_SKIP_SLOTS = 4096u;
+constant uint MAX_CHAIN_BYTES = 65536u;
+constant uint MAX_CHAIN_STEPS = 8192u;
+constant uint LEX_STATUS_FUEL = 4u;
 
 struct LexParams {
     uint n_files;
@@ -22,17 +30,22 @@ inline uint file_of_slot(device const uint* slot_lo, uint n_files, uint slot) {
     return lo;
 }
 
+// Next non-empty slot start in [from, last), capped to `MAX_SKIP_SLOTS` slots. Returns `NONE` if the cap is hit
+// before reaching `last`.
 inline uint next_start(device const uint* slot_s, uint from, uint last, uint fallback) {
-    for (uint k = from; k < last; k++) {
+    uint lim = min(last, from + MAX_SKIP_SLOTS);
+    for (uint k = from; k < lim; k++) {
         uint v = slot_s[k];
         if (v != NONE) return v;
     }
-    return fallback;
+    return lim < last ? NONE : fallback;
 }
 
-// Smallest slot in [k, last) whose bit is set in the bitmap `bad`, or `last`.
-inline uint next_bad(device const uint* bad, uint k, uint last) {
+// Smallest slot in [k, last) whose bit is set in the bitmap `bad`, or `last`. Charges each bitmap word read to
+// `steps` so `LEX_CHAIN` stays bounded even across huge clean files.
+inline uint next_bad(device const uint* bad, uint k, uint last, thread uint& steps) {
     while (k < last) {
+        if (++steps > MAX_CHAIN_STEPS) return last;
         uint w = bad[k >> 5] >> (k & 31u);
         if (w != 0u) return min(k + ctz(w), last);
         k = (k | 31u) + 1u;
@@ -71,10 +84,14 @@ kernel void lex_main(
     device uint* t_aux [[buffer(14)]],
     constant LexParams& P [[buffer(15)]],
     constant uint& mode [[buffer(16)]],
+    device atomic_uint* status [[buffer(17)]],
     uint gid [[thread_position_in_grid]]
 ) {
     bool per_file = mode == LEX_CHAIN;
     if (gid >= (per_file ? P.n_files : P.n_slots)) return;
+    if (mode != LEX_STARTS && (atomic_load_explicit(&status[0], memory_order_relaxed) & LEX_STATUS_FUEL) != 0u) {
+        return;
+    }
     uint f = per_file ? gid : file_of_slot(slot_lo, P.n_files, gid);
     uint a = file_start[f], b = file_start[f + 1u];
     uint first = per_file ? slot_lo[f] : gid;
@@ -98,17 +115,27 @@ kernel void lex_main(
         return;
     }
 
+    uint chain_bytes = 0u;
+    uint chain_steps = 0u;
     uint4 st = mode == LEX_EMIT ? entry[first] : uint4(0u);
     uint k = first;
     while (k < last) {
         if (per_file && (st.x & 0xFFu) == CLS_CLEAN) {
             // Slots up to the next `bad` one keep their counts. That slot itself entered clean, so its exit state
             // is the one LEX_COUNT found.
-            uint nb = next_bad(reinterpret_cast<device const uint*>(bad), k, last);
+            uint nb = next_bad(reinterpret_cast<device const uint*>(bad), k, last, chain_steps);
+            if (chain_steps > MAX_CHAIN_STEPS) {
+                atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+                break;
+            }
             if (nb >= last) break;
             st = p1_exit[nb];
             k = nb + 1u;
             continue;
+        }
+        if (per_file && ++chain_steps > MAX_CHAIN_STEPS) {
+            atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+            break;
         }
         uint s0 = slot_s[k];
         if (s0 == NONE) {
@@ -121,12 +148,54 @@ kernel void lex_main(
             k++;
             continue;
         }
-        uint ce = mode == LEX_COUNT ? next_start(slot_s, k + 1u, slot_lo[f + 1u], b) : slot_ce[k];
-        Src s = {src, ut, b, ce};
-        if (mode != LEX_CHAIN && k == slot_lo[f]) {
-            Src whole = {src, ut, b, b};
-            s0 = file_prologue(whole, a);
+        uint ce;
+        if (mode == LEX_COUNT) {
+            ce = next_start(slot_s, k + 1u, slot_lo[f + 1u], b);
+            if (ce == NONE) {
+                slot_ce[k] = NONE;
+                slot_cnt[k] = 0u;
+                p1_exit[k] = uint4(0u);
+                entry[k] = uint4(0u);
+                atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+                return;
+            }
+        } else {
+            ce = slot_ce[k];
         }
+        if (mode != LEX_CHAIN && k == slot_lo[f]) {
+            Src whole = {src, ut, b, min(b, a + MAX_PROLOGUE_BYTES)};
+            bool fuel_hit = false;
+            s0 = file_prologue(whole, a, fuel_hit);
+            if (fuel_hit) {
+                if (mode == LEX_COUNT) {
+                    slot_ce[k] = NONE;
+                    slot_cnt[k] = 0u;
+                    p1_exit[k] = uint4(0u);
+                    entry[k] = uint4(0u);
+                }
+                atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+                return;
+            }
+        }
+        uint span = ce > s0 ? ce - s0 : 0u;
+        if (span > MAX_CHUNK_BYTES) {
+            if (mode == LEX_COUNT) {
+                slot_ce[k] = ce;
+                slot_cnt[k] = 0u;
+                p1_exit[k] = uint4(0u);
+                entry[k] = uint4(0u);
+            }
+            atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+            return;
+        }
+        if (per_file) {
+            chain_bytes += span;
+            if (chain_bytes > MAX_CHAIN_BYTES) {
+                atomic_fetch_or_explicit(&status[0], LEX_STATUS_FUEL, memory_order_relaxed);
+                break;
+            }
+        }
+        Src s = {src, ut, b, ce};
         Emit e;
         e.kind = t_kind;
         e.flags = t_flags;

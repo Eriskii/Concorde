@@ -61,12 +61,25 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
     ]
 }
 
+/// The buffer's memory that holds its first `len` elements (whole pages), wrapped as a buffer of its own without a copy;
+/// `None` (bind the buffer itself) when that is most of it or Metal refuses.
+fn used<T: Copy>(ctx: &MetalContext, buf: &GpuBuffer<T>, len: usize) -> Option<GpuBuffer<T>> {
+    if len == 0 || len * 2 > buf.len() {
+        return None;
+    }
+    /// Keeps the whole buffer, whose memory the view uses, alive as long as the view.
+    struct Keep(#[allow(dead_code)] GpuBuffer<u8>);
+    // SAFETY: the buffer is only held, never used, by the deallocator that drops it.
+    unsafe impl Send for Keep {}
+    let keep = Keep(buf.reinterpret::<u8>());
+    // SAFETY: the pages are the buffer's own (page-aligned, valid while `keep` holds it); the GPU reads them only.
+    unsafe { ctx.wrap_pages(buf.as_slice().as_ptr() as *mut T, len, keep) }.ok()
+}
+
 pub struct Backend {
     stencils: GpuBuffer<u8>,
     /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
     stencil_steps: u64,
-    /// Profiling: run every stage in its own command buffer and time it.
-    pub split_stages: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -95,7 +108,6 @@ pub struct CompileTimes {
     pub total_ms: f64,
     pub file_bytes: usize,
     pub text_bytes: usize,
-    pub stage_ms: Vec<(&'static str, f64)>,
 }
 
 const MY_KERNELS: [&str; 8] =
@@ -123,19 +135,8 @@ impl Backend {
         let t = Instant::now();
         let stencils = ctx.upload_slice(STENCILS)?;
         let stencil_upload_ms = t.elapsed().as_secs_f64() * 1e3;
-        // The first dispatch in a process costs ~2.5 ms of GPU wake-up that an empty command buffer does not pay
-        // down: pay it now, asynchronously, with a zero-work dispatch.
-        let dummy = ctx.alloc_zeroed::<u32>(64)?;
-        let b = ctx.begin_batch()?;
-        b.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
-        for i in 0..3 {
-            b.set_buffer(i, &dummy);
-        }
-        b.set_bytes(3, &0u32);
-        b.dispatch_threadgroups(1, 32);
-        drop(b.commit());
         Ok((
-            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS), split_stages: false },
+            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS) },
             SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
         ))
     }
@@ -180,6 +181,14 @@ impl Backend {
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off, packed) = pack_image(&img);
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let imgbuf = ctx.upload_slice(&packed)?;
+        // The module's buffers are sized for the largest module (lowering's), mostly unused: binding them whole makes
+        // every page resident (16 ms for std hello's 512 MB of op capacity, 38 MB used); views of the pages in use cost
+        // what those pages cost.
+        let (ops, func_first, block_first) = (
+            used(ctx, &m.ops, m.n_ops),
+            used(ctx, &m.func_first_op, m.n_funcs),
+            used(ctx, &m.block_first_op, m.n_blocks),
+        );
         tm.buffers_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
@@ -214,6 +223,9 @@ impl Backend {
             params,
             out: out.buffer(),
             out_pages: out.buffer().len().div_ceil(4096),
+            ops: ops.as_ref().unwrap_or(&m.ops),
+            func_first: func_first.as_ref().unwrap_or(&m.func_first_op),
+            block_first: block_first.as_ref().unwrap_or(&m.block_first_op),
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
@@ -234,26 +246,14 @@ impl Backend {
             ));
         }
         tm.worst_ms = worst;
-        if self.split_stages {
-            // Profiling mode: every stage in its own command buffer, timed on the GPU.
-            for st in Stage::ALL {
-                let b = ctx.begin_batch()?;
-                self.encode(ctx, m, &bufs, st, &b)?;
-                tm.stage_ms.push((st.name(), b.commit().wait()?));
-            }
-            tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
-            tm.gpu_busy_ms = tm.stage_ms.iter().map(|s| s.1).sum();
-            tm.gpu_wall_ms = tm.encode_ms;
-        } else {
-            let b = ctx.begin_batch()?;
-            for st in Stage::ALL {
-                self.encode(ctx, m, &bufs, st, &b)?;
-            }
-            tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
-            tm.gpu_busy_ms = b.commit().wait()?;
-            tm.gpu_wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        let b = ctx.begin_batch()?;
+        for st in Stage::ALL {
+            self.encode(ctx, m, &bufs, st, &b)?;
         }
+        tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        tm.gpu_busy_ms = b.commit().wait()?;
+        tm.gpu_wall_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let st = status.as_slice();
         if st[0] != 0 || st[1] != 0 || st[2] != 0 {

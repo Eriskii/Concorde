@@ -91,7 +91,6 @@ impl NextTail {
             let tb = upload::TokBufs::alloc_cap(&ctx, nt, ns)?.prefault_async(nt, ns);
             let reserve = concorde_ty::Reserve::new(&ctx, n)?;
             let t = SendTail(cols.join(), tb.join(), reserve, n);
-            std::mem::forget(ctx);
             Ok(t)
         }))
     }

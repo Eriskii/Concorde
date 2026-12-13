@@ -11,10 +11,8 @@
 //! message, or the default action), so the process still dies of the same signal.
 //!
 //! `CONCORDE_CRASH_TRACE` also installs both before `main` ([`install_early`], from the boot constructor), with a
-//! Mach exception port whose thread reports what no signal handler can: a thread whose stack is unusable, or one that
-//! is not ours (see `exceptions`): such as the threads a code injector that targets Python processes starts in a
-//! forked child (no pthread, `lr` and `fp` zero, the same absolute addresses in every process; `docs/SPEED.md`,
-//! "Memory").
+//! Mach exception port whose thread reports crashes a signal handler cannot catch (e.g., an unusable or overflowed
+//! stack).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -330,6 +328,53 @@ mod exceptions {
             notify: u32,
         ) -> i32;
         fn thread_get_state(thread: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
+        fn mach_vm_region(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut i32,
+            count: *mut u32,
+            object_name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RegionInfo {
+        protection: i32,
+        user_tag: u32,
+        _pages_resident: u32,
+        _pages_shared_now_private: u32,
+        _pages_swapped_out: u32,
+        _pages_dirtied: u32,
+        _ref_count: u32,
+        _shadow_depth: u16,
+        _external_pager: u8,
+        _share_mode: u8,
+        _pages_reusable: u32,
+    }
+
+    const VM_REGION_EXTENDED_INFO: i32 = 13;
+
+    fn region_at(addr: u64) -> Option<(u64, u64, i32, u32)> {
+        let (mut a, mut size) = (addr, 0u64);
+        let mut info = RegionInfo::default();
+        let mut count = (std::mem::size_of::<RegionInfo>() / 4) as u32;
+        let mut obj: libc::mach_port_t = 0;
+        // SAFETY: plain Mach call on our own task.
+        let r = unsafe {
+            mach_vm_region(
+                task(),
+                &mut a,
+                &mut size,
+                VM_REGION_EXTENDED_INFO,
+                (&raw mut info).cast(),
+                &mut count,
+                &mut obj,
+            )
+        };
+        (r == 0).then_some((a, a + size, info.protection, info.user_tag))
     }
 
     const EXC_MASKS: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6);
@@ -399,7 +444,7 @@ mod exceptions {
 
     /// The region an address lies in (or the next one above it): range, protection, VM tag and mapped file.
     fn describe(out: &mut Buf, what: &str, a: u64) {
-        let Some((lo, hi, prot, tag)) = crate::mem::region_at(a) else {
+        let Some((lo, hi, prot, tag)) = region_at(a) else {
             let _ = writeln!(out, "  {what} {a:#x}: no region at or above it");
             return;
         };

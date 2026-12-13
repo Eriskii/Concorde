@@ -20,7 +20,7 @@ impl Cx<'_> {
         self.w
             .trait_fns
             .get(&tr)
-            .and_then(|v| v.iter().copied().find(|&m| self.name_of(m) == name))
+            .and_then(|v| v.iter().copied().find(|&m| self.name_str(m) == name))
             .ok_or_else(|| format!("trait method {name} not found in {}", self.path(tr)))
     }
 

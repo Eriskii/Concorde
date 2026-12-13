@@ -56,26 +56,8 @@ impl<T: Copy> Col<T> {
         Ok(Self { ptr: NonNull::new(base.cast()).ok_or("mmap returned null")?, cap, map_len, _marker: PhantomData })
     }
 
-    /// A column with no memory (capacity 0): what is left behind by `into_vec`.
-    pub fn empty() -> Self {
-        Self { ptr: NonNull::dangling(), cap: 0, map_len: 0, _marker: PhantomData }
-    }
-
     pub fn cap(&self) -> usize {
         self.cap
-    }
-
-    /// The column as a `Vec` of its first `len` elements whose capacity is the whole mapping, handed to the process
-    /// allocator (`concorde_cpu::big::adopt`): the next stage appends to it in place instead of copying it. `self`
-    /// becomes `Col::empty()`. `None`, and nothing changes, when the allocator cannot take the mapping.
-    pub fn into_vec(&mut self, len: usize) -> Option<Vec<T>> {
-        let cap = self.map_len / std::mem::size_of::<T>();
-        if len > self.cap || !concorde_cpu::big::adopt(self.ptr.as_ptr().cast(), cap * std::mem::size_of::<T>()) {
-            return None;
-        }
-        let me = std::mem::ManuallyDrop::new(std::mem::replace(self, Col::empty()));
-        // SAFETY: the mapping holds `cap` elements, the first `len` written by the loader; the allocator owns it now.
-        Some(unsafe { Vec::from_raw_parts(me.ptr.as_ptr(), len, cap) })
     }
 
     /// Base address (page-aligned).

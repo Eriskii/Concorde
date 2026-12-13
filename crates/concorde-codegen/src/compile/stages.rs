@@ -31,20 +31,6 @@ impl Stage {
         Stage::Unwind,
         Stage::Sha,
     ];
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Stage::Measure => "measure",
-            Stage::Scan => "scan",
-            Stage::Layout => "layout",
-            Stage::ImagePatch => "image_patch",
-            Stage::ImageCopy => "image_copy",
-            Stage::Emit => "emit",
-            Stage::Reloc => "reloc",
-            Stage::Unwind => "unwind",
-            Stage::Sha => "sha256_pages",
-        }
-    }
 }
 
 /// Everything the stages read and write for one compile.
@@ -67,6 +53,10 @@ pub(super) struct Bufs<'a> {
     pub(super) n_regions: usize,
     pub(super) params: LayoutParams,
     pub(super) out: &'a GpuBuffer<u8>,
+    /// The module's ops and function and block starts: views of the pages they fill (`compile::used`).
+    pub(super) ops: &'a GpuBuffer<crate::ir::Op>,
+    pub(super) func_first: &'a GpuBuffer<u32>,
+    pub(super) block_first: &'a GpuBuffer<u32>,
     /// Upper bound on the number of 4 KiB pages of the output; the SHA stage launches this many threads.
     pub(super) out_pages: usize,
 }
@@ -85,7 +75,7 @@ impl Backend {
             Stage::Measure => {
                 let p = ctx.pipeline("cg_measure");
                 b.bind_pipeline(p);
-                b.set_buffer(0, &m.ops);
+                b.set_buffer(0, x.ops);
                 b.set_buffer(1, &self.stencils);
                 b.set_buffer(2, x.sizes);
                 b.set_buffer(3, x.status);
@@ -99,7 +89,7 @@ impl Backend {
                 b.bind_pipeline(ctx.pipeline("cg_layout"));
                 b.set_buffer(0, x.total);
                 b.set_buffer(1, x.op_off);
-                b.set_buffer(2, &m.func_first_op);
+                b.set_buffer(2, x.func_first);
                 b.set_bytes(3, &x.params);
                 b.set_buffer(4, x.layout);
                 b.dispatch_threadgroups(1, 1);
@@ -126,11 +116,11 @@ impl Backend {
             Stage::Emit => {
                 let p = ctx.pipeline("cg_emit");
                 b.bind_pipeline(p);
-                b.set_buffer(0, &m.ops);
+                b.set_buffer(0, x.ops);
                 b.set_buffer(1, x.op_off);
                 b.set_buffer(2, &self.stencils);
-                b.set_buffer(3, &m.block_first_op);
-                b.set_buffer(4, &m.func_first_op);
+                b.set_buffer(3, x.block_first);
+                b.set_buffer(4, x.func_first);
                 b.set_buffer(5, x.layout);
                 b.set_buffer(6, x.out);
                 b.set_buffer(7, x.status);
@@ -144,7 +134,7 @@ impl Backend {
                     b.bind_pipeline(p);
                     b.set_buffer_offset(0, x.imgbuf, x.relocs_off);
                     b.set_buffer(1, x.op_off);
-                    b.set_buffer(2, &m.func_first_op);
+                    b.set_buffer(2, x.func_first);
                     b.set_buffer(3, x.layout);
                     b.set_buffer(4, x.out);
                     b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, n as u32, 0]);

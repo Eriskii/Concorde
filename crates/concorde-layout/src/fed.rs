@@ -5,13 +5,13 @@
 use crate::abi::*;
 use crate::repr::Repr;
 use crate::tycx::*;
-use std::collections::HashMap;
+use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
 /// One `layout` record: its fields by name.
 #[derive(Clone, Debug, Default)]
 pub struct Rec {
-    pub fields: HashMap<String, String>,
+    pub fields: FxMap<String, String>,
 }
 
 impl Rec {
@@ -21,8 +21,8 @@ impl Rec {
 }
 
 /// Parses `layout` lines (`layout TAB key TAB name=value ...`) into `key -> record`.
-pub fn parse_records(text: &str) -> HashMap<String, Rec> {
-    let mut m = HashMap::new();
+pub fn parse_records(text: &str) -> FxMap<String, Rec> {
+    let mut m = FxMap::default();
     for line in text.lines() {
         let mut it = line.split('\t');
         if it.next() != Some("layout") {
@@ -40,15 +40,15 @@ pub fn parse_records(text: &str) -> HashMap<String, Rec> {
 pub struct FTy(u32);
 
 pub struct FedCx<'r> {
-    recs: &'r HashMap<String, Rec>,
+    recs: &'r FxMap<String, Rec>,
     texts: Vec<String>,
-    ids: HashMap<String, u32>,
-    adts: HashMap<u32, Rc<Adt<FTy>>>,
+    ids: FxMap<String, u32>,
+    adts: FxMap<u32, Rc<Adt<FTy>>>,
 }
 
 impl<'r> FedCx<'r> {
-    pub fn new(recs: &'r HashMap<String, Rec>) -> Self {
-        FedCx { recs, texts: Vec::new(), ids: HashMap::new(), adts: HashMap::new() }
+    pub fn new(recs: &'r FxMap<String, Rec>) -> Self {
+        FedCx { recs, texts: Vec::new(), ids: FxMap::default(), adts: FxMap::default() }
     }
 
     pub fn ty(&mut self, text: &str) -> FTy {

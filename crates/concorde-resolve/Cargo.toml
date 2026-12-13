@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 concorde-gpu.workspace = true
+concorde-cpu = { path = "../concorde-cpu" }
 # Only the test harness (`harness`, a stand-in for concorde-load) and the syntax constants use these.
 concorde-lex = { path = "../concorde-lex" }
 concorde-syntax = { path = "../concorde-syntax" }

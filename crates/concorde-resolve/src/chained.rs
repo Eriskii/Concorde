@@ -6,7 +6,6 @@
 //! synchronous versions do, with the CPU twin for a pass that runs out of fuel) or `abandon`.
 
 use crate::bodies::{BodyCount, BodyRes, PathsBegun, body_share, count_bufs, encode_count};
-use crate::bound;
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
@@ -147,9 +146,6 @@ impl HeadsBegun {
         let gpu = p.wait(&self.bodies);
         let mut out = r.or_twin(gpu, arena, hyg, &self.bodies, Some(flags))?;
         out.wall_ms = self.t0.elapsed().as_secs_f64() * 1e3;
-        if bound::stats_on() {
-            bound::print(&out.fuel);
-        }
         Ok(out)
     }
 
@@ -204,10 +200,6 @@ impl BodiesBegun {
             out = s.merge(r, arena, hyg, bodies, out)?;
         }
         out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if bound::stats_on() {
-            bound::print(&out.fuel);
-            eprintln!("resolver: body paths, GPU ms of each command buffer {:.2?}", out.gpu_ms);
-        }
         Ok(out)
     }
 

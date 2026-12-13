@@ -26,6 +26,9 @@ pub struct HeaderCx<'a> {
     pub stats: Stats,
     /// Coroutine types whose body lowering has measured: type -> what it saves (`Kind::Coroutine`).
     pub coro_body: FxMap<u32, std::rc::Rc<crate::calc_coro::CoroShape>>,
+    /// Types below this id are the same in every context that shares the `LayoutCx::table` (lowering's shards: their
+    /// interners' common prefix); 0 when nothing is shared.
+    pub shared_below: u32,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -59,6 +62,7 @@ impl<'a> HeaderCx<'a> {
             pats: vec![],
             stats: Stats::default(),
             coro_body: FxMap::default(),
+            shared_below: 0,
         }
     }
 
@@ -73,6 +77,7 @@ impl<'a> HeaderCx<'a> {
             pats: vec![],
             stats: Stats::default(),
             coro_body: FxMap::default(),
+            shared_below: 0,
         }
     }
 
@@ -236,6 +241,10 @@ fn int_of(width: u32, signed: bool) -> Kind<u32> {
 
 impl TyCx for HeaderCx<'_> {
     type Ty = u32;
+
+    fn shared_index(&self, t: u32) -> Option<usize> {
+        (t < self.shared_below && t != 0).then_some(t as usize)
+    }
 
     fn text(&mut self, t: u32) -> String {
         if t >= PAT_BASE {

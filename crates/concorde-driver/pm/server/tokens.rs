@@ -1,7 +1,10 @@
 //! The server's token streams, as rustc keeps them (`rustc_ast::tokenstream`): operators glued (`::`, `=>`, `..=`), a
 //! spacing per token (`Alone`, `Joint`, `JointHidden`: the source had no space after it), doc comments as comments,
 //! lifetimes as one token, groups with their delimiter spans. The proc-macro API splits and joins them as rustc's
-//! `proc_macro_server` does (`into_trees`, `push_tree`).
+//! `proc_macro_server` does (`push_tree`, `push_internal`; `stream.rs` for the client's view).
+//!
+//! A token is `Copy`: its text lives in the expansion's text arena (`Txt`), an operator inline (`Op`), so copying a
+//! stream allocates nothing per token (the host's code allocates about 25x slower than `malloc` itself).
 
 use std::rc::Rc;
 
@@ -53,36 +56,193 @@ pub mod lit {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    fn free(p: *mut u8);
+}
+
+/// The expansion's text: chunks that never move (a `Txt` points into one), freed when the next expansion starts but
+/// the first, and texts too long for a chunk in allocations of their own.
+struct Text {
+    at: usize,
+    left: usize,
+    chunks: Vec<usize>,
+    big: Vec<usize>,
+}
+
+const CHUNK: usize = 64 << 10;
+
+static mut TEXT: Text = Text { at: 0, left: 0, chunks: Vec::new(), big: Vec::new() };
+
+/// The text arena (the server runs on one thread: the bridge's clients run on the thread that calls them).
+fn text() -> &'static mut Text {
+    // SAFETY: one thread, and the callers keep no reference across calls.
+    unsafe { &mut *std::ptr::addr_of_mut!(TEXT) }
+}
+
+fn alloc(n: usize) -> usize {
+    // SAFETY: a fresh allocation, freed by `reset_text`.
+    let p = unsafe { malloc(n) } as usize;
+    if p == 0 {
+        panic!("proc-macro server: out of memory");
+    }
+    p
+}
+
+/// Frees the text of the last expansion (no stream outlives it), keeping its first chunk.
+pub fn reset_text() {
+    let t = text();
+    for p in t.big.drain(..).chain(t.chunks.drain(1.min(t.chunks.len())..)) {
+        // SAFETY: allocations of `alloc` that no `Txt` uses any more.
+        unsafe { free(p as *mut u8) };
+    }
+    if let Some(&p) = t.chunks.first() {
+        t.at = p;
+        t.left = CHUNK;
+    }
+}
+
+/// A token's text: `n` bytes of UTF-8 at address `p`, in the text arena or a constant's.
+#[derive(Clone, Copy)]
+pub struct Txt {
+    p: usize,
+    n: usize,
+}
+
+impl Txt {
+    /// `s` copied into the text arena.
+    pub fn new(s: &str) -> Txt {
+        let n = s.len();
+        let t = text();
+        let a = if n > CHUNK / 4 {
+            let p = alloc(n);
+            t.big.push(p);
+            p
+        } else {
+            if t.left < n {
+                let p = alloc(CHUNK);
+                t.chunks.push(p);
+                t.at = p;
+                t.left = CHUNK;
+            }
+            let a = t.at;
+            t.at += n;
+            t.left -= n;
+            a
+        };
+        super::wire::copy(s.as_ptr() as usize, a, n);
+        Txt { p: a, n }
+    }
+
+    /// A constant's text, not copied.
+    pub fn of(s: &'static str) -> Txt {
+        Txt { p: s.as_ptr() as usize, n: s.len() }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SAFETY: `n` bytes of UTF-8 at `p`, alive for the expansion (`new`, `of`).
+        unsafe { std::str::from_utf8_unchecked(&*std::ptr::slice_from_raw_parts(self.p as *const u8, self.n)) }
+    }
+
+    /// The text without its first byte (an ASCII `-`).
+    pub fn tail(&self) -> Txt {
+        Txt { p: self.p + 1, n: self.n - 1 }
+    }
+
+    /// The first byte, if any.
+    pub fn first(&self) -> Option<u8> {
+        // SAFETY: as `as_str`.
+        (self.n > 0).then(|| unsafe { *(self.p as *const u8) })
+    }
+}
+
+impl std::ops::Deref for Txt {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for Txt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for Txt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+/// An operator, at most three characters (`..=`, `<<=`), inline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Op {
+    b: [u8; 3],
+    n: u8,
+}
+
+impl Op {
+    pub fn ch(c: u8) -> Op {
+        Op { b: [c, 0, 0], n: 1 }
+    }
+
+    pub fn new(s: &[u8]) -> Op {
+        let n = s.len();
+        if n == 0 || n > 3 {
+            panic!("proc-macro server: an operator of {n} characters");
+        }
+        let mut b = [0u8; 3];
+        for (i, &c) in s.iter().enumerate() {
+            b[i] = c;
+        }
+        Op { b, n: n as u8 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+
+    /// The `i`th character.
+    pub fn at(&self, i: usize) -> u8 {
+        self.b[i]
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SAFETY: `n` ASCII bytes.
+        unsafe { std::str::from_utf8_unchecked(&*std::ptr::slice_from_raw_parts(self.b.as_ptr(), self.n as usize)) }
+    }
+
+    /// Whether this is the one-character operator `c`.
+    pub fn is(&self, c: u8) -> bool {
+        self.n == 1 && self.b[0] == c
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Tok {
     Ident {
-        sym: String,
+        sym: Txt,
         raw: bool,
     },
     /// The name without its quote.
     Lifetime {
-        name: String,
+        name: Txt,
         raw: bool,
     },
     Lit {
         kind: u8,
         hashes: u8,
-        sym: String,
-        suffix: Option<String>,
+        sym: Txt,
+        suffix: Option<Txt>,
     },
     /// Punctuation, glued as rustc's lexer glues it.
-    Op(String),
+    Op(Op),
     Doc {
         inner: bool,
         block: bool,
-        text: String,
+        text: Txt,
     },
-}
-
-impl Tok {
-    pub fn is_op(&self) -> bool {
-        matches!(self, Tok::Op(_))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,62 +260,65 @@ pub fn empty() -> Ts {
 /// rustc's `Token::glue`: the token `a` followed jointly by `b` forms, if any.
 pub fn glue(a: &Tok, b: &Tok) -> Option<Tok> {
     match (a, b) {
-        (Tok::Op(x), Tok::Op(y)) => {
-            let s = match (x.as_str(), y.as_str()) {
-                ("=", "=") => "==",
-                ("=", ">") => "=>",
-                ("<", "=") => "<=",
-                ("<", "<") => "<<",
-                ("<", "<=") => "<<=",
-                (">", "=") => ">=",
-                (">", ">") => ">>",
-                (">", ">=") => ">>=",
-                ("!", "=") => "!=",
-                ("+", "=") => "+=",
-                ("-", "=") => "-=",
-                ("-", ">") => "->",
-                ("*", "=") => "*=",
-                ("/", "=") => "/=",
-                ("%", "=") => "%=",
-                ("^", "=") => "^=",
-                ("&", "=") => "&=",
-                ("&", "&") => "&&",
-                ("|", "=") => "|=",
-                ("|", "|") => "||",
-                ("<<", "=") => "<<=",
-                (">>", "=") => ">>=",
-                (".", ".") => "..",
-                ("..", ".") => "...",
-                ("..", "=") => "..=",
-                (":", ":") => "::",
-                _ => return None,
-            };
-            Some(Tok::Op(s.to_string()))
-        }
-        (Tok::Op(x), Tok::Ident { sym, raw }) if x == "'" => Some(Tok::Lifetime { name: sym.clone(), raw: *raw }),
+        (Tok::Op(x), Tok::Op(y)) => glue_ops(x, y).map(Tok::Op),
+        (Tok::Op(x), Tok::Ident { sym, raw }) if x.is(b'\'') => Some(Tok::Lifetime { name: *sym, raw: *raw }),
         _ => None,
     }
 }
 
+/// The operators rustc's `glue` joins: two one-character ones into `==`, `=>`, `<=`, `<<`, `>=`, `>>`, `!=`, `+=`,
+/// `-=`, `->`, `*=`, `/=`, `%=`, `^=`, `&=`, `&&`, `|=`, `||`, `..`, `::`; and `<` `<=`, `>` `>=`, `<<` `=`, `>>` `=`,
+/// `..` `.`, `..` `=` into three-character ones.
+fn glue_ops(x: &Op, y: &Op) -> Option<Op> {
+    let (a, b) = (x.at(0), y.at(0));
+    if x.len() == 1 && y.len() == 1 {
+        let ok = match b {
+            b'=' => matches!(a, b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|'),
+            b'>' => a == b'=' || a == b'-' || a == b'>',
+            b'<' => a == b'<',
+            b'&' => a == b'&',
+            b'|' => a == b'|',
+            b'.' => a == b'.',
+            b':' => a == b':',
+            _ => false,
+        };
+        return ok.then(|| Op { b: [a, b, 0], n: 2 });
+    }
+    let ok = if x.len() == 1 && y.len() == 2 {
+        (a == b'<' || a == b'>') && y.at(0) == a && y.at(1) == b'='
+    } else if x.len() == 2 && y.len() == 1 {
+        let (a1, b1) = (a, x.at(1));
+        ((a1 == b'<' || a1 == b'>') && b1 == a1 && b == b'=') || (a1 == b'.' && b1 == b'.' && (b == b'.' || b == b'='))
+    } else {
+        false
+    };
+    if !ok {
+        return None;
+    }
+    let v = if x.len() == 1 { [a, y.at(0), y.at(1)] } else { [a, x.at(1), b] };
+    Some(Op { b: v, n: 3 })
+}
+
 /// `TokenStream::push_tree`: a token after a joint one is glued to it when the two form one.
 pub fn push_tree(v: &mut Vec<Tree>, t: Tree) {
-    let mut glued = None;
-    if let Some(Tree::Token(last, sp, lspan)) = v.last() {
-        if *sp == JOINT || *sp == JOINT_HIDDEN {
-            if let Tree::Token(tok, spacing, span) = &t {
-                if let Some(g) = glue(last, tok) {
-                    glued = Some(Tree::Token(g, *spacing, lspan.to(*span)));
+    let n = v.len();
+    if n > 0 {
+        if let Tree::Token(tok, spacing, span) = &t {
+            // The last tree, by address (`Vec::last` is a chain of calls in the host's code).
+            // SAFETY: `n - 1` is in `v`, which nothing else borrows.
+            let last =
+                unsafe { &mut *((v.as_mut_ptr() as usize + (n - 1) * std::mem::size_of::<Tree>()) as *mut Tree) };
+            if let Tree::Token(l, sp, lspan) = last {
+                if *sp == JOINT || *sp == JOINT_HIDDEN {
+                    if let Some(g) = glue(l, tok) {
+                        *last = Tree::Token(g, *spacing, lspan.to(*span));
+                        return;
+                    }
                 }
             }
         }
     }
-    match glued {
-        Some(g) => {
-            let n = v.len();
-            v[n - 1] = g;
-        }
-        None => v.push(t),
-    }
+    v.push(t);
 }
 
 /// `TokenStream::push_stream`.
@@ -167,102 +330,64 @@ pub fn push_stream(v: &mut Vec<Tree>, s: &Ts) {
     v.extend(it.cloned());
 }
 
+/// `TokenStream::push_stream` of a stream nothing else may hold: its trees moved, not copied, when nothing does.
+pub fn push_owned(v: &mut Vec<Tree>, s: Ts) {
+    match Rc::try_unwrap(s) {
+        Ok(s) => {
+            let mut it = s.into_iter();
+            if let Some(first) = it.next() {
+                push_tree(v, first);
+            }
+            v.extend(it);
+        }
+        Err(s) => push_stream(v, &s),
+    }
+}
+
 /// A client tree, as decoded from the bridge (its stream already a server stream).
 pub enum Client {
     Group { delim: u8, stream: Option<Ts>, open: Sp, close: Sp },
     Punct { ch: u8, joint: bool, span: Sp },
-    Ident { sym: String, raw: bool, span: Sp },
-    Lit { kind: u8, hashes: u8, sym: String, suffix: Option<String>, span: Sp },
+    Ident { sym: Txt, raw: bool, span: Sp },
+    Lit { kind: u8, hashes: u8, sym: Txt, suffix: Option<Txt>, span: Sp },
 }
 
-/// rustc's `ToInternal` for a client tree: the internal trees it becomes (a negative number is `-` and the number).
-pub fn to_internal(t: Client) -> Vec<Tree> {
-    match t {
-        Client::Punct { ch, joint, span } => {
-            let s = (ch as char).to_string();
-            vec![Tree::Token(Tok::Op(s), if joint { JOINT } else { ALONE }, span)]
-        }
-        Client::Group { delim, stream, open, close } => vec![Tree::Group {
+/// rustc's `ToInternal` for a client tree, pushed onto `v` (`push_tree`): a negative number is `-` and the number.
+pub fn push_internal(v: &mut Vec<Tree>, t: Client) {
+    let t = match t {
+        Client::Punct { ch, joint, span } => Tree::Token(Tok::Op(Op::ch(ch)), if joint { JOINT } else { ALONE }, span),
+        Client::Group { delim, stream, open, close } => Tree::Group {
             delim,
             open,
             close,
             open_spacing: ALONE,
             close_spacing: ALONE,
             stream: stream.unwrap_or_else(empty),
-        }],
-        Client::Ident { sym, raw, span } => vec![Tree::Token(Tok::Ident { sym, raw }, ALONE, span)],
+        },
+        Client::Ident { sym, raw, span } => Tree::Token(Tok::Ident { sym, raw }, ALONE, span),
         Client::Lit { kind, hashes, sym, suffix, span } => {
-            if (kind == lit::INTEGER || kind == lit::FLOAT) && sym.starts_with('-') {
-                let n = Tok::Lit { kind, hashes, sym: sym[1..].to_string(), suffix };
-                return vec![Tree::Token(Tok::Op("-".into()), JOINT_HIDDEN, span), Tree::Token(n, ALONE, span)];
+            if (kind == lit::INTEGER || kind == lit::FLOAT) && sym.first() == Some(b'-') {
+                let n = Tok::Lit { kind, hashes, sym: sym.tail(), suffix };
+                push_tree(v, Tree::Token(Tok::Op(Op::ch(b'-')), JOINT_HIDDEN, span));
+                Tree::Token(n, ALONE, span)
+            } else {
+                Tree::Token(Tok::Lit { kind, hashes, sym, suffix }, ALONE, span)
             }
-            vec![Tree::Token(Tok::Lit { kind, hashes, sym, suffix }, ALONE, span)]
         }
-    }
+    };
+    push_tree(v, t);
 }
 
-/// rustc's `FromInternal` for a stream: the client trees (operators split into one `Punct` per character, the last
-/// joint as the operator was; a lifetime is `'` and its name; a doc comment the attribute `#[doc = ".."]`).
-pub fn into_client(ts: &Ts, out: &mut Vec<Client>) {
-    for t in ts.iter() {
-        match t {
-            Tree::Group { delim, open, close, stream, .. } => {
-                out.push(Client::Group { delim: *delim, stream: Some(stream.clone()), open: *open, close: *close })
-            }
-            Tree::Token(tok, spacing, span) => {
-                let joint = *spacing == JOINT;
-                match tok {
-                    Tok::Op(s) => {
-                        let n = s.len();
-                        for (i, ch) in s.bytes().enumerate() {
-                            // A span as long as the operator is split per character; another is kept whole.
-                            let sp = if (span.hi - span.lo) as usize == n && span.hi >= span.lo {
-                                Sp { lo: span.lo + i as u32, hi: span.lo + i as u32 + 1, ..*span }
-                            } else {
-                                *span
-                            };
-                            out.push(Client::Punct { ch, joint: if i + 1 == n { joint } else { true }, span: sp });
-                        }
-                    }
-                    Tok::Ident { sym, raw } => out.push(Client::Ident { sym: sym.clone(), raw: *raw, span: *span }),
-                    Tok::Lifetime { name, raw } => {
-                        out.push(Client::Punct { ch: b'\'', joint: true, span: *span });
-                        out.push(Client::Ident { sym: name.clone(), raw: *raw, span: *span });
-                    }
-                    Tok::Lit { kind, hashes, sym, suffix } => out.push(Client::Lit {
-                        kind: *kind,
-                        hashes: *hashes,
-                        sym: sym.clone(),
-                        suffix: suffix.clone(),
-                        span: *span,
-                    }),
-                    Tok::Doc { inner, text, .. } => {
-                        let mut escaped = String::new();
-                        for ch in text.chars() {
-                            escaped.extend(ch.escape_debug());
-                        }
-                        let stream = vec![
-                            Tree::Token(Tok::Ident { sym: "doc".into(), raw: false }, ALONE, *span),
-                            Tree::Token(Tok::Op("=".into()), ALONE, *span),
-                            Tree::Token(
-                                Tok::Lit { kind: lit::STR, hashes: 0, sym: escaped, suffix: None },
-                                ALONE,
-                                *span,
-                            ),
-                        ];
-                        out.push(Client::Punct { ch: b'#', joint: false, span: *span });
-                        if *inner {
-                            out.push(Client::Punct { ch: b'!', joint: false, span: *span });
-                        }
-                        out.push(Client::Group {
-                            delim: BRACKET,
-                            stream: Some(Rc::new(stream)),
-                            open: *span,
-                            close: *span,
-                        });
-                    }
-                }
-            }
-        }
+/// How many client trees `put_client_trees` makes of a stream (rustc's `FromInternal`).
+pub fn client_count(ts: &[Tree]) -> usize {
+    let mut n = 0;
+    for t in ts {
+        n += match t {
+            Tree::Token(Tok::Op(o), ..) => o.len(),
+            Tree::Token(Tok::Lifetime { .. }, ..) => 2,
+            Tree::Token(Tok::Doc { inner, .. }, ..) => 2 + *inner as usize,
+            _ => 1,
+        };
     }
+    n
 }

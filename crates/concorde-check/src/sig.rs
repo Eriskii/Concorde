@@ -1,7 +1,6 @@
 //! Instantiating items: fresh arguments, signatures, alias normalization into pending projections, obligations.
 
 use crate::cx::{Chk, pk};
-use crate::gpu::prof::{self, sp};
 use crate::infer::CLASS_ANY;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{NONE, pk as ppk, tf, tk};
@@ -88,7 +87,6 @@ impl Chk<'_> {
         if self.s.tcx.arg_flags(t) & tf::HAS_PROJ == 0 {
             return t;
         }
-        let _p = prof::span(sp::NORM_ALIASES);
         let mut f = AliasToVar { inf: &mut self.inf, found: vec![], open_only };
         let out = self.s.tcx.fold(t, &mut f);
         let found = std::mem::take(&mut f.found);
@@ -114,7 +112,6 @@ impl Chk<'_> {
 
     /// `(inputs, output)` of the fn `def` with `args` substituted and projections normalized.
     pub fn inst_sig(&mut self, bi: usize, def: u32, args: &[u32]) -> Option<(Vec<u32>, u32)> {
-        let _p = prof::span(sp::INST_SIG);
         let t = self.w.ty_of[def as usize];
         if t == 0 || self.kind(t) != tk::FN_PTR || self.s.tcx.flags(t) & tf::HAS_UNSUPPORTED != 0 {
             self.unsupported(bi, "fn signature not lowered");
@@ -130,7 +127,6 @@ impl Chk<'_> {
 
     /// Queues the obligations of `def` (and its parents) with `args`.
     pub fn register_preds(&mut self, bi: usize, def: u32, args: &[u32]) {
-        let _p = prof::span(sp::REG_PREDS);
         // (The world outlives the checker: its predicate rows are read in place while the checker changes.)
         let w = self.w;
         let mut es: Vec<u32> = Vec::new();

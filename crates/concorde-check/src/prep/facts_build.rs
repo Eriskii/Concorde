@@ -443,8 +443,8 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     let n_impls = ix.n_impls.as_slice()[0] as usize;
     let (r0, r1) = (&ix.irec0.as_slice()[..n_impls], &ix.irec1.as_slice()[..n_impls]);
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
-    // In shards by parent on threads of their own (one thread took 4 ms: the map and the walks to the params): a key
-    // of the associated items is (parent, name), so each shard's map is the whole map's part for its parents.
+    // In shards by parent on threads of their own: a key of the associated items is (parent, name), so each shard's
+    // map is the whole map's part for its parents.
     const SHARDS: u32 = 4;
     // The shards read the dump's def list and arrays only (`super::Ro`).
     let dr = super::Ro(d);

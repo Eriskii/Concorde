@@ -253,18 +253,28 @@ impl<'a> Export<'a> {
 }
 
 /// Applies `f` to every type id a typed body holds.
+/// The maps are walked in node order: their own order follows the order the chunk's checker filled them in (by its
+/// chunk-wide node ids), and an export numbers new types by their first appearance in this walk, so the ids would
+/// depend on which bodies share the chunk.
 pub(crate) fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
         *t = f(*t);
     }
     tb.ret = f(tb.ret);
-    for (_, args) in tb.callee.values_mut() {
-        for a in args.iter_mut() {
+    let mut keys: Vec<u32> = tb.callee.keys().copied().collect();
+    keys.sort_unstable();
+    for k in &keys {
+        for a in tb.callee.get_mut(k).map_or(&mut [][..], |c| &mut c.1[..]) {
             *a = f(*a);
         }
     }
-    for t in tb.coerce_to.values_mut() {
-        *t = f(*t);
+    keys.clear();
+    keys.extend(tb.coerce_to.keys().copied());
+    keys.sort_unstable();
+    for k in &keys {
+        if let Some(t) = tb.coerce_to.get_mut(k) {
+            *t = f(*t);
+        }
     }
     for c in tb.closures.iter_mut() {
         closure(c, f);

@@ -10,13 +10,12 @@
 //! contiguous, ordered by token, and depend on its tokens and entry only.
 
 use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
-use concorde_cpu::RawSlice;
+use concorde_cpu::{FxMap, RawSlice};
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::driver::{Expander, StagedBodies};
 use concorde_expand::parse::{ENTRY_BLOCK, ENTRY_EXPR, Parsed, SynError};
 use concorde_expand::syntax_glue::Syn;
 use concorde_syntax::frags::{FragTokens, PendingFrags};
-use std::collections::HashMap;
 
 /// The early batch: what it holds and the parse in flight.
 pub struct Early {
@@ -161,19 +160,10 @@ impl Early {
         };
         es.late_cpu_ms = t.elapsed().as_secs_f64() * 1e3;
         drop(span);
-        let span = concorde_cpu::trace::span("wait: late GPU pieces");
-        es.late_cpu_tokens = cpu_n;
-        let late_gpu = match pending {
-            Some(p) => {
-                let (res, fs) = p.finish(gpu.1, gpu.0)?;
-                es.late_gpu_ms = fs.gpu_ms;
-                Some(res)
-            }
-            None => None,
-        };
-        es.late_ms = t.elapsed().as_secs_f64() * 1e3;
-        drop(span);
-        let t = std::time::Instant::now();
+        // The early batch and the deferred bodies' batch were committed long before the late pieces: their parses are
+        // waited for, and their pieces' node ranges found (`Part::blocks`, a scan of every node), while the late GPU
+        // pieces may still be parsing.
+        let tw = std::time::Instant::now();
         let span = concorde_cpu::trace::span("wait: early batch");
         let (early, fs) = self.pending.finish(gpu.1, gpu.0)?;
         drop(span);
@@ -186,20 +176,38 @@ impl Early {
             None => None,
         };
         drop(span);
-        let _span = concorde_cpu::trace::span("assemble parsed pieces");
-        es.wait_ms = t.elapsed().as_secs_f64() * 1e3;
+        es.wait_ms = tw.elapsed().as_secs_f64() * 1e3;
         es.early_gpu_ms = fs.gpu_ms;
-        let t = std::time::Instant::now();
-        let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
+        let ta = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("assemble: blocks of the early parts");
         let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
         let no_at = [0u32];
         let ld = dparsed.as_ref().map_or_else(|| Part::empty(&no_at), |(r, at)| Part::gpu(r, at));
-        let parts = [Part::gpu(&early, &self.at), lg, lc, ld];
+        let pe = Part::gpu(&early, &self.at);
+        let (be, bc, bd) = (pe.blocks(ex.pool), lc.blocks(ex.pool), ld.blocks(ex.pool));
+        drop(span);
+        let assemble_early = ta.elapsed().as_secs_f64() * 1e3;
+        let span = concorde_cpu::trace::span("wait: late GPU pieces");
+        let late_gpu = match pending {
+            Some(p) => {
+                let (res, fs) = p.finish(gpu.1, gpu.0)?;
+                es.late_gpu_ms = fs.gpu_ms;
+                Some(res)
+            }
+            None => None,
+        };
+        es.late_ms = t.elapsed().as_secs_f64() * 1e3;
+        drop(span);
+        let _span = concorde_cpu::trace::span("assemble parsed pieces");
+        let t = std::time::Instant::now();
+        let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
+        let bg = lg.blocks(ex.pool);
+        let parts = [pe, lg, lc, ld];
         if let Some(r) = room {
             r.join();
         }
-        let base = assemble(ex, st, &src, &parts);
-        es.assemble_ms = t.elapsed().as_secs_f64() * 1e3;
+        let base = assemble(ex, st, &src, &parts, &[be, bg, bc, bd]);
+        es.assemble_ms = assemble_early + t.elapsed().as_secs_f64() * 1e3;
         Ok((base, errors(st, &src, &parts), es))
     }
 }
@@ -372,12 +380,16 @@ impl<'a> Part<'a> {
 /// Nodes per unit of work of `Part::blocks`.
 const BLOCKS_RANGE: usize = 1 << 16;
 
-/// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces), with
-/// token indices moved to the staged range and parents to the new positions; returns the first new index.
-fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> usize {
-    let span = concorde_cpu::trace::span("assemble: blocks");
-    let blk: Vec<Vec<(u32, u32)>> = parts.iter().map(|p| p.blocks(ex.pool)).collect();
-    drop(span);
+/// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces; `blk`:
+/// each part's `Part::blocks`), with token indices moved to the staged range and parents to the new positions; returns
+/// the first new index.
+fn assemble(
+    ex: &mut Expander,
+    st: &StagedBodies,
+    src: &[(usize, usize)],
+    parts: &[Part],
+    blk: &[Vec<(u32, u32)>],
+) -> usize {
     let span = concorde_cpu::trace::span("assemble: reserve");
     // Where each piece's nodes go.
     let mut dst = Vec::with_capacity(src.len());
@@ -436,7 +448,7 @@ fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> Vec<SynE
     if parts.iter().all(|p| p.errors.is_empty()) {
         return vec![];
     }
-    let mut back = vec![HashMap::new(); parts.len()];
+    let mut back = vec![FxMap::default(); parts.len()];
     for (i, &(w, p)) in src.iter().enumerate() {
         back[w].insert(p, i);
     }

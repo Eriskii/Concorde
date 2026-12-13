@@ -108,7 +108,7 @@ fn main() {
         let in_body = bad.iter().filter(|p| p.1 & pf::IN_BODY != 0).count();
         println!("header paths unresolved: {} ({in_body} in bodies without a record)", bad.len());
         if let Some(top) = args.iter().position(|a| a == "--unresolved").and_then(|i| args.get(i + 1)?.parse().ok()) {
-            let mut hist: std::collections::HashMap<String, usize> = Default::default();
+            let mut hist: concorde_cpu::FxMap<String, usize> = Default::default();
             for &(nd, _) in &bad {
                 *hist.entry(text(nd)).or_default() += 1;
             }

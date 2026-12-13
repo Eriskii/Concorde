@@ -331,19 +331,14 @@ load class's 3,850 for coherent lanes.
   Below 8 ms needs about half these steps: leaner rules, generation and instantiation fused, typed results
   resolved in the last round.
 
-### Reuse or replace `check/gpu`
+### Reuse in `concorde-check`
 
-Reuse the rules, replace the loop.
-
-- **Reused**:
-  - `gpu::rules` / `rules_pat` (the item rules as twins, and their kernels), as the starting point of step 3's
-    per-kind kernels;
-  - `punify` and `chk_drain_lanes` (unification and the exact redo);
-  - `census` (routing and coverage);
-  - `env` (param envs ahead of time, already on the build path).
-- **Replaced**:
-  - `lockstep`, `slots`, `driver::Stepper` and `run`: the per-round host apply that lost;
-  - `resolve`: typed results come from the final round's columns.
+- **Kept**:
+  - `gpu::punify` (`shaders/check_punify.metal`) for parallel unification;
+  - `gpu::env` (param envs ahead of time, already on the build path);
+  - `gpu2::{intern, probe}` (`shaders/gpu2_{intern,probe}.metal`) for bulk interning and method probing.
+- **Deleted**: the old host-roundtrip `lockstep`, `resident`, `slots`, `driver`, `rules`, `resolve`, and `dump`
+  scaffolding.
 
 ## Applying the same thinking to lowering
 
@@ -357,10 +352,8 @@ Reuse the rules, replace the loop.
     goal table, deduplicated by sort.
 
   Both run while the check's last rounds finish. The shards then read them instead of computing them.
-- **Emission per node in parallel.** The flat path (`CONCORDE_FLAT=gpu`) emits ops with measure → scan → emit for 64%
-  of the functions and 38% of the ops; emission is 10-15% of lowering. It pays only once the queries above are
-  tables: then a function's lowering is a walk of lookups, and the GPU emits the ops of every covered function in one
-  command buffer while the CPU walks the rest.
+- **Emission per node in parallel.** Once the layout and instance queries above are build-wide tables, lowering becomes
+  table lookups + measure → scan → emit over unified-memory columns in `concorde_gpu::stage` leases.
 - **The borrow checker as bitset dataflow.** The checker knows every place, adjustment, binding mode and move per node.
   Its facts are columns: loans by (node, place), uses, moves, scope ends. A structured dataflow over the body tree
   replaces the CFG:

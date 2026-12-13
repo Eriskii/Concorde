@@ -177,6 +177,11 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn set_flag_for(&mut self, lhs: u32) {
+        if let Some(flag) = self.cap_ent_flag(lhs) {
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, one);
+            return;
+        }
         if self.nk(lhs) == k::E_PATH
             && let Some(v) = self.root_local(lhs)
         {
@@ -184,9 +189,24 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The drop flag of the by-value capture of a `FnOnce` closure's body (`cap_ents`) that the assignment target
+    /// `lhs` names whole: `v.0 = v.0;` moved it out, so the old value is no drop, and the new one is the capture's again.
+    pub fn cap_ent_flag(&mut self, lhs: u32) -> Option<concorde_codegen::ir::Slot> {
+        if self.cap_ents.is_empty() {
+            return None;
+        }
+        let (v, projs) = self.chain_of_named(lhs)?;
+        let v = self.binding_root(v);
+        let path = self.cap_path(v, &projs)?;
+        self.cap_ents.iter().find(|(cv, cp, _)| *cv == v && *cp == path).map(|e| e.2)
+    }
+
     /// Drops the old value of an assignment target (only if initialized, for a local with a flag; for a part of a
     /// local, only the parts not moved out, which are initialized again).
     pub fn drop_assigned(&mut self, lhs: u32, pl: Pl, ty: u32) -> R<()> {
+        if let Some(flag) = self.cap_ent_flag(lhs) {
+            return self.drop_ent(DropEnt { pl, ty, flag, seq: 0, depth: 0 });
+        }
         if self.nk(lhs) == k::E_PATH
             && let Some(v) = self.root_local(lhs)
             && let Some(&flag) = self.lflag.get(&v)
@@ -246,7 +266,6 @@ impl Fx<'_, '_, '_> {
 
     /// `if flag { flag = 0; drop_in_place(place) }`
     pub fn drop_ent(&mut self, e: DropEnt) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::DROP);
         let skip = self.b.new_block();
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
@@ -300,7 +319,6 @@ impl Fx<'_, '_, '_> {
 
     /// Runs the drop glue of the value at `pl`.
     pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
-        let _p = crate::prof::span(crate::prof::sp::DROP);
         if !self.cx.needs_drop(ty) {
             return Ok(());
         }

@@ -45,13 +45,6 @@ impl PageRegion {
     pub fn discard(&self, offset: usize, bytes: usize) {
         self.buf.discard(offset, bytes);
     }
-
-    /// Gives up ownership: `(address, mapping length in bytes)`. The caller must `munmap` the mapping when done (or
-    /// hand it to an allocator that will).
-    pub fn into_raw_parts(self) -> (std::ptr::NonNull<u8>, usize) {
-        let (p, map_len, _) = self.buf.into_raw_parts();
-        (p, map_len)
-    }
 }
 
 /// Source bytes in page-aligned memory: all files back to back, followed by `SRC_PAD` zero bytes. This is what
@@ -97,11 +90,5 @@ impl SrcRegion {
 
     pub fn region(&self) -> &std::sync::Arc<PageRegion> {
         &self.region
-    }
-
-    /// The region itself when nothing else shares it (`Err(self)` otherwise).
-    pub fn into_region(self) -> Result<PageRegion, SrcRegion> {
-        let len = self.len;
-        std::sync::Arc::try_unwrap(self.region).map_err(|region| SrcRegion { region, len })
     }
 }

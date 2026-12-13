@@ -75,12 +75,22 @@ impl Cols {
 /// # Safety
 /// No other thread touches `dst[at..at + plan tokens]`, and `src` is not written meanwhile.
 pub unsafe fn write_plan_raw(ops: &[PlanOp], src: &Toks, dst: &Cols, at: usize) {
+    // SAFETY: the caller's contract.
+    unsafe { write_plan_raw_in(ops, src, src, dst, at) }
+}
+
+/// `write_plan_raw` for a plan made with `plan_entry_in`: definition tokens from `def`, argument tokens from `src`.
+///
+/// # Safety
+/// As `write_plan_raw`, for both sources.
+pub unsafe fn write_plan_raw_in(ops: &[PlanOp], def: &Toks, args: &Toks, dst: &Cols, at: usize) {
     for (n, o) in ops.iter().enumerate() {
         let op_ = o[0] & 0xFF;
         let d = at + o[5] as usize;
         let cnt = match op_ {
             P_COPY_DEF | P_COPY_ARG => {
                 let (s, c) = (o[1] as usize, o[2] as usize);
+                let src = if op_ == P_COPY_DEF { def } else { args };
                 unsafe {
                     if c <= 8 {
                         for k in 0..c {

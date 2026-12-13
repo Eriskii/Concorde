@@ -155,8 +155,8 @@ impl Parsed {
     }
 
     /// Symbol ids by text, for the symbols of this lex (a hash map over the whole table).
-    pub fn symbol_map(&self) -> std::collections::HashMap<Vec<u8>, u32> {
-        let mut m = std::collections::HashMap::new();
+    pub fn symbol_map(&self) -> concorde_cpu::FxMap<Vec<u8>, u32> {
+        let mut m = concorde_cpu::FxMap::default();
         for id in 0..self.lex.symbol_count() as u32 {
             m.insert(self.lex.symbol_text(self.src(), id).to_vec(), id);
         }

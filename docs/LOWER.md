@@ -30,31 +30,24 @@ Generic bodies are checked once; every type a node carries is substituted and no
   instances lowered and stubbed by class, what `main` reaches, the statics that are data.
 - The gates (`crates/concorde-driver/tools/gates.sh`, docs/AGENTS.md) are the regression check. For lowering the
   relevant lines are M1-M12, cargo and fuzz (programs against rustc's builds), `hello` (byte-identical builds, also on
-  4 threads), `determinism` (the lowering repeated under `CONCORDE_CHAOS`) and `flat` (below).
-- `cargo test --release -p concorde-lower -- --test-threads=1`: unit tests and `tests/flat_gpu.rs` (the flat emission
-  kernel against its CPU twin; GPU, run with `CONCORDE_GPU_MAX_MS=100` the first time after a change).
+  4 threads), and `determinism` (the lowering repeated under `CONCORDE_CHAOS`).
+- `cargo test --release -p concorde-lower`: unit tests.
 
-Diagnostics (all off by default):
+Diagnostics (off by default):
 
 | knob | what it prints |
 | ---- | -------------- |
-| `CONCORDE_LOWER_TRACE=1` | each shard's counts and time, the slowest function, the merge and replay times; with `CONCORDE_FLAT`, the flat path's times, maxima, batches, where its walks stopped and the check-mode differences |
-| `CONCORDE_LOWER_PROF=1` | exclusive and inclusive time per kind of lowering work, summed over the shards (`prof.rs`; a span costs about 40 ns when on) |
-| `CONCORDE_LOWER_FUNCS=<file>` | every function in id order: name, op count, hashes of its ops' shape and of the ops, whether `main` reaches it; the statics initialized before `main`; the images' sizes and hashes. Diff two files (without the name column, whose drop glue numbers are interner ids) to find what differs between two builds that should give the same bytes, or between sharded and serial lowering. A lowering kept for a later one (the macro host's) writes `<file>.host` |
-| `CONCORDE_CEVAL_LOG=1` | const evaluations that failed (they fall back to calling the initializer); `=2` every value |
-| `CONCORDE_CORO_DEBUG=1` | each coroutine's layout, saved locals and conflicts, each coloured frame's objects, room and conflicts, and why a frame was not coloured; `=2` also a coroutine's ops with their events and folded branches; `=3` the conflict observations |
 | `CONCORDE_STUB_TRACE=1` | the built program writes `concorde stub: <name>` before a stub traps (the testkit's sweep sets it) |
-| `CONCORDE_CALL_TRACE=1` | the built program writes `> <name>` on entering every lowered function, so the last lines before a crash say where it was |
 
 ## The crate
 
 | module | what it does |
 | ------ | ------------ |
-| `worklist.rs`, `worklist/` | `lower_all`: the start (layout tables, `main`, the panic handler, the personality, thread-locals, the entry), then the sharded or serial lowering, the entry wrapper, names, `Stats`; `drain.rs` lowers queued instances and makes stubs; `names.rs` the symbols and `CONCORDE_LOWER_FUNCS` |
+| `worklist.rs`, `worklist/` | `lower_all`: the start (layout tables, `main`, the panic handler, the personality, thread-locals, the entry), then the sharded or serial lowering, the entry wrapper, names, `Stats`; `drain.rs` lowers queued instances and makes stubs; `names.rs` the symbols |
 | `shards.rs`, `shards/`, `canon.rs`, `canon/`, `merge.rs`, `merge_data.rs`, `refs.rs` | lowering on many threads: claims, canonical forms, the merge of the shards' modules and data, the replay of what `main` reaches |
 | `prior.rs` | taking over a previous lowering of the same world (the macro host's) |
 | `cx.rs`, `inst.rs`, `ty.rs`, `adt.rs` | `Cx` (per-shard state: instance table, caches, data logs), instance keys and kinds, type queries, layouts and ADT data |
-| `fx.rs`, `place.rs`, `nodes.rs` | `Fx` (per-function state: frame, places, scopes, drop entries), objects and loads/stores, and the decisions read off the body that the flat walk shares |
+| `fx.rs`, `place.rs`, `nodes.rs` | `Fx` (per-function state: frame, places, scopes, drop entries), objects and loads/stores, body node helpers |
 | `expr*.rs`, `place_expr.rs`, `aggr.rs`, `stmt.rs`, `pat.rs`, `pat_bind.rs` | expressions, places, aggregates, statements, `match` and patterns |
 | `call.rs`, `caller.rs`, `cabi.rs`, `closure.rs`, `dynobj.rs` | calls and their ABI, `#[track_caller]` locations, C aggregates, closures and shims, vtables and upcasting |
 | `drop.rs`, `moves.rs`, `unwind.rs`, `panic.rs`, `async_drop.rs` | drop glue and drop flags, move paths, landing pads, check panics, async drop |
@@ -62,8 +55,6 @@ Diagnostics (all off by default):
 | `ceval.rs`, `interp.rs`, `init_check.rs` | compile-time evaluation of consts and statics on a CPU IR interpreter, validity checks of `mem::zeroed` and friends |
 | `intrinsics*.rs`, `simd*.rs`, `sve.rs`, `wide*.rs`, `half.rs`, `quad.rs`, `llvm.rs`, `arch_table.rs`, `fmt.rs`, `offset_of.rs`, `eii.rs` | intrinsics, SIMD and SVE, 128-bit integers, `f16`, `f128`, core_arch's LLVM intrinsics, `format_args!`, `offset_of!`, externally implementable items |
 | `mangle.rs` | rustc's v0 symbol mangling |
-| `flat/` | the flat lowering path (off by default, "Flat lowering") |
-| `prof.rs` | the `CONCORDE_LOWER_PROF` spans |
 
 ## Everything, once, without rounds
 
@@ -83,11 +74,23 @@ shared) and the module's function ids, images, imports and thread-locals but non
 on a thread of its own until no work is left anywhere. The roots are one queue that all shards take runs of
 consecutive roots from (a `2n`-th of what is left, at least 16 roots: related roots stay together and the shards end
 together). An instance is claimed by the first shard to need it, in a set all shards share, keyed by canonical form
-(`canon.rs`: interner ids of the shared prefix as they are, what a shard added spelled out); the claiming shard queues
-it, every other shard only declares it. A shard takes its own claims newest first (its caches are warm), then the next
-run of roots; with none left it takes another shard's oldest claim, reading the key back into its own interner
+(`canon.rs`: interner ids of the shared prefix as they are, what a shard added spelled out, a type spelled out before
+named again by its number); the set is in 64 stripes with a lock each, and each claim's form is kept by index without a
+lock (one lock for all of it cost about a fifth of lowering's CPU in its waits). The claiming shard queues it, every
+other shard only declares it. A shard takes its own claims newest first (its caches are warm), then the next run of
+roots; with none left it takes another shard's oldest claim, reading the key back into its own interner
 (`canon::decanon`). An idle shard sleeps until work is queued; the work ends when no shard works and nothing is queued
-(a count of tokens). An instance without a canonical form (none in std) is lowered by each shard that needs it.
+(a count of tokens). An instance without a canonical form (a form past 4,096 words: none in std or the cargo corpus)
+is lowered by each shard that needs it.
+
+**What the shards share** (`shared.rs`, `Cx::sh`), each made once per build by the first shard that needs it, a
+function of the world alone: attribute bits per def (the attributes lowering asks about, and whether a fn's instances
+take the hidden caller location), line tables and `Location` file names per file, the EII table, the layouts of the
+types of the shards' common interner prefix (`concorde_layout::LayoutTable`), and const values (`ceval_share.rs`).
+Tried and not kept (no measurable change): instances resolved once per build by `(callee, arguments)` (73% of the
+31k trait-method resolutions with prefix arguments were found there, but a shard's own solver cache answers its
+repeats as fast), the non-generic bodies' monomorphized types, and taking the user crates' roots first (c37_rayon's
+lowering the same).
 
 **The merge** (`merge.rs`, `merge_data.rs`) places everything by what it is, not by which shard made it: the base's
 functions keep their ids, then the roots in root order, then the claimed instances in the order of their canonical
@@ -120,7 +123,7 @@ of the program's. `prior.rs`:
   (`codegen::Undo`).
 - The program's lowering (`Env::prior`) takes that module as its base when it lowers std as the host did
   (`prior::Settings`: the same panic handler, global allocator, `-C panic` and overflow checks, no exported fns; else,
-  and on one thread or with `CONCORDE_FLAT`, a fresh module): a key whose canonical form, written in the host's terms
+  and on one thread, a fresh module): a key whose canonical form, written in the host's terms
   (`prior::HostOlds`), is one of the host's is the host's function (`OnPrior::find` in `Cx::func_id`); only the roots
   the host did not lower are queued; the replay walks the host's logs for its functions; the host's measured functions
   are reused (`prior::measured`).
@@ -233,7 +236,11 @@ message: std's `zero::Channel::send` closure 920 -> 133 KB of frame, `mpmc::send
 - **Open drops** (`drop_parts`, `drop_ladder`): a partially moved value drops its remaining parts in rustc's order, as a
   ladder (while one part is dropped, the later ones are temporaries, so a panic in one drop still drops the rest). A
   temporary a pattern may move a part of is an open drop decided at the end of the statement (`Fx::open_temps`), as
-  rustc's dataflow decides. Drop-flag decisions rustc makes statically are made at run time here.
+  rustc's dataflow decides. Drop-flag decisions rustc makes statically are made at run time here. A `FnOnce` closure's
+  by-value capture of a field path is such a temporary to the patterns that match it (`cap_ent_origin`: `let S0 { c,
+  .. } = w.0;` leaves `w.0.a` to the body's end; M7 `d41_fn_once_capture_part_moved`). The arms after an unguarded `_`
+  or binding are not lowered (rustc builds no code for them), so they make no open drop (`match_expr`; M7
+  `d42_unreachable_arm_no_open_drop`).
 - **Temporaries** follow rustc's rules by the edition of the node's span (`node_edition`: the crate of the macro whose
   expansion wrote its first token; std's `format!` is 2024 in any crate): end of statement; terminating scopes (`if` and
   `while` conditions, branches, loop bodies, arms, `&&` / `||` operands, guards); a block tail's temporaries before its
@@ -284,14 +291,19 @@ program's `#[panic_handler]`; std's machinery prints the message and unwinds (ab
 the caller's own when the caller tracks, else a `Location` constant for the call site (rustc's
 `caller_location_span`: the first token of the outermost macro call that made the node; method calls start at the
 method name). File names are rustc's: std sources as `/rustc/<commit>/library/..` (the commit and sysroot come from
-`build.rs`), a crate's files relative to its root as named on the command line (`--remap-path-prefix` applied). A fn
+`build.rs`), a crate's files relative to its root as named on the command line (`--remap-path-prefix` applied). Lines
+and columns come from a table of line starts per file, made with NEON compares once per build (`shared::newlines`). A fn
 pointer to a tracking fn, and the vtable slot of a method that tracks where its trait declaration does not, go through
 a shim passing the definition's location (instance kind `TRACK`, `closure.rs`).
 
 ## Consts and statics
 
 Compile-time evaluation (`ceval.rs`, `interp.rs`): an initializer (and its callees) is lowered into a scratch module
-(`Cx::scratch_lower`; scratch modules and interpreter stacks are reused) and run on a CPU interpreter of the IR. What
+(`Cx::scratch_lower`; scratch modules and interpreter stacks, 256 KiB to start, are reused) and run on a CPU
+interpreter of the IR. Each const is evaluated once per build: the shards share the values whose key and function
+targets name only their common interner prefix, and failures (`ceval_share.rs`); a non-generic const or static whose
+initializer is a lone integer, `bool` or `char` literal of its own type is that literal's bits without a run
+(`literal_const`). What
 comes back is a `CVal`: the bytes and, per pointer in them, what it points at (`CTarget`: a function by key, a rodata
 string, a static by def, or memory of its own). The interpreter's addresses are high and region-aligned, so a word is a
 pointer exactly when it falls in a region; a frame starts zeroed and the value's padding is zeroed by its type, so equal
@@ -388,7 +400,11 @@ destructors in rustc), and rustc's sizes of the async drop futures.
   rustc's `FnPtrShim`. `become` (`tail_call`) drops every live entry, then `TailCall`; when an argument or the result
   would live in the frame it is an ordinary call.
 - **Closures** (`closure.rs`): captures as fields (by value, by reference, disjoint fields in 2021); `FnOnce` bodies own
-  their by-value captures; closure-to-fn-pointer shims (`REIFY`); `Clone` of tuples and closures clones the fields.
+  their by-value captures and drop those not moved out at their end, after their parameters and locals, in capture
+  order (rustc drops the environment's fields in order; M7 `d39_fn_once_capture_drop_order`); an assignment to such a
+  capture drops the old value only under the capture's flag and sets it again (`cap_ent_flag`: `v.0 = v.0;` drops
+  nothing there; M7 `d40_fn_once_capture_reassigned`); closure-to-fn-pointer shims (`REIFY`); `Clone` of tuples and
+  closures clones the fields.
 - **Virtual calls and vtables** (`dynobj.rs`): vtables per (concrete type, trait ref), slots in rustc's order
   (`vtable_segments`, rustc's `prepare_vtable_segments`), drop, size and align first; supertrait vptrs for upcasting
   (`upcast_meta`: keep the pointer when the target's vtable is a prefix, else load the vptr). A smart-pointer receiver
@@ -447,48 +463,18 @@ names the kept functions with the interner that holds their arguments (the shard
 `#[export_name]` and `#[rustc_std_internal_symbol]` names as written. Differences from rustc's backtraces: no
 `file:line` under std's frames (no DWARF), frames of callees rustc inlines even at `-O0`, late-bound regions erased.
 
-## Flat lowering
+## GPU lowering: path forward
 
-`CONCORDE_FLAT` (off by default; `flat/`): the per-function emission as a data-parallel pass, so it can run on the GPU.
-
-- **The walk** (`flat/build/`, CPU, in the shard where the drain would call `Fx::lower_key`): an `ITEM` instance's typed
-  body walked as the lowerer walks it, making every query of the world the lowerer makes in the same order (types,
-  layouts, drop needs, instances, function ids, promoted data, `Location`s), writing a flat program (`prog.rs`) of the
-  lowerer's helper and `FuncBuilder` calls instead of ops. The decisions read off the body come from the same code as
-  the lowerer's (`nodes::Body`). Where the lowerer would take a path the walk does not cover, the walk stops before
-  anything the lowerer would not do, so what it did is a prefix of the lowerer's work; data it added is undone. A pass
-  over the node kinds and callees stops most such walks before their first query. Covered: literals, locals, paths,
-  calls (direct, method, virtual), constructors, the common intrinsics, `#[track_caller]`, operators with their checks,
-  casts, fields, `&` with promotion, `if`, loops, `break` / `continue` / `return`, plain assignments, tuples, arrays,
-  strings, blocks, `let` of a plain binding, destination passing where its instructions can, without drops.
-- **Emission** (`flat/twin/`, `shaders/flat*.metal`): one thread per function runs its program twice, a count pass and,
-  after a scan, an emit pass, allocating slots and blocks as `FuncBuilder` does: the ops are the lowerer's. The Metal
-  kernel (`fl_run`) is the twin line by line; fuel is one step per loop iteration, at most two per program word, the
-  walk keeps programs under 8,192 words, and a batch is cut so its worst case stays under 25 ms. A thread of its own
-  emits sealed shards (`emit.rs`); the merge copies flat functions to where the lowerer's would go.
-- **Modes**: `check` lowers everything with the lowerer and compares the twin's ops function by function (the gates'
-  `flat:` line must say 0 different); `twin`; `gpu` (batches of at least 4,096 functions on the GPU, the rest through
-  the twin); `gpucheck` (both, compared batch by batch; `CONCORDE_FLAT_GPU_ALL=1` sends the last batch to the GPU too).
-  `twin` and `gpu` give the same executable as the lowerer alone.
-
-Std hello: 34,160 functions walked and equal. It does not win yet: the walk must make every world query the lowerer
-makes, and those (layouts met for the first time in a shard, substitution, instance resolution, `Location`s) are most
-of lowering's time; emission, the part the GPU takes, is 10-15%. Measured on the CPU lowerer (std hello, summed over 16
-shards): repeats within a shard are already cheap (memoizing `mono` across a shard cut its calls 295k -> 122k without
-moving the time), and the first computations duplicated across shards are worth about 30 ms summed, about 2 ms of wall.
-
-### GPU lowering: what would make it win
+The earlier `flat/` prototype (CPU-side AST walk + GPU op emission) was removed because emission is only 10-15% of
+lowering; the per-shard world queries (layouts, substitution, instance resolution) dominated. For GPU lowering to win:
 
 1. A layout table built once per build (type id to size, alignment, scalar class), read by the kernel, with
    substitution as a gather for generic instances; then the walk reduces to the calls.
-2. Each (callee, generic arguments) resolved once per build, between the rounds of a GPU-driven worklist, not per call
+2. Each `(callee, generic arguments)` resolved once per build, between the rounds of a GPU-driven worklist, not per call
    per shard (`MIDDLE.md`'s mono worklist).
-3. Then the per-node decisions on the GPU: count, scan and emit per typed node (an Euler tour of enter, between-children
-   and exit events, positions from the arena's pre-order), drop elaboration as its own pass (scope exits with prefix
-   sums of drop counts), the CPU writing per-node facts only.
-4. No copies: the shards write programs into shared Metal buffers and the merge reads the GPU's output in place.
-5. Coverage: drops, `match` and patterns, closures, aggregates, `format_args!`, indexing, 128-bit values, unsizing, the
-   other intrinsics and instance kinds.
+3. Per-node decisions on the GPU via `concorde_gpu::stage`: count, scan and emit per typed node (Euler tour over
+   unified-memory columns from `docs/GPU-FIRST.md`), with drop elaboration as prefix sums over scope exits.
+4. Zero copies: shared Metal buffers consumed directly by GPU codegen.
 
 ## Not done
 

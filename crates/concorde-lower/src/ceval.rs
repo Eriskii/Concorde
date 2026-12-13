@@ -21,7 +21,6 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, ty};
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The fourth word of an `UNEVAL` const that names a const item (`[UNEVAL, def, args, CONST_ITEM]`); the header
@@ -53,7 +52,7 @@ pub struct Scratch {
     /// differs at compile time (`const_eval_select`'s const arm, the const heap, `ptr_guaranteed_cmp`).
     pub mode: bool,
     /// Consts whose evaluation failed (with why): they are not tried again.
-    failed: HashMap<(u32, u32, Vec<u32>), String>,
+    failed: FxMap<(u32, u32, Vec<u32>), String>,
     /// Values placed in the current module (`install`), by the address of their `Rc`: their data offsets.
     installed: FxMap<usize, (Rc<CVal>, u32)>,
     /// A const an evaluation `NEST` levels deep needed (with its type): the evaluations under way stop, and the
@@ -176,11 +175,11 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
 struct ModState {
     fids: FxMap<Key, concorde_codegen::ir::FuncId>,
     queue: Vec<Key>,
-    strs: HashMap<Vec<u8>, u32>,
+    strs: FxMap<Vec<u8>, u32>,
     vtables: FxMap<(u32, u32), u32>,
     statics: FxMap<u32, u32>,
     static_list: Vec<(u32, u32, u32)>,
-    locs: HashMap<(String, u32, u32), u32>,
+    locs: FxMap<(u32, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
     installed: FxMap<usize, (Rc<CVal>, u32)>,
@@ -204,7 +203,6 @@ impl Cx<'_> {
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
     pub fn eval_const(&mut self, def: u32, args: &[u32]) -> R<Rc<CVal>> {
-        let _p = crate::prof::span(crate::prof::sp::CEVAL);
         let (d, a) = match self.lc.tcx.solver.resolve_instance(def, args, 0) {
             Instance::Item { def, args } => (def, args),
             other => return Err(format!("const {} resolves to {other:?}", self.path(def))),
@@ -383,7 +381,7 @@ impl Cx<'_> {
             return self.eval_level(key, t);
         }
         let mut stack = vec![(key, t)];
-        let mut scanned: std::collections::HashSet<Key> = Default::default();
+        let mut scanned: concorde_cpu::FxSet<Key> = Default::default();
         loop {
             let (k, t) = stack.last().cloned().ok_or("const eval: empty stack")?;
             // The consts and statics its initializer names go first (a chain is then evaluated from its end, each
@@ -466,6 +464,23 @@ impl Cx<'_> {
         if self.const_active.contains(&ckey) {
             return Err(format!("const evaluation cycle at {}", self.path(def)));
         }
+        // Evaluated by another shard (`ceval_share.rs`).
+        if let Some(r) = self.shared_const(&key) {
+            match &r {
+                Ok(v) => {
+                    self.const_vals.insert(ckey, v.clone());
+                }
+                Err(e) => {
+                    self.ceval.failed.insert(ckey, e.clone());
+                }
+            }
+            return r;
+        }
+        if let Some(v) = self.literal_const(&key, t) {
+            let v = Rc::new(v);
+            self.const_vals.insert(ckey, v.clone());
+            return Ok(v);
+        }
         if self.const_active.len() >= NEST {
             self.ceval.need = Some((key, t));
             return Err(NEEDED.into());
@@ -487,6 +502,7 @@ impl Cx<'_> {
         // (What the scratch module addresses is not what the function being lowered addresses.)
         let static_refs = self.static_refs.len();
         // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
+        let key_s = key.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key, &tl)));
         self.ceval.mode = mode;
         self.static_refs.truncate(static_refs);
@@ -505,19 +521,15 @@ impl Cx<'_> {
             Ok(v) => Rc::new(v),
             Err(e) => {
                 let e = format!("evaluating a const of {}: {e}", self.path(def));
-                if std::env::var_os("CONCORDE_CEVAL_LOG").is_some() {
-                    eprintln!("[ceval] {e}");
-                }
                 // (A cycle depends on what is being evaluated around it.)
                 if !e.contains("const evaluation cycle") {
+                    self.share_const(&key_s, Err(&e));
                     self.ceval.failed.insert(ckey, e.clone());
                 }
                 return Err(e);
             }
         };
-        if std::env::var_os("CONCORDE_CEVAL_LOG").is_some_and(|x| x == "2") {
-            eprintln!("[ceval] {} = {:?}", self.path(def), v);
-        }
+        self.share_const(&key_s, Ok(&v));
         self.const_vals.insert(ckey, v.clone());
         Ok(v)
     }
@@ -550,7 +562,7 @@ impl Cx<'_> {
     /// pointer, `tl` its layout.
     fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, tl: &crate::ty::TL) -> R<CVal> {
         let (n, align) = (tl.size as usize, tl.align);
-        let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut lowered: concorde_cpu::FxSet<u32> = Default::default();
         let mut statics = 0;
         loop {
             // The statics the lowered code addresses get their values when the run first reads them (a const may read
@@ -746,11 +758,6 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// Forgets the values placed at data offsets from `data` on (a flat walk that stopped took them out again).
-    pub fn forget_installed(&mut self, data: usize) {
-        self.ceval.installed.retain(|_, (_, o)| (*o as usize) < data);
-    }
-
     /// Writes `v` over the room at data offset `off` of `m` (a static of a scratch module), with its pointers.
     fn install_at(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
         let o = off as usize;
@@ -793,7 +800,7 @@ impl Cx<'_> {
     /// `t` with every const that names a const item or is an anonymous const replaced by its value (array lengths);
     /// `args` are the generic arguments of the instance whose types are being made concrete.
     pub fn eval_consts(&mut self, t: u32, args: &[u32]) -> R<u32> {
-        if t == 0 || t == u32::MAX {
+        if t == 0 || t == u32::MAX || !self.has_uneval(t) {
             return Ok(t);
         }
         let al = self.tcx().intern_list(args);
@@ -881,6 +888,28 @@ impl Cx<'_> {
         };
         self.evald.insert((t, al), r);
         Ok(r)
+    }
+
+    /// Whether `t` holds an unevaluated const anywhere (`eval_consts` returns any other type as it is), by type, cached:
+    /// most types hold none, and answering that without interning the arguments or walking the type again took most of
+    /// `eval_consts`' time.
+    fn has_uneval(&mut self, t: u32) -> bool {
+        if t == 0 || t == u32::MAX {
+            return false;
+        }
+        if let Some(&b) = self.uneval.get(&t) {
+            return b;
+        }
+        let b = if t & CONST_TAG != 0 {
+            let c = t & !CONST_TAG;
+            c != 0 && self.tcx().list(c).first() == Some(&ck::UNEVAL)
+        } else {
+            let mut kids = vec![];
+            self.tcx().kids(t, &mut kids);
+            kids.into_iter().any(|k| self.has_uneval(k))
+        };
+        self.uneval.insert(t, b);
+        b
     }
 
     /// Array lengths and generic arguments in ADT field types that the header lowering left as `ERROR(const-expr)`

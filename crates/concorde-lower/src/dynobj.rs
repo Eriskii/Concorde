@@ -129,6 +129,17 @@ impl Cx<'_> {
         tcx.mk(tk::DYN, lid, 0)
     }
 
+    /// The slots of the vtable of `dynty`: drop, size and align, then its methods and vptrs.
+    pub fn vtable_slots(&mut self, dynty: u32) -> u32 {
+        let segs = self.lc.tcx.solver.vtable_segments(dynty);
+        let mut n = 3;
+        for ((tr, _), first, vptr) in segs {
+            let m = self.w.trait_fns.get(&tr).map_or(0, |v| v.len() as u32);
+            n = n.max(if m > 0 { first + 1 } else { first }).max(vptr.map_or(0, |v| v + 1));
+        }
+        n
+    }
+
     /// Whether `t` implements the traits of the object type `dynty` (its principal with its arguments, and its auto
     /// traits), so that it unsizes to it.
     pub fn implements_dyn(&mut self, t: u32, dynty: u32) -> bool {
@@ -194,6 +205,10 @@ impl Fx<'_, '_, '_> {
                     p
                 }
             });
+        }
+        // A target without methods (`dyn MetaSized`, `dyn Send`-like markers): any vtable serves (drop, size, align).
+        if self.cx.lc.tcx.solver.vtable_segments(to).iter().all(|s| s.2.is_none()) && self.cx.vtable_slots(to) == 3 {
+            return Ok(old);
         }
         Err(format!("upcast {} to {}: not a supertrait", self.cx.show(from), self.cx.show(to)))
     }

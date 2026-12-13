@@ -191,6 +191,11 @@ pub struct Fx<'c, 'a, 'm> {
     pub cur_call: Option<u32>,
     /// `&CONST[i]`: the next `index_place` promotes its array base (`ref_expr`).
     pub promote_base: bool,
+    /// While an or-pattern binds (`bind_or`): the binding roots declared in it, which every alternative shares.
+    pub or_roots: Option<Vec<u32>>,
+    /// Bindings of an or-pattern's later alternatives the body's alias table does not link to the first's (pattern
+    /// parameters): binding node -> the first alternative's (`binding_root`).
+    pub or_alias: FxMap<u32, u32>,
     /// The edition of the crate whose body is lowered: a block's tail temporaries are dropped before its locals in
     /// 2024, after them before (`block_expr`).
     pub edition: u16,
@@ -283,6 +288,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             become_call: None,
             cur_call: None,
             promote_base: false,
+            or_roots: None,
+            or_alias: FxMap::default(),
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,

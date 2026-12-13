@@ -87,7 +87,9 @@ impl Fx<'_, '_, '_> {
         match v {
             V::Sc(s, _) => Ok(s),
             V::Mem(p) => Ok(self.ld(p, ty)),
-            V::Zst => Err("scalar expected, got a zero-sized value".into()),
+            // In a well-typed body only a diverging expression (`if (return) {}`, `true || return false`, `while break
+            // 'a {}`: of type `!`, never coerced) gives no value where a scalar is used; what uses it is unreachable.
+            V::Zst => Ok(self.tmp(ty)),
         }
     }
 

@@ -62,8 +62,9 @@ impl Chk<'_> {
         if ef[0] != tk::ADT || ef[1] != et[1] || !self.unsized_tail(to) {
             return false;
         }
+        // (A literal's class variable is a sized number whatever it becomes: no need to wait.)
         let tail = self.struct_tail(from);
-        self.is_unresolved_var(tail)
+        self.is_unresolved_var(tail) && !self.is_lit_var(tail)
     }
 
     /// `from: Unsize<to>` for two structs of the same def: their last fields' types unsize (recursively), so the
@@ -78,7 +79,7 @@ impl Chk<'_> {
             let (Some(fa), Some(fb)) = (self.last_field_ty(a), self.last_field_ty(b)) else { return false };
             match (self.kind(fa), self.kind(fb)) {
                 (tk::ARRAY, tk::SLICE) => return true,
-                (ka, tk::DYN) => return ka != tk::DYN && ka != tk::INFER,
+                (ka, tk::DYN) => return ka != tk::DYN && (ka != tk::INFER || self.is_lit_var(fa)),
                 (tk::ADT, tk::ADT) => (a, b) = (fa, fb),
                 _ => return false,
             }

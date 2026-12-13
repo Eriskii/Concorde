@@ -328,11 +328,36 @@ impl Chk<'_> {
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
+                // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`: the source decides first (an unsizing, not
+                // a unification).
+                if self.phase == 0
+                    && ((self.kind(sb) == tk::DYN && self.is_unresolved_var(sa)) || self.struct_unsize_waits(sa, sb))
+                {
+                    return Fire::Wait;
+                }
                 // `&mut []` to `*mut [T]`: the reborrow unsized from array to slice (as `&[T; N]` to `&[T]`), then the
                 // reference to raw pointer.
                 if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
                     let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
                     self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+                    self.record_adj(p.node, Adj::Unsize);
+                } else if self.kind(sb) == tk::DYN
+                    && ((self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)))
+                        || self.is_upcast(sa, sb))
+                {
+                    // `&T` to `*const dyn Tr` (and `&dyn Sub` to `*const dyn Super`): the reference unsizes, then
+                    // becomes the raw pointer.
+                    if self.kind(sa) != tk::DYN {
+                        self.unsize_hint(bi, sa, sb);
+                    }
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+                    self.record_adj(p.node, Adj::Unsize);
+                } else if self.is_struct_unsize(sa, sb) {
+                    // `&S<A>` to `*const S<dyn Tr>`.
+                    self.struct_unsize_unify(bi, sa, sb);
                     self.record_adj(p.node, Adj::Deref { overloaded: false });
                     self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
                     self.record_adj(p.node, Adj::Unsize);

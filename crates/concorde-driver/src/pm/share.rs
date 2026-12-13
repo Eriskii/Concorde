@@ -142,7 +142,8 @@ pub fn build(
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let exe = dir.join("host");
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), None);
+    let ovf = pm_overflow_checks(graph, pms);
+    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), ovf, None);
     let host_graph = crate::libs::graph(&root, &host_cfg)?;
     // A host whose crates use proc macros needs a host of its own: the two worlds of `mod.rs` build it.
     if !used(&host_graph, true)?.is_empty() {
@@ -225,7 +226,10 @@ pub fn build(
             let th = Instant::now();
             let _span = trace::span("proc-macro host (build and start, in the shared world)");
             let (tx, handed) = std::sync::mpsc::channel();
-            let ho = Handoff::new(tx, take_typed && take_lowering());
+            // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
+            // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches.
+            let same = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
+            let ho = Handoff::new(tx, take_typed && take_lowering() && same);
             let job = HostJob(front, side);
             let threads = cfg.threads;
             let h = std::thread::Builder::new()

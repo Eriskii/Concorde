@@ -2105,6 +2105,15 @@ lowering in two parts"):
   (`Tail::fresh`), the program's splice faulted its columns in (15-18 ms against 8-10 for the host's world) and the type
   stage's first command buffer waited 7 ms for the driver to make its tables resident.
 
+**Release builds** (`-O`, overflow checks off). The program's lowering starts from the host's only with the same
+settings (`prior::Settings`), and the host was always built with overflow checks on: an `-O` program lowered everything
+again (58-62 ms instead of 5). The host's root now takes its proc-macro crates' overflow checks when they agree
+(`pm::pm_overflow_checks`; rustc instantiates std's `#[rustc_inherit_overflow_checks]` fns in each proc-macro crate,
+with its own `-C overflow-checks`), so a Cargo release build, whose proc macros get the profile's overflow checks,
+lowers on the host's; with settings that still differ (known before the host's back end: overflow checks, `-C panic`)
+part B is left out. `speed/derived.rs -O` with the macro crate built `-O` against `by_hand.rs -O`, medians of 7, load
+11-16: main 375.1 ms, this branch 315.5 (hand-written 223.1 and 221.5): 1.68x -> 1.42x.
+
 Tried and not kept (medians of 5-7 interleaved builds against main, load 8-16): part B lowering everything again (no
 prior: simplest, but 45% more CPU beside the front: the program's proc macros 8.5 -> 16-22 ms, its splice 10 -> 15,
 no gain at 16 shards, 10-20 ms at 8); part B at the utility class (no better than 8 shards at the default class); part

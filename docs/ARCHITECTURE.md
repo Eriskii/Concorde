@@ -383,7 +383,9 @@ program's (its libraries, a stub crate per proc-macro crate, the user crate), lo
   starts from (docs/LOWER.md, "The host's own lowering in two parts"). Every std body is still lowered once per run, and the program's
   executable keeps what it reaches (its data image holds the host's data too). `CONCORDE_PM_SHARE=check` lowers
   everything again (a program whose `#[panic_handler]`, `#[global_allocator]`, exported fns, `-C panic` or overflow
-  checks differ from the host's does too).
+  checks differ from the host's does too; the host's overflow checks, which std's `#[rustc_inherit_overflow_checks]`
+  fns follow, are its proc-macro crates' when they agree, as rustc instantiates those fns in each proc-macro crate: a
+  Cargo release build's proc macros and program agree, and its program starts from the host's lowering).
 - *Code generation.* As for any program, over the whole module.
 
 `CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).

@@ -87,8 +87,6 @@ pub(crate) fn back(
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
     let keep = host.is_some();
-    let Crates { abs, shown, strip, .. } = cr;
-    let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
     expand_diags(&front);
     if body_hash() {
         front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
@@ -105,7 +103,7 @@ pub(crate) fn back(
 
     let t = Instant::now();
     let span = trace::span("tables");
-    let strips = vec![strip, format!("{}/", abs.parent().unwrap().to_string_lossy())];
+    let strips = vec![cr.strip.clone(), format!("{}/", cr.abs.parent().unwrap().to_string_lossy())];
     let span_d = trace::span("tables: dump");
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
@@ -122,37 +120,8 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
     let lib_ids = lib_crates(&world.ld, &cr.libs);
-    // The files of the user crate (the loader's last crate): what its dep-info lists.
-    let user_files = {
-        let last = world.ld.crates.len().saturating_sub(1);
-        let files = world.ld.files.iter().filter(|f| f.crate_id as usize == last).map(|f| f.path.clone());
-        let data = world
-            .ld
-            .data
-            .iter()
-            .filter(|d| world.ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
-        files.chain(data.map(|d| d.path.clone())).collect()
-    };
-    // The user crate's entry first (its `Location` paths), then the libraries'.
-    let name = cr.name.as_str();
-    let user_entry = concorde_lower::inst::LibKrate {
-        krate: user,
-        file: shown.clone(),
-        root: abs.clone(),
-        overflow_checks: cfg.overflow_checks,
-        disambiguator: crate::libs::disambiguator(name, &cfg.metadata),
-        optimize: cfg.optimize,
-    };
-    let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
-        .chain(cr.libs.iter().zip(&lib_ids).filter_map(|((_, m), id)| {
-            let krate = (*id)?;
-            let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
-            let disambiguator = crate::libs::disambiguator(&m.name, &m.metadata);
-            // (A library takes the user crate's optimization level.)
-            let optimize = cfg.optimize;
-            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator, optimize })
-        }))
-        .collect();
+    let user_files = user_files(&world.ld);
+    let lib_krates = lib_krates(cfg, cr, user, &lib_ids);
     // The libraries whose type errors fail the build as the user crate's do: those outside Cargo's registry (path
     // dependencies, workspace members, `--extern` sources). A registry crate compiles with rustc, so an error the
     // checker finds in one is the checker's gap: it is listed and counted like the std graph's (docs/TYPES.md, rule
@@ -174,20 +143,7 @@ pub(crate) fn back(
     let tables_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let env_thread = {
         let (early, later, threads, tables_done) = (early.clone(), later.clone(), cfg.threads, tables_done.clone());
-        std::thread::spawn(move || {
-            let (sw, tcx, (_, defs)) = early.wait();
-            let t = Instant::now();
-            let _s = trace::span("param envs");
-            // The table goes to the check as soon as it is made, from the thread that makes it; none if that fails.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let low = || !tables_done.load(Relaxed);
-                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, e| {
-                    let _ = later.set(Some((t, e)));
-                })
-            }));
-            let _ = later.set(None);
-            ms(t)
-        })
+        std::thread::spawn(move || env_table(&early, &later, threads, &tables_done))
     };
     let specs = &world.corpus.specs;
     // In a world shared with the macro host, the bodies the host's check typed are taken from it: only the others are
@@ -216,17 +172,13 @@ pub(crate) fn back(
 
     // Which crates, which bodies (picked by the tables' thread).
     let (sw, tcx, (linked, defs)) = early.get().expect("the tables put the solver world");
-    // In a world shared with the macro host, the bodies the host's check typed are taken from it: only the others are
-    // prepared and checked here.
-    let (own, hosts): (Vec<u32>, Vec<u32>);
-    let (defs, host_defs): (&[u32], &[u32]) = match &from_host {
-        Some(h) => {
-            own = defs.iter().copied().filter(|d| !h.typed.contains_key(d)).collect();
-            hosts = body_defs(&tables.facts, sw, linked).into_iter().filter(|d| h.typed.contains_key(d)).collect();
-            (&own, &hosts)
-        }
-        None => (defs, &[]),
+    // In a world shared with the macro host, the bodies the host's check typed are taken from it (`pick` left them
+    // out of `defs`): only the others are prepared and checked here.
+    let host_defs: Vec<u32> = match &from_host {
+        Some(h) => body_defs(&tables.facts, sw, linked).into_iter().filter(|d| h.typed.contains_key(d)).collect(),
+        None => vec![],
     };
+    let (defs, host_defs) = (defs.as_slice(), host_defs.as_slice());
     // The signature consts of the host's world (its defs) are the host's too.
     let host_n_real = from_host.as_ref().map_or(0, |h| h.n_real);
     let from_host_def = |d: u32| d < host_n_real;
@@ -522,60 +474,18 @@ pub(crate) fn back(
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
     }
-    // Type errors: the user crate's fail the build (docs/TYPES.md, rules 240-259), the std graph's are the stubs and the
-    // scoreboard's counts above.
-    {
-        let all = std::env::var_os("CONCORDE_TYPE_ERRORS").is_some();
-        let mut user_found = vec![];
-        let mut listed = vec![];
-        for &(d, why) in &batch.fails {
-            let k = p.facts.krate.get(d as usize).copied().unwrap_or(u32::MAX);
-            if k == user || own_libs.contains(&k) || all {
-                let msg = format!("body not prepared: {why}");
-                let e = crate::errors::Found { def: d, kind: 0, msg, at: None, node: u32::MAX, node_kind: "-" };
-                if k == user || own_libs.contains(&k) {
-                    user_found.push(e.clone());
-                }
-                listed.push((k, e));
-            }
+    // Type errors: those of the user crate and of its own libraries fail the build (docs/TYPES.md, rules 240-259), the
+    // std graph's are the stubs and the scoreboard's counts above.
+    let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
+    let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
+    let typed = ordered.iter().map(|tb| &**tb).zip(&tr.verdicts);
+    let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
+    let failing = crate::errors::of_build(&places, &p.facts, &p.sworld, &p.tcx, &batch.fails, typed, &own, names);
+    if !failing.is_empty() {
+        if !cfg.keep_going {
+            return Err(crate::errors::report(&failing, &p.facts));
         }
-        // The libraries compiled from source are checked here, in the program's build (their own `concorde rustc`
-        // compiles nothing): their errors fail the build as the user crate's do.
-        let own = |k: u32| k == user || own_libs.contains(&k);
-        for (tb, v) in ordered.iter().zip(&tr.verdicts) {
-            // (A clean body may still carry lenient errors, recorded only for the list.)
-            if *v == Verdict::Clean && (!all || tb.errors.is_empty()) {
-                continue;
-            }
-            let k = p.facts.krate.get(tb.def as usize).copied().unwrap_or(u32::MAX);
-            if own(k) || all {
-                for e in crate::errors::of_body(&world.ex, tb, v, &cfg.file) {
-                    if own(k) && e.kind & concorde_check::errors::ek::LENIENT == 0 {
-                        user_found.push(e.clone());
-                    }
-                    listed.push((k, e));
-                }
-            }
-        }
-        let at = |n: u32| crate::errors::arena_place(&world.ex, &world.merged_old, n, &cfg.file);
-        for &k in std::iter::once(&user).chain(&own_libs) {
-            for e in crate::errors::of_headers(&p.sworld, &p.tcx, &p.facts, k, &at) {
-                if e.kind & concorde_check::errors::ek::LENIENT == 0 {
-                    user_found.push(e.clone());
-                }
-                listed.push((k, e));
-            }
-        }
-        if all {
-            let names: Vec<String> = world.corpus.specs.iter().map(|s| s.name.clone()).collect();
-            crate::errors::list(&listed, &p.facts, &names);
-        }
-        if !user_found.is_empty() {
-            if !cfg.keep_going {
-                return Err(crate::errors::report(&user_found, &p.facts));
-            }
-            sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", user_found.len()));
-        }
+        sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
     }
     std::thread::spawn(move || drop(ordered));
     // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were
@@ -634,6 +544,7 @@ pub(crate) fn back(
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
     let shards = LOWER_SHARDS;
+    let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
     // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
     // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
@@ -651,29 +562,8 @@ pub(crate) fn back(
         if let Some(t) = typed.as_mut().filter(|_| ho.lowering) {
             t.pending = Some(pending_rx);
         }
-        let env_a = concorde_lower::Env {
-            facts: &p.facts,
-            sworld: &p.sworld,
-            dump: &dump,
-            tcx: p.tcx,
-            user_krate: user,
-            libs: lib_krates.clone(),
-            user_file: cfg.file.clone(),
-            panic_abort: cfg.panic_abort,
-            overflow_checks: cfg.overflow_checks,
-            ctx: Some(&world.ctx),
-            adts: Some(adts.0.clone()),
-            prior: None,
-            ahead: ahead.lower.take(),
-        };
-        let lo_a = concorde_lower::Opts {
-            roots: vec![],
-            keep_going: cfg.keep_going,
-            shards,
-            threads: cfg.threads,
-            import_check: Some(crate::codegen::missing_of),
-            keep: ho.lowering,
-        };
+        let env_a = lw.env(p.tcx, &world.ctx, adts.0.clone(), None, ahead.lower.take());
+        let lo_a = lw.opts(vec![], shards, Some(crate::codegen::missing_of), ho.lowering);
         // The expander goes back to the program's front: the second part reads a copy of it (made beside the check, or
         // here beside the first part).
         let span = trace::span("lower (what the macro host's main reaches)");
@@ -728,29 +618,9 @@ pub(crate) fn back(
                 };
                 let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
                 let tcx = prior_a.tcx.clone();
-                let env = concorde_lower::Env {
-                    facts: &p.facts,
-                    sworld: &p.sworld,
-                    dump: &dump,
-                    tcx,
-                    user_krate: user,
-                    libs: lib_krates.clone(),
-                    user_file: cfg.file.clone(),
-                    panic_abort: cfg.panic_abort,
-                    overflow_checks: cfg.overflow_checks,
-                    ctx: Some(&ctx),
-                    adts: Some(adts.0),
-                    prior: Some(concorde_lower::prior::OnPrior::same_world(*prior_a)),
-                    ahead: None,
-                };
-                let lo = concorde_lower::Opts {
-                    roots,
-                    keep_going: cfg.keep_going,
-                    shards,
-                    threads: cfg.threads,
-                    import_check: None,
-                    keep: true,
-                };
+                let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
+                let env = lw.env(tcx, &ctx, adts.0, prior, None);
+                let lo = lw.opts(roots, shards, None, true);
                 let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
                 let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
                 if ls.prior_funcs == 0 {
@@ -767,30 +637,9 @@ pub(crate) fn back(
         std::mem::forget(dump);
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
-    let env = concorde_lower::Env {
-        facts: &p.facts,
-        sworld: &p.sworld,
-        dump: &dump,
-        tcx: p.tcx,
-        user_krate: user,
-        libs: lib_krates.clone(),
-        user_file: cfg.file.clone(),
-        panic_abort: cfg.panic_abort,
-        overflow_checks: cfg.overflow_checks,
-        ctx: Some(&world.ctx),
-        adts: Some(adts.0),
-        prior,
-        ahead: ahead.lower.take(),
-    };
+    let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
-    let lo = concorde_lower::Opts {
-        roots,
-        keep_going: cfg.keep_going,
-        shards,
-        threads: cfg.threads,
-        import_check: Some(crate::codegen::missing_of),
-        keep,
-    };
+    let lo = lw.opts(roots, shards, Some(crate::codegen::missing_of), keep);
     crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
@@ -837,6 +686,111 @@ pub(crate) fn back(
     // about 1 GB less to walk (docs/SPEED.md, "Exit").
     std::mem::forget(dump);
     generate(cfg, sc, cr, world, m, ls, (p.facts, p.sworld), root_const, missing, keep, typed_out, user_files)
+}
+
+/// The files of the user crate (the loader's last crate): what its dep-info lists.
+fn user_files(ld: &concorde_load::Loaded) -> Vec<std::path::PathBuf> {
+    let last = ld.crates.len().saturating_sub(1);
+    let files = ld.files.iter().filter(|f| f.crate_id as usize == last).map(|f| f.path.clone());
+    let data =
+        ld.data.iter().filter(|d| ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
+    files.chain(data.map(|d| d.path.clone())).collect()
+}
+
+/// The crates lowering counts as the user's (`concorde_lower::Env::libs`): the user crate (`user`) first, for its
+/// `Location` paths, then the libraries `cr.libs` that were loaded (`lib_ids`: their crate indices), each with the
+/// user crate's optimization level.
+fn lib_krates(cfg: &Cfg, cr: &Crates<'_>, user: u32, lib_ids: &[Option<u32>]) -> Arc<[concorde_lower::inst::LibKrate]> {
+    let user_entry = concorde_lower::inst::LibKrate {
+        krate: user,
+        file: cr.shown.clone(),
+        root: cr.abs.clone(),
+        overflow_checks: cfg.overflow_checks,
+        disambiguator: crate::libs::disambiguator(&cr.name, &cfg.metadata),
+        optimize: cfg.optimize,
+    };
+    let libs = cr.libs.iter().zip(lib_ids).filter_map(|((_, m), id)| {
+        Some(concorde_lower::inst::LibKrate {
+            krate: (*id)?,
+            file: m.given.clone(),
+            root: m.root.clone(),
+            overflow_checks: m.overflow_checks,
+            disambiguator: crate::libs::disambiguator(&m.name, &m.metadata),
+            optimize: cfg.optimize,
+        })
+    });
+    std::iter::once(user_entry).chain(libs).collect()
+}
+
+/// The param env table of every def with a body (`concorde_check::gpu::env`), built as soon as the tables put the solver
+/// world and the interner into `early`, and handed to the check through `later` as soon as it is made (none if that
+/// fails); at the utility class until the tables are done (`tables_done`). Returns its wall ms.
+fn env_table(
+    early: &Early<(Vec<bool>, Vec<u32>)>,
+    later: &EnvLater,
+    threads: usize,
+    tables_done: &std::sync::atomic::AtomicBool,
+) -> f64 {
+    let (sw, tcx, (_, defs)) = early.wait();
+    let t = Instant::now();
+    let _s = trace::span("param envs");
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let low = || !tables_done.load(Relaxed);
+        concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, e| {
+            let _ = later.set(Some((t, e)));
+        })
+    }));
+    let _ = later.set(None);
+    ms(t)
+}
+
+/// What every lowering of a build takes besides its interner, its Metal context and what it starts from (`env`), and
+/// its roots (`opts`).
+struct Lowering<'a> {
+    cfg: &'a Cfg,
+    facts: &'a concorde_check::facts::Facts,
+    sworld: &'a concorde_ty::solve_cpu::World,
+    dump: &'a concorde_ty::dump::Dump<'a>,
+    user: u32,
+    libs: Arc<[concorde_lower::inst::LibKrate]>,
+}
+
+impl<'a> Lowering<'a> {
+    fn env(
+        &self,
+        tcx: concorde_ty::solve_cpu::Tcx,
+        ctx: &'a concorde_gpu::MetalContext,
+        adts: concorde_layout::AdtTable,
+        prior: Option<concorde_lower::prior::OnPrior>,
+        ahead: Option<concorde_lower::Ahead>,
+    ) -> concorde_lower::Env<'a> {
+        concorde_lower::Env {
+            facts: self.facts,
+            sworld: self.sworld,
+            dump: self.dump,
+            tcx,
+            user_krate: self.user,
+            libs: self.libs.clone(),
+            user_file: self.cfg.file.clone(),
+            panic_abort: self.cfg.panic_abort,
+            overflow_checks: self.cfg.overflow_checks,
+            ctx: Some(ctx),
+            adts: Some(adts),
+            prior,
+            ahead,
+        }
+    }
+
+    fn opts(
+        &self,
+        roots: Vec<u32>,
+        shards: usize,
+        import_check: Option<fn(&[String]) -> Vec<bool>>,
+        keep: bool,
+    ) -> concorde_lower::Opts {
+        let (keep_going, threads) = (self.cfg.keep_going, self.cfg.threads);
+        concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep }
+    }
 }
 
 /// The defs with a body to lower (`defs` checked, `host_defs` the macro host's, `fails` those that failed before the

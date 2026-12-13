@@ -392,7 +392,16 @@ fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
 /// faulted in), applying `cfg_attr` to each row on the way, and checks that every file's nodes nest (`nested`): the
 /// later stages, GPU kernels among them, index with these sizes and parents. An expander arena whose subtree sizes are
 /// not consistent (a parse error, which the front stops at before this) fails here instead of reaching them.
-pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Result<(Merged, Cols), String> {
+/// With `limit`, only the crates before that expander id: the host's world of a build that shares its world with its
+/// macro host (`run_shared`), whose nodes are the first ones of the whole world's (the crates are emitted in order).
+pub fn splice(
+    ex: &Expander,
+    ld: &Loaded,
+    map: &CrateMap,
+    mut cols: Cols,
+    limit: Option<usize>,
+) -> Result<(Merged, Cols), String> {
+    let n_crates = limit.unwrap_or(map.to_load.len()).min(map.to_load.len());
     let n_old = ex.arena.len();
     if cols.cap() < n_old {
         return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
@@ -407,11 +416,11 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
         (h.join().expect("splice: ranks thread panicked"), exp_at)
     });
     // Files by crate, in load order.
-    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; map.to_load.len()];
+    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
     for (fi, f) in ld.files.iter().enumerate() {
         let c = map.to_ex[f.crate_id as usize];
         let root = ld.file_node[fi];
-        if c == NONE || root == NONE || !matches!(f.kind, FileKind::Root | FileKind::Module) {
+        if c == NONE || c as usize >= n_crates || root == NONE || !matches!(f.kind, FileKind::Root | FileKind::Module) {
             continue;
         }
         // A module file the expander never linked (its `mod` is dead or was never reached) is not part of the crate.
@@ -583,7 +592,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
     };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);
-    for c in 0..map.to_load.len() {
+    for c in 0..n_crates {
         let lo = end;
         while pi < order.len() && order[pi].0 == c {
             let (fi, b) = (order[pi].1, base[pi]);

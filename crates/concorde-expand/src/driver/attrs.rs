@@ -153,9 +153,15 @@ impl Expander {
         let mut items = std::mem::take(&mut self.attr_pending);
         items.sort_unstable();
         items.dedup();
+        // The crates held back (`pm_hold_crates`: a program's, while its macro host's crates expand) wait.
+        let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
         for item in items {
             let n = item as usize;
             if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
+                continue;
+            }
+            if held_from != u16::MAX && self.crate_of(item) >= held_from {
+                self.attr_pending.push(item);
                 continue;
             }
             let Some((attr, m, content)) = self.attr_macro_of(n).filter(|x| pm_turn || matches!(x.1, Custom::Rules(_)))

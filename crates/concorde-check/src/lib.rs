@@ -36,6 +36,7 @@ pub mod oracle;
 pub mod prep;
 pub mod probe;
 pub mod qpath;
+pub mod remap;
 pub mod result;
 pub mod round;
 pub mod session;

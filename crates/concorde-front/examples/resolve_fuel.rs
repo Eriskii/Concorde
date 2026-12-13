@@ -55,7 +55,7 @@ fn main() -> Result<(), String> {
     let cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
     let mut tb = upload::TokBufs::alloc(&ctx, &ex)?;
     upload::par(tb.tasks(&ex));
-    let (merged, cols) = splice::splice(&ex, &ld, &map, cols)?;
+    let (merged, cols) = splice::splice(&ex, &ld, &map, cols, None)?;
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
     let input = staged.resolve_input();
     eprintln!(

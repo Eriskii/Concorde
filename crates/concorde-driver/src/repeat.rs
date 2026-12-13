@@ -1,6 +1,7 @@
 //! Development aid: lowering timed alone (`CONCORDE_LOWER_REPEAT`, docs/SPEED.md "How to measure").
 
-use crate::pipeline::{LOWER_CAPS, cpu_ms};
+use crate::check::cpu_ms;
+use crate::pipeline::LOWER_CAPS;
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::ModuleBuf;
 use std::time::Instant;

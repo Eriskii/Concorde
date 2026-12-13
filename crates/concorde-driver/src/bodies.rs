@@ -25,9 +25,13 @@ pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, libs:
         roots.extend(specs[user as usize].deps.iter().filter(|d| d.0 == "test").map(|d| d.1));
     }
     for d in 0..w.defs.len() as u32 {
-        if w.kind(d) == dk::EXTERN_CRATE && f.krate.get(d as usize).is_some_and(|k| users.contains(&(*k as usize))) {
+        let Some(&k) = f.krate.get(d as usize) else { continue };
+        if w.kind(d) == dk::EXTERN_CRATE && users.contains(&(k as usize)) {
             let name = f.syms.get(w.defs[d as usize].name as usize).map(String::as_str).unwrap_or("");
-            roots.extend(by_name(name));
+            // The crate the name finds in the crate's extern prelude (two crates of one name may be loaded: a
+            // proc-macro crate in the macro host's part of a shared world and its stub in the program's), else by name.
+            let dep = specs.get(k as usize).and_then(|s| s.deps.iter().find(|x| x.0 == name)).map(|x| x.1);
+            roots.extend(dep.or_else(|| by_name(name)));
         }
     }
     let mut linked = vec![false; specs.len()];

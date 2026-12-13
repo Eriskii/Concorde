@@ -181,6 +181,9 @@ pub struct ProcMacros {
     pub invocations: usize,
     /// No invocation goes to the host (`Expander::pm_hold`): the rounds stop where only proc macros are left.
     pub hold: bool,
+    /// Crates from this expander id on expand nothing (`Expander::pm_hold_crates`): in a world shared with the macro
+    /// host, the program's crates wait while the host's crates expand and list their macros. `u16::MAX`: none.
+    pub held_from: u16,
     /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
     /// keeps its span when it goes to another macro, and its place is its span's (`site_of`).
     pub ext_pos: Vec<(u32, u32, PmSpan)>,
@@ -236,8 +239,76 @@ impl crate::driver::Expander {
             body_targets: Default::default(),
             invocations: 0,
             hold: false,
+            held_from: u16::MAX,
             ext_pos: vec![],
         }));
+    }
+
+    /// Holds back everything in the crates from expander id `from` on (`None`: nothing): their macro calls, derives and
+    /// attribute macros wait in the queues (a world shared with the macro host, `concorde-front` `run_shared`: the
+    /// program's crates wait until the host's crates have expanded and listed their macros, `pm_fill`).
+    pub fn pm_hold_crates(&mut self, from: Option<u16>) {
+        if let Some(pm) = self.pm.as_mut() {
+            pm.held_from = from.unwrap_or(u16::MAX);
+        }
+    }
+
+    /// Gives the stub crates their macros once the host's crates have listed them (`expand_proc_macro_decls`, in a world
+    /// shared with the host): each stub root gets one `#[macro_export] macro_rules!` per macro as an expansion of the
+    /// root (the splice puts its items after the root's, as for the test harness), then `scan` (node ranges of the
+    /// crates that may use them: the program's files) is scanned again for attribute macros, whose names were not known
+    /// when those files were first scanned. A stub crate's root is loaded with a placeholder item only.
+    pub fn pm_fill(
+        &mut self,
+        syn: &mut dyn crate::parse::FragParser,
+        stubs: Vec<(u16, Vec<PmDecl>)>,
+        scan: &[(usize, usize)],
+    ) -> Result<(), String> {
+        use crate::driver::{Exp, SyntaxError};
+        if self.pm.is_none() {
+            return Err("proc macros: no host set up".into());
+        }
+        for (stub, decls) in stubs {
+            let root = self.crates.get(stub as usize).ok_or("proc macros: stub crate not loaded")?.root;
+            for d in &decls {
+                let s = self.syms.intern(&mut self.src, d.name.as_bytes());
+                let pm = self.pm.as_mut().unwrap();
+                match d.kind {
+                    ATTR => pm.attr_names.insert(s),
+                    DERIVE => pm.derive_names.insert(s),
+                    _ => true,
+                };
+            }
+            let text = stub_text(&decls);
+            self.pm.as_mut().unwrap().crates.insert(stub, decls);
+            if self.exp_of.contains_key(&root) {
+                return Err("proc macros: a stub crate's root was expanded already".into());
+            }
+            let (lo, hi) = self.add_synth_batch(&[text.as_str()], &[0])?[0];
+            let parsed = syn.parse_items(&self.toks, lo, hi, &[lo as u32])?;
+            for e in &parsed.errors {
+                let token = e.token + lo as u32;
+                let message = format!("proc-macro stub: {}", e.message);
+                self.syntax_errors.push(SyntaxError { token, call: crate::arena::NONE, message });
+            }
+            let base = self.append_parsed(parsed.arena.seg(), lo as u32, root);
+            let out_root = if self.arena.len() > base { base as u32 } else { crate::arena::NONE };
+            let idx = self.expansions.len() as u32;
+            self.expansions.push(Exp {
+                node: root,
+                macro_id: crate::arena::NONE,
+                lo: lo as u32,
+                hi: hi as u32,
+                root: out_root,
+                arm: 0,
+                ctx_base: 0,
+                args: (0, 0),
+            });
+            self.exp_of.insert(root, idx);
+            self.kill_scan(vec![(base, self.arena.len())]);
+        }
+        self.attr_scan(scan);
+        Ok(())
     }
 
     /// The effective attributes of the attribute node `attr` (a `cfg_attr` gives what it holds when its predicate
@@ -254,3 +325,13 @@ impl crate::driver::Expander {
 
 /// Hygiene contexts a proc-macro expansion takes (its mixed-site and def-site marks): the body rounds predict them.
 pub const CTXS: u32 = 2;
+
+/// The items of a stub crate: one exported `macro_rules!` per macro, so `extern crate`, `use pm::Derive`,
+/// `#[macro_use]` and paths find them as other macros (a call resolved to one goes to the host).
+pub fn stub_text(decls: &[PmDecl]) -> String {
+    let mut s = String::from("// The macros of a proc-macro crate, expanded by the macro host (concorde).\n");
+    for d in decls {
+        s.push_str(&format!("#[macro_export] macro_rules! {} {{ ($($t:tt)*) => {{}} }}\n", d.name));
+    }
+    s
+}

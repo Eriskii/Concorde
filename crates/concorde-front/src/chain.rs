@@ -98,24 +98,27 @@ impl Drop for InFlight {
 /// the header path table), then collect (its tables from `reserves.1`), as one chain, with every body's paths queued
 /// behind; fills `tm.resolve`, `tm.head_resolve` and `tm.collect` with the time
 /// from the start (or the previous stage's end) until each stage's results were in.
+/// `path_leaves`: the bodies whose paths are made, if not all of `merged.body_leaves` (the header pass reads them all).
 pub fn resolve_and_collect(
     ctx: &MetalContext,
     staged: &Staged,
     merged: &Merged,
+    path_leaves: Option<&[u32]>,
     reserves: (Option<concorde_resolve::reserve::Reserve>, Reserve),
     tm: &mut Timings,
 ) -> Result<Chained, String> {
     let (resolve_reserve, reserve) = reserves;
     let t = Instant::now();
     let (rin, arena, flags, leaves) = (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves);
+    let paths = path_leaves.unwrap_or(leaves);
     let mut f = InFlight::default();
     let early = std::env::var("CONCORDE_FRONT_EARLY_BODY_PATHS").unwrap_or_default();
     // The largest bodies' paths on the CPU twin while the GPU runs collect, the rest on the GPU behind it.
     let mut split =
-        (early != "0" && early != "beside").then(|| BodySplit::by_size(&arena, leaves, cpu_share())).flatten();
+        (early != "0" && early != "beside").then(|| BodySplit::by_size(&arena, paths, cpu_share())).flatten();
     if early != "0" {
         let _span = trace::span("front: chain: commit body count");
-        let gpu_leaves = split.as_ref().map_or(&leaves[..], |s| &s.gpu[..]);
+        let gpu_leaves = split.as_ref().map_or(paths, |s| &s.gpu[..]);
         f.count = Resolved::body_count_begin(ctx, &arena, gpu_leaves)?;
     }
     let span = trace::span("front: chain: commit resolve");

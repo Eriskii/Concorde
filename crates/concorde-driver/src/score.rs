@@ -141,6 +141,35 @@ fn pct(a: usize, b: usize) -> String {
 }
 
 impl Score {
+    /// A body's verdict of the type check.
+    pub fn verdict(&mut self, v: &concorde_check::exec::Verdict) {
+        use concorde_check::exec::Verdict;
+        match v {
+            Verdict::Clean => self.clean += 1,
+            Verdict::Unsupported(u) => self.fail(2, format!("unsupported: {u}")),
+            Verdict::ErrorType(k) => self.fail(2, format!("error type at {k}")),
+            Verdict::InferLeft(k) => self.fail(2, format!("inference variable left at {k}")),
+        }
+    }
+
+    /// What the bodies' preparation counted.
+    pub fn take_batch(&mut self, batch: &concorde_check::prep::BodyBatch) {
+        self.with_body = batch.with_body;
+        self.no_body = batch.no_body;
+        self.parsed = batch.parsed;
+        self.invocations = batch.invocations;
+        self.expand_failed = batch.expand_failed;
+        self.queries = batch.queries;
+        self.unresolved = batch.unresolved;
+        self.notes.push(format!(
+            "body paths: {} bodies from the front's GPU resolver, {} resolved on the CPU",
+            batch.gpu_resolved, batch.cpu_resolved
+        ));
+        self.inner_items = batch.inner_items;
+        self.bodies_with_items = batch.bodies_with_items;
+        self.unexpanded = batch.unexpanded;
+    }
+
     pub fn stage(&mut self, name: &str, ms: f64) {
         if std::env::var_os("CONCORDE_PROGRESS").is_some() {
             eprintln!("[progress] {name}: {ms:.1} ms (rss {} MiB)", crate::rss::max_rss() >> 20);

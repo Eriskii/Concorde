@@ -253,7 +253,7 @@ impl<'a> Export<'a> {
 }
 
 /// Applies `f` to every type id a typed body holds.
-fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
+pub(crate) fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
         *t = f(*t);
     }
@@ -268,6 +268,27 @@ fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     }
     for c in tb.closures.iter_mut() {
         closure(c, f);
+    }
+}
+
+/// `rewrite`'s walk, reading only: every type id a typed body holds.
+pub(crate) fn visit(tb: &TypedBody, f: &mut impl FnMut(u32)) {
+    for &t in tb.ty.iter().chain(tb.pexp.iter()).chain(tb.params.iter()) {
+        f(t);
+    }
+    f(tb.ret);
+    for (_, args) in tb.callee.values() {
+        args.iter().for_each(|&a| f(a));
+    }
+    tb.coerce_to.values().for_each(|&t| f(t));
+    for c in &tb.closures {
+        f(c.ty);
+        f(c.ret);
+        c.params.iter().for_each(|&p| f(p));
+        for cap in &c.caps {
+            f(cap.place_ty);
+            f(cap.field_ty);
+        }
     }
 }
 

@@ -78,7 +78,9 @@ impl Expander {
         });
         let targets =
             pm.body_targets.iter().copied().filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i));
-        items.chain(targets).collect()
+        // The roots of the held crates (`pm_hold_crates`): everything in them is below one.
+        let roots = self.crates.iter().skip(pm.held_from as usize).map(|c| c.root).filter(|&r| r != NO_NODE);
+        items.chain(targets).chain(roots).collect()
     }
 
     /// Whether `node` is one of `held` or inside one.

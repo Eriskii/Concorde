@@ -14,6 +14,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |
+| `world`, `errors` | front -> caller | `world_of` (the splice through collect, for every crate or the host's crates of a shared world), `World`, `WorldRest`; the front's parse and missing-file errors |
 | `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of the front (the driver flattens every body there, `concorde_check::prep::preflat`) |
 | `bodies` | expand -> splice | with `Options::bodies`: every body leaf (`FN_BODY`, `CONST_INIT` of a fn, const or static, also one the header parser or a macro filled in place) parsed and expanded, round by round for the bodies of items declared inside bodies; also a header's array length, discriminant or const argument that declares a macro (`macro_rules!` among its tokens), so the bodies see it (the others wait for the checker's signature consts) |
 
@@ -497,6 +498,26 @@ macros made). The order is fixed, so the output does not depend on when the host
 the front's threads are `Utility` (`concorde_cpu::set_beside`) and the expander has a pool of its own (the shared pool
 runs one job at a time, and the host's build uses it), so the host's build, which the program waits for, keeps the
 cores it uses.
+
+**One world for a program and its macro host (2026-12-13, agent "pmshare").** `run_shared` (`Options::share`: the
+library index of the host's root and, per stub crate, the proc-macro crate it stands for) runs one front for the std
+graph, the host's crates and the program's (docs/ARCHITECTURE.md, "One world for the program and its host"). The item
+rounds start with the program's crates held (`Expander::pm_hold_crates`: their roots join the held items, so nothing in
+them expands); once the host's crates are done, `expand_proc_macro_decls` makes their macro lists, `Expander::pm_fill`
+gives each stub crate (loaded with a placeholder item) its `macro_rules!` as an expansion of its root and scans the
+program's files again for attribute macros, and the rounds go on with the program's crates, the proc macros held. After
+the bodies that cannot see a proc macro's output and the header type macros, the host's world is made by `world_of`
+(the rest of the old `run_with`, from the splice to collect) with a crate limit: `splice` emits the crates before it,
+`crate_infos`, `ctx_tables` and `compat::corpus` take the spliced crates only. The caller's hook builds and starts the
+host from it and gives the context, the loader's output and the expander back (`WorldRest::into_front`); the front
+then expands the proc macros and the remaining bodies and makes the whole world with fresh buffers (`Tail::fresh`).
+The host's world is a prefix of the whole one: on the derive program 2,579,363 nodes and 121,579 defs equal, collect's
+types from id 2,032 on not (42,001 of 42,041 are the host's; collect interns round by round). The body expansion of a
+proc macro waits while the invocations are held (`found`): a header's `identity!(bool)` reached the host before it was
+built. `run_with`'s side job is `Fn` now (the shared front runs it once per world). With `ShareOpts::own_bodies_only` (the
+program's check takes the host's typed bodies) the program's world makes the paths of its own crates' bodies only
+(`World::body_paths`, the chain's count and CPU share; `Front::path_leaves`; the header pass still reads every leaf) and
+the side job flattens only those (`run_shared`'s side job gets the first such crate).
 
 A `mod name;` whose file is not there does not fail the load (`Loaded::missing_mods`): rustc loads a module's file when
 expansion reaches its declaration, so an attribute macro that consumes the module around it (`#[attr] unsafe mod m { mod

@@ -48,7 +48,8 @@ without them (elsewhere such an expression delimits itself); `ty` fragments befo
 
 ## Builtins and derives
 
-`builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!`, `line!`,
+`builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!` (one trailing
+comma allowed), `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
 starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output is
@@ -64,9 +65,13 @@ gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
 raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
 failed expansion of the front (a dev aid).
-`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
+`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's; a
+macro allowed `edition_panic`, `debug_assert!` say, is looked through to its own call, as rustc's `use_panic_2021`) is
 `panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
 `panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+Before 2021 `assert!(c, msg..)` passes its message to the `panic!` in scope at the call (a `panic` identifier in the
+call's context: std's or core's), so `assert!(c, "{}",)` panics with `{}`, and `unreachable!(msg)` is
+`unreachable_display(&msg)`.
 `stringify!` prints as rustc's `tts_to_string` (`print.rs`, through rustc's pretty printer `pp.rs`, which breaks lines
 at 78 columns): a space after a token tree only when its spacing is `Alone` (whitespace, a comment or the end of the
 file followed it in its source; a token of a macro's template, which is in an expansion's context, unless it is a

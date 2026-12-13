@@ -187,10 +187,12 @@ impl Expander {
                 continue;
             };
             let Some(mods) = self.module_of(item) else { continue };
-            let mut segs: Vec<String> = mods.iter().map(|&m| self.ident_text(m, krate)).collect();
-            segs.push(self.ident_text(a.payload[item as usize], krate));
-            let name = segs.join("::");
-            cases.push(Case { item, kind, path: format!("crate::{name}"), name });
+            let ed = self.crates[krate as usize].edition;
+            let names = mods.iter().copied().chain([a.payload[item as usize]]);
+            let name = names.clone().map(|m| self.ident_text(m, ed)).collect::<Vec<_>>().join("::");
+            // The harness text is lexed as the latest edition: a 2015 `fn try` is `r#try` there.
+            let path = names.map(|m| self.ident_text(m, 2024)).collect::<Vec<_>>().join("::");
+            cases.push(Case { item, kind, path: format!("crate::{path}"), name });
         }
         cases
     }
@@ -229,11 +231,10 @@ impl Expander {
         None
     }
 
-    /// A name as a path segment of crate `krate`: raw (`r#match`) when it is a keyword of the crate's edition, as
-    /// rustc prints it (`Ident`'s `is_raw_guess`).
-    fn ident_text(&self, s: u32, krate: u16) -> String {
+    /// A name as a path segment in edition `ed`: raw (`r#match`) when it is a keyword there, as rustc prints it
+    /// (`Ident`'s `is_raw_guess`).
+    fn ident_text(&self, s: u32, ed: u16) -> String {
         let t = self.sym_text(s);
-        let ed = self.crates[krate as usize].edition;
         let kw = matches!(
             t.as_str(),
             "as" | "break"

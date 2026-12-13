@@ -203,6 +203,10 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         }
         BI_CFG => {
             let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+            // One trailing comma is allowed (`cfg!(unix,)`).
+            let t = &ex.toks;
+            let hi =
+                if hi > lo + 1 && t.kind[hi - 1] == kind::PUNCT && t.aux[hi - 1] == b',' as u32 { hi - 1 } else { hi };
             let v = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms }
                 .eval(&ex.crates[cr].cfg, lo, hi)
                 .map_err(|e| e.0)?;

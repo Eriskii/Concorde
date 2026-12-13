@@ -475,7 +475,9 @@ macro name no definition has is looked up among the crate's renaming `use` leave
 `pub use two_macros::macro_one as bar;`, `concorde-expand` `scope.rs`, `renamed`: an index over the arena, extended as it
 grows, built only on a failed lookup, which the std graph never has).
 
-Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
+Not done: `include!` of a loaded file is read again by the expander (so the loader's parse errors in an included file
+do not fail the build: the expander parses it with the entry of its position, an expression or statements in a body,
+and reports its own; tests/ui `macro-comma-support-rpass.rs`), a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 
 `cargo run --release -p concorde-front --example front_timing [-- --lazy] [--bodies] [--digest]` prints the per-stage

@@ -136,6 +136,10 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
 /// The call `path ! (..)` that tokens `lo..hi` are (through invisible groups), when its macro is not a builtin: the
 /// macro and the call.
 fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(u32, Call)> {
+    // A call outside an arena (the unit tests) has no scope to resolve a macro in.
+    if node == crate::arena::NONE {
+        return None;
+    }
     let t = &ex.toks;
     while hi > lo + 1 && t.flags[lo] & F_INVIS != 0 && t.flags[hi - 1] & F_INVIS != 0 {
         lo += 1;

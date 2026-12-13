@@ -14,7 +14,8 @@ frames' names (thread ids taken out, as for m6), but not their `at file:line` li
 DWARF, which our executables do not have). m10 (std) holds programs of several crates: a program names its library
 crates as tests/ui does, `//@ aux-build: f.rs` (found by `extern crate f;` in the `-L` directory) and `//@ aux-crate:
 name=f.rs` (`--extern name=..`), files of `m10/auxiliary/` with headers of their own (`//@ edition`, default 2015 as
-compiletest's; `//@ compile-flags`; `//@ aux-build`). rustc builds each as an rlib (`--crate-type lib`), concorde as
+compiletest's; `//@ compile-flags`; `//@ aux-build`; `//@ rustc-env: K=V`, the environment it is built in, which a
+program may name too). rustc builds each as an rlib (`--crate-type lib`), concorde as
 its library manifest (`concorde build f.rs --crate-type lib`, which compiles nothing; the program's build compiles every
 crate from source); stderr is compared as for m6. A program names its edition with `//@ edition: N` (default 2021), or
 several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`;
@@ -57,13 +58,17 @@ def norm_bt(b):
 AUX_DIR = "auxiliary"
 
 def aux_headers(path):
-    """(edition, compile-flags, aux-builds) of a library crate's own header (compiletest's defaults)."""
+    """(edition, compile-flags, aux-builds, rustc-env) of a library crate's own header (compiletest's defaults)."""
     text = open(path).read()
     m = re.search(r"^//@ edition: (\d+)", text, re.M)
     flags = []
     for f in re.findall(r"^//@ compile-flags: (.*)$", text, re.M):
         flags += shlex.split(f)
-    return (m.group(1) if m else "2015"), flags, re.findall(r"^//@ aux-build: (\S+)", text, re.M)
+    return (m.group(1) if m else "2015"), flags, re.findall(r"^//@ aux-build: (\S+)", text, re.M), rustc_env(text)
+
+def rustc_env(text):
+    """`//@ rustc-env: K=V`: the environment the crate is compiled in (what its `env!` reads)."""
+    return dict(x.split("=", 1) for x in re.findall(r"^//@ rustc-env: (\S+=.*)$", text, re.M))
 
 def crate_name(path):
     m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"\]', open(path).read())
@@ -85,14 +90,14 @@ def build_aux(pset, src, out_dir, concorde):
             continue
         done.add(f)
         rel = os.path.join(pset, AUX_DIR, f)
-        edition, flags, nested = aux_headers(os.path.join(HERE, rel))
+        edition, flags, nested, cenv = aux_headers(os.path.join(HERE, rel))
         todo += nested
         if concorde:
             cmd = [CONCORDE, "build", rel, "--crate-type", "lib", "--edition", edition, "--out-dir", out_dir, "-L", out_dir]
-            env = dict(os.environ, CONCORDE_BOOT="0")
+            env = dict(os.environ, CONCORDE_BOOT="0", **cenv)
         else:
             cmd = ["rustc", "--crate-type", "lib", "--edition", edition, rel, "--out-dir", out_dir, "-L", out_dir]
-            env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+            env = dict(os.environ, RUSTC_BOOTSTRAP="1", **cenv)
         rc, _, err = run(cmd + flags, 120, env, cwd=HERE)
         if rc != 0:
             return "aux %s failed (%s): %s" % (f, rc, err.decode(errors="replace")[-300:])
@@ -137,6 +142,8 @@ def main():
         # `//@ compile-flags: -C panic=abort`: flags both compilers get.
         m = re.search(r"^//@ compile-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
         extra = shlex.split(m.group(1)) if m else []
+        # `//@ rustc-env: K=V`: both compilers build the program in that environment.
+        penv_build = rustc_env(open(os.path.join(HERE, src)).read())
         # m10: the library crates, built by each compiler into a directory of its own.
         raux = build_aux(pset, src, os.path.join(out, name + ".raux"), False)
         if isinstance(raux, str):
@@ -148,7 +155,7 @@ def main():
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
             rc, _, err = run(["rustc", "--edition", edition] + flags + extra + raux + [src, "-o", ref], 120,
-                             dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=HERE)
+                             dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
@@ -165,7 +172,7 @@ def main():
         for attempt in range(3):
             t = time.time()
             crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux, 120,
-                               cwd=HERE)
+                               dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
             wall = (time.time() - t) * 1e3
             cerr = cerr.decode(errors="replace")
             if not (isinstance(crc, int) and crc < 0 and not cerr.strip()):

@@ -222,9 +222,15 @@ impl Fx<'_, '_, '_> {
                     return Ok(v);
                 }
                 let mut args = self.cx.list(e[2]);
-                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish).
+                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish, which gives
+                // every const argument a value: the checker leaves the legacy form's without one).
                 let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
-                if legacy.iter().any(|&p| p >= argn.len()) {
+                let open = args.iter().any(|&c| {
+                    c & concorde_ty::consts::CONST_TAG != 0
+                        && self.cx.list(c & !concorde_ty::consts::CONST_TAG).first()
+                            != Some(&concorde_ty::consts::ck::VALUE)
+                });
+                if legacy.iter().any(|&p| p >= argn.len()) || !open {
                     legacy.clear();
                 }
                 if !legacy.is_empty() {

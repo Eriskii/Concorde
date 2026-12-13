@@ -993,7 +993,27 @@ is shared by every crate that uses it: rustc's per-crate instances, `iterators/r
 not modelled). EIIs match an implementation attribute through an `extern crate` alias (`#[codegen::eii1]`) and through a
 `use` rename of the declaration's attribute (`pub use private::eii2 as eii3;`). `Location` paths: the crate whose root's
 directory is the longest prefix of the file names it (`caller.rs`), with `--remap-path-prefix` applied by the driver to
-the root's shown name.
+the root's shown name. A `#[rustc_legacy_const_generics]` fn called with a turbofish (`foo::<{1 + 1}>(a, b)`) is not
+in the legacy form: the legacy form leaves const arguments without a value, the turbofish gives them one.
+
+The tests/ui run-pass cases with aux crates (`corpus/results/crates.*`, 404 ids, `concorde-testkit sweep --include-aux`):
+395 counted (9 that rustc's own harness setup cannot run: aux binaries, 3 compile failures), 58 skipped (50 proc
+macros; `--test` 2, `-C linker-plugin-lto` in an aux crate 2, `-Z on-broken-pipe` 2, `--error-format` 1, a C library
+1), 337 attempted, 308 pass (91.4%; the first sweep with the infrastructure alone: 285 of 328). The 29 failures, by
+cause, and whether one crate fails the same way:
+
+| cases | cause | one crate too |
+| --- | --- | --- |
+| 4 | checker: patterns that are paths to consts and type aliases (`<T as Tr>::C`, `S2 { .. }` with `type S2 = S`) | yes |
+| 4 | macro 2.0 hygiene of items across crates (`hygiene/cross-crate-*`, `view-types/hygiene.rs`) | yes |
+| 2 | `extern crate x as y;` inside a fn body: the body resolver does not enter a block's extern crate | no |
+| 2 | an unstable trait method of a `staged_api` crate is still a probe candidate (`inference_unstable`, `supertrait-shadowing/unstable`) | std's unstable trait methods too |
+| 2 | an `extern` static defined by a `#[no_mangle]` static (`check-recursion-foreign`, `thread-local-extern-static`) | yes |
+| 1 | `#[rustc_inherit_overflow_checks]` instances per crate (`rangefrom-overflow-2crates`) | no |
+| 1 | `#[used]` constructors in `__mod_init_func` (`used_with_archive`) | yes |
+| 1 | tail expression drop order of a 2021 macro's output in a 2024 crate (`tail-expr-drop-order`) | per-span editions |
+| 2 | backtraces with line tables or through a dylib | yes |
+| 10 | single-crate gaps: closure capture precision, async drop, coroutine resume (SIGBUS), default type parameters in an expression path, `X: const Tr` bounds (parse), `TypeId` of late-bound regions, a trait alias's methods, a projection that depends on a downstream impl for a `dyn` type (`coherence/pr-review-132289-2`), an async fn's size, a macro 2.0 method | yes |
 
 ## Intrinsics, shims and runtime pieces
 

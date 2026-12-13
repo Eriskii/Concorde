@@ -1603,6 +1603,12 @@ Further items of check7's (rule numbers 320-339 being used up):
   and fields (`p.0`, `p.len()` on `P: Deref<Target = ..>`, "field not found" before). std's `PinHelper::deref_mut`
   (`&mut self.pointer` as `&mut Ptr::Target`) unified `&mut Ptr` with the target instead, so `Pin::deref_mut`
   returned the address of the pointer: `&mut *pin` and `*pin = ..` on a `Pin<&mut T>` wrote into the `Pin` (silently).
+- **`DerefMut` in mutable place contexts** (lowering `expr.rs`, the overloaded `Adj::Deref`; `place_expr.rs`,
+  `is_mut_context`): an implicit overloaded deref with no borrow after it takes `deref_mut` when its node is a place
+  used mutably (`&mut p.y`, `p.x += 3`), and an explicit `*b` is used mutably also as a `match` scrutinee or a
+  `let` / `if let` initializer that a `ref mut` binding borrows (both called `Deref::deref`: tests/ui
+  `overloaded-autoderef-count`, `overloaded_deref_with_ref_pattern`). Std hello now also instantiates the
+  `deref_mut` of `ManuallyDrop` and `DropGuard` where its code borrows their fields mutably.
 
 ## T5: const eval
 

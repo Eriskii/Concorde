@@ -281,7 +281,15 @@ impl Fx<'_, '_, '_> {
             }
             Adj::Deref { overloaded: true } => {
                 let (pl, t) = self.into_place(st)?;
-                let want_mut = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: true }));
+                // `DerefMut` when a later adjustment borrows mutably, or, with no borrow after it, when the node is a
+                // place used mutably (`&mut p.y`, `p.x += 3` through `p: impl DerefMut`: it took `Deref::deref`).
+                let want_mut = match rest.iter().find_map(|x| match x {
+                    Adj::Borrow { mutable } => Some(*mutable),
+                    _ => None,
+                }) {
+                    Some(m) => m,
+                    None => self.is_mut_context(n),
+                };
                 let (target, pl2) = self.overloaded_deref(pl, t, want_mut)?;
                 Ok(St::P(pl2, target))
             }

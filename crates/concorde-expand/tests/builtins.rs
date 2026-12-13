@@ -99,5 +99,7 @@ fn assert_condition_is_an_expression() {
     // The comma of the turbofish belongs to the condition (rustc parses it as an expression).
     let r = run("assert!(size_of::<A>() == size_of::<B<u16, N>>());");
     let cond = "size_of::< A > () == size_of::< B < u16, N >> ()";
-    assert_eq!(r[0], format!("if!({cond}) {{ $crate::panicking::panic(\"assertion failed: {cond}\") }}"));
+    // The message prints the condition as rustc's AST printer does.
+    let msg = "size_of::<A>() == size_of::<B<u16, N>>()";
+    assert_eq!(r[0], format!("if!({cond}) {{ $crate::panicking::panic(\"assertion failed: {msg}\") }}"));
 }

@@ -97,6 +97,9 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> 
                     if group {
                         fl |= crate::plan::VF_EMPTY_GROUP;
                     }
+                    if i + 2 < hi && cx.is_punct(i + 2, b'<') {
+                        fl |= crate::plan::VF_LT_AFTER;
+                    }
                     out.push(ins(T_VAR, fl, x, 0, 0));
                     vars.push(x);
                     i += 2;

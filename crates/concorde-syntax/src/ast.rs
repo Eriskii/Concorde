@@ -164,6 +164,9 @@ pub const F_RANGE_HI: u32 = 1 << 2; // E_RANGE
 pub const F_REF_MUT: u32 = 1 << 0; // E_REF
 pub const F_REF_RAW: u32 = 1 << 1; // E_REF `&raw const` / `&raw mut`
 pub const F_REF_PIN: u32 = 1 << 2; // E_REF `&pin mut x` / `&pin const x` (pin_ergonomics)
+/// E_PAREN: `type_ascribe!(e, T)`, made by `concorde-check`'s flattener (never the parser): the expression, then the
+/// type it has (bit 0 is the expander's `F_PAREN_INVISIBLE`).
+pub const F_ASCRIBE: u32 = 1 << 1;
 pub const F_MOVE: u32 = 1 << 10; // E_BLOCK, E_CLOSURE
 pub const F_BLOCK_LABEL: u32 = 1 << 11; // E_BLOCK: first child is the LIFETIME label
 pub const F_TRY: u32 = 1 << 12; // E_BLOCK `try { }`

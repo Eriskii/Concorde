@@ -276,6 +276,14 @@ impl Chk<'_> {
             // `x.use` (ergonomic_clones): the operand's type (a copy, a clone or the value moved).
             k::E_PAREN | k::E_USE => {
                 let c = tk_(self, kids[0]);
+                // `type_ascribe!(e, T)`: `e` has type `T` (rustc's `check_expr_with_hint` and `demand_eqtype`).
+                if kd == k::E_PAREN
+                    && b.fl(n) & k::F_ASCRIBE != 0
+                    && let Some(&tc) = kids.get(1)
+                {
+                    let tt = self.lower_ty(bi, tc);
+                    self.unify(t, tt);
+                }
                 self.unify(t, c)
             }
             k::E_PATH => {
@@ -362,7 +370,11 @@ impl Chk<'_> {
                     let tt = self.mk(if b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }, c, 0);
                     self.unify(t, tt);
                 } else {
-                    let tt = self.ref_(c, b.fl(n) & k::F_REF_MUT != 0);
+                    let mut tt = self.ref_(c, b.fl(n) & k::F_REF_MUT != 0);
+                    // `&pin mut x`: `Pin<&mut X>` (the same pointer; lowering borrows as for `&mut x`).
+                    if b.fl(n) & k::F_REF_PIN != 0 {
+                        tt = self.pin_(tt);
+                    }
                     self.unify(t, tt);
                 }
             }

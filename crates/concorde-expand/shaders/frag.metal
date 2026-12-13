@@ -218,7 +218,12 @@ inline bool may_begin(uint fk, thread const Rec& r, uint i) {
                    (rp(r, i, '-') && (rlit(r, i + 1) || (i + 1 < r.end && rk(r, i + 1) == K_IDENT &&
                                                           (r.aux[i + 1] == SYM_TRUE || r.aux[i + 1] == SYM_FALSE)))) ||
                    (k == K_IDENT && (a == SYM_TRUE || a == SYM_FALSE)) ||
-                   (k == K_OPEN_PAREN && (r.flags[i] & F_INVIS) != 0);
+                   // An interpolated fragment only when its first token can begin a literal (CPU twin: frag/mod.rs).
+                   (k == K_OPEN_PAREN && (r.flags[i] & F_INVIS) != 0 &&
+                    (rlit(r, i + 1) || rp(r, i + 1, '-') ||
+                     (i + 1 < r.end && rk(r, i + 1) == K_IDENT &&
+                      (r.aux[i + 1] == SYM_TRUE || r.aux[i + 1] == SYM_FALSE)) ||
+                     (i + 1 < r.end && rk(r, i + 1) == K_OPEN_PAREN && (r.flags[i + 1] & F_INVIS) != 0)));
         case FK_VIS: return k == K_IDENT || rp(r, i, ',') || can_begin_type(r, i);
         case FK_META: return k == K_IDENT || rp2(r, i, ':', ':');
         case FK_PATH: return k == K_IDENT || rp2(r, i, ':', ':') || rp(r, i, '<');

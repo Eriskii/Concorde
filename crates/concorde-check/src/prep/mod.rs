@@ -10,6 +10,7 @@ mod facts_build;
 pub mod flatten;
 pub mod for_await;
 pub mod locals;
+mod pin_sig;
 pub mod preflat;
 pub mod records;
 pub mod synth;
@@ -385,6 +386,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
             synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx);
             synth::synth_splat(dump, &facts, &mut sworld, &mut tcx);
+            pin_sig::synth_pin(dump, &facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);

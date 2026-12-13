@@ -172,6 +172,25 @@ impl Expander {
         })
     }
 
+    /// Whether the `macro` definition `node` carries `#[rustc_macro_transparency = "semiopaque"]` (or the older
+    /// `"semitransparent"`, or `"transparent"`).
+    fn semiopaque(&self, node: usize) -> bool {
+        let a = &self.arena;
+        a.children(node).any(|c| {
+            a.kind(c) == k::ATTR && self.sym_text(a.payload[c]) == "rustc_macro_transparency" && {
+                let (lo, hi) = self.attr_content(c);
+                (lo..hi).any(|i| {
+                    let t = &self.toks;
+                    matches!(t.kind[i], kind::LIT_STR | kind::LIT_RAW_STR)
+                        && matches!(
+                            self.src.text(t.lo[i], t.hi[i]),
+                            b"\"semiopaque\"" | b"\"semitransparent\"" | b"\"transparent\""
+                        )
+                })
+            }
+        })
+    }
+
     /// Compiles a definition into a program of its own (position independent until `Program::append`).
     pub(super) fn compile_decl(&self, d: &MacroDecl) -> Result<Program, crate::compile::CompileError> {
         let mut prog = Program::default();
@@ -180,7 +199,16 @@ impl Expander {
             prog.macros.push([0, 0, MK_BUILTIN, 0]);
         } else {
             let env = Env { toks: &self.toks, src: &self.src, syms: &self.syms };
-            let mut flags = if d.macro2 { MK_MACRO2 | MF_OPAQUE } else { MK_RULES };
+            // A `macro` is opaque unless `#[rustc_macro_transparency = "semiopaque"]` (std's `pin!`, `panic_2015!`,
+            // `thread_local_inner!`, ..) or `"transparent"` makes it like a `macro_rules!` (rustc's mixed site: locals
+            // stay hygienic, items resolve at the call site).
+            let mut flags = if !d.macro2 {
+                MK_RULES
+            } else if self.semiopaque(d.node as usize) {
+                MK_MACRO2
+            } else {
+                MK_MACRO2 | MF_OPAQUE
+            };
             if self.opts.strip_inert_attrs {
                 flags |= crate::compile::CF_STRIP_INERT;
             }
@@ -231,13 +259,15 @@ impl Expander {
     }
 
     /// The builtin id of a definition carrying `#[rustc_builtin_macro]` (0 if it has none), or of core's `macro
-    /// field_of` (its body is `builtin # field_of(..)`, builtin syntax in type position: `builtins::types::field_of`).
+    /// field_of` (its body is `builtin # field_of(..)`, builtin syntax in type position: `builtins::types::field_of`)
+    /// and `macro type_ascribe` (`builtin # type_ascribe(..)`: `builtins::types::type_ascribe`).
     fn builtin_of(&self, node: usize) -> u32 {
-        if self.arena.kind(node) == k::MACRO2
-            && self.sym_text(self.arena.payload[node]) == "field_of"
-            && self.crates[self.crate_of(node as u32) as usize].name == "core"
-        {
-            return crate::builtins::BI_FIELD_OF;
+        if self.arena.kind(node) == k::MACRO2 && self.crates[self.crate_of(node as u32) as usize].name == "core" {
+            match self.sym_text(self.arena.payload[node]).as_str() {
+                "field_of" => return crate::builtins::BI_FIELD_OF,
+                "type_ascribe" => return crate::builtins::BI_TYPE_ASCRIBE,
+                _ => {}
+            }
         }
         for c in self.arena.children(node) {
             if self.arena.kind(c) == k::ATTR && self.arena.payload[c] == self.names.builtin_macro {

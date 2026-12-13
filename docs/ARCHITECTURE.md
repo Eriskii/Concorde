@@ -205,7 +205,9 @@ or `-o`; text, `concorde-lib 1`, `concorde-driver/src/libs.rs`) naming the crate
 cfgs, overflow checks, `--extern`s, `-L` directories, compile-time environment (`--env-set`, and the `CARGO_*` and
 `OUT_DIR` of its build) and `-l` libraries. A program's build reads the manifests of its `--extern name=PATH`s (a
 manifest, or a `.rs` source taken with the program's own settings) and of the crates its `extern crate name;` items
-find in its `-L` directories (`libname.rlib`), follows their own externs, and loads them all with the std graph.
+find in its `-L` directories (`libname.rlib`), follows their own externs, and loads them all with the std graph. One
+library named by `.rlib` and by `.rmeta` (Cargo gives libraries the `.rmeta` of a dependency and the binary its
+`.rlib`) is one crate (`libs.rs`, the walk keys a manifest by its path without that extension).
 
 - **Crate ids and the graph.** The loader's crates are the 25 std graph rows, then the libraries
   (`LoadOptions::libs`, in the order the driver found them), then the program's crate, always last. A library's row
@@ -249,7 +251,7 @@ answers `cfg` (rustc's list for this target), `sysroot`, `file-names`, `crate-na
 the default edition is rustc's (2015). A library invocation (`--crate-name foo --edition 2021 src/lib.rs --crate-type lib
 --emit=dep-info,metadata,link -C metadata=H -C extra-filename=-H --out-dir target/debug/deps -L dependency=..
 --extern bar=../libbar-H.rmeta --cfg 'feature="x"'`) writes its manifest under every name its `--emit` asks for
-(`libfoo-H.rlib`, `libfoo-H.rmeta`), the `-C metadata` and the environment of its build (`CARGO_*`, `OUT_DIR`, a build
+(`libfoo-H.rlib`, `libfoo-H.rmeta`; `libfoo-H.dylib` for a proc-macro crate), the `-C metadata` and the environment of its build (`CARGO_*`, `OUT_DIR`, a build
 script's `rustc-env`) in it, a `foo-H.d` dep-info listing every source of the crate (the loader's module walk of that
 crate alone, its cfgs applied: Cargo's freshness check), and rustc's JSON artifact notices; it starts no GPU work (the
 boot constructor asks `wants_gpu` first) and takes about 5 ms. The program's invocation compiles the whole graph from

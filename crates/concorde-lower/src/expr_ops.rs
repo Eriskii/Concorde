@@ -481,6 +481,14 @@ impl Fx<'_, '_, '_> {
     /// side into a temporary, then each target assigned (old value dropped) from its part, left to right; parts that
     /// `_` leaves are dropped after the assignments.
     fn destructure_assign(&mut self, lhs: u32, rhs: u32) -> R<V> {
+        // `_ = place;`, `(_, ..) = place;`: rustc's `let _ = place;` moves nothing out of a place (a wildcard binds
+        // nothing), so the place is evaluated (an index still checks its bounds) and stays as it is. syn's
+        // `parenthesized!` writes `_ = $content;` after taking the group's buffer: it was moved into a temporary and
+        // dropped, so every group of a syn parse reported "unexpected token".
+        if self.is_place(rhs) && self.tb.adj.get(&rhs).is_none_or(|a| a.is_empty()) && self.assigns_nothing(lhs) {
+            self.place_raw(rhs)?;
+            return Ok(V::Zst);
+        }
         let (v, t) = self.expr_t(rhs)?;
         let tl = self.tl(t)?;
         let tp = self.obj(tl.size, tl.align);
@@ -579,6 +587,21 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             _ => self.assign_part(lhs, pl, t),
+        }
+    }
+
+    /// Whether assignee `lhs` assigns no place: only `_`, `..` and tuples, arrays and structs of those.
+    fn assigns_nothing(&self, lhs: u32) -> bool {
+        match self.nk(lhs) {
+            k::E_INFER => true,
+            k::E_PAREN => self.assigns_nothing(self.kids(lhs)[0]),
+            k::E_TUPLE | k::E_ARRAY => self.kids(lhs).into_iter().all(|c| self.is_rest(c) || self.assigns_nothing(c)),
+            k::E_CALL => self.kids(lhs)[1..].iter().all(|&c| self.is_rest(c) || self.assigns_nothing(c)),
+            // `S { f: _, .. }`: a field with its own assignee; a shorthand field (`S { x }`) assigns `x`.
+            k::E_STRUCT => self.kids(lhs)[1..].iter().all(|&c| {
+                self.nk(c) != k::E_FIELD_INIT || self.kids(c).first().is_some_and(|&a| self.assigns_nothing(a))
+            }),
+            _ => false,
         }
     }
 

@@ -90,6 +90,11 @@ pub(crate) fn lock_wait_ns() -> u64 {
     LOCK_WAIT_NS.load(Ordering::Relaxed)
 }
 
+/// Milliseconds this process waited for another process's GPU lock (0 if it did not), for timings.
+pub fn lock_wait_ms() -> f64 {
+    lock_wait_ns() as f64 / 1e6
+}
+
 fn env_ms(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }

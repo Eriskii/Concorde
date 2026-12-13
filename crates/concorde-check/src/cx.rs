@@ -254,6 +254,9 @@ pub struct Chk<'w> {
     pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
     pub closure_path: FxMap<u32, String>,
+    /// Closure stand-in def -> its `E_CLOSURE` node (global): closures are found by it, not by their path, which two
+    /// crates of one name (two versions) share.
+    pub closure_g: FxMap<u32, u32>,
     pub probe_ambiguous: bool,
     /// `solve_trait` evaluates nested obligations too (index and operator goals).
     pub use_eval: bool,

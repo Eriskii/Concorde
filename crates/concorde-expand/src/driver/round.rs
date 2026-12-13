@@ -308,14 +308,18 @@ impl Expander {
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
-        // Proc macros (`crate::procmacro`): attribute macros first (the items they consume expand nothing else).
+        // Proc macros (`crate::procmacro`) go last: a round expands them only when nothing else is left (so their
+        // order does not depend on when the host comes up). Nothing inside an item an attribute macro will consume
+        // expands before it.
         let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
-        if self.pm.is_some() {
-            self.pm_attrs(&mut outs, &mut st);
-        }
+        let held = self.pm_held_items();
         let span = trace::span("expand: resolve calls");
         for node in calls {
             if self.dead[node as usize] != 0 {
+                continue;
+            }
+            if self.pm_in_held(node, &held) {
+                still.push(node);
                 continue;
             }
             let Some(m) = self.resolve_call(node) else {
@@ -376,30 +380,40 @@ impl Expander {
         drop(span);
         let span = trace::span("expand: builtins");
         self.builtins_planned(&cpu_jobs, &mut outs, &mut st);
-        if !pm_jobs.is_empty() {
-            self.pm_calls(&pm_jobs, &mut outs, &mut st);
-        }
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
         drop(span);
         let span = trace::span("expand: derives");
-        let derives: Vec<u32> = derives
+        let (derives, mut derive_still): (Vec<u32>, Vec<u32>) = derives
             .into_iter()
             .filter(|&n| self.dead[n as usize] == 0 && (self.pm.is_none() || !self.exp_of.contains_key(&n)))
-            .collect();
+            .partition(|&n| !self.pm_in_held(n, &held));
         let (pm_derives, derives) = self.pm_split_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
             st.failed += self.derives_on_cpu(&derives, &mut outs);
             st.derives += outs.len() - before;
         }
-        if !pm_derives.is_empty() {
-            self.pm_derives(&pm_derives, &mut outs, &mut st);
-        }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         drop(span);
+        if self.pm.is_some() {
+            let pm_turn = outs.is_empty() && self.pm.as_ref().is_some_and(|p| !p.hold);
+            if pm_turn {
+                let _span = trace::span("expand: proc macros");
+                // Attribute macros first (the items they consume expand nothing else), then calls, then derives.
+                self.pm_attrs(&mut outs, &mut st);
+                self.pm_calls(&pm_jobs, &mut outs, &mut st);
+                self.pm_derives(&pm_derives, &mut outs, &mut st);
+            } else {
+                still.extend(pm_jobs.iter().map(|j| j.0));
+                derive_still.extend(pm_derives);
+            }
+        }
         st.unresolved = still.len();
         self.pending = still;
+        // Ahead of what this round's outputs add (`kill_scan`).
+        derive_still.append(&mut self.derive_pending);
+        self.derive_pending = derive_still;
         if outs.is_empty() {
             self.stats.push(st.clone());
             return Ok(None);

@@ -59,10 +59,16 @@ impl Expander {
     }
 
     /// Gives each crate of `krates` (expander crate ids of the proc-macro crates of a host build) its
-    /// `__concorde_proc_macros` (after the item rounds, before the bodies). Returns the number of macros.
-    pub fn expand_proc_macro_decls(&mut self, syn: &mut dyn FragParser, krates: &[u16]) -> Result<usize, String> {
-        let mut total = 0;
-        for &krate in krates {
+    /// `__concorde_proc_macros` (after the item rounds, before the bodies). Returns the macros as the host lists them
+    /// (`(position in krates, macro)`, numbered in that order): the program's build can start from them while the host
+    /// is still being built.
+    pub fn expand_proc_macro_decls(
+        &mut self,
+        syn: &mut dyn FragParser,
+        krates: &[u16],
+    ) -> Result<Vec<(u32, PmDecl)>, String> {
+        let mut decls = vec![];
+        for (j, &krate) in krates.iter().enumerate() {
             let root = self.crates.get(krate as usize).ok_or("proc-macro crate not loaded")?.root;
             let pm_crate = self.crates[krate as usize]
                 .deps
@@ -73,7 +79,10 @@ impl Expander {
             let mut find = |s: &str| self.syms.find(&self.src, s.as_bytes()).unwrap_or(NO_NODE);
             let names = [find("proc_macro"), find("proc_macro_attribute"), find("proc_macro_derive")];
             let fns = self.pm_root_fns(krate, names);
-            total += fns.len();
+            for (kind, name, attrs, _) in &fns {
+                let index = decls.len() as u32;
+                decls.push((j as u32, PmDecl { name: name.clone(), kind: *kind, index, attrs: attrs.clone() }));
+            }
             let c = PM_CRATE;
             let mut text = format!(
                 "#[doc(hidden)] pub fn __concorde_proc_macros(f: &mut dyn FnMut(u8, &'static str, &'static [&'static \
@@ -122,6 +131,6 @@ impl Expander {
             self.exp_of.insert(root, idx);
             self.kill_scan(vec![(base, self.arena.len())]);
         }
-        Ok(total)
+        Ok(decls)
     }
 }

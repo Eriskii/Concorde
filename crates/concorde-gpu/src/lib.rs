@@ -32,7 +32,7 @@ mod wrap;
 pub use buffer::GpuBuffer;
 pub use build::LibrarySpec;
 pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
-pub use guard::quiet_lock_wait;
+pub use guard::{lock_wait_ms, quiet_lock_wait};
 pub use len::Len;
 pub use registry::{LibraryReport, PipelineReport, format_report};
 pub use scratch::{IdleScratch, Scratch, ScratchStats};

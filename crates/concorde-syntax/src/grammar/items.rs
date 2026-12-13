@@ -144,7 +144,8 @@ fn define_item(a: &mut Asm, g: &G) {
         (
             q_unsafe,
             c::KW_UNSAFE,
-            // `unsafe static` in an `unsafe extern` block.
+            // `unsafe static` in an `unsafe extern` block. `unsafe mod` parses as rustc's parser takes it (its AST
+            // check rejects it later): an attribute macro may take it as input.
             vec![
                 c::KW_FN,
                 c::KW_EXTERN,
@@ -155,6 +156,7 @@ fn define_item(a: &mut Asm, g: &G) {
                 c::KW_CONST,
                 c::KW_GEN,
                 c::KW_STATIC,
+                c::KW_MOD,
             ],
             k::F_UNSAFE,
         ),

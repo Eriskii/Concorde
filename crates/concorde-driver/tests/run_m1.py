@@ -2,6 +2,7 @@
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
 usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9|m10|m11|m12] [--out DIR] [name-substring ...]
+(`CONCORDE_BIN=path` runs another concorde than `target/release/concorde`.)
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
@@ -12,8 +13,9 @@ drop-order programs (stderr compared as for m6). m8 (std) holds the coroutine an
 for m6). m9 (std) holds programs that print backtraces: they run with `RUST_BACKTRACE=1` and stderr is compared with the
 frames' names (thread ids taken out, as for m6), but not their `at file:line` lines (std's line tables come from
 DWARF, which our executables do not have). m12 (std) holds programs using proc macros (`//@ proc-macro: f.rs` in a
-program or in a library's header, as tests/ui writes it: rustc builds a dylib with `--crate-type proc-macro`, concorde
-its manifest, and the program's build compiles the macro host). m10 (std) holds programs of several crates: a program names its library
+program or in a library's header, as tests/ui writes it, or `name=f.rs` to link it under another name: rustc builds a
+dylib with `--crate-type proc-macro`, concorde its manifest, and the program's build compiles the macro host; an
+auxiliary file in a subdirectory, `v1/f.rs`, is built into that subdirectory, so two crates may share a name). m10 (std) holds programs of several crates: a program names its library
 crates as tests/ui does, `//@ aux-build: f.rs` (found by `extern crate f;` in the `-L` directory) and `//@ aux-crate:
 name=f.rs` (`--extern name=..`), files of `m10/auxiliary/` with headers of their own (`//@ edition`, default 2015 as
 compiletest's; `//@ compile-flags`; `//@ aux-build`; `//@ rustc-env: K=V`, the environment it is built in, which a
@@ -35,7 +37,7 @@ import os, re, shlex, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
+CONCORDE = os.environ.get("CONCORDE_BIN") or os.path.join(ROOT, "target", "release", "concorde")
 
 def run(cmd, timeout=20, env=None, cwd=None):
     # `close_fds=False` makes subprocess use posix_spawn instead of fork + exec: a forked Python child can be hit by a
@@ -102,7 +104,13 @@ def build_aux(pset, src, out_dir, concorde):
     def artifact(f, proc):
         name = crate_name(os.path.join(HERE, pset, AUX_DIR, f))
         ext = "dylib" if proc and not concorde else "rlib"
-        return os.path.join(out_dir, "lib%s.%s" % (name, ext))
+        # A file in a subdirectory of `auxiliary` goes to that subdirectory (two crates of one name: two versions).
+        return os.path.join(out_dir, os.path.dirname(f), "lib%s.%s" % (name, ext))
+
+    def pm_extern(pm):
+        """`--extern` of a `proc-macro: [name=]file` line: the name given, else the file's stem."""
+        name, _, f = pm.rpartition("=")
+        return ["--extern", "%s=%s" % (name or os.path.basename(f)[:-3].replace("-", "_"), artifact(f, True))]
 
     def build(f, proc):
         if f in done:
@@ -117,16 +125,18 @@ def build_aux(pset, src, out_dir, concorde):
                 return e
         externs = []
         for pm in own:
-            e = build(pm, True)
+            e = build(pm.rpartition("=")[2], True)
             if e:
                 return e
-            externs += ["--extern", "%s=%s" % (pm[:-3].replace("-", "_"), artifact(pm, True))]
+            externs += pm_extern(pm)
         ty = "proc-macro" if proc else "lib"
+        dst = os.path.join(out_dir, os.path.dirname(f))
+        os.makedirs(dst, exist_ok=True)
         if concorde:
-            cmd = [CONCORDE, "build", rel, "--crate-type", ty, "--edition", edition, "--out-dir", out_dir, "-L", out_dir]
+            cmd = [CONCORDE, "build", rel, "--crate-type", ty, "--edition", edition, "--out-dir", dst, "-L", out_dir]
             env = dict(os.environ, CONCORDE_BOOT="0", **cenv)
         else:
-            cmd = ["rustc", "--crate-type", ty, "--edition", edition, rel, "--out-dir", out_dir, "-L", out_dir]
+            cmd = ["rustc", "--crate-type", ty, "--edition", edition, rel, "--out-dir", dst, "-L", out_dir]
             cmd += ["--extern", "proc_macro"] if proc else []
             env = dict(os.environ, RUSTC_BOOTSTRAP="1", **cenv)
         # A build killed by a signal with nothing on stderr died at launch (see `run`): retried.
@@ -143,14 +153,14 @@ def build_aux(pset, src, out_dir, concorde):
         if e:
             return e
     for f in procs:
-        e = build(f, True)
+        e = build(f.rpartition("=")[2], True)
         if e:
             return e
     args = ["-L", out_dir]
     for name, f in crates:
         args += ["--extern", "%s=%s" % (name, artifact(f, False))]
     for f in procs:
-        args += ["--extern", "%s=%s" % (f[:-3].replace("-", "_"), artifact(f, True))]
+        args += pm_extern(f)
     return args
 
 def main():

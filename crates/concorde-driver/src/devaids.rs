@@ -64,15 +64,12 @@ pub(crate) fn solver_overflows(at: &str) {
     );
 }
 
-/// A hash of a lowered module's ops, data and counts.
+/// A hash of a lowered module's ops, data and counts: digests of the ops (16-byte plain records), the data images and
+/// the counts (`concorde_cpu::digest`, AES rounds: about 1 ms where SipHash over every field of every op took 20-40).
 pub(crate) fn module_hash(m: &concorde_codegen::ir::ModuleBuf) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut s = std::collections::hash_map::DefaultHasher::new();
-    for op in m.ops() {
-        (op.code, op.ty, op.flags, op.d, op.a, op.b).hash(&mut s);
-    }
-    (&m.rodata, &m.data, m.n_funcs, m.n_blocks).hash(&mut s);
-    s.finish()
+    use concorde_cpu::digest::column;
+    let parts = [column(m.ops()), column(&m.rodata), column(&m.data), m.n_funcs as u64, m.n_blocks as u64];
+    column(&parts)
 }
 
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed

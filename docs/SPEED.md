@@ -1543,6 +1543,27 @@ tables and the lexer give 4-6 ms. Not measured on a quiet machine (there was non
 - Item rounds: seven rounds of fixed costs (derives, a parser call, cfg and scan; 0.9 ms each), and round 0's first
   waves at 0.5-1 ms each with the parser buffers' prefault thread faulting beside them.
 
+## What `--test` adds (2026-12-12, agent "harness", measured only)
+
+A test build compiles libtest (`test`, `getopts`, `rustc_std_workspace_std`: about 280 KB of source, 421 bodies)
+with the std graph every run, and its harness reaches much more of std than `println!` does. Std hello against a
+one-test `--test` build and hello built with `--test` (`concorde-expand` EXPAND.md, "Test harness"), medians of 21
+interleaved fresh builds, load 12-17 (other agents' builds and GPU work; `front-ctx` and `tot-ctx` leave out the wait
+for the GPU lock, which the front's `ctx` holds):
+
+| ms | total - ctx | front - ctx | load | expand | front bodies | tables | check | lower | codegen |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| hello | 223.1 | 116.1 | 23.3 | 28.1 | 31.1 | 11.9 | 34.6 | 41.9 | 5.1 |
+| one test, `--test` | 234.9 | 118.2 | 23.5 | 28.5 | 31.7 | 12.0 | 35.0 | 49.0 | 7.1 |
+| hello, `--test` | 236.4 | 120.5 | 23.5 | 29.4 | 31.8 | 12.1 | 34.7 | 48.4 | 6.9 |
+
+So about +12 ms (5%): the front (libtest's files go through the same parallel loader, expansion and body steps) about
+2 ms, the check under 1 ms, lowering 7 ms and codegen 2 ms. Lowering and codegen grow with what `main` reaches: 17,867
+functions against 9,743 (the harness's threads, channels, `getopts`, formatting and the `TestDescAndFn` collections),
+24,183 generic instances against 19,796, 67,681 functions emitted against 62,239; the non-generic functions lowered
+grow by 311 only. That work scales with the lowering shards: on 4 threads (9 runs) lowering is 106.7 -> 129.4 ms
+(+23 ms) against +7 ms on 16.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

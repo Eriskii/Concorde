@@ -58,7 +58,8 @@ comma allowed; every cfg predicate looks through the invisible parentheses of an
 => .. }`, `#[cfg_attr($e, ..)]`), `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
-starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output is
+starting there ends, `emit::split_exprs`), `view_type!(T.{ fields })` (its output is the base type `T`: a view only
+restricts borrows), `pattern_type!(T is P)` (its output is
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).

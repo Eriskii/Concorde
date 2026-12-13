@@ -187,6 +187,7 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
         BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, p, m, id, call),
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
         BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
+        BI_VIEW_TYPE => types::view(ex, p, call),
         BI_ITER => iter::expand(ex, p, m, call),
         // `trace_macros!(..)` and `log_syntax!(..)` print nothing here (rustc prints to its own output while
         // compiling); they expand to nothing as an item and to `()` elsewhere (rustc's `DummyResult::any_valid`).

@@ -76,7 +76,12 @@ impl Expander {
         if depth == 0 {
             return None;
         }
-        self.crates[c as usize].deps.iter().find_map(|&(_, d)| self.exported(d, name, depth - 1))
+        // `std` before the others: a crate that links it has std's `#[macro_use]` prelude, whose `panic!` is std's
+        // (`std_panic`: before 2021 `panic!(s)` panics with `s` itself, which core's `panic_2015` cannot); every
+        // other prelude macro is core's either way (std re-exports them).
+        let deps = &self.crates[c as usize].deps;
+        let mut std_first = deps.iter().filter(|(n, _)| n == "std").chain(deps.iter().filter(|(n, _)| n != "std"));
+        std_first.find_map(|&(_, d)| self.exported(d, name, depth - 1))
     }
 
     /// Any definition named `name` in crate `c` (for paths through modules).

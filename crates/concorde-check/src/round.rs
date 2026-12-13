@@ -186,6 +186,7 @@ impl<'w> Chk<'w> {
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),
             coro: FxMap::default(),
+            cl_upvars: FxMap::default(),
             never_to: FxMap::default(),
             diverging: vec![],
             coerce_to: FxMap::default(),

@@ -108,6 +108,11 @@ impl Fx<'_, '_, '_> {
             } else {
                 self.temp_moved.entry(flag).or_default().push((rel, size));
             }
+        } else if p.off == 0
+            && let Some(&(_, bpl, _)) = self.box_temps.iter().rev().find(|&&(b, _, sz)| b == p.b && sz == size)
+        {
+            // All of a temporary box's contents: the box is freed without dropping them.
+            self.note_temp_box_move(bpl);
         }
     }
 

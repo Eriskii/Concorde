@@ -143,8 +143,9 @@ impl Tables {
         Ok(Some(self.range(prog, x, t, g).1))
     }
 
-    /// `${count(x, depth)}` at transcriber indices `idx`: the number of repetitions of `x` `depth` levels below the
-    /// current position, summed over the levels in between (rustc's `count_repetitions`).
+    /// `${count(x, depth)}` at transcriber indices `idx`: the number of repetitions of `x` at the level `depth`
+    /// levels above its innermost one, summed over the levels between the current position and that one (rustc's
+    /// `count_repetitions`: `${count(x)}` is every innermost repetition below the current position).
     pub fn count(&self, prog: &Program, x: u32, depth: u32, idx: &[u32]) -> Result<u32, LookupErr> {
         let m = prog.bind_info(self.arm, x).depth;
         let lvl = (idx.len() as u32).min(m);
@@ -162,7 +163,9 @@ impl Tables {
         if lvl + depth >= m {
             return Err(LookupErr::Index);
         }
-        Ok(self.count_below(prog, x, lvl, g, depth))
+        // rustc's `count_repetitions`: depth 0 counts the innermost repetitions of `$x` (summed over the ones
+        // around them), each depth one level further out; `count_below` descends that many levels first.
+        Ok(self.count_below(prog, x, lvl, g, m - lvl - 1 - depth))
     }
 
     fn count_below(&self, prog: &Program, x: u32, lvl: u32, g: u32, depth: u32) -> u32 {

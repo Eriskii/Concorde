@@ -100,6 +100,17 @@ impl CfgCx<'_> {
                     }
                     Ok(!self.eval(set, a, b)?)
                 }
+                // `version("1.50")` (`cfg_version`): the compiler's version (rustc's 1.99.1, or
+                // `RUSTC_OVERRIDE_VERSION_STRING` as rustc reads it) is at least the given `major.minor[.patch]`.
+                "version" if start + 1 == close && t.kind[start] == kind::LIT_STR => {
+                    let raw = self.src.text(t.lo[start], t.hi[start]);
+                    let v = std::str::from_utf8(&raw[1..raw.len() - 1]).unwrap_or("");
+                    let ours = std::env::var("RUSTC_OVERRIDE_VERSION_STRING").unwrap_or_else(|_| "1.99.1".into());
+                    Ok(match (parse_version(v), parse_version(&ours)) {
+                        (Some(min), Some(cur)) => cur >= min,
+                        _ => false,
+                    })
+                }
                 _ => Err(CfgError(format!("unknown cfg operator {name}"))),
             };
         }
@@ -123,4 +134,18 @@ impl CfgCx<'_> {
         }
         Err(CfgError(format!("malformed cfg predicate starting at {name}")))
     }
+}
+
+/// `major.minor` or `major.minor.patch` (rustc's `parse_version`; a pre-release or other suffix is not a version).
+fn parse_version(s: &str) -> Option<[u16; 3]> {
+    let s = s.split(['-', ' ']).next()?;
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let mut v = [0u16; 3];
+    for (i, p) in parts.iter().enumerate() {
+        v[i] = p.parse().ok()?;
+    }
+    Some(v)
 }

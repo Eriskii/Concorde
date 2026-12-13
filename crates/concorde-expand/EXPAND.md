@@ -50,6 +50,21 @@ starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output i
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
+`${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
+position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
+`tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
+two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
+gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg(version("1.50"))` compares with
+1.99.1 (or `RUSTC_OVERRIDE_VERSION_STRING`, as rustc). A raw identifier (`r#struct`) can begin an `expr`, `ty`,
+`pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
+raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
+failed expansion of the front (a dev aid).
+`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
+`panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
+`panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+The macro-use prelude looks in `std` before a crate's other dependencies (`driver/scope.rs`, `exported`), so a std
+program's `panic!` is std's (it was core's: the same in 2021, but core's `panic_2015` takes only `&str`). A captured
+`format_args!` argument named by a keyword is written raw (`format!("{type}")`, `Emit::user_ident_in`).
 Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
 and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
 or tokens whose symbol or source text is still to be made), the texts it interns or adds to the source in order, the

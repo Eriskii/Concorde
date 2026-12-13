@@ -251,8 +251,26 @@ impl Fx<'_, '_, '_> {
                     return Ok(st);
                 }
                 if self.cx.box_inner(t).is_some() {
+                    // A box value becomes a temporary here; a box that is all of such a temporary box's contents
+                    // (`Box<Box<Vec<T>>>` by value through both) counts as that temporary (its own allocation then
+                    // leaks when the innermost contents move: no double drop).
+                    // `(record, owner)`: whether to record, and the temporary that owns it when not this box.
+                    let (record, owner) = match st {
+                        St::Vl(..) => (self.cx.needs_drop(t), None),
+                        St::P(pl, _) if pl.off == 0 => {
+                            match self.box_temps.iter().rev().find(|&&(b, _, _)| b == pl.b) {
+                                Some(&(_, bp, _)) => (true, Some(bp)),
+                                None => (false, None),
+                            }
+                        }
+                        _ => (false, None),
+                    };
                     let (pl, t) = self.into_place(st)?;
                     let (p, pt) = self.box_deref(pl, t)?;
+                    if record && p.meta.is_none() {
+                        let size = self.tl(pt)?.size;
+                        self.box_temps.push((p.b, owner.unwrap_or(pl), size));
+                    }
                     return Ok(St::P(p, pt));
                 }
                 let (v, t) = self.state_value(st, None)?;

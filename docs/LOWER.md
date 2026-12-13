@@ -141,6 +141,12 @@ type the oracle's mono items use. Add it.
   - Temporaries follow rustc's temporary-lifetime rules: end of statement, extended in `let` initializers, the
     tail-expression rules of edition 2024 (by the edition of the span). The details: "Phase 2: unwinding" below, round
     4.
+  - A box value that a builtin deref adjustment makes a temporary (`Box::new(Box::new([1, 2])).into_iter()`, the
+    method found through the box) is recorded in `Fx::box_temps` with its contents' place; a move of all of the
+    contents (`note_temp_move`) frees the box without dropping them (`note_temp_box_move`). A box that is all of such
+    a temporary's contents counts as that temporary: its own allocation leaks when the innermost contents move (no
+    double drop; rustc frees it). The contents were dropped twice before: a crash, or garbage read from the freed
+    buffer ("complete4", 2026-12-12; the flat walk bails on box derefs, so it is unaffected).
 - **Drop glue** is generated per concrete type: call `Drop::drop` if implemented, then drop the fields in
   declaration order. Enums drop the active variant's fields; `Box`, `Vec` and friends get theirs through their std
   `Drop` impls.

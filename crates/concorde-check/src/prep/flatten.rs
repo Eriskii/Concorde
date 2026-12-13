@@ -363,7 +363,74 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         f.b.flags[body as usize] |= fl | k::F_MOVE;
     }
     mark_async_closures(&mut f.b);
+    label_hygiene(ex, &mut f.b);
     Some(f.b)
+}
+
+/// Labels are hygienic (rustc compares them with their syntax contexts): a `break 'x` from a macro's call site
+/// leaves the call site's `'x: loop`, not the `'x: loop` the macro wrote around it (tests/ui
+/// `hygiene/hygienic-labels`). Each `break` / `continue` label is matched here to the innermost enclosing label of
+/// the same name and context, else (a macro declared inside the body naming a label around its declaration, which
+/// rustc reaches by stripping the macro's mark) of the same name; a label a macro expansion declares gets a payload of
+/// its own (`LABEL_TAG | node`), and the uses matched to it take that payload, so the checker and the lowerer, which
+/// compare payloads, follow. Labels outside expansions keep their symbol.
+fn label_hygiene(ex: &Expander, b: &mut Body) {
+    const LABEL_TAG: u32 = 0xC000_0000;
+    let ctx = |b: &Body, n: u32| ex.toks.ctx.get(b.tok[n as usize] as usize).copied().unwrap_or(0);
+    // The label node of a labeled loop or block.
+    let label_of = |b: &Body, p: u32| -> Option<u32> {
+        let labeled = match b.kind[p as usize] {
+            k::E_LOOP | k::E_WHILE | k::E_FOR => b.flags[p as usize] & k::F_LABEL != 0,
+            k::E_BLOCK => b.flags[p as usize] & k::F_BLOCK_LABEL != 0,
+            _ => false,
+        };
+        if labeled { b.first_of(p, k::LIFETIME) } else { None }
+    };
+    let mut any = false;
+    for n in 0..b.len() as u32 {
+        if label_of(b, n).is_some_and(|l| ctx(b, l) != 0) {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut new_payload: Vec<(u32, u32)> = vec![];
+    for n in 0..b.len() as u32 {
+        if !matches!(b.kind[n as usize], k::E_BREAK | k::E_CONTINUE) {
+            continue;
+        }
+        let Some(u) = b.first_of(n, k::LIFETIME) else { continue };
+        let (sym, uc) = (b.payload[u as usize], ctx(b, u));
+        let (mut exact, mut by_name) = (None, None);
+        let mut p = b.parent[n as usize];
+        while p != NONE && exact.is_none() {
+            if let Some(l) = label_of(b, p).filter(|&l| b.payload[l as usize] == sym) {
+                if ctx(b, l) == uc {
+                    exact = Some(l);
+                } else if by_name.is_none() {
+                    by_name = Some(l);
+                }
+            }
+            p = b.parent[p as usize];
+        }
+        if let Some(l) = exact.or(by_name)
+            && ctx(b, l) != 0
+        {
+            new_payload.push((u, LABEL_TAG | l));
+        }
+    }
+    for n in 0..b.len() as u32 {
+        if let Some(l) = label_of(b, n)
+            && ctx(b, l) != 0
+        {
+            new_payload.push((l, LABEL_TAG | l));
+        }
+    }
+    for (node, pl) in new_payload {
+        b.payload[node as usize] = pl;
+    }
 }
 
 /// The block body of an `async` closure is an `async` block (not `move`: the future borrows the closure's captures,
@@ -422,5 +489,6 @@ pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Bo
     f.b.size[st as usize] = f.b.len() as u32 - st;
     f.b.size[blk as usize] = f.b.len() as u32 - blk;
     f.b.size[0] = f.b.len() as u32;
+    label_hygiene(ex, &mut f.b);
     Some(f.b)
 }

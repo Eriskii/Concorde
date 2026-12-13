@@ -121,7 +121,8 @@ inline uint t_iter_count(thread const PCx& c, uint x, thread const uint* idx, ui
     return 0;
 }
 
-// `${count(x, depth)}`: depth up to 2 below the current level; deeper needs the host (status 2).
+// `${count(x, depth)}`: the level `depth` above x's innermost, up to 2 levels below the current one; deeper needs the
+// host (status 2).
 inline uint t_count(thread const PCx& c, uint x, uint depth, thread const uint* idx, uint t, thread uint& out) {
     uint m = bi_depth(c, x);
     uint lvl = min(t, m);
@@ -133,6 +134,8 @@ inline uint t_count(thread const PCx& c, uint x, uint depth, thread const uint* 
         g = fc.x + idx[k];
     }
     if (lvl + depth >= m) return 1;
+    // rustc's `count_repetitions`: depth 0 is the innermost level (as `Bindings::count`).
+    depth = m - lvl - 1 - depth;
     if (depth > 2) return 2;
     uint2 r0 = t_range(c, x, lvl, g);
     if (depth == 0) {

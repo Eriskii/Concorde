@@ -96,6 +96,10 @@ impl Chk<'_> {
             }
             None => {
                 self.item(pk::BLOCK, bi, self.g(bi, n));
+                if b.fl(n) & k::F_TRY != 0 && coro.is_none() {
+                    // A `try` block's own `()` / `!` is its output (`t`), not the node's `R`.
+                    self.pend.last_mut().unwrap().a = t;
+                }
                 if coro.is_some() {
                     // The block's own `()` or `!` coerces to the return type (a `return` may have decided it), at
                     // its last statement.

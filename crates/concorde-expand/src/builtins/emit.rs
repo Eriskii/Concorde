@@ -171,6 +171,17 @@ impl<'a> Emit<'a> {
     pub fn ident(&mut self, name: &str) {
         self.ident_in(name, self.ctx);
     }
+    /// A user's identifier `name` in context `ctx`, raw when it is a keyword (`format!("{type}")` with a local
+    /// `r#type` captures `r#type`).
+    pub fn user_ident_in(&mut self, name: &str, ctx: u32) {
+        match self.ex.syms.peek(&self.ex.src, name.as_bytes()) {
+            Some(s) if crate::frag::reserved(s) && !matches!(name, "self" | "Self" | "super" | "crate" | "_") => {
+                let (lo, hi) = self.span;
+                self.raw(kind::IDENT, crate::tok::F_RAW, lo, hi, s, ctx)
+            }
+            _ => self.ident_in(name, ctx),
+        }
+    }
     /// An identifier in the call site's context (what the user wrote).
     pub fn user_ident(&mut self, sym: u32) {
         self.raw(kind::IDENT, 0, self.span.0, self.span.1, sym, self.call_ctx);

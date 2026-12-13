@@ -46,10 +46,20 @@ impl Chk<'_> {
     /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a
     /// non-fn type, and they are not all the same fn item (fn items of different defs or arguments, fn pointers;
     /// `!` arms coerce to anything). The first fn item's or fn pointer's signature, as rustc's least upper bound.
+    /// Closures that mention no variable of an enclosing scope count too (rustc's `upvars_mentioned`: std's
+    /// `thread_local!` const initializer is `if needs_drop::<T>() { |_| .. } else { |_| .. }`); the fn pointer then
+    /// has the first closure's signature.
     fn arm_lub(&mut self, i: usize) -> Option<u32> {
         let bi = self.pend[i].body as usize;
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
-        if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR)) {
+        if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR | tk::CLOSURE)) {
+            return None;
+        }
+        // Coroutines (`async` blocks..) never become fn pointers.
+        if srcs.iter().any(|&s| {
+            self.kind(s) == tk::CLOSURE
+                && (self.cl_upvars.get(&self.ent(s)[1]) != Some(&false) || self.s.tcx.coro_of(s).is_some())
+        }) {
             return None;
         }
         let first = *srcs.first()?;
@@ -59,6 +69,11 @@ impl Chk<'_> {
         }
         if let Some(&fp) = srcs.iter().find(|&&s| self.kind(s) == tk::FN_PTR) {
             return Some(fp);
+        }
+        if self.kind(first) == tk::CLOSURE {
+            // The closure's signature, `[0, inputs.., output]` as a safe Rust fn pointer.
+            let a = self.list(self.ent(first)[2]);
+            return Some(a[a.len() - 2]);
         }
         let e = self.ent(first);
         let args = self.list(e[2]);
@@ -123,6 +138,18 @@ impl Chk<'_> {
         if self.is_infer(from) {
             // Both sides unknown, or only the target known: the source decides when it is known.
             if self.phase >= 1 {
+                // A call or method call not resolved yet: rustc has its type before it coerces, so the target does
+                // not flow into its signature (`let b: Box<dyn Baz> = v.clone()` with `v: Box<{integer}>` made
+                // `clone`'s `Self` the object box). It waits for the call's own item (a phase 1 pick decides it).
+                let to = self.shallow(p.b);
+                if self.phase == 1
+                    && !self.is_infer(to)
+                    && matches!(self.kind(to), tk::ADT | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+                    && matches!(self.node_kind(p.node), k::E_METHOD | k::E_CALL)
+                    && self.pend.iter().any(|q| q.alive && q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL))
+                {
+                    return Fire::Wait;
+                }
                 self.unify(p.a, p.b);
                 return Fire::Done;
             }
@@ -170,7 +197,7 @@ impl Chk<'_> {
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
-        if tk_ == tk::INFER && p.c == 4 && fk == tk::FN_DEF {
+        if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::FN_DEF | tk::CLOSURE) {
             // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
             // items (or a fn item and a fn pointer) is a fn pointer (`if c { yes } else { no }`, in-place collect's
             // `const { if .. { from_iter_in_place } else { SpecFromIterNested::from_iter } }`), so the arms' type is
@@ -489,6 +516,19 @@ impl Chk<'_> {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
+            // A safe fn pointer to an unsafe one of the same ABI (rustc's `UnsafeFnPointer`; the pointer is the same):
+            // the arms' fn pointer of two closures passed as `LocalKey::new`'s `unsafe fn(..)`.
+            (tk::FN_PTR, tk::FN_PTR) => {
+                let (lf, lt) = (self.list(self.ent(from)[1]), self.list(self.ent(to)[1]));
+                if lf.len() == lt.len() && lf[0] & 1 == 0 && lf[0] | 1 == lt[0] {
+                    for (&x, &y) in lf[1..].iter().zip(lt[1..].iter()) {
+                        self.unify(x, y);
+                    }
+                } else {
+                    self.unify(from, to);
+                }
+                Fire::Done
+            }
             _ => {
                 self.unify(from, to);
                 Fire::Done
@@ -608,7 +648,12 @@ impl Chk<'_> {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
                 // rigid one (the alias itself) is the answer.
-                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1];
+                // The same item on other arguments is no answer yet (`<Filter<I, P> as Iterator>::Item` is `<I as
+                // Iterator>::Item`, which an item bound may normalize: gimli's `RegisterRuleMap::from_iter`).
+                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1] && {
+                    let targs = self.list(self.ent(term)[2]);
+                    self.resolved(&targs) == ra
+                };
                 let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
                 Fire::Done
@@ -639,22 +684,69 @@ impl Chk<'_> {
             }
         }
         let target = self.shallow(p.a);
+        // `ptr.as_ptr() as _` in a tail: the target is the expectation's (rustc checks casts after everything else;
+        // the tail's coercion to the return type unifies it in phase 1).
+        if self.is_unresolved_var(target) && self.phase < 2 {
+            return Fire::Wait;
+        }
         // `&x as *const _`, `&mut data as *mut _`, `p as *const _`: a cast that is a coercion (reference to raw
-        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first.
+        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first;
+        // and the source's an unknown pointee the target's (`NonNull::dangling().as_ptr() as _` into `*const T`).
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
-            if self.is_unresolved_var(tp) {
-                let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
-                if self.is_unresolved_var(from) && self.phase == 0 {
-                    return Fire::Wait;
-                }
-                let coerces = matches!(
-                    (self.kind(from), self.kind(target)),
-                    (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
-                );
-                if coerces {
-                    let fp = self.ent(from)[1];
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.is_unresolved_var(tp) && self.is_unresolved_var(from) && self.phase == 0 {
+                return Fire::Wait;
+            }
+            let coerces = matches!(
+                (self.kind(from), self.kind(target)),
+                (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
+            );
+            if coerces {
+                let fp = self.shallow(self.ent(from)[1]);
+                if self.is_unresolved_var(tp) {
                     self.unify(tp, fp);
+                } else if self.is_unresolved_var(fp) {
+                    // Something else may still decide the source's pointee; the cast coerces last.
+                    if self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    self.unify(tp, fp);
+                }
+            }
+        }
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
+        if self.kind(target) == tk::FN_PTR {
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.kind(from) == tk::FN_DEF && self.s.tcx.arg_flags(from) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                let e = self.ent(from);
+                let args = self.list(e[2]);
+                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                let sig = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) };
+                let lt = self.list(self.ent(target)[1]);
+                if let Some((ins, out)) = sig
+                    && ins.len() + 2 == lt.len()
+                {
+                    for (&x, &y) in ins.iter().chain([out].iter()).zip(lt[1..].iter()) {
+                        self.unify(x, y);
+                    }
+                }
+            }
+        }
+        // `&small as &[_]`, `p as *const [_]`: an unsizing cast of an array pointer gives the slice's element type
+        // the array's (rustc coerces first: tests/ui `into-iter-on-arrays-lint` left `Iter<_>`).
+        if matches!(self.kind(target), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT) {
+            let tp = self.shallow(self.ent(target)[1]);
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.kind(tp) == tk::SLICE
+                && matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+            {
+                let (te, fp) = (self.ent(tp)[1], self.shallow(self.ent(from)[1]));
+                if self.is_unresolved_var(te) && self.kind(fp) == tk::ARRAY {
+                    let fe = self.ent(fp)[1];
+                    self.unify(te, fe);
+                } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
+                    return Fire::Wait;
                 }
             }
         }
@@ -690,11 +782,17 @@ impl Chk<'_> {
             self.push_proj(bi, alias, out);
             let t = self.ty[p.node as usize];
             self.unify(t, out);
+            self.diverging.push(out);
             return Fire::Done;
         }
         let args = self.list(e[2]);
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
+        // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
+        // else decides (`Err(())?;`) falls back to `()`.
+        if self.is_unresolved_var(args[0]) {
+            self.diverging.push(args[0]);
+        }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);
             let r = self.shallow(ret);

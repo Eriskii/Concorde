@@ -119,11 +119,24 @@ fn projections(ex: &Expander, f: usize, tparams: &[String], out: &mut Vec<String
     }
 }
 
+/// The text of an identifier in generated code: a keyword's name was written raw (`r#struct`), and is again.
+/// (Debug strings take the name without `r#`: `name_str`.)
+fn ident_text(ex: &Expander, sym: u32) -> String {
+    let t = ex.sym_text(sym);
+    let plain = matches!(t.as_str(), "self" | "Self" | "super" | "crate" | "_");
+    if crate::frag::reserved(sym) && !plain { format!("r#{t}") } else { t }
+}
+
+/// A name as Debug prints it (rustc's derive uses the identifier's name, without `r#`).
+pub fn name_str(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 fn fields_of(ex: &Expander, f: usize) -> Vec<FieldInfo> {
     let a = &ex.arena;
     a.children(f)
         .filter(|&c| a.kind(c) == k::FIELD && !ex.is_dead(c))
-        .map(|c| FieldInfo { name: (a.payload[c] != NONE).then(|| ex.sym_text(a.payload[c])) })
+        .map(|c| FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])) })
         .collect()
 }
 
@@ -178,7 +191,7 @@ pub fn item_info(ex: &Expander, item: usize) -> ItemInfo {
                 }
                 if !ex.is_dead(c) {
                     info.variants.push(VariantInfo {
-                        name: ex.sym_text(a.payload[c]),
+                        name: ident_text(ex, a.payload[c]),
                         named: fl & (1 << 10) != 0,
                         tuple: fl & (1 << 11) != 0,
                         fields,

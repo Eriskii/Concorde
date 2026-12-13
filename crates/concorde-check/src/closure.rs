@@ -6,6 +6,7 @@
 
 use crate::ast::{NONE, k};
 use crate::cx::{Chk, Pending, pk};
+use concorde_resolve::consts::res;
 use concorde_ty::consts::{tk, ty};
 
 /// Stand-in defs of closures are unique over the process (solver caches are keyed by them).
@@ -145,6 +146,8 @@ impl Chk<'_> {
         let path = format!("{prefix}::{{closure#{idx}}}");
         self.closure_path.insert(g, path.clone());
         self.closures.push((def, path));
+        let upvars = self.mentions_upvars(bi, n);
+        self.cl_upvars.insert(def, upvars);
         let mut args = self.identity_args(owner);
         let mut l = vec![0u32];
         l.extend(ins);
@@ -155,6 +158,17 @@ impl Chk<'_> {
         args.extend([marker.unwrap_or(ty::INT0), sig, unit]);
         let al = self.s.tcx.intern_list(&args);
         self.mk(tk::CLOSURE, def, al)
+    }
+
+    /// Whether the closure `n` names a local declared outside it (a path resolved to a binding before or after its
+    /// node range).
+    fn mentions_upvars(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let end = n + b.size[n as usize];
+        (n + 1..end).any(|c| {
+            let r = b.res[c as usize];
+            res::class(r) == res::LOCAL && !(n..end).contains(&res::payload(r))
+        })
     }
 
     pub fn closure_ret_var(&mut self, bi: usize, p: u32) -> u32 {

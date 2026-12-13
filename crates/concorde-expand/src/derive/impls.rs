@@ -313,24 +313,26 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
             let arm = |v: &VariantInfo| -> String {
                 let p = pat(v, n, e, "__self_");
                 let body = if v.named {
-                    let mut s = format!("let mut __b = {C}::fmt::Formatter::debug_struct(f, \"{}\"); ", v.name);
+                    let mut s =
+                        format!("let mut __b = {C}::fmt::Formatter::debug_struct(f, \"{}\"); ", name_str(&v.name));
                     for (k, fl) in v.fields.iter().enumerate() {
                         s.push_str(&format!(
                             "{C}::fmt::DebugStruct::field(&mut __b, \"{}\", __self_{k}); ",
-                            fl.name.as_ref().unwrap()
+                            name_str(fl.name.as_ref().unwrap())
                         ));
                     }
                     s.push_str(&format!("{C}::fmt::DebugStruct::finish(&mut __b)"));
                     s
                 } else if v.tuple {
-                    let mut s = format!("let mut __b = {C}::fmt::Formatter::debug_tuple(f, \"{}\"); ", v.name);
+                    let mut s =
+                        format!("let mut __b = {C}::fmt::Formatter::debug_tuple(f, \"{}\"); ", name_str(&v.name));
                     for k in 0..v.fields.len() {
                         s.push_str(&format!("{C}::fmt::DebugTuple::field(&mut __b, __self_{k}); "));
                     }
                     s.push_str(&format!("{C}::fmt::DebugTuple::finish(&mut __b)"));
                     s
                 } else {
-                    format!("{C}::fmt::Formatter::write_str(f, \"{}\")", v.name)
+                    format!("{C}::fmt::Formatter::write_str(f, \"{}\")", name_str(&v.name))
                 };
                 format!("{p} => {{ {body} }}")
             };

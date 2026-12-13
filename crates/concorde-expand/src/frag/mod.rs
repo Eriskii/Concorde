@@ -36,6 +36,10 @@ impl Rec<'_> {
     pub fn ident(&self, i: usize) -> bool {
         self.k(i) == kind::IDENT
     }
+    /// A raw identifier (`r#struct`): never a keyword.
+    pub fn raw(&self, i: usize) -> bool {
+        self.ident(i) && self.v.flags[i] & F_RAW != 0
+    }
     pub fn p(&self, i: usize, c: u8) -> bool {
         i < self.end && self.v.kind[i] == kind::PUNCT && self.v.aux[i] == c as u32
     }

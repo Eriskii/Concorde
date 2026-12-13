@@ -785,6 +785,83 @@ From agent "complete3" (2026-12-12):
    Oracle after 72-75: 10,724 compared, 99.41% exact, 190 semantic (from 10,722 / 99.39% / 193 after merging main).
    Std hello: check failures 31 -> 13, lowering failures 30 -> 11. M4 `f24_tait_array_map`.
 
+From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
+
+84. Solver: **a trait's env names its own parameters** (`env.rs`, `env_clauses`; `World::trait_params`, filled by
+   `world_build.rs`): `Self: Trait<identity args>` had every parameter as `PARAM(i, 0)`, whose name symbol (0, printed
+   `as`) is not the one the signatures and where-clauses carry, and the solver tells `PARAM`s apart by interned id (the
+   checker's unification compares indexes only). So in a default method `self.get()` returned a `T` for which `T:
+   Clone` did not hold (`.clone on as`: tests/ui `traits/with-bounds-default`; four of gimli's eight check failures,
+   `.skip on &as`). A const parameter is a const there now, as `synth::identity` makes it. Oracle 99.41% / 190
+   semantic -> 99.44% / 139.
+85. **`dyn Trait<Assoc = T>` and `for<'a>` in a body's types** (`genr.rs`, `unsize.rs` `unsize_hint`): a `dyn`
+   trait segment's bindings are read by `lower_dyn` (15 tests/ui cases reported "associated binding"; the async
+   merge made `seg_args` skip them under a `TRAIT_BOUND` too), and `BINDER` / `LIFETIME_PARAM` nodes say nothing to
+   the generator (regions are erased; 14 cases reported `BINDER`). A binding that still holds a variable
+   (`Box<dyn Iterator<Item = _>>`) is decided by the source's projection when the source unsizes to the object
+   (`<IntoIter<char> as Iterator>::Item == _`, as rustc's `Unsize` selection registers it), also for an item of a
+   supertrait without parameters (`dyn DoubleEndedIterator<Item = _>`). Higher-ranked types stay erased:
+   `for<'a> fn(&'a u8)` and `fn(&'static u8)` are one type here (`codegen/subtyping-impacts-selection-1`,
+   `higher-ranked/leak-check`, `type-id-higher-rank` need them apart). M4 `f26_dyn_bindings_binders`.
+86. **Closures as `if` / `match` arms coerce to a fn pointer** (`fire_basic.rs`, `arm_lub`; `closure.rs`,
+   `mentions_upvars`; `Chk::cl_upvars`): rule 49's least upper bound takes closures that name no local of an enclosing
+   scope (rustc's `upvars_mentioned`, read off the resolutions; coroutines never), the fn pointer having the first
+   closure's signature; and a safe fn pointer coerces to an unsafe one of the same ABI (`UnsafeFnPointer`, no
+   adjustment: the pointer is the same). std's `thread_local!` const initializer is `LocalKey::new(const { if
+   needs_drop::<T>() { |_| .. } else { |_| .. } })`, so `LOCAL_PANIC_COUNT`, `OUTPUT_CAPTURE`, `SPAWN_HOOKS` and
+   mpmc's `DUMMY` left a variable (the second closure's parameter); they check and lower now.
+87. **Method receivers past the deref chain** (`probe.rs`, `receiver_steps`; with `arbitrary_self_types` or
+   `arbitrary_self_types_pointers` on in the body's crate): candidates are assembled also from a raw pointer's
+   pointee and from `<T as Receiver>::Target` of a type that is a `Receiver` but no `Deref` (rustc's receiver
+   steps), and matched against the receiver's own steps, so `fn f(self: SmartPtr<Self>)` / `fn g(self: *const
+   Self)` / `fn h(self: Rc<*const Self>)` are found. A `*mut T` step also tries `*const T` after the autorefs (mode 3,
+   rustc's `ToConstPtr`, recorded as `MutToConst`). 5 of the 6 tests/ui `self/arbitrary_self_types_*` cases pass (the
+   sixth needs `pin_ergonomics`' `Pin<&mut T>` to `Pin<&T>` reborrow). M4 `f27_closure_lub_receivers`.
+88. **Blocks with an expected `()`** (`genr.rs`, `loop_body_unit`; `genr_ctl.rs`; `fire_basic.rs`, `fire_try`): a
+   `loop` / `while` / `for` body with a tail is checked against `()` like a fn body against its return type (rustc's
+   `check_block_no_value`), through nested blocks: `for _ in 0..3 { unsafe { mem::zeroed() } }` makes `zeroed`'s `T`
+   the unit type. A `try` block without a tail gives its `()` / `!` to its output, not to the block's `R` (it made `R`
+   `()`). The output of `?` is a diverging variable (rustc's `?` is a `match` whose `Break` arm returns), so `Err(())?;`
+   falls back to `()`.
+89. **Paths and casts** (`fire_pat.rs`, `pat_path_args`; `fire_basic.rs`, `fire_cast`): generic arguments written in a
+   pattern's path hold for the matched type (`let Foo::<i32>(a, b) = Default::default()`, `None::<u8>`, a variant's
+   from its own segment or the enum's). Casts that coerce, as rustc's cast check coerces first (after everything else,
+   so a cast whose target is still a variable waits through phase 1, when the tail's coercion to the return type
+   decides it): `test as fn(i32)` gives the generic item its signature, `&small as &[_]` the slice element the array's,
+   `NonNull::dangling().as_ptr() as _` into `*const T` the source's pointee the target's.
+90. **Operators and objects** (`fire_ops.rs`, `fire_binop`; `unsize.rs`, `unsize_hint`): a literal's variable against
+   a reference to a number takes that number type (`s2 += &i` with `i: u8`: the only impls are `u8: AddAssign<&u8>` and
+   the like), and against a reference to an unknown waits for the fallback (`sum += &i` over a `Vec::new()`: `i32:
+   AddAssign<&?T>` then decides `?T`). An unsizing to `dyn Trait<..>` whose object arguments are still open registers
+   the principal obligation too (`Box::new(F)` as `Box<dyn X<?T>>` with `impl X<isize> for F`). With rules 88-89:
+   12 of the 24 tests/ui cases that left a variable for lowering build and pass (from 1). M4 `f28_inference_leftovers`.
+91. **A field type without inference variables is normalized at once** (`fire_ops.rs`, the field firing, through
+   `norm_now`): `stack: ArrayVec<S::Stack>` with `S: UnwindContextStorage<T>` is `ArrayVec<<S as ..>::Stack>`, the
+   rigid projection itself, not a variable bound to it a round later; an index through `ArrayVec`'s `Deref` to
+   `[A::Item]` typed `<?X as ArrayLike>::Item` meanwhile and kept it, so the item bound `type Stack: ArrayLike<Item =
+   UnwindTableRow<T, Self>>` never applied (gimli's `UnwindContext::reset`, `save_initial_rules`, `get_initial_rule`).
+92. **A projection's answer of the same item on other arguments is normalized in turn** (`fire_basic.rs`,
+   `fire_proj`): rule 14 took any answer of the goal's own item for the rigid alias itself, so `<Filter<T::IntoIter,
+   P> as Iterator>::Item` stopped at `<T::IntoIter as Iterator>::Item` instead of `T::Item` through
+   `IntoIterator`'s item bound (a `for` over an adapter of `iter.into_iter()`: gimli's `RegisterRuleMap::from_iter`).
+   Std hello: 0 check failures (from 4 after rules 84-90: all of gimli's); its backtraces still print `<unknown>`
+   frames, as the executable has no symbol table (`nsyms 0`; rustc's frame names come from the Mach-O symbols and
+   DWARF), a codegen matter. M4 `f30_item_bound_projections`.
+93. Solver: **specialization chains of impls with equal headers follow their where-clauses** (`step_proj.rs`,
+   `leaf_impl` through `spec_next`, `preds_follow`): the index kernel (`ix_spec`) orders impls with equal headers by
+   their `default` items only, so `Zip`'s `TrustedRandomAccess` impl had the general impl as its parent and the
+   `TrustedRandomAccessNoCoerce` impl none; an item the most specific impl leaves out (`get_unchecked`) came from the
+   general impl, `unreachable!("Always specialized")` (a nested `zip` over slices: tests/ui
+   `let-else/let-else-drop-order`). Among equal-header impls the next one up is now the most specific whose trait
+   clauses (elaborated with supertraits) and projection clauses follow from the impl's own (rustc orders them by
+   predicates, as the solver's `SPEC` goals do for selection). The kernel's parents stay for impls with more general
+   headers. Oracle: 10,283 bodies fully exact (10,282). M4 `f31_spec_chain`.
+94. **A coercion waits for the call it coerces** (`fire_basic.rs`, `fire_coerce`): in phase 1 a coercion whose source
+   is a call or method call still unresolved (its `CALL` / `METHOD` item alive) into a pointer-like or ADT target waits
+   for it instead of unifying: `let baz: Box<dyn Baz> = v.clone()` with `v: Box<{integer}>` (a phase 1 pick) made the
+   object box `clone`'s `Self`, so the call was miscompiled (tests/ui `trait-upcasting/struct.rs`, `lifetime.rs`, from
+   agent lower2). M4 `f32_panic_2015_upcast_clone`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

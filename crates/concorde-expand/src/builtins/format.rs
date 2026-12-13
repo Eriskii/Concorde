@@ -249,7 +249,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         if n > 0 {
             e.punct(',', false);
         }
-        e.ident_in(c, call_ctx);
+        e.user_ident_in(c, call_ctx);
         n += 1;
     }
     e.close(']');

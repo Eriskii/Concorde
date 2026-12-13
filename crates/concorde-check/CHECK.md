@@ -174,4 +174,8 @@ per stage:
   coercion target type (`coerce_to`), pattern peels and binding variables, closures with captures (root local,
   projections, kind, types). `-> impl Trait` bodies report the hidden type as `ret`.
 * Flattening decodes literals (`Body::lits`, `litval`), drops `assert_unsafe_precondition!` (UB checks are off) and byte
-  strings are typed `&[u8; N]`. Array elements wait for an expected element type before unifying with the first element.
+  strings are typed `&[u8; N]`. Labels are hygienic (`flatten.rs`, `label_hygiene`): a `break` / `continue` label is
+  matched to the innermost enclosing label of the same name and syntax context (else of the same name), and labels a
+  macro expansion declares get payloads of their own (`0xC000_0000 | node`) that the uses matched to them share, so
+  the checker and the lowerer, which compare payloads, follow (`'x: loop { m!(break 'x) }` with `m!` wrapping its
+  argument in its own `'x: loop`). Array elements wait for an expected element type before unifying with the first element.

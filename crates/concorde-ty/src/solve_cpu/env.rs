@@ -47,10 +47,21 @@ impl Solver<'_> {
         };
         for &d in chain.iter().rev() {
             if self.w.kind(d) == dk::TRAIT {
-                // `Self: Trait<identity args>`
+                // `Self: Trait<identity args>`, the parameters named as the trait's signatures name them (a `T` with
+                // another name symbol is another type to the solver: `T: Clone` did not hold for the `T` that
+                // `self.get()` returned in a default method).
                 let n = self.w.gen_total[d as usize];
-                let ident: Vec<u32> = (0..n).map(|i| self.tcx.mk(crate::consts::tk::PARAM, i, 0)).collect();
-                let mut ident = ident;
+                let mut ident: Vec<u32> = (0..n).map(|i| self.tcx.mk(crate::consts::tk::PARAM, i, 0)).collect();
+                for (k, &p) in self.w.trait_params.get(&d).into_iter().flatten().enumerate() {
+                    let (i, name) = (1 + k as u32, self.w.defs[p as usize].name);
+                    if i < n {
+                        ident[i as usize] = if self.w.kind(p) == dk::CONST_PARAM {
+                            crate::consts::CONST_TAG | self.tcx.intern_list(&[crate::consts::ck::PARAM, i, name, 0])
+                        } else {
+                            self.tcx.mk(crate::consts::tk::PARAM, i, name)
+                        };
+                    }
+                }
                 if !ident.is_empty() {
                     ident[0] = ty::SELF_PARAM;
                 }

@@ -3,14 +3,11 @@
 //! so the splice can put them into the resolver's arena and items inside bodies get DefIds.
 
 use crate::early::Early;
+use crate::run::ms;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
 use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
-
-fn ms(t: std::time::Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}
 
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
 const MAX_NESTING: usize = 32;

@@ -10,6 +10,7 @@
 //! contiguous, ordered by token, and depend on its tokens and entry only.
 
 use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
+use concorde_cpu::RawSlice;
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::driver::{Expander, StagedBodies};
 use concorde_expand::parse::{ENTRY_BLOCK, ENTRY_EXPR, Parsed, SynError};
@@ -248,42 +249,26 @@ fn gather(
         n += (b - a) as usize;
     }
     let mut toks = FragTokens::alloc(ctx, n)?;
-    let out = TokPtrs(
-        toks.kind.as_mut_slice().as_mut_ptr(),
-        toks.flags.as_mut_slice().as_mut_ptr(),
-        toks.aux.as_mut_slice().as_mut_ptr(),
+    let (kind, flags, aux) = (
+        RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
+        RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
+        RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
     );
     let t = &ex.toks;
     const BLOCK: usize = 512;
     ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
         for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
             let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
-            let d = starts[i] as usize;
-            // SAFETY: range `i` owns `d..d + (b - a)` of the columns, which hold `n` tokens.
-            unsafe { out.copy(t, a, b, d) };
+            let (d, e) = (starts[i] as usize, starts[i] as usize + (b - a));
+            // SAFETY: range `i` owns `d..e` of the columns, which hold `n` tokens.
+            unsafe {
+                kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]);
+                flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]);
+                aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]);
+            }
         }
     });
     Ok((toks, starts, n))
-}
-
-/// The three columns of `FragTokens` as raw pointers, written by several threads at disjoint indices.
-struct TokPtrs(*mut u8, *mut u8, *mut u32);
-
-// SAFETY: the threads write disjoint indices (see `gather`).
-unsafe impl Sync for TokPtrs {}
-
-impl TokPtrs {
-    /// Copies tokens `a..b` of `t` to index `d`.
-    ///
-    /// # Safety
-    /// `d..d + (b - a)` is in bounds and written by this thread only.
-    unsafe fn copy(&self, t: &concorde_expand::tok::Toks, a: usize, b: usize, d: usize) {
-        unsafe {
-            std::ptr::copy_nonoverlapping(t.kind[a..b].as_ptr(), self.0.add(d), b - a);
-            std::ptr::copy_nonoverlapping(t.flags[a..b].as_ptr(), self.1.add(d), b - a);
-            std::ptr::copy_nonoverlapping(t.aux[a..b].as_ptr(), self.2.add(d), b - a);
-        }
-    }
 }
 
 /// What the first round did with the early batch.
@@ -404,15 +389,13 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
     let base = ex.arena.len();
     let a = &mut ex.arena;
     let cols = [&mut a.head, &mut a.parent, &mut a.size, &mut a.tok_lo, &mut a.tok_hi, &mut a.payload];
-    let mut ptrs = [std::ptr::null_mut(); 6];
-    for (c, v) in cols.into_iter().enumerate() {
+    let out = cols.map(|v| {
         v.reserve(total);
         // SAFETY: `total` elements of spare capacity were just reserved past `base`.
-        ptrs[c] = unsafe { v.as_mut_ptr().add(base) };
-    }
+        RawSlice::new(unsafe { v.as_mut_ptr().add(base) }, total)
+    });
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
-    let out = SendCols(ptrs);
     const BLOCK: usize = 256;
     ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
         for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
@@ -427,12 +410,12 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
                 let (h, pl) = (head[j], payload[j]);
                 // SAFETY: piece `i` owns `dst[i]..dst[i] + (n1 - n0)` of the reserved range.
                 unsafe {
-                    out.set(0, d, h);
-                    out.set(1, d, if parent[j] == NONE { NONE } else { parent[j].wrapping_add(dn) });
-                    out.set(2, d, size[j]);
-                    out.set(3, d, tok_lo[j].wrapping_add(dt));
-                    out.set(4, d, tok_hi[j].wrapping_add(dt));
-                    out.set(5, d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
+                    out[0].set_unchecked(d, h);
+                    out[1].set_unchecked(d, if parent[j] == NONE { NONE } else { parent[j].wrapping_add(dn) });
+                    out[2].set_unchecked(d, size[j]);
+                    out[3].set_unchecked(d, tok_lo[j].wrapping_add(dt));
+                    out[4].set_unchecked(d, tok_hi[j].wrapping_add(dt));
+                    out[5].set_unchecked(d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
                 }
             }
         }
@@ -467,18 +450,4 @@ fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> Vec<SynE
     }
     out.sort_by_key(|e| (e.file, e.token));
     out
-}
-
-/// Six arena columns as raw pointers, written by several threads at disjoint indices.
-struct SendCols([*mut u32; 6]);
-
-// SAFETY: the threads write disjoint indices (see `assemble`).
-unsafe impl Sync for SendCols {}
-
-impl SendCols {
-    /// # Safety
-    /// `i` is in bounds and written by this thread only.
-    unsafe fn set(&self, col: usize, i: usize, v: u32) {
-        unsafe { *self.0[col].add(i) = v }
-    }
 }

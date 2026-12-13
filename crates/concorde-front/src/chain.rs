@@ -23,7 +23,7 @@
 //! (`concorde_resolve::chained::BodySplit`).
 
 use crate::inputs::Staged;
-use crate::run::Timings;
+use crate::run::{Timings, ms};
 use crate::splice::Merged;
 use concorde_cpu::trace;
 use concorde_gpu::MetalContext;
@@ -32,10 +32,6 @@ use concorde_resolve::chained::{BodiesBegun, BodySplit, HeadsBegun};
 use concorde_resolve::{ResolveBegun, Resolved};
 use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
-
-fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}
 
 /// The share of every body's paths (percent of the body nodes, the largest bodies) that the CPU twin resolves while
 /// the GPU runs collect (`concorde_resolve::chained::BodySplit`). The GPU's share is waited for right after the front,

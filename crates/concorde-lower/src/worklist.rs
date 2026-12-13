@@ -133,6 +133,8 @@ pub struct Stats {
     pub flat: (usize, usize, &'static str),
     /// Thread-local statics whose initializer could not be evaluated (each thread starts with zeros): why.
     pub tls_zeroed: Vec<String>,
+    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`), in order, once each.
+    pub link_libs: Vec<String>,
 }
 
 /// One lowered function: its id, its ops and blocks (`lo..hi` each), its class, whether it was stubbed, and the
@@ -406,6 +408,9 @@ pub fn lower_all<'a>(
         coro: Default::default(),
         user_file: env.user_file,
         panic_abort: env.panic_abort,
+        user_ovf: env.overflow_checks,
+        ovf: true,
+        exported: None,
         panic_handler: None,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
@@ -431,6 +436,7 @@ pub fn lower_all<'a>(
     };
     cx.reveal_field_opaques()?;
     let mut st = Stats::default();
+    st.link_libs = cx.link_libs();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
     // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).

@@ -60,6 +60,7 @@ struct Phase<'a> {
     user_krate: u32,
     user_file: &'a str,
     panic_abort: bool,
+    user_ovf: bool,
     panic_handler: Option<u32>,
     locs: &'a HashMap<(String, u32, u32), u32>,
 }
@@ -157,6 +158,9 @@ fn start_cx<'a>(
         coro: Default::default(),
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
+        user_ovf: ph.user_ovf,
+        ovf: true,
+        exported: None,
         panic_handler: ph.panic_handler,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
@@ -294,6 +298,7 @@ pub(crate) fn run<'a>(
         user_krate: cx.user_krate,
         user_file: &cx.user_file,
         panic_abort: cx.panic_abort,
+        user_ovf: cx.user_ovf,
         panic_handler: cx.panic_handler,
         locs: &cx.locs,
     };

@@ -73,8 +73,13 @@ pub struct ModuleBuf {
     pub bound_words: u64,
     pub rodata: Vec<u8>,
     pub data: Vec<u8>,
-    /// libSystem symbols (with the leading underscore); import `i` has GOT entry `i`.
+    /// Imported symbols (with the leading underscore), libSystem's unless `import_lib` names another library; import
+    /// `i` has GOT entry `i`.
     pub imports: Vec<String>,
+    /// Native libraries the executable loads after libSystem (`LC_LOAD_DYLIB` by install name, bind ordinals 2, 3,
+    /// ..), and the ordinal of each import one of them defines (by name; any other import is libSystem's, 1).
+    pub dylibs: Vec<String>,
+    pub import_lib: std::collections::HashMap<String, u8>,
     /// Rebase fixups for statics holding pointers (see `add_reloc`).
     pub relocs: Vec<Reloc>,
     /// Thread-local variables (`add_tlv`), their initial image and the zero-initialized size.
@@ -159,6 +164,8 @@ impl ModuleBuf {
             rodata: Vec::new(),
             data: Vec::new(),
             imports: Vec::new(),
+            dylibs: Vec::new(),
+            import_lib: Default::default(),
             relocs: Vec::new(),
             tlvs: Vec::new(),
             tdata: Vec::new(),

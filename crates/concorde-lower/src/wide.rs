@@ -29,6 +29,15 @@ impl Fx<'_, '_, '_> {
         let ty = TY_I128;
         let d = self.tmp(ty);
         match op {
+            // Without overflow checks (`Cx::ovf`): wrapping (the low 128 bits of the product are the same signed or not).
+            k::B_ADD | k::B_SUB | k::B_MUL if !self.cx.ovf => {
+                let code = match op {
+                    k::B_ADD => OP_ADD,
+                    k::B_SUB => OP_SUB,
+                    _ => OP_MUL,
+                };
+                self.b.bin(code, ty, d, l, r);
+            }
             k::B_ADD | k::B_SUB => {
                 let add = op == k::B_ADD;
                 self.b.bin(if add { OP_ADD } else { OP_SUB }, ty, d, l, r);

@@ -26,11 +26,19 @@ pub struct Cfg {
     pub dump_ir: bool,
     /// `-C panic=abort`: the user crate has `cfg(panic = "abort")` and a panic aborts (`panic_abort`).
     pub panic_abort: bool,
+    /// `-C debug-assertions` (default: on at `opt-level=0`): the user crate's `debug_assertions` and `ub_checks` cfgs.
+    pub debug_assertions: bool,
+    /// `-C overflow-checks` (default: as debug assertions): the user crate's `overflow_checks` cfg, and whether the
+    /// arithmetic of its functions and of std's `#[rustc_inherit_overflow_checks]` ones checks for overflow.
+    pub overflow_checks: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.
     pub edition: u16,
     pub cfgs: Vec<String>,
+    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s).
+    pub lib_dirs: Vec<String>,
+    pub libs: Vec<String>,
     pub threads: usize,
 }
 
@@ -130,9 +138,18 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         name,
         root: abs.clone(),
         edition: cfg.edition,
-        debug: true,
+        // rustc's `debug_assertions`, `overflow_checks` and `ub_checks` (which follows debug assertions), one by one.
+        debug: false,
         features: vec![],
-        cfgs: cfg.cfgs.iter().cloned().chain(cfg.panic_abort.then(|| "panic=abort".to_string())).collect(),
+        cfgs: cfg
+            .cfgs
+            .iter()
+            .cloned()
+            .chain(cfg.panic_abort.then(|| "panic=abort".to_string()))
+            .chain(cfg.debug_assertions.then(|| "debug_assertions".to_string()))
+            .chain(cfg.overflow_checks.then(|| "overflow_checks".to_string()))
+            .chain(cfg.debug_assertions.then(|| "ub_checks".to_string()))
+            .collect(),
     });
     opts.user_given = Some(cfg.file.clone());
     // A program that links libtest (`extern crate test;`, for `test::black_box`) compiles it too.
@@ -533,6 +550,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         user_krate: user,
         user_file: cfg.file.clone(),
         panic_abort: cfg.panic_abort,
+        overflow_checks: cfg.overflow_checks,
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
     };
@@ -628,7 +646,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Score::of_lowering(&ls, root_const)
         });
         let cg = || {
-            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing)?;
+            let names: Vec<String> = cfg.libs.iter().chain(&ls.link_libs).cloned().collect();
+            let libs = crate::native::NativeLibs::find(&names, &cfg.lib_dirs)?;
+            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs)?;
             let t_imports = ms(t);
             let mut runs = vec![];
             rejected.extend(crate::codegen::compile(

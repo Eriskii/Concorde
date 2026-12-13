@@ -351,6 +351,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         // Not in const evaluation: its interpreter does not call libSystem.
         let trace = call_trace() && cx.const_active.is_empty();
         TRACE_NAME.set(trace.then(|| crate::worklist::describe(cx, &key)));
+        // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
+        let ovf = std::mem::replace(&mut cx.ovf, true);
+        cx.ovf = cx.overflow_checks(&key);
+        let r = Self::lower_key_dispatch(cx, m, key, fid);
+        cx.ovf = ovf;
+        r
+    }
+
+    fn lower_key_dispatch(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),

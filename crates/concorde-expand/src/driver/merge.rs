@@ -233,6 +233,18 @@ impl Expander {
                     if self.arena.flags(i) & 1 != 0 && self.arena.kind(target) == k::ITEM_LIST {
                         target = self.arena.parent[target] as usize;
                     }
+                    // An attribute on an element of a tuple, array or argument list is a sibling `ATTR` just before
+                    // the element (AST.md, "Statements and expressions"): it strips that element (and the attributes
+                    // between), not the list (`(#[cfg(false)] 1, 2)` is `(2,)`, `f(a, #[cfg(false)] b)` is `f(a)`).
+                    if matches!(self.arena.kind(target), k::E_TUPLE | k::E_PAREN | k::E_ARRAY | k::E_CALL | k::E_METHOD)
+                    {
+                        let (mut e, end) = (self.arena.end(i), self.arena.end(target));
+                        while e < end && self.arena.kind(e) == k::ATTR {
+                            e = self.arena.end(e);
+                        }
+                        kills.push((i as u32, self.arena.end(e).min(end) as u32));
+                        continue;
+                    }
                     kills.push((target as u32, self.arena.end(target) as u32));
                 }
                 Ok(true) => {}

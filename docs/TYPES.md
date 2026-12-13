@@ -1525,6 +1525,11 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     `supertrait_item_shadowing`; without the feature rustc rejects such programs as ambiguous). An associated const
     binding in a bound (`T: C<CONST = 2>`, `min_generic_const_args`) registers no projection (`sig.rs`, `push_proj`:
     reading it as a type alias panicked the solver).
+331. **`#[cfg]` on an element of a tuple, array or argument list strips the element** (`concorde-expand`
+    `driver/merge.rs`, `cfg_chunk`): such an attribute is a sibling `ATTR` before the element (AST.md), and stripping
+    its parent removed the whole list (`let t = (#[cfg(false)] 1, 2);` lost its initializer, `&(#[cfg(false)] 1, 2)`
+    had no operand). Now the element and the attributes before it are stripped: `(2,)`, `f(a, #[cfg(false)] b)` is
+    `f(a)`.
 
 ## T5: const eval
 

@@ -421,6 +421,24 @@ the splice, and the splice checks per file that every node nests in its parent (
   class its throughput side would be 4x: not checked.
 - **gated** (`CONCORDE_GPU_UNBOUNDED=1`): the GPU lexer, expander and checker, as listed above.
 
+### concorde-mk (megakernel probes and the hybrid runtime prototype: off the build path)
+
+Every loop is fueled by the host, a polling step charged 1 us (`budget::POLL_STEP_NS`, twice the branchy class; the
+probes measured 36-175 ns), and the worst case checked before each commit (`budget::check`, docs/MEGAKERNEL.md):
+
+| kernel | loops and bounds | worst case |
+| --- | --- | --- |
+| `mk_ping_V`, `mk_count_V` (one thread) | a lease's polls or steps, at most 25,000 (`LEASE_MAX_MS`) | 25 ms |
+| keep-awake lease (`base::Awake`, `mk_count_0`) | 10,000 steps, two leases in flight | 10 ms each |
+| `mk_tiny`, `mk_vm_one` | none | about 0 |
+| `mk_resident_N` (thread 0 of each group) | `spin` steps of two loads; the groups in waves of one per core | checked: waves x 2 x spin x 1 us |
+| `mk_vm`, `mk_hy` (thread 0 of each core polls; groups of at most 256) | one step per claim, poll and instruction, `fuel` per core | checked: cores x fuel x 1 us (as if the cores ran one after another) |
+| `mk_burn` (`mk_clock`) | at most 400 FMA pairs per thread, 1M threads, 4 dispatches | 2.1 ms measured at full clocks |
+
+Event-gated chains (`chain.rs`, `mtl4.rs`) commit buffers that wait for events the CPU signals; dropping a chain
+signals past every step, and at most 8 command buffers of one are in flight. Waits on raw and Metal 4 command buffers
+are watched (`concorde_gpu::WaitWatch`, public since 2026-12-13 for these probes).
+
 ## Status (2026-12-12, agent "caps2")
 
 **Every default-path command buffer, its worst case by construction in the conservative class, and what the std graph

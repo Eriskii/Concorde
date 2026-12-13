@@ -265,20 +265,65 @@ struct Keys {
 }
 
 fn keys_of(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
-    let _span = concorde_cpu::trace::span("param envs: contributors and keys");
+    let span = concorde_cpu::trace::span("param envs: contributors");
     let contrib: Vec<bool> = (0..w.defs.len() as u32).map(|d| contributes(w, base, d)).collect();
+    drop(span);
+    let _span = concorde_cpu::trace::span("param envs: keys");
+    let contributors = contrib.iter().filter(|&&c| c).count();
+    let mut reps: Vec<u32> = vec![];
+    let mut env_of = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
+    // When a def's whole chain is within `CHAIN`, its contributor list is its innermost contributor's (whose chain is
+    // the rest of it), or empty: an env is named by that contributor (by `contrib.len()` for none) without hashing the
+    // lists. A contributor on a chain `CHAIN` cuts short (none in std) makes every list hashed.
+    let innermost = |d: u32| {
+        let (mut x, mut first) = (d, None);
+        for _ in 0..CHAIN {
+            if x == NONE {
+                break;
+            }
+            if first.is_none() && contrib.get(x as usize).copied().unwrap_or(false) {
+                first = Some(x as usize);
+            }
+            x = w.generics_parent(x);
+        }
+        match first {
+            None => Some(contrib.len()),
+            Some(f) => (x == NONE).then_some(f),
+        }
+    };
+    let mut by_first = vec![u32::MAX; contrib.len() + 1];
+    for &d in defs {
+        let Some(x) = innermost(d) else {
+            // (A chain longer than `CHAIN` above its innermost contributor: the lists, hashed.)
+            return keys_hashed(w, &contrib, defs, contributors);
+        };
+        let e = match by_first[x] {
+            u32::MAX => {
+                reps.push(d);
+                by_first[x] = reps.len() as u32 - 1;
+                reps.len() as u32 - 1
+            }
+            e => e,
+        };
+        env_of.insert(d, e);
+    }
+    Keys { env_of, reps, contributors }
+}
+
+/// `keys_of` by the contributor lists themselves.
+fn keys_hashed(w: &World, contrib: &[bool], defs: &[u32], contributors: usize) -> Keys {
     let mut index: FxMap<([u32; CHAIN], usize), u32> = FxMap::default();
     let mut reps: Vec<u32> = vec![];
     let mut env_of = FxMap::default();
     for &d in defs {
-        let k = key(w, &contrib, d);
+        let k = key(w, contrib, d);
         let e = *index.entry(k).or_insert_with(|| {
             reps.push(d);
             reps.len() as u32 - 1
         });
         env_of.insert(d, e);
     }
-    Keys { env_of, reps, contributors: contrib.iter().filter(|&&c| c).count() }
+    Keys { env_of, reps, contributors }
 }
 
 /// What the last env worker's import made: every worker's part and import memo, each env's (part, index in the part)

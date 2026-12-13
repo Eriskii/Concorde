@@ -1296,6 +1296,12 @@ Results equal `exec::run`'s for every body (`check --envs`; before the const-par
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
+Beside the check (`build_beside_then`, speed6, 2026-12-13) the workers take their envs in blocks of 8 in env order
+(so that `fresh_clauses` still holds), the last worker to finish imports, the others wait for it and then rewrite the
+parts with it (the importer too), and whoever rewrites the last part assembles the table and hands it to the check:
+with the check on every core, each hand-over between threads waited for one. A def's contributor list is named by its
+innermost contributor when its whole chain is within the 8 steps (always in std), so the lists are not hashed.
+
 In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,

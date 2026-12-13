@@ -1,14 +1,26 @@
 // Stage 2: copy the stencil of every op to its offset and patch the holes.
 // Memory: `file` is the output executable (zero-copy mapped); text starts at byte `text_off`.
 
-// status[0] = 1 + highest op with no stencil; status[1] = 1 + highest op whose value did not fit its field.
+// status[0] = 1 + highest op with no stencil; status[1] = 1 + highest op whose value did not fit its field;
+// status[2] = 1 + highest op naming a block or function that does not exist (an id past its table, or a first op past
+// the ops): nothing is read past a table.
 
 inline ulong plus_addend(uint p) {
     return (p == 1u) ? 1ul : (p == 2u) ? 2ul : (p == 3u) ? 4ul : (p == 4u) ? 8ul : 0ul;
 }
 
+// The address of the first op of entry `id` of `first` (a block or function table of `n` entries); a bad id sets
+// `bad_id` and gives 0.
+inline ulong first_addr(uint id, device const uint* first, uint n, device const uint* op_off, uint n_ops, ulong text_vm,
+                        thread bool& bad_id) {
+    if (id >= n) { bad_id = true; return 0ul; }
+    uint o = first[id];
+    if (o >= n_ops) { bad_id = true; return 0ul; }
+    return text_vm + 4ul * op_off[o];
+}
+
 inline ulong src_value(uint src, Op op, device const uint* op_off, device const uint* block_first,
-                       device const uint* func_first, device const ulong* L) {
+                       device const uint* func_first, device const ulong* L, uint3 counts, thread bool& bad_id) {
     uint id = src & 15u;
     ulong v = 0;
     ulong text_vm = L[LF_TEXT_VM];
@@ -17,10 +29,10 @@ inline ulong src_value(uint src, Op op, device const uint* op_off, device const 
         case S_A: v = op.a; break;
         case S_B: v = op.b; break;
         case S_IMM64: v = ulong(op.a) | (ulong(op.b) << 32); break;
-        case S_BLOCK_A: v = text_vm + 4ul * op_off[block_first[op.a]]; break;
-        case S_BLOCK_B: v = text_vm + 4ul * op_off[block_first[op.b]]; break;
-        case S_BLOCK_D: v = text_vm + 4ul * op_off[block_first[op.d]]; break;
-        case S_FUNC_A: v = text_vm + 4ul * op_off[func_first[op.a]]; break;
+        case S_BLOCK_A: v = first_addr(op.a, block_first, counts.z, op_off, counts.x, text_vm, bad_id); break;
+        case S_BLOCK_B: v = first_addr(op.b, block_first, counts.z, op_off, counts.x, text_vm, bad_id); break;
+        case S_BLOCK_D: v = first_addr(op.d, block_first, counts.z, op_off, counts.x, text_vm, bad_id); break;
+        case S_FUNC_A: v = first_addr(op.a, func_first, counts.y, op_off, counts.x, text_vm, bad_id); break;
         case S_DATA_A: v = L[LF_DATA_VM] + op.a; break;
         case S_RODATA_A: v = L[LF_RODATA_VM] + op.a; break;
         case S_GOT_A: v = L[LF_GOT_VM] + 8ul * op.a; break;
@@ -73,15 +85,15 @@ kernel void cg_emit(
     device const ulong* L           [[buffer(5)]],
     device uint*        file        [[buffer(6)]],
     device atomic_uint* status      [[buffer(7)]],
-    constant uint&      n_ops       [[buffer(8)]],
+    constant uint3&     counts      [[buffer(8)]],   // ops, functions, blocks
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= n_ops) return;
+    if (gid >= counts.x) return;
     Op op = ops[gid];
     uint w0 = op_off[gid];
     device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
     ulong pc0 = L[LF_TEXT_VM] + 4ul * w0;
-    bool bad = false;
+    bool bad = false, bad_id = false;
 
     if (op.code == OP_CONST) {
         uint count; bool neg, wide;
@@ -153,11 +165,14 @@ kernel void cg_emit(
             uint wi = h & 0xFFu;
             uint kind = (h >> 8) & 0xFFu;
             uint src = (h >> 16) & 0xFFu;
-            ulong v = src_value(src, op, op_off, block_first, func_first, L);
+            ulong v = src_value(src, op, op_off, block_first, func_first, L, counts, bad_id);
             out[wi] = patch_word(out[wi], kind, v, pc0 + 4ul * wi, bad);
         }
     }
     if (bad) {
         atomic_fetch_max_explicit(&status[1], gid + 1u, memory_order_relaxed);
+    }
+    if (bad_id) {
+        atomic_fetch_max_explicit(&status[2], gid + 1u, memory_order_relaxed);
     }
 }

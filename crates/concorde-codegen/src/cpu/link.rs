@@ -20,7 +20,7 @@ pub fn layout(total_words: u64, entry_op_off: u32, img: &Image) -> [u64; N_LAYOU
     let data_off = ts + (img.got_size as u64).max(PAGE16K);
     let ds = align_up((img.data_pad as u64).max(1), PAGE16K);
     let le_off = data_off + ds;
-    let sig_off = le_off + img.fixups_len as u64 + 16;
+    let sig_off = le_off + img.le_len as u64;
     let nslots = sig_off.div_ceil(4096);
     let cd_len = img.hash_off as u64 + 32 * nslots;
     let sb_len = 20 + cd_len;

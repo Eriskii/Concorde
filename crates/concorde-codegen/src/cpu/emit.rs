@@ -25,6 +25,8 @@ pub struct EmitCtx<'a> {
 pub struct OpStatus {
     pub no_stencil: bool,
     pub bad: bool,
+    /// It names a block or function that does not exist.
+    pub bad_id: bool,
 }
 
 fn plus_addend(p: u32) -> u64 {
@@ -38,16 +40,26 @@ fn plus_addend(p: u32) -> u64 {
 }
 
 impl EmitCtx<'_> {
-    /// The address of block `b`'s first op, for an op at `pc`.
-    fn block(&self, b: u32, text_vm: u64, pc: u64) -> u64 {
-        let o = self.block_first[b as usize] as usize;
+    /// The address of block `b`'s first op, for an op at `pc` (`None` for a block that does not exist).
+    fn block(&self, b: u32, text_vm: u64, pc: u64) -> Option<u64> {
+        let o = *self.block_first.get(b as usize)? as usize;
         match self.local {
-            Some((s, offs)) => offs.get(o.wrapping_sub(s)).map_or(pc, |&w| text_vm + 4 * w as u64),
-            None => text_vm + 4 * self.op_off[o] as u64,
+            Some((s, offs)) => Some(offs.get(o.wrapping_sub(s)).map_or(pc, |&w| text_vm + 4 * w as u64)),
+            None => Some(text_vm + 4 * *self.op_off.get(o)? as u64),
         }
     }
 
-    fn src_value(&self, src: u32, op: &Op, pc: u64) -> u64 {
+    /// The address of function `f`'s first word (`None` for a function that does not exist).
+    fn func(&self, f: u32, text_vm: u64) -> Option<u64> {
+        let w = match self.func_off {
+            Some(fo) => *fo.get(f as usize)?,
+            None => *self.op_off.get(*self.func_first.get(f as usize)? as usize)?,
+        };
+        Some(text_vm + 4 * w as u64)
+    }
+
+    /// The value of hole source `src` for `op` (`None` when it names a block or function that does not exist).
+    fn src_value(&self, src: u32, op: &Op, pc: u64) -> Option<u64> {
         let l = self.layout;
         let text_vm = l[LF_TEXT_VM as usize];
         let v = match (src & 15) as u8 {
@@ -55,20 +67,17 @@ impl EmitCtx<'_> {
             S_A => op.a as u64,
             S_B => op.b as u64,
             S_IMM64 => op.a as u64 | (op.b as u64) << 32,
-            S_BLOCK_A => self.block(op.a, text_vm, pc),
-            S_BLOCK_B => self.block(op.b, text_vm, pc),
-            S_BLOCK_D => self.block(op.d, text_vm, pc),
-            S_FUNC_A => {
-                let f = op.a as usize;
-                text_vm + 4 * self.func_off.map_or_else(|| self.op_off[self.func_first[f] as usize], |fo| fo[f]) as u64
-            }
+            S_BLOCK_A => self.block(op.a, text_vm, pc)?,
+            S_BLOCK_B => self.block(op.b, text_vm, pc)?,
+            S_BLOCK_D => self.block(op.d, text_vm, pc)?,
+            S_FUNC_A => self.func(op.a, text_vm)?,
             S_DATA_A => l[LF_DATA_VM as usize] + op.a as u64,
             S_RODATA_A => l[LF_RODATA_VM as usize] + op.a as u64,
             S_GOT_A => l[LF_GOT_VM as usize] + 8 * op.a as u64,
             S_TVAR_A => l[LF_DATA_VM as usize] + l[LF_TVARS_REL as usize] + 24 * op.a as u64,
             _ => 0,
         };
-        v.wrapping_add(plus_addend((src >> 4) & 15))
+        Some(v.wrapping_add(plus_addend((src >> 4) & 15)))
     }
 }
 
@@ -134,7 +143,7 @@ pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
 
 /// `emit_op` with the op's stencil id (`Tables::stencil_id`) already looked up (`NO_STENCIL` for the ops without one).
 pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> OpStatus {
-    let mut bad = false;
+    let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
         let v = const_value(op);
@@ -214,7 +223,7 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> O
         }
     } else {
         if id == NO_STENCIL {
-            return OpStatus { no_stencil: true, bad: false };
+            return OpStatus { no_stencil: true, bad: false, bad_id: false };
         }
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
@@ -227,9 +236,13 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> O
             let wi = (h & 0xFF) as usize;
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
-            let v = x.src_value(src, op, pc0);
+            // (As `cg_emit`: a bad id is reported, and its value is 0.)
+            let v = x.src_value(src, op, pc0).unwrap_or_else(|| {
+                bad_id = true;
+                0
+            });
             out[wi] = patch_word(out[wi], kind, v, pc0 + 4 * wi as u64, &mut bad);
         }
     }
-    OpStatus { no_stencil: false, bad }
+    OpStatus { no_stencil: false, bad, bad_id }
 }

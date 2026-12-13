@@ -14,6 +14,8 @@ struct LayoutParams {
     uint fixups_len;   // chained fixups blob, multiple of 8
     uint hash_off;     // CodeDirectory hashOffset (multiple of 4)
     uint got_size;     // __DATA_CONST bytes (the GOT in whole pages, at least one)
+    uint le_len;       // __LINKEDIT bytes before the code signature: fixups, symbols, strings (multiple of 8)
+    uint n_funcs;
 };
 
 inline ulong align_up(ulong v, ulong a) { return (v + a - 1ul) & ~(a - 1ul); }
@@ -34,7 +36,7 @@ kernel void cg_layout(
     ulong data_off = ts + max(ulong(P.got_size), PAGE16K);
     ulong ds = align_up(max(ulong(P.data_pad), 1ul), PAGE16K);
     ulong le_off = data_off + ds;
-    ulong sig_off = le_off + P.fixups_len + 16ul;
+    ulong sig_off = le_off + P.le_len;
     ulong nslots = (sig_off + 4095ul) / 4096ul;
     ulong cd_len = ulong(P.hash_off) + 32ul * nslots;
     ulong sb_len = 20ul + cd_len;
@@ -64,7 +66,9 @@ kernel void cg_layout(
     L[LF_FILE_SIZE] = file_size;
     L[LF_LE_SIZE] = le_size;
     L[LF_LE_VMSIZE] = align_up(le_size, PAGE16K);
-    L[LF_ENTRY_OFF] = text_off + 4ul * op_off[func_first[P.entry_func]];
+    // (The host checked the entry function; a bad one reads nothing past the tables.)
+    uint ef = (P.entry_func < P.n_funcs) ? func_first[P.entry_func] : 0u;
+    L[LF_ENTRY_OFF] = text_off + 4ul * ((ef < P.n_ops) ? ulong(op_off[ef]) : 0ul);
     L[LF_TEXT_SECT_SIZE] = 4ul * nwords;
     L[LF_HASH_OFF] = P.hash_off;
 }
@@ -192,14 +196,16 @@ kernel void cg_reloc(
     device const uint*  func_first [[buffer(2)]],
     device const ulong* L          [[buffer(3)]],
     device uint*        file       [[buffer(4)]],
-    constant uint&      n          [[buffer(5)]],
+    constant uint3&     n          [[buffer(5)]],   // records, functions, ops
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= n) return;
+    if (gid >= n.x) return;
     uint4 r = rel[gid];
     uint kind = r.y & 0xFFu;
     ulong next = ulong(r.y >> 8);
-    ulong base = (kind == 0u) ? L[LF_TEXT_VM] + 4ul * ulong(op_off[func_first[r.z]])
+    // (The host checked the functions; a bad one reads nothing past the tables.)
+    uint ff = (r.z < n.y) ? func_first[r.z] : 0u;
+    ulong base = (kind == 0u) ? L[LF_TEXT_VM] + 4ul * ((ff < n.z) ? ulong(op_off[ff]) : 0ul)
                : (kind == 1u) ? L[LF_RODATA_VM] + ulong(r.z)
                               : L[LF_DATA_VM] + ulong(r.z);
     ulong v = ((base + ulong(r.w)) & 0xFFFFFFFFFul) | (next << 51);
@@ -224,8 +230,9 @@ kernel void cg_unwind(
     if (gid >= n.x) return;
     uint4 r = rec[gid];
     ulong ox = (r.z < n.y) ? ulong(op_off[r.z]) : ulong(total[0]);
-    ulong dest = L[LF_RO_OFF] + ulong(r.x);
-    if ((r.y & 0xFFu) == 0u) {
+    // Kind 2 (`R_SYM`, a symbol's address) is relative to __LINKEDIT, the others to the rodata.
+    ulong dest = L[((r.y & 0xFFu) == 2u) ? LF_LE_OFF : LF_RO_OFF] + ulong(r.x);
+    if ((r.y & 0xFFu) != 1u) {
         uint v = uint(L[LF_TEXT_OFF] + 4ul * ox);
         for (uint i = 0u; i < 4u; i++) {
             file[dest + i] = uchar((v >> (8u * i)) & 0xFFu);

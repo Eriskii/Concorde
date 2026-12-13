@@ -53,9 +53,6 @@ impl Chk<'_> {
         false
     }
 
-    /// Fresh arguments for `def`'s generics. Const parameters get the error type (const generics are not inferred
-    /// by this prototype; a body that needs one is reported through `const_seen`).
-    /// The error const (a tagged list `[ERROR, 0, 0, 0]`), what const parameters are instantiated with.
     /// A const inference variable: `[ck::INFER, v]` over a slot of the variable table that holds the bound const.
     pub fn fresh_const(&mut self) -> u32 {
         let t = self.fresh();
@@ -64,22 +61,15 @@ impl Chk<'_> {
         concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::INFER, v, 0, 0])
     }
 
+    /// The error const (a tagged list `[ERROR, 0, 0, 0]`).
     pub fn error_const(&mut self) -> u32 {
         concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::ERROR, 0, 0, 0])
     }
 
+    /// Fresh arguments for `def`'s generics: a type variable per type parameter, a const variable per const parameter.
     pub fn fresh_args(&mut self, def: u32) -> Vec<u32> {
         let n = self.w.gen_total[def as usize] as usize;
-        (0..n)
-            .map(|i| {
-                if self.is_const_arg(def, i) {
-                    self.const_seen = true;
-                    self.fresh_const()
-                } else {
-                    self.fresh()
-                }
-            })
-            .collect()
+        (0..n).map(|i| if self.is_const_arg(def, i) { self.fresh_const() } else { self.fresh() }).collect()
     }
 
     /// Replaces every projection in `t` by a fresh variable and queues the projection to be solved for it.

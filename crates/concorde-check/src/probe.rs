@@ -157,10 +157,7 @@ impl Chk<'_> {
             // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
             // variable there matched no impl.
             args.push(match t {
-                UNSET if self.is_const_arg(tr, i) => {
-                    self.const_seen = true;
-                    self.fresh_const()
-                }
+                UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
                 UNSET => self.fresh(),
                 _ => t,
             });
@@ -305,7 +302,6 @@ impl Chk<'_> {
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.phase < 1
                     {
-                        self.probe_ambiguous = true;
                         return None;
                     }
                     // One impl fits by value only through the receiver's unknowns while another fits it autoref'd:
@@ -317,7 +313,6 @@ impl Chk<'_> {
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.other_mode_fits(bi, s, mode, item, &inh)
                     {
-                        self.probe_ambiguous = true;
                         return None;
                     }
                     return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
@@ -365,7 +360,6 @@ impl Chk<'_> {
                     && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                     && self.later_trait_fits(bi, &steps, si, mode, hits[0], &tcands)
                 {
-                    self.probe_ambiguous = true;
                     return None;
                 }
                 // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
@@ -393,7 +387,6 @@ impl Chk<'_> {
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.phase < 1
                     {
-                        self.probe_ambiguous = true;
                         return None;
                     }
                     // A trait whose impl only the receiver's unknowns may make apply, while another trait in scope
@@ -406,7 +399,6 @@ impl Chk<'_> {
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && tcands.iter().any(|&(t2, _)| t2 != tr)
                     {
-                        self.probe_ambiguous = true;
                         return None;
                     }
                     let pbind = vec![];

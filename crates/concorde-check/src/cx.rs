@@ -254,7 +254,6 @@ pub struct Chk<'w> {
     /// decides about the expressions they match (a closure's return type, a coercion's) comes first, as rustc checks a
     /// scrutinee before its patterns; then with them released.
     pub pat_hold: bool,
-    pub const_seen: bool,
     /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
     pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
@@ -262,7 +261,6 @@ pub struct Chk<'w> {
     /// Closure stand-in def -> its `E_CLOSURE` node (global): closures are found by it, not by their path, which two
     /// crates of one name (two versions) share.
     pub closure_g: FxMap<u32, u32>,
-    pub probe_ambiguous: bool,
     /// `solve_trait` evaluates nested obligations too (index and operator goals).
     pub use_eval: bool,
     /// `solve_trait` registers the where-clauses of the impl it selected that still hold inference variables as

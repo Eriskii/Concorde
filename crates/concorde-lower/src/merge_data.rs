@@ -389,7 +389,8 @@ pub fn layout(
     // The items that point at new ones, in layers: each once its targets are placed, one copy per content (targets in
     // merged terms), in the order of their hashes and contents, after the items before.
     while !later.is_empty() {
-        let (ready, rest): (Vec<(u32, u32)>, Vec<(u32, u32)>) = later.iter().partition(|&&(s, i)| {
+        type Items = Vec<(u32, u32)>;
+        let (ready, rest): (Items, Items) = later.iter().partition(|&&(s, i)| {
             let r = dsets[s as usize].0[i as usize].2;
             rels_of(s as usize, r).iter().all(|x| x.1.0 != NEW || ids[s as usize][x.1.1 as usize] != u32::MAX)
         });

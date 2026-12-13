@@ -75,7 +75,7 @@ impl Fx<'_, '_, '_> {
                     .iter()
                     .any(|cap| cap.var == var && cap.projs.len() > projs.len() && cap.projs.starts_with(&projs))
             });
-            let origin = parts.then(|| Origin::Captured(var, projs));
+            let origin = parts.then_some(Origin::Captured(var, projs));
             return Ok((self.obj(tl.size, tl.align), t, origin));
         }
         let origin = self.scrutinee_origin(scr);
@@ -298,10 +298,10 @@ impl Fx<'_, '_, '_> {
         let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
         let mut out = vec![];
         for c in self.kids(pat) {
-            if self.nk(c) == k::PAT_FIELD {
-                if let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name) {
-                    out.push((c, fi));
-                }
+            if self.nk(c) == k::PAT_FIELD
+                && let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+            {
+                out.push((c, fi));
             }
         }
         out

@@ -72,9 +72,12 @@ impl Fx<'_, '_, '_> {
             self.become_call = None;
         }
         let mut args: Vec<(u8, Slot)> = vec![];
-        let rpl = if tail && rabi == Abi::Ind && self.sret.is_some() {
+        let rpl = if tail
+            && rabi == Abi::Ind
+            && let Some(sret) = self.sret
+        {
             // The callee writes the result where this function's caller wants it.
-            args.push((TY_PTR, self.sret.unwrap()));
+            args.push((TY_PTR, sret));
             None
         } else if rabi == Abi::Ind {
             // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call): where `call_node`

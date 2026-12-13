@@ -93,4 +93,6 @@ pub struct Env<'a> {
     /// A prior lowering of the same world (the macro host's, for a program in one world with it) whose module the
     /// module given to `lower_all` is: its functions are not lowered again (`prior.rs`).
     pub prior: Option<crate::prior::OnPrior>,
+    /// What lowering allocates before it lowers anything, made ahead (`Ahead::make`).
+    pub ahead: Option<crate::Ahead>,
 }

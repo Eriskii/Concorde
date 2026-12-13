@@ -443,6 +443,9 @@ pub fn run_typed_shared<'w>(
         after,
         later,
     };
+    // The workers' solvers (their interner copies and caches: tens of MB each), freed on a thread of their own after
+    // the check rather than by the workers on their way out, which the check's end waited for (about 0.8 ms).
+    let graves: Mutex<Vec<concorde_ty::solve_cpu::Owned>> = Mutex::new(Vec::with_capacity(2 * threads));
     let t0 = Instant::now();
     // When the last worker stopped checking (ns after `t0`).
     let check_ns = AtomicU64::new(0);
@@ -452,6 +455,7 @@ pub fn run_typed_shared<'w>(
         let next = AtomicUsize::new(0);
         let left = AtomicUsize::new(threads);
         let (slots, setup, panics, next, left, check_ns) = (&slots, &setup, &panics, &next, &left, &check_ns);
+        let graves = &graves;
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 let b = std::thread::Builder::new().stack_size(256 << 20);
@@ -488,7 +492,10 @@ pub fn run_typed_shared<'w>(
                             }
                             let mut s = Solver::with_envs(w, t.clone(), table.view());
                             crate::gpu::t3probe::attach(&mut s);
-                            solver = Some(s);
+                            // (The solver it replaces is freed after the check, not here: `graves`.)
+                            if let Some(old) = solver.replace(s) {
+                                graves.lock().unwrap().push(old.into_owned());
+                            }
                             on = (t, Some(table.view()));
                             *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                         }
@@ -505,8 +512,9 @@ pub fn run_typed_shared<'w>(
                         // The chunk, and those after it already checked, if it is the next to import.
                         icx.run();
                     }
-                    if let Some(s) = solver.as_mut() {
-                        crate::gpu::t3probe::collect(s);
+                    if let Some(mut s) = solver.take() {
+                        crate::gpu::t3probe::collect(&mut s);
+                        graves.lock().unwrap().push(s.into_owned());
                     }
                     crate::gpu::prof::flush();
                     crate::gpu::census::flush();
@@ -570,6 +578,12 @@ pub fn run_typed_shared<'w>(
     // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
     // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).
     std::thread::spawn(move || drop(bodies));
+    let graves = graves.into_inner().unwrap_or_else(|e| e.into_inner());
+    std::thread::spawn(move || {
+        concorde_cpu::Qos::Utility.set_current();
+        let _span = concorde_cpu::trace::span("check: free the workers' solvers");
+        drop(graves)
+    });
     if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {}", crate::gpu::census::report());
     }

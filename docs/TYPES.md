@@ -936,6 +936,16 @@ From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
    printing is unchanged. tests/ui `type-name-intrinsic-usage-61894`, `issue-94187-verbose-type-name` (both
    revisions). M4 `f48_type_name_defaults`.
 
+265. **A generic associated type's own arguments** (`qpath.rs`, `gat_args`): the arguments written on its segment
+   (`<C::Family as CollectionFamily>::Member::<f32>::empty()`, `<F as Family>::Member<u8>` as a type) follow the
+   trait's in the projection, a fresh variable for each left out; they were dropped, so the projection was `Member`
+   without them and none of its item bounds applied ("method not found: .add"). tests/ui
+   `generic-associated-types/collections`.
+266. Solver: **an alias-bound candidate binds the goal's variables** (`step_trait.rs`, `lone`;
+   `assemble.rs`, `alias_bound_args`), as a where-clause does: `<F as Family>::Member<u8>: Collection<?T>` by
+   `type Member<T>: Collection<T>` gives `?T = u8` (`m.add(7)` took `i32` from the literal's fallback). M4
+   `f49_gat_segment_args`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

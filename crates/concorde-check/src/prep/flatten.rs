@@ -104,11 +104,19 @@ impl<'a> Flattener<'a> {
                 let end = text.len().saturating_sub(1 + hashes).max(q + 1);
                 let inner = &text[q + 1..end];
                 let off = self.b.lits.len() as u64;
+                // rustc reads source files with `\r\n` line endings normalized to `\n`: a literal spanning lines has
+                // `\n` there, raw or not.
+                let crlf = |i: usize| inner[i] == b'\r' && inner.get(i + 1) == Some(&b'\n');
                 if raw {
-                    self.b.lits.extend_from_slice(inner);
+                    let lits = &mut self.b.lits;
+                    lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
                 } else {
                     let mut i = 0;
                     while i < inner.len() {
+                        if crlf(i) {
+                            i += 1;
+                            continue;
+                        }
                         if inner[i] == b'\\' && matches!(inner.get(i + 1), Some(b'\n' | b'\r')) {
                             i += 1;
                             while i < inner.len() && inner[i].is_ascii_whitespace() {

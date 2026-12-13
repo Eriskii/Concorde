@@ -323,12 +323,16 @@ pub fn unquote(text: &[u8], kind_: u8) -> Option<String> {
     if kind_ == kind::LIT_RAW_STR || kind_ == kind::LIT_RAW_BYTE_STR || kind_ == kind::LIT_RAW_C_STR {
         let s = s.trim_start_matches('r');
         let n = s.chars().take_while(|&c| c == '#').count();
-        return Some(s[n + 1..s.len() - n - 1].to_string());
+        return Some(s[n + 1..s.len() - n - 1].replace("\r\n", "\n"));
     }
     let inner = &s[1..s.len() - 1];
     let mut out = String::new();
     let mut it = inner.chars().peekable();
     while let Some(c) = it.next() {
+        // A `\r\n` line ending is `\n` (rustc normalizes source files).
+        if c == '\r' && it.peek() == Some(&'\n') {
+            continue;
+        }
         if c != '\\' {
             out.push(c);
             continue;
@@ -356,7 +360,7 @@ pub fn unquote(text: &[u8], kind_: u8) -> Option<String> {
                 }
                 out.push(char::from_u32(u32::from_str_radix(&h.replace('_', ""), 16).ok()?)?);
             }
-            '\n' => {
+            '\n' | '\r' => {
                 while it.peek().is_some_and(|c| c.is_whitespace()) {
                     it.next();
                 }

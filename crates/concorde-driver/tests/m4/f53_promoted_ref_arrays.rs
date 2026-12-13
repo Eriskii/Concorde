@@ -1,8 +1,7 @@
 // `&` of a constant is promoted to a static wherever it stands (rustc's promotion), also when an element is a string
 // literal (coerced with a reborrow, `&*"x"`) or a nested shared borrow: `&["helper"]` in a block, under an annotated
-// `let`, bound and pushed into a vector that outlives the block, was a frame temporary that dangled. And an element of a
-// tuple passed as an argument is a coercion site to the parameter's type: `take((0u8, &[7, 8]))` against
-// `(u8, &[u32])` unsizes the element (the argument was a `(u8, &[u32; 2])` read as the other: a crash).
+// `let`, bound and pushed into a vector that outlives the block, was a frame temporary that dangled. Also tuples passed
+// as arguments, whose elements are coerced to the parameter's (TYPES.md rule 322): `take((0u8, &[7, 8]))`.
 fn keep(v: &mut Vec<&'static [&'static str]>, a: &'static [&'static str]) {
     v.push(a);
 }

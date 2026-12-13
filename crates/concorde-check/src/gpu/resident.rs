@@ -142,14 +142,6 @@ impl Dx<'_, '_> {
         (self.tys.list_len(l) > 0).then(|| self.tys.elem(l, 0))
     }
 
-    fn class_ok(&self, class: u32, t: u32) -> bool {
-        match class {
-            1 => matches!(self.tys.kind(t), tk::INT | tk::UINT | tk::INFER | tk::ERROR),
-            2 => matches!(self.tys.kind(t), tk::FLOAT | tk::INFER | tk::ERROR),
-            _ => true,
-        }
-    }
-
     /// `Infer::occurs`, with the work list in `occ`.
     fn occurs(&mut self, v: u32, t: u32, occ: &mut Vec<u32>) -> bool {
         if self.tys.flags(t) & tf::HAS_INFER == 0 {
@@ -272,7 +264,7 @@ impl Dx<'_, '_> {
             }
             (true, false) | (false, true) => {
                 let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
-                if !self.class_ok(v[2], other) || self.occurs(v[1], other, l.occ) {
+                if !self.tys.class_ok(v[2], other) || self.occurs(v[1], other, l.occ) {
                     return false;
                 }
                 self.bind(v[1], other);

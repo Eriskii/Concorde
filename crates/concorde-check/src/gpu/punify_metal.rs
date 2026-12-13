@@ -17,6 +17,7 @@
 //! the sequential drain variable by variable (`Infer::drain`, resolved types). `ECHK_PUNIFY_REPS=n` runs each batch
 //! n times (warm) and reports the median time; `ECHK_PUNIFY_STATS=1` prints each batch's sizes and lanes.
 
+use super::metal::grow;
 use super::resident_metal::{LANE_STEP_NS, THROUGHPUT_DERATE};
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, safety};
 use concorde_ty::consts::{UNSET, ck};
@@ -165,13 +166,6 @@ pub struct PunifyGpu {
     lpool: GpuBuffer<u32>,
     dummy4: GpuBuffer<[u32; 4]>,
     dummy: GpuBuffer<u32>,
-}
-
-fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
-    if b.len() < need {
-        *b = ctx.alloc_buffer::<T>(need.next_power_of_two().max(1024))?;
-    }
-    Ok(())
 }
 
 /// The lanes' limits (`resident_metal::Limits::FAST`).

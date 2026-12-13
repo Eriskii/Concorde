@@ -12,6 +12,7 @@
 //! `verify_drains` runs drains on a GPU thread of its own (a Metal context lives on one thread) for the check that the
 //! GPU's lanes equal their twin's (`ECHK_DRAIN_GPU`, `gpu::census`).
 
+use super::metal::grow;
 use super::metal::{ChunkD, Glob};
 use super::resident::{Caps, LaneOut};
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, safety};
@@ -159,13 +160,6 @@ pub struct DrainGpu {
     lanes: GpuBuffer<LaneD>,
     out: GpuBuffer<u32>,
     pool: GpuBuffer<u32>,
-}
-
-fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
-    if b.len() < need {
-        *b = ctx.alloc_buffer::<T>(need.next_power_of_two().max(1024))?;
-    }
-    Ok(())
 }
 
 impl DrainGpu {

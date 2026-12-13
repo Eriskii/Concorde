@@ -126,7 +126,8 @@ pub struct Metal {
     pub verify: Option<Verify>,
 }
 
-fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
+/// Replaces `b` by a buffer of at least `need` elements (a power of two, 1024 at least) when it is smaller.
+pub(super) fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
     if b.len() < need {
         *b = ctx.alloc_buffer::<T>(need.next_power_of_two().max(1024))?;
     }

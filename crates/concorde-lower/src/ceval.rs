@@ -18,7 +18,7 @@ use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::{Caps, ModuleBuf, Op};
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{CONST_TAG, ck, tf, ty};
+use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, ty};
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
@@ -110,6 +110,19 @@ pub enum CTarget {
 
 /// What an evaluation that stopped for a const evaluated first returns (`Scratch::need`).
 const NEEDED: &str = "const eval: stopped for a const evaluated first";
+
+impl CTarget {
+    /// The same target (its memory shared).
+    fn share(&self) -> CTarget {
+        match self {
+            CTarget::Func(k) => CTarget::Func(k.clone()),
+            CTarget::Ro(b) => CTarget::Ro(b.clone()),
+            CTarget::Static(d) => CTarget::Static(*d),
+            CTarget::Mem(c) => CTarget::Mem(c.clone()),
+            CTarget::Own(c) => CTarget::Own(c.clone()),
+        }
+    }
+}
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
 fn recycle(mut m: ModuleBuf) -> ModuleBuf {
@@ -738,11 +751,30 @@ impl Cx<'_> {
         }
         let r = if t & CONST_TAG != 0 {
             let l = self.list(t & !CONST_TAG);
+            // A const of a type other than an integer, `bool`, `char` or float (`adt_const_params`: `&'static str`,
+            // `&'static [u8]`) stays unevaluated, with the arguments it is evaluated with, and is evaluated where its
+            // parameter is used (`Fx::const_param_value`): its value is not a word.
             let value = if l.len() == 4 && l[0] == ck::UNEVAL && l[3] == CONST_ITEM {
                 let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
-                Some(self.eval_const(l[1], &cargs)?)
+                let ct = self.w.ty_of[l[1] as usize];
+                match self.mono(ct, &cargs) {
+                    Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
+                    _ => Some(self.eval_const(l[1], &cargs)?),
+                }
+            } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON && l[2] != 0 && l[2] != UNSET {
+                // (Kept with its arguments, below.)
+                None
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON {
-                Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
+                match self.anon_arg_ty(l[1], l[3] >> 2, args) {
+                    Some(ct) if !plain_scalar(self.tkind(ct)) => {
+                        let generic = !args.is_empty() && self.anon_is_generic(l[1], l[3] >> 2);
+                        let own = if generic { self.tcx().intern_list(args) } else { UNSET };
+                        let kept = CONST_TAG | self.tcx().intern_list(&[ck::UNEVAL, l[1], own, l[3]]);
+                        self.evald.insert((t, al), kept);
+                        return Ok(kept);
+                    }
+                    _ => Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?),
+                }
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
                 // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
                 // the instance's.
@@ -977,6 +1009,73 @@ impl Cx<'_> {
             _ => any(span),
         }
         Ok(())
+    }
+}
+
+/// Whether a const of type kind `k` is a word (`ck::VALUE`) in types: integers, `bool`, `char`, floats.
+fn plain_scalar(k: u32) -> bool {
+    matches!(
+        k,
+        concorde_ty::consts::tk::INT
+            | concorde_ty::consts::tk::UINT
+            | concorde_ty::consts::tk::BOOL
+            | concorde_ty::consts::tk::CHAR
+            | concorde_ty::consts::tk::FLOAT
+    )
+}
+
+impl Cx<'_> {
+    /// The type of the anonymous const at body node `node` of `owner` (a const generic argument), as its parameter
+    /// takes it (after a coercion: `b"AAAA"` for a `&'static [u8]`), with the owner's `args`.
+    fn anon_arg_ty(&mut self, owner: u32, node: u32, args: &[u32]) -> Option<u32> {
+        let tb = self.body_of(owner).ok()?;
+        let t = tb.coerce_to.get(&node).copied().or_else(|| tb.ty.get(node as usize).copied())?;
+        self.mono(t, args).ok()
+    }
+
+    /// The value of the unevaluated const `c` (a list, `CONST_TAG` stripped) that `eval_consts` kept (not a word),
+    /// of type `t`.
+    pub fn kept_const(&mut self, c: u32, t: u32) -> R<Rc<CVal>> {
+        let l = self.list(c);
+        if l.len() != 4 || l[0] != ck::UNEVAL {
+            return Err("a const parameter without a value".into());
+        }
+        let own = if l[2] == 0 || l[2] == UNSET { vec![] } else { self.list(l[2]) };
+        match l[3] & 3 {
+            _ if l[3] == CONST_ITEM => self.eval_const(l[1], &own),
+            ANON => {
+                // A byte string or array literal for a slice (`function_with_bytes::<b"AAAA">()`): the checker leaves
+                // its type `&[u8; 4]`; the value gets the length as its metadata.
+                let node = l[3] >> 2;
+                let raw = self.body_of(l[1]).ok().and_then(|tb| tb.ty.get(node as usize).copied());
+                let raw = match raw {
+                    Some(r) => self.mono(r, &own)?,
+                    None => t,
+                };
+                let (rp, tp) = (self.pointee(raw), self.pointee(t));
+                if let (Some(rp), Some(tp)) = (rp, tp)
+                    && raw != t
+                    && self.tkind(rp) == concorde_ty::consts::tk::ARRAY
+                    && self.tkind(tp) == concorde_ty::consts::tk::SLICE
+                {
+                    let v = self.eval_anon(l[1], node, &own, raw)?;
+                    let li = self.ent(rp)[2];
+                    let len = self.list(li);
+                    let n = if len.len() >= 4 && len[0] == ck::VALUE {
+                        len[2] as u64 | (len[3] as u64) << 32
+                    } else {
+                        return Err("an array without its length".into());
+                    };
+                    let mut bytes = v.bytes.clone();
+                    bytes.extend_from_slice(&n.to_le_bytes());
+                    let ptrs = v.ptrs.iter().map(|(a, t, o)| (*a, t.share(), *o)).collect();
+                    return Ok(Rc::new(CVal { bytes, align: 8, ptrs }));
+                }
+                self.eval_anon(l[1], node, &own, t)
+            }
+            SIG_ANON => self.eval_anon(l[1], SIG_BIT | l[3] >> 2, &own, t),
+            _ => Err("a const parameter without a value".into()),
+        }
     }
 }
 

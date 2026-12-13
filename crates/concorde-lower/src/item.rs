@@ -253,7 +253,10 @@ impl Fx<'_, '_, '_> {
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
         fx.promote = true;
-        let ret = if promoted { fx.ety(node)? } else { fx.nty(node)? };
+        // (A const block is its value before its adjustments, `block_expr`; a const generic argument after them:
+        // `b"AAAA"` as a `&'static [u8]`, `anon_arg_ty`.)
+        let const_block = fx.nk(node) == k::E_BLOCK && fx.fl(node) & k::F_CONST != 0;
+        let ret = if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) { fx.ety(node)? } else { fx.nty(node)? };
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
         fx.begin_body();
@@ -381,7 +384,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The value `cv` (of type `t`) evaluated at compile time: a constant, or a copy of the data it is placed in.
-    fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
+    pub(crate) fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
         let tl = self.tl(t)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));

@@ -335,6 +335,13 @@ impl Fx<'_, '_, '_> {
         } else {
             vec![]
         };
+        // A const of a type other than a word (`adt_const_params`: `&'static str`) is evaluated here (`kept_const`).
+        if l.len() == 4 && l[0] == concorde_ty::consts::ck::UNEVAL {
+            let cv = self.cx.kept_const(c & !concorde_ty::consts::CONST_TAG, t)?;
+            return self
+                .cval_value(&cv, t)?
+                .ok_or_else(|| format!("const parameter {} of another size", self.cx.path(d)));
+        }
         if l.len() < 4 || l[0] != concorde_ty::consts::ck::VALUE {
             return Err(format!("const parameter {} has no value here", self.cx.path(d)));
         }

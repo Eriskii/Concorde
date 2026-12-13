@@ -289,7 +289,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     or-pattern runs once per matching alternative in rustc, once here) are drop logic. Of the 74 cases of `drop/`,
     `let-else/` and the 2229 closure tests that passed in that sweep, 73 still do: `issue-90752-raw-ptr-shenanigans`
     writes `Some(..)` through a raw pointer after a `match` saw `None`; rustc's static drop elaboration takes the
-    `Some` fields as uninitialized and never drops the part a later pattern leaves, the flags here drop it.
+    `Some` fields as uninitialized and never drops the part a later pattern leaves, the flags here drop it (they do too
+    since "lower4").
   - Cost (std hello, under load 12-19): 2,473,864 -> 2,481,330 ops (+0.3%), 24,723,176 -> 24,789,224 bytes; lower
     stage medians of 5 interleaved 80.1 -> 85.3 ms (noisy).
 - **Not done**: closure captures and `IntoIterator` method dispatch ignore the edition in the checker (2015/2018
@@ -894,7 +895,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
 
 ### Promoted constants, statics as data ("lower4", 2026-12-12)
 
-Regression programs `tests/m4/f39`-`f42`, `tests/m7/d32`, `d33`.
+Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
 
 - **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
   `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
@@ -934,6 +935,17 @@ Regression programs `tests/m4/f39`-`f42`, `tests/m7/d32`, `d33`.
   does, and the vtable slot is rustc's `VTableShim`, which moves the value out and calls the method (mangled
   `..::{shim:vtable#0}`), the caller's location last when the trait declaration tracks
   (`unsized-locals/track-caller-vtable-shim`). A closure's slot keeps its body (it takes its environment by pointer).
+- **Const parameters of types other than words** (`adt_const_params`, `unsized_const_params`; `ceval.rs`
+  `eval_consts`, `kept_const`, `place_expr.rs` `const_param_value`): `eval_consts` makes a const a `ck::VALUE` only when
+  its type is an integer, `bool`, `char` or float; any other (`&'static str`, `&'static [u8]`, a struct, a SIMD index
+  vector) stays the unevaluated const in the instance's arguments, an anonymous one with the arguments it is evaluated
+  with (`[UNEVAL, owner, args or UNSET, ANON | node << 2]`), and is evaluated where the parameter is used (a byte string
+  for a slice gets its length as metadata: the checker leaves `b"AAAA"`'s type `&[u8; 4]`). Two arguments written apart
+  are two instances even when their values are equal (rustc's valtrees make them one). A generic argument's anonymous
+  const is its value after its adjustments (`lower_anon_const`: `ety`; a const block's stays before them). A program's
+  own `#[rustc_intrinsic] simd_shuffle_const_generic::<T, U, I>` is `simd_shuffle` with the indices of `I`
+  (`call.rs` `shuffle_const_generic`). `slice-const-param` still fails one line: the checker types `{ &[0x41, 0x41,
+  0x41, 0x41] }` as `&[i32; 4]` without the parameter's expected `&'static [u8]`.
 - **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
   the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
   room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the

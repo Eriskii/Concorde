@@ -1932,6 +1932,50 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
 
+### Miscompiles of real crates (agent "mc1", 2026-12-13; rules 600-619 are mc1's)
+
+600. **A reference argument whose pointee is not typed yet waits when its target's `?T` is shared with another
+    input** (`fire_basic.rs`, `fire_coerce`, rule 17's `c = 2` wait extended to an unresolved source pointee):
+    `mem::replace(&mut x.ast, Ast::empty(..))` with `x.ast: Box<Ast>` (regex-syntax's heap-stack `Drop` for `Ast`)
+    is rustc's deref coercion of the first argument, `T` the `Ast` its expected output gives. The field is typed after
+    the call fires (it waits for `x`'s autoderef), so the coercion met `&mut ?F` to `&mut ?T`, unified, and `T` became
+    the box: `replace` wrote a 16-byte `Ast` over the 8-byte box field and returned it as a box (a SIGSEGV in safe code;
+    regex-syntax, regex). Now the site waits in phase 0 until the field's type is known, and the other argument decides
+    `?T` as rule 17 has it. Only a plain type variable waits (an integer or float literal's variable never derefs).
+    The hybrid checker sends every coercion to the CPU rule (`gpu::driver::STALE`), so its twin is unchanged. M4
+    `f80_replace_through_box_field`.
+601. **A raw pointer coercion whose source and target pointees are both unknown waits in phase 0** (`fire_basic.rs`,
+    `fire_coerce`): rustc has checked the source before it coerces. anyhow's `object_ref` returns
+    `Ref::from_raw(NonNull::new_unchecked(addr_of!((*p)._object).cast_mut()))` as a `Ref<dyn StdError + ..>`; the
+    field's base is `Ref<<ErrorImpl<E> as CastTo>::Target>`, typed once the projection normalizes, so the coercion of
+    `*mut ?F` to `new_unchecked`'s `*mut ?U` came first and unified the pointees, and phase 1's `NonNull<?U>` to
+    `NonNull<dyn ..>` then made the field's type the object type: the thin `*mut E` was read as a fat pointer and
+    printing an `anyhow::Error` crashed (b05_anyhow). Now `?F` is `E` first, and the coercion unsizes it as rustc does.
+    Oracle unchanged (10,724 compared, 10,303 exact, semantic 117). M4 `f81_raw_pointer_unsize_source_first`.
+602. **A `let` annotation decides a call's `?T` when an input is `&?T` / `&mut ?T` and the output is `?T`, and the
+    argument only derefs to the annotation** (`fire_call.rs`, `call_args`, `c = 5`, or 6 with rule 17's sharing;
+    `fire_basic.rs`, `fire_coerce`, `let_expectation`): rustc's expected inputs for the expected output. `let b: Big =
+    mem::take(&mut n.left)` with `left: Box<Big>`, `let c: Big = Clone::clone(&boxed)`, `let v: Vec<String> =
+    mem::replace(&mut boxed_vec, ..)`: `?T` is the annotation's type and the argument deref-coerces to it. The checker
+    took `?T` from the argument (the box), the call's box was stored as a `Big`, and the program read garbage (a
+    mismatch the checker counts but does not report). Also through references: `let t: String = Clone::clone(&sr)` with
+    `sr: &String` clones the `String` (it returned the reference). Only a `let` with a type (through parentheses) is an
+    expectation here, and only when the argument's pointee has another head that its deref steps reach (a literal's
+    variable fits a number: `let k: i32 = Clone::clone(&&5)`); a source, or a deref step, still unknown waits in phase
+    0. Not done: `Clone::clone(&rc)` with `rc: Rc<String>` into a `String` (an overloaded deref):
+    `Self` is the `Rc` before the argument's coercion fires (as before this rule; rustc clones the `String`). M4
+    `f82_let_expected_deref_input`.
+603. **The value of an assignment has the place's type as its expectation** (`genr.rs`, `tuple_expected`; rustc's
+    `check_expr_assign`): a tuple assigned to a place is checked against the place's element types, each element a
+    coercion site. crossbeam-channel's `select!` writes `sel[i] = (r, i, r as *const Receiver<_> as *const u8)` with `r:
+    &Receiver<T>` into a `[(&dyn SelectHandle, usize, *const u8); N]`: the tuple stayed `(&Receiver<T>, usize, *const
+    u8)` (the assignment's coercion of two tuples only unifies, and the mismatch was counted, not reported), the
+    lowering stored its 24 bytes over the 32-byte element, the handle's vtable was its index, and `run_select` crashed
+    (c38_crossbeam_channel, SIGSEGV). Not for a destructuring assignment, whose value rustc binds without an expected
+    type. Likewise the tail of a closure body with a return type (`|| -> (&'static dyn H, u8) { (&X, 1) }`) and a `break`
+    value, which has the expectation of the loop or labeled block it leaves (rustc's `check_expr_break`): both crashed
+    the same way. M4 `f83_assign_tuple_expected`.
+
 ### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
 
 700. **An evaluation that leaves impl parameters open is ambiguous while the goal has inference variables**

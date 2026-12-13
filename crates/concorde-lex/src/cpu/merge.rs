@@ -18,7 +18,7 @@
 //!
 //! The steps take a [`MergeEnv`] instead of a lexer context, so callers that run the per-file pieces themselves
 //! (`concorde-load`'s streaming loader, which keeps the workers' tables for its whole run) can merge the same way.
-//! Entries whose `lo` is `NONE` (reserved names that never occurred, see `SymTab::init_reserved`) are not sent.
+//! Entries whose `lo` is `NONE` (reserved names that never occurred, see `SymTab::init_reserved_for`) are not sent.
 
 use super::shared::{Ctx, Owned, Worker};
 use super::symtab::{Key, NONE};

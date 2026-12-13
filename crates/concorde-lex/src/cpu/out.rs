@@ -38,11 +38,6 @@ impl Regions {
         })
     }
 
-    /// The token arrays with the size of one element, for prefaulting.
-    pub fn token_arrays(&self) -> [(&Arc<PageRegion>, usize); 5] {
-        [(&self.lo, 4), (&self.hi, 4), (&self.aux, 4), (&self.kind, 1), (&self.flags, 1)]
-    }
-
     pub fn n_tokens_ptr(&self) -> *mut u32 {
         self.head.as_ptr().cast()
     }
@@ -185,12 +180,6 @@ impl CpuLexOutput {
     /// The page-aligned mappings holding the arrays.
     pub fn regions(&self) -> &Regions {
         &self.regions
-    }
-
-    /// Bytes of the memory that hold data (the rest of each array is untouched, never-faulted zero pages).
-    pub fn used_bytes(&self) -> usize {
-        let n = self.token_count();
-        n * 14 + self.symbol_count() * 8
     }
 
     /// Page size of the machine, for callers sizing wrapped buffers.

@@ -26,7 +26,7 @@ pub struct SymTab {
     slots: Vec<u64>, // hash << 32 | (id + 1); 0 is empty
     mask: usize,
     pub keys: Vec<Key>,
-    /// Texts of the reserved names (`init_reserved`), by `id - FIRST_DYNAMIC`: a reserved name has no occurrence in
+    /// Texts of the reserved names (`init_reserved_for`), by `id - FIRST_DYNAMIC`: a reserved name has no occurrence in
     /// the source to compare a long text with until it occurs.
     reserved: Vec<&'static str>,
 }
@@ -86,23 +86,13 @@ impl SymTab {
         Self { slots: Vec::new(), mask: 0, keys: Vec::new(), reserved: Vec::new() }
     }
 
-    /// Like [`SymTab::init`], then adds `reserved` as dynamic symbols that have not occurred yet (`lo == NONE`): they
-    /// get the local ids `FIRST_DYNAMIC + i`, the same in every table initialized with the same list, so a caller
-    /// can compare token `aux` values against them while lexing. A reserved name that never occurs gets no global
-    /// id (the merge skips it); one that does occur is numbered like any other symbol.
-    pub fn init_reserved(&mut self, reserved: &[&'static str]) {
-        self.init_sized(1 << 13, 4096);
-        self.init_reserved_tail(reserved);
-    }
-
-    /// `init_reserved` for a table that will hold about `symbols` symbols (no growing on the way: the slots are
-    /// `4 * symbols` rounded up to a power of two).
+    /// Like [`SymTab::init`] for a table that will hold about `symbols` symbols (no growing on the way: the slots are
+    /// `4 * symbols` rounded up to a power of two), then adds `reserved` as dynamic symbols that have not occurred yet
+    /// (`lo == NONE`): they get the local ids `FIRST_DYNAMIC + i`, the same in every table initialized with the same
+    /// list, so a caller can compare token `aux` values against them while lexing. A reserved name that never occurs
+    /// gets no global id (the merge skips it); one that does occur is numbered like any other symbol.
     pub fn init_reserved_for(&mut self, reserved: &[&'static str], symbols: usize) {
         self.init_sized((symbols * 4).next_power_of_two().max(1 << 13), symbols.max(4096));
-        self.init_reserved_tail(reserved);
-    }
-
-    fn init_reserved_tail(&mut self, reserved: &[&'static str]) {
         self.reserved = reserved.to_vec();
         for s in reserved {
             let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());

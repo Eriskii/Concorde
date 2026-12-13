@@ -19,15 +19,6 @@ pub use super::merge::{
 pub use super::shared::{Owned, Worker};
 pub use super::symtab::{Key, NONE as SYM_NONE, SymTab};
 
-impl Worker {
-    /// A worker whose table holds the pre-seeded symbols and then `reserved` (see `SymTab::init_reserved`).
-    pub fn with_reserved(reserved: &[&'static str]) -> Worker {
-        let mut w = Worker::new();
-        w.tab.init_reserved(reserved);
-        w
-    }
-}
-
 /// Lexes the file `src[a..fe]` (`src` is the whole source buffer, offsets are global), writing its tokens to `out`
 /// (arrays with room for `fe - a + 1` tokens) and interning names in the worker's table; returns the token count.
 /// Identifier and literal-suffix symbols in `aux` are worker-local ids, dynamic ones tagged with [`LOCAL_TAG`].

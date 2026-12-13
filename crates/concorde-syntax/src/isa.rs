@@ -216,7 +216,6 @@ pub const SET_RANGE_OPS: u16 = 3;
 pub const SET_ITEM_START: u16 = 4;
 /// Classes that can only begin a new statement when they follow a `{..}` group (used to cut statement lists).
 pub const SET_STMT_AFTER_BRACE: u16 = 5;
-pub const FIRST_USER_SET: u16 = 6;
 
 /// Entry points of a unit.
 pub const ENTRY_FILE: u32 = 0;
@@ -345,8 +344,6 @@ pub const fn unit_fuel(range: u32) -> u32 {
 pub const fn unit_fuel_uncapped(range: u32) -> u32 {
     UNIT_FUEL_BASE.saturating_add(UNIT_FUEL_PER_TOKEN.saturating_mul(range))
 }
-
-pub const ERR_USER: u32 = 0xFFFF_0000;
 
 /// Records per pool chunk.
 pub const CHUNK: u32 = 16;

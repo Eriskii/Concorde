@@ -1,6 +1,6 @@
 //! Token classes and token trees on the GPU: `class: [u8]`, `tree_match: [u32]`, per-file token ranges and errors.
 
-use crate::shaderdefs::{self, NONE};
+use crate::shaderdefs::NONE;
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, scan};
 
 pub(crate) const KERNELS: &[&str] = &[
@@ -15,17 +15,6 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 const TG: usize = 256;
 const MAX_LEVELS: usize = 8;
-
-/// Compiles the token-tree library. Idempotent.
-pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    scan::register(ctx)?;
-    let header = shaderdefs::header();
-    ctx.add_library(
-        "concorde-syntax/tokens",
-        &[("header", &header), ("tokens.metal", include_str!("../shaders/tokens.metal"))],
-        KERNELS,
-    )
-}
 
 /// The lexer's output (token contract buffers) plus file boundaries.
 pub struct TokenInput<'a> {

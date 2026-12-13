@@ -13,9 +13,8 @@ use crate::grammar;
 use crate::isa::*;
 use crate::pass::{Inputs, ParseState, Pool};
 use crate::program::Program;
-use crate::shaderdefs;
 use crate::tree::{TokenInput, TokenTrees};
-use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, ops, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext};
 
 /// Largest explicit per-unit stack the driver will retry with before reporting a stack-limit error. All of
 /// rust-src peaks at 93 words; a higher cap only lets pathological nesting run one GPU thread for over a second.
@@ -42,28 +41,6 @@ pub(crate) const PARSE_TG: usize = 256;
 pub const PROG_MAX: usize = 2304;
 pub const SETS_MAX: usize = 112;
 pub const JT_MAX: usize = 40;
-
-/// Compiles the parser libraries. Idempotent.
-pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    scan::register(ctx)?;
-    ops::register(ctx)?;
-    let header = format!("{}{}{}", shaderdefs::header(), msl_defs(), concorde_gpu::safety::FUEL_MSL);
-    ctx.add_library(
-        "concorde-syntax/parse",
-        &[
-            ("header", &header),
-            ("parse_look.metal", include_str!("../shaders/parse_look.metal")),
-            ("parse_split.metal", include_str!("../shaders/parse_split.metal")),
-            ("parse.metal", include_str!("../shaders/parse.metal")),
-        ],
-        KERNELS_PARSE,
-    )?;
-    ctx.add_library(
-        "concorde-syntax/arena",
-        &[("header", &header), ("arena.metal", include_str!("../shaders/arena.metal"))],
-        KERNELS_ARENA,
-    )
-}
 
 pub(crate) fn msl_defs() -> String {
     format!(

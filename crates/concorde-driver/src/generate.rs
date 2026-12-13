@@ -44,11 +44,14 @@ pub(crate) fn generate(
     root_const: Vec<bool>,
     missing: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
     keep: bool,
-    typed_out: Option<HostTyped>,
+    mut typed_out: Option<HostTyped>,
     user_files: Vec<std::path::PathBuf>,
 ) -> Result<BackOut, String> {
     let (facts, sworld) = tables;
-    let _ = &mut ls;
+    // The macro host of a shared world: its lowering, which the program's starts from (with its module, as lowering
+    // left it: what code generation changes in it is undone after, `codegen::Undo`).
+    let prior = ls.prior.take().filter(|_| keep);
+    let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
     // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
     let (mut gpu, rest) = world.into_parts();
     // The macro host of a shared world gives the expander and the loader's output back to the front (the rest of its
@@ -108,7 +111,8 @@ pub(crate) fn generate(
             let dirs: Vec<String> =
                 cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect();
             let libs = crate::native::NativeLibs::find(&names, &dirs)?;
-            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs)?;
+            let mut rejected =
+                crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs, undo.as_mut())?;
             let t_imports = ms(t);
             let mut runs = vec![];
             rejected.extend(crate::codegen::compile(
@@ -119,6 +123,7 @@ pub(crate) fn generate(
                 cfg.keep_going,
                 &mut runs,
                 &mut gpu,
+                undo.as_mut(),
             )?);
             Ok::<_, String>((rejected, t_imports, runs))
         };
@@ -135,7 +140,14 @@ pub(crate) fn generate(
     }
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
-    std::mem::forget((m, facts, sworld));
+    std::mem::forget((facts, sworld));
+    match (prior, typed_out.as_mut(), undo) {
+        (Some(p), Some(t), Some(u)) => {
+            u.apply(&mut m);
+            t.lowered = Some((p, m));
+        }
+        _ => std::mem::forget(m),
+    }
     let keep = match kept {
         Some((ex, ld)) => Some((gpu, ld, ex)),
         None => {

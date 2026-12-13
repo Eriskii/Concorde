@@ -192,7 +192,7 @@ impl<'w> Chk<'w> {
             probe_ambiguous: false,
             use_eval: false,
             register_nested: false,
-            closure_salt: 0,
+            closure_next: None,
             closure_ret: FxMap::default(),
             async_ret: FxMap::default(),
             closures: vec![],

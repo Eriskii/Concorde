@@ -297,13 +297,14 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
         // The body as `Cx::body_of` gives it, without its checks on demand (the lowerer takes such a body) or a reference
         // count of the shared body.
-        let tb: &TypedBody = match cx.sess.typed.get(&key.def) {
+        let tb = match cx.sess.body(key.def) {
             Some(tb) if tb.unsupported.is_none() => tb,
             _ => return Err(bail!()),
         };
         // SAFETY: the session holds every typed body behind an `Arc` for as long as lowering runs and never drops one
-        // (a check on demand adds bodies, which moves the map's slots but not the bodies); the walk only reads it.
-        let tb: &TypedBody = unsafe { &*(tb as *const TypedBody) };
+        // (a check on demand adds bodies, which moves the map's slots but not the bodies; another world's, `lazy`,
+        // stay in its cache once made); the walk only reads it.
+        let tb: &TypedBody = unsafe { &*(std::sync::Arc::as_ptr(&tb)) };
         if !covers_kinds(&tb.body.kind) {
             return Err(bail!());
         }

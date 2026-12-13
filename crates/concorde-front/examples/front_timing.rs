@@ -1,6 +1,6 @@
 //! Runs the whole front half on the std graph in a fresh process and prints the per-stage wall time since process
 //! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
-//! [--lazy] [--library DIR] [--bodies [--defer]] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for
+//! [--lazy] [--library DIR] [--bodies [--defer]] [--digest] [--repeat N]` (`--lazy` leaves `core_arch` and `core_simd` out, for
 //! comparisons only; `--defer` makes every body's paths after the front, `Options::defer_body_paths`;
 //! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
 //! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels, the most steps one
@@ -20,6 +20,7 @@ fn library() -> std::path::PathBuf {
 }
 
 fn main() {
+    concorde_gpu::boot::main_entered();
     let args: Vec<String> = std::env::args().collect();
     let lib = args.iter().position(|a| a == "--library").map(|i| args[i + 1].clone().into()).unwrap_or_else(library);
     // The sysroot lookup above is not part of the measurement (a driver knows its library path).
@@ -28,6 +29,36 @@ fn main() {
     o.lazy = args.iter().any(|a| a == "--lazy");
     o.bodies = args.iter().any(|a| a == "--bodies");
     o.defer_body_paths = args.iter().any(|a| a == "--defer");
+    // `--repeat N`: the front N times in this process first, each run's digest printed with its number and the
+    // distinct digests counted at the end (a nondeterministic stage shows as a second digest).
+    let repeat = args.iter().position(|a| a == "--repeat").and_then(|i| args.get(i + 1)?.parse::<usize>().ok());
+    if let Some(n) = repeat {
+        let mut seen: Vec<Vec<String>> = vec![];
+        for i in 0..n {
+            let t = Instant::now();
+            let f = run(&o, t).unwrap_or_else(|e| panic!("front failed: {e}"));
+            let mut d = f.digest();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let w = f.into_world().unwrap();
+            if let Some(b) = w.body_paths().unwrap_or_else(|e| panic!("body paths failed: {e}")) {
+                d.push(concorde_front::digest::body_paths_line(&b));
+            }
+            let k = seen.iter().position(|x| *x == d).unwrap_or_else(|| {
+                seen.push(d.clone());
+                seen.len() - 1
+            });
+            println!("repeat {i}: {ms:.1} ms, digest #{k}");
+            if k > 0 && seen.len() == k + 1 {
+                for (a, b) in seen[0].iter().zip(&d) {
+                    if a != b {
+                        println!("  #0 {a}\n  #{k} {b}");
+                    }
+                }
+            }
+        }
+        println!("repeat: {n} runs, {} distinct digests", seen.len());
+        return;
+    }
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));
     println!("{}", f.timings.report());
     let r = &f.resolved;
@@ -117,7 +148,7 @@ fn main() {
         f.merged.mod_files.len()
     );
     if args.iter().any(|a| a == "--digest") {
-        digest(&f);
+        f.digest().iter().for_each(|l| println!("{l}"));
     }
     if concorde_ty::FuelOpts::from_env().stats {
         // `CONCORDE_TY_FUEL_STATS=1`: the most steps one thread took in each loop and in each kernel of the type
@@ -133,8 +164,7 @@ fn main() {
     if let Some(b) = w.body_paths().unwrap_or_else(|e| panic!("body paths failed: {e}")) {
         // `--defer`: every body's paths after the front (`World::body_paths`).
         if args.iter().any(|a| a == "--digest") {
-            let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
-            println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
+            println!("{}", concorde_front::digest::body_paths_line(&b));
         }
     }
     let t = Instant::now();
@@ -160,42 +190,5 @@ fn main() {
         let at = w.ex.arena.tok_lo.get(dg.node as usize).and_then(|&t| w.ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
         println!("diag node {}{at}: {}", dg.node, dg.msg);
-    }
-}
-
-/// FNV-1a over the bytes of `v`.
-fn h<T: Copy>(v: &[T]) -> u64 {
-    // SAFETY: plain-data columns (integers and arrays of them), read as bytes.
-    let b = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) };
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
-}
-
-/// Hashes of the merged arena, the token columns and sources, the resolver's outputs, the type interner and (with
-/// `--bodies`) the body resolver's records.
-fn digest(f: &concorde_front::Front) {
-    let s = &f.staged;
-    let (n, nt) = (s.n_nodes, f.ex.toks.len());
-    let arena = [&s.head, &s.parent, &s.size, &s.tok_lo, &s.tok_hi, &s.payload].map(|c| h(&c.as_slice()[..n]));
-    let toks = [h(&s.kind.as_slice()[..nt]), h(&s.aux.as_slice()[..nt]), h(&s.lo.as_slice()[..nt])];
-    let toks2 = [h(&s.hi.as_slice()[..nt]), h(&s.tok_ctx.as_slice()[..nt]), h(s.src.as_slice())];
-    let r = &f.resolved;
-    let defs: Vec<[u32; 10]> = r
-        .defs()
-        .iter()
-        .map(|d| [d.id, d.node, d.kind, d.attrs, d.name, d.parent, d.module, d.cidx, d.krate, d.vis])
-        .collect();
-    let paths: Vec<(u32, u32, u32)> = r.paths();
-    let entries: Vec<(u32, u32, u32, u32, u32)> = r.entries();
-    let v = f.lowered.interner.view();
-    let tys = [h(&v.ents[..v.n_types]), h(&v.pool[..f.lowered.interner.pool_words()])];
-    let l = &f.lowered;
-    let lw = [h(&l.wpos.as_slice()[..n]), h(&l.ginfo.as_slice()[..n]), h(&l.abits.as_slice()[..n])];
-    println!("digest arena {arena:016x?}");
-    println!("digest tokens {toks:016x?} {toks2:016x?}");
-    println!("digest resolve defs {:016x} paths {:016x} entries {:016x}", h(&defs), h(&paths), h(&entries));
-    println!("digest collect types {tys:016x?} nodes {lw:016x?} ({} types)", v.n_types);
-    if let Some(b) = &f.body_paths {
-        let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
-        println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
     }
 }

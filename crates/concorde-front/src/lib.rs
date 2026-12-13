@@ -15,6 +15,7 @@ pub mod cfgattr;
 mod chain;
 pub mod compat;
 mod deferred;
+pub mod digest;
 pub mod early;
 mod errors;
 pub mod inputs;

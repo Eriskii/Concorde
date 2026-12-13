@@ -16,7 +16,6 @@ use concorde_resolve::consts::{dk, res};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, err, tk};
 use concorde_ty::dump::Dump;
-use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// `concorde_lower::ceval::CONST_ITEM`: the fourth word of an `UNEVAL` const naming a const item.
@@ -43,21 +42,6 @@ fn has_candidate(tcx: &Tcx, t: u32) -> bool {
     kids.into_iter().any(|c| if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) })
 }
 
-/// `t` with every occurrence of the type `from` replaced by `to`.
-fn replace_ty(tcx: &mut Tcx, t: u32, from: u32, to: u32, depth: u32) -> u32 {
-    if t == from {
-        return to;
-    }
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() || depth > 64 {
-        return t;
-    }
-    let mut kids = vec![];
-    tcx.kids(t, &mut kids);
-    let new: Vec<u32> =
-        kids.iter().map(|&c| if c & CONST_TAG != 0 { c } else { replace_ty(tcx, c, from, to, depth + 1) }).collect();
-    if new == kids { t } else { tcx.rebuild(t, &new) }
-}
-
 struct Rw<'a, 'b> {
     d: &'a Dump<'b>,
     paths: &'a PathRes<'a>,
@@ -70,6 +54,8 @@ struct Rw<'a, 'b> {
     /// signature gives them the caller's arguments (`Foo<{ N > 10 }>` of `test::<12>` is evaluated with `N = 12`);
     /// 0 for none.
     args: u32,
+    /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
+    impl_self: &'a std::collections::HashMap<u32, (u32, u32)>,
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
@@ -97,11 +83,49 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     u64::try_from(v).ok()
 }
 
+/// The value of the const item `it` when its initializer is an integer expression of literals (`pub const OUT_LEN: usize
+/// = 32;`).
+fn item_value(d: &Dump<'_>, it: u32) -> Option<u64> {
+    let node = d.defs.get(it as usize).filter(|def| def.id == it)?.node;
+    if node == u32::MAX {
+        return None;
+    }
+    let init = d.children(node).into_iter().last().filter(|&c| !is_type(d.kind(c)))?;
+    literal_len(d, init)
+}
+
+/// A `usize` value const.
+fn usize_value(tcx: &mut Tcx, v: u64) -> u32 {
+    CONST_TAG | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32])
+}
+
 impl Rw<'_, '_> {
     /// The const item a bare path node names, if any.
     fn const_item(&self, n: u32) -> Option<u32> {
         let rs = self.paths.get(n)?;
         (res::class(rs) == res::DEF && self.w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
+    }
+
+    /// The const item an impl header's `ARRAY_LEN` leaf names when its text is one identifier: the value entry of
+    /// that name in the impl's module (the header resolver has no `Res` for the leaf's tokens; a `use`d name is an
+    /// entry too, glob imports and preludes are not looked at).
+    fn len_item(&self, n: u32) -> Option<u32> {
+        let (p, r) = (&self.d.c.parsed, self.d.r);
+        let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
+        if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
+            return None;
+        }
+        let name = p.lex.aux.as_slice()[t0];
+        // The impl's module container.
+        let c = self.d.defs.get(self.def as usize)?.module;
+        let sh = r.params.sym_bits;
+        let key = ((c as u64) << (sh + 2)) | ((concorde_resolve::consts::NS_VALUE as u64) << sh) | name as u64;
+        let keys = &r.ekey.as_slice()[..r.n(concorde_resolve::consts::slot::ENTRIES)];
+        let vals = r.eval.as_slice();
+        let first = keys.partition_point(|&k| k < key);
+        (first..keys.len()).take_while(|&e| keys[e] == key).map(|e| vals[e]).find_map(|rs| {
+            (res::class(rs) == res::DEF && self.w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
+        })
     }
 
     /// The replacement of the kid `c` (a const, or an error type in a const's place) written by node `n`.
@@ -117,12 +141,15 @@ impl Rw<'_, '_> {
         }
         match self.d.kind(n) {
             k::ARRAY_LEN | k::CONST_ARG if self.d.kind(n) == k::ARRAY_LEN && literal_len(self.d, n).is_some() => {
-                let v = literal_len(self.d, n).unwrap_or(0);
-                Some(
-                    CONST_TAG
-                        | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32]),
-                )
+                Some(usize_value(tcx, literal_len(self.d, n).unwrap_or(0)))
             }
+            // A const item as an impl header's array length (blake3's `impl From<Hash> for [u8; OUT_LEN]`): its value
+            // when it is one of literals, else the item (the impl then takes part in selection, its length compared
+            // unevaluated as the checker compares the body's `[u8; OUT_LEN]`).
+            k::ARRAY_LEN if self.values_only => self.len_item(n).map(|it| match item_value(self.d, it) {
+                Some(v) => usize_value(tcx, v),
+                None => CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]),
+            }),
             _ if self.values_only => None,
             k::ARRAY_LEN | k::CONST_ARG => {
                 self.sites.push((self.def, n));
@@ -146,6 +173,16 @@ impl Rw<'_, '_> {
         while d.kind(n) == k::TY_PAREN {
             let Some(c) = d.children(n).into_iter().next() else { break };
             n = c;
+        }
+        // `Self` of an impl whose self type was rewritten (`fn from(hash: Hash) -> Self` in `impl From<Hash> for [u8;
+        // OUT_LEN]`): the header lowering wrote the impl's type before.
+        if d.kind(n) == k::TY_PATH
+            && let Some(rs) = self.paths.get(n)
+            && res::class(rs) == res::SELF_TY_ALIAS
+            && let Some(&(old, new)) = self.impl_self.get(&res::payload(rs))
+            && old == t
+        {
+            return new;
         }
         // A non-generic type alias the header lowering expanded (sha2's `state: consts::State512` with `type State512 =
         // [u64; STATE_LEN]`): the alias's own type, whose anonymous consts were rewritten first (`anon_consts`).
@@ -239,15 +276,18 @@ pub fn anon_consts(
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
-    let mut impl_selves: Vec<(u32, u32, u32)> = vec![];
     // Type aliases first (an alias naming another one is rewritten in a later round, at most four deep): a field or
     // signature that names one takes its rewritten type (`Rw::walk`).
     let cands: Vec<&concorde_resolve::output::Def> =
         dump.defs.iter().zip(has).filter(|(_, h)| *h).map(|(d, _)| d).collect();
     let aliases: Vec<&concorde_resolve::output::Def> =
         cands.iter().copied().filter(|d| d.kind == dk::TY_ALIAS).collect();
-    let order =
-        (0..4).flat_map(|_| aliases.iter().copied()).chain(cands.iter().copied().filter(|d| d.kind != dk::TY_ALIAS));
+    // Then impls, whose rewritten self types their items' `Self` takes.
+    let order = (0..4)
+        .flat_map(|_| aliases.iter().copied())
+        .chain(cands.iter().copied().filter(|d| d.kind == dk::IMPL))
+        .chain(cands.iter().copied().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)));
+    let mut impl_self = std::collections::HashMap::new();
     for def in order {
         if def.kind == dk::TY_ALIAS && !has_candidate(tcx, w.ty_of[def.id as usize]) {
             continue;
@@ -274,13 +314,23 @@ pub fn anon_consts(
             }
             _ => 0,
         };
+        let values_only = def.kind == dk::IMPL;
         let mut rw =
-            Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only: def.kind == dk::IMPL, args };
+            Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only, args, impl_self: &impl_self };
+        // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
+        let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
         let mut new_parts = vec![];
         for (ct, node) in comps {
-            new_parts.push(match node {
-                Some(n) => rw.walk(tcx, ct, n),
-                None => ct,
+            new_parts.push(match (node, self_ty) {
+                (Some(n), _) => rw.walk(tcx, ct, n),
+                (None, Some((old, new))) if ct == old => new,
+                (None, Some((old, new))) if matches!(tcx.kind(ct), tk::REF | tk::REF_MUT) && tcx.ent(ct)[1] == old => {
+                    let mut kids = vec![];
+                    tcx.kids(ct, &mut kids);
+                    let kids: Vec<u32> = kids.into_iter().map(|c| if c == old { new } else { c }).collect();
+                    tcx.rebuild(ct, &kids)
+                }
+                _ => ct,
             });
         }
         sites.append(&mut rw.sites);
@@ -290,7 +340,7 @@ pub fn anon_consts(
             w.ty_of[def.id as usize] = nt;
             // An impl's self type is also its record's, and the first argument of its trait ref.
             if def.kind == dk::IMPL {
-                impl_selves.push((def.id, t, nt));
+                impl_self.insert(def.id, (t, nt));
                 for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
                     if rec.self_ty == t {
                         rec.self_ty = nt;
@@ -307,21 +357,6 @@ pub fn anon_consts(
                         }
                     }
                 }
-            }
-        }
-    }
-    // The items of an impl whose self type changed speak of the old one where they say `Self` (`&mut self`, `-> Self`):
-    // rand's `impl<T> Fill for [T; $n]` with `fn try_fill(&mut self, ..)` read its array length as the error const.
-    if !impl_selves.is_empty() {
-        let changed: FxMap<u32, (u32, u32)> = impl_selves.iter().map(|&(d, t, nt)| (d, (t, nt))).collect();
-        for def in &dump.defs {
-            if !matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) {
-                continue;
-            }
-            let Some(&(t, nt)) = changed.get(&w.parent(def.id)) else { continue };
-            let it = w.ty_of[def.id as usize];
-            if it != 0 {
-                w.ty_of[def.id as usize] = replace_ty(tcx, it, t, nt, 0);
             }
         }
     }

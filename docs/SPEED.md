@@ -36,13 +36,66 @@ agents, so every number says what the load was.
   checks copies of the prepared bodies N times per thread count before the real check and prints each run's wall and
   process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
   the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
-  whole builds.
-- Lowering alone: `CONCORDE_LOWER_REPEAT=N concorde build hello.rs` lowers everything N times from copies of its
-  inputs before the real lowering and prints each run's wall, the shards' part, process CPU time and a hash of the
-  merged module. `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
+  whole builds. Without `CONCORDE_ENV_TABLE=first` (the default path, the check started before the param env table
+  is built) the repeats hand the table over at a different moment each run (before the start, then after 1, 4, 9, ..
+  ms) and must all print one hash ("[repeat beside] 1 distinct hashes").
+- Lowering alone: `CONCORDE_LOWER_REPEAT=N[,shards..] concorde build hello.rs` lowers everything N times (per shard
+  count given) from copies of its inputs before the real lowering and prints each run's wall, the shards' part, process
+  CPU time and a hash of the merged module (one hash for every shard count above 1: one shard lowers on the driver's
+  thread, another layout). `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
   inclusive time, calls; about 40 ns per span, so the small kinds are inflated: confirm with the repeat runs).
+- The windows after the front (tables, preparation, check, the gap to lowering's shards, lowering's tail, codegen), with
+  the cores busy in each: `python3 crates/concorde-driver/tools/critpath.py TRACE...` (medians over several traces).
 - The profile-guided compiler: `crates/concorde-driver/tools/pgo.sh` (about 3 minutes) builds `target/pgo/concorde`
   (round four: 4-10% less CPU in the check and lowering, the same executables).
+- Determinism ("Determinism" below): `python3 crates/concorde-driver/tools/determinism.py [--set m4 [--only ..]]
+  [prog.rs ..]` builds each program N times, some at a time, on several thread counts and QoS clamps, and compares the
+  executables and every stage's hash (`CONCORDE_BODY_HASH=1`: the front's digest, the bodies' preparation, the check,
+  the signature consts, lowering); `CONCORDE_CHAOS=<us>` puts random pauses where check workers and lowering shards
+  take work (and makes shards take each other's claims), for the repeat aids above; `front_timing --bodies --defer
+  --repeat N` runs the front N times in one process and counts distinct digests.
+
+## Determinism (2026-12-13, agent "race")
+
+Two builds of one input by one compiler must be byte-identical, at any thread count and under any load. What was
+measured, and what broke it:
+
+- **Stress and repeats, current main (f4b5db8 + fixes).** `tools/determinism.py` over the M4 set (158 programs, 4
+  builds each on 1, 4, 16 and the default threads, crash reports on): every executable identical, every stage hash
+  identical but one program's (below); M6, M8, M10, M11, M12 (3-4 builds each): identical but m12 p13's hosts (below);
+  f12 and hello 60-160 builds each on all thread counts and QoS clamps, identical;
+  the front 250 times in one process (`front_timing --repeat`), one digest; the check 84 times in one process (table
+  first, and the table handed over at 0-63 ms), one hash; lowering at 1, 2, 3, 5, 7 and 16 shards, also under
+  `CONCORDE_CHAOS` (a shard takes another's claim one time in four, pauses of up to 300 us), one hash per count above 1.
+  No solver root overflows its step budget or depth in a std build (deepest goal stack 115 of 256), so no answer depends
+  on what a solver's cache held.
+- **The signature consts' closures (fixed).** The signature consts are checked on the check's import thread after the
+  middle chunk's import, into the interner the chunks go into, while the workers still check: their closures took
+  stand-in defs from the process-wide counter (how far the workers were) in the very range the import renumbers the
+  chunks' closures to. m4 f34 (`Bar = (|x: i32| {}, 42).1`) had a different interner in every build, and such a
+  closure could share its def with a std closure. They are now numbered from the import's next def (`Chk::closure_next`).
+- **Builds dying before `main` (fixed).** About one build in 300 under load died with SIGSEGV or SIGBUS and nothing on
+  stderr (even with `CONCORDE_CRASH_TRACE`); `run_m1.py` retried them as the machine's launch failures. macOS's crash
+  reports (`~/Library/Logs/DiagnosticReports/concorde-*.ips`) show the cause: the boot constructor's threads ran
+  `dlopen` of the GPU driver bundle and Open Directory's first use while dyld still ran image initializers on the main
+  thread (a pointer-authentication trap in `runInitializersBottomUp`; a fault in dyld's allocator on a helper thread).
+  The threads now wait for `main` (`concorde-gpu/src/boot/threads.rs`). Launches that end at `main`: 6 crashes in 54,000
+  before, 0 in 50,000 after. The tests/ui sweep's compiler crash "on a worker thread" (sweep2, 2026-12-12 21:17, report
+  `concorde-2026-12-12-211734.ips`, parent `concorde-testkit`) is this race: the main thread in dyld's initializers, the
+  four helpers and the device thread at work, the confstr helper faulting in dyld's allocator.
+- **A two-world macro host's scratch path (fixed).** m12 p13 (a host whose crates use proc macros of their own) built
+  its hosts from a root in `$TMPDIR/concorde-pm-<pid>-<n>` and their panic locations named it: the hosts' modules
+  differed in every build (the program's did not). The host's build now remaps that directory to `concorde_pm_host/`.
+- **A thread-local count a caught panic left raised (fixed).** `fold_uneval_args` limits nested folds with a count per
+  thread; a panic the checker caught left it raised on that worker.
+- **Not reproduced.** tail1's f12 that built differently (its saved executable: `IndexRange::try_fold` with
+  `NeverShortCircuit<()>` a trap stub, the `<NeverShortCircuit<T> as Try>::Residual` of three instances left a
+  projection), and corpus2's f24 that trapped at run time (also a `brk` stub, per its crash report): 160 builds of f12
+  with tail1's compiler (d37724c) and 300 runs of both f24 programs, all identical. Both are lowering failures of std
+  instances (an instance lowered to a stub); what made them is not found. In the f12 executable the impl path of
+  `<NeverShortCircuit<i8> as FromResidual>::from_residual` carries a trait argument that is not equal to the parameter's
+  default (`FromResidual<_>` where the good build trims it), which points at the impl's trait ref or the default as the
+  front (collect) and the facts give them, not at lowering, whose repeats under chaos never differed.
 
 ## Headline numbers
 
@@ -1656,6 +1709,150 @@ the front to the end of the build (about 75 ms); what could use it is work that 
 - The thread-locals' first const evaluation at lowering's start (1.8-2.6 ms on the critical path).
 - The merge's data layout on several threads (1.3-1.6 ms, serial).
 
+## Speed round five (2026-12-13, agent "speed5")
+
+Measured as in rounds two to four (interleaved runs, medians with minimums in brackets, every run kept, the GPU lock's
+waits left out: `total - ctx`, or only the stages after the front), under load 7-40 from other agents' builds and gate
+runs (other processes' GPU use 40-80%; most runs waited for another process's GPU lock). `tools/critpath.py` prints the
+windows after the front from traces (`CONCORDE_TRACE`), with the cores busy in each. A real program besides std hello:
+the cargo corpus's c30_serde_json, built by Cargo's final `concorde` invocation of the program (its libraries' manifests
+made by Cargo once).
+
+**The critical path after the front, re-measured** (std hello at main b1495c1, 7 traced runs, load 11; ms):
+
+| window | median | cores busy |
+| --- | ---: | ---: |
+| the chain (resolve, header paths, collect) | 25.4 | 5.1 |
+| collect's end .. the tables' end | 15.8 | 4.3 |
+| of it the tables' serial tail (one thread) | 8.5 | 2.0 |
+| bodies prep | 11.9 | 11.0 |
+| type check | 40.5 | 13.8 |
+| the last chunk checked .. the shards' start | 4.7 | 3.3 |
+| the shards | 40.8 | 12.7 |
+| the shards' end .. lowering's end (merge, strip plan, symbols) | 7.6 | 5.3 |
+| codegen | 6.1 | 10.3 |
+
+About 32 of the 125 ms after collect ran at 3-6 of 18 cores: the tables' serial tail, the gap from the check to
+lowering, lowering's tail and codegen. The GPU is idle from the end of every body's paths (a few ms after collect) to
+the exit: 85 ms in those traces.
+
+**The tables' serial tail** (d9998e9). `synth_splat` (`#[rustc_splat]` inputs, `feature(splat)`, which core enables)
+walked every fn of core and allocated child lists at three levels per fn: 4.2 ms of the 8.5 ms tail. The scans for
+async fns and for attributes on inputs now run on a thread beside the solver world's build (`prep/tail.rs`), and the
+tail only applies what they found: 4.2 -> 0.03 ms. The tail is 4.5-5 ms now (`anon_consts` 1.7, `synth_params` 0.4,
+`ctor_sigs` 0.3, delegation 0.3-0.7). `synth_pin` (merged since) has the same shape but returns at once for std: no std
+crate enables `pin_ergonomics`.
+
+**Body preparation beside the tables' tail** (d9998e9, a4362bf, cd72b3f). The tail runs on one thread while the other
+cores idle, and body preparation (the bodies flattened ahead taken into the batch, then the front's records put onto
+them: about 100 ms of CPU on 16 threads) waited for the tables. Now:
+
+- the tables' thread hands out the defs (kinds, parents, nodes: final once the solver world is built; the tail only
+  appends stand-in defs of kind 0) and the driver's `pick` (which crates, which bodies) right before its tail
+  (`prep::Picked`, with a guard that releases a waiter if the thread fails first);
+- the driver thread, which fetches every body's paths there anyway (`tables.rs`), then picks the bodies, takes them and
+  puts the records onto them on threads of its own (`prep/flat.rs` `prepare_flat_ahead`; the tail's `anon_consts` uses
+  the pool, which runs one job at a time), with the records' leaf index and the block `use`s made beside the take
+  (`prep::block_uses_beside`);
+- after the tables only the block traits are left (`Tables::add_block_uses`, 0.65 ms, then `records::add_blocks` for
+  the few bodies that have them, 0.5 ms).
+
+`prepare_flat` is now pick, stage (the bodies the front did not parse: none in a build; when there are any, the ahead
+path steps aside and everything runs after the tables as before) and take; `records::apply` is the records and the
+block traits, in either order. `CONCORDE_PREP_AHEAD=0` does it all after the tables; a world shared with the macro host
+does too (its bodies are those the host did not check, known only after the tables). Lowering's roots (0.45 ms over
+54k defs) are worked out on the driver thread while it waits for the check, not after it (`back.rs` `roots_of`).
+
+Two things this needed. Taking the bodies beside the tail without the records gained nothing (tables + prep 20.7 ->
+20.0 ms, 11 runs, load 18): the records step then ran against the param env workers (16 threads that start at the
+tables' end) and took 4.1-4.7 ms instead of 2.9. And with the records too, the driver's work beside the tail became the
+tables' end: it first waited 5.5 ms for the GPU's share of every body's paths, queued behind collect. The CPU twin's
+share of that pass, which runs on the driver thread's helpers while the GPU runs collect and the CPU idles, is now 70%
+of the body nodes instead of 50% (a4362bf; `CONCORDE_BODY_PATHS_CPU`): the twin took 3.3 ms of collect's 6.5 ms of GPU,
+and the wait after the front 2.7 ms. (100 is another path: the whole pass then runs in `World::body_paths`, 19.6 ms.)
+
+The same executable throughout (std hello on 1, 4 and 16 threads, `CONCORDE_PREP_AHEAD=0`, and the PGO builds), the
+same type check hashes; gates green.
+
+**Measured.** Traces, main (6cf8e05) against this branch, 7 interleaved each, load 12 (ms, medians; minimums in
+brackets):
+
+| window | main | branch |
+| --- | ---: | ---: |
+| collect's end .. the tables' end | 13.9 | 12.7 |
+| of it the serial tail | 7.7 | 4.6 |
+| bodies prep | 9.6 | 1.5 |
+| type check | 37.6 | 40.8 |
+| the last chunk checked .. the shards' start | 4.1 | 3.7 |
+| collect's end .. codegen's end | 112.6 (108.1) | 107.6 (101.9) |
+
+The check is 1-3 ms slower: it now starts while the param env workers (65 ms of CPU, which the check's workers need
+until the table is ready) still run, where they used to overlap body preparation. Running those workers at another
+class (utility: the check 45 ms, the table later; user-initiated or user-interactive: no change, 11 runs, load 12-18)
+did not help.
+
+`--timings`, 21 interleaved runs each, load 7-14, main (6cf8e05) and this branch, built plainly and with `pgo.sh`:
+
+| | main | branch | main, PGO | branch, PGO |
+| --- | ---: | ---: | ---: | ---: |
+| total - ctx | 254.9 (213.5) | 232.7 (211.1) | 228.8 (207.7) | 220.3 (201.9) |
+| the six stages after the front (per run) | 114.1 (96.5) | 104.9 (91.4) | 98.2 (87.2) | 96.9 (84.4) |
+| tables | 13.5 | 11.7 | 11.6 | 11.1 |
+| bodies prep | 9.5 | 1.4 | 8.3 | 1.3 |
+| type check | 38.1 | 39.2 | 32.6 | 34.7 |
+| lower | 45.1 | 44.9 | 41.1 | 39.3 |
+| codegen + link + sign | 5.5 | 5.6 | 5.1 | 5.4 |
+
+c30_serde_json, 11 interleaved runs each, load 11-12:
+
+| | main | branch | main, PGO | branch, PGO |
+| --- | ---: | ---: | ---: | ---: |
+| total - ctx | 303.6 (280.8) | 299.4 (276.0) | 280.9 (265.7) | 273.5 (261.5) |
+| total - front | 144.4 (133.0) | 137.9 (126.8) | 129.3 (120.0) | 123.6 (111.0) |
+| tables + bodies prep | 26.5 | 15.9 | 23.2 | 15.0 |
+| type check | 45.0 | 49.7 | 43.0 | 42.7 |
+
+So after the front about -5 to -9 ms plain and -1 to -6 ms profile-guided, the spread of these loads being of the same
+size: the tables and body preparation -8 to -10 ms, partly given back by the check.
+
+**Stack colouring and destinations** (lower7, the lead's question). No function of std hello, of c30_serde_json or of a
+`--test` build passes `COLOUR_MIN` (32 KiB of frame objects; `CONCORDE_COLOUR_DEBUG=1` prints none), so the second
+lowering never runs there. Lowering alone (`CONCORDE_LOWER_REPEAT=6`, four interleaved processes each, load 35-40): CPU
+medians 587-611 ms by default, 595-601 with `CONCORDE_DEST=0`, 592-599 with `CONCORDE_COLOUR=0`: no difference beyond
+the noise of that load.
+
+**The GPU, at today's costs.** A std hello keeps the GPU busy about 55 ms (the early body batch, the late pieces,
+resolve, the header pass, collect, every body's paths; the pump 2-20 ms more), all of it in the front; it is idle for
+the last 85 ms of the build (main's traces at load 11). What runs there, and why no kernel was built:
+
+- The tables' serial tail (interning in a fixed order: synthetic parameters, opaque types, anonymous consts) is a
+  chain of dependent updates of the interner and the solver world, about 5 ms on one thread.
+- Body preparation now fills the tail's idle cores; its records (45 ms of CPU) are written into the flat bodies, which
+  are Rust heap data: on the GPU they would first have to be copied into Metal buffers and back.
+- The check (35-40 ms, 450-500 ms of CPU, no dominant category) and lowering (35-45 ms) need resident designs (TYPES.md
+  "The GPU-resident check", LOWER.md "Flat lowering"), not a kernel; the hybrid check lost to 0.25-0.55 ms round trips
+  and 500 ns branchy steps (round four).
+- Code generation (5-6 ms): its GPU back end does not beat the CPU twin after the merge (round four: 16 ms to make the
+  merged module's buffers resident, then about 8 ms against the twin's 5); emitting before the merge needs a
+  position-independent emit, and every shard ends within 0.4 ms of the others, so there is no earlier start to take.
+- The one place where GPU and CPU work were out of balance is the front's chain: the CPU idles while the GPU runs
+  collect, and the GPU then ran half of every body's paths after collect while the CPU waited for it. That balance moved
+  towards the CPU (70%), since the CPU is the idle side there.
+
+**Tried and dropped:** the param env workers at utility, user-initiated or user-interactive (above); the CPU twin of
+every body's paths at 80 or 90% (the same as 70% within the noise: 14.6 and 14.2 against 13.3 ms of tables, 3 runs);
+the take beside the tail without the records (above).
+
+**What is left after the front, by size** (the branch's traces, load 12): the check (38-41 ms) and the shards (34-35
+ms), both CPU-bound on 16 threads; lowering's tail 7 ms at 6 cores (the data layout, serial, 1.4-2.1 ms while 16 copy
+threads wait for it; what the executable keeps 0.7-1 ms; the kept functions' symbols 1.7-1.9 ms on the pool, one
+shard's interner per job: about 3 us a symbol); codegen 5-6 ms (it waits about 1 ms for the image template, whose
+symbol table needs those names; the emit of every function 2.7 ms); the tables 12-13 ms (the solver world 3.4-4 ms, a
+0.9 ms wait for the facts, the tail 4.5-5 ms, then the driver's 2-3 ms of take and records beyond the tail); the gap
+from the check to the shards 3.7 ms (lowering's start 1.8 ms, of it the thread-locals' first const evaluation 1.0-1.2
+ms; the shards' setup 0.6-1 ms, mostly their 128 MB modules allocated on 16 threads at once, which could be made beside
+the check as the base module is).
+
 ## What `--test` adds (2026-12-12, agent "harness", measured only)
 
 A test build compiles libtest (`test`, `getopts`, `rustc_std_workspace_std`: about 280 KB of source, 421 bodies)
@@ -1845,6 +2042,47 @@ the host does not have, and the merge, the replay of what `main` reaches and the
 the host's typed bodies then needs only those lowering reads (generic bodies, consts), not the 40k non-generic ones.
 Beyond that, the program's world is spliced, resolved and collected whole (the GPU stages are not incremental) and its
 tables (facts, solver world) are built whole: about 55 + 12 ms after the host is up.
+
+### Lowering on the macro host's (2026-12-13, agent "pmshare2")
+
+pmshare's "Next: lowering" above (docs/LOWER.md, "On the macro host's lowering"; `concorde_lower::prior`): the host's
+lowering keeps its merged module and what finds its functions by key; the program's lowering starts from that module,
+and lowers only its own roots and the instances the host does not have (33 functions of the derive program, 66,220 from
+the host); the host's typed bodies are rewritten into the program's interner only when lowering reads one. One traced
+build (load 15-20): the program's lowering 41 -> 5.9 ms, the host's typed bodies 14 -> 6.3 ms (types 3.8, tagged
+consts 1.0, closures and signature consts 1.0).
+
+Interleaved fresh builds of `speed/derived.rs`, `by_hand.rs` and std hello, medians of 9, load 10-19, the GPU lock's
+waits (other agents' builds, about 4 s a build) taken out; main = adbeec2 (front and check shared), "check" = this
+branch with `CONCORDE_PM_SHARE=check` (the same, with main's commits since), "new" = this branch:
+
+| build | main | check | new |
+| --- | ---: | ---: | ---: |
+| `#[derive(Describe)]` | 382.8 ms | 385.9 | 345.3 |
+| hand-written impls | 231.0 | 235.9 | 223.5 |
+| std hello | 224.0 | 223.2 | 224.4 |
+
+So about 40 ms off the derive program (1.65x -> 1.55x the hand-written one); the hand-written program and std hello do
+not take this path (the same within the noise). The executable is byte-identical over runs and on 4 threads (the host's
+panic locations used to name its scratch directory, whose name changes from run to run: its rodata is the program's
+too now) and prints what the build without the host's lowering does; the m12 programs (but p13, two worlds) take the
+host's lowering and print what they print without it.
+
+**What is left between 1.55x and 1.2-1.3x** (the traced build, after the host's world is handed over): the host's back
+end and start 117 ms (tables 12.8, the check 35, lowering 44.5, code generation 6.4, the start about 6), the program's
+world 50 ms (its proc macros 8.6, splice 10.6, resolve 9.1, header paths 6.4, collect 11.1), the program's back end
+about 40 ms (tables 12.8, the check 5, the host's typed bodies 6.3, lowering 5.9, code generation 5.1). Proposals, by
+payoff:
+
+- *The host's lowering off the path to its start* (about 35-40 ms): lower first what the host's `main` reaches (phase
+  A, a small part: the server, the macro crates, the std they call), generate and start the host from that, and lower
+  the rest of the std graph beside the program's proc macros and front (a 50 ms window with idle cores) into the module
+  the program's lowering starts from. Every body is still lowered once per run; the host's executable has what it
+  reaches, as now. Needs a merge in two steps (phase A's functions keep their ids) and the prior made after the second.
+- *Tables once* (about 10 ms): the program's facts and solver world are the host's plus its own crates' (its defs come
+  after the host's); built as an extension of the host's instead of whole.
+- *The program's world* (about 37 ms of GPU stages): splice, resolve and collect are not incremental; the program's
+  crates' items and imports into the host's tables would be.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

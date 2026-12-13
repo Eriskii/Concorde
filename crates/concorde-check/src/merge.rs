@@ -347,6 +347,20 @@ pub struct ImportState {
     closure_base: u32,
 }
 
+impl ImportState {
+    /// The closure def the import gives out next (every one before it, from its `closure_base` on, is taken): a check
+    /// into the destination that no import renumbers takes its closures' numbers from here and moves it past them
+    /// (`Chk::closure_next`, the signature consts').
+    pub fn next_closure_mut(&mut self) -> &mut u32 {
+        &mut self.next_closure
+    }
+
+    /// How many closure numbers past `closure_base` are taken.
+    pub fn closures_taken(&self) -> u32 {
+        self.next_closure - self.closure_base
+    }
+}
+
 pub struct Import<'a> {
     pub dst: &'a mut Tcx,
     base: Base,

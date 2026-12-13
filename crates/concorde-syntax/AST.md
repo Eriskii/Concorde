@@ -259,7 +259,7 @@ Children in source order; payload = symbol or token index as noted.
 | `E_CALL` 116 | callee, arg* | |
 | `E_METHOD` 117 | receiver, `PATH_SEG` (method name; `ANGLE`+`TURBOFISH` children = turbofish arguments), arg* | |
 | `E_FIELD` 118 | base | payload = field name symbol |
-| `E_TUPLE_FIELD` 119 | base | payload = token index of the integer (or float) token; `x.0.1` lexes `0.1` as one float token and becomes two nested nodes over that token: `TF_FIRST` (0) = digits before the `.`, `TF_SECOND` (1) = digits after |
+| `E_TUPLE_FIELD` 119 | base | payload = token index of the integer (or float) token; `x.0.1` lexes `0.1` as one float token and becomes two nested nodes over that token: `TF_FIRST` (0) = digits before the `.`, `TF_SECOND` (1) = digits after; a float `0.` before an identifier (`self.0.$m(..)`: the lexer makes one before a `$`, as rustc's) is the `TF_FIRST` node only, the receiver of the `E_METHOD` or `E_FIELD` after it |
 | `E_INDEX` 120 | base, index | |
 | `E_RANGE` 121 | [lo], [hi] | `RANGE_INCL` (0), `RANGE_LO` (1), `RANGE_HI` (2): which children are present |
 | `E_CAST` 122 | expr, type | |

@@ -1,0 +1,12 @@
+[package]
+name = "c55_petgraph_ordered_float"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+petgraph = "=0.6.5"
+ordered-float = "=5.5.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

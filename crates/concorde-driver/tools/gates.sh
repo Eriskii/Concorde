@@ -37,7 +37,10 @@ for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
-    echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')"
+    # Builds retried after dying at launch (`run_m1.py`): rare since the boot race was fixed (race, 2026-12-13), so
+    # shown: a retried crash could hide a real one.
+    retried=$(grep -c 'died at launch' "$OUT/$set.log")
+    echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')$([ "$retried" -gt 0 ] && echo "($retried launch retries)")"
     echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 done
 
@@ -68,6 +71,23 @@ printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subproce
 # Stage times of the first build (noisy under load; for spotting a stage that jumps, as tables did 8 -> 27 ms once).
 stages=$(awk '/^  front \(/{f=$(NF-1)} /^  tables /{t=$(NF-1)} /^  bodies: /{b=$(NF-1)} /^  type check/{c=$(NF-1)} /^  lower \(/{l=$(NF-1)} /^  codegen/{g=$(NF-1)} END{printf "front %s | tables %s | bodies %s | check %s | lower %s | codegen %s", f, t, b, c, l, g}' "$OUT/hello.log" | sed 's/ms//g')
 echo "stages (ms): $stages$(grep -q 'holds the GPU lock' "$OUT/hello.log" && echo ' (waited for the GPU lock: the front includes the wait)')"
+
+tripped
+# Determinism beyond the hello builds (`tools/determinism.py`): two programs that once built differently, four builds
+# each on 16, 4, 1 and the default threads, executables and stage hashes (`CONCORDE_BODY_HASH`) compared; std hello's
+# check (the env table handed over at different moments) and lowering (16 and 4 shards) repeated in one process with
+# random pauses where threads hand work over (`CONCORDE_CHAOS`); the front repeated in one process. One result each.
+dt=$(python3 crates/concorde-driver/tools/determinism.py --set m4 --only f12_lub,f34_discr --runs 4 --jobs 2 \
+    --threads 16,4,1,0 --out "$OUT/det" 2>&1 | tail -1 | sed -E 's/^determinism: //; s/ \(out: .*//')
+mkdir -p "$OUT/rep"
+rep=$(CONCORDE_CHAOS=200 CONCORDE_CHECK_REPEAT=3,16,3 CONCORDE_LOWER_REPEAT=2,16,4 target/release/concorde build \
+    "$hello" -o "$OUT/rep/hello" 2>&1 | grep -E 'distinct hashes' | sed -E 's/^\[lower repeat\] .*runs, /lower: /; s/^\[repeat beside\] /check: /' |
+    tr '\n' ' ')
+frep=$(target/release/examples/front_timing --bodies --defer --repeat 6 2>&1 | grep -E '^repeat:')
+echo "determinism: builds: ${dt:-no summary line (see $OUT/det)} | repeats: ${rep:-none} | front ${frep:-none}"
+case "$dt" in "0 of "*) ;; *) fail=1 ;; esac
+case "$rep" in *"check: 1 distinct"*"lower: 1 distinct"*) ;; *) fail=1 ;; esac
+case "$frep" in *" 1 distinct"*) ;; *) fail=1 ;; esac
 
 tripped
 # The flat lowering path (off by default) against the lowerer, function by function: it must stay equal.
@@ -108,7 +128,7 @@ echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (fron
 # the logs stay, unless CONCORDE_GATES_KEEP is set.
 if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
     for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo; do rm -rf "$OUT/$set"; done
-    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello"
+    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello" "$OUT/det" "$OUT/rep"
 fi
 tripped
 exit "$fail"

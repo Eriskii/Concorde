@@ -304,6 +304,9 @@ and CPU work.
   (the CPU idled there); only the others go to the GPU behind collect (`concorde_resolve::chained::BodySplit`,
   `CONCORDE_BODY_PATHS_CPU`, percent of the body nodes, default 50, 0 for all on the GPU). GPU time 22 -> 7.2 ms, so the
   GPU's share ends while the driver builds the tables, which fetch it on the side (`docs/SPEED.md`, "Speed round two").
+  Since 2026-12-13 (agent "speed5") the default is 70: the driver puts the records onto the bodies beside the tables'
+  serial tail, right after fetching them, and at 50 it waited 5.5 ms for the GPU's share; the twin's 70% takes 3.3 ms
+  of collect's 6.5 ms of GPU (`docs/SPEED.md`, "Speed round five").
 - **What Metal runs at once** (`concorde-gpu/examples/queues.rs`): two command buffers of one queue that share no
   buffer one of them may write run concurrently (two latency-bound dispatches of 2.9 ms each: 3.3 ms as two command
   buffers, 5.9 ms as one; a second queue changes nothing). One that binds a buffer non-`const` that the other binds

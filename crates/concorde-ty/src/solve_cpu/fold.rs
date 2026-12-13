@@ -178,18 +178,26 @@ impl Tcx {
         // A variable bound to a type whose `UNEVAL` arguments hold the variable again (a cycle the binding did not
         // see: `[[1, 2], [3, 4]].iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]`) would
         // fold forever: past 64 nested folds the arguments stay as they are (as before they were folded at all).
+        // The count goes down again however the fold ends: a panic the checker catches (it goes on with the thread's
+        // next body) must not leave it raised, or that thread would stop folding sooner than the others.
         thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        struct Level;
+        impl Drop for Level {
+            fn drop(&mut self) {
+                DEPTH.with(|x| x.set(x.get() - 1));
+            }
+        }
         let d = DEPTH.with(|x| {
             x.set(x.get() + 1);
             x.get()
         });
+        let level = Level;
         if d > 64 {
-            DEPTH.with(|x| x.set(x.get() - 1));
             return t;
         }
         // (A fold of its own: this one's scratch is in use.)
         let new: Vec<u32> = args.iter().map(|&a| self.fold(a, f)).collect();
-        DEPTH.with(|x| x.set(x.get() - 1));
+        drop(level);
         if new == args {
             return t;
         }

@@ -1,7 +1,7 @@
 //! Constants of the CPU solver: lang items by index, result codes, budgets.
 
 /// Lang items the solver looks up by def: `World::lang[def]` is the index + 1 into `LANG` (0 for none).
-pub const LANG: [&str; 40] = [
+pub const LANG: [&str; 44] = [
     "sized",
     "meta_sized",
     "pointee_sized",
@@ -42,6 +42,10 @@ pub const LANG: [&str; 40] = [
     "call_ref_future",
     "call_once_future",
     "async_fn_once_output",
+    "field",
+    "field_base",
+    "field_type",
+    "field_representing_type",
 ];
 
 /// Indices (+1) into `LANG`.
@@ -79,6 +83,11 @@ pub mod lk {
     pub const CALL_REF_FUTURE: u32 = 38;
     pub const CALL_ONCE_FUTURE: u32 = 39;
     pub const ASYNC_FN_ONCE_OUTPUT: u32 = 40;
+    /// `core::field::Field` and its `Base` and `Type`; `FieldRepresentingType` (docs/TYPES.md rule 520).
+    pub const FIELD: u32 = 41;
+    pub const FIELD_BASE: u32 = 42;
+    pub const FIELD_TYPE: u32 = 43;
+    pub const FRT: u32 = 44;
 }
 
 /// Per-def flags (`World::dflags`).

@@ -448,10 +448,12 @@ impl Chk<'_> {
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
-                // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`: the source decides first (an unsizing, not
-                // a unification).
+                // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`, `&*p` to `*const [T]`: the source decides
+                // first (an unsizing, not a unification: unifying made `&*p` of a `*const [u8; 2]` a `&[u8]`, whose
+                // length the lowering then had no source for).
                 if self.phase == 0
-                    && ((self.kind(sb) == tk::DYN && self.is_unresolved_var(sa)) || self.struct_unsize_waits(sa, sb))
+                    && ((matches!(self.kind(sb), tk::DYN | tk::SLICE) && self.is_unresolved_var(sa))
+                        || self.struct_unsize_waits(sa, sb))
                 {
                     return Fire::Wait;
                 }
@@ -905,6 +907,18 @@ impl Chk<'_> {
                     self.unify(te, fe);
                 } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
                     return Fire::Wait;
+                } else if self.is_unresolved_var(te) && matches!(self.kind(from), tk::REF | tk::REF_MUT) {
+                    // `&boxed as &[_]` with `boxed: Box<[T]>` (or a `Vec<T>`): the coercion dereferences the pointee
+                    // to the slice or array it reaches (`iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`).
+                    let (steps, _) = self.autoderef(bi, fp);
+                    for (st, _) in steps.into_iter().skip(1) {
+                        let st = self.shallow(st);
+                        if matches!(self.kind(st), tk::ARRAY | tk::SLICE) {
+                            let fe = self.ent(st)[1];
+                            self.unify(te, fe);
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -52,8 +52,22 @@ impl Fx<'_, '_, '_> {
     pub fn scrutinee(&mut self, scr: u32, extend: bool) -> R<(Pl, u32, Option<Origin>)> {
         let origin = self.scrutinee_origin(scr);
         let mark = self.temps.len();
+        // A `let` that borrows a constant scrutinee (`let [_, ref x @ .., _] = [N(1), N(2), N(3)];`, `x` returned) is
+        // promoted, as rustc promotes the borrow; in a const or static initializer the value goes in the data image
+        // (rustc interns what the value points at), not in the frame the evaluation leaves (it read back as zeros,
+        // tests/ui `array-slice-vec/subslice-patterns-const-eval.rs`).
+        let promoted = extend && !self.promote && self.promotable(scr)?;
+        if promoted {
+            let t = self.ety(scr)?;
+            if let Some(pl) = self.promoted_const(scr, t)? {
+                return Ok((pl, t, origin));
+            }
+        }
         let st = self.adjusted(scr)?;
         match st {
+            crate::expr::St::Vl(v, t) if extend && (promoted || self.promote) && !self.cx.needs_drop(t) => {
+                Ok((self.promoted_place(v, t)?, t, origin))
+            }
             crate::expr::St::Vl(v, t) => {
                 let tl = self.tl(t)?;
                 let p = self.v_place(v, &tl);

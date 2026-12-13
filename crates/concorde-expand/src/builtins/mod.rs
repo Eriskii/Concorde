@@ -46,6 +46,7 @@ builtins! {
     BI_PATTERN_TYPE = 28 => "pattern_type", BI_ITER = 29 => "iter", BI_VIEW_TYPE = 30 => "view_type",
     BI_CFG_ACCESSIBLE = 31 => "cfg_accessible", BI_CFG_EVAL = 32 => "cfg_eval", BI_DEFINE_OPAQUE = 33 => "define_opaque",
     BI_MATCHES = 34 => "matches", BI_CONCAT_BYTES = 35 => "concat_bytes", BI_QUOTE = 36 => "quote",
+    BI_FIELD_OF = 37 => "field_of",
     // Attribute-like.
     BI_DERIVE = 50 => "derive", BI_DERIVE_CONST = 51 => "derive_const", BI_TEST = 52 => "test", BI_BENCH = 53 => "bench",
     BI_TEST_CASE = 54 => "test_case", BI_GLOBAL_ALLOCATOR = 55 => "global_allocator",
@@ -189,6 +190,7 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
         BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
         BI_VIEW_TYPE => types::view(ex, p, call),
+        BI_FIELD_OF => types::field_of(ex, p, call),
         BI_ITER => iter::expand(ex, p, m, call),
         // `trace_macros!(..)` and `log_syntax!(..)` print nothing here (rustc prints to its own output while
         // compiling); they expand to nothing as an item and to `()` elsewhere (rustc's `DummyResult::any_valid`).

@@ -19,9 +19,13 @@
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
 //! top failure reasons and what was emitted.
 
+mod back;
 mod bodies;
 mod cfgtext;
+mod check;
 mod codegen;
+mod devaids;
+mod generate;
 mod libs;
 mod modwalk;
 mod native;

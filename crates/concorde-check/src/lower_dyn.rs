@@ -27,6 +27,11 @@ impl Chk<'_> {
                 autos.push(tr);
                 continue;
             }
+            // `PointeeSized` is no bound at all (rustc removes it before the solver): `dyn PointeeSized + Send` is
+            // `dyn Send` (tests/ui `dyn-compatibility/pointeesized.rs`: two `TypeId`s).
+            if self.w.lk(tr) == concorde_ty::solve_cpu::consts::lk::POINTEE_SIZED {
+                continue;
+            }
             if principal != u32::MAX {
                 self.unsupported(bi, "dyn with several principal traits");
                 return ty::ERROR;

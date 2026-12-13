@@ -203,13 +203,21 @@ fn parse_template(
     Ok(pieces)
 }
 
-pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
-    let (lo, hi) = call.args;
+/// An argument of a `format_args!`: an expression's tokens, or an implicit capture (`{x}`: an identifier in the context
+/// of the template's literal).
+#[derive(Clone, Debug)]
+enum Arg {
+    Expr(usize, usize),
+    Capture(String, u32),
+}
+
+/// The template and arguments of a `format_args!`-family call (builtin `id`) whose arguments are `lo..hi`: the pieces
+/// and the arguments in rustc's order (positional, named, implicit captures).
+fn parse_call(ex: &Expander, call: &Call, lo: usize, hi: usize, id: u32) -> Result<(Vec<Piece>, Vec<Arg>), String> {
     let parts = split_exprs(&ex.toks, lo, hi);
     let first = *parts.first().ok_or("requires at least a format string argument")?;
     let tpl = lit::arg_string(ex, call, first.0, first.1)?;
-    let tpl_tok = first.0;
-    let tpl_tok = (first.0..first.1).find(|&i| ex.toks.flags[i] & F_INVIS == 0).unwrap_or(tpl_tok);
+    let tpl_tok = (first.0..first.1).find(|&i| ex.toks.flags[i] & F_INVIS == 0).unwrap_or(first.0);
     // Arguments: positional first, then `name = expr`.
     let mut positional: Vec<(usize, usize)> = vec![];
     let mut named: Vec<(String, (usize, usize))> = vec![];
@@ -228,55 +236,156 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
     let names: Vec<(String, usize)> =
         named.iter().enumerate().map(|(k, (n, _))| (n.clone(), positional.len() + k)).collect();
     let mut tpl_text = tpl;
-    let newline = id == BI_FORMAT_ARGS_NL;
-    if newline {
+    if id == BI_FORMAT_ARGS_NL {
         tpl_text.push('\n');
     }
     let mut captures = vec![];
     let pieces = parse_template(&tpl_text, positional.len(), &names, &mut captures)?;
-    let exprs: Vec<(usize, usize)> = positional.iter().chain(named.iter().map(|(_, r)| r)).copied().collect();
-    let (pieces, keep) = inline_literals(ex, pieces, &exprs, captures.len());
-    let call_ctx = ex.toks.ctx[tpl_tok];
+    let ctx = ex.toks.ctx[tpl_tok];
+    let args = positional
+        .iter()
+        .chain(named.iter().map(|(_, r)| r))
+        .map(|&(a, b)| Arg::Expr(a, b))
+        .chain(captures.into_iter().map(|c| Arg::Capture(c, ctx)))
+        .collect();
+    Ok((pieces, args))
+}
+
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
+    let (lo, hi) = call.args;
+    let (pieces, mut args) = parse_call(ex, call, lo, hi, id)?;
+    let pieces = flatten(ex, call, pieces, &mut args)?;
+    let (pieces, keep) = inline_literals(ex, pieces, &args);
     let mut e = Emit::new(ex, p, call, m);
     e.open('[');
     let mut n = 0;
-    for (k, &(a, b)) in exprs.iter().enumerate() {
-        if !keep[k] {
-            continue;
-        }
+    for (arg, _) in args.iter().zip(&keep).filter(|x| *x.1) {
         if n > 0 {
             e.punct(',', false);
         }
-        e.copy(a, b);
-        n += 1;
-    }
-    for (k, c) in captures.iter().enumerate() {
-        if !keep[exprs.len() + k] {
-            continue;
+        match arg {
+            Arg::Expr(a, b) => e.copy(*a, *b),
+            Arg::Capture(c, ctx) => e.user_ident_in(c, *ctx),
         }
-        if n > 0 {
-            e.punct(',', false);
-        }
-        e.user_ident_in(c, call_ctx);
         n += 1;
     }
     e.close(']');
-    e.plan.format = Some(FormatArgs { pieces, n_args: n, newline, is_const: id == BI_CONST_FORMAT_ARGS });
+    e.plan.format =
+        Some(FormatArgs { pieces, n_args: n, newline: id == BI_FORMAT_ARGS_NL, is_const: id == BI_CONST_FORMAT_ARGS });
     Ok(())
+}
+
+/// The argument index of every placeholder of `pieces` and of their widths and precisions taken from arguments.
+fn for_all_indexes(pieces: &mut [Piece], mut f: impl FnMut(&mut u32)) {
+    for piece in pieces {
+        if let Piece::Arg(p) = piece {
+            f(&mut p.arg);
+            for c in [&mut p.width, &mut p.precision] {
+                if let Count::Arg(a) = c {
+                    f(a);
+                }
+            }
+        }
+    }
+}
+
+/// rustc's `flatten_format_args` (ast lowering): a `{}` or `{:?}` placeholder whose argument (through parentheses
+/// and `&`) is itself a `format_args!` call, an argument no other placeholder uses, takes the inner call's pieces in
+/// its place, and the inner arguments take the outer argument's place, in order. So `panic!("x: {}",
+/// format_args!("y"))` (what `todo!("y")` and `unreachable!("y")` expand to) is the literal `"x: y"`: a `&str` panic
+/// payload, not a `String`. The pieces added are looked at again (nested calls flatten too).
+fn flatten(ex: &Expander, call: &Call, mut pieces: Vec<Piece>, args: &mut Vec<Arg>) -> Result<Vec<Piece>, String> {
+    let mut i = 0;
+    // Each round either moves `i` on or replaces a call by its pieces, consuming the call's tokens: bounded by them.
+    let mut fuel = (call.args.1 - call.args.0) + pieces.len() + 1;
+    while i < pieces.len() && fuel > 0 {
+        fuel -= 1;
+        let inner = match &pieces[i] {
+            Piece::Arg(p) if matches!(p.trait_, FmtTrait::Display | FmtTrait::Debug) => {
+                let k = p.arg as usize;
+                let alone = pieces
+                    .iter()
+                    .enumerate()
+                    .all(|(j, q)| j == i || !matches!(q, Piece::Arg(q) if q.arg as usize == k));
+                match args.get(k) {
+                    Some(&Arg::Expr(a, b)) if alone => inner_call(ex, call, a, b).map(|c| (k, c)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((k, (ilo, ihi, iid))) = inner else {
+            i += 1;
+            continue;
+        };
+        let (mut ipieces, iargs) = parse_call(ex, call, ilo, ihi, iid)?;
+        let n = iargs.len() as u32;
+        // The arguments after the call move by the inner ones less the call; the inner pieces' by the call's place.
+        for_all_indexes(&mut pieces, |a| {
+            if *a > k as u32 {
+                *a = *a + n - 1;
+            }
+        });
+        for_all_indexes(&mut ipieces, |a| *a += k as u32);
+        args.splice(k..=k, iargs);
+        pieces.splice(i..=i, ipieces);
+    }
+    Ok(pieces)
+}
+
+/// The arguments `lo..hi` and builtin of a `format_args!`, `format_args_nl!` or `const_format_args!` call that is
+/// the whole expression `a..b` (through parentheses, invisible ones too, and `&`, `&mut`).
+fn inner_call(ex: &Expander, call: &Call, mut a: usize, mut b: usize) -> Option<(usize, usize, u32)> {
+    let t = &ex.toks;
+    loop {
+        if b > a + 1 && t.kind[a] == kind::OPEN_PAREN && group_end(&t.view(), a, b) == b - 1 {
+            (a, b) = (a + 1, b - 1);
+        } else if b > a + 1 && t.kind[a] == kind::PUNCT && t.aux[a] == b'&' as u32 && t.flags[a] & F_JOINT == 0 {
+            a += 1;
+            if a + 1 < b && t.kind[a] == kind::IDENT && t.aux[a] == concorde_lex::sym::KW_MUT && t.flags[a] & F_RAW == 0
+            {
+                a += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    // `[::] seg (:: seg)* ! ( .. )`
+    let mut i = a;
+    let global = i + 1 < b && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32;
+    if global {
+        i += 2;
+    }
+    let mut segs = vec![];
+    while i < b && t.kind[i] == kind::IDENT {
+        segs.push((t.aux[i], i as u32));
+        i += 1;
+        if i + 2 < b && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.kind[i + 1] == kind::PUNCT {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if segs.is_empty()
+        || i + 1 >= b
+        || !(t.kind[i] == kind::PUNCT && t.aux[i] == b'!' as u32)
+        || !kind::is_open(t.kind[i + 1])
+        || group_end(&t.view(), i + 1, b) != b - 1
+    {
+        return None;
+    }
+    let m = ex.resolve_path(call.node, &segs, global)?;
+    let id = ex.macros[m as usize].builtin;
+    matches!(id, BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS).then_some((i + 2, b - 1, id))
 }
 
 /// rustc's `inline_literals` (ast lowering of `format_args!`): a `{}` placeholder with no options whose argument is a
 /// string literal or an integer literal that fits its type (through parentheses and `&`) becomes literal text, and an
 /// argument no placeholder uses any more is dropped; adjacent literal pieces are joined. Visible as
 /// `Arguments::as_str` (`format_args!("x {}", 5)` is `"x 5"`) and so as a `&str` panic payload. Returns the pieces
-/// and which arguments stay (`exprs`, then `n_captures` captures, which are identifiers).
-fn inline_literals(
-    ex: &Expander,
-    pieces: Vec<Piece>,
-    exprs: &[(usize, usize)],
-    n_captures: usize,
-) -> (Vec<Piece>, Vec<bool>) {
-    let n = exprs.len() + n_captures;
+/// and which arguments stay.
+fn inline_literals(ex: &Expander, pieces: Vec<Piece>, args: &[Arg]) -> (Vec<Piece>, Vec<bool>) {
+    let n = args.len();
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     let mut inlined = vec![false; n];
     for piece in pieces {
@@ -289,7 +398,11 @@ fn inline_literals(
                     && p.width == Count::None
                     && p.precision == Count::None =>
             {
-                exprs.get(p.arg as usize).and_then(|&(a, b)| literal_text(ex, a, b)).inspect(|_| {
+                match args.get(p.arg as usize) {
+                    Some(&Arg::Expr(a, b)) => literal_text(ex, a, b),
+                    _ => None,
+                }
+                .inspect(|_| {
                     inlined[p.arg as usize] = true;
                 })
             }

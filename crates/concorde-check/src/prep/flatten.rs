@@ -2,6 +2,7 @@
 
 use crate::ast::{Body, NONE, k, lit};
 use concorde_expand::arena::k as xk;
+use concorde_expand::builtins::BI_FIELD_OF;
 use concorde_expand::driver::Expander;
 
 pub struct Flattener<'a> {
@@ -188,6 +189,28 @@ impl<'a> Flattener<'a> {
             self.yeet(i, parent);
             return;
         }
+        // `field_of!(T, f)`: a `TY_MACRO` over the container type, its field path in `payload` (the field) and
+        // `litval` (the variant, `u64::MAX` for none): a symbol, or a tuple index with `FIELD_INDEX` (`lower_ty`).
+        if kd == xk::TY_MACRO
+            && let Some(&e) = ex.exp_of.get(&(i as u32))
+            && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_FIELD_OF)
+        {
+            use concorde_expand::builtins::types::{Member, field_of_path};
+            let code = |m: Member| match m {
+                Member::Name(s) => s,
+                Member::Index(n) => n | crate::ast::FIELD_INDEX,
+            };
+            let path = field_of_path(ex, i);
+            let sp = self.span(i);
+            let me = self.b.push(kd, 0, path.map_or(NONE, |p| code(p.1)), parent, sp);
+            self.b.old[me as usize] = i as u32;
+            self.b.litval[me as usize] = path.and_then(|p| p.0).map_or(u64::MAX, |v| code(v) as u64);
+            for r in self.exp_roots(i).unwrap_or_default() {
+                self.emit(r, me);
+            }
+            self.b.size[me as usize] = self.b.len() as u32 - me;
+            return;
+        }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {
@@ -216,6 +239,21 @@ impl<'a> Flattener<'a> {
         }
         // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
         if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || kd == k::REUSE {
+            // An attribute macro or custom derive on it that expanded to statements (`concorde-expand`
+            // `driver/attrs.rs`): an attribute's replace the item, a derive's follow it.
+            if let Some(&e) = ex.exp_of.get(&(i as u32))
+                && let root = ex.expansions[e as usize].root
+                && root != NONE
+                && a.kind(root as usize) != k::FILE
+            {
+                if ex.expansions[e as usize].macro_id == NONE {
+                    self.b.n_items += 1;
+                }
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.emit(r, parent);
+                }
+                return;
+            }
             self.b.n_items += 1;
             return;
         }

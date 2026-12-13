@@ -383,6 +383,10 @@ impl Solver<'_> {
                     }
                     return Instance::Shim { method: item, args: args.to_vec(), builtin: "coroutine" };
                 }
+                // `Field::OFFSET` of a field representing type: the trait's default (`field_offset::<Self>()`).
+                if l == lk::FIELD && self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 {
+                    return Instance::Item { def: item, args: args.to_vec() };
+                }
                 // `AsyncFn*` of a closure, fn item or fn pointer: the call itself (its output is the future).
                 let fn_like = matches!(
                     l,

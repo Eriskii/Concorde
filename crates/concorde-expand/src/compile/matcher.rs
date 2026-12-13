@@ -12,6 +12,19 @@ pub(crate) fn compile(cx: &mut Cx, prog: &mut Program, lo: usize, hi: usize) -> 
     Ok(())
 }
 
+/// The matcher of an attribute or derive rule: its argument matcher `args` and its body matcher `body` as two groups,
+/// a parenthesized one and a braced one, which the normalized input `( args ) { item }` gives.
+pub(crate) fn compile_tagged(cx: &mut Cx, prog: &mut Program, args: (usize, usize), body: (usize, usize)) -> R<()> {
+    let mut reps = vec![];
+    for (d, (lo, hi)) in [(0, args), (2, body)] {
+        prog.code.push(ins(M_OPEN, 0, d, 0, 0));
+        seq(cx, prog, lo, hi, &mut reps)?;
+        prog.code.push(ins(M_CLOSE, 0, d, 0, 0));
+    }
+    prog.code.push(ins(M_END, 0, 0, 0, 0));
+    Ok(())
+}
+
 fn pc(prog: &Program) -> u32 {
     prog.code.len() as u32
 }

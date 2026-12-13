@@ -37,6 +37,17 @@ impl Cx<'_> {
         Some(out)
     }
 
+    /// The expansion of item `i` if its output is a list of statements (an attribute macro or custom derive on an
+    /// item in statement position, `concorde-expand` `driver/attrs.rs`): its roots hang off the item, no `FILE`.
+    pub(super) fn stmt_exp(&self, i: u32) -> Option<u32> {
+        let e = self.exp_at[i as usize];
+        if e == NONE {
+            return None;
+        }
+        let root = self.ex.expansions[e as usize].root;
+        (root != NONE && self.ex.arena.kind(root as usize) != k::FILE).then_some(e)
+    }
+
     /// Emits what the expansions queued while emitting a body's items: the items they made, under `parent`.
     fn drain(&mut self, mut queue: Queue, parent: u32) {
         while let Some(Reverse((_, e))) = queue.pop() {
@@ -65,9 +76,39 @@ impl Cx<'_> {
         }
         let kd = a.kind(iu);
         if is_item(kd) {
+            // An attribute macro or custom derive on an item among statements expanded to statements: an
+            // attribute's replace the item, a derive's follow it.
+            let stmts = self.stmt_exp(i);
+            if let Some(e) = stmts
+                && ex.expansions[e as usize].macro_id != NONE
+            {
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.body(r, parent);
+                }
+                return;
+            }
             let mut q = Queue::new();
             self.item(i, parent, &mut q);
             self.drain(q, parent);
+            if stmts.is_some() {
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.body(r, parent);
+                }
+            }
+            return;
+        }
+        // `field_of!(T, f)`: the `TY_MACRO` stays, over the container type `T` (the checker reads the field path from
+        // the call's tokens and makes the field representing type).
+        if kd == k::TY_MACRO
+            && self.is_field_of(self.exp_at[iu])
+            && let Some(roots) = self.exp_roots(i)
+        {
+            let (ri, new) = self.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0, 1]);
+            for r in roots {
+                self.body(r, new);
+            }
+            self.rows[ri][2] = self.n - new;
+            self.rows[ri][7] |= flag::NOT_HEADER;
             return;
         }
         // A macro node, or a statement or expression an attribute macro replaced: the expansion in its place.

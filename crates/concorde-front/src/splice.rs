@@ -343,8 +343,9 @@ impl Cx<'_> {
             }
         }
         self.rows[ri][2] = self.n - new;
-        // Derives: the impls follow the item, as siblings.
-        if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
+        // Derives: the impls follow the item, as siblings (statements made by custom derives on an item among
+        // statements follow it there: `body.rs`).
+        if exp != NONE && ex.expansions[exp as usize].macro_id == NONE && self.stmt_exp(old).is_none() {
             queue.push(Reverse((self.rank[exp as usize], exp)));
         }
     }

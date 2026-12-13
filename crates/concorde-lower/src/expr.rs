@@ -177,6 +177,11 @@ impl Fx<'_, '_, '_> {
         // (`|f| value.fmt(f)` captures `*value`): start from that place.
         let (mut st, skip) = match self.captured_deref_base(n, &adjs)? {
             Some((pl, t, k)) => (St::P(pl, t), k),
+            // A const borrowed by an autoref (`Borrow`, after an array's steps to its slice): promoted.
+            None if self.borrows_place(&adjs) => match self.promoted_borrowed_const(n)? {
+                Some((pl, t)) => (St::P(pl, t), 0),
+                None => (self.raw_state(n)?, 0),
+            },
             None => (self.raw_state(n)?, 0),
         };
         self.site = n;
@@ -187,6 +192,19 @@ impl Fx<'_, '_, '_> {
             st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
         }
         Ok(st)
+    }
+
+    /// Whether adjustments `adjs` take a shared reference to their operand itself: a `Borrow`, before it only an array
+    /// receiver's steps to its slice (`Deref`, then `Unsize`: `[T; N]` to `&[T]` in `TEST_DATA.len()`).
+    pub fn borrows_place(&self, adjs: &[Adj]) -> bool {
+        for a in adjs {
+            match a {
+                Adj::Borrow { mutable: false } => return true,
+                Adj::Deref { overloaded: false } | Adj::Unsize => {}
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// `(place, type, adjustments used)` when the place `n` (a local, or fields and derefs of one) is captured by
@@ -420,12 +438,16 @@ impl Fx<'_, '_, '_> {
     /// of a method call or a call's argument inside them is an ordinary temporary (`let v = (D(1).len(), ..)` dropped
     /// `D(1)` at the end of the scope instead of the statement).
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
-        if !self.extending || self.extending_expr(n)? {
-            return self.expr_kind(n);
-        }
-        self.extending = false;
-        let r = self.expr_kind(n);
-        self.extending = true;
+        let pe = std::mem::replace(&mut self.place_ext, false);
+        let r = if !self.extending || self.extending_expr(n)? {
+            self.expr_kind(n)
+        } else {
+            self.extending = false;
+            let r = self.expr_kind(n);
+            self.extending = true;
+            r
+        };
+        self.place_ext = pe;
         r
     }
 
@@ -441,9 +463,12 @@ impl Fx<'_, '_, '_> {
             | k::E_FIELD_INIT
             | k::E_CAST
             | k::E_BLOCK
-            | k::E_PAREN
             | k::E_IF
             | k::E_MATCH => true,
+            // Parentheses are not there for rustc (HIR has none): `(temp().1)` extends nothing, `(&temp())` does
+            // (a macro's `$e:expr` comes in invisible parentheses: `let _ = $e;` kept `temp()` to the end of the
+            // block, tests/ui `let-else/let-else-drop-order.rs`).
+            k::E_PAREN => self.extending_expr(self.kids(n)[0])?,
             k::E_CALL => {
                 let ct = self.nty(self.kids(n)[0])?;
                 self.cx.tkind(ct) == tk::FN_DEF && {

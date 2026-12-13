@@ -4,7 +4,7 @@
 //! root), then the program's (its libraries and a stub crate per proc-macro crate, whose macros the front fills in
 //! from the host's list); the user crate is the program's. The host's world is every crate up to its root: the front
 //! hands it over once the host's crates are expanded and every body that cannot see a proc macro's output is parsed,
-//! and its back end (`pipeline::back`) builds the host, which is started; the front then expands the program's proc
+//! and its back end (`back.rs`) builds the host, which is started; the front then expands the program's proc
 //! macros on it and returns the whole world, whose back end builds the program. A library both use is one crate of the
 //! host's part.
 //!
@@ -12,7 +12,8 @@
 //! of their own (a host of the host), and `--test` builds. `CONCORDE_PM_SHARE=0` turns it off.
 
 use super::*;
-use crate::pipeline::{Crates, HostTyped, Side, back, front_options, side_job};
+use crate::back::back;
+use crate::pipeline::{Crates, Side, front_options, side_job};
 use crate::score::Score;
 use concorde_check::exec::Verdict;
 use concorde_check::remap::{DefMap, Remap};
@@ -20,6 +21,7 @@ use concorde_check::typed::TypedBody;
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Whether proc-macro programs share their world with their host (`CONCORDE_PM_SHARE` is not `0`).
 pub fn enabled() -> bool {
@@ -437,4 +439,81 @@ pub(crate) fn take_typed(
             extra.len()
         ),
     })
+}
+
+/// What the macro host's back end of a shared world leaves for the program's (`pm/share.rs`): its final interner of the
+/// check and its typed bodies, which the program's check takes instead of checking the std graph again
+/// (`concorde_check::remap`), and what maps the defs its check made up (opaque types, closures) to the program's.
+pub(crate) struct HostTyped {
+    pub tcx: Tcx,
+    pub typed: Arc<FxMap<u32, Arc<TypedBody>>>,
+    pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
+    pub verdicts: FxMap<u32, Verdict>,
+    /// The resolver's defs (the same in the program's world), and all its solver world's defs (closures follow).
+    pub n_real: u32,
+    pub n_defs: u32,
+    /// Per opaque type its preparation made (`n_real..n_defs`): its parent and node.
+    pub synth: Vec<(u32, u32)>,
+}
+
+/// Typed bodies by def, and signature consts by (fn, header node), as the session holds them.
+type ByDef = FxMap<u32, Arc<TypedBody>>;
+type SigConsts = Vec<((u32, u32), Arc<TypedBody>)>;
+
+impl HostTyped {
+    /// What the program's check will take of this build's (the macro host's) check: the interner (before lowering
+    /// takes it), the session's typed bodies, the verdicts, the defs (`n_real` from the resolver) and opaque types.
+    pub(crate) fn of(
+        tcx: &Tcx,
+        sw: &concorde_ty::solve_cpu::World,
+        sess: &concorde_check::session::Session<'_>,
+        verdicts: FxMap<u32, Verdict>,
+        n_real: u32,
+    ) -> HostTyped {
+        let n_defs = sw.defs.len() as u32;
+        let synth = (n_real..n_defs).map(|d| (sw.defs[d as usize].parent, sw.defs[d as usize].node)).collect();
+        HostTyped {
+            tcx: tcx.clone(),
+            typed: sess.typed.clone(),
+            sig_consts: sess.sig_consts.clone(),
+            verdicts,
+            n_real,
+            n_defs,
+            synth,
+        }
+    }
+}
+
+/// `take_typed`, its results put where the program's session reads them (`by_def`, `closures`) and counted on the
+/// scoreboard; returns the signature consts.
+pub(crate) fn take_into(
+    h: HostTyped,
+    tcx: &mut Tcx,
+    sw: &concorde_ty::solve_cpu::World,
+    n_real: u32,
+    defs: &[u32],
+    (by_def, closures): (&mut ByDef, &mut FxMap<u32, (u32, u32)>),
+    sc: &mut Score,
+) -> Result<SigConsts, String> {
+    let t = Instant::now();
+    let _span = trace::span("the macro host's typed bodies");
+    let st = take_typed(h, tcx, sw, n_real, defs)?;
+    let n = st.typed.len();
+    by_def.reserve(n);
+    for (d, tb) in st.typed {
+        for c in &tb.closures {
+            closures.insert(c.def, (d, c.node));
+        }
+        by_def.insert(d, tb);
+    }
+    st.verdicts.iter().for_each(|v| sc.verdict(v));
+    // The bodies the host typed are this build's too (its front parsed them).
+    sc.checked += n;
+    sc.with_body += n;
+    sc.parsed += n;
+    sc.prepared += n;
+    sc.stage("the macro host's typed bodies, into this world's interner [cpu]", ms(t));
+    let k = st.sig_consts.len();
+    sc.notes.push(format!("from the macro host: {n} typed bodies, {k} signature consts ({})", st.note));
+    Ok(st.sig_consts)
 }

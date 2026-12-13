@@ -7,6 +7,10 @@ pub const MK_RULES: u32 = 0;
 pub const MK_MACRO2: u32 = 1;
 pub const MK_BUILTIN: u32 = 2;
 pub const MF_OPAQUE: u32 = 1 << 8;
+/// The attribute rules of a `macro_rules!` (`attr(..) {..} => ..`), a macro of their own (`compile::compile_macro`).
+pub const MF_ATTR: u32 = 1 << 9;
+/// The derive rules of a `macro_rules!` (`derive() {..} => ..`).
+pub const MF_DERIVE: u32 = 1 << 10;
 
 #[derive(Default, Clone)]
 pub struct Program {

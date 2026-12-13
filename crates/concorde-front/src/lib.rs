@@ -16,6 +16,7 @@ mod chain;
 pub mod compat;
 mod deferred;
 pub mod early;
+mod errors;
 pub mod inputs;
 pub mod macros;
 pub mod replay;
@@ -23,8 +24,10 @@ pub mod run;
 mod side;
 pub mod splice;
 pub mod upload;
+pub mod world;
 
-pub use run::{Front, HostBack, Options, ShareOpts, Timings, World, WorldRest, run, run_shared, run_with};
+pub use run::{Front, HostBack, Options, ShareOpts, Timings, run, run_shared, run_with};
+pub use world::{World, WorldRest};
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are
 /// compiled and the pipelines created on boot threads while the loader reads files (without it the first use of each

@@ -1507,6 +1507,21 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    (`generator_capture_no_lend`); a `move` closure's block takes the captures by value, so a closure owning a
    non-`Copy` capture is `FnOnce`, as rustc's has only `FnOnce` when its coroutine would borrow from it.
 
+### Field representing types (agent "expand3", 2026-12-13)
+
+520. **`field_of!(T, f)` is `FieldRepresentingType<T, VARIANT, FIELD>`** (field_projections; `concorde-expand`
+   `builtins/types.rs` `field_of`, `concorde-check` `lower_ty.rs` `field_of_ty`): core's `macro field_of` is a
+   builtin whose output is the container type `T`, under a `TY_MACRO` node that the splice and the flattener keep
+   (its field path, `f`, `V.f` or a tuple index, read from the call's tokens into the flat node's `payload` and
+   `litval`); the checker finds the variant (enums) and the field by name or index among the container's and makes
+   the lang item `field_representing_type` with `u32` const arguments. Only in bodies (no header lowers it).
+521. **The builtin `Field` impl** (`concorde-ty` `solve_cpu/builtin.rs` `frt_field`): `FieldRepresentingType<T, V,
+   F>: Field` when `T` is a struct, union or tuple with field `F` (not an enum: rustc gives an enum variant's field
+   none), `Base` is `T`, `Type` the field's type with `T`'s arguments; `OFFSET` resolves to the trait's default
+   (`resolve.rs`), `intrinsics::field_offset::<Self>()`, which lowering evaluates from `T`'s layout
+   (`concorde-lower` `intrinsics.rs`). Not done: the packed and unsized-field exclusions (`not-field-if-packed.rs`,
+   `not-field-if-unsized.rs`: compile-fail tests), the type's `Debug` (core's reads `type_info`).
+
 ### Checker-side rules of the const-evaluation groups (agent "lower3", 2026-12-12)
 
 160. **A closure bound by a `let` without a type takes its kind from its body** (`capture.rs`,
@@ -1727,6 +1742,20 @@ Further items of check7's (rule numbers 320-339 being used up):
     default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
     [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
     const variables.
+
+540. **`&x as &[_]` through a dereference** (`fire_basic.rs`, `fire_cast`): when the target's slice element is still
+    unknown and the operand is a reference whose pointee is not an array, the element is the one of the first slice
+    or array the pointee's autoderef chain reaches (`&boxed as &[_]` with `boxed: Box<[i32]>`, a `Vec<T>`): rustc's
+    cast check coerces first (tests/ui `iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`). The lowerer makes
+    the dereferences (`LOWER.md`, "lower6").
+541. **`PointeeSized` in a trait object is no bound** (`lower_dyn.rs`): rustc removes it before the solver, so `dyn
+    PointeeSized + Send` is `dyn Send` (one `TypeId`, tests/ui `dyn-compatibility/pointeesized.rs`). Types in
+    signatures (concorde-ty's lowering) keep it.
+542. **A reference coerced to a raw slice pointer waits for its source** (`fire_basic.rs`, `fire_coerce`, reference to
+    raw pointer): as for `*const dyn Tr`, a source pointee still unknown in the first phase (`&*p`, `&arr()`) waits
+    instead of being unified with the target's (`[u8]`); unified, `&*p` of a `*const [u8; 2]` was a `&[u8]` coerced by
+    `MutToConst` alone, and lowering read a length that was never there (a silent miscompile; tests/ui
+    `cast/cast-rfc0401.rs`, m4 `f70`).
 
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,

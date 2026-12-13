@@ -1,4 +1,4 @@
-//! Type-position builtins: `pattern_type!(T is PAT)`, `view_type!(T.{ fields })`.
+//! Type-position builtins: `pattern_type!(T is PAT)`, `view_type!(T.{ fields })`, `field_of!(T, field)`.
 //!
 //! A pattern type has no syntax of its own in the arena: the expansion is the base type `T` (the tokens before the
 //! depth-0 `is`, copied with their contexts), parsed as a type under the `TY_MACRO` node. The pattern stays in the
@@ -46,4 +46,67 @@ pub fn base_end(ex: &Expander, lo: usize, hi: usize) -> Option<usize> {
         i = if kind::is_open(t.kind[i]) { group_end(&t.view(), i, hi) + 1 } else { i + 1 };
     }
     None
+}
+
+/// `field_of!(T, field)` / `field_of!(Enum, Variant.field)` (field_projections; core's `macro field_of`, whose body is
+/// builtin syntax): the container type `T`, parsed under the `TY_MACRO` node, which stays (`concorde-front`'s splice,
+/// `concorde-check`'s flattener); the field path stays in the call's tokens (`field_of_path`), and the checker makes
+/// the type `FieldRepresentingType<T, VARIANT, FIELD>` (docs/TYPES.md rule 520).
+pub fn field_of(ex: &Expander, p: &mut BuiltinPlan, call: &Call) -> Result<(), String> {
+    let (lo, hi) = call.args;
+    let end = container_end(ex, lo, hi).ok_or("field_of!: expected `TYPE, FIELD`")?;
+    super::emit::copy_plain(p, lo, end);
+    Ok(())
+}
+
+/// The end of the container type of `field_of!`'s arguments `lo..hi` (its depth-0 `,`).
+fn container_end(ex: &Expander, lo: usize, hi: usize) -> Option<usize> {
+    let r = crate::frag::Rec { v: ex.toks.view(), end: hi };
+    let e = crate::frag::ty::skip_ty(&r, lo);
+    (e != NONE
+        && (e as usize) < hi
+        && ex.toks.kind[e as usize] == kind::PUNCT
+        && ex.toks.aux[e as usize] == b',' as u32)
+        .then_some(e as usize)
+}
+
+/// One step of a `field_of!` path: a name (its symbol) or a tuple index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    Name(u32),
+    Index(u32),
+}
+
+/// The field path of the `field_of!` call `node` (a `TY_MACRO`): `(variant, field)` for `Variant.field`, `(None,
+/// field)` for `field`. `None` when it is neither (more than one field, rustc's "only a single field is supported").
+pub fn field_of_path(ex: &Expander, node: usize) -> Option<(Option<Member>, Member)> {
+    let a = &ex.arena;
+    let d = a.children(node).filter(|&c| a.kind(c) == crate::arena::k::DELIM).last()?;
+    let (lo, hi) = (a.tok_lo[d] as usize + 1, a.tok_hi[d] as usize - 1);
+    let t = &ex.toks;
+    // Through invisible parentheses (a `$f:expr` / `$t:ty` passed in), and an optional trailing comma.
+    let mut i = container_end(ex, lo, hi)? + 1;
+    let mut end = hi;
+    if end > i && t.kind[end - 1] == kind::PUNCT && t.aux[end - 1] == b',' as u32 {
+        end -= 1;
+    }
+    let mut parts = vec![];
+    while i < end {
+        match t.kind[i] {
+            kind::IDENT => parts.push(Member::Name(t.aux[i])),
+            kind::LIT_INT => {
+                let s = ex.src.text(t.lo[i], t.hi[i]);
+                parts.push(Member::Index(std::str::from_utf8(s).ok()?.parse().ok()?));
+            }
+            kind::PUNCT if t.aux[i] == b'.' as u32 => {}
+            kind::OPEN_PAREN | kind::CLOSE_PAREN if t.flags[i] & F_INVIS != 0 => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    match parts[..] {
+        [f] => Some((None, f)),
+        [v, f] => Some((Some(v), f)),
+        _ => None,
+    }
 }

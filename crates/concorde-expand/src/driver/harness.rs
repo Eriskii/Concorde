@@ -144,6 +144,8 @@ impl Expander {
             exported: false,
             builtin: 0,
             opaque: false,
+            attr: NONE,
+            derive: NONE,
         });
         let call_tok = self.arena.tok_lo[call_node as usize];
         self.hyg.begin(id, TRANSP_SEMI, &[0], call_tok, 0).1

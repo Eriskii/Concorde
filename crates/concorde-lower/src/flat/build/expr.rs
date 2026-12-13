@@ -50,6 +50,14 @@ impl Fb<'_, '_, '_> {
 
     fn adjusted_at(&mut self, n: u32) -> B<Sv> {
         let tb = self.tb;
+        // (A const borrowed by an adjustment is promoted, `Fx::promoted_borrowed_const`: not covered.)
+        if !self.promote
+            && self.nk(n) == k::E_PATH
+            && tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { mutable: false })))
+            && self.const_path(n)
+        {
+            return Err(bail!());
+        }
         let mut st = self.raw_state(n)?;
         self.site = n;
         if let Some(adjs) = tb.adj.get(&n) {
@@ -98,6 +106,21 @@ impl Fb<'_, '_, '_> {
             }
             _ => Err(bail!()),
         }
+    }
+
+    /// Whether the path `n` names a const.
+    fn const_path(&self, n: u32) -> bool {
+        let def = match self.tb.callee.get(&n) {
+            Some(&(d, _)) => d,
+            None => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) != res::DEF {
+                    return false;
+                }
+                res::payload(r)
+            }
+        };
+        matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST)
     }
 
     /// The type of `n` after its adjustments (`Fx::ety`).
@@ -585,6 +608,11 @@ impl Fb<'_, '_, '_> {
                     self.cx.w.kind(def),
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
+            }
+            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
+            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
+            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
+                false
             }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
             k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),

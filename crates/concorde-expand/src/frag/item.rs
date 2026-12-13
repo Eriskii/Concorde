@@ -55,6 +55,14 @@ pub fn can_begin_item(r: &Rec, i: usize) -> bool {
 }
 
 pub fn skip_vis(r: &Rec, i: usize) -> u32 {
+    // An empty `vis` fragment another macro passed on (`VF_EMPTY_GROUP`).
+    if r.k(i) == kind::OPEN_PAREN
+        && r.v.flags[i] & F_INVIS != 0
+        && r.k(i + 1) == kind::CLOSE_PAREN
+        && r.v.flags[i + 1] & F_INVIS != 0
+    {
+        return i as u32 + 2;
+    }
     if !r.kw(i, KW_PUB) {
         return i as u32;
     }
@@ -269,6 +277,10 @@ pub fn skip_item(r: &Rec, start: usize) -> u32 {
 }
 
 pub fn skip_stmt(r: &Rec, start: usize) -> u32 {
+    // The empty statement.
+    if r.p(start, b';') {
+        return start as u32 + 1;
+    }
     let i = skip_attrs(r, start);
     let after_vis = skip_vis(r, i) as usize;
     if r.kw(after_vis, KW_LET) {
@@ -289,4 +301,21 @@ pub fn skip_stmt(r: &Rec, start: usize) -> u32 {
         return skip_item(r, start);
     }
     super::expr::skip_expr(r, i)
+}
+
+/// A `guard` fragment: `if` and the condition of a match guard (`let` chains included), which ends where an
+/// expression does, at a depth-0 `=>`, `,` or `;` or the end. `NONE` without a condition.
+pub fn skip_guard(r: &Rec, i: usize) -> u32 {
+    let mut j = i + 1;
+    while j < r.end && !r.p(j, b',') && !r.p(j, b';') && !r.p2(j, b'=', b'>') && !kind::is_close(r.k(j)) {
+        j = if r.open(j) {
+            match r.after_group(j) {
+                NONE => return NONE,
+                g => g as usize,
+            }
+        } else {
+            j + 1
+        };
+    }
+    if j == i + 1 { NONE } else { j as u32 }
 }

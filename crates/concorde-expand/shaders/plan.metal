@@ -4,6 +4,7 @@
 #define PF_CONT (1u << 24)
 #define PLAN_FUEL (1u << 24)
 #define VF_PATH_PREFIX 1u
+#define VF_EMPTY_GROUP 2u
 
 struct PlanP {
     uint n_jobs;
@@ -144,6 +145,7 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
         return 0u;
     }
     if (fk == FK_LITERAL && n == 2 && kind[lo] == K_PUNCT) return 1u;
+    if (fk == FK_VIS && n == 0 && (flags_ & VF_EMPTY_GROUP) != 0) return 1u;
     return 0u;
 }
 

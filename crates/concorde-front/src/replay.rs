@@ -69,6 +69,7 @@ pub fn run(root: &Path) -> Result<Replay, String> {
     let mut ld = Loader::new(0)?.load(lo)?;
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    adapt::link_empty_roots(&mut ld, &map, &ex);
     let mut syn = Syn::shared()?;
     ex.start();
     let mut out = Replay { early: early_batch(&ex)?, ..Default::default() };

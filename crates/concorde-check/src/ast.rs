@@ -6,6 +6,10 @@ pub use concorde_syntax::ast::{flags_of, kind_of};
 
 pub const NONE: u32 = u32::MAX;
 
+/// A `field_of!` `TY_MACRO` node's member (`payload`, and the low half of `litval`) given as a tuple index, not a
+/// name symbol (`prep::flatten`, `lower_ty`).
+pub const FIELD_INDEX: u32 = 1 << 31;
+
 /// Literal classes (`Body::lit`).
 pub mod lit {
     pub const INT: u8 = 1;

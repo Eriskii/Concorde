@@ -57,7 +57,8 @@ impl Fx<'_, '_, '_> {
             "round_ties_even" => Some("rint"),
             "fsqrt" => Some("sqrt"),
             "fma" | "relaxed_fma" => Some("fma"),
-            // `maximumNumber`/`minimumNumber` (a NaN lane yields the other; the sign of zeros unspecified): libm's.
+            // `maximumNumber`/`minimumNumber` (a NaN lane yields the other; the sign of zeros unspecified): `lane_fmax`,
+            // libm's for `f16` lanes (through `f32`).
             "fmax" | "maximum_number_nsz" => Some("fmax"),
             "fmin" | "minimum_number_nsz" => Some("fmin"),
             "fsin" => Some("sin"),
@@ -126,6 +127,11 @@ impl Fx<'_, '_, '_> {
                     self.st(out.at(i as u32 * crate::place::tsize(ity)), ity, d);
                     continue;
                 }
+                "fmax" | "fmin" | "maximum_number_nsz" | "minimum_number_nsz" if !self.is_f16(et) => {
+                    let fty = self.tl(et)?.sc.ok_or("float lane")?;
+                    let (a, b) = (self.sc(lanes[0].0, fty)?, self.sc(lanes[1].0, fty)?);
+                    V::Sc(self.lane_fmax(matches!(op, "fmax" | "maximum_number_nsz"), fty, a, b), fty)
+                }
                 _ if libm.is_some() && self.is_f16(et) => {
                     // Exact through `f32` for the roundings and `sqrt` (`half.rs`); `fma` through `f64`.
                     let wide = if libm == Some("fma") { TY_F64 } else { TY_F32 };
@@ -180,9 +186,27 @@ impl Fx<'_, '_, '_> {
 }
 
 impl Fx<'_, '_, '_> {
-    /// `fmax(a, b)` / `fmin(a, b)` of two float lanes (libm: a NaN operand yields the other).
+    /// `maximumNumber(a, b)` / `minimumNumber(a, b)` of two float lanes (IEEE 754-2019, rustc's
+    /// `simd_maximum_number_nsz`, `simd_fmax`): a NaN operand, quiet or signaling, yields the other; of two equal zeros
+    /// either. (libm's `fmax` / `fmin` gave a NaN for a signaling one.)
     pub fn lane_fmax(&mut self, max: bool, fty: u8, a: Slot, b: Slot) -> Slot {
-        self.lane_libm(if max { "fmax" } else { "fmin" }, fty, &[a, b])
+        let d = self.tmp(fty);
+        self.b.copy(fty, d, a);
+        let (take_b, done) = (self.b.new_block(), self.b.new_block());
+        let nan_a = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_NE, fty, nan_a, a, a);
+        self.b.jmp_nz(nan_a, take_b);
+        let nan_b = self.tmp(TY_I8);
+        self.b.bin(OP_FCMP_NE, fty, nan_b, b, b);
+        self.b.jmp_nz(nan_b, done);
+        let better = self.tmp(TY_I8);
+        self.b.bin(if max { OP_FCMP_GT } else { OP_FCMP_LT }, fty, better, b, a);
+        self.b.jmp_nz(better, take_b);
+        self.goto(done);
+        self.b.place(take_b);
+        self.b.copy(fty, d, b);
+        self.enter(done);
+        d
     }
 }
 

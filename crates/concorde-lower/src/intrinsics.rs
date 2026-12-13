@@ -149,6 +149,27 @@ impl Fx<'_, '_, '_> {
                 let nd = self.cx.needs_drop(targs[0]);
                 Ok(V::Sc(self.konst(TY_I8, nd as u64), TY_I8))
             }
+            // `Field::OFFSET`'s default (field_projections): the offset in `T` of the field the field representing
+            // type `FieldRepresentingType<T, VARIANT, FIELD>` stands for (docs/TYPES.md rule 520).
+            "field_offset" => {
+                let tcx = self.cx.tcx();
+                let e = tcx.ent(targs[0]);
+                let a = if e[0] == tk::ADT { tcx.list(e[2]).to_vec() } else { vec![] };
+                let value = |c: u32| {
+                    let l = tcx.list(c & !concorde_ty::consts::CONST_TAG);
+                    (c & concorde_ty::consts::CONST_TAG != 0 && l.len() > 2).then(|| l[2] as usize)
+                };
+                let (base, vi, fi) = match a[..] {
+                    [base, v, f] => (base, value(v), value(f)),
+                    _ => (0, None, None),
+                };
+                let (Some(vi), Some(fi)) = (vi, fi) else {
+                    return Err("field_offset of a type that is not a field representing type".into());
+                };
+                let tl = self.tl(base)?;
+                let off = self.field_off(&tl, vi, fi)?;
+                Ok(V::Sc(self.konst(TY_I64, off as u64), TY_I64))
+            }
             // rustc: the variants of an ADT (a struct or union has one), 0 for any other type.
             "variant_count" => {
                 let n = match self.cx.kind_of(targs[0]) {
@@ -162,9 +183,11 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
-            // Valid programs only instantiate these with types they accept (rustc panics otherwise).
-            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                Ok(V::Zst)
+            "assume" | "cold_path" => Ok(V::Zst),
+            // rustc's validity checks of `assume_init`, `mem::zeroed` and `mem::uninitialized` (`init_check.rs`).
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let t = *targs.first().ok_or("an init check without its type")?;
+                self.init_check(name, t)
             }
             "disjoint_bitor" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
@@ -196,8 +219,10 @@ impl Fx<'_, '_, '_> {
                 let (v, t) = vals[0];
                 self.scalar_cast(v, t, ret)
             }
-            // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
-            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {
+            // The algebraic and fast float operations may be reassociated (the fast ones assume finite operands) by an
+            // optimizer; unoptimized, they are the plain ones.
+            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic"
+            | "fadd_fast" | "fsub_fast" | "fmul_fast" | "fdiv_fast" | "frem_fast" => {
                 let op = match &name[..4] {
                     "fadd" => concorde_check::ast::k::B_ADD,
                     "fsub" => concorde_check::ast::k::B_SUB,

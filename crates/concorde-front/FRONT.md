@@ -6,7 +6,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 
 | module | seam | what the receiving stage needed |
 | --- | --- | --- |
-| `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
+| `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out; a user crate whose root file has no tokens gets a `FILE` node over none, `empty_user_root`), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
 | `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), a crate root's own expansion (the `--test` harness, concorde-expand's EXPAND.md) after the root's items, expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
 | `splice/deleg` | expand -> resolve, ty | fn delegation: each delegated fn an `FN` (named by its rename or last segment, children kept), a list's `REUSE` kept with an `FN` per `REUSE_ITEM`, a glob's with an `FN` per fn of its trait (found by name); `concorde-check` `prep/deleg.rs` gives them signatures and bodies |
 | `splice/types` | expand -> resolve, ty | an expanded type macro of a header replaced by its output; a pattern type (`pattern_type!(T is P)`, no syntax of its own) keeps its `TY_MACRO` node with the base type as first child, except in impl headers (left unexpanded) |
@@ -14,6 +14,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |
+| `world`, `errors` | front -> caller | `world_of` (the splice through collect, for every crate or the host's crates of a shared world), `World`, `WorldRest`; the front's parse and missing-file errors |
 | `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of the front (the driver flattens every body there, `concorde_check::prep::preflat`) |
 | `bodies` | expand -> splice | with `Options::bodies`: every body leaf (`FN_BODY`, `CONST_INIT` of a fn, const or static, also one the header parser or a macro filled in place) parsed and expanded, round by round for the bodies of items declared inside bodies; also a header's array length, discriminant or const argument that declares a macro (`macro_rules!` among its tokens), so the bodies see it (the others wait for the checker's signature consts) |
 
@@ -33,8 +34,9 @@ collect 15.2 -> 8.9 ms (interleaved medians under load).
 a round stages its leaves' tokens on the pool, and one GPU batch parse (`syntax_glue::GpuSyn`, buffers made resident
 while the tokens are written) parses a round of at least 64k tokens; smaller rounds and `CONCORDE_BODY_PARSE=cpu` use
 the CPU twin, with the same result), the splice emits each
-body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots, items inside bodies emitted as in
-headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
+body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots (a `field_of!` `TY_MACRO` stays,
+over its container type), attribute macros and custom derives on items among statements expanded to statements put in
+the item's place or after it, items inside bodies emitted as in headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
 `resolve_headers` gives the items inside bodies DefIds; then `Resolved::resolve_bodies` resolves every path of every
 body on the GPU (one thread per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and
 `merge_body_paths` writes the records of type paths into `pres`/`pflags` before collect, so the headers of items inside

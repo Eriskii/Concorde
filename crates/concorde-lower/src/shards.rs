@@ -33,7 +33,7 @@ use concorde_check::session::{Provider, Session};
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{Caps, FuncId, ModuleBuf, Op};
 use concorde_cpu::trace;
-use concorde_layout::{AdtTable, HeaderCx, LayoutCx};
+use concorde_layout::{AdtTable, HeaderCx};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
@@ -158,14 +158,6 @@ fn start_cx<'a>(
     };
     let hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
     Cx {
-        f,
-        w,
-        sess,
-        prov,
-        lc: LayoutCx::new(hcx),
-        tls: FxMap::default(),
-        nd: FxMap::default(),
-        nad: FxMap::default(),
         fids: ph.fids.clone(),
         queue: ph.queue.to_vec(),
         strs: ph.strs.clone(),
@@ -174,42 +166,15 @@ fn start_cx<'a>(
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
         libs: ph.libs.clone(),
-        small_reserve: 0,
-        coro: Default::default(),
-        mangle: Default::default(),
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
         user_ovf: ph.user_ovf,
-        ovf: true,
-        inh_ctx: false,
-        exported: None,
         panic_handler: ph.panic_handler,
-        tc: FxMap::default(),
-        impl_trait: FxMap::default(),
-        eii: None,
         locs: ph.locs.clone(),
-        line_starts: FxMap::default(),
-        const_vals: HashMap::new(),
-        const_active: vec![],
-        evald: FxMap::default(),
-        shapes_seen: Default::default(),
-        bodies: 0,
-        check_ms: 0.0,
-        global_alloc: None,
-        zeroed_def: None,
-        colour_retry: false,
-        far_peak: 0,
-        nounwind: FxMap::default(),
         owners,
-        ext_funcs: vec![],
-        deferred: None,
-        refs: None,
-        ceval: Default::default(),
-        items: vec![],
-        cur_fn: u32::MAX,
-        static_refs: vec![],
         static_vals: ph.static_vals.clone(),
         prior,
+        ..Cx::new(f, w, sess, prov, hcx)
     }
 }
 
@@ -459,7 +424,7 @@ pub(crate) fn run<'a>(
                     let mut r = Ok(());
                     for (i, sealed) in flat_rx.iter().take(n) {
                         if let (Ok(()), Some(x)) = (&r, sealed) {
-                            r = em.run(vec![(i, x)]);
+                            r = em.run(i, x);
                         }
                     }
                     r.and_then(|()| em.finish()).map(|()| em.done())

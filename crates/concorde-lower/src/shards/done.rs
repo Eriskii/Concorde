@@ -29,6 +29,17 @@ pub(super) struct Out {
     flat_check: Option<crate::flat::CheckStats>,
 }
 
+/// What the merge reads of a finished shard (`Out`) beside its module.
+struct Finished {
+    st: Stats,
+    names: Names,
+    refs: Refs,
+    inits: Vec<(u32, u32)>,
+    vals: Vec<u32>,
+    ms: f64,
+    counts: [usize; 3],
+}
+
 /// The large owned parts of a finished shard's context, freed on a thread of their own: its const evaluator's scratch
 /// (8 MiB interpreter stacks, scratch modules) after the merge, its interner copy once its functions are named
 /// (`Namer`). The rest of the context is left to the process's end. Freeing these before the exit takes them out of the
@@ -201,7 +212,15 @@ pub(super) fn merged(
         apps.push(o.app);
         graves.push(o.grave);
         named.push((o.tcx, o.mangle, o.keys));
-        rest.push((o.st, o.names, o.refs, o.inits, o.ms, o.counts, o.vals));
+        rest.push(Finished {
+            st: o.st,
+            names: o.names,
+            refs: o.refs,
+            inits: o.inits,
+            ms: o.ms,
+            counts: o.counts,
+            vals: o.vals,
+        });
     }
     // The claims in order on one thread, the rodata strings merged on this one.
     claim_order.pull(&pool);
@@ -231,18 +250,18 @@ pub(super) fn merged(
             }
         }
         for (s, (r, sh)) in rest_ref.iter().zip(shifts).enumerate() {
-            for sp in &r.0.spans {
+            for sp in &r.st.spans {
                 lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
             }
         }
         let prior_logs = prior.map_or(&[][..], |p| &p.logs[..]);
         let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> =
             shifts.iter().chain(prior_logs.iter().map(|x| &x.1)).map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
-        let refs = rest_ref.iter().map(|r| &r.2).chain(prior_logs.iter().map(|x| &x.0));
+        let refs = rest_ref.iter().map(|r| &r.refs).chain(prior_logs.iter().map(|x| &x.0));
         let logs: Vec<ShardLog> = refs.zip(&funcs).map(|(refs, f)| ShardLog { refs, func: f.as_ref() }).collect();
         let mut init_of: FxMap<u32, u32> = FxMap::default();
         for (r, sh) in rest_ref.iter().zip(shifts) {
-            for &(def, f) in &r.3 {
+            for &(def, f) in &r.inits {
                 init_of.entry(def).or_insert(sh.func(f));
             }
         }
@@ -270,8 +289,8 @@ pub(super) fn merged(
     // what the value points at is what the initializer refers to.
     let mut val_of: FxMap<u32, bool> = FxMap::default();
     for r in &rest {
-        for &(def, _) in &r.3 {
-            let v = r.6.binary_search(&def).is_ok();
+        for &(def, _) in &r.inits {
+            let v = r.vals.binary_search(&def).is_ok();
             val_of.entry(def).and_modify(|x| *x &= v).or_insert(v);
         }
     }
@@ -298,15 +317,15 @@ pub(super) fn merged(
     all_statics.extend(prior.iter().flat_map(|p| &p.statics).filter(|x| x.1 & crate::item::TLV == 0).map(|x| *x.0));
     st.all_statics = all_statics.len();
     let t_reach = t0.elapsed().as_secs_f64() * 1e3;
-    let mut names = Vec::with_capacity(rest.iter().map(|r| r.1.len()).sum());
-    st.shard_ms = rest.iter().map(|r| r.4).collect();
+    let mut names = Vec::with_capacity(rest.iter().map(|r| r.names.len()).sum());
+    st.shard_ms = rest.iter().map(|r| r.ms).collect();
     st.claims = [0; 3];
     for r in &rest {
         for k in 0..3 {
-            st.claims[k] += r.5[k];
+            st.claims[k] += r.counts[k];
         }
     }
-    let flat_fns = rest.iter().map(|r| r.0.spans.iter().filter(|sp| sp.flat).count()).sum();
+    let flat_fns = rest.iter().map(|r| r.st.spans.iter().filter(|sp| sp.flat).count()).sum();
     st.flat = (flat_fns, flat_done.as_ref().map_or(0, |d| d.0.ops.len()), flat_mode.name());
     if let Some((_, batches, gpu_ms, ms, mism)) = &flat_done {
         if crate::worklist::trace_on() {
@@ -321,7 +340,7 @@ pub(super) fn merged(
     }
     let mut stubs = vec![];
     let (mut logs, mut spans) = (vec![], vec![]);
-    for ((mut s, n, refs, ..), sh) in rest.into_iter().zip(&shifts) {
+    for (Finished { st: mut s, names: n, refs, .. }, sh) in rest.into_iter().zip(&shifts) {
         for c in 0..s.ok.len() {
             st.ok[c] += s.ok[c];
             st.stubbed[c] += s.stubbed[c];

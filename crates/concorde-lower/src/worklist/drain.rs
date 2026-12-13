@@ -42,7 +42,7 @@ pub(crate) struct Drain {
     pub statics_done: usize,
     pub phase_a: bool,
     pub stencils: StencilCheck,
-    /// The flat path of a shard of the rounds (`flat`), when `CONCORDE_FLAT` asks for it.
+    /// The flat path of the shard (`flat`), when `CONCORDE_FLAT` asks for it.
     pub flat: Option<Box<crate::flat::Shard>>,
 }
 

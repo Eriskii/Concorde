@@ -1,4 +1,4 @@
-//! Flat lowering, the road to lowering on the GPU (`docs/LOWER.md`, "GPU lowering").
+//! Flat lowering, the road to lowering on the GPU (`docs/LOWER.md`, "Flat lowering").
 //!
 //! The lowerer walks a typed body and emits ops as it goes, allocating slots and blocks on the way. The flat path splits
 //! that in two:
@@ -263,7 +263,7 @@ impl Shard {
         }
     }
 
-    /// Flat mode, at the end of a round: the programs walked in it, for the emitter (`emit.rs`).
+    /// Flat mode, once the shard's work is done: the programs it walked, for the emitter (`emit.rs`).
     pub fn seal(&mut self) -> Option<emit::Sealed> {
         if self.fids.is_empty() {
             return None;

@@ -1002,7 +1002,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The panic runtime's entry points. A program that unwinds calls the definitions in `panic_unwind` and std
-    /// (`internal_symbol`). Otherwise phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after the
+    /// (`internal_symbol`). Otherwise (`LOWER.md`, "Unwinding") nothing unwinds, so starting a panic (after the
     /// hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
     /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
     fn panic_runtime(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {

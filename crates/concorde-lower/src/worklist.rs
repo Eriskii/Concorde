@@ -1,12 +1,11 @@
-//! The worklist driver (mono collection). Phase A lowers what the user's `main` (and `#[panic_handler]`) reach,
-//! transitively, including the initializers of the statics they use; those statics are the ones initialized before
-//! `main`. Phase B adds every other root (every non-generic fn, const and static of the program's crates, from the
-//! driver) and keeps going until no new instance appears, so the generic instances all those bodies need are lowered
-//! too.
+//! `lower_all`: every root (every non-generic fn, const and static of the program's crates, from the driver) and every
+//! instance they need, each function once, on the shards (`shards.rs`) or on this thread (`lower_serial`), then the
+//! entry wrapper (the static initializers that run before `main`) and the symbols (docs/LOWER.md, "Everything, once,
+//! without rounds").
 //!
 //! A function that fails to lower (an error or a panic of the lowerer) becomes a trap stub: its partial ops are rolled
 //! back and replaced by `Prologue; Trap`, so it aborts if it is ever called. Every stub is recorded with its reason and
-//! whether phase A reached it. A failure in the user crate is an error unless `Opts::keep_going` is set.
+//! whether `main` reaches it. A failure in the user crate is an error unless `Opts::keep_going` is set.
 
 use crate::R;
 use crate::cx::Cx;
@@ -15,11 +14,10 @@ use crate::inst::{Env, Key, kind};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
-use concorde_layout::{HeaderCx, LayoutCx};
+use concorde_layout::HeaderCx;
 use concorde_resolve::consts::dk;
 use concorde_ty::dump::DefPaths;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 use std::time::Instant;
 
 mod drain;
@@ -215,58 +213,14 @@ pub fn lower_all<'a>(
     };
     let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
     let mut cx = Cx {
-        f: env.facts,
-        w: env.sworld,
-        sess,
-        prov,
-        lc: LayoutCx::new(hcx),
-        tls: FxMap::default(),
-        nd: FxMap::default(),
-        nad: FxMap::default(),
-        fids: FxMap::default(),
-        queue: vec![],
-        strs: HashMap::new(),
-        vtables: FxMap::default(),
-        statics: FxMap::default(),
-        static_list: vec![],
         user_krate: env.user_krate,
         libs: env.libs,
-        small_reserve: 0,
-        coro: Default::default(),
-        mangle: Default::default(),
         user_file: env.user_file,
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
-        ovf: true,
-        inh_ctx: false,
-        exported: None,
-        panic_handler: None,
-        tc: FxMap::default(),
-        impl_trait: FxMap::default(),
-        eii: None,
-        locs: HashMap::new(),
-        line_starts: FxMap::default(),
-        const_vals: HashMap::new(),
-        const_active: vec![],
-        evald: FxMap::default(),
-        shapes_seen: Default::default(),
-        bodies: 0,
-        check_ms: 0.0,
-        global_alloc: None,
-        zeroed_def: None,
-        colour_retry: false,
-        far_peak: 0,
-        nounwind: FxMap::default(),
-        owners: None,
-        ext_funcs: vec![],
-        deferred: None,
-        refs: None,
         ceval: scratch.unwrap_or_default(),
-        items: vec![],
-        cur_fn: u32::MAX,
-        static_refs: vec![],
         static_vals: Some(FxMap::default()),
-        prior: None,
+        ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
     let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
     cx.reveal_field_opaques()?;
@@ -345,49 +299,8 @@ pub fn lower_all<'a>(
             (lw.names, inits, Some(lw.namer), lw.kept)
         }
         _ => {
-            let mut dr = Drain {
-                slow: Default::default(),
-                qi: 0,
-                statics_done: 0,
-                phase_a: true,
-                stencils: StencilCheck::new(),
-                flat: None,
-            };
-            dr.run(&mut cx, &mut m, opts, &mut st)?;
-            let t_a = t0.elapsed().as_secs_f64() * 1e3;
-            st.reach_funcs = cx.queue.len();
-            st.reach_statics = cx.static_list.len();
-            dr.phase_a = false;
-            for &d in &opts.roots {
-                let f = cx.func_id(&mut m, Key::item(d, vec![]));
-                st.root_fids.push(f.0);
-            }
-            dr.run(&mut cx, &mut m, opts, &mut st)?;
-            st.all_statics = cx.static_list.len();
-            st.reachable = (0..m.n_funcs).map(|f| f < st.reach_funcs).collect();
-            let total = t0.elapsed().as_secs_f64() * 1e3;
-            st.stages = vec![
-                ("  of which: layout tables (ADT table)", hcx_ms),
-                ("  of which: phase A (what main reaches)", t_a),
-                ("  of which: phase B (everything else)", total - t_a),
-            ];
-            let mut inits = vec![];
-            let reached: Vec<u32> = cx.static_list[..st.reach_statics].iter().map(|s| s.0).collect();
-            let mut deps: FxMap<u32, Vec<u32>> = FxMap::default();
-            for &(f, d) in &cx.static_refs {
-                deps.entry(f).or_default().push(d);
-            }
-            let fids: Vec<u32> = reached.iter().map(|&d| cx.func_id(&mut m, Key::item(d, vec![])).0).collect();
-            let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
-            let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
-            for def in order {
-                if cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&def)) {
-                    st.data_statics += 1;
-                    continue;
-                }
-                let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
-                inits.push((FuncId(fid_of[&def]), off, t));
-            }
+            let inits = lower_serial(&mut cx, &mut m, opts, &mut st, t0)?;
+            st.stages.insert(0, ("  of which: layout tables (ADT table)", hcx_ms));
             (vec![], inits, None, None)
         }
     };
@@ -455,6 +368,59 @@ pub fn lower_all<'a>(
     // of ms (39 ms measured for a std hello world) for nothing.
     std::mem::forget(cx);
     Ok((m, st))
+}
+
+/// Lowering on this thread (one shard): phase A lowers what `main` reaches, transitively (the statics it uses are those
+/// initialized before `main`), phase B every other root and what it needs. Returns the static initializers to run before
+/// `main` (function, data offset, type), in dependency order.
+fn lower_serial(
+    cx: &mut Cx<'_>,
+    m: &mut ModuleBuf,
+    opts: &Opts,
+    st: &mut Stats,
+    t0: Instant,
+) -> R<Vec<(FuncId, u32, u32)>> {
+    let mut dr = Drain {
+        slow: Default::default(),
+        qi: 0,
+        statics_done: 0,
+        phase_a: true,
+        stencils: StencilCheck::new(),
+        flat: None,
+    };
+    dr.run(cx, m, opts, st)?;
+    let t_a = t0.elapsed().as_secs_f64() * 1e3;
+    st.reach_funcs = cx.queue.len();
+    st.reach_statics = cx.static_list.len();
+    dr.phase_a = false;
+    for &d in &opts.roots {
+        let f = cx.func_id(m, Key::item(d, vec![]));
+        st.root_fids.push(f.0);
+    }
+    dr.run(cx, m, opts, st)?;
+    st.all_statics = cx.static_list.len();
+    st.reachable = (0..m.n_funcs).map(|f| f < st.reach_funcs).collect();
+    let total = t0.elapsed().as_secs_f64() * 1e3;
+    st.stages =
+        vec![("  of which: phase A (what main reaches)", t_a), ("  of which: phase B (everything else)", total - t_a)];
+    let mut inits = vec![];
+    let reached: Vec<u32> = cx.static_list[..st.reach_statics].iter().map(|s| s.0).collect();
+    let mut deps: FxMap<u32, Vec<u32>> = FxMap::default();
+    for &(f, d) in &cx.static_refs {
+        deps.entry(f).or_default().push(d);
+    }
+    let fids: Vec<u32> = reached.iter().map(|&d| cx.func_id(m, Key::item(d, vec![])).0).collect();
+    let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
+    let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
+    for def in order {
+        if cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&def)) {
+            st.data_statics += 1;
+            continue;
+        }
+        let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
+        inits.push((FuncId(fid_of[&def]), off, t));
+    }
+    Ok(inits)
 }
 
 impl Stats {

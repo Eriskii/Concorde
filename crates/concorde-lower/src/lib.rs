@@ -1,14 +1,14 @@
-//! Lowering: typed bodies straight to codegen IR per instance (`docs/LOWER.md`), CPU-only, milestone M1.
+//! Lowering: typed bodies straight to codegen IR per instance, every function of the program once (`docs/LOWER.md`,
+//! which has a map of the modules).
 //!
-//! * `worklist`: the driver (roots, mono collection, trap stubs for what fails to lower); `shards` runs phase B on
-//!   several threads and `merge` joins their modules.
-//! * `cx`: global state (layouts, instance table, worklist, rodata).
-//! * `ty`: type queries over the solver's interner (substitution, normalization, layout classes, drop needs).
-//! * `fx`: per-function state (frame, places, loads and stores, scopes and drop flags).
-//! * `expr*`, `pat`, `call`, `closure`, `drop`, `dynobj`: the lowering of the typed tree.
-//! * `llvm`, `arch_table`: core_arch's LLVM intrinsics as the machine code rustc emits for them.
-//! * `caller`, `panic`: `#[track_caller]` locations and the panics of checks (real `core::panicking`, into the
-//!   program's `#[panic_handler]`).
+//! * `worklist`: `lower_all` (roots, the start, trap stubs for what fails to lower); `shards` lowers on many threads
+//!   and `merge` joins their modules.
+//! * `cx`: per-shard state (instance table, caches, data logs); `ty`: type queries over the solver's interner.
+//! * `fx`: per-function state (frame, places, scopes and drop entries); `nodes`: the decisions read off the body,
+//!   shared with the flat walk.
+//! * `expr*`, `pat`, `stmt`, `call`, `closure`, `drop`, `dynobj`, `coro`: the lowering of the typed tree.
+//! * `ceval`, `interp`: consts and statics evaluated at compile time.
+//! * `flat`: the flat lowering path (`CONCORDE_FLAT`, off by default).
 
 pub mod abi;
 pub mod adt;

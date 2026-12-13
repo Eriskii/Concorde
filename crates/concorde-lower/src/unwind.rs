@@ -1,4 +1,4 @@
-//! Unwinding (`LOWER.md`, "Panics", phase 2): landing pads for calls, `catch_unwind`, and the panic runtime.
+//! Unwinding (`LOWER.md`, "Unwinding"): landing pads for calls, `catch_unwind`, and the panic runtime.
 //!
 //! Only a module with a personality unwinds (`ModuleBuf::set_personality`: std's `rust_eh_personality`, so programs
 //! that link std); without one nothing here emits anything. A call that may unwind while drop entries are live

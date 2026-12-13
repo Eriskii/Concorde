@@ -178,19 +178,20 @@ kernels and `ix_spec`), which the host writes into each command buffer's region 
 
 **Pools.** The dispatches come in groups (`fuel::GROUPS`, cut where no scratch buffer is alive): the preparation, the W
 nodes and kids, each instance round, the binder signatures, the generics stage, four lowering rounds, the predicate
-sources, the predicates, the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on the std graph (measured
-with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's nodes; a wide run's shares
-are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
+sources, the predicates, the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on
+the std graph (measured with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's
+nodes; a wide run's shares are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
 
 **Command buffers** (`pipeline.rs`, `submit.rs`): `Submit::fit` starts a new one when the next group would take the
-current one over the target. On std hello two: the preparation, the W nodes and the instance rounds (49.7 ms worst
-case, 10.8M of a pool of 43.8M taken), then the binder signatures, the generics, the lowering rounds, the predicates
-and the impl index (44.4 ms, 4.2M of 22.7M); `CONCORDE_TY_BUFFERS=1` prints them, and why a run is repeated. A
-further batch of rounds (if the first 16 did not converge) packs the same way. Each buffer is committed while the ones before it may still run (they share tracked buffers, so the GPU runs them
-in order); the host waits for all of them after each batch, to decide whether the rounds have converged. Retries with
-doubled tables (`lower`) change only thread counts, which the bounds do not depend on. A run whose threads run out of
-fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools (the 6,000-term chain of
-`concorde-front/tests/deep_nesting.rs`: 12 command buffers); only a wide run that runs out fails.
+current one over the target. On std hello two: the preparation, the W nodes and the instance rounds (49.7 ms worst case,
+10.8M of a pool of 43.8M taken), then the binder signatures, the generics, the lowering rounds, the predicates and the
+impl index (44.4 ms, 4.2M of 22.7M); `CONCORDE_TY_BUFFERS=1` prints them, and why a run is repeated. A further batch of
+rounds (if the first 16 did not converge) packs the same way. Each buffer is committed while the ones before it may
+still run (they share tracked buffers, so the GPU runs them in order); the host waits for all of them after each batch,
+to decide whether the rounds have converged. Retries with doubled tables (`lower`) change only thread counts, which the
+bounds do not depend on. A run whose threads run out of fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools
+(the 6,000-term chain of `concorde-front/tests/deep_nesting.rs`: 12 command buffers); only a wide run that runs out
+fails.
 
 **The fuel buffer** (`Interner::fuel`) has a region of `fuel::REGION` words per command buffer (`fuel::REGIONS` = 64,
 command buffer `k` of a run uses region `k % 64`), bound at buffer 30 of every looping kernel at the region's offset
@@ -239,14 +240,13 @@ something macro-made: `{error}`), `wrong`; oracle-only records are classified `m
 ## Not done yet
 
 `impl Trait` in argument and return position is an `ERROR(IMPL_TRAIT)` leaf, the output of an `async fn` an
-`ERROR(ASYNC)` (later stages handle both from the syntax); a trait object whose kids do not fit its row is
-`ERROR(DYN)`. Const evaluation: array lengths and const arguments that are not literals or parameters; the dump prints
-enum discriminants that are not literals as `{unsupported:const-expr}` (`const_expr.rs` evaluates them for the later
-stages). `where` clauses on lifetimes, `T: 'a` (regions are erased); `{host-effect}` clauses; associated bounds `Name:
-Bound` inside a bound; instances of alias bodies with nested parameter uses other than bare parameters (they map to an
-unsupported error); in a qualified path `<T as Tr>::X` the defaults of missing trait arguments are not instantiated (a
-default that mentions a parameter other than as plain `Self` keeps the trait's own parameter). Specialization parents
-ignore predicates.
+`ERROR(ASYNC)`; a trait object whose kids do not fit its row is `ERROR(DYN)`. Const evaluation: array lengths and const
+arguments that are not literals or parameters; the dump prints enum discriminants that are not literals as
+`{unsupported:const-expr}` (`const_expr.rs` evaluates them for the later stages). `where` clauses on lifetimes, `T: 'a`
+(regions are erased); `{host-effect}` clauses; associated bounds `Name: Bound` inside a bound; instances of alias bodies
+with nested parameter uses other than bare parameters (they map to an unsupported error); in a qualified path `<T as
+Tr>::X` the defaults of missing trait arguments are not instantiated (a default that mentions a parameter other than as
+plain `Self` keeps the trait's own parameter). Specialization parents ignore predicates.
 
 ## Requests to the other crates
 
@@ -272,10 +272,11 @@ No GPU work, no recursion: root goals run on an explicit stack of goal ids with 
   `PROJ`, `NORM`, `SPEC` (impl `a` specializes impl `b`: header covers, `b`'s predicates follow from `a`'s). Keys are
   4 words `(op | def, list or type, env, extra)`; inference variables are canonicalized by first occurrence
   (`Tcx::canonicalize`), so equal questions share one cache entry. The cache is global per `Solver`.
-* **Answers**: `Status` (`Ok`, `Ambig`, `No`, `Err` with a `Why`, `Rigid`), the candidate (`Impl` record, `Env` clause, `Builtin`,
-  `Object`, `Auto` assumed), `args` (the impl's full argument list), `term` (normalized type) and `binds` (a list over
-  the goal's canonical variables: the types the selection bound, `UNSET` otherwise). `Solver::bindings` maps them back
-  to the caller's variables. This is the interface T4 uses: `select`, `eval`, `project`, `normalize`, `env_of_def`.
+* **Answers**: `Status` (`Ok`, `Ambig`, `No`, `Err` with a `Why`, `Rigid`), the candidate (`Impl` record, `Env` clause,
+  `Builtin`, `Object`, `Auto` assumed), `args` (the impl's full argument list), `term` (normalized type) and `binds` (a
+  list over the goal's canonical variables: the types the selection bound, `UNSET` otherwise). `Solver::bindings` maps
+  them back to the caller's variables. This is the interface T4 uses: `select`, `eval`, `project`, `normalize`,
+  `env_of_def`.
 * **Candidates**: impls (simplified-type lookup, header unification), blanket impls, param-env clauses (elaborated
   supertraits), builtin impls (`Sized` family, `Copy`/`Clone` of fn items, fn pointers, tuples and closures, `Fn*`,
   `Tuple`, `Pointee`, `DiscriminantKind`, `Destruct`, `Unsize`, coroutines and the futures of `async` fns and

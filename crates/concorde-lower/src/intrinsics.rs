@@ -610,6 +610,17 @@ impl Fx<'_, '_, '_> {
                 None => return Ok(None),
             },
         };
+        // `f64::max` / `f64::min`: LLVM's `maxnum` / `minnum` in rustc's builds, AArch64's `fmaxnm` / `fminnm`
+        // (`lane_fmax`); the fallback body returned the second of two equal operands, `-0.0` for `0.0f64.max(-0.0)`.
+        if let Some(max) = match base.trim_end_matches('_') {
+            "maximum_number_nsz" | "maxnum" => Some(true),
+            "minimum_number_nsz" | "minnum" => Some(false),
+            _ => None,
+        } {
+            let a = self.sc(vals[0].0, fty)?;
+            let b = self.sc(vals[1].0, fty)?;
+            return Ok(Some(V::Sc(self.lane_fmax(max, fty, a, b), fty)));
+        }
         let c = match base.trim_end_matches('_') {
             "sqrt" => "sqrt",
             "fma" => "fma",

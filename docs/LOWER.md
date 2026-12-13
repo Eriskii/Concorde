@@ -1418,6 +1418,20 @@ Found and fixed:
   `temp_moved`). A pattern binding in a temporary box's contents (`match *gbox(Some(d)) { Some(x) if .. => .., _ =>
   .. }`, `let [p, ..] = *gbox(arr)`) moves under the box's own flag with `BOX_STEP` paths (`box_temp_origin`), so an
   arm that did not run moved nothing. M7 `d36_box_temp_moves`.
+- **`&mut { Box::new(x) }` against `&mut Box<dyn Tr>`**, a checker bug: TYPES.md rule 780. M4
+  `f91_borrow_operand_expected`.
+- **`f64::max` / `f64::min` of two zeros** (`intrinsics.rs`, `float_libcall`; `simd_lanes.rs`, `lane_fmax`): core's
+  `maximum_number_nsz_f64` / `minimum_number_nsz_f64` have fallback bodies that return the second of two equal
+  operands, and Concorde compiled those: `0.0f64.max(-0.0)` was `-0.0`. rustc's builds make them LLVM's `maxnum` /
+  `minnum`, AArch64's `fmaxnm` / `fminnm`: of two zeros `max` is `+0.0` and `min` is `-0.0` in either order. They are
+  lowered as `lane_fmax` now (NaN rules as before), which meets the bits of two equal operands (`and` for the maximum,
+  `or` for the minimum); the SIMD lanes (`simd_fmax`, `simd_maximum_number_nsz`, reductions) the same. M4
+  `f91_float_min_max_zeros`.
+- **A struct update's base in a closure that captured a prefix of it** (`aggr.rs`; `place_expr.rs`,
+  `capture_prefix`): `S0 { b, ..v.c.1 }` in a closure that assigns all of `v` (captured whole) looked for a capture of
+  each of the base's fields and failed to build ("a struct update's base field that is not captured"). The fields
+  are taken through the capture of the longest prefix, as `capture_exact` does for other places. M4
+  `f91_struct_update_capture_prefix`.
 
 ## Intrinsics, shims and runtime pieces
 

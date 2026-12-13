@@ -23,9 +23,7 @@ pub struct Session<'w> {
     pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
     /// Defs whose body could not be prepared (no body, macro-made, extern).
     pub missing: FxMap<u32, ()>,
-    pub waves: usize,
     pub ms: f64,
-    pub prep_ms: f64,
     /// Every body was checked up front (`fill`): `ensure` prepares nothing.
     pub closed: bool,
     /// Bodies of another world, rewritten into this one on first use (`body`; `remap::LazyBodies`).
@@ -80,9 +78,7 @@ impl<'w> Session<'w> {
             closures: Arc::default(),
             sig_consts: Arc::default(),
             missing: FxMap::default(),
-            waves: 0,
             ms: 0.0,
-            prep_ms: 0.0,
             closed: false,
             lazy: None,
         }
@@ -115,7 +111,6 @@ impl<'w> Session<'w> {
         for (k, tb) in keys.into_iter().zip(out) {
             map.insert(k, Arc::new(tb));
         }
-        self.waves += 1;
     }
 
     /// Takes the results of `check_sig_consts_on` (the signature consts checked elsewhere, into the interner this
@@ -128,7 +123,6 @@ impl<'w> Session<'w> {
         for (k, tb) in done {
             map.insert(k, tb);
         }
-        self.waves += 1;
     }
 
     /// Takes the results of a batch check (type ids already in the lowering interner) and closes the session.
@@ -203,7 +197,6 @@ impl<'w> Session<'w> {
             }
             map.insert(tb.def, Arc::new(tb));
         }
-        self.waves += 1;
         self.ms += t0.elapsed().as_secs_f64() * 1e3;
     }
 }

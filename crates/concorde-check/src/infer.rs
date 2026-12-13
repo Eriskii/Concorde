@@ -73,8 +73,6 @@ pub struct Infer {
     /// rule 500).
     pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
-    /// Set when a unification failed during the current drain (the pair is in `last_fail`).
-    pub last_fail: Option<(u32, u32)>,
     pub step_budget: u64,
     /// Variable ownership for the round census (`gpu::census`, `ECHK_CENSUS=1`); `None` otherwise.
     pub census: Option<Box<crate::gpu::census::InferCensus>>,
@@ -104,7 +102,6 @@ impl Infer {
             fails: vec![],
             gaps: vec![],
             st: InferStats::default(),
-            last_fail: None,
             step_budget: 50_000_000,
             census: None,
         }
@@ -408,7 +405,6 @@ impl Infer {
     /// where `!` is expected, `fire_coerce` reports itself.
     pub(crate) fn fail(&mut self, tcx: &Tcx, o: u32, p: u32, t: u32) {
         self.st.mismatches += 1;
-        self.last_fail = Some((p, t));
         let never = |s: &mut Self, x: u32| x & CONST_TAG == 0 && tcx.kind(s.shallow(tcx, x)) == tk::NEVER;
         // A side the header lowering left unsupported (`{unsupported:impl-trait}` of a type alias, a default with const
         // parameters) is the lowering's gap, not the program's: off by default (`CONCORDE_STRICT_ALL=1`, rule 254).

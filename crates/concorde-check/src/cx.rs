@@ -29,10 +29,9 @@ pub struct Lang {
     pub fn_once_output: u32,
     /// `AsyncFn`, `AsyncFnMut`, `AsyncFnOnce`.
     pub async_fns: [u32; 3],
-    /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`, `AsyncFnOnce::Output`.
+    /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`.
     pub call_ref_future: u32,
     pub call_once_future: u32,
-    pub async_fn_once_output: u32,
     pub iter_item: u32,
     pub deref_target: u32,
     pub receiver_target: u32,
@@ -105,7 +104,6 @@ impl Lang {
             ],
             call_ref_future: item("core::ops::async_function::AsyncFnMut", "CallRefFuture"),
             call_once_future: item("core::ops::async_function::AsyncFnOnce", "CallOnceFuture"),
-            async_fn_once_output: item("core::ops::async_function::AsyncFnOnce", "Output"),
             iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
             deref_target: item("core::ops::deref::Deref", "Target"),
             receiver_target: item("core::ops::deref::Receiver", "Target"),

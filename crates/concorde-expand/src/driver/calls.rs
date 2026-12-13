@@ -306,8 +306,9 @@ impl Expander {
             which.push(i);
             next += self.prog.macro_classes(c.m).len() as u32;
         }
-        // The builtins in the same pool job, blocks of them claimed as workers go.
-        const BLOCK: usize = 64;
+        // The builtins in the same pool job, blocks of them claimed as workers go (small blocks: a `format_args!`
+        // takes microseconds to plan, and blocks of 64 kept an item round's few hundred builtins on four threads).
+        const BLOCK: usize = 8;
         let slots: Vec<std::sync::Mutex<Vec<CallPlan>>> =
             (0..built.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
         let claim = AtomicUsize::new(0);
@@ -351,7 +352,8 @@ impl Expander {
             next += builtin_ctxs(self.macros[m as usize].builtin);
         }
         self.syms.prepare(&self.src);
-        const BLOCK: usize = 64;
+        // Blocks of 64 kept round 0's builtins on four threads (0.5 ms each).
+        const BLOCK: usize = 8;
         let slots: Vec<std::sync::Mutex<Vec<Option<CallPlan>>>> =
             (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
         let claim = AtomicUsize::new(0);

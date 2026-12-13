@@ -22,6 +22,8 @@ pub struct Cx<'a> {
     pub lc: LayoutCx<HeaderCx<'a>>,
     pub tls: FxMap<u32, Rc<TL>>,
     pub nd: FxMap<u32, bool>,
+    /// `needs_async_drop` by type.
+    pub nad: FxMap<u32, bool>,
     pub fids: FxMap<Key, FuncId>,
     pub queue: Vec<Key>,
     pub strs: HashMap<Vec<u8>, u32>,

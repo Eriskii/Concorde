@@ -431,6 +431,7 @@ pub fn lower_all<'a>(
         lc: LayoutCx::new(hcx),
         tls: FxMap::default(),
         nd: FxMap::default(),
+        nad: FxMap::default(),
         fids: FxMap::default(),
         queue: vec![],
         strs: HashMap::new(),

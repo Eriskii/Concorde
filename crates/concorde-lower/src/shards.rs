@@ -151,6 +151,7 @@ fn start_cx<'a>(
         lc: LayoutCx::new(hcx),
         tls: FxMap::default(),
         nd: FxMap::default(),
+        nad: FxMap::default(),
         fids: ph.fids.clone(),
         queue: ph.queue.to_vec(),
         strs: ph.strs.clone(),

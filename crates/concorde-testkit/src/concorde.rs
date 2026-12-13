@@ -10,8 +10,9 @@
 //! releases it, then runs the program and compares while the next worker builds. Reference results come from the
 //! oracle cache (computed in the worker when missing, beside the builds).
 //!
-//! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros, C
-//! libraries other than libSystem and compiletest's `rust_test_helpers` (built with clang as a dylib the driver links:
+//! A case's library aux crates (`aux-build`, `aux-crate`) are built as compiletest builds them (`aux.rs`: a library
+//! manifest each, compiled from source in the case's own build). What Concorde cannot attempt is skipped and counted
+//! by reason, never dropped: proc macros and aux binaries, C libraries other than libSystem and compiletest's `rust_test_helpers` (built with clang as a dylib the driver links:
 //! `test_helpers_dir`), the libtest harness (`--test`), and flags that change behavior in ways the driver
 //! has no option for. Optimized builds go to the driver's `-O` / `-C opt-level`, `-C debug-assertions` and
 //! `-C overflow-checks`. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,

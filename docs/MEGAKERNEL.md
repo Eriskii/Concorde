@@ -182,6 +182,74 @@ The CPU's and the GPU's results sharing cache lines (`Layout::Interleaved`) lost
 runtime still keeps them in separate 256-byte regions by default (`Layout::Split`), since the GPU's write-back
 granularity is not documented.
 
+## The stage interpreter (`crates/concorde-mk/src/stage.rs`, agent gpuvm, 2026-12-13: the core)
+
+Step 2 below, built as a library; no stage uses it yet (the type stage's port was left out for the hand-back).
+
+- **A program** is a list of ops. `Op::Run { kernel, set, items, cap }`: registered kernel `kernel` over items
+  `0..n` with buffer set `set` (indices into the run's buffer table, bound at 0..), where `items` is
+  `Items::Host(n)` or `Items::Word(w)`, word `w` of the program's counts buffer as an earlier kernel left it on the
+  GPU, clamped to `cap`. `Op::Loop { body, word, max }`: the next `body` run ops again while counts word `word` is
+  non-zero, at most `max` times in all: the convergence test on the GPU. Loops do not nest (`Program::check`).
+- **Kernels are ordinary Metal kernels**, registered as `Kernel { name, count_at, tg, steps, cpu }`: the pipeline's
+  name, the buffer index of its `constant uint&` item count, threads per group, the most steps one thread takes (its
+  fuel, charged in the branchy class), and its CPU twin `(item, count, &[&[AtomicU32]])`. A kernel written for
+  `Len::device` (count bound from a buffer, `if (i >= n) return;`) runs unchanged.
+- **A lease** is one command buffer of slots, laid out by the host from the program counter (`Program::layout`):
+  straight ops once, a loop's body `Lease::unroll` times behind its loop op, then the loop op again to leave it.
+  Slot s is a one-thread gate (`vm_gate`, `shaders/stage.metal`) and, for a run op, its kernel dispatched indirectly
+  from `args[4s..]`, its count bound at `args[4s + 3]`. The gate runs the op only if the program counter is at it, so
+  the slots past a converged loop cost an empty dispatch. The program counter, the loop's iterations and the counters
+  (`RAN`, `CAPPED`, `MAXED`) live in a state buffer that persists across leases; when the slots (the lease's fuel) end
+  before the program does, the host lays out the next lease from the program counter, inside a loop body if that is
+  where it stopped. Every lease's worst case is the sum of its slots' (a gate one poll step, a run op its kernel's
+  `steps` at its `cap`, branchy class), checked against 50 ms before the commit, whatever the counts the GPU computes.
+- **Order**: ops run one after another (a serial compute encoder; a dispatch sees every earlier one's writes), so
+  there are no dependency counters between ops yet.
+- **The CPU twin** (`Program::run_cpu`) runs the same ops through the gate's Rust twin (`Program::gate`) on CPU
+  threads, each run op's items in chunks, joined between ops. `tests/stage.rs`: the twin against the expected result
+  (one thread and several), the layout (resuming inside a loop, slots as fuel, a lease that cannot fit refused), the
+  checker, and the GPU against the twin on every buffer word and the state, in one lease and across many (leases of 4
+  and of 1 iteration), with clamped counts and a loop left at its `max`. The GPU tests ran at
+  `CONCORDE_GPU_MAX_MS=100` (the very first run, at the default limit, by a test filter that matched them; each
+  lease was within about 1 ms by construction); no tripwire.
+
+Not built yet, in the order they are needed:
+1. **Blocks**: a run op that is a fixed sequence of dispatches behind one gate (a scan, an interning round), so a
+   round is a few slots, not one per dispatch; and kernels whose other parameters are `setBytes` constants (put them
+   in a buffer of the set).
+2. **A lease prologue**: dispatches the host encodes at the start of every lease (concorde-ty's `ty_fuel_init` of its
+   per-command-buffer fuel region, a pool armed per lease).
+3. **The CPU's share**: an op's items cut at m, the GPU taking `0..m` while CPU threads run the twin on `m..n`; they
+   meet at the lease's end (neither sees the other's writes before), so only ops whose items are independent across
+   the cut, up to the next lease boundary.
+4. The cost per slot (gate plus indirect dispatch, about 1-1.5 us expected from probe 6) is not measured yet.
+
+**How the next users map onto it** (none of these is ported; their owners' files were not touched):
+- **The type stage's lowering rounds** (concorde-ty `pipeline.rs`, `rounds.rs`): one program instead of up to four
+  host-checked batches. Ops: the preparation, instances, binders and generics as run ops over `Items::Word` of the W,
+  parameter and owner counts (`cw`, `cp`, `co`, today's `Len::device`); then `Loop { word: unset, max: 64 }` (16 x
+  `MAX_BATCHES`, today's limit; the tables should stay the same, since a round past convergence changes nothing, but
+  that is unverified) over a block per round: zero the unset word, `ty_step_a`, the list interning round,
+  `ty_step_b`, the type interning round, `ty_finish`, `ty_unset_count` (written into the counts buffer instead of
+  `status[1]`); then the predicates, the impl index, and the final unset count. Needs blocks (the
+  interning rounds have their own scans and `IParams` constants) and the lease prologue (fuel regions per command
+  buffer). The rounds after convergence then cost an empty slot each instead of a full round, and an input that needs
+  more than 16 rounds no longer waits for the host or repeats the predicates and the index.
+- **The borrow checker's GPU pipeline** (agent borrowck: fact building and every pass on the GPU): one program per
+  wave of bodies. Fact building as run ops over a GPU count of MIR statements and of facts (each a measure, scan and
+  emit block); each fixpoint pass (liveness, the loan dataflow, the subset closure) as a `Loop` whose word is the
+  number of facts that changed in the last iteration (a kernel zeroes it, the pass adds to it), `max` from the pass's
+  bound on legal input; the error extraction last. The CPU steps between today's two batches become ops or move to
+  the end.
+- **The GPU type checker's rounds** (agent gpucheck, `GPU-FIRST.md` "Rounds without the CPU"): generation as run ops;
+  then `Loop { word: live items, max: 29-ish }` over the round's block: unify, decide (per item kind, over
+  `Items::Word` of each kind's compacted count), apply by prefix sums, the goals; the per-body phase advance is a
+  kernel in the body. The lockstep path's 266 command buffers on std hello become as many leases as the slots need.
+- **GPU lowering** (agent lower, the flat lowering): batches of functions as run ops over `Items::Word` of each
+  batch's function count, the batch cut so a run op's `cap` x `steps` fits a lease; functions that ran out of fuel
+  counted into a word the host reads after the program, and lowered by the CPU twin then.
+
 ## Safety design (what every probe kernel follows, and what a stage interpreter must)
 
 - **Fuel on every loop**, spin-waits included, set by the host. A polling step is charged 1 us (`budget::POLL_STEP_NS`,
@@ -207,7 +275,7 @@ granularity is not documented.
    queue while held, held by the driver around the phases that wait on the GPU (the front). Measure std hello's front
    and the whole build A/B, and the determinism gate. Check that it does not hold the GPU lock or the clocks of other
    processes in a way the user notices (one thread spinning; power).
-2. **A stage interpreter for (C)**: `concorde-mk`'s VM is the seed, and its hybrid runtime the shape of the boundary
+2. **A stage interpreter for (C)** (the core is built: "The stage interpreter" above): `concorde-mk`'s VM is the seed, and its hybrid runtime the shape of the boundary
    (a queue that persists across leases, done flags, relaunch on fuel). An instruction becomes "run kernel K over items
    lo..hi of table T" (a whole threadgroup per instruction, so the 1 us fixed cost buys a few thousand items), the
    schedule is a queue the CPU writes before the lease, dependencies are counters with fuel, a lease runs as many

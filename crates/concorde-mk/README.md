@@ -2,7 +2,8 @@
 
 What CPU/GPU communication this machine can do while a kernel runs, measured. The findings, the recommendation and
 the safety design are in `docs/MEGAKERNEL.md`; this crate is how to rerun them. Nothing here is wired into a compiler
-stage.
+stage yet; `src/stage.rs` is the stage interpreter's core (a library: programs of kernels and GPU-checked loops,
+run in leases, with a CPU twin; docs/MEGAKERNEL.md "The stage interpreter").
 
 Every probe kernel is bounded by construction (`src/budget.rs`: fuel on every loop, a polling step charged 1 us,
 leases of at most 25 ms, the worst case checked before every commit), every wait is watched by concorde-gpu's guard,
@@ -29,5 +30,6 @@ cargo test --release -p concorde-mk -- --test-threads=1
 `tests/vm.rs` checks the VM against its CPU twin (`vm::Program::run_cpu`) on chains and random graphs in both
 schedules (per-core streams and one claimed queue), that the twin equals plain sequential evaluation, and that a
 deadlock ends on fuel on both. `tests/hybrid.rs` checks the hybrid runtime against sequential evaluation, including
-leases that run out of fuel and are relaunched. `base::Awake` is the keep-awake lease: a one-thread kernel kept
+leases that run out of fuel and are relaunched. `tests/stage.rs` checks the stage interpreter against its CPU twin,
+in one lease and across many. `base::Awake` is the keep-awake lease: a one-thread kernel kept
 running on a queue of its own while its handle lives.

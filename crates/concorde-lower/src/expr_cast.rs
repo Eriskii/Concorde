@@ -62,6 +62,9 @@ impl Fx<'_, '_, '_> {
             Some(x) => x,
             None => self.ref_operand(op, promoted)?,
         };
+        if self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) != 0 {
+            self.reinit_variants(op);
+        }
         self.extending = saved;
         let a = self.addr(pl);
         let _ = t;

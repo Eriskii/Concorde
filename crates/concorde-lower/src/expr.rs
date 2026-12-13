@@ -179,6 +179,9 @@ impl Fx<'_, '_, '_> {
         };
         self.site = n;
         for (i, a) in adjs.iter().enumerate().skip(skip) {
+            if i == 0 && matches!(a, Adj::Borrow { mutable: true }) {
+                self.reinit_variants(n);
+            }
             st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
         }
         Ok(st)

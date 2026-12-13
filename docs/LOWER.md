@@ -273,8 +273,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     before the `else` block. Let chains drop what earlier `let`s bound when a later condition fails, and (2024; `while
     let` in every edition) each `let`'s bindings and scrutinee temporaries together, last `let` first.
   - *`super let`* (std's `pin!`): the binding lives to the end of the extending `let`'s scope, or as a temporary of the
-    statement around the block (`super_pending`): `let p = pin!(x)` dropped `x` at once. Its initializer's extended
-    temporaries go with it.
+    statement around the block: `let p = pin!(x)` dropped `x` at once. Its initializer's extended temporaries go with
+    it ("lower4" below for the non-extended case).
   - *Closures*: a by-value capture of a part of a local moves that part (2021); a `FnOnce` body moving out of such a
     capture clears it (`cap_ents`; it was dropped twice).
   - *Pattern parameters* own their argument (`fn f((a, _): (D, D))` and `ref x: D` leaked).
@@ -884,7 +884,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
   `macho_fixups::plan_data`, `strip.rs`): the template gets relocations, rebased by dyld like the data image's, and
   each thread copies it (`#[thread_local] static A: &u8 = &42`).
 - **Not done**: `super let` tail temporaries (`drop/super-let-tail-expr-drop-order`), the let-chain drop
-  comparisons, `issue-90752` and `drop-trait-enum` (timeout); `let-else-drop-order` is a specialization miss in the
+  comparisons, `issue-90752` and `drop-trait-enum` (timeout; all four done or passing by "lower4"); `let-else-drop-order` is a specialization miss in the
   solver (`ZipImpl::get_unchecked` resolves to its default body); `ptr_fragments` is a checker inference of
   `&mut x as *mut _ as *mut _` (the casts' variables unified); `mir_raw_fat_ptr` needs promoted constants of runtime
   functions evaluated at compile time and shared by content (`&0u8` twice is one address in rustc); const parameters
@@ -894,7 +894,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
 
 ### Promoted constants, statics as data ("lower4", 2026-12-12)
 
-Regression programs `tests/m4/f39`, `f40`.
+Regression programs `tests/m4/f39`, `f40`, `tests/m7/d32`, `d33`.
 
 - **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
   `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
@@ -908,6 +908,26 @@ Regression programs `tests/m4/f39`, `f40`.
   fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares
   functions and statics, which a walk that stops cannot take back); a walk that stops forgets what it placed
   (`forget_installed`).
+- **`super let` in a block no `let` extends** (`stmt.rs` `let_stmt_in`, `stmt`; rustc 1.99's #145784): its initializer
+  is neither an extending expression nor a temporary scope, so its temporaries, then its binding, are held by the
+  statement (`hold_temps`: `stmt` does not drop what the statement made, at the depth of the statement around the
+  block) and dropped with the temporaries of the statement around the block, newest first; a terminating block (a
+  branch, a loop body, an arm) drops them at its end. `pin!({ &D(1) as *const _ })` as an argument drops `D(1)` at the
+  end of the block's tail in 2024 (it was extended to the statement), nested non-extended `super let`s keep their 2021
+  tail temporaries to the outer statement, and a `super let` in an `if` branch or a loop body is dropped there (it
+  leaked). In a block a `let` extends, a `super let` (any pattern) extends into that `let`'s scope (`extend_ent`),
+  also when the `let`'s pattern is not a plain name (`let _ = pin!(..)` dropped at once). The `super_pending` hand-over
+  is gone.
+- **Enum variants a `match` forgot** (`moves.rs` `forget_variants`, `reinit_variants`): rustc's drop elaboration takes
+  the other variants' move paths as uninitialized along a switch's edge to one variant, and a mutable borrow or raw
+  address of a place as initializing everything under it. Here a variant that a moved part's path goes through gets a
+  flag of its own (`declare_parts`); entering a `match` arm, `if let` or `let else` whose pattern names a variant sets
+  the other variants' flags, a `&mut`, `&raw` or `&mut` autoref of the place clears them, a whole assignment clears all,
+  and a drop of the local skips a variant whose flag is set: `Some(..)` written through a raw pointer after `match foo {
+  None => .. }` leaks the part a later pattern leaves, as in rustc (`issue-90752-raw-ptr-shenanigans`).
+- **An `if let` guard's let chain** (`stmt.rs` `guard`) keeps its bindings and scrutinee temporaries in creation order
+  (each `let` a scope of its own, as an `if let` chain's in 2024); its temporaries went before all of its bindings
+  (`drop-order-comparisons-let-chains`).
 - **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
   the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
   room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the

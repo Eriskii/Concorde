@@ -67,13 +67,15 @@ impl Fx<'_, '_, '_> {
             self.loops.push(l);
         }
         self.push_scope();
+        // (What `super let`s hold for the statement around the block comes after this, `stmt`.)
+        let held_mark = self.temps.len();
         let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
         // A `let` initializer's extension reaches through the tail, not into the statements (but `super let`s).
         let ext = std::mem::replace(&mut self.extending, false);
-        let saved_super = (std::mem::replace(&mut self.super_ext, ext), std::mem::take(&mut self.super_pending));
+        let saved_super = std::mem::replace(&mut self.super_ext, ext);
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
@@ -103,25 +105,12 @@ impl Fx<'_, '_, '_> {
             }
         }
         self.extending = ext;
-        self.super_ext = saved_super.0;
+        self.super_ext = saved_super;
         self.pop_scope()?;
-        // `super let` bindings outlive the block: as temporaries of the statement around it, or, when the block is
-        // extended into an outer `super let`, with that one's binding.
-        let mine = std::mem::replace(&mut self.super_pending, saved_super.1);
-        if ext && self.ext_super {
-            self.super_pending.extend(mine);
-        } else {
-            for mut e in mine {
-                e.depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
-                self.temps.push(e);
-            }
-        }
         // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
-        // order; a terminating scope (`term_into`) drops them here.
-        if let Some(mark) = tail
-            && term
-        {
-            self.flush_temps(mark)?;
+        // order; a terminating scope (`term_into`) drops them here, with what its `super let`s hold.
+        if term && (tail.is_some() || self.temps.len() > held_mark) {
+            self.flush_temps(held_mark)?;
         }
         if labeled {
             self.loops.pop();
@@ -214,6 +203,9 @@ impl Fx<'_, '_, '_> {
                 let (pat, scr) = (kids[0], kids[1]);
                 let (pl, ty, origin) = self.scrutinee(scr, false)?;
                 self.test_pat(pat, pl, ty, f)?;
+                if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+                    self.forget_variants(*v, path, pat, ty);
+                }
                 self.bind_pat(pat, pl, ty, origin)?;
                 self.goto(t);
                 Ok(())

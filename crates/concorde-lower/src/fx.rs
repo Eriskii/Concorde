@@ -137,10 +137,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
     /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
     pub super_ext: bool,
-    /// `super let` bindings of the block being lowered that outlive it as temporaries of the enclosing statement.
-    pub super_pending: Vec<DropEnt>,
-    /// A `super let` initializer outside an extending block: what it extends goes to `super_pending`.
-    pub ext_super: bool,
+    /// The statement being lowered is a `super let` in a block no `let` extends: `stmt` leaves the temporaries it made
+    /// (and its binding) to the statement around the block (`let_stmt_in`).
+    pub hold_temps: bool,
     pub scopes: Vec<Vec<DropEnt>>,
     pub loops: Vec<LoopCx>,
     pub ret_ty: u32,
@@ -263,8 +262,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             guard_aliased: vec![],
             cap_ents: vec![],
             super_ext: false,
-            super_pending: vec![],
-            ext_super: false,
+            hold_temps: false,
             scopes: vec![vec![]],
             loops: vec![],
             ret_ty: 0,

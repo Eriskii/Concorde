@@ -1,0 +1,12 @@
+[package]
+name = "c56_http_httparse"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+http = "=1.6.0"
+httparse = "=1.10.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

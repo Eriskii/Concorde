@@ -1,0 +1,13 @@
+[package]
+name = "c61_postcard_heapless"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+postcard = { version = "=1.2.0", features = ["alloc"] }
+heapless = "=0.9.3"
+serde = { version = "1", features = ["derive"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

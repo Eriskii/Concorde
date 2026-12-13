@@ -56,7 +56,9 @@ pub const FK_EXPR: u32 = 11;
 pub const FK_EXPR_2021: u32 = 12;
 pub const FK_STMT: u32 = 13;
 pub const FK_ITEM: u32 = 14;
-pub const FRAG_NAMES: [&str; 15] = [
+/// `guard` (`macro_guard_matcher`): `if` and a match guard's condition (let chains included).
+pub const FK_GUARD: u32 = 15;
+pub const FRAG_NAMES: [&str; 16] = [
     "ident",
     "lifetime",
     "tt",
@@ -72,6 +74,7 @@ pub const FRAG_NAMES: [&str; 15] = [
     "expr_2021",
     "stmt",
     "item",
+    "guard",
 ];
 
 // Transcriber ops.
@@ -171,6 +174,7 @@ pub fn msl_defs() -> String {
         ("FK_EXPR_2021", FK_EXPR_2021),
         ("FK_STMT", FK_STMT),
         ("FK_ITEM", FK_ITEM),
+        ("FK_GUARD", FK_GUARD),
         ("T_COPY", T_COPY),
         ("T_VAR", T_VAR),
         ("T_REP", T_REP),

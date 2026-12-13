@@ -38,7 +38,13 @@ thread (ambiguity is a failed arm). Whether a fragment may begin at a token foll
 `nonterminal_may_begin_with` (`vis`: `,`, an identifier or a type, so `$(#[$m:meta])* $v:vis` is not ambiguous at
 `#`). Fragment recognizers (`frag/`, `shaders/frag*.metal`) find extents using the follow-set rules (an `expr` ends
 at a depth-0 `,` `;` `=>`) with turbofish, `as`, closure and qualified-path handling, glued operators taken whole
-(`a << b`); they never recurse (types are one loop). `extern "C" { .. }` is an `item`. Transcriber ops: `T_COPY` (runs of definition tokens per context
+(`a << b`); they never recurse (types are one loop). `extern "C" { .. }` is an `item`; `;` is a `stmt` (the empty
+statement); an `expr` takes outer attributes before an operand (`#[a] 1 + #[b] 2`), `&raw const x` and `do yeet x`;
+`guard` (`macro_guard_matcher`) is `if` and a condition up to a depth-0 `=>`, `,` or `;`. An empty `vis` substituted
+before a closing delimiter or `;` (`inner!($vis)`, where no parsed code has a visibility) is an empty invisible
+group (`VF_EMPTY_GROUP` on its `T_VAR`), which `skip_vis` takes as a visibility: rustc passes every fragment as an
+invisible group, so `inner!`'s `$v:vis` matches it (elsewhere an empty `vis` stays nothing, as the parser knows no
+invisible delimiters). Transcriber ops: `T_COPY` (runs of definition tokens per context
 class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
 match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The

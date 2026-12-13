@@ -3,12 +3,15 @@
 //! - `$v:vis` may begin only where rustc's `nonterminal_may_begin_with` allows it (`,`, an identifier, a type), so a
 //!   repetition in front of it is not ambiguous: libc's `s!` (`$(#[$attr:meta])* $pub:vis $t:ident ..`);
 //! - an `extern "C" { .. }` block is an `item` (libc's `cfg_if!` takes `$($it:item)*`);
-//! - a glued `<<` is a shift in an `expr`, not the start of a qualified path (`DW_CFA_offset = 0x02 << 6`).
+//! - a glued `<<` is a shift in an `expr`, not the start of a qualified path (`DW_CFA_offset = 0x02 << 6`);
+//! - tests/ui `macros/stringify.rs`: `;` is a `stmt`, the `guard` fragment (`macro_guard_matcher`), attributes inside an
+//!   `expr` (`#[a] 1 + #[b] 2`), `&raw const x`, `do yeet x`, and an empty `vis` passed to another macro.
 mod support;
-use concorde_expand::expand::{ExpandCaps, expand_rules_caps};
+use concorde_expand::expand::{ExpandCaps, expand_rules, expand_rules_caps};
 use concorde_expand::gpu::{self, GpuCaps, GpuExpander, RuleJob};
 use concorde_expand::isa::*;
-use concorde_expand::matcher::MatchScratch;
+use concorde_expand::matcher::{MatchCaps, MatchScratch};
+use concorde_expand::tok::*;
 use concorde_gpu::MetalContext;
 use support::*;
 
@@ -23,6 +26,17 @@ const CASES: &[(&str, &str, bool)] = &[
     ("($i:item)", "extern \"C\" { pub fn f(); }", true),
     ("($($i:item)*)", "#[link(name = \"m\")] unsafe extern \"C\" { fn f(); } extern { } extern \"C\" fn g() {}", true),
     ("($($n:ident = $v:expr),+ $(,)?)", "A = 0x01 << 6, B = a << b, C = x <<= 2, D = <T>::X << 1,", true),
+    ("($s:stmt)", ";", true),
+    ("($a:stmt, $b:stmt)", "; , let x = 1", true),
+    ("($g:guard)", "if let Some(x) = Some(Some(1)) && let Some(y) = x && y == 1", true),
+    ("($p:pat $g:guard => $e:expr)", "Some(x) if x > (2, 3).0 => 1", true),
+    ("($g:guard)", "if", false),
+    ("($g:guard)", "x", false),
+    ("($e:expr)", "#[a] 1 + #[b] 2", true),
+    ("($e:expr)", "#[a] { #![b] 0 }", true),
+    ("($e:expr)", "&raw const x", true),
+    ("($e:expr, $f:expr)", "&raw mut x, &raw", true),
+    ("($e:expr)", "do yeet 0", true),
 ];
 
 fn lab() -> Lab {
@@ -79,4 +93,87 @@ fn fragments_gpu_equal_cpu() {
     let got: Vec<bool> = res.iter().map(|r| r.status == PS_OK).collect();
     assert_eq!(got, cpu);
     assert_eq!(cpu, CASES.iter().map(|c| c.2).collect::<Vec<_>>());
+}
+
+/// An empty `vis` substituted before a closing delimiter is an empty invisible group, which another macro's `$v:vis`
+/// matches (rustc: `macro_rules! inherited_vis { ($vis:vis struct) => { vis!($vis) }; }`); before anything else it
+/// is nothing, as the parser wants it.
+const VIS: &str = "macro_rules! outer { ($v:vis struct) => { inner!($v) x!($v fn) }; } \
+                   macro_rules! inner { ($v:vis) => { ok }; } outer!(struct); outer!(pub(crate) struct);";
+
+fn vis_outputs(lab: &mut Lab) -> Vec<(usize, usize)> {
+    let mut scr = MatchScratch::new(MatchCaps::default());
+    let calls = lab.calls.clone();
+    calls
+        .iter()
+        .enumerate()
+        .map(|(n, (name, lo, hi))| {
+            let m = lab.names[name];
+            let e = expand_rules(&lab.prog, m, &mut lab.toks, &lab.src, (*lo, *hi), 1 + 4 * n as u32, &mut scr)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            (e.lo, e.hi)
+        })
+        .collect()
+}
+
+#[test]
+fn empty_vis_is_an_invisible_group_before_a_close() {
+    let mut lab = Lab::new(VIS);
+    let outs = vis_outputs(&mut lab);
+    let t = &lab.toks;
+    // `inner ! ( <(> <)> ) x ! ( fn )`, then `inner ! ( pub ( crate ) ) x ! ( pub ( crate ) fn )`.
+    let (lo, hi) = outs[0];
+    assert_eq!(hi - lo, 11, "{}", lab.pretty(lo, hi));
+    for (j, want) in [(lo + 3, kind::OPEN_PAREN), (lo + 4, kind::CLOSE_PAREN)] {
+        assert_eq!((t.kind[j], t.flags[j] & F_INVIS != 0), (want, true));
+    }
+    assert_eq!(t.kind[lo + 9], kind::IDENT, "nothing before `fn`");
+    assert_eq!(outs[1].1 - outs[1].0, 17, "{}", lab.pretty(outs[1].0, outs[1].1));
+    // `inner!` matches both arguments.
+    let inner = lab.names["inner"];
+    let mut scr = MatchScratch::new(MatchCaps::default());
+    for &(lo, _) in &outs {
+        let close = group_end(&lab.toks.view(), lo + 2, lab.toks.len());
+        let r = expand_rules(&lab.prog, inner, &mut lab.toks, &lab.src, (lo + 3, close), 100, &mut scr);
+        assert!(r.is_ok(), "{:?}", r.err());
+    }
+}
+
+/// The Metal transcriber writes the same tokens (tiny input, GPU safety rule 0).
+#[test]
+fn empty_vis_gpu_equal_cpu() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let mut lab = Lab::new(VIS);
+    let jobs: Vec<RuleJob> = lab
+        .calls
+        .iter()
+        .map(|(name, lo, hi)| RuleJob { macro_id: lab.names[name], args: (*lo as u32, *hi as u32) })
+        .collect();
+    let bases: Vec<u32> = (0..jobs.len() as u32).map(|n| 1 + n * 4).collect();
+    let caps = GpuCaps::default();
+    let mut mctx = MetalContext::empty().unwrap();
+    mctx.set_source_salt(Some(format!("v{}", std::process::id())));
+    gpu::register(&mut mctx).unwrap();
+    let mut g = GpuExpander::new(&mctx, caps, lab.toks.len() + 4096).unwrap();
+    g.sync_program(&lab.prog).unwrap();
+    g.sync_tokens(&lab.toks, &lab.src).unwrap();
+    let mut gpu_toks = lab.toks.clone();
+    let res = g.expand(&jobs, &bases, &mut gpu_toks, true).unwrap();
+    let cpu = vis_outputs(&mut lab);
+    for (r, &(lo, hi)) in res.iter().zip(&cpu) {
+        assert_eq!(r.status, PS_OK);
+        let (a, n) = (r.out_lo as usize, r.n_tok as usize);
+        assert_eq!(n, hi - lo);
+        for k in 0..n {
+            let (c, gg) = (lo + k, a + k);
+            assert_eq!(
+                (gpu_toks.kind[gg], gpu_toks.flags[gg], gpu_toks.aux[gg], gpu_toks.ctx[gg]),
+                (lab.toks.kind[c], lab.toks.flags[c], lab.toks.aux[c], lab.toks.ctx[c]),
+                "token {k}"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! How a substituted fragment is wrapped (invisible parentheses and angle brackets) and the text of `${concat}` pieces.
 
-use super::VF_PATH_PREFIX;
+use super::{VF_EMPTY_GROUP, VF_PATH_PREFIX};
 use crate::frag::{Rec, ty};
 use crate::isa::*;
 use crate::tok::*;
@@ -48,6 +48,7 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
             }
         }
         FK_LITERAL if n == 2 && t.kind[lo] == kind::PUNCT => Wrap::Paren,
+        FK_VIS if n == 0 && flags & VF_EMPTY_GROUP != 0 => Wrap::Paren,
         _ => Wrap::None,
     }
 }

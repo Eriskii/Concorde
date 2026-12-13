@@ -28,6 +28,10 @@ inline bool can_begin_item(thread const Rec& r, uint i) {
 }
 
 __attribute__((noinline)) uint skip_vis(thread const Rec& r, uint i) {
+    // An empty `vis` fragment another macro passed on (`VF_EMPTY_GROUP`).
+    if (rk(r, i) == K_OPEN_PAREN && (r.flags[i] & F_INVIS) != 0 && rk(r, i + 1) == K_CLOSE_PAREN &&
+        (r.flags[i + 1] & F_INVIS) != 0)
+        return i + 2;
     if (!rkw(r, i, SYM_PUB)) return i;
     if (rk(r, i + 1) == K_OPEN_PAREN) {
         uint c = rge(r, i + 1);
@@ -163,6 +167,8 @@ __attribute__((noinline)) uint skip_item(thread const Rec& r, uint start) {
 }
 
 __attribute__((noinline)) uint skip_stmt(thread const Rec& r, uint start) {
+    // The empty statement.
+    if (rp(r, start, ';')) return start + 1;
     uint i = skip_attrs(r, start);
     uint after_vis = skip_vis(r, i);
     if (rkw(r, after_vis, SYM_LET)) {
@@ -180,6 +186,21 @@ __attribute__((noinline)) uint skip_stmt(thread const Rec& r, uint start) {
     }
     if (item_ahead(r, after_vis) || rkw(r, i, SYM_PUB)) return skip_item(r, start);
     return skip_expr(r, i);
+}
+
+// A `guard` fragment: `if` and a match guard's condition, to a depth-0 `=>`, `,` or `;` or the end.
+inline uint skip_guard(thread const Rec& r, uint i) {
+    uint j = i + 1;
+    while (j < r.end && !rp(r, j, ',') && !rp(r, j, ';') && !rp2(r, j, '=', '>') && !is_close_k(rk(r, j))) {
+        if (ropen(r, j)) {
+            uint g = after_group(r, j);
+            if (g == NONE) return NONE;
+            j = g;
+        } else {
+            j += 1;
+        }
+    }
+    return j == i + 1 ? NONE : j;
 }
 
 // ---- dispatch ----
@@ -204,8 +225,9 @@ inline bool may_begin(uint fk, thread const Rec& r, uint i) {
         case FK_TY: return can_begin_type(r, i);
         case FK_PAT: case FK_PAT_PARAM: return can_begin_pat(r, i);
         case FK_EXPR: case FK_EXPR_2021: return can_begin_expr(r, i);
-        case FK_STMT: return can_begin_expr(r, i) || can_begin_item(r, i);
+        case FK_STMT: return can_begin_expr(r, i) || can_begin_item(r, i) || rp(r, i, ';');
         case FK_ITEM: return can_begin_item(r, i);
+        case FK_GUARD: return rkw(r, i, SYM_IF);
         default: return false;
     }
 }
@@ -231,6 +253,7 @@ inline uint recognize(uint fk, thread const Rec& r, uint i) {
         case FK_EXPR: case FK_EXPR_2021: return skip_expr(r, i);
         case FK_STMT: return skip_stmt(r, i);
         case FK_ITEM: return skip_item(r, i);
+        case FK_GUARD: return skip_guard(r, i);
         default: return NONE;
     }
 }

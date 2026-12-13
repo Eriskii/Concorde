@@ -2070,6 +2070,30 @@ Not every failure the sweep showed printed its `error:` lines in strict's list: 
     FOO }`, `impl-trait/nesting.rs`) has no def (the front does not collect items of a header's anonymous consts), so
     its body's path stays unresolved. M4 `f79_anon_consts_in_impl_trait_bounds`.
 
+### Strict after the merge (agent "strict3", 2026-12-13; rules 660-679 are strict3's)
+
+Three valid programs the strict checker rejected once features of other agents (lower6, constgen) met it.
+
+660. **A `!` scrutinee is a diverging variable the patterns decide** (`fire_pat.rs`, `never_scrutinee`;
+    `Chk::never_scrut`): rustc coerces a `match` scrutinee and a `let` / `let` condition initializer to a fresh
+    variable (`demand_scrutinee_type`, `check_decl_initializer`), and a `!` coerces to anything, so `for _ in match
+    return () { () => Some(0) } {}` types the pattern `()` ("this pattern does not match `!`"). A top-level pattern (under
+    `|` and parentheses) that is not a binding, whose matched type is `!`, is checked against one variable per
+    scrutinee (every arm meets the same), recorded as diverging (the fallback makes it `()`, or `!` in 2024), and
+    decides it without waiting. Not when a pattern has an explicit `ref` binding (rustc then takes the scrutinee's own
+    type: `&(ref x, 3u8)` against `return` is a mismatch), nor for a `!` nested in the scrutinee's type. The node
+    types keep the scrutinee's `!` (`pexp`); the lowering of a `match` with a `!` scrutinee traps before the arms. Not
+    done: the lowering of `let () = return;` and `if let Some(_) = return {}` ("fields of !"), as on main. m4
+    `f65_uninhabited_casts_floats`.
+661. **A trait's const named through the trait in a pattern infers `Self`** (`fire_pat.rs`): `match x { Zero::ZERO =>
+    .. }` is typed like the expression `Zero::ZERO` (`use_item`: `<?S as Zero>::ZERO` with `?S: Zero`), and the matched
+    type decides `?S`; it was the declared type `Self` ("`Wrapper<usize>` and `Self`"). The callee carries `Self` to the
+    lowering (which guessed it from the use's type). `Self::ZERO` inside the trait keeps the trait's own. m4
+    `f69_lub_arrays_promotion`.
+662. **The `_` of an array type's length is a `usize`** (`lower_ty.rs`, `TY_ARRAY`): `let x: [u8; _] = [5; _]` has a
+    const variable for the length (rule 622) and its `_` node, an `E_INFER`, was left a type variable ("this E_INFER
+    has an undecided type"); a repeat count's was a `usize` already. m4 `f72_const_var_from_selection`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

@@ -134,6 +134,15 @@ impl Chk<'_> {
                                 let owner = self.bi[bi].def;
                                 self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])
                             }
+                            // `[u8; _]`: a const variable (rule 622); its `_` is a `usize` like a repeat count's, not a
+                            // type left undecided (rule 662).
+                            Some(e) if b.kind[e as usize] == k::E_INFER => {
+                                let g = (self.bi[bi].base + e) as usize;
+                                if let Some(&et) = self.ty.get(g) {
+                                    self.unify(et, Self::usize_ty());
+                                }
+                                c
+                            }
                             _ => c,
                         }
                     }

@@ -36,13 +36,21 @@ impl Chk<'_> {
         let g = p.node;
         let n = g - self.bi[bi].base;
         let kd = b.kind[n as usize];
-        let x = self.pexp[g as usize];
+        let mut x = self.pexp[g as usize];
         let m = self.bm[g as usize];
         if m == 255 {
             return Fire::Wait;
         }
         let t = self.ty[g as usize];
         let kids = b.kid_list(n);
+        // A `!` scrutinee (`match return () { () => .. }`, `let () = panic!()`): rustc coerces it to a fresh variable
+        // (never-to-any, a diverging one) that the patterns decide (rule 660). A binding keeps the `!`.
+        let rr = b.res[n as usize];
+        let binding = kd == k::PAT_IDENT && (rr == 0 || res::class(rr) != res::DEF);
+        let mut never = false;
+        if !binding && let Some(v) = self.never_scrutinee(bi, n, x) {
+            (x, never) = (v, true);
+        }
         // Identifier patterns: a binding, or a constant / unit item.
         let mut path_def = None;
         if kd == k::PAT_IDENT {
@@ -82,7 +90,7 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if self.phase >= 1 => {
+                    None if self.phase >= 1 || never => {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -131,9 +139,10 @@ impl Chk<'_> {
         };
         // With deref patterns the matched type decides what is peeled, so the pattern waits through phase 1 too (an
         // array literal's element type is decided there: `for s in ["a"] { match s.to_string() { "a" => .. } }`).
+        // (The diverging variable of a `!` scrutinee is the patterns' to decide: they do not wait for it.)
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if self.phase > u8::from(dp) => self.shallow(x),
+            None if never || self.phase > u8::from(dp) => self.shallow(x),
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -289,6 +298,28 @@ impl Chk<'_> {
                 let mut d = d;
                 let mut via_alias = false;
                 match self.w.kind(d) {
+                    // A trait's const named through the trait (`Zero::ZERO` against a `Wrapper<usize>`): `Self` is
+                    // inferred, as in the expression (`gen_path`), and the matched type decides it; the callee carries
+                    // it to the lowering (rule 661). `Self::ZERO` inside the trait is the trait's own (below).
+                    dk::ASSOC_CONST
+                        if kd == k::PAT_PATH
+                            && self.w.kind(self.w.parent(d)) == dk::TRAIT
+                            && b.children(n).find(|&c| b.kind[c as usize] == k::PATH_SEG).is_none_or(|c| {
+                                self.f.syms.get(b.payload[c as usize] as usize).is_none_or(|s| s != "Self")
+                            }) =>
+                    {
+                        if !self.callee.contains_key(&g) {
+                            match b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).last() {
+                                Some(last) => self.use_item(bi, g, d, None, last),
+                                None => {
+                                    self.unsupported(bi, "trait const pattern without segments");
+                                    return Fire::Done;
+                                }
+                            }
+                        }
+                        self.unify(t, pt);
+                        return Fire::Done;
+                    }
                     dk::CONST | dk::ASSOC_CONST | dk::STATIC => {
                         let ct = self.w.ty_of[d as usize];
                         self.unify(pt, ct);
@@ -517,6 +548,70 @@ impl Chk<'_> {
     }
 
     fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
+
+    /// The diverging variable a top-level pattern `n` (under `|` and parentheses only) of a `match` arm, a `let` or a
+    /// `let` condition is checked against when its matched type `x` is `!`: rustc's `demand_scrutinee_type` /
+    /// `check_decl_initializer` coerce the scrutinee to a fresh variable, and a `!` coerces to anything (never-to-any),
+    /// leaving the variable to the patterns (`for _ in match return () { () => Some(0) } {}`), else to the never-type
+    /// fallback. One variable per scrutinee: every arm of a `match` meets the same. `None` for other patterns or types
+    /// (a `!` nested in the scrutinee's type stays a mismatch, as in rustc).
+    fn never_scrutinee(&mut self, bi: usize, n: u32, x: u32) -> Option<u32> {
+        let sx = self.shallow(x);
+        if self.kind(sx) != tk::NEVER {
+            return None;
+        }
+        let b = self.bodies[bi];
+        let mut top = n;
+        for _ in 0..64 {
+            let p = b.parent[top as usize];
+            if p == NONE || !matches!(b.kind[p as usize], k::PAT_OR | k::PAT_PAREN) {
+                break;
+            }
+            top = p;
+        }
+        let p = b.parent[top as usize];
+        if p == NONE {
+            return None;
+        }
+        let owner = match b.kind[p as usize] {
+            k::ARM if b.kid_list(p).first() == Some(&top) => b.parent[p as usize],
+            k::STMT_LET | k::E_LET => p,
+            _ => return None,
+        };
+        if owner == NONE {
+            return None;
+        }
+        let key = self.g(bi, owner);
+        if let Some(&v) = self.never_scrut.get(&key) {
+            return Some(v);
+        }
+        // An explicit `ref` binding in any of the patterns makes rustc take the scrutinee's own type, without a
+        // coercion (`contains_explicit_ref_binding`): the patterns then meet the `!` itself.
+        let tops: Vec<u32> = match b.kind[owner as usize] {
+            k::E_MATCH => b.kid_list(owner)[1..]
+                .iter()
+                .filter(|&&a| b.kind[a as usize] == k::ARM)
+                .filter_map(|&a| b.kid_list(a).first().copied())
+                .collect(),
+            _ => {
+                b.kid_list(owner).into_iter().filter(|&c| crate::cx::is_pat_kind(b.kind[c as usize])).take(1).collect()
+            }
+        };
+        let mut stack = tops;
+        for _ in 0..4096 {
+            let Some(q) = stack.pop() else { break };
+            let named = b.kind[q as usize] == k::PAT_IDENT
+                || (b.kind[q as usize] == k::PAT_FIELD && b.fl(q) & k::F_SHORTHAND != 0);
+            if named && b.fl(q) & k::F_PAT_REF != 0 {
+                return None;
+            }
+            stack.extend(b.kid_list(q).into_iter().filter(|&c| crate::cx::is_pat_kind(b.kind[c as usize])));
+        }
+        let v = self.fresh();
+        self.diverging.push((v, bi as u32));
+        self.never_scrut.insert(key, v);
+        Some(v)
+    }
 
     /// Whether `t` is a reference to a slice.
     fn is_slice_ref(&mut self, t: u32) -> bool {

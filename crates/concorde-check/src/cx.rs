@@ -299,6 +299,9 @@ pub struct Chk<'w> {
     /// Targets of never-to-any coercions that were unknown then (rustc's diverging type variables), with their body:
     /// those still unknown at the integer fallback become `()`, or `!` in a body of edition 2024.
     pub diverging: Vec<(u32, u32)>,
+    /// `match` / `let` / `let` condition node (global) whose scrutinee is `!` -> the diverging variable its top-level
+    /// patterns are checked against (`fire_pat`, `never_scrutinee`; docs/TYPES.md rule 660).
+    pub never_scrut: FxMap<u32, u32>,
     /// Node -> the type a coercion site converts it to (lowering needs the target of an unsize or a never-to-any).
     pub coerce_to: FxMap<u32, u32>,
     /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).

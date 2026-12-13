@@ -769,7 +769,7 @@ Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-c
 
 ### Compile-time consts and the remaining groups ("lower3", 2026-12-12)
 
-Regression programs `tests/m4/f32`-`f37`, `m5/s02`, `m7/d31`; checker rules 160-163 in `TYPES.md`.
+Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`; checker rules 160-165 in `TYPES.md`.
 
 - **Consts are evaluated at compile time** (`ceval.rs`, `interp.rs`, `item.rs` `const_evaluated`): a use of a const
   item (or an associated const) is its value as rustc has it, not a call of its initializer. `eval_key` lowers the
@@ -812,6 +812,16 @@ Regression programs `tests/m4/f32`-`f37`, `m5/s02`, `m7/d31`; checker rules 160-
 - **Match guards on or-patterns** (`stmt.rs` `match_arm`): a guarded arm whose pattern is an or-pattern is a candidate
   per alternative (the guard runs, and its temporaries drop, once for each alternative that matches; the arm is
   lowered once per alternative). Nested or-patterns under a guard still run it once.
+- **Float patterns and literals** (`pat.rs`, `aggr.rs`): `f128` literal and range patterns compare with
+  compiler_builtins' comparisons (a literal from its text, or exactly from the `f64` when a macro wrote it; a const
+  bound with all 128 bits: it was cut to 64); an integer literal of type `f16` or `f128` (`1f16`) is that float (it
+  was the integer's bits). The flat walk stops at such a literal.
+- **Drop glue of an enum whose `Drop::drop` unwinds** (`drop.rs` `drop_fields`, `Fx::fields_only`): its active
+  variant's fields are still dropped (one drop entry drops the fields without `Drop::drop`); structs had this.
+  `drop-trait-enum` waited forever on a channel whose sender was never dropped.
+- **Thread-locals whose value holds pointers** (`item.rs` `thread_locals`; codegen `ModuleBuf::tdata_relocs`,
+  `macho_fixups::plan_data`, `strip.rs`): the template gets relocations, rebased by dyld like the data image's, and
+  each thread copies it (`#[thread_local] static A: &u8 = &42`).
 - **Not done**: `super let` tail temporaries (`drop/super-let-tail-expr-drop-order`), the let-chain drop
   comparisons, `issue-90752` and `drop-trait-enum` (timeout); `let-else-drop-order` is a specialization miss in the
   solver (`ZipImpl::get_unchecked` resolves to its default body); `ptr_fragments` is a checker inference of

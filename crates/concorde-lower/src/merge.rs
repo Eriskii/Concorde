@@ -77,6 +77,7 @@ pub fn fork(
     n.relocs = m.relocs.clone();
     n.tlvs = m.tlvs.clone();
     n.tdata = m.tdata.clone();
+    n.tdata_relocs = m.tdata_relocs.clone();
     n.tbss_len = m.tbss_len;
     n.personality = m.personality;
     Ok(n)

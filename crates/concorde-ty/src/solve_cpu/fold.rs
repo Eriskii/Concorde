@@ -154,6 +154,16 @@ impl Tcx {
         }
     }
 
+    /// The arguments of the const `c` (tagged) if it is an `UNEVAL` that has them and they hold an inference variable.
+    pub fn uneval_args(&self, c: u32) -> Vec<u32> {
+        match *self.list(c & !CONST_TAG) {
+            [ck::UNEVAL, _, a, _] if a != 0 && a != UNSET && self.const_flags(c & !CONST_TAG) & tf::HAS_INFER != 0 => {
+                self.list(a).to_vec()
+            }
+            _ => vec![],
+        }
+    }
+
     /// The const `t` with the arguments of an `UNEVAL` (an anonymous const of a generic fn's signature) folded.
     fn fold_uneval_args<F: Folder>(&mut self, t: u32, f: &mut F, mask: u32) -> u32 {
         let l = self.list(t & !CONST_TAG);
@@ -165,8 +175,21 @@ impl Tcx {
             return t;
         }
         let args = self.list(al).to_vec();
+        // A variable bound to a type whose `UNEVAL` arguments hold the variable again (a cycle the binding did not
+        // see: `[[1, 2], [3, 4]].iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]`) would
+        // fold forever: past 64 nested folds the arguments stay as they are (as before they were folded at all).
+        thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        let d = DEPTH.with(|x| {
+            x.set(x.get() + 1);
+            x.get()
+        });
+        if d > 64 {
+            DEPTH.with(|x| x.set(x.get() - 1));
+            return t;
+        }
         // (A fold of its own: this one's scratch is in use.)
         let new: Vec<u32> = args.iter().map(|&a| self.fold(a, f)).collect();
+        DEPTH.with(|x| x.set(x.get() - 1));
         if new == args {
             return t;
         }

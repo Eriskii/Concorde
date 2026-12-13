@@ -5,7 +5,7 @@
 //! Image layout: `[ m.data | __thread_vars (24 B per TLV) | __thread_data | __thread_bss (zeros) ]`, each part
 //! 16-aligned. Chain format `DYLD_CHAINED_PTR_64`, stride 4, one chain per 16 KiB page, sorted by offset.
 
-use crate::ir::{ModuleBuf, RelocTarget};
+use crate::ir::{ModuleBuf, Reloc, RelocTarget};
 
 pub const PAGE: u32 = 0x4000;
 pub const TLV_DESC: u32 = 24;
@@ -71,7 +71,10 @@ pub fn plan_data(m: &ModuleBuf) -> DataPlan {
     bytes[..m.data.len()].copy_from_slice(&m.data);
     bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()].copy_from_slice(&m.tdata);
     // (offset, is_rebase, index)
-    let mut fx: Vec<(u32, bool, usize)> = m.relocs.iter().enumerate().map(|(i, r)| (r.at, true, i)).collect();
+    // The template's pointers are rebases like the data image's (index past `m.relocs`).
+    let all: Vec<Reloc> =
+        m.relocs.iter().copied().chain(m.tdata_relocs.iter().map(|r| Reloc { at: tdata_off + r.at, ..*r })).collect();
+    let mut fx: Vec<(u32, bool, usize)> = all.iter().enumerate().map(|(i, r)| (r.at, true, i)).collect();
     fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
     fx.sort();
     assert!(fx.windows(2).all(|w| w[1].0 >= w[0].0 + 8), "overlapping fixups in the data image");
@@ -91,7 +94,7 @@ pub fn plan_data(m: &ModuleBuf) -> DataPlan {
             _ => 0,
         };
         if is_rebase {
-            let r = m.relocs[idx];
+            let r = all[idx];
             let (kind, arg) = match r.target {
                 RelocTarget::Func(f) => (0, f.0),
                 RelocTarget::Rodata(o) => (1, o),

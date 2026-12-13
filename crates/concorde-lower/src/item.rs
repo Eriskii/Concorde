@@ -63,20 +63,22 @@ impl Cx<'_> {
             };
             let (t, tl) = tl;
             let init = match self.eval_key(Key::item(d, vec![]), t) {
-                // A thread-local's template has no relocations.
-                Ok(v) if !v.ptrs.is_empty() => {
-                    failed.push((d, "its initial value holds a pointer".into()));
-                    None
-                }
                 Ok(v) => Some(v),
                 Err(e) => {
                     failed.push((d, e));
                     None
                 }
             };
-            let init = init.filter(|v| v.bytes.iter().any(|&x| x != 0));
+            let init = init.filter(|v| !v.ptrs.is_empty() || v.bytes.iter().any(|&x| x != 0));
             let i = m.add_tlv(init.as_ref().map(|v| &v.bytes[..]), tl.size, tl.align.min(16));
             self.statics.insert(d, TLV | i);
+            // Its pointers (`&42`, a string) are relocations of the template, which dyld rebases.
+            if let Some(v) = init.filter(|v| !v.ptrs.is_empty()) {
+                let off = m.tlvs[i as usize].off;
+                if let Err(e) = self.relocate_into(m, off, &v, true) {
+                    failed.push((d, e));
+                }
+            }
         }
         failed
     }

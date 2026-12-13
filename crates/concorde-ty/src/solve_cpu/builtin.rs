@@ -73,6 +73,35 @@ impl Solver<'_> {
         })
     }
 
+    /// Whether the type `t` (a struct's last field) is or may be unsized: a slice, `str`, `dyn`, an extern type, a
+    /// parameter or projection, or a struct or tuple whose own tail is. (`maybe_unsized` only looks at nodes with
+    /// flags: a concrete `dyn Tr` or `[u8]` has none.)
+    fn tail_maybe_unsized(&mut self, t: u32) -> bool {
+        let mut t = t;
+        for _ in 0..16 {
+            if t == 0 || t == crate::consts::UNSET || t & crate::consts::CONST_TAG != 0 {
+                return false;
+            }
+            let e = self.tcx.ent(t);
+            match e[0] {
+                tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER => return true,
+                tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
+                    Some(l) => t = l,
+                    None => return false,
+                },
+                tk::ADT => {
+                    let a = self.tcx.list(e[2]).to_vec();
+                    match self.struct_tail(e[1], &a) {
+                        Some(n) => t = n,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
     pub(crate) fn builtin_cand(&mut self, lkind: u32, goal: &[u32]) -> Option<Vec<Obl>> {
         let me = goal[0];
@@ -323,10 +352,15 @@ impl Solver<'_> {
                     Some(l) if self.maybe_unsized(l) => BiProj::Term(self.tcx.alias(item, &[l])),
                     _ => BiProj::Term(ty::UNIT),
                 },
+                // A struct's is its tail's: through a generic argument (`Foo<[T]>`) or written in the struct
+                // (`struct Qux { f: dyn Tr }`, `CStr`'s `[c_char]`).
                 tk::ADT => {
                     let a = self.tcx.list(e[2]).to_vec();
                     match self.struct_tail(e[1], &a) {
-                        Some(t) if a.iter().any(|&x| x & crate::consts::CONST_TAG == 0 && self.maybe_unsized(x)) => {
+                        Some(t)
+                            if self.tail_maybe_unsized(t)
+                                || a.iter().any(|&x| x & crate::consts::CONST_TAG == 0 && self.maybe_unsized(x)) =>
+                        {
                             BiProj::Term(self.tcx.alias(item, &[t]))
                         }
                         _ => BiProj::Term(ty::UNIT),

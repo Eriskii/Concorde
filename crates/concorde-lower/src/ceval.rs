@@ -106,6 +106,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.relocs.clear();
     m.tlvs.clear();
     m.tdata.clear();
+    m.tdata_relocs.clear();
     m
 }
 
@@ -439,6 +440,11 @@ impl Cx<'_> {
 
     /// The relocations of `v`'s pointers, `v` being at data offset `off` of `m`.
     fn relocate(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
+        self.relocate_into(m, off, v, false)
+    }
+
+    /// `relocate`, or with `tdata` the pointers of a thread-local's initial value at offset `off` of the template.
+    pub(crate) fn relocate_into(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>, tdata: bool) -> R<()> {
         use concorde_codegen::ir::RelocTarget;
         for (at, t, add) in &v.ptrs {
             let target = match t {
@@ -454,7 +460,11 @@ impl Cx<'_> {
                 }
                 CTarget::Mem(c) => RelocTarget::Data(self.install(m, c)?),
             };
-            m.add_reloc(off + at, target, *add);
+            if tdata {
+                m.add_tdata_reloc(off + at, target, *add);
+            } else {
+                m.add_reloc(off + at, target, *add);
+            }
         }
         Ok(())
     }

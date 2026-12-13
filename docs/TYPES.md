@@ -1293,6 +1293,13 @@ read, not any id order in lowering.)
 163. **Only an ADT with a `CoerceUnsized` impl coerces by unsizing its pointee** (`fire_basic.rs`, `adt_coerces`):
     `ThinBox<?D>` to `ThinBox<dyn Error>` is a unification (it waited for `?D`, then recorded an unsizing that never
     decided it). `Box`, `Rc`, `Arc`, `Pin` and a program's own smart pointers keep the unsizing rules.
+164. **`<S as Pointee>::Metadata` of a struct is its tail's when the tail is unsized by itself** (`builtin.rs`,
+    `tail_maybe_unsized`): `struct Qux { f: dyn Tr }`, `struct Bar { a: u8, f: [u16] }`, `CStr`. Only a generic
+    argument that may be unsized counted (a concrete `dyn Tr` or `[u8]` has no flags for `maybe_unsized` to see), so
+    those were `()` and `ptr::from_raw_parts::<Qux>` made a thin pointer.
+165. **The occurs checks look into an `UNEVAL`'s arguments** (`unify.rs`, `infer.rs`, `Tcx::uneval_args`), since rule
+    162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
+    `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
 
 ## T5: const eval
 

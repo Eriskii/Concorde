@@ -49,8 +49,9 @@ impl Chk<'_> {
                         out.push(None);
                     }
                 }
-                // A trait bound's bindings (`dyn Future<Output = T>`) are its caller's (`lower_dyn`).
-                k::ASSOC_BINDING if b.kind[b.parent[seg as usize] as usize] == k::TRAIT_BOUND => {}
+                // A trait bound's bindings (`dyn Future<Output = T>`, a bare `Iterator<Item = T>`) are its caller's
+                // (`lower_dyn`).
+                k::ASSOC_BINDING if self.is_trait_holder(bi, b.parent[seg as usize]) => {}
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }
@@ -193,6 +194,19 @@ impl Chk<'_> {
         self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0])
     }
 
+    /// A trait bound, or a type path that names a trait (a bare trait object).
+    fn is_trait_holder(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        match b.kind[n as usize] {
+            k::TRAIT_BOUND => true,
+            k::TY_PATH => {
+                let r = b.res[n as usize];
+                res::class(r) == res::DEF && self.w.kind(res::payload(r)) == dk::TRAIT
+            }
+            _ => false,
+        }
+    }
+
     /// A type path that names a const item or a const parameter (a const generic argument).
     fn is_const_path(&self, bi: usize, n: u32) -> bool {
         let b = self.bodies[bi];
@@ -280,6 +294,7 @@ impl Chk<'_> {
                     }
                     // An `extern` type (`VTable` behind `DynMetadata`): the foreign type, as the header lowering makes it.
                     dk::FOREIGN_TY => self.mk(tk::FOREIGN, d, 0),
+                    dk::TRAIT => self.lower_bare_dyn(bi, n, d),
                     _ => {
                         self.unsupported(bi, "type path to a non-type");
                         ty::ERROR

@@ -1668,6 +1668,18 @@ Further items of check7's (rule numbers 320-339 being used up):
   steps up to the last overloaded one are the callee's adjustments, which the lowering applies before peeling the
   rest (tests/ui `autoderef-arc-boxed-closure-call`).
 
+### Higher-ranked types and bare trait objects (agent "hrfn", 2026-12-13; rules 440-459 are hrfn's)
+
+440. **Bare trait objects** (editions 2015 and 2018; rustc's `TraitObjectSyntax::None`): a type path that names a
+    trait is the object type `dyn Trait` with the path's arguments and bindings, in headers (concorde-ty
+    `kids.metal`, `bare_trait_kids`: an `OP_PATH` with `info.z = 8`, whose kids are the trait's arguments, explicit
+    then defaults, or the tuple of a `Fn(A) -> R` sugar, then the binding terms; `lower.metal` builds the `DYN` list
+    of `OP_DYN` from them, an auto trait alone as an object without principal) and in bodies (`lower_dyn.rs`,
+    `lower_bare_dyn`). Later editions reject such a path, so no edition check is needed. autocfg's `fn cause(&self)
+    -> Option<&error::Error>` lowered to `Option<&{error}>` (num-traits' build script failed). Not done: `Tr + Send`
+    and `&(Tr + 'a)` without `dyn` are parse errors (the parser makes `+` after a path type a bound list only after
+    `dyn`, `impl` and `for<..>`).
+
 ### Real crates (agent "corpus", 2026-12-13; rules 460-479 are corpus's)
 
 460. **An array literal without an expectation coerces its elements in order** (`genr.rs`, `surely_unexpected`; the

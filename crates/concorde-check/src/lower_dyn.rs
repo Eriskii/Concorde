@@ -1,5 +1,6 @@
 //! `dyn Trait<Args, Assoc = T> + Auto` written inside bodies: the interner's object type
 //! `[principal | NONE, #autos, autos.., #args, args.., #bindings, (item, term)..]`, autos sorted by def, bindings by item.
+//! A bare trait path (`&Tr`, `Box<Fn(u8) -> u8>`, editions 2015 and 2018) is the same object type.
 
 use crate::ast::k;
 use crate::cx::Chk;
@@ -31,49 +32,81 @@ impl Chk<'_> {
                 return ty::ERROR;
             }
             principal = tr;
-            let Some(&seg) =
-                b.children(bound).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect::<Vec<_>>().last()
-            else {
+            if !self.dyn_principal(bi, bound, tr, &mut args, &mut binds) {
                 return ty::ERROR;
-            };
-            let me = ty::ERROR;
-            if b.fl(seg) & k::F_PAREN_ARGS != 0 {
-                let tys: Vec<u32> =
-                    b.children(seg).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize])).collect();
-                let has_ret = b.fl(seg) & k::F_HAS_RET != 0;
-                let (ins, ret) =
-                    if has_ret { (&tys[..tys.len() - 1], Some(tys[tys.len() - 1])) } else { (&tys[..], None) };
-                let ins: Vec<u32> = ins.iter().map(|&c| self.lower_ty(bi, c)).collect();
-                args.push(self.tuple(&ins));
-                let rt = ret.map_or(ty::UNIT, |c| self.lower_ty(bi, c));
-                binds.push((self.lang.fn_once_output, rt));
-            } else {
-                let given = self.seg_args(bi, seg).unwrap_or_default();
-                let all = self.complete_args(
-                    tr,
-                    &[Some(me)].iter().copied().chain(given.iter().copied()).collect::<Vec<_>>(),
-                    false,
-                );
-                args.extend_from_slice(&all[1..]);
-                for ab in b.children(seg).filter(|&c| b.kind[c as usize] == k::ASSOC_BINDING).collect::<Vec<_>>() {
-                    if b.fl(ab) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) != 0 {
-                        continue;
-                    }
-                    let Some(tn) = b.children(ab).last() else { continue };
-                    let term = self.lower_ty(bi, tn);
-                    if let Some((item, _)) = self.trait_item(tr, &[me], b.payload[ab as usize], NS_TYPE, 0) {
-                        binds.push((item, term));
-                    }
+            }
+        }
+        self.mk_dyn(principal, autos, &args, binds)
+    }
+
+    /// A type path naming a trait: a trait object without `dyn` (editions 2015 and 2018, rustc's
+    /// `TraitObjectSyntax::None`; later editions reject it). An auto trait alone is an object with no principal.
+    pub fn lower_bare_dyn(&mut self, bi: usize, n: u32, tr: u32) -> u32 {
+        if self.w.flags(tr) & dyf::AUTO != 0 {
+            return self.mk_dyn(u32::MAX, vec![tr], &[], vec![]);
+        }
+        let (mut args, mut binds) = (vec![], vec![]);
+        if !self.dyn_principal(bi, n, tr, &mut args, &mut binds) {
+            return ty::ERROR;
+        }
+        self.mk_dyn(tr, vec![], &args, binds)
+    }
+
+    /// The arguments and bindings of the principal trait `tr`, written in the last path segment of `holder` (a
+    /// `TRAIT_BOUND`, or a bare trait's `TY_PATH`).
+    fn dyn_principal(
+        &mut self,
+        bi: usize,
+        holder: u32,
+        tr: u32,
+        args: &mut Vec<u32>,
+        binds: &mut Vec<(u32, u32)>,
+    ) -> bool {
+        let b = self.bodies[bi];
+        let Some(&seg) = b.children(holder).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect::<Vec<_>>().last()
+        else {
+            return false;
+        };
+        let me = ty::ERROR;
+        if b.fl(seg) & k::F_PAREN_ARGS != 0 {
+            let tys: Vec<u32> =
+                b.children(seg).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize])).collect();
+            let has_ret = b.fl(seg) & k::F_HAS_RET != 0;
+            let (ins, ret) = if has_ret { (&tys[..tys.len() - 1], Some(tys[tys.len() - 1])) } else { (&tys[..], None) };
+            let ins: Vec<u32> = ins.iter().map(|&c| self.lower_ty(bi, c)).collect();
+            args.push(self.tuple(&ins));
+            let rt = ret.map_or(ty::UNIT, |c| self.lower_ty(bi, c));
+            binds.push((self.lang.fn_once_output, rt));
+        } else {
+            let given = self.seg_args(bi, seg).unwrap_or_default();
+            let all = self.complete_args(
+                tr,
+                &[Some(me)].iter().copied().chain(given.iter().copied()).collect::<Vec<_>>(),
+                false,
+            );
+            args.extend_from_slice(&all[1..]);
+            for ab in b.children(seg).filter(|&c| b.kind[c as usize] == k::ASSOC_BINDING).collect::<Vec<_>>() {
+                if b.fl(ab) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) != 0 {
+                    continue;
+                }
+                let Some(tn) = b.children(ab).last() else { continue };
+                let term = self.lower_ty(bi, tn);
+                if let Some((item, _)) = self.trait_item(tr, &[me], b.payload[ab as usize], NS_TYPE, 0) {
+                    binds.push((item, term));
                 }
             }
         }
+        true
+    }
+
+    fn mk_dyn(&mut self, principal: u32, mut autos: Vec<u32>, args: &[u32], mut binds: Vec<(u32, u32)>) -> u32 {
         autos.sort_unstable();
         autos.dedup();
         binds.sort_unstable();
         let mut l = vec![principal, autos.len() as u32];
         l.extend(&autos);
         l.push(args.len() as u32);
-        l.extend(&args);
+        l.extend(args);
         l.push(binds.len() as u32);
         for (i, t) in binds {
             l.extend([i, t]);

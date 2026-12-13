@@ -3,7 +3,8 @@
 // plan (which bound provides an associated type, through which supertraits) is computed here from resolver tables.
 //
 // OP_PATH `info`: z = 0 ok, else an error (1 missing default, 3 unresolved, 4 alias without a type, 5 unsupported
-// form, 6 no bound provides the name) or 7 (alias with parameters: a use site that gets an instance). For a plain path x = explicit args (kids [explicit..,
+// form, 6 no bound provides the name) or 7 (alias with parameters: a use site that gets an instance) or 8 (a bare trait
+// object, `bare_trait_kids`). For a plain path x = explicit args (kids [explicit..,
 // defaults..]). For a type-relative or qualified path x = an_t | nh << 8 | an_g << 16 | mode << 28, y = the assoc
 // item, kids = [qself or candidate W, trait args.., defaults.., hops.., gat args..] with modes: 1 `<T as Tr>::Name`,
 // 2 `<T as Tr>::Name` found in a supertrait, 3 `P::Name` through a bound of parameter P, 4 `Self::Name` in a trait,
@@ -120,6 +121,52 @@ inline uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
     return s < end ? s : NONE;
 }
 
+// A type path naming a trait `td` (last segment `seg`): a trait object without `dyn` (editions 2015 and 2018, rustc's
+// `TraitObjectSyntax::None`; later editions reject it). info = (0, the trait's argument count, 8, 0); kids = its
+// arguments (the explicit ones, then the defaults of the missing ones; the `Fn(A, B) -> R` sugar: the tuple of the
+// inputs), then one term per associated type binding with OP_DYN's aux words (2 = a binding, 3 = a binding to `()`).
+inline uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, thread Kids& k) {
+    uint4 info = uint4(0u, 0u, 8u, 0u);
+    if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; return info; }
+    uint hops[3];
+    uint nh = 0u;
+    if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
+        uint kw = kid_w(c, seg);
+        if (kw == NONE) { info.z = 3u; return info; }
+        push_kid(k, w, kw);
+        info.y = 1u;
+        uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
+        uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg, c.nt.fu) : NONE;
+        if (item != NONE) {
+            if (ret != NONE && kid_w(c, ret) != NONE) push_kid_aux(k, w, kid_w(c, ret), (2u << 28) | item);
+            else push_kid_aux(k, w, kw, (3u << 28) | item);
+        }
+        return info;
+    }
+    uint tn = c.nt.d0[td].x;
+    uint own = c.ginfo[tn].x - 1u;
+    uint an = push_seg_args(c, k, w, seg);
+    if (an > own || !push_defaults(c, k, w, tn, own, an)) { info.z = 1u; return info; }
+    info.y = own;
+    uint a = seg + 1u, aend = seg + c.size[seg], fa = 0u;
+    while (a < aend) {
+        FUEL_STEP(c.nt.fu, fa, DYN_ARGS);
+        if (kind_of(c.head[a]) == K_ASSOC_BINDING && (flags_of(c.head[a]) & A_F_ASSOC_BOUND) == 0u) {
+            uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.payload[a], hops, nh);
+            uint x = a + 1u, xend = a + c.size[a], term = NONE, fx = 0u;
+            while (x < xend && term == NONE) {
+                FUEL_STEP(c.nt.fu, fx, DYN_TERM);
+                uint xk = kind_of(c.head[x]);
+                if (is_ty_kind(xk) || xk == K_CONST_ARG) term = x;
+                x += c.size[x];
+            }
+            if (item != NONE && kid_w(c, term) != NONE) push_kid_aux(k, w, kid_w(c, term), (2u << 28) | item);
+        }
+        a += c.size[a];
+    }
+    return info;
+}
+
 inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k) {
     uint4 info = uint4(0u, 0u, 0u, 0u);
     uint h = c.head[node];
@@ -144,6 +191,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
     uint pay = res_payload(res);
     if (!qself && rest == 0u) {
         uint seg = nth_seg(c, ch, end, nseg - 1u);
+        if (cls == RC_DEF && (c.nt.d0[pay].y & 0xFFu) == DK_TRAIT) return bare_trait_kids(c, w, seg, pay, k);
         info.x = (seg == NONE) ? 0u : push_seg_args(c, k, w, seg);
         if (cls == RC_SELF_TY_ALIAS) {
             uint4 di = c.nt.d0[pay];

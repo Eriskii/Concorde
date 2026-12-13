@@ -661,14 +661,19 @@ impl<'m> Interp<'m> {
             }
             OP_FPTOSI | OP_FPTOUI => {
                 let x = f64_of(self, if sub == 0 { TY_F32 } else { TY_F64 }, a)?;
-                let bits = size(ty) as u32 * 8;
-                let r = if op.code == OP_FPTOSI {
-                    let (lo, hi) = (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1) - 1.0);
-                    if x.is_nan() { 0 } else { x.clamp(lo, hi) as i128 as u128 }
-                } else if x.is_nan() {
-                    0
-                } else {
-                    x.clamp(0.0, 2f64.powi(bits as i32) - 1.0) as u128
+                // Rust's `as` at the width: saturating, NaN to 0. (A clamp to `2^63 - 1` as an `f64` is `2^63`, which
+                // wrapped to `i64::MIN`: `f32::INFINITY as i8` evaluated to -128 through the 64-bit conversion.)
+                let r = match (op.code == OP_FPTOSI, size(ty)) {
+                    (true, 1) => x as i8 as i128 as u128,
+                    (true, 2) => x as i16 as i128 as u128,
+                    (true, 4) => x as i32 as i128 as u128,
+                    (true, 8) => x as i64 as i128 as u128,
+                    (true, _) => x as i128 as u128,
+                    (false, 1) => x as u8 as u128,
+                    (false, 2) => x as u16 as u128,
+                    (false, 4) => x as u32 as u128,
+                    (false, 8) => x as u64 as u128,
+                    (false, _) => x as u128,
                 };
                 self.wr(ty, d, r)?;
             }

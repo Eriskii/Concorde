@@ -81,12 +81,7 @@ impl Cols {
             &mut self.payload,
             &mut self.flags,
         ] {
-            let s = c.as_mut_slice();
-            let n = n.min(s.len());
-            // One write per 16 KiB page (4096 words).
-            for i in (0..n).step_by(4096) {
-                unsafe { std::ptr::write_volatile(&mut s[i], 0) };
-            }
+            upload::touch(c.as_mut_slice(), n);
         }
     }
 }

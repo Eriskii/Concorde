@@ -14,7 +14,7 @@ pub fn library_dir() -> PathBuf {
     PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
 }
 
-/// The whole std graph (stdarch and portable-simd included, like the old harness), expanded, resolved, collected.
+/// The whole std graph (stdarch and portable-simd included), expanded, resolved, collected.
 pub fn world() -> &'static World {
     // The Metal context is not `Sync`; the GPU tests run one at a time (`--test-threads=1`) and the world is read-only.
     struct Shared(World);

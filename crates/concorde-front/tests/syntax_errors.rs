@@ -29,7 +29,7 @@ fn fails_at(name: &str, src: &str, what: &str, line_col: &str) {
 
 #[test]
 fn parse_errors_fail_the_front_with_their_position() {
-    // In a body (it used to run as an empty `main`).
+    // In a body (not an empty `main`).
     fails_at("body", "fn main() {\n    let x = 1 +;\n}\n", "parse error: ", "2:16");
     // In a macro's output: the call is named.
     fails_at(
@@ -38,7 +38,7 @@ fn parse_errors_fail_the_front_with_their_position() {
         "macro's output",
         "3:13",
     );
-    // In an item header (it used to lose `main`).
+    // In an item header (`main` is not lost).
     fails_at("header", "fn main() {}\nstruct ;\n", "parse error: ", "2:8");
 }
 

@@ -3,12 +3,11 @@
 //! Right after `Expander::start`, every body leaf that is live and linked already (`bodies::unparsed_leaves`) is a
 //! plain copy of tokens the loader read. Their tokens are gathered and parsed in one deep fragment batch, committed
 //! at once (`Parser::begin_frags`) and waited for by the first body round, after item expansion. That round stages its
-//! leaves exactly as before (same token buffer, same order); a piece that copies the same tokens for the same leaf
+//! leaves as any round does (same token buffer, same order); a piece that copies the same tokens for the same leaf
 //! takes its nodes from the early batch, the others are parsed then (the longest ~30% of their tokens by the CPU twin
 //! while the GPU parses the rest: the GPU parse is bound by the depth of its longest units), and the outputs are put
 //! together piece by piece into the arena that one parse of the whole staged range gives: a unit's nodes are
-//! contiguous, ordered by token, and depend on its tokens and entry only. `CONCORDE_EARLY_PARSE=0` turns it off (same
-//! arena either way).
+//! contiguous, ordered by token, and depend on its tokens and entry only.
 
 use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
 use concorde_expand::arena::{Arena, NONE, k};
@@ -40,9 +39,9 @@ fn entry_of(ex: &Expander, leaf: u32) -> Option<u32> {
 
 impl Early {
     /// Gathers the tokens of the leaves that are live and linked now and commits their parse. `None` if there are
-    /// too few of them, if expansion already left bodies out (`defer`), or if it is turned off.
+    /// too few of them or if expansion already left bodies out (`defer`).
     pub fn start(ex: &Expander, gpu: Gpu) -> Result<Option<Early>, String> {
-        if std::env::var_os("CONCORDE_EARLY_PARSE").is_some_and(|v| v == "0") || !ex.deferred.is_empty() {
+        if !ex.deferred.is_empty() {
             return Ok(None);
         }
         let t0 = std::time::Instant::now();
@@ -205,9 +204,8 @@ impl Early {
 }
 
 /// Which of the late pieces `late` (lengths `len`, `total` tokens in all) the CPU twin parses: the longest ones, up to
-/// `share` percent of the tokens (`CONCORDE_LATE_CPU` overrides); none when the GPU would not be used.
-fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, share: usize) -> Vec<bool> {
-    let pct = std::env::var("CONCORDE_LATE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(share);
+/// `pct` percent of the tokens; all of them when the GPU would not be used.
+fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, pct: usize) -> Vec<bool> {
     if total < GPU_MIN_TOKENS {
         return vec![true; late.len()];
     }
@@ -256,28 +254,15 @@ fn gather(
         toks.aux.as_mut_slice().as_mut_ptr(),
     );
     let t = &ex.toks;
-    let next = std::sync::atomic::AtomicUsize::new(0);
     const BLOCK: usize = 512;
-    let n_blocks = ranges.len().div_ceil(BLOCK);
-    let work = |_id: usize| {
-        loop {
-            let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if blk >= n_blocks {
-                break;
-            }
-            for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
-                let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
-                let d = starts[i] as usize;
-                // SAFETY: range `i` owns `d..d + (b - a)` of the columns, which hold `n` tokens.
-                unsafe { out.copy(t, a, b, d) };
-            }
+    ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
+        for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
+            let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
+            let d = starts[i] as usize;
+            // SAFETY: range `i` owns `d..d + (b - a)` of the columns, which hold `n` tokens.
+            unsafe { out.copy(t, a, b, d) };
         }
-    };
-    if n_blocks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run_claimed(&work);
-    } else {
-        work(0);
-    }
+    });
     Ok((toks, starts, n))
 }
 
@@ -365,29 +350,17 @@ impl<'a> Part<'a> {
         // Per range of nodes, the first root of each piece met in it (pieces come in node order).
         let ranges = n.div_ceil(BLOCKS_RANGE);
         let firsts: Vec<std::sync::Mutex<Vec<(usize, u32)>>> = (0..ranges).map(|_| Default::default()).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let r = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if r >= ranges {
-                    break;
+        pool.for_each_claimed(ranges, 2, |r| {
+            let mut out = vec![];
+            let lo = r * BLOCKS_RANGE;
+            for (i, _) in parent[lo..(lo + BLOCKS_RANGE).min(n)].iter().enumerate().filter(|x| *x.1 == NONE) {
+                let p = piece_of(lo + i);
+                if out.last().is_none_or(|&(q, _)| q != p) {
+                    out.push((p, (lo + i) as u32));
                 }
-                let mut out = vec![];
-                let lo = r * BLOCKS_RANGE;
-                for (i, _) in parent[lo..(lo + BLOCKS_RANGE).min(n)].iter().enumerate().filter(|x| *x.1 == NONE) {
-                    let p = piece_of(lo + i);
-                    if out.last().is_none_or(|&(q, _)| q != p) {
-                        out.push((p, (lo + i) as u32));
-                    }
-                }
-                *firsts[r].lock().unwrap() = out;
             }
-        };
-        if ranges > 1 && pool.threads() > 1 {
-            pool.run_claimed(&work);
-        } else {
-            work(0);
-        }
+            *firsts[r].lock().unwrap() = out;
+        });
         let mut first = vec![u32::MAX; pieces];
         for f in firsts {
             for (p, i) in f.into_inner().unwrap() {
@@ -440,43 +413,30 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
     let out = SendCols(ptrs);
-    let next = std::sync::atomic::AtomicUsize::new(0);
     const BLOCK: usize = 256;
-    let n_blocks = src.len().div_ceil(BLOCK);
-    let work = |_id: usize| {
-        loop {
-            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if b >= n_blocks {
-                break;
-            }
-            for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
-                let (w, p) = src[i];
-                let [head, parent, size, tok_lo, tok_hi, payload] = parts[w].cols;
-                let (n0, n1) = blk[w][p];
-                // Tokens to global indices, parents to arena indices.
-                let dt = st.starts[i].wrapping_sub(parts[w].at[p]);
-                let dn = ((base + dst[i]) as u32).wrapping_sub(n0);
-                for j in n0 as usize..n1 as usize {
-                    let d = dst[i] + (j - n0 as usize);
-                    let (h, pl) = (head[j], payload[j]);
-                    // SAFETY: piece `i` owns `dst[i]..dst[i] + (n1 - n0)` of the reserved range.
-                    unsafe {
-                        out.set(0, d, h);
-                        out.set(1, d, if parent[j] == NONE { NONE } else { parent[j].wrapping_add(dn) });
-                        out.set(2, d, size[j]);
-                        out.set(3, d, tok_lo[j].wrapping_add(dt));
-                        out.set(4, d, tok_hi[j].wrapping_add(dt));
-                        out.set(5, d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
-                    }
+    ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
+        for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
+            let (w, p) = src[i];
+            let [head, parent, size, tok_lo, tok_hi, payload] = parts[w].cols;
+            let (n0, n1) = blk[w][p];
+            // Tokens to global indices, parents to arena indices.
+            let dt = st.starts[i].wrapping_sub(parts[w].at[p]);
+            let dn = ((base + dst[i]) as u32).wrapping_sub(n0);
+            for j in n0 as usize..n1 as usize {
+                let d = dst[i] + (j - n0 as usize);
+                let (h, pl) = (head[j], payload[j]);
+                // SAFETY: piece `i` owns `dst[i]..dst[i] + (n1 - n0)` of the reserved range.
+                unsafe {
+                    out.set(0, d, h);
+                    out.set(1, d, if parent[j] == NONE { NONE } else { parent[j].wrapping_add(dn) });
+                    out.set(2, d, size[j]);
+                    out.set(3, d, tok_lo[j].wrapping_add(dt));
+                    out.set(4, d, tok_hi[j].wrapping_add(dt));
+                    out.set(5, d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
                 }
             }
         }
-    };
-    if n_blocks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run_claimed(&work);
-    } else {
-        work(0);
-    }
+    });
     let a = &mut ex.arena;
     // SAFETY: every element of `base..base + total` was written above (the blocks tile the reserved range).
     unsafe {

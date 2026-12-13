@@ -42,6 +42,15 @@ unsafe extern "C" {
 
 /// 0 unknown, 1 off, 2 on.
 static STATE: AtomicU8 = AtomicU8::new(0);
+/// Whether the front half's diagnostics on stderr are on (`CONCORDE_FRONT_TRACE`, any value: each stage's and round's
+/// numbers) and, for a non-empty `word`, whether the value lists it (comma-separated: `files`, the loader's line per
+/// file; `imports`, the imports that found nothing; `errors`, every syntax error).
+pub fn front(word: &str) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let v = VALUE.get_or_init(|| std::env::var("CONCORDE_FRONT_TRACE").ok());
+    v.as_deref().is_some_and(|v| word.is_empty() || v.split(',').any(|w| w == word))
+}
+
 /// `CLOCK_UPTIME_RAW` nanoseconds at `exec` (estimated from the process's start time).
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);

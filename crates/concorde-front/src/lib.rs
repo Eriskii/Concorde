@@ -32,11 +32,8 @@ pub use world::{World, WorldRest};
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are
 /// compiled and the pipelines created on boot threads while the loader reads files (without it the first use of each
-/// kernel creates its pipeline, about 3.5 ms of the first type-stage encode). `CONCORDE_FRONT_PREWARM=0` turns it off.
+/// kernel creates its pipeline, about 3.5 ms of the first type-stage encode).
 pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
-    if std::env::var_os("CONCORDE_FRONT_PREWARM").is_some_and(|v| v == "0") {
-        return vec![];
-    }
     let mut v = concorde_gpu::all_specs();
     v.extend(concorde_resolve::specs(&[]));
     v.extend(concorde_ty::specs(&[]));

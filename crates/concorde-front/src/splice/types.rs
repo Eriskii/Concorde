@@ -4,7 +4,7 @@
 //! the type stage lowers it as the base type, and layout reads the valid range from the call's tokens
 //! (`concorde_ty::dump::pattern`). In an impl header (`impl Copy for pattern_type!(*const T is !null)`) the base type
 //! would make the impl a duplicate of the base type's own (or a blanket impl), so there the call is emitted
-//! unexpanded and the impl keeps its error type, as before.
+//! unexpanded and the impl keeps its error type.
 
 use super::Cx;
 use concorde_expand::arena::{NONE, k};

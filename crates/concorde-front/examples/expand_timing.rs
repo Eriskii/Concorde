@@ -42,16 +42,14 @@ fn once(lib: std::path::PathBuf) {
     let adapt = ms(t);
     drop(sp);
     let mut syn = syn_thread.join().unwrap().expect("parser");
-    // As `run` does once the device is up (`CONCORDE_POOL_QOS=utility` leaves them).
+    // As `run` does once the device is up.
     concorde_cpu::note_boot_done();
     if concorde_cpu::boot_done() {
         concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
         syn.set_qos(concorde_cpu::after_boot());
     }
-    // As `run` does (`CONCORDE_FRONT_ROOM=0` leaves it out).
-    let room = std::env::var_os("CONCORDE_FRONT_ROOM")
-        .is_none_or(|v| v != "0")
-        .then(|| adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10));
+    // As `run` does.
+    let room = adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10);
     let t = Instant::now();
     let sp = trace::span("front: expander start");
     ex.start();
@@ -59,14 +57,10 @@ fn once(lib: std::path::PathBuf) {
     drop(sp);
     let t = Instant::now();
     let sp = trace::span("front: item expansion round 0");
-    // As `run` does (`CONCORDE_FRONT_PREFAULT_PARSE=0` leaves it out).
-    if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
-        let tokens = ld.n_tokens * 2 / 5;
-        drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
-    }
-    if let Some(r) = room {
-        r.join();
-    }
+    // As `run` does.
+    let tokens = ld.n_tokens * 2 / 5;
+    drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    room.join();
     ex.round(&mut syn).expect("round 0");
     let round0 = ms(t);
     drop(sp);

@@ -1783,6 +1783,15 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
     `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
 
+(Rules 420-439: agent "lower5".)
+
+420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**
+    (`genr.rs`, `tuple_expected`; rustc's `check_expr_addr_of`, `check_expr_tup`): in `&[(1, &[7, 8, 9]), (2, &[5])]`
+    against `&[(u64, &[u8])]` the first tuple (an array's first element has the array's expectation, rule 62) had none,
+    so its `&[7, 8, 9]` was a `&[i32; 3]`: the static's value had length 1 and 4-byte elements, a `&[u8]` before a `u8`
+    read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
+    M4 `f54_borrowed_tuple_arrays`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

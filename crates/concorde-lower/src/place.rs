@@ -32,15 +32,18 @@ impl Fx<'_, '_, '_> {
     /// A fresh frame object: a slot for at most 16 bytes, else in the far area.
     pub fn obj(&mut self, size: u32, align: u32) -> Pl {
         let align = align.max(1);
-        // In a coroutine body every object lives in the coroutine's body area (its address must survive a suspension).
+        // In a coroutine body an object lives in the coroutine when it is live across a suspension, else in the frame
+        // (`coro_live.rs` decides when the body is finished).
         if let Some(c) = self.coro.as_mut() {
             if align > 16 {
                 c.too_aligned = true;
             }
-            let a = align.min(16);
-            let o = (c.stor_size + a - 1) & !(a - 1);
-            c.stor_size = o + size;
-            return Pl { b: Base::Ptr(c.stor), off: o, meta: None };
+            let id = c.objs.len() as u32;
+            let stmt = c.stmt_objs.len().checked_sub(1).map_or(u32::MAX, |d| d as u32);
+            c.objs.push(crate::fx::CoroObj { size, align: align.min(16), niche: None, stmt, scoped: false });
+            // Whatever a fresh object held before this point is dead.
+            self.coro_event(crate::coro_live::EV_ALLOC, id);
+            return Pl { b: Base::Obj(id), off: 0, meta: None };
         }
         if size > 16 {
             let a = align.max(8);
@@ -65,9 +68,16 @@ impl Fx<'_, '_, '_> {
         self.b.konst_new(ty, v)
     }
 
-    /// Pointer to the place.
+    /// Pointer to the place. The address of a coroutine object escapes: a borrow (`addr_as` for one whose use is
+    /// known).
     pub fn addr(&mut self, p: Pl) -> Slot {
+        self.addr_as(p, crate::coro_live::EV_BORROW)
+    }
+
+    /// Pointer to the place; for a coroutine object, `kind` says what the pointer is for (`coro_live::EV_*`).
+    pub fn addr_as(&mut self, p: Pl, kind: u8) -> Slot {
         match p.b {
+            Base::Obj(o) => self.obj_addr(o, p.off, kind),
             Base::Fr(o) => {
                 let d = self.tmp(TY_PTR);
                 self.b.frame_addr(d, o + p.off);
@@ -97,7 +107,7 @@ impl Fx<'_, '_, '_> {
             }
             Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
             _ => {
-                let a = self.addr(p);
+                let a = self.addr_as(p, crate::coro_live::EV_USE);
                 self.b.load(ty, d, a, 0);
             }
         }
@@ -112,7 +122,7 @@ impl Fx<'_, '_, '_> {
             }
             Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
             _ => {
-                let a = self.addr(p);
+                let a = self.addr_as(p, self.write_kind(p, sz));
                 self.b.store(ty, a, v, 0);
             }
         }
@@ -130,7 +140,8 @@ impl Fx<'_, '_, '_> {
                 return;
             }
         }
-        let (d, s) = (self.addr(dst), self.addr(src));
+        let kind = self.write_kind(dst, n);
+        let (d, s) = (self.addr_as(dst, kind), self.addr_as(src, crate::coro_live::EV_USE));
         self.b.op(OP_MEMCPY, TY_I8, 0, d, s, n);
     }
 

@@ -77,8 +77,9 @@ impl Fx<'_, '_, '_> {
             args.push((TY_PTR, self.sret.unwrap()));
             None
         } else if rabi == Abi::Ind {
+            // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call).
             let p = self.obj(rtl.size, rtl.align);
-            let a = self.addr(p);
+            let a = self.addr_as(p, crate::coro_live::EV_DEF);
             args.push((TY_PTR, a));
             Some(p)
         } else {
@@ -91,9 +92,10 @@ impl Fx<'_, '_, '_> {
                 Abi::W8 => args.push((TY_I64, self.word(v, tl.size)?)),
                 Abi::W16 => args.push((TY_I128, self.dword(v, tl.size)?)),
                 Abi::Ind => {
+                    // A copy the callee owns: it reads it during the call (`EV_USE`).
                     let p = self.obj(tl.size, tl.align);
                     self.store_v(p, v, &tl);
-                    let a = self.addr(p);
+                    let a = self.addr_as(p, crate::coro_live::EV_USE);
                     args.push((TY_PTR, a));
                 }
             }
@@ -264,7 +266,7 @@ impl Fx<'_, '_, '_> {
                         let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def, args });
                         let pl = self.obj(8, 8);
                         self.st(pl, TY_PTR, p);
-                        let pp = self.addr(pl);
+                        let pp = self.addr_as(pl, crate::coro_live::EV_USE);
                         vals.insert(0, (V::Sc(pp, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ct, 0)));
                         return self.emit_call(Target::Direct(f), &vals, ret);
                     }
@@ -1107,7 +1109,7 @@ impl Fx<'_, '_, '_> {
             Some(CClass::Ignore) | None => None,
             Some(_) => {
                 let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
-                Some((m, self.addr(m)))
+                Some((m, self.addr_as(m, crate::coro_live::EV_DEF)))
             }
         };
         if let (Some(CClass::Indirect), Some((_, p))) = (rclass, rmem) {

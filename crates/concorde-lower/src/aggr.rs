@@ -86,7 +86,8 @@ impl Fx<'_, '_, '_> {
                 self.copy(p.at(i * etl.size), p, etl.size);
             }
         } else {
-            let base = self.addr(p);
+            // (Filling the elements: a write, not a borrow.)
+            let base = self.addr_as(p, crate::coro_live::EV_PART);
             let i = self.b.slot(TY_I64);
             let one = self.konst(TY_I64, 1);
             self.b.copy(TY_I64, i, one);

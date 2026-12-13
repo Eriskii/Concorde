@@ -2,7 +2,7 @@
 //! read. `Resolved` is the output; every field is documented in `FORMAT.md`.
 
 use crate::consts::{self, N_WK, slot};
-use crate::input::ResolveInput;
+use crate::input::{Hygiene, ResolveInput};
 use concorde_gpu::{GpuBuffer, MetalContext};
 
 /// Mirrors `struct Params` in `shaders/tables.metal`.
@@ -200,6 +200,16 @@ pub struct ResolveStats {
     pub retries: usize,
     /// Per command buffer (`crate::bound`): its name, the steps its threads took, its pools, its worst case in ms.
     pub fuel: Vec<(&'static str, u64, u64, f64)>,
+}
+
+impl Resolved {
+    /// The hygiene tables the kernels bind (`tok_ctx`, `ctx_crate`), placeholders without hygiene.
+    pub(crate) fn hygiene_bufs<'a>(&'a self, hyg: Option<Hygiene<'a>>) -> (&'a GpuBuffer<u32>, &'a GpuBuffer<u32>) {
+        match hyg {
+            Some(h) => (h.tok_ctx, h.ctx_crate),
+            None => (&self.dummy, &self.dummy2),
+        }
+    }
 }
 
 fn a<T: Copy>(ctx: &MetalContext, n: usize) -> Result<GpuBuffer<T>, String> {

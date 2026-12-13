@@ -72,15 +72,12 @@ pub struct LoadOptions {
     pub proc_macro: bool,
     /// Also load libtest (`test`, `getopts`, `rustc_std_workspace_std`): the user crate says `extern crate test`.
     pub test: bool,
-    /// Place each level in the global columns on a background thread while the next level is read and lexed
-    /// (default); `false` places it before going on, for measuring.
-    pub overlap_placement: bool,
     /// Load with the streaming loader (default): one job on one pool, files lexed, walked, parsed and placed as they
     /// are found. `false` loads level by level (the slower, exact reference; also what the streaming loader falls
     /// back to when its discovery on tokens disagrees with the arena's).
     pub stream: bool,
     /// Streaming loader: a file of at least this many bytes is lexed and parsed in pieces on several workers
-    /// (`stream/split.rs`); 0 never splits. Default 512 KiB (`CONCORDE_LOAD_SPLIT` overrides it, for measuring).
+    /// (`stream/split.rs`); 0 never splits. Default 512 KiB.
     pub split_bytes: usize,
     pub capacity: Capacity,
 }
@@ -97,9 +94,8 @@ impl LoadOptions {
             doc_includes: false,
             proc_macro: false,
             test: false,
-            overlap_placement: true,
             stream: true,
-            split_bytes: std::env::var("CONCORDE_LOAD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10),
+            split_bytes: 512 << 10,
             capacity: Capacity::default(),
         }
     }

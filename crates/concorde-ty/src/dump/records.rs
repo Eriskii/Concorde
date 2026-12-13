@@ -242,16 +242,7 @@ impl Dump<'_> {
             s.push('!');
         }
         s.push_str(&self.path(trait_def));
-        if elems.len() > 1 {
-            s.push('<');
-            for (i, &e) in elems[1..].iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                p.arg(e, &mut s);
-            }
-            s.push('>');
-        }
+        p.arg_list(&elems[1..], "<", ">", &mut s);
         s
     }
 
@@ -259,14 +250,12 @@ impl Dump<'_> {
     pub fn pred_records(&self) -> Vec<Rec> {
         use crate::consts::pk;
         let n = self.l.crows.as_slice()[0] as usize;
-        let (r0, r1) = (self.l.prow0.as_slice(), self.l.prow1.as_slice());
+        let r0 = self.l.prow0.as_slice();
         let p = self.printer();
         let mut out = Vec::new();
-        for i in 0..n {
-            let (row, src) = (r0[i], r1[i]);
+        for &row in &r0[..n] {
             let (kind, tags, flags) = (row[1] & 0xFF, (row[1] >> 8) & 0xFF, row[1] >> 16);
             let Some(owner) = self.def_of(row[0]) else { continue };
-            let _ = src;
             let text = match kind {
                 pk::TRAIT => self.clause_text(row[2], row[3], flags & 1 != 0),
                 pk::HOST => format!("{{host-effect {}}}", self.clause_text(row[2], row[3], false)),
@@ -306,17 +295,7 @@ impl Dump<'_> {
         let args = self.l.interner.view().list(o);
         let tdef = concorde_resolve::consts::res::payload(res);
         let mut s = self.path(tdef);
-        if args.len() > 1 {
-            s.push('<');
-            let p = self.printer();
-            for (i, &a) in args[1..].iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                p.arg(a, &mut s);
-            }
-            s.push('>');
-        }
+        self.printer().arg_list(args.get(1..).unwrap_or(&[]), "<", ">", &mut s);
         s
     }
 }

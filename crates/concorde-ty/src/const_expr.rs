@@ -30,7 +30,8 @@ struct P<'a> {
     name: &'a dyn Fn(&str) -> Option<i128>,
 }
 
-fn prec(op: &str) -> Option<u8> {
+/// Binding power of a binary operator.
+pub(crate) fn prec(op: &str) -> Option<u8> {
     Some(match op {
         "|" => 1,
         "^" => 2,
@@ -126,7 +127,7 @@ impl P<'_> {
                 {
                     return match item {
                         "MAX" if signed => Some((1i128 << (bits - 1)) - 1),
-                        "MAX" => Some(((1u128 << bits) - 1) as i128),
+                        "MAX" => Some((u128::MAX >> (128 - bits)) as i128),
                         "MIN" if signed => Some(-(1i128 << (bits - 1))),
                         "MIN" => Some(0),
                         "BITS" => Some(bits as i128),
@@ -198,6 +199,7 @@ mod tests {
         assert_eq!(ev("- 1_i8"), Some(-1));
         assert_eq!(ev("u64 :: MAX as i128 + 1"), Some(1 << 64));
         assert_eq!(ev("i8 :: MIN"), Some(-128));
+        assert_eq!(ev("u128 :: MAX").map(|v| v as u128), Some(u128::MAX));
         assert_eq!(ev("Foo :: X as isize - 3"), Some(39));
         assert_eq!(ev("0x1FFF0u32 | ( Foo :: X as u32 )"), Some(0x1FFF0 | 42));
         assert_eq!(ev("300 as u8"), Some(44));

@@ -82,12 +82,8 @@ impl<'a, P: Paths> Parser<'a, P> {
         }
     }
 
-    pub fn args_pub(&mut self) -> R<Vec<usize>> {
-        self.args()
-    }
-
     /// `<A, B>` generic arguments (types and consts); none if no `<` follows.
-    fn args(&mut self) -> R<Vec<usize>> {
+    pub fn args(&mut self) -> R<Vec<usize>> {
         let mut v = Vec::new();
         if self.eat("<") {
             loop {

@@ -33,7 +33,7 @@ use std::collections::HashMap;
 pub use body::{BodyStats, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
-pub use harness::{HarnessCfg, HarnessStats};
+pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
 pub use stage::{StagePart, StagePlan};
@@ -121,17 +121,11 @@ pub struct ExpandOptions {
     /// Leave the bodies of functions written in item-position templates (and of derived methods) out of the
     /// output; they are produced by `materialize_bodies` when something asks for them.
     pub defer_bodies: bool,
-    /// Leave `#[doc]`, `#[stable]`, `#[unstable]`, `#[rustc_const_stable]` and `#[rustc_const_unstable]` out of the
-    /// item-level output of macros (see `compile::CF_STRIP_INERT`). Not exact: off by default. Must be set before
-    /// `start`, which compiles the macros.
-    pub strip_inert_attrs: bool,
-    /// Expand the calls that an expansion's output ends with in the same round (see `chain.rs`).
-    pub chain_calls: bool,
 }
 
 impl Default for ExpandOptions {
     fn default() -> Self {
-        ExpandOptions { defer_bodies: true, strip_inert_attrs: false, chain_calls: true }
+        ExpandOptions { defer_bodies: true }
     }
 }
 

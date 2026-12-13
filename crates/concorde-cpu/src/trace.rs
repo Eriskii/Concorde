@@ -42,6 +42,15 @@ unsafe extern "C" {
 
 /// 0 unknown, 1 off, 2 on.
 static STATE: AtomicU8 = AtomicU8::new(0);
+/// Whether the front half's diagnostics on stderr are on (`CONCORDE_FRONT_TRACE`, any value: each stage's and round's
+/// numbers) and, for a non-empty `word`, whether the value lists it (comma-separated: `files`, the loader's line per
+/// file; `imports`, the imports that found nothing; `errors`, every syntax error).
+pub fn front(word: &str) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let v = VALUE.get_or_init(|| std::env::var("CONCORDE_FRONT_TRACE").ok());
+    v.as_deref().is_some_and(|v| word.is_empty() || v.split(',').any(|w| w == word))
+}
+
 /// `CLOCK_UPTIME_RAW` nanoseconds at `exec` (estimated from the process's start time).
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);
@@ -281,13 +290,6 @@ impl Drop for Idle {
     }
 }
 
-/// A span that already happened, from `start` (a value of [`now`]) until now.
-pub fn span_since(name: &str, start: u64) {
-    if enabled() {
-        push("span", tid(), name.to_string(), start, now());
-    }
-}
-
 /// A point in time on the calling thread.
 pub fn mark(name: &str) {
     if enabled() {
@@ -345,12 +347,6 @@ pub fn start_sampler() {
             std::thread::sleep(Duration::from_micros(500));
         }
     });
-}
-
-/// User plus system time of the whole process, in nanoseconds.
-pub fn cpu_ns() -> u64 {
-    let (user, sys, _) = rusage();
-    (user + sys) * 1000
 }
 
 /// User and system time (microseconds) and page reclaims of the whole process.

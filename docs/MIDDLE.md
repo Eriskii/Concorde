@@ -1,127 +1,122 @@
-# The middle: from parsed files to codegen IR
+# The middle: from source files to codegen IR
 
-Design for everything between the parser (`concorde-syntax`) and the back end (`concorde-codegen`). Read
-`ARCHITECTURE.md`, `SIZING.md` and `CENSUS.md` first; the numbers there drive every choice here.
+Everything between reading the sources and the back end (`concorde-codegen`, its `IR.md`). Read `ARCHITECTURE.md`
+first ("The metric", "Speed strategy", "GPU safety"); each stage's own document has its contracts. This page is the map:
+the stages in order, what runs where today, the contracts between them, and the rules every stage follows.
 
-## Timeline of one compile
+## One build, stage by stage
 
-```
-t=0       process start: spawn the Metal device thread (25-30 ms), read the user crate
-CPU       boot window, all cores:
-          load: crate roots -> lex -> header parse -> cfg on `mod` -> next level of files   (concorde-load)
-          strip: cfg-false items, doc comments, inert attributes
-          (later, if it fits: item-position macro expansion, module/name tables)
-t≈30 ms   GPU ready: wrap CPU buffers without copying, warm the clocks
-GPU       one command buffer, GPU-driven loops, no CPU syncs unless a capacity overflows:
-          expand item-position macros (bounded rounds)                                   (concorde-expand)
-          resolve modules, imports, header paths                                         (concorde-resolve)
-          collect signatures, intern types, build the impl index                         (concorde-ty)
-          reachable bodies: parse -> expand -> resolve -> typecheck -> lower -> mono     (concorde-ty, concorde-mir)
-          codegen IR -> machine code -> Mach-O -> signature                               (concorde-codegen)
-off path  borrowck and lints of the user crate only (std is known-good)
-```
+Std hello (`concorde build examples/hello_m3.rs --timings`; medians of 7 runs at load 8-11 with other agents' jobs on the
+machine, at `26211dcc`): 213 ms in all. Every crate of the std graph is compiled every run (`ARCHITECTURE.md`, "Compile
+everything").
+
+| stage | crate | where | ms | document |
+| --- | --- | --- | --- | --- |
+| boot: Metal device, shader libraries, clock pump | `concorde-gpu` | CPU threads, from a process-start constructor | overlapped with the load | `ARCHITECTURE.md` |
+| load: discover, read, lex, header-parse every file; cfg | `concorde-load` | CPU, all cores | 20 | `concorde-load/FORMAT.md` |
+| adapt, item-position expansion | `concorde-front`, `concorde-expand` | CPU, all cores | 1 + 24 | `concorde-expand/EXPAND.md` |
+| every body parsed and expanded | `concorde-front`, `concorde-expand`, `concorde-syntax` | GPU parse, CPU expansion and twin | 32 | `concorde-front/FRONT.md` |
+| splice into one arena, upload | `concorde-front` | CPU | 9 | `FRONT.md` |
+| resolve, header pass, collect (types, signatures, impl index) | `concorde-resolve`, `concorde-ty` | GPU, one chain of command buffers | 9 + 7 + 6 | `concorde-resolve/FORMAT.md`, `concorde-ty/FORMAT.md` |
+| every body's paths | `concorde-resolve` | GPU behind collect, the largest bodies on the CPU twin | overlapped | `FRONT.md` |
+| tables (the solver's world, facts, param envs) | `concorde-check` | CPU threads | 12 | `docs/TYPES.md` |
+| body preparation (flatten, path records onto the bodies) | `concorde-check` `prep` | CPU, partly beside the front | 1 | `concorde-check/CHECK.md` |
+| type check of every body (T4) | `concorde-check` | CPU, 16 threads | 38 | `docs/TYPES.md` |
+| lowering: every non-generic body and every needed instance | `concorde-lower` | CPU, 16 shards | 40 | `docs/LOWER.md` |
+| codegen, link, sign | `concorde-codegen` | CPU | 6 | `concorde-codegen/IR.md` |
+
+Off by default, kept to be made faster (their twin tests stay green): the GPU type check (`CONCORDE_CHECK_GPU=1`),
+lowering on the GPU (`CONCORDE_FLAT`), the GPU codegen back end (`CONCORDE_CG=gpu`), the GPU lexer and macro
+expander (`CONCORDE_GPU_UNBOUNDED=1`) and the GPU trait solver (`concorde-ty/quarantine/`).
 
 ## Crates and their contracts
 
 ### concorde-load (CPU, boot window)
 
-The std crate graph for aarch64-apple-darwin is fixed and hard-coded: 18 crates (see `CENSUS.md`), their
-dependency edges, editions, features, and the 8 cfgs plus `STD_ENV_ARCH` their build scripts emit. The user crate
-is added on top.
+The std crate graph for aarch64-apple-darwin is fixed and hard-coded (`graph.rs`: the crates, their dependency
+edges, editions, features, the build scripts' cfgs and `STD_ENV_ARCH`), re-derived from `cargo -Zbuild-std -v` by a
+test. Library crates and the user crate are added after it. Module discovery follows `mod` declarations, `#[path]`,
+`cfg_if!` / `cfg_select!` branches and `include!` sites on tokens, so a file's children start before it is parsed;
+the whole load is one pool job with no barrier between levels. Every module is read, `core_arch` and `core_simd`
+included. Output: one token buffer and one header arena for all files, the crate, module and file tables, cfg marks
+(dead and inert nodes and tokens), and the symbol table, numbered exactly as one lex and parse of the final file list
+would number them.
 
-Module discovery runs in levels. Each level:
-1. Read files in parallel.
-2. Lex and header-parse them.
-3. Evaluate `#[cfg]` on every `mod name;` item.
-4. Compute child file paths (`#[path]`, `mod.rs` versus `name.rs`, inline `mod {}` nesting).
-5. Feed the next level.
+### concorde-expand (CPU; a Metal interpreter is opt-in)
 
-`include!`/`include_str!` targets are loaded the same way.
-
-Every module is read, `core::arch`/stdarch and `core::simd`/portable-simd included (`LoadOptions::lazy`, which
-records those two without reading them, is off by default and only for tools and tests).
-
-Output:
-- One global token buffer and one arena, concatenated across all crates.
-- A crate table and a module table: file, parent, cfg status, laziness.
-- A `dead` bit per item for items stripped by cfg, plus doc comments and inert attributes marked stripped.
-
-### concorde-expand (GPU)
-
-- **Macro definitions:** `macro_rules` definitions are compiled once into matcher programs: a flat NFA over token
-  trees, with fragment specifiers that call parser entry points.
-- **Rounds:** each round finds the invocations whose macro resolves, matches them in parallel (one thread per
-  invocation), and transcribes them. Big transcriptions are parallel per output token: a scan sizes the output,
-  then each token is written in place.
-- **Hygiene:** every token carries a syntax-context id. `$crate` resolves through the context.
-- **Fragments:** produced tokens are appended to the global token buffer, then parsed with the right parser entry
-  point (items, expression, statements, pattern, type) and merged into the arena under the invocation's parent.
-- **Builtins:** `stringify!`, `concat!`, `cfg!`, `cfg_select!`/`cfg_if!`, `include*!`, `line!`/`column!`/`file!`,
-  `module_path!`, `env!`/`option_env!`, `assert!`, `panic!`, `format_args!` (to a dedicated node kind rather than
-  tokens), `const_format_args!`, `matches!`, `concat_idents!` and the rest of the `#[rustc_builtin_macro]` set.
-  Derives (Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, ConstParamTy) emit impl items
-  directly.
-- **Positions:** item-position invocations expand eagerly. Expression, statement, pattern and type invocations
-  inside bodies expand only when their body is reached.
-- **Termination:** expansion is a bounded unrolled loop (97% done by round 5, max depth 33). Stragglers continue
-  in a second batch, and a capacity overflow sets a flag that the driver reacts to.
+- **Macro definitions** compile once into bytecode: a matcher NFA over token trees whose fragment specifiers call
+  flat recognizers, and a transcriber.
+- **Rounds:** each round resolves the queued invocations (textual `macro_rules!` scope, `#[macro_export]`, paths),
+  matches and transcribes them in parallel to plans, writes all outputs into the reserved end of the token buffer,
+  parses them in one parser call and appends the arenas. Job order fixes the layout.
+- **Hygiene:** every token carries a syntax context; `$crate` resolves through it.
+- **Builtins** (`stringify!`, `concat!`, `cfg!`, `include*!`, `env!`, `format_args!` to a dedicated node, `assert!`,
+  `panic!`, ...), the builtin **derives**, attribute and derive rules of `macro_rules!`, and **proc macros** (run by a
+  host process built from the program's proc-macro crates).
+- **Bodies:** after the item rounds every body is parsed and its macros expanded in rounds (`concorde-front` drives
+  it); function bodies written in templates are deferred and staged in one batch.
 
 ### concorde-resolve (GPU)
 
 - **Name tables:** per-module tables over three namespaces (types, values, macros), built by sort + segment.
-- **Imports:** resolved as a fixpoint (at most ~7 rounds over ~6k edges), including globs, `pub use` chains and
-  the prelude (`std::prelude::rust_2024`).
-- **Macro names:** resolved with textual `macro_rules` scoping, `#[macro_export]` and `#[macro_use]`.
-- **Output:** a `DefId` per item (items declared inside bodies included: the front parses every body before
-  resolving), and a `Res` per path in headers. Then every path of every body is resolved in one pass (one thread per
-  body: locals with their scopes, block items and `use`s, the owner's generics, then the module scope as for headers),
-  and the type paths among them go into the header table, so the headers of items inside bodies resolve before
-  collection (`concorde-resolve/FORMAT.md`, "Body paths").
+- **Imports:** a fixpoint of bounded rounds in one command buffer, globs, `pub use` chains and the preludes included.
+- **Output:** a `DefId` per item (items declared inside bodies included: the front puts every body into the arena
+  first), and a `Res` per path in headers. Every path of every body is then resolved in one pass (one thread per body:
+  locals with their scopes, block items and `use`s, the owner's generics, then the module scope as for headers); the
+  type paths among them go into the header table so the headers of items inside bodies resolve before collection
+  (`concorde-resolve/FORMAT.md`, "Body paths").
 
-### concorde-ty (GPU): signatures, impls, type checking
+### concorde-ty (GPU): collection
 
-- **Type interner:** a global hash-consed table. A type is a kind plus up to N child type ids; longer argument lists
-  are spilled. Each `TyId` is unique, so type equality is id equality.
-- **Collection:** for every surviving item (generics, predicates, fn signatures, fields, variants, associated
-  items), in parallel per item.
-- **Impl index:** keyed by (trait, self-type head), with blanket impls in a separate list. Coherence is skipped for
-  std and checked off the critical path for the user crate.
-- **Type checking** is per body with its own inference table. Signatures of everything else are read-only.
-  - **Method resolution:** autoderef steps, inherent impls first, then traits in scope.
-  - **Trait solving:** select the impl by (trait, head), recurse over nested obligations with an explicit stack,
-    and normalize associated types.
-  - Coercions, closures, integer and float fallback, and patterns.
-  - Generic bodies are checked once, polymorphically. Each body has a typed tree in a fixed format that later
-    lowering consumes.
-- **Const eval:** a typed-tree interpreter, for array lengths, consts and statics.
+- **Type interner:** a global hash-consed table; a `TyId` is unique, so type equality is id equality.
+- **Collection** of every surviving item (generics, predicates, signatures, fields, variants, associated items) in
+  parallel per item, and the **impl index**, keyed by (trait, self-type head). Every kernel loop has fuel from measured
+  maxima (`concorde-ty/FORMAT.md`, "Fuel").
+- The CPU trait solver (`concorde_ty::solve_cpu`) and its world, which the checker uses.
 
-### concorde-mir (GPU): lowering and monomorphization
+### concorde-check (CPU): body type checking
 
-- **Lowering:** typed body to codegen IR per (body, substitution) instance, computing layouts and inserting drop
-  glue and unwinding cleanup.
-- **Mono:** collection is a GPU-driven worklist loop. Instances are deduplicated by hashing
-  (DefId, substitution TyIds) into a table.
+Every body of every linked crate is checked, generic bodies once, polymorphically, in parallel chunks with their own
+inference tables (`docs/TYPES.md`, "T4"): constraint generation per node, pending items fired in rounds (method
+probes, coercions, obligations, projections), fallback, closure captures. Its output is the typed bodies lowering
+reads. A type error fails the build, as in rustc.
+
+### concorde-lower (CPU): lowering and monomorphization
+
+Typed bodies go straight to codegen IR per (body, substitution) instance: layouts (`concorde-layout`), drop glue,
+unwinding cleanup, const evaluation; there is no MIR (`docs/LOWER.md`).
+
+## Mono
+
+Every non-generic function, assoc fn, const and static initializer of every linked crate is a root; the generic
+instances, closures, drop glue and shims they need are lowered too. Today this is a CPU worklist over 16 shards that
+claim instances from a shared dedup table keyed by (def, interned generic args), with no rounds (`docs/LOWER.md`,
+"Monomorphization"). On the GPU it becomes a bounded worklist loop: each round emits calls as (callee def, argument
+`TyId`s), a hash table dedups them into function ids, and the new keys are the next round's instances; a round
+that does not converge reports it.
 
 ## No reachability pass
 
-Superseded on 2026-12-09: every body of the std graph is type-checked on every run (`ARCHITECTURE.md`, "Compile
-everything"), so there is no speculative reachability wave. Bodies are checked in one parallel wave. Mono
-collection then walks the typed bodies from `main`, the lang-item roots and every non-generic function, to find the
-generic instances to lower.
+Every body is type-checked on every run, so no speculative reachable set is computed: bodies are checked in one
+parallel wave, and mono walks the typed bodies from every root.
 
 ## GPU-driven loops
 
-Every fixpoint is an unrolled loop of K iterations encoded into one command buffer. Counts stay in GPU buffers and
-are read through indirect dispatch, so an empty iteration costs about 5 µs. If the final iteration still has work,
-a flag is set and the driver encodes another K. There is no CPU round trip per iteration.
+A fixpoint on the GPU is an unrolled loop of K iterations encoded into one command buffer. Counts stay in GPU buffers
+and are read through indirect dispatch, so an empty iteration costs about 5 us. If the last iteration still has work, a
+flag is set and the driver encodes another K: no CPU round trip per iteration. Stages that read each other's tables
+only on the GPU are committed back to back and waited for afterwards (resolve, the header pass and collect:
+`concorde-front` `chain.rs`).
 
 ## CPU versions of stages
 
-All host and CPU code is Rust (the user rejected compiling MSL as C++ for the CPU). When a stage needs a CPU
-version, there are two options:
+All host and CPU code is Rust (never MSL compiled as C++). Every kernel has a CPU version, written first in kernel
+shape and proven to terminate (GPU safety rule 0), which is also the reference the kernel is tested against. Two
+forms:
 
-- **Bytecode programs** (as the parser does): one program, executed by a Metal interpreter and by a Rust
-  interpreter. Opcodes are an exhaustive enum, so the two executors can't drift.
-- **A Rust twin**, kept byte-identical to the GPU kernel by exhaustive differential tests.
+- **Bytecode programs** (the parser, the macro matcher): one program, executed by a Metal interpreter and by a Rust
+  one; the opcodes are one definition for both (`isa.rs`), so the two executors cannot drift.
+- **A Rust twin** of a kernel, kept equal by differential tests on the std graph and on small inputs.
 
-Choose per stage, by which is faster on the critical path.
+Choose per stage by which is faster on the critical path. Where the CPU version is faster today, it is the build's
+path and the kernel stays behind a switch until it wins.

@@ -139,7 +139,7 @@ impl<'a> Dump<'a> {
                 dk::IMPL | dk::FOREIGN_MOD if self.strict_join => format!("{{unjoined#{d}}}"),
                 dk::IMPL => format!("{{impl#{}}}", self.ordinal(d)),
                 dk::FOREIGN_MOD => format!("{{extern#{}}}", self.ordinal(d)),
-                dk::FIELD if def.name == NONE => self.tuple_index(d).to_string(),
+                dk::FIELD if def.name == NONE => self.ordinal(d).to_string(),
                 _ => self.sym(def.name),
             };
             if def.parent == NONE { label } else { format!("{}::{}", self.path(def.parent), label) }
@@ -148,12 +148,9 @@ impl<'a> Dump<'a> {
         p
     }
 
-    /// Ordinal of an impl / foreign mod among its parent's children of that kind, in def order.
+    /// Ordinal of an impl, foreign mod or field among its parent's children of that kind, in def order (a tuple
+    /// field's index).
     fn ordinal(&self, d: u32) -> usize {
-        self.ordinals[d as usize] as usize
-    }
-
-    fn tuple_index(&self, d: u32) -> usize {
         self.ordinals[d as usize] as usize
     }
 }

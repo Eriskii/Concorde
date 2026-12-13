@@ -4,9 +4,9 @@
 //! (`n` positions, each a type entry or "none", or a list of elements in a scratch array) and returns one id per
 //! position; ids depend only on the content and the positions, never on thread timing.
 
-use crate::consts::{self, EMPTY_LIST, UNSET, tf, tk};
+use crate::consts::{tf, tk};
 use crate::fuel;
-use crate::gpu::{Launch, bind_len};
+use crate::gpu::Launch;
 use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, safety, scan};
 use std::sync::Mutex;
 
@@ -41,7 +41,6 @@ impl Caps {
 }
 
 pub struct Interner {
-    pub caps: Caps,
     pub params: IParams,
     /// `ents[id] = [kind, a, b, flags]`; id 0 is unused.
     pub ents: GpuBuffer<[u32; 4]>,
@@ -100,7 +99,6 @@ impl Interner {
         let mut pool = al.buf::<u32>(caps.pool_words)?;
         pool.as_mut_slice()[0] = 0;
         Ok(Interner {
-            caps,
             params,
             ents: al.buf(caps.types)?,
             pool,
@@ -118,12 +116,6 @@ impl Interner {
     pub fn set_run(&self, wide: bool, nodes: usize) {
         let mut m = self.meter();
         (m.wide, m.nodes) = (wide, nodes as u64);
-    }
-
-    /// Whether the run's caps are the wide ones, and its arena size.
-    pub fn run_mode(&self) -> (bool, u64) {
-        let m = self.meter();
-        (m.wide, m.nodes)
     }
 
     /// Starts the fuel of command buffer `b` in the next region of the fuel buffer: the run's caps written into the
@@ -279,7 +271,6 @@ impl Interner {
             b.set_buffer(1, &self.ty_tab);
             b.set_buffer(2, res);
         });
-        let _ = bind_len;
         Ok(())
     }
 
@@ -395,34 +386,6 @@ impl<'a> TyView<'a> {
         let len = self.pool[id as usize - 1] as usize;
         &self.pool[id as usize..id as usize + len]
     }
-
-    pub fn is_const(elem: u32) -> bool {
-        elem != UNSET && elem & consts::CONST_TAG != 0
-    }
-
-    /// Whether `id`'s flags contain `flag` (`tf::*`).
-    pub fn has(&self, id: u32, flag: u32) -> bool {
-        self.ents[id as usize][3] & flag != 0
-    }
-
-    /// Flags of a type, for the request builders on the host.
-    pub fn flags(&self, id: u32) -> u32 {
-        self.ents[id as usize][3]
-    }
-}
-
-/// The empty list id, re-exported for the request builders.
-pub const EMPTY: u32 = EMPTY_LIST;
-
-/// Flags a composite type inherits from its children.
-pub fn inherited(view: &TyView<'_>, elems: &[u32]) -> u32 {
-    let mut f = 0;
-    for &e in elems {
-        if !TyView::is_const(e) && e != UNSET && e != 0 {
-            f |= view.flags(e);
-        }
-    }
-    f
 }
 
 /// Kind-specific own flags (host-side mirror of the shader's `own_flags`), for tests.

@@ -43,6 +43,29 @@ enum OblRes {
 }
 
 impl Solver<'_> {
+    /// The where-clauses of impl `def` (its `pred` rows) as obligations, its parameters replaced by `fresh`.
+    fn impl_obls(&mut self, def: u32, fresh: &[u32]) -> Vec<Obl> {
+        let mut obls = Vec::new();
+        for pr in self.w.preds_of(def).to_vec() {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg {
+                continue;
+            }
+            match pr.kind {
+                pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                    let el = self.tcx.list(pr.a).to_vec();
+                    let args = self.tcx.subst_all(&el, fresh);
+                    obls.push(Obl::Trait { def: pr.b, args });
+                }
+                pk::PROJ => {
+                    let (alias, term) = (self.tcx.subst(pr.a, fresh), self.tcx.subst(pr.b, fresh));
+                    obls.push(Obl::Proj { alias, term });
+                }
+                _ => {}
+            }
+        }
+        obls
+    }
+
     pub(crate) fn max_var(&self, elems: &[u32]) -> u32 {
         let mut m = 0;
         let mut stack = elems.to_vec();
@@ -109,23 +132,8 @@ impl Solver<'_> {
                 for p in 0..np as usize {
                     st.ivar[ng as usize + p] = st.pbind[p];
                 }
-                for pr in self.w.preds_of(im.def).to_vec() {
-                    if pr.tags & pk::TAG_PRED == 0 || pr.neg {
-                        continue;
-                    }
-                    match pr.kind {
-                        pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
-                            let el = self.tcx.list(pr.a).to_vec();
-                            let args = self.tcx.subst_all(&el, &fresh);
-                            w.obls.push(Obl::Trait { def: pr.b, args });
-                        }
-                        pk::PROJ => {
-                            let (alias, term) = (self.tcx.subst(pr.a, &fresh), self.tcx.subst(pr.b, &fresh));
-                            w.obls.push(Obl::Proj { alias, term });
-                        }
-                        _ => {}
-                    }
-                }
+                let obls = self.impl_obls(im.def, &fresh);
+                w.obls.extend(obls);
                 for &(p, t, from_pat) in &st.deferred.clone() {
                     let l = if from_pat { self.tcx.subst(p, &fresh) } else { p };
                     w.obls.push(Obl::Eq(l, t));
@@ -462,24 +470,7 @@ impl Solver<'_> {
                 }
                 let fresh = self.fresh_params(np, 0, &st.pbind);
                 st.ivar = st.pbind.clone();
-                let mut obls = Vec::new();
-                for pr in self.w.preds_of(b.def).to_vec() {
-                    if pr.tags & pk::TAG_PRED == 0 || pr.neg {
-                        continue;
-                    }
-                    match pr.kind {
-                        pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
-                            let el = self.tcx.list(pr.a).to_vec();
-                            let args = self.tcx.subst_all(&el, &fresh);
-                            obls.push(Obl::Trait { def: pr.b, args });
-                        }
-                        pk::PROJ => {
-                            let (alias, term) = (self.tcx.subst(pr.a, &fresh), self.tcx.subst(pr.b, &fresh));
-                            obls.push(Obl::Proj { alias, term });
-                        }
-                        _ => {}
-                    }
-                }
+                let obls = self.impl_obls(b.def, &fresh);
                 let env = self.env_of_def(a.def);
                 let n = obls.len();
                 Box::new(CandWork {

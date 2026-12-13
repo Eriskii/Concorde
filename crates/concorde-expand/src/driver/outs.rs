@@ -5,7 +5,6 @@ use super::jobs::{Planned, RuleJob};
 use super::*;
 use crate::builtins::Call;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Longest chain of nested calls expanded in one round.
 const MAX_CHAIN: usize = 64;
@@ -141,25 +140,11 @@ impl Expander {
             // The next wave: calls at the top level of the outputs just written.
             let _span = concorde_cpu::trace::span("rules: chained calls");
             jobs = vec![];
-            if !self.opts.chain_calls {
-                continue;
-            }
             let wave = &outs[first..];
             let found: Vec<Mutex<Vec<TokCall>>> = (0..wave.len()).map(|_| Mutex::new(vec![])).collect();
-            let next = AtomicUsize::new(0);
-            {
-                let ex = &*self;
-                let work = |_id: usize| {
-                    loop {
-                        let x = next.fetch_add(1, Ordering::Relaxed);
-                        if x >= wave.len() {
-                            break;
-                        }
-                        *found[x].lock().unwrap() = ex.item_calls(wave[x].lo as usize, wave[x].hi as usize);
-                    }
-                };
-                self.par(wave.len(), &work);
-            }
+            self.par_each(wave.len(), wave.len(), |x| {
+                *found[x].lock().unwrap() = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
+            });
             for (o, calls) in wave.iter().zip(found) {
                 for c in calls.into_inner().unwrap() {
                     // Doc comments in the arguments become attributes in a copy (`docs_as_attrs`), which cannot go

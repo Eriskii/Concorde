@@ -1,7 +1,7 @@
 //! The std crate graph of the toolchain's `rust-src` (aarch64-apple-darwin, std built from source).
 
 use super::CrateSpec;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 /// `<sysroot>/lib/rustlib/src/rust/library`.
@@ -136,9 +136,4 @@ pub fn std_graph(names: Option<&[&str]>) -> Vec<CrateSpec> {
             no_std: true,
         })
         .collect()
-}
-
-/// Whether the `rust-src` component is present.
-pub fn available() -> bool {
-    Path::new(&library_dir()).join("core/src/lib.rs").is_file()
 }

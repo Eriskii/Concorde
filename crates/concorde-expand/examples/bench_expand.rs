@@ -1,7 +1,8 @@
 //! Item-position expansion of core + alloc + std (+ cfg_if), CPU interpreters versus the Metal ones.
 //!
 //! ```text
-//! cargo run --release -p concorde-expand --features syntax --example bench_expand -- [--runs 3] [--cold-shaders]
+//! cargo run --release -p concorde-expand --example bench_expand -- [--runs 3] [--cold-shaders] [--cpu-only]
+//!     [--cpu-runs N] [--variants default,eager] [--pool THREADS[,SPIN_US]] [--quiet]
 //! ```
 //!
 //! Loading (reading, lexing, header-parsing every file) is not part of the numbers: the loader owns it. What is timed
@@ -52,8 +53,9 @@ fn main() {
         .unwrap_or(256);
     let cold_shaders = args.iter().any(|a| a == "--cold-shaders");
 
-    // CPU interpreters. `--variants default,strip,eager,nochain` runs the variants alternately (so machine load hits them
-    // alike) and reports medians; the pool is `CONCORDE_POOL=threads[,spin_us]`, the parser's `CONCORDE_THREADS`.
+    // CPU interpreters. `--variants default,eager` runs the variants alternately (so machine load hits them alike) and
+    // reports medians; `--pool threads[,spin_us]` gives the expander a pool of its own, `CONCORDE_THREADS` the parser's
+    // threads.
     let cpu_only = args.iter().any(|a| a == "--cpu-only");
     let gpu_only = args.iter().any(|a| a == "--gpu-only");
     let cpu_runs: usize = args
@@ -80,7 +82,7 @@ fn main() {
                     s.prepare(&c.ex.src);
                     println!("symbol index of {} symbols: {:.2} ms", s.len(), t.elapsed().as_secs_f64() * 1e3);
                 }
-                if let Ok(p) = std::env::var("CONCORDE_POOL") {
+                if let Some(p) = args.iter().position(|a| a == "--pool").and_then(|i| args.get(i + 1)) {
                     let mut it = p.split(',');
                     let threads: usize = it.next().unwrap().parse().unwrap();
                     let spin_us: u64 = it.next().map_or(20000, |x| x.parse().unwrap());
@@ -91,9 +93,7 @@ fn main() {
                     };
                     c.ex.pool = Box::leak(Box::new(concorde_cpu::Pool::with_config(cfg)));
                 }
-                c.ex.opts.strip_inert_attrs = v.contains("strip");
                 c.ex.opts.defer_bodies = !v.contains("eager");
-                c.ex.opts.chain_calls = !v.contains("nochain");
                 let t = Instant::now();
                 c.ex.start();
                 let start_ms = t.elapsed().as_secs_f64() * 1e3;

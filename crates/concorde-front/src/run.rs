@@ -7,7 +7,7 @@ use crate::inputs::Staged;
 use crate::splice::{self, Merged};
 use crate::upload;
 pub use crate::world::{HostBack, ShareOpts};
-use crate::world::{Made, Tail, ex_ids, world_of};
+use crate::world::{Tail, world_of};
 use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
@@ -160,10 +160,6 @@ pub struct Front {
     pub lowered: Lowered,
     pub cfg_attr: CfgAttrStats,
     pub rounds: usize,
-    /// What parsing and expanding every body did (`Options::bodies`).
-    pub body_stats: Option<concorde_expand::driver::BodyStats>,
-    /// The type macros of item headers expanded after the item rounds (`Expander::expand_header_types`).
-    pub header_types: concorde_expand::driver::BodyStats,
     /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`. `None` with
     /// `Options::defer_body_paths` (`World::body_paths` makes them).
     pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
@@ -245,6 +241,98 @@ pub fn run_shared<R: Send>(
     run_impl(opts, t0, &side, Some(host))
 }
 
+/// Loads the crates `opts` names.
+fn load(opts: &Options) -> Result<Loaded, String> {
+    let loader = Loader::new(opts.threads)?;
+    let mut lo = LoadOptions::new(&opts.library);
+    lo.user = opts.user.clone();
+    lo.libs = opts.libs.clone();
+    lo.user_externs = opts.user_externs.clone();
+    lo.lazy = opts.lazy;
+    lo.test = opts.test;
+    lo.proc_macro = opts.proc_macro;
+    loader.load(lo)
+}
+
+/// What the expander takes from `opts` besides the loaded crates: the names the user's and the libraries' roots were
+/// given, the libraries' sealed environments and the proc macros; beside a macro host's build (`beside`), a pool of its
+/// own.
+fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
+    if beside {
+        // Not the shared pool, which the host's build uses (one job at a time).
+        let threads = opts.threads;
+        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
+        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
+    }
+    ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
+    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
+    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
+    ex.env_sealed = (0..opts.libs.len()).filter_map(|i| map.lib(i)).collect();
+    // Proc macros: the stub crates' macros go to the host.
+    if let Some(pm) = &opts.pm {
+        let crates = pm.crates.iter().filter_map(|(i, d)| Some((map.lib(*i)?, d.clone()))).collect();
+        ex.pm_setup(pm.host.clone(), crates);
+    }
+}
+
+/// The macro lists of the proc-macro crates of a host build (`Options::pm_host_crates`).
+fn host_decls(
+    opts: &Options,
+    map: &CrateMap,
+    ex: &mut Expander,
+    syn: &mut Syn,
+) -> Result<Vec<(u32, concorde_expand::procmacro::PmDecl)>, String> {
+    let krates: Vec<u16> = opts.pm_host_crates.iter().filter_map(|&i| map.lib(i)).collect();
+    ex.expand_proc_macro_decls(syn, &krates)
+}
+
+/// A shared world (`run_shared`) once the host's crates are expanded: their macro lists fill the stub crates
+/// (`Expander::pm_fill`), the program's files (crates from `lo` on) are scanned again for attribute macros, whose
+/// names are known now, and the lists go to `Options::pm_decls`.
+fn fill_stubs(
+    opts: &Options,
+    sh: &ShareOpts,
+    ld: &Loaded,
+    map: &CrateMap,
+    ex: &mut Expander,
+    syn: &mut Syn,
+    lo: u16,
+) -> Result<(), String> {
+    let decls = host_decls(opts, map, ex, syn)?;
+    let fills: Vec<(u16, Vec<concorde_expand::procmacro::PmDecl>)> = sh
+        .stubs
+        .iter()
+        .filter_map(|&(lib, j)| {
+            Some((map.lib(lib)?, decls.iter().filter(|d| d.0 == j as u32).map(|d| d.1.clone()).collect()))
+        })
+        .collect();
+    let scan: Vec<(usize, usize)> = ld
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| map.to_ex.get(f.crate_id as usize).is_some_and(|&c| c != u32::MAX && c >= lo as u32))
+        .map(|(i, _)| ld.file_node[i])
+        .filter(|&r| r != u32::MAX && (r as usize) < ex.arena.len())
+        .map(|r| (r as usize, ex.arena.end(r as usize)))
+        .collect();
+    ex.pm_fill(syn, fills, &scan)?;
+    if let Some(tx) = &opts.pm_decls {
+        let _ = tx.send(decls);
+    }
+    Ok(())
+}
+
+/// `--test`: the harness of the crate under test, the user crate (the last one loaded; the libraries before it are user
+/// crates too, and an empty root file has a `FILE` node of its own, `adapt::empty_user_root`). Returns its expander id.
+fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: &mut Syn, abort: bool) -> Result<u16, String> {
+    let _span = trace::span("front: test harness");
+    let user =
+        ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+    let krate = user.ok_or("--test: no crate under test")? as u16;
+    ex.expand_test_harness(syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
+    Ok(krate)
+}
+
 fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front, R) -> Result<HostBack, String>>(
     opts: &Options,
     t0: Instant,
@@ -271,15 +359,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
 
     let t = Instant::now();
     let span = trace::span("front: load");
-    let loader = Loader::new(opts.threads)?;
-    let mut lo = LoadOptions::new(&opts.library);
-    lo.user = opts.user.clone();
-    lo.libs = opts.libs.clone();
-    lo.user_externs = opts.user_externs.clone();
-    lo.lazy = opts.lazy;
-    lo.test = opts.test;
-    lo.proc_macro = opts.proc_macro;
-    let mut ld = loader.load(lo)?;
+    let mut ld = load(opts)?;
     tm.load = ms(t);
     drop(span);
     load_syntax_errors(&ld)?;
@@ -308,43 +388,19 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
     adapt::link_empty_roots(&mut ld, &map, &ex);
-    if beside {
-        // Not the shared pool, which the host's build uses (one job at a time).
-        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
-        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
-    }
-    ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
-    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
-    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
-    let n_std = concorde_load::graph::STD_GRAPH.len();
-    ex.env_sealed = (0..opts.libs.len())
-        .filter_map(|i| map.to_ex.get(n_std + i))
-        .filter(|&&c| c != u32::MAX)
-        .map(|&c| c as u16)
-        .collect();
-    // Proc macros: the stub crates' macros go to the host.
-    if let Some(pm) = &opts.pm {
-        let crates = pm
-            .crates
-            .iter()
-            .filter_map(|(i, d)| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| (c as u16, d.clone())))
-            .collect();
-        ex.pm_setup(pm.host.clone(), crates);
-    }
+    configure(opts, &map, &mut ex, beside);
     // A world shared with the host: the program's crates start after the host's root (expander ids).
     let program_lo: Option<u16> = match &opts.share {
-        Some(s) => match map.to_ex.get(n_std + s.host_root) {
-            Some(&c) if c != u32::MAX => Some(c as u16 + 1),
-            _ => return Err("shared world: the proc-macro host's root was not loaded".into()),
+        Some(s) => match map.lib(s.host_root) {
+            Some(c) => Some(c + 1),
+            None => return Err("shared world: the proc-macro host's root was not loaded".into()),
         },
         None => None,
     };
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
-    // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
-    let room = std::env::var_os("CONCORDE_FRONT_ROOM")
-        .is_none_or(|v| v != "0")
-        .then(|| adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10));
+    // the columns before it).
+    let room = adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10);
     tm.adapt = ms(t);
     drop(span);
 
@@ -371,8 +427,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // The Metal device is up: the expander's pool (the shared one, also codegen's) and the item parser's go from the
     // utility class, which kept them from delaying the device's creation, to the driver's level. At utility they lose
     // the cores to other processes' threads and run on the slower ones: item expansion 32.9 -> 29.3 ms, the bodies
-    // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18).
-    // `CONCORDE_POOL_QOS=utility` leaves them. Pools made from now on start at that class (`concorde_cpu::after_boot`).
+    // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18). Pools made from
+    // now on start at that class (`concorde_cpu::after_boot`).
     concorde_cpu::note_boot_done();
     if concorde_cpu::boot_done() {
         let q = concorde_cpu::after_boot();
@@ -386,7 +442,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     tm.wait_helpers += ms(w);
     let ts = Instant::now();
     ex.start();
-    if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+    if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
     // The body parser (`CONCORDE_BODY_PARSE=cpu`: its CPU twin parses the bodies), and the bodies of the files linked
@@ -407,14 +463,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let span = trace::span("front: item expansion round 0");
     // Round 0 parses about 0.4x the loaded tokens of macro output (the std graph: 1.4M tokens, 5,800 pieces): the
     // parser's buffers are faulted in on a thread of their own while the round expands (its parse 6.2 -> 3.9 ms on
-    // the CPU, `examples/expand_timing.rs`). `CONCORDE_FRONT_PREFAULT_PARSE=0` leaves it out.
-    if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
-        let tokens = nt * 2 / 5;
-        drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
-    }
-    if let Some(r) = room {
-        r.join();
-    }
+    // the CPU, `examples/expand_timing.rs`).
+    let tokens = nt * 2 / 5;
+    drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    room.join();
     // A program's proc macros are held back until the bodies that cannot depend on them are done (below): the
     // program's front runs while its macro host is still being built.
     let pm_split = opts.pm.is_some();
@@ -425,8 +477,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     drop(span);
     // From here to the end of the bodies, the CPU parser's dropped buffers are zeroed and kept for the next parse
     // (`concorde_cpu::recycle_start`): each round of macro outputs maps its buffers fresh otherwise, and faults them in
-    // on every parser thread at once. `CONCORDE_FRONT_RECYCLE=0` turns it off.
-    let mut recycling = std::env::var_os("CONCORDE_FRONT_RECYCLE").is_none_or(|v| v != "0").then(Recycling::start);
+    // on every parser thread at once.
+    let mut recycling = Some(Recycling::start());
     let (cols, tb) = (prefault.join(), prefault_toks.join());
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
@@ -447,37 +499,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         // The host's crates are expanded: their macro lists (as a host build's front makes them) fill the stub crates,
         // and the program's crates expand but their proc macros.
         let _span = trace::span("front: proc-macro declarations, stub crates, the program's item rounds");
-        let krates = ex_ids(&map, n_std, &opts.pm_host_crates);
-        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
-        let fills: Vec<(u16, Vec<concorde_expand::procmacro::PmDecl>)> = sh
-            .stubs
-            .iter()
-            .filter_map(|&(lib, j)| {
-                let c = *map.to_ex.get(n_std + lib).filter(|&&c| c != u32::MAX)?;
-                Some((c as u16, decls.iter().filter(|d| d.0 == j as u32).map(|d| d.1.clone()).collect()))
-            })
-            .collect();
-        // The program's files, scanned again for attribute macros (their names are known now).
-        let scan: Vec<(usize, usize)> = ld
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| map.to_ex.get(f.crate_id as usize).is_some_and(|&c| c != u32::MAX && c >= lo as u32))
-            .map(|(i, _)| ld.file_node[i])
-            .filter(|&r| r != u32::MAX && (r as usize) < ex.arena.len())
-            .map(|r| (r as usize, ex.arena.end(r as usize)))
-            .collect();
-        ex.pm_fill(&mut syn, fills, &scan)?;
-        if let Some(tx) = &opts.pm_decls {
-            let _ = tx.send(decls);
-        }
+        fill_stubs(opts, sh, &ld, &map, &mut ex, &mut syn, lo)?;
         decls_made = true;
         ex.pm_hold_crates(None);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
-    let mut body_stats = None;
     let mut early = early;
-    let mut header_types = concorde_expand::driver::BodyStats::default();
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
@@ -486,29 +513,26 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-            let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
-                .is_none_or(|v| v != "0")
-                .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
+            let room = Some((ld.n_tokens / 2, ld.n_nodes * 2));
             let skip = ex.pm_dependent_crates();
-            body_stats = Some(crate::bodies::expand_all_but(&mut ex, &mut syn, gpu, early.take(), room, &skip)?);
+            crate::bodies::expand_all_but(&mut ex, &mut syn, gpu, early.take(), room, &skip)?;
             tm.bodies = ms(tb);
         }
         if let (Some(host), Some(lo)) = (host.take(), program_lo) {
             // A shared world: the host's crates are done. Their world (every crate up to the host's root) goes to the
             // host's build, which starts the host and gives back what the program's crates go on with.
             let span = trace::span("front: header type macros (the host's world)");
-            header_types = ex.expand_header_types(&mut syn, 8)?;
+            ex.expand_header_types(&mut syn, 8)?;
             drop(span);
             syntax_errors(&ex)?;
             missing_modules(&ld, &ex, Some(lo))?;
             tm.expand = ms(t) - tm.bodies;
             // The parser's dropped buffers are not kept past the host's world.
             drop(recycling.take());
-            let stats = Made { rounds, body_stats: body_stats.clone(), header_types: header_types.clone() };
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
             let size = crate::world::NextTail::size_after(&ex);
-            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, stats, w, side)?;
+            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).
             let next = crate::world::NextTail::start(size);
@@ -536,47 +560,27 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     }
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
-    let more = ex.expand_header_types(&mut syn, 8)?;
-    header_types.add(&more);
+    ex.expand_header_types(&mut syn, 8)?;
     drop(span);
     if !opts.pm_host_crates.is_empty() && !decls_made {
         let _span = trace::span("front: proc-macro declarations");
-        let krates: Vec<u16> = opts
-            .pm_host_crates
-            .iter()
-            .filter_map(|&i| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| c as u16))
-            .collect();
-        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
+        let decls = host_decls(opts, &map, &mut ex, &mut syn)?;
         if let Some(tx) = &opts.pm_decls {
             let _ = tx.send(decls);
         }
     }
-    let mut harness_crate = None;
-    if let Some(abort) = opts.harness {
-        let _span = trace::span("front: test harness");
-        // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
-        // an empty root file has a `FILE` node of its own, `adapt::empty_user_root`).
-        let user =
-            ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
-        let krate = user.ok_or("--test: no crate under test")? as u16;
-        ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
-        harness_crate = Some(krate);
-    }
+    let harness_crate = match opts.harness {
+        Some(abort) => Some(test_harness(&ld, &map, &mut ex, &mut syn, abort)?),
+        None => None,
+    };
     syntax_errors(&ex)?;
     tm.expand = ms(t) - tm.bodies - tm.host;
     if opts.bodies {
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
-            .is_none_or(|v| v != "0")
-            .then_some((ld.n_tokens / 2, ld.n_nodes * 2))
-            .filter(|_| !pm_split);
-        let st = crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?;
-        match body_stats.as_mut() {
-            Some(b) => b.add(&st),
-            None => body_stats = Some(st),
-        }
+        let room = (!pm_split).then_some((ld.n_tokens / 2, ld.n_nodes * 2));
+        crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?;
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }
@@ -589,8 +593,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         Some(t) => t,
         None => Tail::fresh(&ctx, &ex)?,
     };
-    let stats = Made { rounds, body_stats, header_types };
     // The program's world of a shared build may need only its own bodies' paths.
     let own = program_lo.filter(|_| opts.share.as_ref().is_some_and(|s| s.own_bodies_only));
-    world_of(opts, t0, ctx, ld, map, ex, tm, tail, stats, (None, own), side)
+    world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), side)
 }

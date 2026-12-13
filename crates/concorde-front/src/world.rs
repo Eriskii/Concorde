@@ -62,9 +62,9 @@ impl Tail {
 /// columns, the token buffers and the type stage's tables, allocated for the host's world's size and a margin (the
 /// program's crates and its proc macros' outputs come on top; a world that outgrows them allocates again, as
 /// `Tail::fresh` does), their pages faulted in on threads of their own, and made resident once the context is back.
-/// Made after the host's world instead (`Tail::fresh`, `CONCORDE_PM_NEXT_TAIL=0`), the splice faulted the columns in
-/// and the type stage's first command buffer waited for the driver to make its tables resident (about 4-7 ms each).
-pub(crate) struct NextTail(Option<std::thread::JoinHandle<Result<SendTail, String>>>);
+/// Made after the host's world instead (`Tail::fresh`), the splice faults the columns in and the type stage's first
+/// command buffer waits for the driver to make its tables resident (about 4-7 ms each).
+pub(crate) struct NextTail(std::thread::JoinHandle<Result<SendTail, String>>);
 
 /// The parts of a `Tail` on their way from the thread that made them.
 struct SendTail(splice::Cols, upload::TokBufs, concorde_ty::Reserve, usize);
@@ -82,11 +82,8 @@ impl NextTail {
 
     /// Starts making the buffers for `size` (`size_after`).
     pub(crate) fn start(size: (usize, usize, usize)) -> NextTail {
-        if std::env::var_os("CONCORDE_PM_NEXT_TAIL").is_some_and(|v| v == "0") {
-            return NextTail(None);
-        }
         let (n, nt, ns) = size;
-        NextTail(Some(std::thread::spawn(move || {
+        NextTail(std::thread::spawn(move || {
             let _span = trace::span("front: the whole world's buffers (beside the host's back end)");
             // A context of this thread's own (the device's, from the boot) to allocate with.
             let ctx = MetalContext::empty()?;
@@ -96,12 +93,12 @@ impl NextTail {
             let t = SendTail(cols.join(), tb.join(), reserve, n);
             std::mem::forget(ctx);
             Ok(t)
-        })))
+        }))
     }
 
     /// The buffers (their residency started on `ctx`), or `None` (`Tail::fresh` then).
     pub(crate) fn finish(self, ctx: &MetalContext) -> Option<Tail> {
-        let SendTail(cols, tb, reserve, est) = self.0?.join().ok()?.ok()?;
+        let SendTail(cols, tb, reserve, est) = self.0.join().ok()?.ok()?;
         let (tw, tbytes) = tb.columns();
         let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
         let warm = upload::make_resident(ctx, &words, &tbytes, &[]).ok()?;
@@ -111,21 +108,9 @@ impl NextTail {
     }
 }
 
-/// What the expansion made, for `Front`.
-pub(crate) struct Made {
-    pub rounds: usize,
-    pub body_stats: Option<concorde_expand::driver::BodyStats>,
-    pub header_types: concorde_expand::driver::BodyStats,
-}
-
-/// Expander ids of the libraries `libs` (indices in `Options::libs`) that were loaded.
-pub(crate) fn ex_ids(map: &CrateMap, n_std: usize, libs: &[usize]) -> Vec<u16> {
-    libs.iter().filter_map(|&i| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| c as u16)).collect()
-}
-
 /// The rest of the front once the crates `..limit` (all with `None`) are expanded: the splice of those crates, the
 /// inputs of the GPU stages, resolve, the header pass (or every body's paths) and collect, with `side` over the
-/// expander beside them.
+/// expander beside them. `rounds`: the item rounds the expansion took.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     opts: &Options,
@@ -136,7 +121,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     mut ex: Expander,
     mut tm: Timings,
     tail: Tail,
-    made: Made,
+    rounds: usize,
     crates: (Option<usize>, Option<u16>),
     side: &S,
 ) -> Result<(Front, R), String> {
@@ -156,14 +141,9 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     }
     // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
     // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
-    // them. `CONCORDE_FRONT_RESOLVE_RESERVE=0` leaves them to the resolver.
-    let resolve_reserve = if std::env::var_os("CONCORDE_FRONT_RESOLVE_RESERVE").is_none_or(|v| v != "0") {
-        let r = concorde_resolve::reserve::Reserve::new(&ctx, est.max(ex.arena.len()), ex.crates.len() + 1)?;
-        let warm = upload::make_resident(&ctx, &[], &[], r.buffers())?;
-        Some((r, warm))
-    } else {
-        None
-    };
+    // them.
+    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(ex.arena.len()), ex.crates.len() + 1)?;
+    let resolve_warm = upload::make_resident(&ctx, &[], &[], resolve_reserve.buffers())?;
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
     let mut cols = cols;
@@ -172,8 +152,6 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     }
     tm.stage = ms(t);
     drop(span);
-    let seq = std::env::var_os("CONCORDE_FRONT_SEQ").is_some();
-    let (early, tasks) = if seq { (tasks, vec![]) } else { (vec![], tasks) };
     let (merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
         let _span = trace::span("front: splice");
@@ -182,19 +160,11 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         r
     })?;
     let cfg_attr = merged.cfg_attr;
-    let tw = Instant::now();
-    upload::par(early);
-    tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice;
+    tm.overlap_wait = ms(t) - tm.stage - tm.splice;
     let t = Instant::now();
     let span = trace::span("front: stage inputs");
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
-    let resolve_reserve = match resolve_reserve {
-        Some((r, warm)) => {
-            warm.wait()?;
-            Some(r)
-        }
-        None => None,
-    };
+    resolve_warm.wait()?;
     drop(span);
     // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
     // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down
@@ -207,97 +177,42 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     });
     tm.stage += ms(t);
 
-    if std::env::var_os("CONCORDE_FRONT_CPU_RESOLVE").is_some() {
-        // Measurement only: the single-threaded CPU twin on the same input, before the GPU run.
-        let t = Instant::now();
-        let c = concorde_resolve::cpu::resolve_cpu(&staged.resolve_input(), true);
-        eprintln!("[front] CPU twin of resolve: {:.1} ms wall, {:?}", ms(t), c.times);
-    }
     // Every body's paths, and the records of type paths merged into the header path table, so the headers of items
     // declared inside bodies resolve in collect. With `Options::defer_body_paths` the caller makes them after collect
     // (`World::body_paths`), and the front runs only the header pass here: the records of the type paths and trait
     // bounds outside item-free body subtrees (all collect reads of the bodies), merged; resolve, the header pass and
     // collect then run as one chain of command buffers (`chain.rs`). Without the deferral the header pass would only
     // add its own time, so the full pass runs here, before collect. `CONCORDE_FRONT_BODY_PATHS=0` leaves both out (the
-    // first runs of a changed body kernel on small inputs).
+    // first runs of a changed body kernel on small inputs, GPU safety rule 0).
     let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
     let body_paths_deferred = body_on && opts.defer_body_paths;
-    let twice = std::env::var_os("CONCORDE_FRONT_TWICE").is_some();
-    let (mut chained, mut body_paths_pending) = (None, None);
-    let resolved = if body_paths_deferred && !twice && crate::chain::enabled() {
-        let reserves = (resolve_reserve, reserve.take().unwrap());
+    let (resolved, lowered, body_paths, body_paths_pending) = if body_paths_deferred {
+        let reserves = (Some(resolve_reserve), reserve.take().unwrap());
         let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, &mut tm)?;
-        chained = Some(c.lowered);
-        body_paths_pending = c.bodies;
-        c.resolved
+        trace_resolve(&ex, &merged, &c.resolved, tm.resolve);
+        (c.resolved, c.lowered, None, c.bodies)
     } else {
+        drop(resolve_reserve);
         let t = Instant::now();
         let span = trace::span("front: resolve");
-        let r = concorde_resolve::resolve_headers(&ctx, &staged.resolve_input())?;
+        let resolved = concorde_resolve::resolve_headers(&ctx, &staged.resolve_input())?;
         drop(span);
         tm.resolve = ms(t);
-        r
-    };
-    if std::env::var_os("CONCORDE_FRONT_TRACE").is_some() {
-        use concorde_resolve::consts::{slot, st};
-        let (r, sa) = (&resolved, resolved.status.as_slice());
-        eprintln!(
-            "[front] {:.1} ms; nodes {}, defs {}, imports {}, paths {}, unresolved {}, ambiguous {}, duplicates {}, overflow {}",
-            tm.resolve,
-            merged.n,
-            r.n(slot::DEFS),
-            r.n(slot::IMPORTS),
-            r.n(slot::PATHS),
-            sa[st::UNRESOLVED],
-            sa[st::AMBIGUOUS],
-            sa[st::DUPLICATES],
-            sa[st::OVERFLOW]
-        );
-        // `CONCORDE_FRONT_TRACE=imports`: the imports (not globs) that found nothing in any namespace.
-        if std::env::var_os("CONCORDE_FRONT_TRACE").is_some_and(|v| v == "imports") {
-            use concorde_resolve::consts::{ABSENT, imp};
-            let none = |i: &concorde_resolve::output::Import| i.res.iter().all(|&x| x == 0 || x == ABSENT);
-            for i in r.imports().iter().filter(|i| i.flags & imp::GLOB == 0 && none(i)) {
-                let segs: Vec<String> =
-                    i.segs.iter().map(|&s| String::from_utf8_lossy(ex.syms.text(&ex.src, s)).into_owned()).collect();
-                eprintln!("[front] unresolved import {} in crate {}: {}", i.index, i.krate, segs.join("::"));
-            }
-        }
-    }
-
-    let mut body_paths = None;
-    if chained.is_some() {
-        // Done in the chain.
-    } else if body_paths_deferred {
-        let t = Instant::now();
-        let _span = trace::span("front: header paths");
-        let arena = staged.arena();
-        let hyg = staged.resolve_input().hygiene;
-        resolved.resolve_body_heads(&ctx, &arena, hyg, &staged.node_flags, &merged.body_leaves)?;
-        tm.head_resolve = ms(t);
-    } else if body_on {
-        let t = Instant::now();
-        let _span = trace::span("front: body paths");
-        let arena = staged.arena();
-        let br = resolved.resolve_bodies(&ctx, &arena, staged.resolve_input().hygiene, &merged.body_leaves, true)?;
-        tm.body_resolve = ms(t);
-        body_paths = Some(br);
-    }
-
-    let lowered = match chained {
-        Some(l) => l,
-        None => {
-            if twice {
-                let t = Instant::now();
-                let l = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
-                eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
-            }
+        trace_resolve(&ex, &merged, &resolved, tm.resolve);
+        let mut body_paths = None;
+        if body_on {
             let t = Instant::now();
-            let _span = trace::span("front: collect");
-            let l = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve.take().unwrap())?;
-            tm.collect = ms(t);
-            l
+            let _span = trace::span("front: body paths");
+            let arena = staged.arena();
+            let hyg = staged.resolve_input().hygiene;
+            body_paths = Some(resolved.resolve_bodies(&ctx, &arena, hyg, &merged.body_leaves, true)?);
+            tm.body_resolve = ms(t);
         }
+        let t = Instant::now();
+        let _span = trace::span("front: collect");
+        let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve.take().unwrap())?;
+        tm.collect = ms(t);
+        (resolved, lowered, body_paths, None)
     };
     let w = Instant::now();
     let side = {
@@ -325,9 +240,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         resolved,
         lowered,
         cfg_attr,
-        rounds: made.rounds,
-        body_stats: made.body_stats,
-        header_types: made.header_types,
+        rounds,
         body_paths,
         body_paths_deferred,
         body_paths_pending,
@@ -337,6 +250,36 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         timings: tm,
     };
     Ok((front, side))
+}
+
+/// `CONCORDE_FRONT_TRACE`: the resolver's counts; with `imports`, the imports (not globs) that found nothing in any
+/// namespace.
+fn trace_resolve(ex: &Expander, merged: &splice::Merged, r: &Resolved, resolve_ms: f64) {
+    use concorde_resolve::consts::{ABSENT, imp, slot, st};
+    if !trace::front("") {
+        return;
+    }
+    let sa = r.status.as_slice();
+    eprintln!(
+        "[front] resolve {resolve_ms:.1} ms; nodes {}, defs {}, imports {}, paths {}, unresolved {}, ambiguous {}, \
+         duplicates {}, overflow {}",
+        merged.n,
+        r.n(slot::DEFS),
+        r.n(slot::IMPORTS),
+        r.n(slot::PATHS),
+        sa[st::UNRESOLVED],
+        sa[st::AMBIGUOUS],
+        sa[st::DUPLICATES],
+        sa[st::OVERFLOW]
+    );
+    if trace::front("imports") {
+        let none = |i: &concorde_resolve::output::Import| i.res.iter().all(|&x| x == 0 || x == ABSENT);
+        for i in r.imports().iter().filter(|i| i.flags & imp::GLOB == 0 && none(i)) {
+            let segs: Vec<String> =
+                i.segs.iter().map(|&s| String::from_utf8_lossy(ex.syms.text(&ex.src, s)).into_owned()).collect();
+            eprintln!("[front] unresolved import {} in crate {}: {}", i.index, i.krate, segs.join("::"));
+        }
+    }
 }
 
 /// The world but its Metal context (`World::into_parts`): held to be freed, or (the host's world of a shared build,
@@ -354,22 +297,23 @@ type RestParts = (
     Option<(Vec<u32>, crate::compat::HygieneCols)>,
 );
 
+/// A part of a `WorldRest` on its way to the thread that frees it.
+struct Part<T>(T);
+
+// SAFETY: the world is held only to be freed (`World::into_parts`): each part is dropped by one thread and touched by
+// no other, and Metal objects may be released on any thread.
+unsafe impl<T> Send for Part<T> {}
+
 impl WorldRest {
     /// Frees the world, its parts at once on threads of their own (the staged corpus, the resolver's tables and the
     /// type stage's tables are mostly Metal buffers, whose release is the kernel's work; the expander and the loader
     /// are heap), and returns when all are freed: 4.6-6.6 ms instead of 7.6-10.5 ms one after the other (std hello,
     /// beside code generation and the other freeing threads, load 15; docs/SPEED.md, "Exit").
     pub fn free(self) {
-        /// A part on its way to the thread that frees it.
-        struct Part<T>(T);
-        // SAFETY: the world is held only to be freed (`World::into_parts`): each part is dropped by one thread and
-        // touched by no other, and Metal objects may be released on any thread.
-        unsafe impl<T> Send for Part<T> {}
         let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
-        let parts = (Part(corpus), Part(resolved), Part(lowered), Part(ex), Part(ld));
+        let (a, b, c, d, e) = (Part(corpus), Part(resolved), Part(lowered), Part(ex), Part(ld));
         let rest = (bodies, merged_old, deferred);
         std::thread::scope(|s| {
-            let (a, b, c, d, e) = parts;
             s.spawn(move || drop(a));
             s.spawn(move || drop(b));
             s.spawn(move || drop(c));
@@ -382,16 +326,9 @@ impl WorldRest {
     /// The expander and the loader's output, which the front of a shared build goes on with (`run_shared`); the rest
     /// is freed on a thread of its own.
     pub fn into_front(self) -> (Expander, Loaded) {
-        /// The rest on its way to the thread that frees it.
-        struct Part<T>(T);
-        // SAFETY: as in `free`: each part is dropped by one thread and touched by no other.
-        unsafe impl<T> Send for Part<T> {}
         let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
         let rest = Part((corpus, resolved, lowered, bodies, merged_old, deferred));
-        std::thread::spawn(move || {
-            let rest = rest;
-            drop(rest);
-        });
+        std::thread::spawn(move || drop(rest));
         (ex, ld)
     }
 }
@@ -440,17 +377,9 @@ impl Front {
 }
 
 impl World {
-    /// Drops everything but the Metal context, which is returned (it outlives every buffer made on it). The caller
-    /// may do this on a thread of its own once nothing reads the world any more: the expander's columns, the staged
-    /// corpus and the resolver's and the type stage's tables are about 1 GB, which the kernel's teardown at exit would
-    /// otherwise walk.
-    pub fn into_ctx(self) -> MetalContext {
-        let World { ctx, .. } = self;
-        ctx
-    }
-
-    /// The Metal context, and the rest of the world to free (`into_ctx`'s split, for a caller that still uses the
-    /// context while another thread frees the rest).
+    /// The Metal context, and the rest of the world to free, for a caller that still uses the context while another
+    /// thread frees the rest: the expander's columns, the staged corpus and the resolver's and the type stage's tables
+    /// are about 1 GB, which the kernel's teardown at exit would otherwise walk.
     pub fn into_parts(self) -> (MetalContext, WorldRest) {
         let World { ctx, corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred, .. } = self;
         (ctx, WorldRest(Box::new((corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred))))

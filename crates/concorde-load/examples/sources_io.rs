@@ -15,11 +15,6 @@ use std::time::Instant;
 
 use concorde_load::{LoadOptions, Loader};
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn med(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -73,7 +68,7 @@ fn main() {
     let threads = a.first().copied().unwrap_or(12);
     let runs = a.get(1).copied().unwrap_or(9);
     let loader = Loader::new(threads).unwrap();
-    let mut opts = LoadOptions::new(library());
+    let mut opts = LoadOptions::new(concorde_load::library_dir());
     opts.lazy = false;
     let t = Instant::now();
     let ld = loader.load(opts).unwrap();

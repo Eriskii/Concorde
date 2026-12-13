@@ -1,6 +1,5 @@
 //! Headers of derived impls (`impl<..> Trait for Type<..> where ..`) against concorde-oracle's derive expansions, as a
 //! multiset over the whole crate. Bodies are not compared (rustc's derive output uses its own helper calls).
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::arena::NONE;
 use concorde_expand::print::normalized;

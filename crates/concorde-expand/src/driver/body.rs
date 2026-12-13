@@ -23,9 +23,6 @@ use crate::parse::FragParser;
 /// Nodes per unit of work of `roots_from`.
 const ROOTS_RANGE: usize = 1 << 16;
 
-/// Enough jobs for `Expander::par` to use the pool.
-pub(super) const PAR_ALWAYS: usize = usize::MAX;
-
 /// The piece a root belongs to: the last one starting at or before its first token. Roots come in token order, so
 /// a cursor finds it; a root before the cursor (none in a valid parse) is looked up.
 #[derive(Default)]
@@ -208,22 +205,10 @@ impl Expander {
         let n = parent.len().saturating_sub(base);
         let ranges = n.div_ceil(ROOTS_RANGE);
         let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..ranges).map(|_| Default::default()).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = |_id: usize| {
-            loop {
-                let r = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if r >= ranges {
-                    break;
-                }
-                let (lo, hi) = (base + r * ROOTS_RANGE, (base + (r + 1) * ROOTS_RANGE).min(parent.len()));
-                *found[r].lock().unwrap() = (lo..hi).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
-            }
-        };
-        if ranges > 1 {
-            self.par(PAR_ALWAYS, &work);
-        } else {
-            work(0);
-        }
+        self.pool.for_each_claimed(ranges, 2, |r| {
+            let (lo, hi) = (base + r * ROOTS_RANGE, (base + (r + 1) * ROOTS_RANGE).min(parent.len()));
+            *found[r].lock().unwrap() = (lo..hi).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
+        });
         found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
     }
 

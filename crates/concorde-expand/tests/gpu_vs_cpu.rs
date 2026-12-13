@@ -1,5 +1,4 @@
 //! The Rust and the Metal interpreters must produce identical tokens for every invocation of core's first round.
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::expand::{ExpandCaps, ExpandError, expand_rules_caps};
 use concorde_expand::gpu::{self, GpuCaps, GpuExpander, RuleJob};

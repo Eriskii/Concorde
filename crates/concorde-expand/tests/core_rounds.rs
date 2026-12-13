@@ -1,6 +1,5 @@
 //! The whole item-position expansion of core, alloc, cfg_if and std: nothing is left unresolved, only a handful of
 //! diagnostics, and the result is deterministic and the same with the Metal interpreters.
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::driver::Expander;
 use concorde_expand::gpu::{self, GpuBackend, GpuCaps, GpuExpander};

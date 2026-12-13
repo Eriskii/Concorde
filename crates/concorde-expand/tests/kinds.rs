@@ -1,5 +1,4 @@
 //! The kind numbers concorde-expand reads are the ones concorde-syntax produces.
-#![cfg(feature = "syntax")]
 use concorde_expand::arena::k;
 use concorde_expand::parse as p;
 use concorde_syntax::{ast, isa};

@@ -19,11 +19,8 @@ const CHUNK: usize = 1 << 19;
 
 /// Worker threads for copies and the splice's passes (page faults of the destination parallelize well): the cores
 /// but two, at most 16 (the driver's thread count). The splice on the std graph: 8.3 ms with 8, 7.2 with 12, 6.7 with
-/// 16 (medians of 5 interleaved runs, load 2-4). `CONCORDE_FRONT_WORKERS` sets it.
+/// 16 (medians of 5 interleaved runs, load 2-4).
 pub fn workers() -> usize {
-    if let Some(n) = std::env::var("CONCORDE_FRONT_WORKERS").ok().and_then(|v| v.parse().ok()) {
-        return n;
-    }
     std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 16)
 }
 
@@ -182,7 +179,7 @@ pub fn make_resident(
 }
 
 /// One write per 16 KiB page of the first `n` elements.
-fn touch<T: Copy + Default>(s: &mut [T], n: usize) {
+pub(crate) fn touch<T: Copy + Default>(s: &mut [T], n: usize) {
     let step = (16384 / std::mem::size_of::<T>()).max(1);
     for i in (0..n.min(s.len())).step_by(step) {
         // SAFETY: an in-bounds element; volatile so the write is not dropped.
@@ -211,7 +208,7 @@ pub struct Pending<T> {
 
 impl<T> Pending<T> {
     pub fn finish(mut self) -> Vec<T> {
-        // SAFETY: the tasks that `pending` / `pending_zero` returned wrote all `n` elements (`par` returned).
+        // SAFETY: the tasks that `pending` returned wrote all `n` elements (`par` returned).
         unsafe { self.v.set_len(self.n) };
         self.v
     }
@@ -229,21 +226,6 @@ pub fn pending<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize, out: &m
         }));
     }
     Pending { v, n: src.len() }
-}
-
-/// `n` zeros with room for `cap`, written by chunk tasks.
-pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(n: usize, cap: usize, out: &mut Vec<Task<'a>>) -> Pending<T> {
-    let mut v = Vec::<T>::with_capacity(cap.max(n));
-    let dst = Dst(v.as_mut_ptr());
-    for i in (0..n).step_by(CHUNK) {
-        let len = CHUNK.min(n - i);
-        out.push(Box::new(move || {
-            let dst = dst;
-            // SAFETY: as above; all-zero bytes are a valid value of the integer columns this is used for.
-            unsafe { std::ptr::write_bytes(dst.0.add(i), 0, len) };
-        }));
-    }
-    Pending { v, n }
 }
 
 /// A raw destination shared by tasks that fill disjoint parts of it.

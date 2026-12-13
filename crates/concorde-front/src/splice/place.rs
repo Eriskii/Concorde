@@ -6,7 +6,7 @@ use crate::cfgattr::{self, CfgAttrStats};
 use crate::upload::Dst;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Per old node, whether its subtree (`node..node + size`, contiguous in a parse) holds a node the walk does not copy
 /// as it is: a dead node, an expanded one (a call, a type or body macro, an item with derives), a body leaf with a
@@ -19,47 +19,36 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
     let a = &ex.arena;
     let n = a.len();
     let d: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
-    let next = AtomicUsize::new(0);
     let glob = std::sync::atomic::AtomicBool::new(false);
-    let work = |_id: usize| {
-        loop {
-            let lo = next.fetch_add(DIRTY_BLOCK, Ordering::Relaxed);
-            if lo >= n {
-                break;
+    ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
+        let lo = b * DIRTY_BLOCK;
+        for j in lo..(lo + DIRTY_BLOCK).min(n) {
+            let kd = a.kind(j);
+            let split = ex.dead[j] != 0
+                || exp_at[j] != NONE
+                || a.size[j] == 0
+                || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
+                || kd == k::MACRO_CALL
+                || super::deleg::is_reuse(kd)
+                || (matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
+            if !split {
+                continue;
             }
-            for j in lo..(lo + DIRTY_BLOCK).min(n) {
-                let kd = a.kind(j);
-                let split = ex.dead[j] != 0
-                    || exp_at[j] != NONE
-                    || a.size[j] == 0
-                    || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
-                    || kd == k::MACRO_CALL
-                    || super::deleg::is_reuse(kd)
-                    || (matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
-                if !split {
-                    continue;
+            if super::deleg::is_glob(ex, j) {
+                glob.store(true, Ordering::Relaxed);
+            }
+            d[j].store(1, Ordering::Relaxed);
+            // Bounded by the arena size (parent links of a valid arena form a forest).
+            let (mut x, mut steps) = (a.parent[j], 0);
+            while x != NONE && steps < n {
+                if d[x as usize].swap(1, Ordering::Relaxed) != 0 {
+                    break;
                 }
-                if super::deleg::is_glob(ex, j) {
-                    glob.store(true, Ordering::Relaxed);
-                }
-                d[j].store(1, Ordering::Relaxed);
-                // Bounded by the arena size (parent links of a valid arena form a forest).
-                let (mut x, mut steps) = (a.parent[j], 0);
-                while x != NONE && steps < n {
-                    if d[x as usize].swap(1, Ordering::Relaxed) != 0 {
-                        break;
-                    }
-                    x = a.parent[x as usize];
-                    steps += 1;
-                }
+                x = a.parent[x as usize];
+                steps += 1;
             }
         }
-    };
-    if ex.pool.threads() > 1 {
-        ex.pool.run_claimed(&work);
-    } else {
-        work(0);
-    }
+    });
     (d, glob.into_inner())
 }
 

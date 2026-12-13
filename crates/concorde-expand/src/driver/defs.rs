@@ -18,37 +18,6 @@ pub(super) struct MacroDecl {
 }
 
 impl Expander {
-    /// Evaluates `#[cfg]` on the nodes `lo..hi` and marks what it strips (and what `cfg_attr` hides is handled by
-    /// `effective_attrs`). `lo..hi` must be whole subtrees.
-    pub fn kill_pass(&mut self, lo: usize, hi: usize) {
-        self.dead.resize(self.arena.len(), 0);
-        let mut i = lo;
-        while i < hi {
-            if self.arena.kind(i) == k::ATTR && self.dead[i] == 0 {
-                let p = self.arena.payload[i];
-                if p == self.names.cfg {
-                    let (clo, chi) = self.attr_content(i);
-                    // `cfg ( pred )`
-                    if chi > clo + 2 {
-                        let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
-                        let cr = self.crate_of(i as u32) as usize;
-                        match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
-                            Ok(false) => {
-                                let (target, e) = self.cfg_target(i);
-                                for d in &mut self.dead[target..e] {
-                                    *d = 1;
-                                }
-                            }
-                            Ok(true) => {}
-                            Err(e) => self.diags.push(Diag { node: i as u32, msg: format!("cfg: {}", e.0) }),
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-
     /// Whether the attribute at `ATTR` node `i` is a bare outer `#[test]` / `#[bench]` on a fn of a crate without
     /// `cfg(test)`.
     pub(super) fn test_attr_strips(&self, i: usize) -> bool {
@@ -223,9 +192,6 @@ impl Expander {
             } else {
                 MK_MACRO2 | MF_OPAQUE
             };
-            if self.opts.strip_inert_attrs {
-                flags |= crate::compile::CF_STRIP_INERT;
-            }
             // The edition of the definition's tokens: the crate of the macro that wrote them, else the defining
             // crate's.
             let lo = match d.rules {

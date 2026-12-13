@@ -1,5 +1,6 @@
 //! Small dispatch helpers: counts that may live on the GPU, with indirect dispatch sized from them.
 
+use crate::input::TyInput;
 use concorde_gpu::{CommandBatch, Len, MetalContext, Scratch};
 
 pub const TG: usize = 256;
@@ -51,5 +52,28 @@ impl<'a, 'b> Launch<'a, 'b> {
             None => batch.dispatch_threads(self.n.capacity(), TG),
             Some(args) => batch.dispatch_threadgroups_indirect(args, 0, TG),
         }
+    }
+}
+
+/// Binds `kernel`, lets `bind` set its buffers and dispatches `n` threads.
+pub(crate) fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl FnOnce(&CommandBatch)) {
+    b.bind_pipeline(ctx.pipeline(kernel));
+    bind(b);
+    b.dispatch_threads(n, TG);
+}
+
+/// Mirrors `struct PrepParams` in `shaders/common.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PrepParams {
+    has_dead: u32,
+    n_nodes: u32,
+    pad: [u32; 2],
+}
+
+impl PrepParams {
+    /// For a dispatch over the `n` arena nodes of `input`.
+    pub(crate) fn new(input: &TyInput, n: usize) -> Self {
+        PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] }
     }
 }

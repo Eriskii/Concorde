@@ -2,18 +2,12 @@
 //! `CONCORDE_BODY_HASH=1`), to check that a change leaves them identical and that two builds of one input agree.
 
 use crate::run::Front;
-
-/// The digest of the bytes of `v` (`concorde_cpu::digest`: AES rounds, about 100x FNV-1a's byte-at-a-time speed, which
-/// took about a quarter of a second for the std graph's columns).
-pub fn fnv<T: Copy>(v: &[T]) -> u64 {
-    concorde_cpu::digest::column(v)
-}
+use concorde_cpu::digest::column as h;
 
 impl Front {
     /// Hashes of the merged arena, the token columns and sources, the resolver's outputs, the type interner and (when
     /// the front made them) the body resolver's records, one line each.
     pub fn digest(&self) -> Vec<String> {
-        use fnv as h;
         let s = &self.staged;
         let (n, nt) = (s.n_nodes, self.ex.toks.len());
         let arena = [&s.head, &s.parent, &s.size, &s.tok_lo, &s.tok_hi, &s.payload].map(|c| h(&c.as_slice()[..n]));
@@ -46,6 +40,6 @@ impl Front {
 
 /// The digest line of the body resolver's records.
 pub fn body_paths_line(b: &concorde_resolve::bodies::BodyRes) -> String {
-    let bs = [fnv(&b.bodies), fnv(&b.recs), fnv(&b.off), fnv(&b.status)];
+    let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
     format!("digest body paths {bs:016x?} ({} records)", b.recs.len())
 }

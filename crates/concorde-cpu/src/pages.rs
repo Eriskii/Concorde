@@ -107,7 +107,8 @@ pub(crate) fn cache_take_recycled() -> Vec<(usize, usize)> {
 }
 
 /// Number of prefaulted regions nobody has taken yet.
-pub fn prefaulted_regions() -> usize {
+#[cfg(test)]
+pub(crate) fn prefaulted_regions() -> usize {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 

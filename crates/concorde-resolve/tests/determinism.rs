@@ -18,26 +18,7 @@ fn hash<T: Hash>(s: &[T]) -> u64 {
 
 #[test]
 fn std_graph_runs_agree() {
-    let w = World::std(&[
-        "core",
-        "compiler_builtins",
-        "alloc",
-        "libc",
-        "unwind",
-        "cfg_if",
-        "hashbrown",
-        "std_detect",
-        "rustc_demangle",
-        "adler2",
-        "miniz_oxide",
-        "memchr",
-        "gimli",
-        "object",
-        "addr2line",
-        "panic_abort",
-        "panic_unwind",
-        "std",
-    ]);
+    let w = World::std_all();
     let first = w.r.paths();
     for run in 1..60 {
         let r = resolve_headers(&w.stack.ctx, &w.corpus.input()).unwrap();

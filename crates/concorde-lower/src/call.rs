@@ -201,7 +201,10 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.trait_info_of(def, &args, &argn, ret)? {
                 return Ok(v);
             }
-            let vals = self.eval_args(&argn)?;
+            let mut vals = self.eval_args(&argn)?;
+            if let Some(sig) = self.splat_sig(def, &args)? {
+                self.splat_args(sig, &mut vals, true)?;
+            }
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
@@ -229,13 +232,17 @@ impl Fx<'_, '_, '_> {
                 }
                 let rest: Vec<u32> =
                     argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
-                let vals = self.eval_args(&rest)?;
+                let mut vals = self.eval_args(&rest)?;
+                if let Some(sig) = self.splat_sig(e[1], &args)? {
+                    self.splat_args(sig, &mut vals, false)?;
+                }
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let (cv, _) = self.expr_t(callee)?;
                 let p = self.sc(cv, TY_PTR)?;
                 let mut vals = self.eval_args(argn)?;
+                self.splat_args(ct, &mut vals, false)?;
                 // A call through `F: Fn*` that `F = fn(..)` makes (the checked callee is not a fn pointer itself):
                 // rustc's `FnPtrShim`, a function of its own (`<fn() as FnOnce<()>>::call_once` in backtraces), the
                 // vtable entry's shim given the pointer's place (`lower_once_shim`).
@@ -259,6 +266,52 @@ impl Fx<'_, '_, '_> {
             }
             _ => self.call_callable(n, callee, argn, ret),
         }
+    }
+
+    /// `#[rustc_splat]` (`fnh::SPLAT_SHIFT` in the callee's signature `sig`, a `FN_PTR` type): the arguments at the
+    /// splatted input's place, one per element of its tuple, become that tuple, which the callee takes. A method call's
+    /// splatted `self` is its receiver itself (`method`).
+    /// The signature of fn `def` with `args` when it has a `#[rustc_splat]` input (`None`, without substituting, for
+    /// the others).
+    fn splat_sig(&mut self, def: u32, args: &[u32]) -> R<Option<u32>> {
+        let t = self.cx.w.ty_of.get(def as usize).copied().unwrap_or(0);
+        if t == 0 || self.cx.tkind(t) != tk::FN_PTR {
+            return Ok(None);
+        }
+        let lid = self.cx.ent(t)[1];
+        if concorde_ty::consts::fnh::splat(self.cx.tcx().list(lid)[0]).is_none() {
+            return Ok(None);
+        }
+        self.cx.mono(t, args).map(Some)
+    }
+
+    fn splat_args(&mut self, sig: u32, vals: &mut Vec<(V, u32)>, method: bool) -> R<()> {
+        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            return Ok(());
+        }
+        let lid = self.cx.ent(sig)[1];
+        let Some(k) = concorde_ty::consts::fnh::splat(self.cx.tcx().list(lid)[0]) else { return Ok(()) };
+        let l = self.cx.list(lid);
+        let ins = &l[1..l.len() - 1];
+        if (method && k == 0) || k >= ins.len() || vals.len() + 1 < ins.len() {
+            return Ok(());
+        }
+        let n = vals.len() + 1 - ins.len();
+        let tt = ins[k];
+        let tl = self.tl(tt)?;
+        let p = self.obj(tl.size, tl.align);
+        let fts = self.field_tys(tt, 0)?;
+        if fts.len() != n {
+            return Err(format!("splatted tuple {} for {n} arguments", self.cx.show(tt)));
+        }
+        for (i, ((v, _), ft)) in vals.drain(k..k + n).zip(fts).enumerate() {
+            let fp = self.field_pl(p, tt, 0, i)?;
+            let ftl = self.tl(ft)?;
+            self.store_v(fp, v, &ftl);
+        }
+        let tv = self.load_v(p, &tl);
+        vals.insert(k, (tv, tt));
+        Ok(())
     }
 
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
@@ -337,12 +390,16 @@ impl Fx<'_, '_, '_> {
             tk::FN_DEF => {
                 let e = self.cx.ent(t);
                 let args = self.cx.list(e[2]);
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                if let Some(sig) = self.splat_sig(e[1], &args)? {
+                    self.splat_args(sig, &mut vals, false)?;
+                }
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let p = self.ld(pl, TY_PTR);
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                self.splat_args(t, &mut vals, false)?;
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             tk::DYN => {

@@ -8,7 +8,7 @@ use crate::facts::Facts;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{NS_TYPE, dk, res};
 use concorde_syntax::ast as k;
-use concorde_ty::consts::{err, pk as ppk, tk, ty};
+use concorde_ty::consts::{err, fnh, pk as ppk, tk, ty};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::world::Pred;
 use concorde_ty::solve_cpu::{Tcx, World};
@@ -463,6 +463,37 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
         *l.last_mut().unwrap() = o;
         let nl = tcx.intern_list(&l);
         w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, nl, 0);
+    }
+}
+
+/// `#[rustc_splat]` inputs (`feature(splat)`): in the crates that enable the feature, a fn whose parameter (or `self`)
+/// carries the attribute gets that input's index in its signature's header (`fnh::SPLAT_SHIFT`), which calls read
+/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone.
+pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
+    let crates: Vec<u32> = (0..f.crate_features.len() as u32)
+        .filter(|&k| f.crate_features[k as usize].iter().any(|x| x == "splat"))
+        .collect();
+    if crates.is_empty() {
+        return;
+    }
+    let is_splat =
+        |n: u32| dump.kind(n) == k::ATTR && f.syms.get(dump.payload(n) as usize).is_some_and(|s| s == "rustc_splat");
+    for def in &dump.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || !crates.contains(&def.krate) {
+            continue;
+        }
+        let Some(params) = dump.children(def.node).into_iter().find(|&c| dump.kind(c) == k::PARAMS) else { continue };
+        let ps: Vec<u32> =
+            dump.children(params).into_iter().filter(|&c| matches!(dump.kind(c), k::PARAM | k::SELF_PARAM)).collect();
+        let Some(i) = ps.iter().position(|&p| dump.children(p).into_iter().any(is_splat)) else { continue };
+        let sig = w.ty_of[def.id as usize];
+        if sig == 0 || tcx.kind(sig) != tk::FN_PTR || i + 1 > 0x3F {
+            continue;
+        }
+        let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
+        l[0] = (l[0] & !fnh::SPLAT_MASK) | ((i as u32 + 1) << fnh::SPLAT_SHIFT);
+        let nl = tcx.intern_list(&l);
+        w.ty_of[def.id as usize] = tcx.mk(tk::FN_PTR, nl, 0);
     }
 }
 

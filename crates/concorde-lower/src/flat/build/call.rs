@@ -25,6 +25,7 @@ impl Fb<'_, '_, '_> {
                 args.push(self.mono(x)?);
             }
             self.callee_covered(*def)?;
+            self.not_splat(*def)?;
             let mut vals = Vec::with_capacity(4);
             for c in tb.body.children(n) {
                 let ck = self.nk(c);
@@ -47,6 +48,7 @@ impl Fb<'_, '_, '_> {
         let e = self.cx.ent(ct);
         let args = self.cx.list(e[2]);
         self.callee_covered(e[1])?;
+        self.not_splat(e[1])?;
         // `#[rustc_legacy_const_generics]` arguments (`Fx::call`: evaluated into const generic arguments).
         let nargs = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count() - 1;
         if self.cx.legacy_const_generics(e[1]).is_some_and(|l| l.iter().all(|&p| p < nargs)) {
@@ -135,6 +137,19 @@ impl Fb<'_, '_, '_> {
         let unit_ptr = self.cx.tcx().mk(tk::PTR_MUT, ty::UNIT, 0);
         vals[0] = Sv { i: data, t: unit_ptr, place: false };
         self.emit_call_to(op::CALL_IND, fp, &vals, ret)
+    }
+
+    /// A callee with a `#[rustc_splat]` input (its arguments are grouped into a tuple: `Fx::splat_args`) stops the walk.
+    fn not_splat(&mut self, def: u32) -> B<()> {
+        let t = self.cx.w.ty_of.get(def as usize).copied().unwrap_or(0);
+        if t != 0 && self.cx.tkind(t) == tk::FN_PTR {
+            let lid = self.cx.ent(t)[1];
+            let hdr = self.cx.tcx().list(lid)[0];
+            if concorde_ty::consts::fnh::splat(hdr).is_some() {
+                return Err(bail!());
+            }
+        }
+        Ok(())
     }
 
     /// The builtin shims the walk covers: `Clone::clone` of a `Copy` type is a copy of the bytes.

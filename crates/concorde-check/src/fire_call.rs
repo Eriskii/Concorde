@@ -14,7 +14,23 @@ fn untyped_params(b: &crate::ast::Body, n: u32) -> bool {
 
 impl Chk<'_> {
     /// Arguments are coercion sites to the formal inputs; the call's type is the output.
-    pub fn call_args(&mut self, bi: usize, g: u32, args: &[u32], ins: &[u32], out: u32, variadic: bool) {
+    /// `hdr` is the callee's `FN_PTR` header for the inputs `ins` (C-variadic, the `#[rustc_splat]` input).
+    pub fn call_args(&mut self, bi: usize, g: u32, args: &[u32], ins: &[u32], out: u32, hdr: u32) {
+        let variadic = hdr & concorde_ty::consts::fnh::VARIADIC != 0;
+        // `#[rustc_splat] t: (A, B)`: the arguments at its place are the tuple's elements, one by one (as many as the
+        // others leave; the tuple is made of them, so `T: Tuple` is inferred from them).
+        let splat;
+        let ins = match concorde_ty::consts::fnh::splat(hdr) {
+            Some(k) if k < ins.len() && args.len() + 1 >= ins.len() => {
+                let n = args.len() + 1 - ins.len();
+                let vars: Vec<u32> = (0..n).map(|_| self.fresh()).collect();
+                let tup = self.tuple(&vars);
+                self.unify(ins[k], tup);
+                splat = [&ins[..k], &vars[..], &ins[k + 1..]].concat();
+                &splat[..]
+            }
+            _ => ins,
+        };
         let base = self.bi[bi].base;
         if args.len() != ins.len() && !(variadic && args.len() >= ins.len()) {
             self.stats.mismatches += 1;
@@ -100,7 +116,9 @@ impl Chk<'_> {
                 let Some((ins, out)) = sig else { return Fire::Done };
                 let variadic = !ctor && self.is_variadic(e[1]);
                 let n0 = self.pend.len();
-                self.call_args(bi, g, args, &ins, out, variadic);
+                let hdr = if ctor { 0 } else { self.sig_hdr(e[1]) };
+                let hdr = if variadic { hdr | concorde_ty::consts::fnh::VARIADIC } else { hdr };
+                self.call_args(bi, g, args, &ins, out, hdr);
                 if ctor {
                     // A closure given to a constructor (`Some(|p| ..)`) is checked against the expected field type
                     // (rustc's expectation through the constructor's output): its coercion waits for the field type,
@@ -126,14 +144,14 @@ impl Chk<'_> {
             tk::FN_PTR => {
                 let l = self.list(e[1]);
                 let (ins, out) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
-                self.call_args(bi, g, args, &ins, out, l[0] & concorde_ty::consts::fnh::VARIADIC != 0);
+                self.call_args(bi, g, args, &ins, out, l[0]);
                 Fire::Done
             }
             tk::CLOSURE => {
                 let a = self.list(e[2]);
                 let sig = a[a.len() - 2];
                 let sl = self.list(self.ent(sig)[1]);
-                self.call_args(bi, g, args, &sl[1..sl.len() - 1], sl[sl.len() - 1], false);
+                self.call_args(bi, g, args, &sl[1..sl.len() - 1], sl[sl.len() - 1], 0);
                 Fire::Done
             }
             tk::REF | tk::REF_MUT if self.callable_through_ref(e[1]) => {
@@ -192,6 +210,12 @@ impl Chk<'_> {
         let out = *self.list(self.ent(sig)[1]).last().unwrap_or(&0);
         let out = self.shallow(out);
         self.s.tcx.coro_of(out).is_some_and(|c| c.cl == concorde_ty::consts::coro::CL_BODY)
+    }
+
+    /// The header word of fn `def`'s signature (`fnh`; 0 without one).
+    pub fn sig_hdr(&self, def: u32) -> u32 {
+        let t = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
+        if t == 0 || self.s.tcx.kind(t) != tk::FN_PTR { 0 } else { self.s.tcx.list(self.s.tcx.ent(t)[1])[0] }
     }
 
     fn is_variadic(&self, def: u32) -> bool {

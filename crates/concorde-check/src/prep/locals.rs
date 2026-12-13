@@ -228,9 +228,8 @@ impl<'a> Walker<'a> {
                         k::E_FIELD_INIT => {
                             if self.b.fl(c) & k::F_FI_SHORTHAND != 0 {
                                 let s = self.b.payload[c as usize];
-                                match self.lookup(s) {
-                                    Some(l) => self.b.res[c as usize] = res::make(res::LOCAL, l),
-                                    None => {}
+                                if let Some(l) = self.lookup(s) {
+                                    self.b.res[c as usize] = res::make(res::LOCAL, l)
                                 }
                             } else {
                                 self.kids_all(c);

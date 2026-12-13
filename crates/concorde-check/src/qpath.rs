@@ -2,7 +2,7 @@
 //! in types (the trait of a type-relative `T::Assoc` is found among the bounds of the owner).
 
 use crate::ast::{NONE, k};
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE};
@@ -51,17 +51,7 @@ impl Chk<'_> {
         let self_ty = self.lower_ty(bi, ty_node);
         let last = segs[nt];
         if nt == 0 {
-            self.push(Pending {
-                kind: pk::PATHREL,
-                body: bi as u32,
-                node: g,
-                a: self_ty,
-                b: 1,
-                c: NONE,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[pk::PATHREL as usize] += 1;
+            self.push(pk::PATHREL, bi, g, self_ty, 1, NONE);
             return;
         }
         let r = b.res[n as usize];
@@ -105,8 +95,7 @@ impl Chk<'_> {
         let iargs = self.gat_args(bi, aitem, iargs, segs[nt]);
         let alias = self.s.tcx.alias(aitem, &iargs);
         let at = self.norm_aliases(bi, alias);
-        self.push(Pending { kind: pk::PATHREL, body: bi as u32, node: g, a: at, b: 1, c: NONE, seen: 0, alive: true });
-        self.stats.created[pk::PATHREL as usize] += 1;
+        self.push(pk::PATHREL, bi, g, at, 1, NONE);
     }
 
     /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.
@@ -135,50 +124,49 @@ impl Chk<'_> {
 
     pub fn lower_assoc_path(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
-        let (base, name, tr_given, last): (u32, u32, Option<(u32, Vec<Option<u32>>)>, u32) =
-            if b.fl(n) & k::F_QSELF != 0 {
-                let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.fail_ty(bi) };
-                if segs.len() != nt + 1 {
-                    return self.fail_ty(bi);
-                }
-                let base = self.lower_ty(bi, ty_node);
-                let tr = if nt == 0 {
-                    None
-                } else {
-                    let r = b.res[n as usize];
-                    if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
-                        return self.fail_ty(bi);
-                    }
-                    Some((res::payload(r), self.seg_args(bi, segs[nt - 1]).unwrap_or_default()))
-                };
-                (base, b.payload[segs[nt] as usize], tr, segs[nt])
+        let (base, name, tr_given, last) = if b.fl(n) & k::F_QSELF != 0 {
+            let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.fail_ty(bi) };
+            if segs.len() != nt + 1 {
+                return self.fail_ty(bi);
+            }
+            let base = self.lower_ty(bi, ty_node);
+            let tr = if nt == 0 {
+                None
             } else {
-                let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
-                let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
-                if rest != 1 || segs.len() < 2 {
+                let r = b.res[n as usize];
+                if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
                     return self.fail_ty(bi);
                 }
-                let prefix = segs[segs.len() - 2];
-                let base = match res::class(r) {
-                    res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
-                    res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
-                        self.w.ty_of[res::payload(r) as usize]
-                    }
-                    res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
-                        let d = res::payload(r);
-                        let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
-                        self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
-                    }
-                    res::DEF if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
-                        let d = res::payload(r);
-                        let given = self.seg_args(bi, prefix).unwrap_or_default();
-                        let args = self.complete_args(d, &given, false);
-                        self.adt(d, &args)
-                    }
-                    _ => return self.fail_ty(bi),
-                };
-                (base, b.payload[segs[segs.len() - 1] as usize], None, segs[segs.len() - 1])
+                Some((res::payload(r), self.seg_args(bi, segs[nt - 1]).unwrap_or_default()))
             };
+            (base, b.payload[segs[nt] as usize], tr, segs[nt])
+        } else {
+            let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+            let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+            if rest != 1 || segs.len() < 2 {
+                return self.fail_ty(bi);
+            }
+            let prefix = segs[segs.len() - 2];
+            let base = match res::class(r) {
+                res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
+                res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+                    self.w.ty_of[res::payload(r) as usize]
+                }
+                res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
+                    let d = res::payload(r);
+                    let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                    self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
+                }
+                res::DEF if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                    let d = res::payload(r);
+                    let given = self.seg_args(bi, prefix).unwrap_or_default();
+                    let args = self.complete_args(d, &given, false);
+                    self.adt(d, &args)
+                }
+                _ => return self.fail_ty(bi),
+            };
+            (base, b.payload[segs[segs.len() - 1] as usize], None, segs[segs.len() - 1])
+        };
         let owner = self.bi_def_chain(bi);
         // The trait: explicit, else a bound of the owner (or the impl's trait for `Self::Assoc`) that provides `name`.
         let (tr, targs) = match tr_given {
@@ -241,14 +229,14 @@ impl Chk<'_> {
                 }
                 cands.push((d, a));
             }
-            if self.w.kind(d) == dk::IMPL {
-                if let Some(im) = self.w.impls.iter().find(|x| x.def == d) {
-                    if im.trait_def != NONE && im.tref != 0 {
-                        let l = self.list(im.tref);
-                        if l.first() == Some(&base) {
-                            cands.push((im.trait_def, l));
-                        }
-                    }
+            if self.w.kind(d) == dk::IMPL
+                && let Some(im) = self.w.impls.iter().find(|x| x.def == d)
+                && im.trait_def != NONE
+                && im.tref != 0
+            {
+                let l = self.list(im.tref);
+                if l.first() == Some(&base) {
+                    cands.push((im.trait_def, l));
                 }
             }
             for pr in self.w.preds_of(d).to_vec() {

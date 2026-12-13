@@ -1,7 +1,7 @@
 //! Fields, indexing, dereference, operators.
 
 use crate::ast::k;
-use crate::cx::{Adj, Chk, Pending, pk};
+use crate::cx::{Adj, Chk, pk};
 use crate::fire::Fire;
 use concorde_ty::consts::{NONE, tk, ty};
 use concorde_ty::solve_cpu::Status;
@@ -212,17 +212,7 @@ impl Chk<'_> {
                         // is the closure its output is `?T`; rule 461).
                         if ov && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER != 0 {
                             let l = self.s.tcx.intern_list(&[r]);
-                            self.push(Pending {
-                                kind: pk::OBLIG,
-                                body: bi as u32,
-                                node: NONE,
-                                a: self.lang.deref,
-                                b: l,
-                                c: 0,
-                                seen: 0,
-                                alive: true,
-                            });
-                            self.stats.created[pk::OBLIG as usize] += 1;
+                            self.push(pk::OBLIG, bi, NONE, self.lang.deref, l, 0);
                         }
                         self.unify(t, x)
                     }
@@ -305,17 +295,7 @@ impl Chk<'_> {
                 // Raw pointers of different mutability: the right operand coerces to the left's type (rustc checks
                 // it coercible to the `PartialEq` impl's `Rhs`, the left type): `c_p == m_p` with `*const i32` and
                 // `*mut i32`.
-                self.push(Pending {
-                    kind: pk::COERCE,
-                    body: bi as u32,
-                    node: base + kids[1],
-                    a: r,
-                    b: l,
-                    c: 0,
-                    seen: 0,
-                    alive: true,
-                });
-                self.stats.created[pk::COERCE as usize] += 1;
+                self.push(pk::COERCE, bi, base + kids[1], r, l, 0);
             } else if !shift {
                 self.unify(l, r);
             }
@@ -378,17 +358,7 @@ impl Chk<'_> {
             // integer variable.
             self.unify(rv, r);
             let l = self.s.tcx.intern_list(&[hl, rv]);
-            self.push(Pending {
-                kind: pk::OBLIG,
-                body: bi as u32,
-                node: NONE,
-                a: tr,
-                b: l,
-                c: 0,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[pk::OBLIG as usize] += 1;
+            self.push(pk::OBLIG, bi, NONE, tr, l, 0);
         }
         if cmp || assign {
             self.unify(t, if cmp { ty::BOOL } else { ty::UNIT });
@@ -400,17 +370,7 @@ impl Chk<'_> {
             self.unify(t, out);
         }
         if st == Status::Ok {
-            self.push(Pending {
-                kind: pk::COERCE,
-                body: bi as u32,
-                node: base + kids[1],
-                a: r,
-                b: rv,
-                c: 0,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[pk::COERCE as usize] += 1;
+            self.push(pk::COERCE, bi, base + kids[1], r, rv, 0);
         }
         Fire::Done
     }

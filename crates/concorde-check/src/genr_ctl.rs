@@ -1,7 +1,7 @@
 //! Generation for literals, blocks, `let`, `if`, `match` and jumps.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, Pending, is_pat_kind, pk};
+use crate::cx::{Chk, is_pat_kind, pk};
 use concorde_ty::consts::ty;
 
 impl Chk<'_> {
@@ -60,7 +60,7 @@ impl Chk<'_> {
             && b.fl(n) & (k::F_TRY | k::F_CONST) == 0
             && Self::coro_block_flavor(b, n).is_none()
             && b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
-            && self.tuple_expected(bi, n)
+            && self.in_expected_position(bi, n)
         {
             self.tail_coerce[gn as usize] = true;
             self.ref_expect.insert(gn, ());
@@ -147,17 +147,7 @@ impl Chk<'_> {
                             let bv = self.fresh();
                             self.pend.last_mut().unwrap().a = bv;
                             let ge = self.g(bi, e);
-                            self.push(Pending {
-                                kind: pk::COERCE,
-                                body: bi as u32,
-                                node: ge,
-                                a: bv,
-                                b: t,
-                                c: 1,
-                                seen: 0,
-                                alive: true,
-                            });
-                            self.stats.created[pk::COERCE as usize] += 1;
+                            self.push(pk::COERCE, bi, ge, bv, t, 1);
                         }
                         None => self.pend.last_mut().unwrap().a = t,
                     }
@@ -180,8 +170,7 @@ impl Chk<'_> {
         let v = self.fresh();
         let tr = self.f.lookup("core::ops::try_trait::Try");
         let l = self.s.tcx.intern_list(&[r]);
-        self.push(Pending { kind: pk::OBLIG, body: bi as u32, node: NONE, a: tr, b: l, c: 0, seen: 0, alive: true });
-        self.stats.created[pk::OBLIG as usize] += 1;
+        self.push(pk::OBLIG, bi, NONE, tr, l, 0);
         let alias = self.mk_alias(self.f.lookup("core::ops::try_trait::Try::Output"), &[r]);
         self.push_proj(bi, alias, v);
         v
@@ -221,44 +210,11 @@ impl Chk<'_> {
         }
     }
 
-    /// Expression `e` is checked against the known type `t` (rustc's `ExpectHasType`: an annotated `let`'s initializer,
-    /// a `return` operand; rule 200). An `if` with `else`, a `match`, a `loop` with a `break` or a block there has that
-    /// type: the arms of an `if` / `match` and the `break` values coerce to it (its `CoerceMany` target), not to the
-    /// first one's type (`let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }` unsizes both arms), and a block's
-    /// tail coerces to it, as for a fn body's tail.
-    fn expect_has_type(&mut self, bi: usize, e: u32, t: u32) {
-        let b = self.bodies[bi];
-        let mut e = e;
-        while b.kind[e as usize] == k::E_PAREN {
-            e = b.kid_list(e)[0];
-        }
-        let ge = self.g(bi, e);
-        let has_arms = match b.kind[e as usize] {
-            k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
-            k::E_MATCH => b.kid_list(e).len() > 1,
-            // Without a `break` a `loop` is `!`, which coerces to anything.
-            k::E_LOOP => self.has_break[ge as usize],
-            // A plain or labeled block (not a coroutine, `try` or `const` one): a labeled one coerces its tail anyway.
-            k::E_BLOCK => {
-                if b.fl(e) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b, e).is_some() {
-                    return;
-                }
-                self.tail_coerce[ge as usize] = true;
-                true
-            }
-            _ => false,
-        };
-        if has_arms {
-            let et = self.ty[ge as usize];
-            self.unify(et, t);
-        }
-    }
-
     pub fn gen_if(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         // In an expected position (rule 781) the arms wait for the type the position gives (`fire_coerce`).
-        if b.fl(n) & k::F_HAS_ELSE != 0 && self.tuple_expected(bi, n) {
+        if b.fl(n) & k::F_HAS_ELSE != 0 && self.in_expected_position(bi, n) {
             self.ref_expect.insert(g, ());
         }
         let t = self.ty[g as usize];
@@ -287,7 +243,7 @@ impl Chk<'_> {
     pub fn gen_match(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         // In an expected position (rule 781) the arms wait for the type the position gives (`fire_coerce`).
-        if b.kid_list(n).len() > 1 && self.tuple_expected(bi, n) {
+        if b.kid_list(n).len() > 1 && self.in_expected_position(bi, n) {
             let g = self.g(bi, n);
             self.ref_expect.insert(g, ());
         }

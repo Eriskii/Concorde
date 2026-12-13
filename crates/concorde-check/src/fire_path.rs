@@ -5,7 +5,6 @@ use crate::cx::{Callee, Chk};
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
-use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::unify::{UState, unify_args};
 
 impl Chk<'_> {
@@ -456,6 +455,3 @@ impl Chk<'_> {
         self.callee.insert(g, Callee { def: item, args });
     }
 }
-
-#[allow(dead_code)]
-type _M = FxMap<u32, u32>;

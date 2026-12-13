@@ -1,6 +1,6 @@
 //! `Facts` from the dump, the solver world and the resolver tables.
 
-use crate::ast::{Body, NONE, k};
+use crate::ast::{NONE, k};
 use crate::facts::Facts;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res};
@@ -24,10 +24,12 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 /// caller computes on other threads and after the solver world.
 pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
-    let mut f = Facts::default();
-    f.parents = d.defs.iter().map(|x| x.parent).collect();
-    f.names = d.defs.iter().map(|x| x.name).collect();
-    f.module_of = d.defs.iter().map(|x| x.module).collect();
+    let mut f = Facts {
+        parents: d.defs.iter().map(|x| x.parent).collect(),
+        names: d.defs.iter().map(|x| x.name).collect(),
+        module_of: d.defs.iter().map(|x| x.module).collect(),
+        ..Default::default()
+    };
     let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
     let in_impl = |x: &concorde_resolve::output::Def| {
         matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
@@ -417,31 +419,24 @@ pub struct Stability {
 }
 
 /// The tables that need the solver world: generics counts and inherent impls; and the method indices, made from the
-/// dump beside the solver world (`method_indices`), or here when `methods` is `None`.
-pub fn facts_world(f: &mut Facts, w: &SWorld, methods: Option<MethodIndices>) {
+/// dump beside the solver world (`method_indices`).
+pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
     f.gen_total = w.gen_total.clone();
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
         }
     }
-    (f.methods_by_name, f.inherent_methods) = match methods {
-        Some(m) => m,
-        None => {
-            let impls = w.impls.iter().map(|im| (im.def, im.trait_def, im.simp));
-            let kind = |x: u32| w.kind(x);
-            method_indices_of(impls, w.assoc.iter().map(|(&k, &v)| (k, v)), kind, |x| f.has_self[x as usize])
-        }
-    };
+    (f.methods_by_name, f.inherent_methods) = methods;
 }
 
 /// `Facts::methods_by_name` and `Facts::inherent_methods`.
 pub type MethodIndices = (FxMap<u32, Vec<(u32, u32)>>, FxMap<(u32, u32), Vec<(u32, u32)>>);
 
-/// The method indices from the dump alone, as `facts_world` makes them from the solver world, whose impl records and
-/// associated items (`World::build`) come from the same rows: the index's impl records, and the associated items of
-/// traits and impls by (parent, namespace and name), the last def of a key winning. So they are made on a thread of
-/// their own beside the solver world (1 ms of the tables' serial tail before).
+/// The method indices from the dump alone: the rows the solver world's impl records and associated items
+/// (`World::build`) come from, the index's impl records and the associated items of traits and impls by (parent,
+/// namespace and name), the last def of a key winning. So they are made on a thread of their own beside the solver
+/// world.
 pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     use concorde_ty::solve_cpu::world::{NS_TYPE as W_NS_TYPE, NS_VALUE};
     let ix = &d.l.index;
@@ -607,13 +602,6 @@ pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
             .map(|x| x.cidx)
     };
     [cidx_of(b"core"), cidx_of(b"std")]
-}
-
-/// Traits in scope for the modules of `bodies`: explicit entries, glob targets, the crate prelude.
-#[allow(dead_code)]
-pub fn scope_traits(r: &Resolved, bodies: &[Body], d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
-    let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
-    ScopeIndex::new(r, d).modules(want, d, preludes)
 }
 
 /// Module container -> traits in scope there (`Facts::scope_traits`).

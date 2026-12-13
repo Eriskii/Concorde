@@ -463,9 +463,6 @@ pub fn run_typed_shared<'w>(
                     let ts = Instant::now();
                     let span = concorde_cpu::trace::span("check worker");
                     let mut solver = Some(Solver::new(w, shared.clone()));
-                    if let Some(s) = solver.as_mut() {
-                        crate::gpu::t3probe::attach(s);
-                    }
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     // The interner this worker's solver started from, and the env table it reads, if any.
                     let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
@@ -487,11 +484,7 @@ pub fn run_typed_shared<'w>(
                         {
                             let ts = Instant::now();
                             let _span = concorde_cpu::trace::span("check: a solver with the env table");
-                            if let Some(s) = solver.as_mut() {
-                                crate::gpu::t3probe::collect(s);
-                            }
-                            let mut s = Solver::with_envs(w, t.clone(), table.view());
-                            crate::gpu::t3probe::attach(&mut s);
+                            let s = Solver::with_envs(w, t.clone(), table.view());
                             // (The solver it replaces is freed after the check, not here: `graves`.)
                             if let Some(old) = solver.replace(s) {
                                 graves.lock().unwrap().push(old.into_owned());
@@ -512,8 +505,7 @@ pub fn run_typed_shared<'w>(
                         // The chunk, and those after it already checked, if it is the next to import.
                         icx.run();
                     }
-                    if let Some(mut s) = solver.take() {
-                        crate::gpu::t3probe::collect(&mut s);
+                    if let Some(s) = solver.take() {
                         graves.lock().unwrap().push(s.into_owned());
                     }
                     crate::gpu::prof::flush();

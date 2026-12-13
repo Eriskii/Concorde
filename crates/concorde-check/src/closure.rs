@@ -5,7 +5,7 @@
 //! Not done: capture analysis, so the kind is always `Fn` and the upvar tuple is `()`.
 
 use crate::ast::{NONE, k};
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_resolve::consts::res;
 use concorde_ty::consts::{tk, ty};
 
@@ -113,17 +113,7 @@ impl Chk<'_> {
             // signature first: `|buf| slot.insert(..)` against `-> &mut dyn Write` unsizes); in the first phase the
             // coercion waits for it instead of making the return type the body's.
             let gb = self.g(bi, body);
-            self.push(Pending {
-                kind: pk::COERCE,
-                body: bi as u32,
-                node: gb,
-                a: bt,
-                b: ret,
-                c: 1,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[pk::COERCE as usize] += 1;
+            self.push(pk::COERCE, bi, gb, bt, ret, 1);
         }
         let ct = self.closure_ty(bi, n, ins, ret, marker);
         self.unify(t, ct);

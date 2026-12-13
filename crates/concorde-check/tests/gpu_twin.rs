@@ -65,7 +65,7 @@ fn body(dir: std::path::PathBuf) {
     let mut tc = p.tcx.clone();
     let cpu = exec::run_typed(&p.facts, &p.sworld, &mut tc, p.bodies.clone(), 4, 4000, 64);
     let mut tg = p.tcx.clone();
-    let opts = Opts { window: 4, verify: true, depth: concorde_gpu::MAX_IN_FLIGHT, resolve: 2 };
+    let opts = Opts { window: 4, verify: true, resolve: 2 };
     let (gpu, rec, gs) = run_typed_gpu(&p.facts, &p.sworld, &mut tg, p.bodies.clone(), 4, 4000, 64, opts)
         .map_err(|e| e.1)
         .expect("lockstep");

@@ -1,5 +1,5 @@
 //! What a GPU-resident round has to reproduce, measured on the CPU path (`ECHK_CENSUS=1`; docs/TYPES.md, "The
-//! GPU-resident round"). Off by default; on, every chunk of `exec::run` / `run_typed` records:
+//! GPU-resident check"). Off by default; on, every chunk of `exec::run` / `run_typed` records:
 //!
 //! - its rounds per phase, and per body the last round of phase 0 in which one of its items finished;
 //! - per round, how the kernels' twin rule (`rules::fire_with`, against the state just before the CPU fires the item)

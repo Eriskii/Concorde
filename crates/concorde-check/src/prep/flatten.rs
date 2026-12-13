@@ -68,7 +68,7 @@ impl<'a> Flattener<'a> {
             8 | 11 => lit::CSTR,
             _ => 0,
         };
-        let suffix = if matches!(kd, 2 | 3 | 4 | 5 | 6 | 7) && aux != NONE { aux } else { NONE };
+        let suffix = if matches!(kd, 2..=7) && aux != NONE { aux } else { NONE };
         (c, suffix)
     }
 
@@ -312,20 +312,20 @@ impl<'a> Flattener<'a> {
         // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
         if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) {
             let inner: Vec<usize> = a.children(i).filter(|&c| a.kind(c) != k::ATTR).collect();
-            if inner.len() == 1 && a.kind(inner[0]) == xk::E_MACRO {
-                if let Some(roots) = self.exp_roots(inner[0]) {
-                    if roots.iter().all(|&r| is_stmt(a.kind(r))) {
-                        let before = self.b.len();
-                        for r in roots {
-                            self.emit(r, parent);
-                        }
-                        // The last statement of a `m!(..);` is a statement with a semicolon.
-                        if kd == k::STMT_SEMI {
-                            self.semi_last(before, parent);
-                        }
-                        return;
-                    }
+            if inner.len() == 1
+                && a.kind(inner[0]) == xk::E_MACRO
+                && let Some(roots) = self.exp_roots(inner[0])
+                && roots.iter().all(|&r| is_stmt(a.kind(r)))
+            {
+                let before = self.b.len();
+                for r in roots {
+                    self.emit(r, parent);
                 }
+                // The last statement of a `m!(..);` is a statement with a semicolon.
+                if kd == k::STMT_SEMI {
+                    self.semi_last(before, parent);
+                }
+                return;
             }
         }
         let sp = self.span(i);

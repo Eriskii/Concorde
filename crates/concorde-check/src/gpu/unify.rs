@@ -102,14 +102,6 @@ fn shallow(tys: &Tys, ivar: &[u32], mut t: u32, o: &mut DrainOut) -> u32 {
     t
 }
 
-fn class_ok(tys: &Tys, class: u32, t: u32) -> bool {
-    match class {
-        1 => matches!(tys.kind(t), tk::INT | tk::UINT | tk::INFER | tk::ERROR),
-        2 => matches!(tys.kind(t), tk::FLOAT | tk::INFER | tk::ERROR),
-        _ => true,
-    }
-}
-
 /// `Infer::occurs`, with the work list in `stack`.
 fn occurs(tys: &Tys, ivar: &[u32], v: u32, t: u32, stack: &mut Vec<u32>, o: &mut DrainOut) -> bool {
     if tys.flags(t) & tf::HAS_INFER == 0 {
@@ -207,7 +199,7 @@ fn step(
         }
         (true, false) | (false, true) => {
             let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
-            if !class_ok(tys, v[2], other) || occurs(tys, ivar, v[1], other, occ, o) {
+            if !tys.class_ok(v[2], other) || occurs(tys, ivar, v[1], other, occ, o) {
                 return false;
             }
             bind(ivar, v[1], other, o);

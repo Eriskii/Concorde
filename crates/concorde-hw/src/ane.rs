@@ -9,7 +9,9 @@
 //!    under the temporary directory that gets `model.mil` and the weight files before the compile.
 //! 3. `-compileWithQoS:options:error:` and `-loadWithQoS:options:error:` (QoS 21, options `@{}`): the `aned` daemon
 //!    compiles the program for the engine and keeps it by identity across processes.
-//! 4. One IOSurface per input and output (a flat row of bytes, the tensor packed `[1, C, H, W]` from byte 0), wrapped
+//! 4. One IOSurface per input and output (a flat row of bytes, the tensor packed `[1, C, H, W]` from byte 0, rows on
+//!    64-byte boundaries: `Program::attributes` gives every stride), in the order of the inputs' *names* (sorted, not
+//!    the parameter order: a program `main(x, w)` takes `w` first; agent "exotic", 2026-12-13), wrapped
 //!    by `+[_ANEIOSurfaceObject objectWithIOSurface:]`, in a
 //!    `+[_ANERequest requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:]`.
 //! 5. `-evaluateWithQoS:options:request:error:` runs it (synchronously); `-unloadWithQoS:error:` at the end.
@@ -273,6 +275,24 @@ impl Program {
         };
         let request = request.ok_or("requestWithInputs:... returned nil")?;
         Ok(Program { model, request, inputs, outputs, dir, prep: Prep { describe_ms, compile_ms, load_ms, cached } })
+    }
+
+    /// The loaded model's `modelAttributes` as text (the compiler's view of every input and output: their sizes and
+    /// strides, under `NetworkStatusList`), or "" if the model has none.
+    pub fn attributes(&self) -> String {
+        objc2::rc::autoreleasepool(|_| {
+            if !unsafe { msg_send![&*self.model, respondsToSelector: sel!(modelAttributes)] } {
+                return String::new();
+            }
+            let a: Option<Retained<AnyObject>> = unsafe { msg_send![&*self.model, modelAttributes] };
+            match a {
+                Some(a) => {
+                    let d: Retained<NSString> = unsafe { msg_send![&*a, description] };
+                    d.to_string()
+                }
+                None => String::new(),
+            }
+        })
     }
 
     /// Runs the program once (blocks until the engine is done).

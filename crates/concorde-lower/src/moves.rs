@@ -83,6 +83,22 @@ impl Fx<'_, '_, '_> {
         None
     }
 
+    /// `move_path` of `n` after its own builtin derefs of boxes, the place a by-value use of `n` moves out of: a
+    /// method receiver found through a box (`s.x.with(..)` with `x: Box<D>` and `with(self)` moves `*s.x`).
+    pub fn move_path_adj(&mut self, n: u32) -> Option<(u32, Vec<u32>)> {
+        let (v, mut path) = self.move_path(n)?;
+        let Some(adjs) = self.tb.adj.get(&n).filter(|a| !a.is_empty()).cloned() else { return Some((v, path)) };
+        let mut t = self.nty(n).ok()?;
+        for a in adjs {
+            if !matches!(a, Adj::Deref { overloaded: false }) {
+                break;
+            }
+            t = self.cx.box_inner(t)?;
+            path.push(BOX_STEP);
+        }
+        Some((v, path))
+    }
+
     fn is_union(&mut self, t: u32) -> bool {
         let d = self.cx.ent(t)[1];
         self.cx.w.kind(d) == concorde_resolve::consts::dk::UNION
@@ -99,8 +115,11 @@ impl Fx<'_, '_, '_> {
             if !(kd == k::E_FIELD || kd == k::E_TUPLE_FIELD || is_deref || kd == k::E_CALL) {
                 continue;
             }
-            // Borrowed, projected further, assigned to, or a method receiver: not a move of this place.
-            if self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { .. }))) {
+            // Borrowed, projected further, assigned to, or a method receiver taken by reference: not a move of this
+            // place. A receiver without adjustments, or found through boxes, is passed by value (`self.a =
+            // self.a.with(x)` moves `self.a` out, and the assignment then must not drop it again).
+            let adjs = self.tb.adj.get(&n);
+            if adjs.is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { .. }))) {
                 continue;
             }
             let p = self.tb.body.parent[n as usize];
@@ -108,8 +127,11 @@ impl Fx<'_, '_, '_> {
                 let first = self.kids(p).first() == Some(&n);
                 match self.nk(p) {
                     k::E_REF => continue,
-                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_METHOD | k::E_INDEX | k::E_ASSIGN | k::E_ASSIGN_OP
-                        if first =>
+                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_ASSIGN | k::E_ASSIGN_OP if first => continue,
+                    k::E_METHOD
+                        if first
+                            && adjs
+                                .is_some_and(|a| a.iter().any(|x| !matches!(x, Adj::Deref { overloaded: false }))) =>
                     {
                         continue;
                     }
@@ -136,7 +158,7 @@ impl Fx<'_, '_, '_> {
             if !self.cx.needs_drop(t) {
                 continue;
             }
-            if let Some((v, path)) = self.move_path(n)
+            if let Some((v, path)) = self.move_path_adj(n)
                 && !path.is_empty()
             {
                 let e = out.entry(v).or_default();
@@ -515,7 +537,7 @@ impl Fx<'_, '_, '_> {
     /// A value was moved out of the place expression `n` names: a part of a local sets the part's flag. Returns
     /// whether it did (otherwise the caller treats it as a move of the whole local or of a temporary).
     pub fn note_part_move(&mut self, n: u32) -> bool {
-        let Some((v, path)) = self.move_path(n) else { return false };
+        let Some((v, path)) = self.move_path_adj(n) else { return false };
         if path.is_empty() {
             return false;
         }

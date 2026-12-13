@@ -71,34 +71,36 @@ compiles it for its macro host); rustc links its prebuilt std.
 | p03_bytemuck | same output | 1527 | 13506 | 16 | 21 |
 | p04_zerocopy | same output | 2720 | 13325 | 15 | 20 |
 | p05_strum | same output | 1401 | 4112 | 16 | 21 |
-| b05_anyhow | RUN: exit -11 vs 0 | | | | |
-| c20_regex_syntax | RUN: exit -11 vs 0 | | | | |
-| c21_aho_corasick | RUN: exit 101 vs 0 | | | | |
-| c22_regex | RUN: exit -11 vs 0 | | | | |
+| b05_anyhow | same output (mc1) | 582 | 922 | 16 | 21 |
+| c20_regex_syntax | same output (mc1) | 1232 | 385 | 27 | 23 |
+| c21_aho_corasick | same output (mc1) | 1011 | 527 | 19 | 24 |
+| c22_regex | same output (mc1) | 2375 | 419 | 19 | 22 |
 | c29_rand | BUILD failed: error: lowering rand::rng::Rng::fill: cannot resolve rand::rng::Fill::try_fill <[u8; 8], rand::rngs::std::StdRng> (No, None) [in E_METHOD at byte [6694589, 6694608]] (instance <rand::rngs::std::StdRng | | | | |
-| c38_crossbeam_channel | RUN: exit -11 vs 0 | | | | |
+| c38_crossbeam_channel | same output (mc1) | 841 | 849 | 16 | 15 |
 | c40_futures | BUILD failed: error: lowering c40_futures::main: measuring the coroutine {closure def143555}: layout of c40_futures::main::__PrivResult<_, _>: Unsupported("inference variable") [in E_BLOCK at byte [2150165133, 2150 | | | | |
 | c46_url | BUILD failed: error: lowering icu_properties::names::{impl#27}::SINGLETON: icu_properties::names::{impl#27}::SINGLETON: checker: associated item not found | | | | |
 | c47_unicode_text | BUILD failed: error: lowering icu_provider::hello_world::{impl#7}::try_new: layout of {error}: Unsupported("error type (error)") | | | | |
 | c49_tracing | BUILD failed: error: parse error: in `generic_args`: expected one of gt at /Users/eris/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-subscriber-0.3.23/src/registry/extensions.rs:142:39 (and 1 more) | | | | |
-| c50_anyhow_thiserror | RUN: exit -11 vs 0 | | | | |
+| c50_anyhow_thiserror | same output (mc1) | 1608 | 1796 | 21 | 18 |
 | c51_glob_walkdir | BUILD failed: error: CPU worker panicked: worker 0: index out of bounds: the len is 1 but the index is 1 | | | | |
 | c52_tempfile | BUILD failed: error: internal error: slice index starts at 2868821 but ends at 2862376 | | | | |
 | c54_num | BUILD failed: error: could not compile `c54_num` (bin "c54_num") | | | | |
 | p06_derive_more | BUILD failed: error: the proc-macro host stopped (signal: 5 (SIGTRAP)) at /Users/eris/Documents/Programming/Projects/Concorde/.worktrees/corpus3/crates/concorde-driver/tests/cargo/p06_derive_more/src/main.rs:3:1 (a | | | | |
 
+Rerun by agent "mc1" (work/mc1 after merging main 7508bbc): passed 60 / 69. The six run-time failures run like
+rustc's builds now (their rows above are from that run, one clean build each, under load): b05_anyhow,
+c50_anyhow_thiserror, c20_regex_syntax, c21_aho_corasick, c22_regex and c38_crossbeam_channel were memory-corrupting
+miscompiles (LOWER.md, "Memory-corrupting miscompiles of real crates"; TYPES.md rules 600-603). The nine left are
+build failures, as listed below.
+
 ## What the failures are (2026-12-13, corpus3)
 
 Each is a compiler bug the crate exposes (the Cargo side works for all of them):
 
-- Since (agent "tail2", 2026-12-13): b05_anyhow and c50_anyhow_thiserror behave like rustc's builds (a call's
-  arguments coerce to the inputs its expected type gives, TYPES.md rule 720), and so does c29_rand (rules 721-722:
-  rand's `impl_fill_arrays!` lengths, getrandom's pointer constant pattern); the table above is from before them.
-- b05_anyhow, c50_anyhow_thiserror, c38_crossbeam_channel: SIGSEGV at run time (anyhow builds since tail1's fixes);
-  not reduced; with c20_regex_syntax, c22_regex (SIGSEGV) and c21_aho_corasick (exit 101) they are agent "mc1"'s
-  (memory-corruption miscompiles).
-- c29_rand: lowering `Rng::fill` finds no `Fill` impl for `[u8; 8]` ("cannot resolve rand::rng::Fill::try_fill
-  <[u8; 8], StdRng> (No, None)"); rand's `impl_fill!` arrays; not reduced (the `$t:ty` parse error before it is fixed).
+- Since (agent "tail2", 2026-12-13): c29_rand behaves like rustc's build (TYPES.md rules 721-722: rand's
+  `impl_fill_arrays!` lengths, getrandom's pointer constant pattern; one run: rustc 2411 ms, concorde 1250 ms clean);
+  its row above is from before. b05_anyhow and c50_anyhow_thiserror also pass with rule 720 (a call's arguments
+  coerce to the inputs its expected type gives) on its own, without mc1's fixes.
 - c40_futures: `futures::select!` (futures-macro): `__PrivResult<_, _>` left open in `main`'s async block (the poll
   closures are `&mut dyn FnMut(&mut Context<'_>) -> Option<Poll<_>>`); the same shape without futures passes
   (scratch reductions), so not reduced yet. pin-project-lite and the empty-`vis` forwarding before it are fixed.

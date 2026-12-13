@@ -303,6 +303,30 @@ fn report_probe(d: &probe::ProbeData, want: &[probe::Decision], got: &[probe::De
         "[probe] against today's pick: inherent same {inh_ok}, other {inh_bad}; solver goals holding the pick \
          {need_in} (a single goal {need_one}), not holding it {need_out}; no candidate but a pick {none_pick}"
     );
+    // Why a decision misses today's pick: a parameter step (today's `param_cands`), several trait goals at the
+    // position (today's evaluation may reject them all and go on), or neither.
+    let (mut miss_param, mut miss_multi, mut miss_other) = (0, 0, 0);
+    for ((g, &pick), &fl) in got.iter().zip(&d.pick).zip(&d.flags) {
+        let miss = match g.status {
+            st::INH => g.item != pick,
+            st::NEED => !g.hits.iter().any(|h| h.1 == pick),
+            _ => false,
+        };
+        if !miss {
+            continue;
+        }
+        if fl & probe::flag::PARAM_STEP != 0 {
+            miss_param += 1;
+        } else if g.n_hits > 1 {
+            miss_multi += 1;
+        } else {
+            miss_other += 1;
+        }
+    }
+    println!(
+        "[probe] decisions that miss today's pick: {miss_param} with a parameter step, {miss_multi} with several goals, \
+         {miss_other} other (a goal the solver rejects, then a later position)"
+    );
     // The goals the solver gets from the calls that need it, build-wide: one per (env, trait, step, mode).
     let mut goals: Vec<(u32, u32, u32, u32)> = vec![];
     let mut asked = 0usize;

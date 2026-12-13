@@ -1519,6 +1519,12 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
 329. **A method not visible at the call is no candidate** (`probe.rs`; `Facts::field_vis` also holds the associated
     fns and consts of inherent impls that are not `pub`): rustc's private candidates are skipped, so `bar.f()` outside
     `Bar`'s module goes on through `Deref` to `Bar2::f` (tests/ui `autoderef-privacy`).
+330. **Supertrait item shadowing** (`probe.rs`, `shadow_supertraits`, `is_supertrait`; `fire_path.rs`, `pathrel_on`;
+    `qpath.rs`, `find_bound_trait`): of several trait candidates for a method, a type-relative path or an associated
+    type of a bound, those whose trait is a supertrait of another candidate's trait are dropped (rustc's
+    `supertrait_item_shadowing`; without the feature rustc rejects such programs as ambiguous). An associated const
+    binding in a bound (`T: C<CONST = 2>`, `min_generic_const_args`) registers no projection (`sig.rs`, `push_proj`:
+    reading it as a type alias panicked the solver).
 
 ## T5: const eval
 

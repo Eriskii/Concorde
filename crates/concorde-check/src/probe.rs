@@ -249,6 +249,7 @@ impl Chk<'_> {
                         hits.push((tr, item));
                     }
                 }
+                self.shadow_supertraits(&mut hits);
                 if let Some(&(tr, item)) = hits.first() {
                     if hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
@@ -344,6 +345,41 @@ impl Chk<'_> {
         }
         let (step, mode, adjusted) = found?;
         Some(Pick { item, step, mode, adjusted, trait_: None, steps, pbind: vec![] })
+    }
+
+    /// Whether `sup` is a supertrait of the trait `sub` (transitively; not `sub` itself).
+    pub fn is_supertrait(&self, sup: u32, sub: u32) -> bool {
+        let mut todo = vec![sub];
+        let mut seen: Vec<u32> = vec![];
+        while let Some(t) = todo.pop() {
+            for pr in self.w.preds_of(t) {
+                if pr.kind == concorde_ty::consts::pk::TRAIT
+                    && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
+                    && !seen.contains(&pr.b)
+                {
+                    if pr.b == sup {
+                        return true;
+                    }
+                    if seen.len() < 256 {
+                        seen.push(pr.b);
+                        todo.push(pr.b);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// rustc's supertrait item shadowing (`supertrait_item_shadowing`): of several `(trait, item)` candidates, those
+    /// whose trait is a supertrait of another candidate's trait are dropped (`().hello()` with `trait B: A` both
+    /// providing `hello` is `B::hello`). Without the feature such a call is ambiguous in rustc, so nothing changes for
+    /// programs it accepts otherwise.
+    pub fn shadow_supertraits(&self, hits: &mut Vec<(u32, u32)>) {
+        if hits.len() < 2 {
+            return;
+        }
+        let trs: Vec<u32> = hits.iter().map(|h| h.0).collect();
+        hits.retain(|&(t, _)| !trs.iter().any(|&o| o != t && self.is_supertrait(t, o)));
     }
 
     /// The edition of the crate whose body `bi` is.

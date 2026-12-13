@@ -282,6 +282,10 @@ impl Chk<'_> {
         // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
         // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
         let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();
+        // Supertrait item shadowing (`T::CONST` with `trait B: A` both declaring `CONST` is `B::CONST`).
+        let mut th: Vec<(u32, u32)> = hits.iter().map(|&i| (self.w.parent(i), i)).collect();
+        self.shadow_supertraits(&mut th);
+        let hits: Vec<u32> = th.into_iter().map(|h| h.1).collect();
         match hits.first() {
             Some(&item) => {
                 // On a type parameter, the trait's arguments are those of its where-clause (`Self::INDEX` in

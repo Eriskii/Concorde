@@ -177,16 +177,16 @@ kernels and `ix_spec`), which the host writes into each command buffer's region 
 `TY_CAP_<kernel>`, for a run after one that ran out (`Limits::wide`).
 
 **Pools.** The dispatches come in groups (`fuel::GROUPS`, cut where no scratch buffer is alive): the preparation, the W
-nodes and kids, each instance round, the generics stage, four lowering rounds, the predicate sources, the predicates,
-the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on the std graph (measured
+nodes and kids, each instance round, the binder signatures, the generics stage, four lowering rounds, the predicate
+sources, the predicates, the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on the std graph (measured
 with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's nodes; a wide run's shares
 are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
 
 **Command buffers** (`pipeline.rs`, `submit.rs`): `Submit::fit` starts a new one when the next group would take the
 current one over the target. On std hello two: the preparation, the W nodes and the instance rounds (49.7 ms worst
 case, 10.8M of a pool of 43.8M taken), then the binder signatures, the generics, the lowering rounds, the predicates
-and the impl index (44.4 ms, 4.2M of 22.7M). `CONCORDE_TY_BUFFERS=1` prints them, and why a run is repeated. A further batch of rounds (if the first 16 did not converge) packs the same
-way. Each buffer is committed while the ones before it may still run (they share tracked buffers, so the GPU runs them
+and the impl index (44.4 ms, 4.2M of 22.7M); `CONCORDE_TY_BUFFERS=1` prints them, and why a run is repeated. A
+further batch of rounds (if the first 16 did not converge) packs the same way. Each buffer is committed while the ones before it may still run (they share tracked buffers, so the GPU runs them
 in order); the host waits for all of them after each batch, to decide whether the rounds have converged. Retries with
 doubled tables (`lower`) change only thread counts, which the bounds do not depend on. A run whose threads run out of
 fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools (the 6,000-term chain of
@@ -197,11 +197,11 @@ command buffer `k` of a run uses region `k % 64`), bound at buffer 30 of every l
 (`Interner::bind_fuel`, which also counts the kernel's cap toward the buffer's bound): loop exits that ran out (word
 0), the largest site + 1 that did (1), the pool (2), the pool it started with (3), whether it started empty (4), the
 pool the host gave it (5), with stats the per-site maxima (from 8) and per-kernel maxima (from `fuel::W_KSTATS`), and
-the run's caps (from `fuel::W_CAPS`). Every command buffer that runs a
-looping kernel of this crate, the interning rounds of a later stage included, begins with `Interner::begin_buffer`.
-`lower_headers` fails (`fuel::check`) when any loop ran out or any started pool is empty, naming the last site and the
-first command buffer whose pool ran out; it never retries, and its tables are never used. A GPU error after running out
-(an early return can leave a table unwritten) is reported after the fuel error.
+the run's caps (from `fuel::W_CAPS`). Every command buffer that runs a looping kernel of this crate, the interning
+rounds of a later stage included, begins with `Interner::begin_buffer`. A run in which any loop ran out or any started
+pool is empty (`fuel::check`, naming the last site and the first command buffer whose pool ran out) is never used: it is
+redone with the wide caps, and a wide run that runs out fails `lower_headers`. A GPU error after running out (an early
+return can leave a table unwritten) is reported after the fuel error.
 
 **Measured** (site budgets), against the maxima measured on the std graph with every body in the arena (`front_timing
 --bodies` with `CONCORDE_TY_FUEL_STATS=1`; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7, `INST_SCAN`

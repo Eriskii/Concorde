@@ -379,22 +379,27 @@ program's (its libraries, a stub crate per proc-macro crate, the user crate), lo
   changed in it is undone), a key the host lowered is the host's function (found by its canonical form, written in the
   host's terms), and only the program's roots and the instances the host does not have are lowered; the replay of what
   `main` reaches and the strip plan run over both. The host's typed bodies are rewritten into the program's interner
-  only when lowering reads one (`remap::LazyBodies`). Every std body is still lowered once per run, and the program's
+  only when lowering reads one (`remap::LazyBodies`). The host's back end runs on a thread of its own and lowers in
+  two parts (`back::Handoff`): what its `main` reaches, which its executable is made from (the host starts and the
+  program's front goes on), then the rest on top of that beside the program's front, which the program's lowering
+  starts from (docs/LOWER.md, "The host's own lowering in two parts"). Every std body is still lowered once per run, and the program's
   executable keeps what it reaches (its data image holds the host's data too). `CONCORDE_PM_SHARE=check` lowers
   everything again (a program whose `#[panic_handler]`, `#[global_allocator]`, exported fns, `-C panic` or overflow
-  checks differ from the host's does too).
+  checks differ from the host's does too; the host's overflow checks, which std's `#[rustc_inherit_overflow_checks]`
+  fns follow, are its proc-macro crates' when they agree, as rustc instantiates those fns in each proc-macro crate: a
+  Cargo release build's proc macros and program agree, and its program starts from the host's lowering).
 - *Code generation.* As for any program, over the whole module.
 
 `CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).
 
 **Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved, type-checked and lowered once
 (each executable gets its own code generation), and the program's world is spliced, resolved and collected whole
-(docs/SPEED.md, "One world for a program and its macro host", "Lowering on the macro host's"). Measured: a program of
-ten structs with a small derive 345 ms against 224 ms with the same impls written by hand (front and check shared, the
-lowering not: 386 ms; in two worlds 446 ms; medians of 9 interleaved builds, load 10-19, GPU-lock waits taken out).
-What remains: the host's build is on the critical path (a std build's back end), then the program's world: its proc
-macros, splice, resolve and collect over the whole world, the tables, the remap of the host's types, the program's own
-lowering and code generation.
+(docs/SPEED.md, "One world for a program and its macro host", "Lowering on the macro host's", "The macro host's
+lowering in two parts"). Measured: a program of ten structs with a small derive 336-349 ms against 258-262 ms with the
+same impls written by hand, 1.28-1.35x (main before the two parts: 377 ms, 1.47x; medians of 9 interleaved builds, load
+10-19, GPU-lock waits taken out). What remains: the host's tables, check and the lowering of what its `main` reaches are
+on the critical path, then the program's world: its proc macros, splice, resolve and collect over the whole world, the
+tables, the remap of the host's types, the program's own lowering and code generation.
 
 ## Future: resident mode and what fast compiles enable
 

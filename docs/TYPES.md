@@ -1692,6 +1692,28 @@ Further items of check7's (rule numbers 320-339 being used up):
     (`let s = &a[0]; s.len()`, `for s in a.iter() { s.len() }`) was probed in phase 1 on `&_` and took
     `ExactSizeIterator::len` (cargo corpus c06_either, c09_semver; c17_indexmap's keys were garbage). Other array
     literals keep waiting for their expectation (`let a: [&dyn T; 2] = [&x, &y]`, arguments, fields, returns).
+461. **An overloaded `*x` on a type with unknowns is an obligation; a selection's projection where-clauses are nested
+    obligations too** (`fire_ops.rs`, `fire_deref`; `fire.rs`, `nested_obligations`): `*x` through `Deref` registers
+    `T: Deref` as a pending obligation when `T` holds variables (it was selected once and forgotten), and the
+    projection predicates of a selected impl (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`) are queued like
+    its trait predicates when they hold variables. once_cell's `Lazy::new(|| 6 * 7)` (`Lazy<T, F = fn() -> T>`, the
+    default unused in an expression path) derefs through `impl<T, F: FnOnce() -> T> Deref`: `T` was never decided
+    ("layout of Lazy<_, {closure}>"; cargo corpus c16_once_cell_lazy_static).
+462. **A signature's anonymous const of an item declared in a body sees the items declared beside it**
+    (`prep/bodies.rs`, `block_item_paths`): the query sets resolve such a const (`static LOCKS: [L; LEN]` in a fn,
+    crossbeam-utils' `atomic_cell::lock`) in the module; a one-segment value path left unresolved is looked up among
+    the consts and statics whose parent is a body holding the item, the innermost first. By name, so an item of an
+    inner block shadowing one of an outer block of the same fn is not told apart (both have the fn as parent).
+463. **An undecided projection inside a normalization is not a failure** (concorde-ty `solve_cpu/step_proj.rs`,
+    `step_norm` and the projection's own normalization): a nested alias whose answer is ambiguous or an impl parameter
+    only the goal's variables determine (`Why::Unbound`) makes the whole answer that, not `Err(Child)`.
+    `<Map<{opaque}, ?F> as IntoIterator>::Item` before the closure meets `?F` failed, so the pending projection was
+    dropped as a mismatch and `Vec<u32>: Extend<?A>` stayed ambiguous (aho-corasick's `nfa::contiguous` `write`:
+    `dst.extend(nnfa.iter_matches(sid).map(|pid| pid.as_u32()))`).
+464. **Shallow resolution compresses variable chains** (`infer.rs`, `Infer::shallow`): every variable on the chain is
+    bound to its end. The roots are unification's, so nothing resolves differently; the element variable of an array
+    literal of thousands of literals (unicode-ident's `static LEAF: Align64<[u8; 8064]>`) was chained through every
+    element's, longer than `resolve_all` follows (4096 links), and the static's type kept `[_; 8064]`.
 
 ## T5: const eval
 

@@ -1,0 +1,11 @@
+[package]
+name = "c18_tinyvec"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tinyvec = { version = "=1.13.3", features = ["alloc"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

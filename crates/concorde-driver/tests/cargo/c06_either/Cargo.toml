@@ -1,0 +1,11 @@
+[package]
+name = "c06_either"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+either = "=1.19.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -1,0 +1,11 @@
+[package]
+name = "b05_anyhow"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+
+# Not a member of the Concorde workspace.
+[workspace]

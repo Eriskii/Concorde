@@ -1,0 +1,12 @@
+[package]
+name = "c12_hex_base64"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hex = "=0.4.3"
+base64 = "=0.22.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

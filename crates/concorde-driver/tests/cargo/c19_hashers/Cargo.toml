@@ -1,0 +1,13 @@
+[package]
+name = "c19_hashers"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+siphasher = "=1.0.4"
+fnv = "=1.0.7"
+foldhash = "=0.2.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -1273,6 +1273,13 @@ read, not any id order in lowering.)
    initializer whose type is still open does not hold the block back. A coroutine block without a tail coerces its
    `()` / `!` at its last statement, a `let`'s initializer too (`genr_ctl.rs`): with only `let`s its return type was
    unified with the block's `!`, and the `return`'s value was lost.
+200. **Expected types of `if`, `match` and blocks** (`genr_ctl.rs`, `expect_has_type`; agent "sweep2"): an expression
+   checked against a known type (an annotated `let`'s initializer, a `return` operand: rustc's `ExpectHasType`) that is
+   an `if` with `else`, a `match` or a plain block has that type, as a fn body's tail already did: the arms coerce to
+   it one by one (rustc's `CoerceMany` target), a block's tail coerces to it. The arms coerced into the `if`'s own
+   variable, which the first arm decided, so `let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }` unsized
+   only one arm: the other kept a thin pointer read as a fat one (std's `Debug for process::Output` printed a `&str`
+   with `Vec<u8>`'s vtable, `stdout: []`). Oracle: 10,269 bodies fully exact (was 10,268), 189 semantic (was 190).
 
 ## T5: const eval
 

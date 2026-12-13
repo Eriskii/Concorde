@@ -163,7 +163,7 @@ fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<Str
 }
 
 fn position(ex: &Expander, call: &Call, what: &str) -> Result<String, String> {
-    let tok = ex.outer_tok(call.node, call.path_tok) as usize;
+    let tok = ex.expansion_cause(call.path_tok) as usize;
     let (path, line, col) = ex.locate(tok).ok_or("no source position")?;
     Ok(match what {
         "line" => line.to_string(),

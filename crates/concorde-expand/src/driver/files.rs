@@ -127,31 +127,25 @@ impl Expander {
         Ok((path, bytes))
     }
 
-    /// First token of the outermost invocation that led to `node` (what `line!` and friends report), `fallback` if
-    /// there is none.
-    pub fn outer_tok(&self, node: u32, fallback: u32) -> u32 {
-        if node == NONE {
-            return fallback;
-        }
-        let a = &self.arena;
-        let mut best = fallback;
-        let mut n = node;
-        loop {
-            let p = a.parent[n as usize];
-            if p == NONE {
-                return best;
+    /// The token whose position `line!`, `column!` and `file!` report for a call whose path is token `tok`: rustc's
+    /// `expansion_cause`. While the token was written by a macro (its context is an expansion's), the walk goes to
+    /// the call of that expansion; a token the user wrote, also one passed to a macro as an argument
+    /// (`assert_eq!(column!(), 16)` reports `column!`'s own column), ends it, as does a token of an `include!`d file
+    /// (lexed in the root context). Bounded by the number of expansions.
+    pub fn expansion_cause(&self, tok: u32) -> u32 {
+        let mut t = tok;
+        for _ in 0..=self.hyg.expn.len() {
+            let c = self.toks.ctx.get(t as usize).copied().unwrap_or(0);
+            if c == 0 {
+                break;
             }
-            let under_macro = matches!(a.kind(p as usize), k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO);
-            if (a.kind(n as usize) == k::FILE && a.kind(p as usize) != k::MOD) || under_macro {
-                // `n` is the root of the expansion of `p`: continue from the call that produced it.
-                if let Some(seg) = a.children(p as usize).find(|&c| a.kind(c) == k::PATH_SEG) {
-                    best = a.tok_lo[seg];
-                } else {
-                    best = a.tok_lo[p as usize];
-                }
+            let e = self.hyg.ctx[c as usize].expn as usize;
+            match self.hyg.expn.get(e) {
+                Some(x) if (x.call_tok as usize) < self.toks.len() => t = x.call_tok,
+                _ => break,
             }
-            n = p;
         }
+        t
     }
 
     /// A path as `file!` shows it: relative to the library root when under it; a user or library crate's root file as

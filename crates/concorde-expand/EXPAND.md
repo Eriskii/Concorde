@@ -21,7 +21,12 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   of ancestor chains**; macro scoping is computed from it.
 * **Hygiene** (`hygiene.rs`): a context is a chain of marks. An expansion allocates one context per context class
   of its macro's definition tokens (almost always one), `ctx_base + class`, so transcription needs no table lookup and
-  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque.
+  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque. A
+  metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
+  `MacroRulesNormalizedIdent`): a macro a macro makes may declare `$arg` twice from two expansions; a `$x` with no
+  binding of its context takes the one of its name (rustc removes transparent marks first, which are not modelled).
+  `line!`, `column!` and `file!` report the call that `Expander::expansion_cause` finds (rustc's): the walk goes from
+  the call's path token to the call of the expansion that wrote it, while it is in an expansion's context.
 
 ## Bytecode (`isa.rs`, one definition, `msl_defs()` for the shaders)
 
@@ -49,7 +54,8 @@ without them (elsewhere such an expression delimits itself); `ty` fragments befo
 ## Builtins and derives
 
 `builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!` (one trailing
-comma allowed), `line!`,
+comma allowed; every cfg predicate looks through the invisible parentheses of an `$e:expr` it came as: `cfg_select! { $e
+=> .. }`, `#[cfg_attr($e, ..)]`), `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
 starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output is

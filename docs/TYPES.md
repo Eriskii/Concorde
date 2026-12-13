@@ -924,6 +924,18 @@ From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
    (`i32::CONST_REF` of type `&[u8; 3]`) matches the type as it is, like a const path (rustc's `AdjustMode::Pass`); it
    peeled the matched reference first and never matched (tests/ui `rfc-2005-default-binding-mode/constref`).
 
+263. **Auto traits of a `dyn` are a set** (`solve_cpu/unify.rs`): two object types whose auto traits differ only by
+   duplicates unify (`impl dyn Trait + Send + Send`, whose self type keeps the duplicate from the header kernel, is an
+   impl of `dyn Trait + Send`: tests/ui `traits/object/auto-dedup`).
+264. **`type_name` spellings** (`print.rs` in rust mode, `Names::arg_default`; lowering `ty.rs`, `impl_item_name`):
+   trailing generic arguments equal to their declared defaults are left out (`alloc::vec::Vec<i32>`), the `Fn` traits
+   of a `dyn` print with their sugar (`dyn core::ops::function::Fn(u32) -> u32`), a fn item under an impl is named by
+   the impl's self type (`krate::S<u8>::m`; a fn declared in a method, which has no arguments for the impl,
+   `krate::S<_>::m::f`; in a trait impl `<krate::S as krate::Tr>::m::f`), a trait's method named through the trait
+   `<krate::S as krate::Tr>::m`. Higher-ranked fn pointers (`fn(&'_ u8)`) stay with agent check7. The oracle's
+   printing is unchanged. tests/ui `type-name-intrinsic-usage-61894`, `issue-94187-verbose-type-name` (both
+   revisions). M4 `f48_type_name_defaults`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

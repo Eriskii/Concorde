@@ -16,6 +16,11 @@ pub trait Names {
     fn parent_def(&self, def: u32) -> u32;
     /// Total number of generic arguments of a def (parent's included; `Self` counts for traits).
     fn generics_count(&self, def: u32) -> usize;
+    /// The declared default of argument `i` of `def`'s arguments when it names no other parameter (`A = Global`):
+    /// `std::any::type_name` leaves out trailing arguments equal to their defaults (`Printer::rust_names`).
+    fn arg_default(&self, _def: u32, _i: usize) -> Option<u32> {
+        None
+    }
 }
 
 /// A closure type's name for `std::any::type_name` (`Printer::rust_names`): the fn it is in (with its generic
@@ -152,6 +157,10 @@ impl<'a> Printer<'a> {
                 out.push_str(if e.kind == tk::REF_MUT { "&mut " } else { "&" });
                 self.ty_into(e.a, out);
             }
+            // A fn item whose path goes through an impl: the caller names it (`krate::S<_>::m::f`).
+            tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
+                out.push_str(&self.rust.unwrap()(id).unwrap().0)
+            }
             tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
             tk::FN_DEF => {
                 out.push_str("{fn ");
@@ -176,6 +185,16 @@ impl<'a> Printer<'a> {
                 let l = v.list(e.b);
                 self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
+            }
+            // `type_name` leaves out trailing arguments equal to their defaults (`alloc::vec::Vec<i32>`).
+            tk::ADT if self.rust.is_some() => {
+                let l = v.list(e.b);
+                let mut n = l.len();
+                while n > 0 && self.names.arg_default(e.a, n - 1) == Some(l[n - 1]) {
+                    n -= 1;
+                }
+                out.push_str(&self.names.def_path(e.a));
+                self.arg_list(&l[..n], "<", ">", out);
             }
             tk::ADT => self.def_args(e.a, e.b, out),
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
@@ -245,8 +264,28 @@ impl<'a> Printer<'a> {
         let nargs = rest[0] as usize;
         let (args, rest) = (&rest[1..1 + nargs], &rest[1 + nargs..]);
         let nb = rest[0] as usize;
-        if l[0] != u32::MAX {
-            out.push_str(&self.names.def_path(l[0]));
+        let path = if l[0] != u32::MAX { self.names.def_path(l[0]) } else { String::new() };
+        // `type_name` writes the `Fn` traits with their sugar: `dyn core::ops::function::Fn(u32) -> u32`.
+        let sugar = self.rust.is_some()
+            && matches!(
+                path.as_str(),
+                "core::ops::function::Fn" | "core::ops::function::FnMut" | "core::ops::function::FnOnce"
+            )
+            && nargs == 1
+            && self.view.ty(args[0]).kind == tk::TUPLE
+            && nb <= 1;
+        if sugar {
+            out.push_str(&path);
+            out.push('(');
+            self.arg_list(self.view.list(self.view.ty(args[0]).a), "", "", out);
+            out.push(')');
+            if nb == 1 && rest[2] != ty::UNIT {
+                out.push_str(" -> ");
+                self.arg(rest[2], out);
+            }
+            first = false;
+        } else if l[0] != u32::MAX {
+            out.push_str(&path);
             let mut items: Vec<String> = args
                 .iter()
                 .map(|&a| {

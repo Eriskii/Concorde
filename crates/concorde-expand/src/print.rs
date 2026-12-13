@@ -1,6 +1,7 @@
-//! Token streams as text: for `stringify!` (`tts_to_string`, rustc's token-stream printer), the messages of
-//! `assert!` and derives' text (`tokens_to_string`, an approximation of rustc's AST printer: a space between two tokens
-//! unless one of the rules in `space_between` says otherwise), and the tests' comparisons. Invisible groups print
+//! Token streams as text: for `stringify!` (`tts_to_string`, rustc's token-stream printer), derives' text
+//! (`tokens_to_string`, an approximation of rustc's AST printer: a space between two tokens unless one of the rules in
+//! `space_between` says otherwise; `assert!` messages add the expression's shape to it, `print_expr.rs`), and the
+//! tests' comparisons. Invisible groups print
 //! without their parens, like rustc's.
 
 use crate::tok::*;
@@ -10,7 +11,7 @@ fn is_word(k: u8) -> bool {
 }
 
 /// rustc's `space_between` for a token pair (`a` then `b`), where `b` is not the end of the stream.
-fn space_between(t: &Toks, src: &Source, syms: &Symbols, a: usize, b: usize) -> bool {
+pub(crate) fn space_between(t: &Toks, src: &Source, syms: &Symbols, a: usize, b: usize) -> bool {
     let (ka, kb) = (t.kind[a], t.kind[b]);
     let pa = ka == kind::PUNCT;
     let ch = |i: usize| t.aux[i] as u8;

@@ -153,7 +153,11 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         BI_ASSERT => {
             let parts = split_exprs(&ex.toks, lo, hi);
             let cond = *parts.first().ok_or("macro requires a boolean expression as an argument")?;
-            let text = crate::print::tokens_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
+            if parts.len() == 1 && super::asserting::enabled(ex, call) {
+                super::asserting::expand(ex, p, m, call, cond, call_edition(ex, call) < 2021);
+                return Ok(());
+            }
+            let text = crate::print_expr::expr_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
             let mut e = Emit::new(ex, p, call, m);
             e.ident("if");
             e.punct('!', false);

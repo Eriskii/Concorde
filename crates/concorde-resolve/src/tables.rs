@@ -36,7 +36,8 @@ pub struct Params {
     /// resolver's paths and header pass): `crate::gpu::part_range`.
     pub part: u32,
     pub parts: u32,
-    pub pad: u32,
+    /// Rows of the table of the crate roots' `extern crate` items (`Resolved::dyn_ext`).
+    pub dyn_cap: u32,
 }
 
 /// Capacities of the work lists (derived from the arena size; an overflow is reported and the run repeated).
@@ -56,6 +57,9 @@ pub struct Limits {
     /// Whether a stage that runs out of fuel is redone (the header resolution wide, the body resolver and the header
     /// pass on their CPU twin) instead of failing; off only in tests of the fuel bound.
     pub redo: bool,
+    /// Rows of the table of the crate roots' `extern crate` items (`Resolved::dyn_ext`), at least: the table has one
+    /// per extern prelude entry too (a front that puts those items into the extern prelude needs no more).
+    pub dyn_ext: usize,
 }
 
 impl Limits {
@@ -75,6 +79,7 @@ impl Limits {
             pool_max: u64::MAX,
             wide: false,
             redo: true,
+            dyn_ext: 32,
         }
     }
 
@@ -91,6 +96,7 @@ impl Limits {
             conts: self.conts * 2,
             imports: self.imports * 2,
             entries: self.entries * 2,
+            dyn_ext: self.dyn_ext * 2,
             ..self
         }
     }
@@ -258,6 +264,7 @@ impl Resolved {
             conts_cap: lim.conts as u32,
             has_hyg: input.hygiene.is_some() as u32,
             wide: lim.wide as u32,
+            dyn_cap: lim.dyn_ext.max(ext.len()) as u32,
             ..Default::default()
         };
         let key_bits = bits(lim.conts) + 2 + params.sym_bits;
@@ -333,7 +340,7 @@ impl Resolved {
             istate: t.istate,
             // Per crate, the overflow word of `res_imp_emit`, then its pool.
             explicit_pre: ctx.alloc_zeroed(nc + 2)?,
-            dyn_ext: ctx.alloc_zeroed(32)?,
+            dyn_ext: ctx.alloc_zeroed(params.dyn_cap as usize)?,
             inject: ctx.upload_slice(&[w.core, w.std])?,
             pres: t.pres,
             pflags: t.pflags,

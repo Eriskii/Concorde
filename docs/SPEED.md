@@ -1886,6 +1886,47 @@ the host's typed bodies then needs only those lowering reads (generic bodies, co
 Beyond that, the program's world is spliced, resolved and collected whole (the GPU stages are not incremental) and its
 tables (facts, solver world) are built whole: about 55 + 12 ms after the host is up.
 
+### Lowering on the macro host's (2026-12-13, agent "pmshare2")
+
+pmshare's "Next: lowering" above (docs/LOWER.md, "On the macro host's lowering"; `concorde_lower::prior`): the host's
+lowering keeps its merged module and what finds its functions by key; the program's lowering starts from that module,
+and lowers only its own roots and the instances the host does not have (33 functions of the derive program, 66,220 from
+the host); the host's typed bodies are rewritten into the program's interner only when lowering reads one. One traced
+build (load 15-20): the program's lowering 41 -> 5.9 ms, the host's typed bodies 14 -> 6.3 ms (types 3.8, tagged
+consts 1.0, closures and signature consts 1.0).
+
+Interleaved fresh builds of `speed/derived.rs`, `by_hand.rs` and std hello, medians of 9, load 10-19, the GPU lock's
+waits (other agents' builds, about 4 s a build) taken out; main = adbeec2 (front and check shared), "check" = this
+branch with `CONCORDE_PM_SHARE=check` (the same, with main's commits since), "new" = this branch:
+
+| build | main | check | new |
+| --- | ---: | ---: | ---: |
+| `#[derive(Describe)]` | 382.8 ms | 385.9 | 345.3 |
+| hand-written impls | 231.0 | 235.9 | 223.5 |
+| std hello | 224.0 | 223.2 | 224.4 |
+
+So about 40 ms off the derive program (1.65x -> 1.55x the hand-written one); the hand-written program and std hello do
+not take this path (the same within the noise). The executable is byte-identical over runs and on 4 threads (the host's
+panic locations used to name its scratch directory, whose name changes from run to run: its rodata is the program's
+too now) and prints what the build without the host's lowering does; the m12 programs (but p13, two worlds) take the
+host's lowering and print what they print without it.
+
+**What is left between 1.55x and 1.2-1.3x** (the traced build, after the host's world is handed over): the host's back
+end and start 117 ms (tables 12.8, the check 35, lowering 44.5, code generation 6.4, the start about 6), the program's
+world 50 ms (its proc macros 8.6, splice 10.6, resolve 9.1, header paths 6.4, collect 11.1), the program's back end
+about 40 ms (tables 12.8, the check 5, the host's typed bodies 6.3, lowering 5.9, code generation 5.1). Proposals, by
+payoff:
+
+- *The host's lowering off the path to its start* (about 35-40 ms): lower first what the host's `main` reaches (phase
+  A, a small part: the server, the macro crates, the std they call), generate and start the host from that, and lower
+  the rest of the std graph beside the program's proc macros and front (a 50 ms window with idle cores) into the module
+  the program's lowering starts from. Every body is still lowered once per run; the host's executable has what it
+  reaches, as now. Needs a merge in two steps (phase A's functions keep their ids) and the prior made after the second.
+- *Tables once* (about 10 ms): the program's facts and solver world are the host's plus its own crates' (its defs come
+  after the host's); built as an extension of the host's instead of whole.
+- *The program's world* (about 37 ms of GPU stages): splice, resolve and collect are not incremental; the program's
+  crates' items and imports into the host's tables would be.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

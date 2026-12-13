@@ -223,6 +223,8 @@ pub struct Expander {
     attr_names_scanned: usize,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
+    /// Per crate: `#![feature(generic_assert)]` (`builtins/asserting.rs`), read on the first `assert!`.
+    pub(crate) generic_assert: std::sync::OnceLock<Vec<bool>>,
 }
 
 pub struct ExpandInput {
@@ -302,6 +304,7 @@ impl Expander {
             derive_rule_names: Default::default(),
             attr_names_scanned: 0,
             attr_pending: vec![],
+            generic_assert: Default::default(),
         }
     }
 

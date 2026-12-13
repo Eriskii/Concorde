@@ -13,6 +13,7 @@ use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
 /// The source world's defs in the destination's: its real defs (`< n_real`, the resolver's, in both worlds' common
 /// prefix) are the same; its synthetic opaque types (`n_real..n_defs`, made after the real defs by body preparation)
 /// are `synth`'s; its closures (from `n_defs` on, numbered in order by the check's import) move to `closure_base` on.
+#[derive(Clone)]
 pub struct DefMap {
     pub n_real: u32,
     pub n_defs: u32,
@@ -178,6 +179,11 @@ impl<'a> Remap<'a> {
         }
     }
 
+    /// Every source type's id in the destination (`UNSET`: not mapped), after `all_types`.
+    pub fn types(&self) -> &[u32] {
+        &self.tys
+    }
+
     /// Maps every type of the source (in id order: a type's parts are older than it) and the lists they hold.
     pub fn all_types(&mut self) {
         for t in 1..self.src.ents.len() as u32 {
@@ -198,6 +204,11 @@ impl<'a> Remap<'a> {
         });
     }
 
+    /// What `body_mapped` reads, without the destination interner (`all_types` and the tagged consts done).
+    pub fn freeze(self) -> Frozen {
+        Frozen { tys: self.tys, lists: self.lists, defs: self.defs.clone() }
+    }
+
     /// `body` after `all_types` and `ty` of every tagged const `unmapped_consts` found: only lookups, so bodies can be
     /// rewritten on several threads at once.
     pub fn body_mapped(&self, tb: &mut TypedBody) {
@@ -215,5 +226,76 @@ impl<'a> Remap<'a> {
             }
         });
         Remap::defs_of(self.defs, tb);
+    }
+}
+
+/// A finished remap (`Remap::freeze`): the source's types and lists in the destination, and its defs.
+pub struct Frozen {
+    tys: Vec<u32>,
+    lists: FxMap<u64, u32>,
+    pub defs: DefMap,
+}
+
+impl Frozen {
+    /// Every source type's id in the destination (`UNSET`: not mapped).
+    pub fn types(&self) -> &[u32] {
+        &self.tys
+    }
+
+    /// `Remap::body_mapped`.
+    pub fn body_mapped(&self, tb: &mut TypedBody) {
+        crate::merge::rewrite(tb, &mut |t| {
+            if t == 0 || t == UNSET {
+                t
+            } else if t & CONST_TAG != 0 {
+                let l = t & !CONST_TAG;
+                if l == 0 || l == EMPTY_LIST {
+                    return t;
+                }
+                CONST_TAG | self.lists[&((l as u64) << 3 | Lk::Const as u64)]
+            } else {
+                self.tys.get(t as usize).copied().unwrap_or(t)
+            }
+        });
+        Remap::defs_of(&self.defs, tb);
+    }
+}
+
+/// Another world's typed bodies in this world's interner, each rewritten the first time it is asked for
+/// (`Session::body`): the program of a world shared with its macro host takes the host's bodies (concorde-driver
+/// `pm/share.rs`), of which its lowering reads only those of what it lowers itself (generic fns, consts, closures'
+/// owners, ...): the host's lowering has the rest.
+pub struct LazyBodies {
+    host: std::sync::Arc<FxMap<u32, std::sync::Arc<TypedBody>>>,
+    map: Frozen,
+    /// By def: the rewritten body once asked for.
+    done: Vec<std::sync::OnceLock<Option<std::sync::Arc<TypedBody>>>>,
+    /// Bodies rewritten (counts).
+    pub taken: std::sync::atomic::AtomicUsize,
+}
+
+impl LazyBodies {
+    /// `host`'s bodies through `map` (every tagged const of theirs mapped: `Remap::unmapped_consts`), for defs below
+    /// `n_defs`.
+    pub fn new(host: std::sync::Arc<FxMap<u32, std::sync::Arc<TypedBody>>>, map: Frozen, n_defs: usize) -> LazyBodies {
+        let done = (0..n_defs).map(|_| std::sync::OnceLock::new()).collect();
+        LazyBodies { host, map, done, taken: Default::default() }
+    }
+
+    pub fn map(&self) -> &Frozen {
+        &self.map
+    }
+
+    /// The body of `def` here, if the other world has one.
+    pub fn get(&self, def: u32) -> Option<std::sync::Arc<TypedBody>> {
+        let slot = self.done.get(def as usize)?;
+        slot.get_or_init(|| {
+            let tb = self.host.get(&def)?;
+            let mut tb = (**tb).clone();
+            self.map.body_mapped(&mut tb);
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(std::sync::Arc::new(tb))
+        })
+        .clone()
     }
 }

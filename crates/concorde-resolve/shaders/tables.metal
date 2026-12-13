@@ -22,7 +22,7 @@ struct Params {
     uint wide;          // 1: the kernels that have one take their wide cap (RES_WIDE_*, `RCAP`)
     uint part;          // a dispatch cut into `parts` parts (0 or 1: one) takes part `part` of its threads
     uint parts;
-    uint pad;
+    uint dyn_cap;       // rows of the table of the crate roots' `extern crate` items (`dyn_ext`)
 };
 
 // The cap of kernel X under the parameters P: its wide cap in a wide run.

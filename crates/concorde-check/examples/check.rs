@@ -148,7 +148,7 @@ fn real_main() {
             );
         }
     }
-    // Body independence (docs/TYPES.md, "The GPU-resident round"): every body checked as a chunk of its own must give
+    // Body independence (docs/TYPES.md, "The GPU-resident check"): every body checked as a chunk of its own must give
     // the results of the 64-body chunks.
     if args.iter().any(|x| x == "--per-body") {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 1);

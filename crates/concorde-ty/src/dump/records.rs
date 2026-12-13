@@ -253,8 +253,7 @@ impl Dump<'_> {
         let r0 = self.l.prow0.as_slice();
         let p = self.printer();
         let mut out = Vec::new();
-        for i in 0..n {
-            let row = r0[i];
+        for &row in &r0[..n] {
             let (kind, tags, flags) = (row[1] & 0xFF, (row[1] >> 8) & 0xFF, row[1] >> 16);
             let Some(owner) = self.def_of(row[0]) else { continue };
             let text = match kind {

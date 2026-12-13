@@ -389,6 +389,16 @@ impl Fx<'_, '_, '_> {
         if (k::B_EQ..=k::B_GE).contains(&op) {
             return self.compare(op, lt, l, r);
         }
+        // An operator on a generic operand (`a + b` with `T: Add`, here `T = u8`) is a call of `<u8 as Add>::add` in
+        // rustc's MIR, whose `#[rustc_inherit_overflow_checks]` takes the instantiating crate's overflow checks
+        // (`Cx::inherit_ctx`), not those of the crate that defines this fn.
+        let raw = self.tb.ty[kids[0] as usize];
+        if raw != 0 && !self.is_scalar_ty(raw) {
+            let own = std::mem::replace(&mut self.cx.ovf, self.cx.user_ovf != self.cx.inh_ctx);
+            let v = self.arith(op, lt, l, rt, r);
+            self.cx.ovf = own;
+            return v;
+        }
         self.arith(op, lt, l, rt, r)
     }
 

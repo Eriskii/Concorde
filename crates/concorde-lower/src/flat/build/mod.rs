@@ -287,7 +287,8 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             return Err(bail!());
         }
         // Arithmetic without overflow checks (`-C overflow-checks=off`: `Cx::overflow_checks`) is the lowerer's only.
-        if !cx.overflow_checks(key) {
+        // So is an instance for a crate of other overflow checks than the user crate's (`Cx::inherit_ctx`).
+        if !cx.overflow_checks(key) || cx.inherit_ctx(key) || key.inh {
             return Err(bail!());
         }
         // A fn whose ABI cannot unwind gives every call the terminate landing pad (`Fx::lower_item`), when the program

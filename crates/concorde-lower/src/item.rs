@@ -364,7 +364,7 @@ impl Fx<'_, '_, '_> {
             }
             _ => {
                 let cl = fx.cx.list(se[2]);
-                let ck = Key { kind: crate::inst::kind::CLOSURE, def: se[1], args: cl[..cl.len() - 3].to_vec() };
+                let ck = Key::new(crate::inst::kind::CLOSURE, se[1], cl[..cl.len() - 3].to_vec());
                 let f = fx.cx.func_id(fx.b.m, ck);
                 vals.insert(0, (V::Sc(data, TY_PTR), ptr_t));
                 let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;

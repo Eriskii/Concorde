@@ -19,6 +19,14 @@ impl Chk<'_> {
                 self.unify(t, pe);
             }
             k::PAT_REST => {}
+            // A struct pattern's fields and the path of a struct or tuple-struct pattern: the parent pattern relates
+            // them (it gives them no binding mode), so an item of theirs would wait to the end (`errors.rs`,
+            // `part_of_parent`, which still skips one).
+            k::PAT_FIELD => {}
+            k::PAT_PATH
+                if b.parent[n as usize] != NONE
+                    && b.parent[n as usize] + 1 == n
+                    && matches!(b.kind[b.parent[n as usize] as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT) => {}
             k::PAT_MACRO | k::PAT_CONST => self.unsupported(bi, "pattern kind"),
             _ => self.item(pk::PAT, bi, g),
         }

@@ -66,6 +66,9 @@ pub struct Facts {
     pub sig_consts: Vec<(u32, u32)>,
     /// Inherent methods marked `#[unstable(feature = "..")]` -> the feature (`u32::widen`).
     pub unstable: FxMap<u32, String>,
+    /// Fn -> the argument positions of `#[rustc_legacy_const_generics(..)]`: those arguments are its const generic
+    /// arguments, in order (`prep/facts_build.rs`, `stability`).
+    pub legacy_const: FxMap<u32, Vec<u32>>,
     /// Per crate: the features its root enables (`#![feature(..)]`, also inside `cfg_attr`).
     pub crate_features: Vec<Vec<String>>,
     /// Per crate: its edition (2015, 2018, 2021, 2024).

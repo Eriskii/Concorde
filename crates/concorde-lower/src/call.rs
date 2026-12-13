@@ -328,7 +328,7 @@ impl Fx<'_, '_, '_> {
                 {
                     let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
                     if args[0] == ct {
-                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def, args });
+                        let f = self.cx.func_id(self.b.m, Key::new(kind::ONCE, def, args));
                         let pl = self.obj(8, 8);
                         self.st(pl, TY_PTR, p);
                         let pp = self.addr_as(pl, crate::coro_live::EV_USE);
@@ -492,7 +492,7 @@ impl Fx<'_, '_, '_> {
             tk::CLOSURE => {
                 let e = self.cx.ent(t);
                 let cargs = self.cx.list(e[2]);
-                let key = Key { kind: kind::CLOSURE, def: e[1], args: cargs[..cargs.len() - 3].to_vec() };
+                let key = Key::new(kind::CLOSURE, e[1], cargs[..cargs.len() - 3].to_vec());
                 let f = self.cx.func_id(self.b.m, key);
                 let env = self.addr(pl);
                 let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
@@ -920,7 +920,7 @@ impl Fx<'_, '_, '_> {
                     // rustc's `FnPtrShim`: a function of its own (`<fn() as FnOnce<()>>::call_once`, a frame in
                     // backtraces), the vtable entry's shim (`lower_once_shim`), given the pointer's place.
                     tk::FN_PTR => {
-                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def: method, args: args.to_vec() });
+                        let f = self.cx.func_id(self.b.m, Key::new(kind::ONCE, method, args.to_vec()));
                         let p = self.addr(spl);
                         avals.insert(0, (V::Sc(p, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
                         self.emit_call(Target::Direct(f), &avals, ret)
@@ -933,7 +933,7 @@ impl Fx<'_, '_, '_> {
                     tk::CLOSURE if self.is_by_move(ret) => self.by_move_value(ret, spl, st, &avals),
                     tk::CLOSURE => {
                         let cl = self.cx.list(e[2]);
-                        let key = Key { kind: kind::CLOSURE, def: e[1], args: cl[..cl.len() - 3].to_vec() };
+                        let key = Key::new(kind::CLOSURE, e[1], cl[..cl.len() - 3].to_vec());
                         let f = self.cx.func_id(self.b.m, key);
                         let env = self.addr(spl);
                         avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
@@ -1297,13 +1297,13 @@ impl Fx<'_, '_, '_> {
         let args = self.cx.list(e[2]);
         let def = e[1];
         let key = if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
-            Key { kind: kind::CTOR, def, args }
+            Key::new(kind::CTOR, def, args)
         } else {
             match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
-                Instance::Item { def, args } if self.cx.track_caller(def) => Key { kind: kind::TRACK, def, args },
+                Instance::Item { def, args } if self.cx.track_caller(def) => Key::new(kind::TRACK, def, args),
                 Instance::Item { def, args } => Key::item(def, args),
                 // A method of a `dyn Tr` (`<dyn Tr>::m`, `Tr::m` with `Self = dyn Tr`): a shim that calls the slot.
-                Instance::Virtual { .. } => Key { kind: kind::VIRT, def, args },
+                Instance::Virtual { .. } => Key::new(kind::VIRT, def, args),
                 other => return Err(format!("fn pointer to {other:?}")),
             }
         };

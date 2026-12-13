@@ -49,7 +49,7 @@ pub(crate) struct Cx<'a> {
     pub classes: Vec<u32>,
     /// Leave inert attributes (`doc`, `stable`, ..) out of item-level transcriber text.
     pub strip_inert: bool,
-    /// `pat` is `pat_param` (`CF_PAT_PARAM`).
+    /// A definition written before edition 2021: `pat` is `pat_param` (no top-level `|`).
     pub pat_param: bool,
 }
 
@@ -75,7 +75,8 @@ impl Cx<'_> {
         if t.kind[tok] == kind::IDENT {
             let name = self.env.syms.text(self.env.src, t.aux[tok]);
             if let Some(p) = FRAG_NAMES.iter().position(|n| n.as_bytes() == name) {
-                return Ok(if p as u32 == FK_PAT && self.pat_param { FK_PAT_PARAM } else { p as u32 });
+                let p = p as u32;
+                return Ok(if p == FK_PAT && self.pat_param { FK_PAT_PARAM } else { p });
             }
         }
         err(tok, "invalid fragment specifier")
@@ -107,8 +108,9 @@ impl Cx<'_> {
 /// change nothing about the program, and make 35% of the tokens of the std expansions. The output then differs from
 /// rustc's by exactly those attributes.
 pub const CF_STRIP_INERT: u32 = 1 << 16;
-/// A definition of an edition-2015 or 2018 crate: its `$x:pat` is `pat_param` (no top-level `|`; httparse's
-/// `$pat:pat |? $ret:expr`).
+/// Compile-time flag in `kind_flags` of `compile_macro` (not stored): the definition's tokens are of an edition before
+/// 2021, where a `pat` fragment is `pat_param`, which stops at a top-level `|` (rustc reads the edition off the
+/// fragment specifier's span).
 pub const CF_PAT_PARAM: u32 = 1 << 17;
 
 /// Where the rules of a definition are.

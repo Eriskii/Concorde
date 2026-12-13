@@ -217,6 +217,20 @@ impl Solver<'_> {
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
+                // Nor does a clause about another type head say anything about a rigid projection (rooted at a type
+                // parameter, through references too): the where-clause `&'a I: IntoIterator` does not fit the goal
+                // `<&'a I as IntoIterator>::IntoIter: IntoIterator` (rustc takes the blanket impl through the item bound
+                // `IntoIter: Iterator`); with two such clauses the goal was ambiguous (docs/TYPES.md rule 664).
+                if g0 == tk::ALIAS_PROJ
+                    && !matches!(
+                        self.tcx.kind(c0),
+                        tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::INFER | tk::ERROR | tk::PARAM
+                    )
+                    && self.tcx.flags(goal[0]) & crate::consts::tf::HAS_INFER == 0
+                    && self.rooted_at_param_ref(goal[0])
+                {
+                    continue;
+                }
                 n_checks += 1;
                 if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
@@ -324,13 +338,57 @@ impl Solver<'_> {
                 }
             }
         }
+        // A where-clause that names no parameter (a global bound: zerocopy-derive's `where u16: KnownLayout` on the
+        // derived impl) loses to an impl, as rustc drops global where-bounds when an impl applies: the impl's items
+        // normalize (`<u16 as KnownLayout>::PointerMetadata` is the impl's `()`; the bound has no projection clause
+        // for it, so the projection failed). Not a clause about an alias: an opaque type's bounds are in its env as
+        // clauses, rustc's alias-bound candidates, which beat blanket impls (`(opt(..), eof).void()`, m4 f90).
+        // docs/TYPES.md rule 666.
+        if a.cands.iter().any(|c| c.kind == CandKind::Impl) && a.cands.iter().any(|c| c.kind == CandKind::Env) {
+            let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
+            // (A global bound with an associated-type binding, `where B: A<X = i32>` under `trivial_bounds`, is kept:
+            // rustc normalizes `<B as A>::X` by it, to `i32`, not by the impl.)
+            let bound = |args: u32| {
+                cl.iter()
+                    .any(|c| matches!(*c, Clause::Proj { item, args: a, .. } if a == args && self.w.parent(item) == tr))
+            };
+            let global: Vec<bool> = a
+                .cands
+                .iter()
+                .map(|c| {
+                    c.kind == CandKind::Env
+                        && match cl.get(c.id as usize) {
+                            Some(&Clause::Trait { args, .. }) if !bound(args) => self.tcx.list(args).iter().all(|&x| {
+                                x != 0
+                                    && x & crate::consts::CONST_TAG == 0
+                                    && self.tcx.flags(x)
+                                        & (tf::HAS_PARAM
+                                            | tf::HAS_INFER
+                                            | tf::HAS_PROJ
+                                            | tf::HAS_OPAQUE
+                                            | tf::HAS_FREE_ALIAS
+                                            | tf::HAS_ERROR)
+                                        == 0
+                            }),
+                            _ => false,
+                        }
+                })
+                .collect();
+            let mut k = 0;
+            a.cands.retain(|_| {
+                k += 1;
+                !global[k - 1]
+            });
+        }
         self.winnow_static(&mut a.cands);
         self.tick(super::probe::unit::CAND, n_checks);
         a
     }
 
     /// rustc's drop rules that need no evaluation: where-clauses beat everything, objects beat impls, builtins
-    /// without nested obligations beat impls, impls beat builtins with nested obligations.
+    /// without nested obligations beat impls and objects (`dyn Iterator<Item = char>: MetaSized` holds by the builtin
+    /// impl, not ambiguously by the object's elaborated `MetaSized` supertrait too), impls beat builtins with nested
+    /// obligations.
     fn winnow_static(&self, c: &mut Vec<Cand>) {
         if c.len() < 2 {
             return;
@@ -344,6 +402,7 @@ impl Solver<'_> {
             _ if env => false,
             CandKind::Impl => !(obj || triv),
             CandKind::Builtin => !(x.id != 0 && (imp || triv)) && !(x.id == 0 && false),
+            CandKind::Object => !triv,
             _ => true,
         });
         c.dedup();

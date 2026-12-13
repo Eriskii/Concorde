@@ -50,6 +50,9 @@ pub struct Cx<'a> {
     /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
     /// overflow assertions.
     pub ovf: bool,
+    /// Whether the crate that instantiates the function being lowered has overflow checks other than the user
+    /// crate's (`inherit_ctx`): the generic and inheriting std instances it requests are marked (`Key::inh`).
+    pub inh_ctx: bool,
     /// The exported fns of the user crate and its libraries by symbol (`exported_fn`), once looked up.
     pub exported: Option<HashMap<String, u32>>,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
@@ -143,6 +146,9 @@ impl<'a> Cx<'a> {
         {
             key.def = i;
         }
+        if self.inh_ctx && !key.inh && self.takes_inh_ctx(&key) {
+            key.inh = true;
+        }
         if let Some(&f) = self.fids.get(&key) {
             self.log_func(f);
             return f;
@@ -157,6 +163,7 @@ impl<'a> Cx<'a> {
         let id = m.declare_func();
         let root = key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
+            && !key.inh
             && self.owners.is_some_and(|(o, _)| o.get(key.def).is_some());
         self.fids.insert(key.clone(), id);
         match self.deferred.as_mut() {
@@ -281,6 +288,8 @@ impl<'a> Cx<'a> {
         const INHERIT: &str = "rustc_inherit_overflow_checks";
         // The user crate's `-C overflow-checks`, or a library's own (`Env::libs`); `None` for std's crates.
         let own = |cx: &Self, def: u32| cx.user_crate_ovf(cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX));
+        // The instantiating crate's (`Key::inh`: a library whose setting is not the user crate's).
+        let ctx = self.user_ovf != key.inh;
         match key.kind {
             kind::ITEM => {
                 if matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
@@ -288,7 +297,7 @@ impl<'a> Cx<'a> {
                 }
                 match own(self, key.def) {
                     Some(o) => o,
-                    None => self.user_ovf || !self.has_attr(key.def, INHERIT),
+                    None => ctx || !self.has_attr(key.def, INHERIT),
                 }
             }
             kind::CLOSURE | kind::CORO | kind::CORO_MOVE => {
@@ -296,7 +305,7 @@ impl<'a> Cx<'a> {
                 if let Some(o) = own(self, owner) {
                     return o;
                 }
-                if self.user_ovf {
+                if ctx {
                     return true;
                 }
                 // The attribute on the closure expression (`#[rustc_inherit_overflow_checks] |a, b| a + b`): the
@@ -325,6 +334,37 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether instance `key` is lowered for a crate whose overflow checks are not the user crate's (rustc's
+    /// codegen crate, whose setting `#[rustc_inherit_overflow_checks]` std code takes: tests/ui
+    /// `iterators/rangefrom-overflow-2crates.rs`, where a library without them and one with them both call
+    /// `RangeFromIter::next`). A non-generic fn of the user crate or a library is its own crate's; any other instance
+    /// is its instantiating crate's (`Key::inh`, set by `func_id` from the requesting instance's).
+    pub fn inherit_ctx(&self, key: &Key) -> bool {
+        use crate::inst::kind;
+        if key.kind == kind::ITEM && key.args.is_empty() {
+            let k = self.f.krate.get(key.def as usize).copied().unwrap_or(u32::MAX);
+            if let Some(o) = self.user_crate_ovf(k) {
+                return o != self.user_ovf;
+            }
+        }
+        key.inh
+    }
+
+    /// Whether a request for `key` from an instance of another crate's overflow checks takes that context: generic
+    /// instances (the requesting crate instantiates them) and std's `#[rustc_inherit_overflow_checks]` fns (`#[inline]`:
+    /// copied into it), not a non-generic fn of another crate.
+    fn takes_inh_ctx(&self, key: &Key) -> bool {
+        use crate::inst::kind;
+        match key.kind {
+            kind::ITEM if key.args.is_empty() => {
+                let k = self.f.krate.get(key.def as usize).copied().unwrap_or(u32::MAX);
+                self.user_crate_ovf(k).is_none() && self.has_attr(key.def, "rustc_inherit_overflow_checks")
+            }
+            kind::ITEM | kind::CLOSURE | kind::CORO | kind::CORO_MOVE | kind::CORO_SHIM | kind::CORO_MOVE_SHIM => true,
+            _ => false,
+        }
+    }
+
     /// Whether crate `k` is the user crate or a library compiled from source with it (`Env::libs`).
     pub fn is_user_crate(&self, k: u32) -> bool {
         k == self.user_krate || self.libs.iter().any(|l| l.krate == k)
@@ -341,6 +381,11 @@ impl<'a> Cx<'a> {
             return Some(self.user_ovf);
         }
         self.libs.iter().find(|l| l.krate == k).map(|l| l.overflow_checks)
+    }
+
+    /// The user crate is built with `-C opt-level` above 0 (`LibKrate::optimize`).
+    pub fn optimize(&self) -> bool {
+        self.libs.iter().find(|l| l.krate == self.user_krate).is_some_and(|l| l.optimize)
     }
 
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.

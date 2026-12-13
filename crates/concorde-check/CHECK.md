@@ -24,6 +24,7 @@ final report of the task that built it; reproduce with the example below).
 | `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
 | `prep/deleg`, `prep/deleg_body` | fn delegation (`reuse`): the delegated fns' signatures, generics and where-clauses after the other post-passes (`synth_deleg`), their bodies at preparation (`deleg_body`, `finish`); `docs/TYPES.md` rules 180-188 |
 | `prep/for_await` | `for await` flattened into `into_async_iter`, a loop and an awaited `poll_fn` of `poll_next`, its well-known paths resolved by `resolve_flat` (rule 189) |
+| `errors` | type errors per body (`docs/TYPES.md`, rules 240-259, 500-519, 660-679): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. Errors of the groups that are off by default carry `ek::LENIENT` (`Chk::type_err_off`, `Chk::lenient`; recorded only for `CONCORDE_TYPE_ERRORS`): listed, never making a body unclean (rule 500). |
 | `gpu2` | the GPU-first checker's core operations as whole-build passes (docs/GPU-FIRST.md): bulk interning (`intern`), method probing as a join (`probe`), their twins, kernels and the real-build workloads (`dump`, `CONCORDE_GPU2_DUMP`); off the build path |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
@@ -59,7 +60,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   meet in rustc's `CoerceMany` order (`docs/TYPES.md` rules 327, 334: `if c { &s() } else { "" }` is `&str`).
 * Diverging type variables (targets of a never-to-any coercion that were unknown then) still unknown at the integer
   fallback become `()`, or `!` in a body of edition 2024, like rustc's fallback (a `match` whose arms all diverge,
-  `{ panic_fmt(..); }` arms; `docs/TYPES.md` rule 320).
+  `{ panic_fmt(..); }` arms; `docs/TYPES.md` rule 320). A `match` / `let` scrutinee of type `!` is one too, for its
+  top-level patterns that are not bindings, which decide it (`fire_pat`, `never_scrutinee`; rule 660).
 * Operators: builtin when both sides are scalars (class variables count), otherwise the trait path with a fresh `Rhs`
   variable that the selection binds; an unresolved general variable on either side waits (rustc has checked both operands
   by then).
@@ -107,7 +109,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   written in a path (`as_chunks::<N>()`, a const item, a literal, `{ N }` as an expression) replaces the variable.
   Array lengths that name a const item are `[UNEVAL, def, 0, 1]`; other repeat counts are anonymous consts of the body
   (`[UNEVAL, owner, 0, 2 | node << 2]`), and so is a const argument that is an expression (`enc_16lsd::<{ N - 16 }>`);
-  all are evaluated by lowering. The solver treats the checker's const variables like errors (not canonicalized). Its
+  all are evaluated by lowering. `_` there is a const variable, and a slice pattern of fixed length decides an open
+  array length (`docs/TYPES.md` rules 560, 622). The solver treats the checker's const variables like errors (not
+  canonicalized), except that an impl's const parameter they bound takes a concrete const met later in the header,
+  which the checker's `bind_consts` gives them (rule 621). Its
   own fresh variables for an impl's const parameters are const variables `[INFER, v, LOCAL, 0]` bound in the
   candidate's table (they were type variables placed in const positions before, whose ids were then read as list ids);
   in nested goals they become `[ERROR, UNBOUND_PARAM]`, and answers mentioning either bind nothing.
@@ -117,7 +122,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 * Paths a `macro` (2.0) wrote resolve at its definition when the body's scope does not have them (def-site hygiene:
   `const_eval_select(..)` inside `const_eval_select!`). Statements stripped by `#[cfg]` are not flattened.
 * Item bounds: the solver's environment is elaborated with the item bounds of the associated types of every trait clause
-  (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds.
+  (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds. A
+  goal on a projection rooted at a parameter, also through references (`<&'a I as IntoIterator>::IntoIter`), is not
+  fitted by a clause about another type head, and an exactly fitting projection clause wins (`docs/TYPES.md` rule
+  664).
 
 ## Not done / known gaps
 
@@ -130,6 +138,14 @@ adjustments, dyn upcasting, the binder signatures of fn items' late-bound region
 441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable bound only
 through a selection (`Foo::new().0 == [0; 10]` with `Foo<?N, [u8; ?N]>`: the solver does not bind the checker's const
 variables).
+Judged leniently (rule 500: listed, not failing the build): bodies whose types meet a construct the header lowering
+left unsupported (nested `impl Trait`, `impl Trait` type aliases, defaults with const parameters), bodies made by fn
+delegation, a trait alias's where-clauses (not elaborated: rule 501), `ref_pat_eat_one_layer_2024` reference
+patterns (rule 502), and the groups of rules 253-254.
+
+441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable of a goal that only a
+nested obligation or a projection decides (the solver matches the checker's const variables like errors; a selection
+decides them through the selected header only: `docs/TYPES.md` rule 621).
 Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
 firing is sequential because the solver and interner are single-threaded (see the report for the GPU consequences).
 
@@ -149,9 +165,12 @@ CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test ora
 # std hello's check alone, N runs per thread count, with a hash of every result (docs/SPEED.md, "How to measure")
 CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=7,1,16 target/release/concorde build examples/hello_m3.rs -o /tmp/h
 ```
-`ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
+`ECHK_DEBUG=1` prints bodies and probes; `ECHK_BODY=<part of a def path>` limits the switches to the matching bodies'
+generation and items. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
-`ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category).
+`ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category). Driver: `CONCORDE_TYPE_ERRORS=<file>` lists every type
+error of every crate (`lenient <kind>` for the groups that are off by default); `CONCORDE_STRICT_ALL=1` makes those
+errors too (`docs/TYPES.md`, rules 253-254, 500).
 
 ## Batch API for the driver (`prep::prepare_batch`, `exec::run_typed`, `merge`, `session`)
 
@@ -181,7 +200,9 @@ per stage:
   copies the types the results use that the shared prefix lacks into a self-contained delta; the deltas are imported
   into `tcx` serially in chunk order (`merge::Import`, so ids are deterministic) and the results rewritten in parallel.
   Closure stand-in defs are renumbered in the same order from `world.defs.len()`. Per body it also returns a `Verdict`:
-  clean, unsupported (reason), error type or inference variable left (first expression or pattern node kind). This is the
+  clean, unsupported (reason), type error (`errors.rs`: the first one's message), error type or inference variable left
+  (first expression or pattern node kind); `TypedBody::errors` has each with its node, and the driver fails the build
+  on the user crate's (`docs/TYPES.md`, rule 241). This is the
   seam a GPU checker replaces: prepared bodies in, typed bodies in the caller's interner out.
 * `session::Session::fill(typed)` hands the results to lowering and closes the session (a def without a typed body is
   missing; nothing is prepared on demand). `Session::ensure` (prepare and check one wave on demand) remains for tools.

@@ -10,6 +10,10 @@ pub struct Key {
     pub kind: u8,
     pub def: u32,
     pub args: Vec<u32>,
+    /// Instantiated by a crate whose `-C overflow-checks` is not the user crate's (a library's generic or
+    /// `#[rustc_inherit_overflow_checks]` std code: `Cx::overflow_checks`, `Cx::inherit_ctx`). False in every build
+    /// whose crates agree.
+    pub inh: bool,
 }
 
 pub mod kind {
@@ -62,11 +66,18 @@ pub struct LibKrate {
     pub overflow_checks: bool,
     /// Its disambiguator in symbols (from its `-C metadata`; 0: none).
     pub disambiguator: u64,
+    /// `-C opt-level` above 0: what LLVM's optimizations make observable is reproduced (a const argument's
+    /// reference into a static stays the static's address, as LLVM merges the valtree's copy with it).
+    pub optimize: bool,
 }
 
 impl Key {
+    pub fn new(kind: u8, def: u32, args: Vec<u32>) -> Key {
+        Key { kind, def, args, inh: false }
+    }
+
     pub fn item(def: u32, args: Vec<u32>) -> Key {
-        Key { kind: kind::ITEM, def, args }
+        Key::new(kind::ITEM, def, args)
     }
 }
 

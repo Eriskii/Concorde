@@ -236,7 +236,7 @@ impl Cx<'_> {
                 a.extend_from_slice(args);
             }
         }
-        self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+        self.eval_key(Key::new(crate::inst::kind::ANON_CONST, owner, a), t)
     }
 
     /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after its adjustments), with the
@@ -256,7 +256,7 @@ impl Cx<'_> {
                 a.extend_from_slice(args);
             }
         }
-        self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+        self.eval_key(Key::new(crate::inst::kind::ANON_CONST, owner, a), t)
     }
 
     /// The count `_` of an array repeat `[x; _]` (panic_unwind's `private: [ptr::null(); _]`), which the checker leaves
@@ -1096,6 +1096,33 @@ impl Cx<'_> {
         let tb = self.body_of(owner).ok()?;
         let t = tb.coerce_to.get(&node).copied().or_else(|| tb.ty.get(node as usize).copied())?;
         self.mono(t, args).ok()
+    }
+
+    /// A const argument's value as rustc's valtree round trip makes it (`-C opt-level=0`): what it points at in a
+    /// static is a copy, immutable memory shared by content like a const's (`const BAR: &usize = &FOO` as `foo::<BAR>`
+    /// gives `X` an address other than `&FOO`; tests/ui `statics/const_generics.rs#noopt`). With optimizations LLVM
+    /// merges that copy with the static again, so the caller keeps the value as it is then.
+    pub fn valtree_copy(&mut self, v: &Rc<CVal>, depth: u32) -> R<Rc<CVal>> {
+        if depth > 16 {
+            return Err("a const argument nested too deeply".into());
+        }
+        if !v.ptrs.iter().any(|p| matches!(p.1, CTarget::Static(_) | CTarget::Mem(_) | CTarget::Own(_))) {
+            return Ok(v.clone());
+        }
+        let mut ptrs = Vec::with_capacity(v.ptrs.len());
+        for (at, target, off) in &v.ptrs {
+            let nt = match target {
+                CTarget::Static(d) => {
+                    let st = self.static_ty(*d)?;
+                    let sv = self.eval_key(Key::item(*d, vec![]), st)?;
+                    CTarget::Mem(self.valtree_copy(&sv, depth + 1)?)
+                }
+                CTarget::Mem(c) | CTarget::Own(c) => CTarget::Mem(self.valtree_copy(c, depth + 1)?),
+                other => other.share(),
+            };
+            ptrs.push((*at, nt, *off));
+        }
+        Ok(Rc::new(CVal { bytes: v.bytes.clone(), align: v.align, ptrs }))
     }
 
     /// The value of the unevaluated const `c` (a list, `CONST_TAG` stripped) that `eval_consts` kept (not a word),

@@ -174,14 +174,24 @@ impl Solver<'_> {
                     self.mark(super::probe::rf::ENV_CAND);
                     let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
                     self.tick(super::probe::unit::ENV, n_env);
+                    // A clause that fits exactly wins over one that fits only by taking an unnormalized projection
+                    // for the goal's (`clause_matches` assumes such pairs equal): the item bounds of `&'a I1:
+                    // IntoIterator` and `&'b I2: IntoIterator` both fit `<<&I1 as IntoIterator>::IntoIter as
+                    // Iterator>::Item`, and the second's `Elem2` came out for the first's `Elem1` (strsim's
+                    // `generic_jaro`, docs/TYPES.md rule 664). Else the first that fits, as before.
                     let mut found = None;
                     for c in super::solver::env_clauses(self.table.envs, &self.envs, env).to_vec() {
                         if let Clause::Proj { item: it, args: a, term } = c
                             && it == item
-                            && clause_matches(&self.tcx, self.tcx.list(a), &args, &mut UState::new(0))
                         {
-                            found = Some(term);
-                            break;
+                            let mut st = UState::new(0);
+                            if clause_matches(&self.tcx, self.tcx.list(a), &args, &mut st) {
+                                if st.deferred.is_empty() {
+                                    found = Some(term);
+                                    break;
+                                }
+                                found = found.or(Some(term));
+                            }
                         }
                     }
                     match found {

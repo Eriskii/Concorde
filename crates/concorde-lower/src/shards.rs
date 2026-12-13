@@ -181,6 +181,7 @@ fn start_cx<'a>(
         panic_abort: ph.panic_abort,
         user_ovf: ph.user_ovf,
         ovf: true,
+        inh_ctx: false,
         exported: None,
         panic_handler: ph.panic_handler,
         tc: FxMap::default(),

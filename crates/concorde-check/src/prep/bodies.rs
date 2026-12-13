@@ -73,7 +73,11 @@ impl BodySrc {
 pub fn items_by_tok(ex: &Expander) -> HashMap<u32, u32> {
     let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
     for i in 0..ex.arena.len() {
-        if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM | k::TYPE_ALIAS) {
+        // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`).
+        if matches!(
+            ex.arena.kind(i),
+            k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM | k::TYPE_ALIAS | k::REUSE | k::REUSE_ITEM
+        ) {
             fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
         }
     }
@@ -138,7 +142,7 @@ pub fn prepare_batch(
     threads: usize,
 ) -> Result<BodyBatch, String> {
     let flat = prepare_flat(ex, w, src, sworld, defs, threads)?;
-    resolve_flat(flat, w, dump, src, facts, sworld, threads)
+    resolve_flat(flat, ex, w, dump, src, facts, sworld, threads)
 }
 
 /// The bodies of a batch parsed, expanded and flattened, before their paths are resolved (`resolve_flat`).
@@ -146,6 +150,8 @@ pub struct Flat {
     out: BodyBatch,
     /// The body leaf of each prepared body.
     leaf_of: Vec<u32>,
+    /// Delegated fns (`prep/deleg.rs`): their bodies are made with the facts, by `resolve_flat`.
+    deleg: Vec<u32>,
 }
 
 /// The first half of `prepare_batch`: every body parsed, expanded and flattened. It needs neither the front's body path
@@ -165,6 +171,8 @@ pub fn prepare_flat(
     enum Pick {
         NoBody,
         NoNode,
+        /// A delegated fn (`reuse`): its body is built from the callee (`prep/deleg_body.rs`).
+        Deleg,
         Leaf(u32, u32, bool),
     }
     let (tok_lo, fn_by_tok, arena, roots) =
@@ -178,6 +186,9 @@ pub fn prepare_flat(
         }
         let node = sworld.defs[d as usize].node;
         let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else { return Pick::NoNode };
+        if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
+            return Pick::Deleg;
+        }
         let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
         match arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind) {
             Some(leaf) => Pick::Leaf(fnode, leaf as u32, roots.contains_key(&(leaf as u32))),
@@ -185,12 +196,14 @@ pub fn prepare_flat(
         }
     });
     let mut picked: Vec<(u32, u32, u32)> = Vec::with_capacity(defs.len());
+    let mut deleg = vec![];
     // The leaves the front did not parse, in pick order: what staging copies and parses (it skips the others).
     let mut leaves: Vec<u32> = vec![];
     for (&d, f) in defs.iter().zip(found.into_iter().flatten()) {
         match f {
             Pick::NoBody => out.no_body += 1,
             Pick::NoNode => out.fails.push((d, why::NO_NODE)),
+            Pick::Deleg => deleg.push(d),
             Pick::Leaf(fnode, leaf, rooted) => {
                 picked.push((d, fnode, leaf));
                 if !rooted {
@@ -199,7 +212,7 @@ pub fn prepare_flat(
             }
         }
     }
-    out.with_body = picked.len() + out.fails.len();
+    out.with_body = picked.len() + deleg.len() + out.fails.len();
     out.ms.push(("pick [cpu]", ms(t)));
     progress(&format!("picked {} bodies of {} defs", picked.len(), defs.len()));
 
@@ -348,13 +361,15 @@ pub fn prepare_flat(
     drop(span);
     out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
     progress(&format!("flatten {:.1} ms", ms(t)));
-    Ok(Flat { out, leaf_of })
+    Ok(Flat { out, leaf_of, deleg })
 }
 
 /// The second half of `prepare_batch`: the paths of the flattened bodies, from the front's records (`w.bodies`, found
 /// by `src.leaf_rec`, with the blocks' traits of `facts.block_traits`) where it has them, else resolved here.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_flat(
     flat: Flat,
+    ex: &Expander,
     w: &WorldRefs<'_>,
     dump: &Dump<'_>,
     src: &BodySrc,
@@ -362,7 +377,7 @@ pub fn resolve_flat(
     sworld: &SWorld,
     threads: usize,
 ) -> Result<BodyBatch, String> {
-    let Flat { mut out, leaf_of } = flat;
+    let Flat { mut out, leaf_of, deleg } = flat;
     out.inner_items = out.bodies.iter().map(|b| b.n_items as usize).sum();
     out.bodies_with_items = out.bodies.iter().filter(|b| b.n_items > 0).count();
     out.unexpanded = out.bodies.iter().map(|b| b.n_unexpanded as usize).sum();
@@ -389,6 +404,24 @@ pub fn resolve_flat(
     }
     out.gpu_resolved = out.bodies.len() - cpu.len();
     out.cpu_resolved = cpu.len();
+    // Delegated fns: their bodies, with the records of their target block (`prep/deleg.rs`). A delegation rustc
+    // would reject, or one this compiler cannot make, fails the build with its reason.
+    for d in deleg {
+        let x = &facts.deleg[&d];
+        let fail = |e: &str| format!("{}: {e}", facts.paths.get(d as usize).map_or("?", |s| s.as_str()));
+        if !x.error.is_empty() {
+            return Err(fail(&x.error));
+        }
+        let mut db = super::deleg_body::deleg_body(ex, w.merged_old, facts, d, x).map_err(|e| fail(&e))?;
+        let leaf = ex.arena.children(w.merged_old[x.reuse as usize] as usize).find(|&c| ex.arena.kind(c) == k::FN_BODY);
+        if let (Some(br), Some(&t)) = (w.bodies, leaf.and_then(|l| src.leaf_rec.get(&(l as u32)))) {
+            let blocks = facts.block_traits.get(&d).map_or(&[][..], Vec::as_slice);
+            unresolved += super::records::apply(&mut db.body, br.of(t as usize), blocks, w.merged_old, sworld);
+        }
+        super::deleg_body::finish(&mut db);
+        out.parsed += 1;
+        out.bodies.push(db.body);
+    }
     if !cpu.is_empty() {
         let mut rest: Vec<Body> = cpu.iter().map(|&i| std::mem::take(&mut out.bodies[i])).collect();
         let (q2, u2) = resolve_bodies(w, dump, facts, sworld, &mut rest, threads, &mut out.ms)?;
@@ -397,6 +430,13 @@ pub fn resolve_flat(
         }
         q += q2;
         unresolved += u2;
+    }
+    // The well-known defs of `for await` loops (`prep/for_await.rs`).
+    if out.bodies.iter().any(|b| b.wk) {
+        let wk = super::for_await::defs(facts, sworld);
+        for b in out.bodies.iter_mut().filter(|b| b.wk) {
+            super::for_await::resolve(b, &wk);
+        }
     }
     out.queries = q;
     out.unresolved = unresolved;

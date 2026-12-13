@@ -51,6 +51,49 @@ inline bool e_emit(thread Emit& e, uint k, uint fl, uint lo, uint hi, uint aux, 
     return e_push(e, P_EMIT | (k << 8) | (fl << 16), lo, hi, aux, ctx, 1);
 }
 
+// Whether tokens `lo..hi` are one block-like expression ending at `hi` (a block, also `unsafe`, `const`, labeled;
+// `loop`, `while`, `for`, `match`, `if` with its `else` chain): such a fragment is not wrapped, as rustc decides
+// statement boundaries looking through invisible delimiters. Twin of `plan::wrap::block_like`. Every loop advances an
+// index toward `hi` (fuel: bounded by `hi - lo`).
+inline bool bl_kw(device const uchar* kind, device const uint* aux, uint i, uint hi, uint k) {
+    return i < hi && kind[i] == K_IDENT && aux[i] == k;
+}
+inline bool bl_last(thread const Rec& rec, device const uchar* kind, uint i, uint hi) {
+    return i < hi && kind[i] == K_OPEN_BRACE && group_end(rec, i, hi) == hi - 1u;
+}
+inline uint bl_body(thread const Rec& rec, device const uchar* kind, uint i, uint hi) {
+    while (i < hi) {  // fuel: `i` grows each step, bounded by hi
+        if (kind[i] == K_OPEN_BRACE) return i;
+        i = is_open_k(kind[i]) ? group_end(rec, i, hi) + 1u : i + 1u;
+    }
+    return hi;
+}
+inline bool block_like(thread const Rec& rec, device const uchar* kind, device const uint* aux, uint lo, uint hi) {
+    uint i = lo;
+    if (i + 1u < hi && kind[i] == K_LIFETIME && kind[i + 1u] == K_PUNCT && aux[i + 1u] == ':') i += 2u;
+    if (i >= hi) return false;
+    if (kind[i] == K_OPEN_BRACE) return bl_last(rec, kind, i, hi);
+    if (bl_kw(kind, aux, i, hi, SYM_UNSAFE) || bl_kw(kind, aux, i, hi, SYM_CONST) || bl_kw(kind, aux, i, hi, SYM_LOOP))
+        return bl_last(rec, kind, i + 1u, hi);
+    bool binder = i + 1u < hi && kind[i + 1u] == K_PUNCT && aux[i + 1u] == '<';
+    if (bl_kw(kind, aux, i, hi, SYM_WHILE) || bl_kw(kind, aux, i, hi, SYM_MATCH) ||
+        (bl_kw(kind, aux, i, hi, SYM_FOR) && !binder))
+        return bl_last(rec, kind, bl_body(rec, kind, i + 1u, hi), hi);
+    if (bl_kw(kind, aux, i, hi, SYM_IF)) {
+        uint j = i;
+        for (uint r = lo; r < hi; r++) {  // fuel: each round passes an `if` and its block, at most hi - lo rounds
+            uint b = bl_body(rec, kind, j + 1u, hi);
+            if (b >= hi) return false;
+            uint e = group_end(rec, b, hi);
+            if (e + 1u == hi) return true;
+            if (!bl_kw(kind, aux, e + 1u, hi, SYM_ELSE)) return false;
+            if (!bl_kw(kind, aux, e + 2u, hi, SYM_IF)) return bl_last(rec, kind, e + 2u, hi);
+            j = e + 2u;
+        }
+    }
+    return false;
+}
+
 // 0 none, 1 invisible paren, 2 angle brackets
 inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device const uchar* flg, device const uint* aux, uint lo,
                      uint hi) {
@@ -74,7 +117,7 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
                 }
             }
         }
-        return atomic ? 0u : 1u;
+        return (atomic || block_like(rec, kind, aux, lo, hi)) ? 0u : 1u;
     }
     if (fk == FK_TY) {
         bool plain = n > 0 && kind[lo] == K_IDENT &&

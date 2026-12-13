@@ -151,7 +151,7 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `MACRO_RULES` 18 | `ATTR*`, `DELIM` | name |
 | `MACRO2` 19 | `ATTR*`, [`VIS_PATH`], [`DELIM` args], `DELIM` body | name (`macro name(..) {..}`) |
 | `REUSE` 39 | `ATTR*`, [`VIS_PATH`], [`E_PATH`], [`NAME`] or `REUSE_ITEM*`, [`FN_BODY`] | fn delegation `reuse path [as name] [{ target }];`: the callee path (`<T as Trait>::` allowed; no path in the glob of a `reuse impl`), the rename, the target block; `HAS_BODY` (10), `REUSE_GLOB` (11, `prefix::*`), `REUSE_LIST` (12, `prefix::{a, b as c}`) |
-| `REUSE_ITEM` 47 | [`NAME`] | one suffix of a `REUSE_LIST`; name, `NAME` = its rename |
+| `REUSE_ITEM` 47 | [`NAME`] | one suffix of a `REUSE_LIST`; name (a symbol), `NAME` = its rename |
 
 ### Item parts
 

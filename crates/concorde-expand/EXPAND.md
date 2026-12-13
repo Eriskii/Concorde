@@ -38,8 +38,11 @@ and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with 
 plan is written by `write_plan` / `exp_write`, one thread per op of at most 64 tokens: *count -> scan -> write*.
 Junctions: the last token of each copied run loses its `JOINT` flag (a glued pair is one token in rustc and must not
 re-glue); `expr` fragments are wrapped in invisible parens unless atomic (one token, one delimited group, or a path
-whose identifiers alternate with `::`: `x as f32` is three identifiers, not a path); `ty` fragments before `::` become
-`<T>::`.
+whose identifiers alternate with `::`: `x as f32` is three identifiers, not a path) or one block-like expression (a
+block, `unsafe`/`const`/labeled block, `loop`, `while`, `for`, `match`, `if` with its `else` chain: `plan::wrap`
+`block_like`, twin in `plan.metal`): rustc decides statement and match-arm boundaries looking through the invisible
+delimiters, so `{ $e |x| x }` with `$e` = `if c {}` is a statement and a closure, which the parser decides the same
+without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`.
 
 ## Builtins and derives
 
@@ -73,7 +76,8 @@ applies those in call order and `write_raw` writes the tokens; `expand_builtin` 
 and the planned one are the same code. A round plans its builtins on the pool and applies them in node order
 (`driver/calls.rs`, `Expander::builtins_planned`).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
-ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parsed like any output. The attribute may
+ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
+`mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may
 be written as a path (`#[::core::prelude::v1::derive(..)]`, libc's `s!`: `derive_head`). `Clone` of an item that also
 derives `Copy` (in any of its derive attributes) and has no type parameters is `*self`, as rustc's `is_simple` (a
 field's own `Clone` does not run; a 64-variant enum no longer matches every variant).

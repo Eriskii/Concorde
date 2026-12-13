@@ -34,6 +34,8 @@ const SYM: &[&str] = &[
     "PAT_FIELD",
     "E_FIELD",
     "E_BUILTIN",
+    // A delegation list's suffix (`reuse prefix::{a, b as c}`).
+    "REUSE_ITEM",
 ];
 /// Token index payloads (`E_FIELD_INIT` only with `F_FI_NUMERIC`, otherwise it is a symbol).
 const TOK: &[&str] = &["ABI", "E_LIT", "E_TUPLE_FIELD"];
@@ -46,6 +48,7 @@ const PLAIN: &[&str] = &[
     "EXTERN_BLOCK",
     "MACRO_CALL",
     "IMPL_RESTRICT",
+    "REUSE",
     "VIS_PATH",
     "PARAMS",
     "PARAM",
@@ -133,6 +136,7 @@ const PLAIN: &[&str] = &[
     "E_PAREN",
     "E_MACRO",
     "E_INFER",
+    "E_USE",
     // Reserved by concorde-expand; the payload is the index of its record (copied).
     "E_FORMAT_ARGS",
 ];

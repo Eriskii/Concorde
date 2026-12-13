@@ -96,9 +96,91 @@ impl Chk<'_> {
             tk::FN_DEF => {
                 let fargs = self.list(e[2]);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                // A delegated fn's call of a callee that takes `self`, with a target: the target's tail is the
+                // receiver, adjusted toward the callee alone (`prep/deleg.rs`).
+                let recv = b.fl(g - base) & crate::prep::deleg_body::F_DELEG_CALL != 0
+                    && !args.is_empty()
+                    && self.f.deleg.get(&self.bi[bi].def).is_some_and(|x| x.method && x.target);
+                let pick = if recv {
+                    let at = self.ty[(base + args[0]) as usize];
+                    let rs = self.shallow(at);
+                    if self.is_infer(rs) && self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    let rr = self.resolve(at);
+                    let (steps, stuck) = self.autoderef(bi, rr);
+                    if stuck && self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    match self.probe_fixed(bi, e[1], steps) {
+                        Some(p) => Some(p),
+                        None if self.phase >= 2 => {
+                            self.unsupported(bi, "fn delegation: the target does not fit the callee's `self`");
+                            return Fire::Done;
+                        }
+                        None => return Fire::Wait,
+                    }
+                } else {
+                    None
+                };
+                // The other arguments the target maps (`Self`-typed in the trait item): receivers too, toward the
+                // callee's input with the receiver's bindings, when that is known.
+                let mut mapped: Vec<(usize, crate::probe::Pick)> = vec![];
+                if let Some(p) = &pick {
+                    let ms = self.f.deleg.get(&self.bi[bi].def).map(|x| x.mapped.clone()).unwrap_or_default();
+                    let decl = self.w.ty_of[e[1] as usize];
+                    let decl = self.list(self.ent(decl)[1]);
+                    for (j, &a) in args.iter().enumerate().skip(1) {
+                        if !ms.get(j).copied().unwrap_or(false) || 1 + j >= decl.len() {
+                            continue;
+                        }
+                        let at = self.ty[(base + a) as usize];
+                        let rs = self.shallow(at);
+                        if self.is_infer(rs) && self.phase == 0 {
+                            return Fire::Wait;
+                        }
+                        let rr = self.resolve(at);
+                        let (steps, stuck) = self.autoderef(bi, rr);
+                        if stuck && self.phase == 0 {
+                            return Fire::Wait;
+                        }
+                        let want = self.s.tcx.subst(decl[1 + j], &p.pbind);
+                        let want = self.resolve(want);
+                        if self.s.tcx.flags(want)
+                            & (concorde_ty::consts::tf::HAS_PARAM | concorde_ty::consts::tf::HAS_INFER)
+                            != 0
+                        {
+                            continue;
+                        }
+                        if let Some(q) = self.adjust_to(e[1], want, steps) {
+                            mapped.push((j, q));
+                        }
+                    }
+                }
                 let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
                 let Some((ins, out)) = sig else { return Fire::Done };
                 let variadic = !ctor && self.is_variadic(e[1]);
+                if let Some(p) = pick {
+                    self.unify(ins[0], p.adjusted);
+                    self.record_receiver_adjust(base + args[0], &p);
+                    if mapped.is_empty() {
+                        self.call_args(bi, g, &args[1..], &ins[1..], out, variadic);
+                        return Fire::Done;
+                    }
+                    for (j, &a) in args.iter().enumerate().skip(1) {
+                        let ga = base + a;
+                        if let Some((_, q)) = mapped.iter().find(|m| m.0 == j) {
+                            self.unify(ins[j], q.adjusted);
+                            self.record_receiver_adjust(ga, q);
+                        } else if let Some(&inp) = ins.get(j) {
+                            let at = self.ty[ga as usize];
+                            self.coerce_site(bi, ga, at, inp);
+                        }
+                    }
+                    let t = self.ty[g as usize];
+                    self.unify(t, out);
+                    return Fire::Done;
+                }
                 let n0 = self.pend.len();
                 self.call_args(bi, g, args, &ins, out, variadic);
                 if ctor {

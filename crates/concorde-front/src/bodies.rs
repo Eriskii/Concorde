@@ -15,9 +15,9 @@ fn ms(t: std::time::Instant) -> f64 {
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
 const MAX_NESTING: usize = 32;
 
-/// The body leaves (`FN_BODY`, `CONST_INIT` of a fn, const or static) that are not parsed as bodies yet, in arena
-/// order: live (no dead node up the ancestor chain) and part of a crate (the chain ends at a crate root, not at a file
-/// no `mod` declaration linked). A leaf that already has children (an initializer the header parser parsed in place,
+/// The body leaves (`FN_BODY`, `CONST_INIT` of a fn, const or static; a delegation's target block) that are not parsed
+/// as bodies yet, in arena order: live (no dead node up the ancestor chain) and part of a crate (the chain ends at a
+/// crate root, not at a file no `mod` declaration linked). A leaf that already has children (an initializer the header parser parsed in place,
 /// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
 /// macros are expanded and the splice emits the body in place of those children.
 pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
@@ -57,7 +57,9 @@ fn leaves_in(ex: &Expander, roots: &std::collections::HashSet<u32>, lo: usize, h
             continue;
         }
         let owner = a.parent[i];
-        if owner == NONE || !matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC) {
+        // A delegation's target block (`reuse path { target }`) is a body too (`splice/deleg.rs`).
+        let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC) || kd == concorde_syntax::ast::REUSE;
+        if owner == NONE || !ok(a.kind(owner as usize)) {
             continue;
         }
         // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a

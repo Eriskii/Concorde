@@ -16,7 +16,7 @@ fn is_stmt(kind: u16) -> bool {
 }
 
 fn is_item(kind: u16) -> bool {
-    ((k::MOD..=k::MACRO2).contains(&kind) && kind != k::FILE) || kind == k::MACRO_CALL
+    ((k::MOD..=k::MACRO2).contains(&kind) && kind != k::FILE) || kind == k::MACRO_CALL || kind == k::REUSE
 }
 
 impl Cx<'_> {

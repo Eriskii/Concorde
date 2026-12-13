@@ -22,7 +22,7 @@ use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
 use crate::rounds::bind_tab;
 use crate::submit::{At, Sent};
-use crate::tables::Resolved;
+use crate::tables::{Params, Resolved};
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, PendingBatch, scan};
 use std::time::Instant;
 
@@ -288,15 +288,7 @@ impl Resolved {
         // Every record and status word is written by the kernel.
         let bout = ctx.alloc_buffer::<[u32; 4]>(n_recs + nb)?;
         let locals = ctx.alloc_buffer::<[u32; 4]>(n_locals.max(1))?;
-        let (tok_ctx, ctx_crate) = match hyg {
-            Some(h) => (h.tok_ctx, h.ctx_crate),
-            None => (&self.dummy, &self.dummy2),
-        };
-        let mut params = self.params;
-        params.n_bodies = nb as u32;
-        params.out_cap = n_recs as u32;
-        params.has_hyg = hyg.is_some() as u32;
-        params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
+        let mut params = self.body_params(hyg, nb, n_recs);
         params.n_defs = self.n(crate::consts::slot::DEFS) as u32;
         params.pool = st::POOL0 as u32;
         let (kernel, capv, steps) = match heads {
@@ -333,7 +325,8 @@ impl Resolved {
             let mut p = params;
             (p.part, p.parts) = (part, parts);
             batch.bind_pipeline(ctx.pipeline(kernel));
-            bind_paths(&batch, self, &stat, arena, &bufs, &bout, tok_ctx, ctx_crate, &p);
+            self.bind_paths(&batch, hyg, &stat, arena, &bufs, &bout);
+            batch.set_bytes(28, &p);
             match heads {
                 Some(fl) => batch.set_buffer(29, fl),
                 None => batch.set_buffer(29, &locals),
@@ -412,34 +405,44 @@ impl Resolved {
     }
 }
 
-/// Binds `res_body_paths` or `res_head_paths` but buffer 29 (the locals or the node flags).
-#[allow(clippy::too_many_arguments)]
-fn bind_paths(
-    b: &CommandBatch,
-    r: &Resolved,
-    stat: &GpuBuffer<u32>,
-    arena: &ArenaView,
-    bufs: &CountBufs,
-    bout: &GpuBuffer<[u32; 4]>,
-    tok_ctx: &GpuBuffer<u32>,
-    ctx_crate: &GpuBuffer<u32>,
-    p: &crate::tables::Params,
-) {
-    bind_tab(b, r);
-    b.set_buffer(16, stat);
-    b.set_buffer(17, arena.head);
-    b.set_buffer(18, arena.parent);
-    b.set_buffer(19, arena.size);
-    b.set_buffer(20, arena.tok_lo);
-    b.set_buffer(21, arena.payload);
-    b.set_buffer(22, &r.d0);
-    b.set_buffer(23, &r.crates);
-    b.set_buffer(24, &bufs.leaves);
-    b.set_buffer(25, &bufs.counts);
-    b.set_buffer(26, bout);
-    b.set_buffer(27, tok_ctx);
-    b.set_bytes(28, p);
-    b.set_buffer(30, ctx_crate);
+impl Resolved {
+    /// The parameters of a body pass over `nb` bodies with room for `out_cap` records.
+    pub(crate) fn body_params(&self, hyg: Option<Hygiene>, nb: usize, out_cap: usize) -> Params {
+        let mut params = self.params;
+        params.n_bodies = nb as u32;
+        params.out_cap = out_cap as u32;
+        params.has_hyg = hyg.is_some() as u32;
+        params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
+        params
+    }
+
+    /// Binds `res_body_paths` or `res_head_paths` but buffers 28 and 29 (the parameters; the locals or the node
+    /// flags).
+    pub(crate) fn bind_paths(
+        &self,
+        b: &CommandBatch,
+        hyg: Option<Hygiene>,
+        stat: &GpuBuffer<u32>,
+        arena: &ArenaView,
+        bufs: &CountBufs,
+        bout: &GpuBuffer<[u32; 4]>,
+    ) {
+        let (tok_ctx, ctx_crate) = self.hygiene_bufs(hyg);
+        bind_tab(b, self);
+        b.set_buffer(16, stat);
+        b.set_buffer(17, arena.head);
+        b.set_buffer(18, arena.parent);
+        b.set_buffer(19, arena.size);
+        b.set_buffer(20, arena.tok_lo);
+        b.set_buffer(21, arena.payload);
+        b.set_buffer(22, &self.d0);
+        b.set_buffer(23, &self.crates);
+        b.set_buffer(24, &bufs.leaves);
+        b.set_buffer(25, &bufs.counts);
+        b.set_buffer(26, bout);
+        b.set_buffer(27, tok_ctx);
+        b.set_buffer(30, ctx_crate);
+    }
 }
 
 /// The buffers of a counting pass (`count_bufs`).

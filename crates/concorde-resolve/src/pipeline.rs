@@ -179,10 +179,7 @@ fn begin(
     let wide = lim.wide;
     let c = |name: &str| cap::of(name, wide);
     let dead = input.dead.unwrap_or(&r.dummy);
-    let (tok_ctx, ctx_crate) = match input.hygiene {
-        Some(h) => (h.tok_ctx, h.ctx_crate),
-        None => (&r.dummy, &r.dummy2),
-    };
+    let (tok_ctx, ctx_crate) = r.hygiene_bufs(input.hygiene);
     let params = r.params;
     // `params` for part `part` of `parts` of a dispatch.
     let pp = |part: u32, parts: u32| {

@@ -10,7 +10,6 @@ use crate::bound;
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
-use crate::rounds::bind_tab;
 use crate::submit::At;
 use crate::tables::Resolved;
 use concorde_gpu::{GpuBuffer, MetalContext};
@@ -40,15 +39,7 @@ impl Resolved {
             return Ok(HeadsBegun { paths: None, bodies: vec![], t0 });
         }
         let bout = ctx.alloc_buffer::<[u32; 4]>(cap + nb)?;
-        let (tok_ctx, ctx_crate) = match hyg {
-            Some(h) => (h.tok_ctx, h.ctx_crate),
-            None => (&self.dummy, &self.dummy2),
-        };
-        let mut params = self.params;
-        params.n_bodies = nb as u32;
-        params.out_cap = cap as u32;
-        params.has_hyg = hyg.is_some() as u32;
-        params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
+        let params = self.body_params(hyg, nb, cap);
         let (bufs, k, value) = count_bufs(ctx, arena, bodies, Some(flags), self.limits.pool_max)?;
         // The status words the lookups read (`st::DYN_EXT`) are the resolver's, which its command buffers are still
         // writing: copied on the GPU, after them (a host copy now could hold some of their writes and not others).
@@ -82,22 +73,9 @@ impl Resolved {
             b.set_bytes(2, &1u32);
             b.dispatch_threads(1, 1);
             b.bind_pipeline(ctx.pipeline("res_head_paths"));
-            bind_tab(b, self);
-            b.set_buffer(16, &stat);
-            b.set_buffer(17, arena.head);
-            b.set_buffer(18, arena.parent);
-            b.set_buffer(19, arena.size);
-            b.set_buffer(20, arena.tok_lo);
-            b.set_buffer(21, arena.payload);
-            b.set_buffer(22, &self.d0);
-            b.set_buffer(23, &self.crates);
-            b.set_buffer(24, &bufs.leaves);
-            b.set_buffer(25, &bufs.counts);
-            b.set_buffer(26, &bout);
-            b.set_buffer(27, tok_ctx);
+            self.bind_paths(b, hyg, &stat, arena, &bufs, &bout);
             b.set_buffer(28, pb);
             b.set_buffer(29, flags);
-            b.set_buffer(30, ctx_crate);
         })?;
         // The merge, over the scanned record count at `counts[nb]`: about 2.2 steps a record on the std graph.
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(cap as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);

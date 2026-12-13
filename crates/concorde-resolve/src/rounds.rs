@@ -79,10 +79,7 @@ const _: () = assert!(slot::DEFS == slot::PATHS + 1, "res_paths reads the path a
 /// its share needs.
 pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput) -> Result<(), String> {
     let a = input.arena;
-    let (tok_ctx, ctx_crate) = match input.hygiene {
-        Some(h) => (h.tok_ctx, h.ctx_crate),
-        None => (&r.dummy, &r.dummy2),
-    };
+    let (tok_ctx, ctx_crate) = r.hygiene_bufs(input.hygiene);
     g.dispatch_parts("res_paths", slot::PATHS, cap::of("PATHS", g.wide), g.share(pool::PATHS), |b, part, parts| {
         let mut params = r.params;
         (params.pool, params.part, params.parts) = (g.pool_word() as u32, part, parts);

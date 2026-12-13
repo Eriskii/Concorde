@@ -856,6 +856,11 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    clauses (elaborated with supertraits) and projection clauses follow from the impl's own (rustc orders them by
    predicates, as the solver's `SPEC` goals do for selection). The kernel's parents stay for impls with more general
    headers. Oracle: 10,283 bodies fully exact (10,282). M4 `f31_spec_chain`.
+94. **A coercion waits for the call it coerces** (`fire_basic.rs`, `fire_coerce`): in phase 1 a coercion whose source
+   is a call or method call still unresolved (its `CALL` / `METHOD` item alive) into a pointer-like or ADT target waits
+   for it instead of unifying: `let baz: Box<dyn Baz> = v.clone()` with `v: Box<{integer}>` (a phase 1 pick) made the
+   object box `clone`'s `Self`, so the call was miscompiled (tests/ui `trait-upcasting/struct.rs`, `lifetime.rs`, from
+   agent lower2). M4 `f32_panic_2015_upcast_clone`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

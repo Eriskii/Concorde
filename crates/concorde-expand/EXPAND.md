@@ -59,6 +59,12 @@ gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
 raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
 failed expansion of the front (a dev aid).
+`panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
+`panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
+`panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+The macro-use prelude looks in `std` before a crate's other dependencies (`driver/scope.rs`, `exported`), so a std
+program's `panic!` is std's (it was core's: the same in 2021, but core's `panic_2015` takes only `&str`). A captured
+`format_args!` argument named by a keyword is written raw (`format!("{type}")`, `Emit::user_ident_in`).
 Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
 and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
 or tokens whose symbol or source text is still to be made), the texts it interns or adds to the source in order, the

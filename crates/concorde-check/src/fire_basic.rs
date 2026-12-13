@@ -138,6 +138,18 @@ impl Chk<'_> {
         if self.is_infer(from) {
             // Both sides unknown, or only the target known: the source decides when it is known.
             if self.phase >= 1 {
+                // A call or method call not resolved yet: rustc has its type before it coerces, so the target does
+                // not flow into its signature (`let b: Box<dyn Baz> = v.clone()` with `v: Box<{integer}>` made
+                // `clone`'s `Self` the object box). It waits for the call's own item (a phase 1 pick decides it).
+                let to = self.shallow(p.b);
+                if self.phase == 1
+                    && !self.is_infer(to)
+                    && matches!(self.kind(to), tk::ADT | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+                    && matches!(self.node_kind(p.node), k::E_METHOD | k::E_CALL)
+                    && self.pend.iter().any(|q| q.alive && q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL))
+                {
+                    return Fire::Wait;
+                }
                 self.unify(p.a, p.b);
                 return Fire::Done;
             }

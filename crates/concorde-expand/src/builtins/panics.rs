@@ -5,8 +5,73 @@
 use super::emit::*;
 use super::*;
 
+/// The edition a `panic!` call is in: the one of the crate whose macro wrote its path token, else the calling
+/// crate's (rustc reads it off the path's span).
+fn call_edition(ex: &Expander, call: &Call) -> u16 {
+    let ctx = ex.toks.ctx.get(call.path_tok as usize).copied().unwrap_or(0);
+    let cr = match ex.hyg.dollar_crate_macro(ctx) {
+        Some(m) if (m as usize) < ex.macros.len() => ex.macros[m as usize].crate_id as usize,
+        _ if call.node == NONE => 0,
+        _ => ex.crate_of(call.node) as usize,
+    };
+    ex.crates.get(cr).map_or(2021, |c| c.edition)
+}
+
+/// `panic!` before edition 2021 (std's and core's `panic_2015`): one argument is the payload itself, not a format
+/// string (`panic!("{foo}")` panics with that text, `panic!(s)` with `s`), `("{}", x)` is `panic_display(&x)`.
+/// Returns false for the other forms (formatted as in 2021).
+fn panic_2015(ex: &Expander, p: &mut BuiltinPlan, m: u32, call: &Call, std: bool) -> bool {
+    let (lo, hi) = call.args;
+    let parts = split_exprs(&ex.toks, lo, hi);
+    let t = &ex.toks;
+    let is_lit = |(a, b): (usize, usize)| b == a + 1 && matches!(t.kind[a], kind::LIT_STR | kind::LIT_RAW_STR);
+    let empty_braces = |(a, b): (usize, usize)| is_lit((a, b)) && ex.src.text(t.lo[a], t.hi[a]) == b"\"{}\"";
+    let mut e = Emit::new(ex, p, call, m);
+    match parts.as_slice() {
+        [] if std => {
+            e.crate_path(&["rt", "begin_panic"]);
+            e.open('(');
+            e.str_lit("explicit panic");
+            e.close(')');
+        }
+        &[one] => {
+            e.open('{');
+            if std {
+                e.crate_path(&["rt", "begin_panic"]);
+            } else if is_lit(one) {
+                e.crate_path(&["panicking", "panic"]);
+            } else {
+                e.crate_path(&["panicking", "panic_str_2015"]);
+            }
+            e.open('(');
+            e.copy(one.0, one.1);
+            e.close(')');
+            e.punct(';', false);
+            e.close('}');
+        }
+        &[fmt, arg] if empty_braces(fmt) => {
+            e.open('{');
+            e.crate_path(if std { &["rt", "panic_display"] } else { &["panicking", "panic_display"] });
+            e.open('(');
+            e.punct('&', false);
+            e.copy(arg.0, arg.1);
+            e.close(')');
+            e.punct(';', false);
+            e.close('}');
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
+    if matches!(id, BI_STD_PANIC | BI_CORE_PANIC)
+        && call_edition(ex, call) < 2021
+        && panic_2015(ex, p, m, call, id == BI_STD_PANIC)
+    {
+        return Ok(());
+    }
     match id {
         BI_STD_PANIC => {
             let mut e = Emit::new(ex, p, call, m);

@@ -75,11 +75,11 @@ pub fn buffer_ms(caps: &[u64], free: u64, pool: u64, step_ns: f64) -> f64 {
 }
 
 /// A second cost class, for branchy loops: an interpreter or a rule dispatcher whose threads take different paths
-/// through a large switch (`syn_parse`, the checker's rule and drain kernels, `exp_match`). Measured 2026-12-12: the
-/// parser's critical path on real input costs up to 461 ns per step (the header parse of all of rust-src, one unit
-/// scanning a whole file), `examples/branch_cost.rs` 360 ns per step of a switch over a dependent load, the checker's
-/// drain lanes 1.5 us per (heavier) step. Its throughput is `BRANCHY_DERATE` times below `STEPS_PER_US`: the parser's
-/// body passes over rust-src took 1.2k-1.5k steps per microsecond (2.6-3.2x below), the drain lanes 1.9x.
+/// through a large switch (`syn_parse`, the checker's rule and drain kernels, `exp_match`). Measured: the parser's
+/// critical path on real input costs up to 461 ns per step (the header parse of all of rust-src, one unit scanning a
+/// whole file), `examples/branch_cost.rs` 360 ns per step of a switch over a dependent load, the checker's drain lanes
+/// 1.5 us per (heavier) step. Its throughput is `BRANCHY_DERATE` times below `STEPS_PER_US`: the parser's body passes
+/// over rust-src took 1.2k-1.5k steps per microsecond (2.6-3.2x below), the drain lanes 1.9x.
 pub const BRANCHY_STEP_NS: f64 = 500.0;
 pub const BRANCHY_DERATE: f64 = 4.0;
 

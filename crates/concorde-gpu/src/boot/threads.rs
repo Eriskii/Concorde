@@ -4,13 +4,13 @@
 //! directly: detached, 2 MiB stack (the size `std::thread` uses), no name, panics caught and printed by the hook.
 //!
 //! **The gate.** A thread made before `main` waits until the process reaches `main` (`open_gate`) before it runs its
-//! task. The constructor runs while dyld is still running image initializers on the main thread (for 0.3-0.6 ms
-//! more: the upward links' initializers, then the call of `main`), and every boot task calls into dyld from its own
-//! thread: the driver bundle's `dlopen` adds images to the loader list dyld is walking there (a pointer-authentication
-//! trap in `runInitializersBottomUp`), and Open Directory's first use (`getpwuid`, `confstr`'s user directories)
-//! registers an image callback with dyld's allocator (a fault in `lsl::Allocator`). Both killed builds before `main`
-//! now and then under load (macOS crash reports of 2026-12-12 and 2026-12-13; about 1 build in 300 in
-//! `tools/determinism.py` runs), silently: the crash report on stderr is installed by `main`.
+//! task. The constructor runs while dyld is still running image initializers on the main thread (for 0.3-0.6 ms more:
+//! the upward links' initializers, then the call of `main`), and every boot task calls into dyld from its own thread:
+//! the driver bundle's `dlopen` adds images to the loader list dyld is walking there (a pointer-authentication trap in
+//! `runInitializersBottomUp`), and Open Directory's first use (`getpwuid`, `confstr`'s user directories) registers an
+//! image callback with dyld's allocator (a fault in `lsl::Allocator`). Both killed builds before `main` now and then
+//! under load (about 1 build in 300 in `tools/determinism.py` runs), silently: the crash report on stderr is installed
+//! by `main`.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};

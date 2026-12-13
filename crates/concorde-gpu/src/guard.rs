@@ -1,5 +1,5 @@
-//! Protection for the machine we run on. A runaway kernel once ran ~100 s, starved WindowServer and made macOS
-//! reboot (2026-12-09). Three guards, all on by default:
+//! Protection for the machine we run on. A runaway kernel once ran ~100 s, starved WindowServer and made macOS reboot.
+//! Three guards, all on by default:
 //!
 //! - **One GPU process at a time.** The first context in a process takes an exclusive `flock` on a per-user lock
 //!   file and holds it until exit, so concurrent test runs and agents queue up instead of piling onto the GPU.

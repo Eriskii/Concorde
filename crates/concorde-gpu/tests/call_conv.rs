@@ -14,7 +14,7 @@
 //!   twin on every thread of every dispatch.
 //! - `calls_through_thread_references_go_wrong` (GPU, `--ignored`): the same lookup with the fuel passed by `thread`
 //!   reference, refill or lookup out of line; prints how many dispatches went wrong (1 in 6 to 1 in 60 of 64k threads
-//!   each, 2026-12-12) and fails if none did (the platform changed: say so in docs/GPU-SAFETY.md).
+//!   each when measured) and fails if none did (the platform changed: say so in docs/GPU-SAFETY.md).
 //! - `probe_form` (GPU, `--ignored`): one form, `CC_FORM` (space-separated defines, e.g. `FORM_BYVAL PRESSURE`) and
 //!   `CC_N` dispatches.
 //!

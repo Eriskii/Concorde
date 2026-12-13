@@ -26,6 +26,7 @@ struct Rows {
     uint n;
     bool emit;
     uint cap;
+    device atomic_uint* status;
 };
 
 struct PCtx {
@@ -134,7 +135,9 @@ inline uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
 }
 
 // The projection `<.. as Trait>::name`: the list `[Self, args..]` of the trait that owns `name`, from the bound's own
-// trait ref `bound_list` and the supertrait hops. Writes the list into the row's `lsc` slot and a type request.
+// trait ref `bound_list` and the supertrait hops. Writes the list into the row's `lsc` slot and a type request. The
+// arguments are read where they are, each by a walk back through the hops (`shorthand.rs`, the CPU twin); a list wider
+// than a row's slot (`LK`) sets status bit 4096 in the count pass (the stage fails) instead of losing the rest.
 inline bool put_projection(
     thread const PCtx& c, thread Rows& r, uint owner, uint tags, uint bound_node, uint tdef, uint bound_list,
     uint name, uint term
@@ -143,34 +146,45 @@ inline bool put_projection(
     uint nh = 0u;
     uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, tdef, name, hops, nh);
     uint i = r.at + r.n;
-    uint cur[16];
-    uint ncur = 0u;
+    uint hl[3] = {0u, 0u, 0u};
+    uint n0 = 0u, nfin = 0u;
     bool bad = (item == NONE || bound_list == 0u || bound_list == UNSET);
-    if (r.emit && !bad) {
-        uint len = c.pool[bound_list - 1u];
-        for (uint k = 0u; k < len && ncur < 16u; k++) cur[ncur++] = c.pool[bound_list + k];  // fuel: bounded
+    if (!bad) {
+        n0 = c.pool[bound_list - 1u];
+        nfin = n0;
         for (uint hop = 0u; hop < nh && !bad; hop++) {  // fuel: bounded (nh <= 3)
-            uint hl = w_out(c, hops[hop]);
-            if (hl == 0u || hl == UNSET) { bad = true; break; }
-            uint hlen = c.pool[hl - 1u];
-            uint nxt[16];
-            uint nn = 0u;
-            nxt[nn++] = cur[0];
-            for (uint k = 1u; k < hlen && nn < 16u; k++) {  // fuel: bounded (nn < 16)
-                nxt[nn++] = map_hop_arg(c.ents, c.pool, c.pool[hl + k], cur, ncur);
-            }
-            for (uint k = 0u; k < nn; k++) cur[k] = nxt[k];  // fuel: bounded
-            ncur = nn;
+            uint l = w_out(c, hops[hop]);
+            if (l == 0u || l == UNSET) { bad = true; break; }
+            hl[hop] = l;
+            nfin = c.pool[l - 1u];
+        }
+        if (!bad && nfin > LK) {
+            // (The count pass reports it; both passes give the row the error.)
+            if (r.status != nullptr) atomic_fetch_or_explicit(&r.status[0], 4096u, memory_order_relaxed);
+            bad = true;
         }
     }
     put_row(r, owner, PK_PROJ, tags, 0u, bad ? (TY_ERR0 + ERR_ASSOC_SHORTHAND) : 0u, term, bound_node);
     if (r.emit && !bad && i < r.cap) {
         uint af = 0u;
-        for (uint k = 0u; k < ncur; k++) {  // fuel: bounded (ncur <= 16)
-            r.lsc[i * LK + k] = cur[k];
-            af |= elem_flags(c.ents, c.pool, cur[k]);
+        for (uint k = 0u, f = 0u; k < nfin; k++) {
+            FUEL_STEP(c.nt.fu, f, PRED_PROJ_ARGS);
+            // Back through the hops to the argument of the bound's ref that argument `k` is, or what a hop writes there.
+            uint idx = k, v = NONE;
+            for (uint h = nh; h > 0u; h--) {  // fuel: bounded (nh <= 3)
+                if (idx == 0u) continue;
+                uint nb = (h == 1u) ? n0 : c.pool[hl[h - 2u] - 1u];
+                uint a = c.pool[hl[h - 1u] + idx];
+                uint p = hop_param(c.ents, c.pool, a);
+                if (p == NONE) { v = hop_other(c.ents, a); break; }
+                if (p >= nb) { v = TY_ERROR; break; }
+                idx = p;
+            }
+            if (v == NONE) v = c.pool[bound_list + idx];
+            r.lsc[i * LK + k] = v;
+            af |= elem_flags(c.ents, c.pool, v);
         }
-        r.lreq[i] = uint2(i * LK, ncur);
+        r.lreq[i] = uint2(i * LK, nfin);
         r.treq[i] = uint4(TK_ALIAS_PROJ, item, 0u, af | TF_HAS_PROJ);
     }
     return true;
@@ -330,6 +344,7 @@ kernel void ty_pred_count(
     PRED_BINDINGS,
     device uint* pcount [[buffer(23)]],
     constant uint& n    [[buffer(24)]],
+    device atomic_uint* status [[buffer(25)]],
     uint q [[thread_position_in_grid]]
 ) {
     if (q >= n) return;
@@ -337,7 +352,7 @@ kernel void ty_pred_count(
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
-    Rows r = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u};
+    Rows r = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u, status};
     pred_rows(c, slist[q], r);
     pcount[q] = r.n;
 }
@@ -358,7 +373,7 @@ kernel void ty_pred_emit(
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
-    Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, sbc.y};
+    Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, sbc.y, nullptr};
     pred_rows(c, slist[q], r);
 }
 

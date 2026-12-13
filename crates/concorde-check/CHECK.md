@@ -14,6 +14,7 @@ final report of the task that built it; reproduce with the example below).
 | `cx` | `Chk`: one **wave** = flat per-node arrays over all bodies of a chunk (`ty`, `pexp`, `bm`, targets), the variable table, the pending list, the solver. |
 | `infer` | global variable table, union-find by min id, structural decomposition into `eqs` (next pass), counters (steps, passes, max chain). |
 | `genr*`, `gen_pat`, `gen_misc`, `closure` | constraint generation per node (reads the node's children only). |
+| `expect` | a call's expected type and the argument types it expects (rustc's `expected_inputs_for_expected_output`: the formal output related to the expected type in a scratch relation, the argument coerced to the expected input, the formal input equated with it; `docs/TYPES.md` rule 720). |
 | `fire*`, `probe`, `sig` | pending items: calls, methods (autoderef probe: inherent, then traits in scope, evaluated with the CPU solver), fields, index, deref, operators, coercion sites, casts, `?`, patterns, obligations and projections. |
 | `round` | setup, rounds, fallback phases. `exec` runs chunks on worker threads (`run`: printed results for the oracle; `run_typed`: typed bodies for lowering). |
 | `merge` | moves typed results between interner copies (export a chunk's new types as a delta, import deltas in chunk order). |
@@ -45,6 +46,11 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   equalities carry their body, `unify_now` and the coercion-site drain apply only their own body's (`Infer::drain_own`),
   and the export numbers leftover variables and closures per body (`docs/TYPES.md`, rules 31-35). Chunk sizes are a
   performance choice only (`CONCORDE_CHECK_CHUNK=nodes,bodies` in the driver).
+* A call with an expected type checks its arguments against the inputs that type gives (`expect.rs`, rule 720): the
+  expected type is a coercion site's target, passed on through parentheses, block tails, `if` / `match` arms, array and
+  tuple elements and borrows, as rustc's `Expectation`; the argument's coercion targets the expected input, so the
+  callee's parameters are what the coerced argument makes them (`show(Box::new(5u32))` against `Box<dyn Display>` is
+  `show::<Box<dyn Display>>`), and an unsized expected input (`Box::new(x)` against `Box<dyn Tr>`) is no target.
 * Coercion at a site: the source decides. Source unknown and target a scalar/tuple/array/slice: unify. Source and target
   unknown: wait, then unify in phase 1. Target unknown, source known: unify (rustc does the same). Reference targets
   with unknown source wait (deref coercion, unsize).

@@ -84,12 +84,20 @@ impl Chk<'_> {
                 {
                     // The expected type reaches a nested block / `if` / `match` tail: its arms coerce to that type.
                     self.unify(t, et);
+                    let ge = self.g(bi, e);
                     if tail_kind == k::E_BLOCK {
-                        let ge = self.g(bi, e);
                         self.tail_coerce[ge as usize] = true;
                     }
+                    self.expect_at.entry(ge).or_insert((t, false));
                 } else if labeled || self.tail_coerce[self.g(bi, n) as usize] {
-                    self.coerce_site(bi, self.g(bi, e), et, t);
+                    let ge = self.g(bi, e);
+                    let had = self.expect_at.contains_key(&ge);
+                    self.coerce_site(bi, ge, et, t);
+                    // A labeled block without an expectation: its type is what its `break`s and tail make it, as
+                    // an `if`'s arms (no expectation of the tail).
+                    if !had && !self.tail_coerce[self.g(bi, n) as usize] {
+                        self.expect_at.remove(&ge);
+                    }
                 } else {
                     self.unify(t, et);
                 }

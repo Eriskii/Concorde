@@ -47,7 +47,8 @@ impl Chk<'_> {
             let rs: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
             let pr = Printer::new(self.s.tcx.view(), self.f);
             let t: Vec<String> = rs.iter().map(|&a| pr.ty(a)).collect();
-            eprintln!("oblig {} {:?} phase {}", self.f.paths[p.a as usize], t, self.phase);
+            let owner = &self.f.paths[self.bi[bi].def as usize];
+            eprintln!("oblig {} {:?} phase {} :: {owner}", self.f.paths[p.a as usize], t, self.phase);
         }
         // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
         let hs = self.shallow(args[0]);

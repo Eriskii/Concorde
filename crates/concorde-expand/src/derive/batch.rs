@@ -105,6 +105,7 @@ impl Expander {
         let marker = self.syms.find(&self.src, b"__concorde_body");
         for (j, &(item, ref bodies)) in who.iter().enumerate() {
             let (lo, hi) = ranges[j];
+            self.mark_derive_edition(item, lo, hi);
             let mut o = Out::new(lo as u32, hi as u32, item, NONE, 0, ctxs[j], (0, 0));
             if !bodies.is_empty() {
                 let mut k = 0;
@@ -119,6 +120,14 @@ impl Expander {
             outs.push(o);
         }
         failed
+    }
+
+    /// Derive output `lo..hi` of `item` is lexed in the edition of `item`'s crate (`concorde_lex::mark_edition`): a
+    /// 2015 field named `try` or `dyn` stays an identifier, as the user's token it comes from is one.
+    pub(crate) fn mark_derive_edition(&mut self, item: u32, lo: usize, hi: usize) {
+        let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
+        let t = &mut self.toks;
+        concorde_lex::mark_edition(&t.kind[lo..hi], &mut t.flags[lo..hi], &t.aux[lo..hi], ed);
     }
 
     /// `__concorde_crate` in derive text is `$crate`.
@@ -137,6 +146,7 @@ impl Expander {
         let text = self.derive_body_text(item, list_idx)?;
         let r = self.add_synth_batch(&[text.as_str()], &[ctx])?[0];
         self.fix_derive_tokens(r.0, r.1);
+        self.mark_derive_edition(item, r.0, r.1);
         Ok(r)
     }
 

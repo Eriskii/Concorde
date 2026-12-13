@@ -476,6 +476,11 @@ impl Expander {
             let Piece::Lexed(d, _, _) = pieces[which[j]] else { unreachable!() };
             shift_ctx.push((base - fs[j], self.expansions[self.deferred[d].exp as usize].ctx_base));
             pieces[which[j]] = Piece::Lexed(d, t0, t1);
+            // In the edition of the item's crate (`mark_derive_edition`).
+            if let DeferKind::Derive { item, .. } = self.deferred[d].kind {
+                let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
+                concorde_lex::mark_edition(&out.kind()[t0..t1], &mut rows.flags[t0..t1], &out.aux()[t0..t1], ed);
+            }
         }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
         rows.lo.reserve(n);

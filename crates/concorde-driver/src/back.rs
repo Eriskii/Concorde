@@ -602,6 +602,7 @@ pub(crate) fn back(
             ctx: Some(&world.ctx),
             adts: Some(adts.0.clone()),
             prior: None,
+            ahead: ahead.lower.take(),
         };
         let lo_a = concorde_lower::Opts {
             roots: vec![],
@@ -683,6 +684,7 @@ pub(crate) fn back(
                     ctx: Some(&ctx),
                     adts: Some(adts.0),
                     prior: Some(concorde_lower::prior::OnPrior::same_world(*prior_a)),
+                    ahead: None,
                 };
                 let lo = concorde_lower::Opts {
                     roots,

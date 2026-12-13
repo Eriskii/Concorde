@@ -1930,6 +1930,28 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
+### Expected inputs (agent "tail2", 2026-12-13; rules 720-739 are tail2's)
+
+720. **A call's arguments coerce to the inputs its expected type gives** (`expect.rs`; rustc's
+    `expected_inputs_for_expected_output`, `check_argument_types`): where the call (a fn item, a constructor, a method,
+    a fn pointer, a closure) has an expected type, its formal output is related to it without binding anything (a
+    scratch relation over the variable table, rustc's rolled-back snapshot); each input that holds a variable the
+    relation binds becomes that input resolved, the argument's coercion target, and the formal input is equated with
+    it. An unsized expected input (`Box::new(x)` against `Box<dyn Tr>`: rustc's `rvalue_hint`) is no target, only an
+    expectation an array argument's elements read; an output that does not unify with the expected type (a turbofish,
+    a receiver: `v.unwrap_or(Box::new(2u8))` on `Option<Box<u8>>`), and an expected type that holds the body's own
+    opaque return type, give none. The expected type is a coercion site's target that is no `if` / `match` arm
+    (`expect_at`; not an index's), the type an expected `if` / `match` / block tail was unified with, an argument's
+    expected input, and what the expressions around the call pass on of theirs: parentheses, a block to its tail, an
+    `if` / `match` to its arms, an array or repeat to its elements, a tuple to its elements, a borrow to its operand
+    (`rvalue_hint` of the referent). Before relating, the body's queued equalities go in (`drain_own`: a method's
+    receiver, a turbofish). anyhow's `Ref::from_raw(NonNull::new_unchecked(p as *mut E))` against `Ref<dyn StdError>`
+    coerces the thin pointer to `*mut dyn StdError`; the call's own coercion of `NonNull<?T>` to `NonNull<?U>` had
+    unified both unknown pointees, then `E` and the object type met in the same variable (a mismatch nothing reported)
+    and the thin pointer went where a fat one was read (SIGBUS); `Ref::from_raw(NonNull::from(x))` failed with "cannot
+    resolve From::from <NonNull<dyn Display>, &u32>". The instance shows: `show(Box::new(5u32))` against `Box<dyn
+    Display>` is `show::<Box<dyn Display>>` as with rustc (was `show::<Box<u32>>`, then the result unsized). Oracle:
+    semantic 117 -> 115. M4 `f80_expected_inputs`, cargo b05_anyhow.
 
 ## T5: const eval
 

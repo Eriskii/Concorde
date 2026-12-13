@@ -88,29 +88,48 @@ impl Cfg {
     }
 }
 
-/// Every function's graph, and the number of edges whose target was outside the function (dropped; 0 expected).
+/// Every function's graph (in function order), and the number of edges whose target was outside the function
+/// (dropped; 0 expected). Block ids are in creation order, not op order: blocks are placed by their first op, each in
+/// the function whose ops hold it, and a block's fall-through goes to the next block in op order.
 pub fn graphs(m: &Module) -> (Vec<Cfg>, usize) {
     let n_ops = m.code.len() as u32;
+    let mut fs: Vec<(u32, usize)> = m.funcs.iter().enumerate().map(|(f, &lo)| (lo, f)).collect();
+    fs.sort_unstable();
+    let mut bs: Vec<(u32, u32)> = m.blocks.iter().enumerate().map(|(id, &s)| (s, id as u32)).collect();
+    bs.sort_unstable();
+    // Per block id: (function, local index); blocks before the first function belong to none.
+    const NO: u32 = u32::MAX;
+    let mut place = vec![(NO, NO); m.blocks.len()];
+    let mut members: Vec<Vec<u32>> = vec![vec![]; m.funcs.len()];
+    for &(s, id) in &bs {
+        let k = fs.partition_point(|&(lo, _)| lo <= s);
+        if k == 0 {
+            continue;
+        }
+        let f = fs[k - 1].1;
+        place[id as usize] = (f as u32, members[f].len() as u32);
+        members[f].push(id);
+    }
+    let mut hi_of = vec![n_ops; m.funcs.len()];
+    for w in fs.windows(2) {
+        hi_of[w[0].1] = w[1].0;
+    }
     let mut out = Vec::with_capacity(m.funcs.len());
     let mut outside = 0;
     for f in 0..m.funcs.len() {
-        let (lo, hi) = (m.funcs[f], m.funcs.get(f + 1).copied().unwrap_or(n_ops));
-        let b0 = m.blocks.partition_point(|&s| s < lo);
-        let b1 = m.blocks.partition_point(|&s| s < hi);
-        let n = b1 - b0;
+        let ids = &members[f];
+        let n = ids.len();
         let mut g = Cfg { n, succ: vec![vec![]; n] };
         for lb in 0..n {
-            let s = m.blocks[b0 + lb];
-            let e = if lb + 1 < n { m.blocks[b0 + lb + 1] } else { hi };
+            let s = m.blocks[ids[lb] as usize];
+            let e = if lb + 1 < n { m.blocks[ids[lb + 1] as usize] } else { hi_of[f] };
             let mut ended = false;
-            for i in s..e {
+            for i in s..e.min(n_ops) {
                 let i = i as usize;
                 if let Some(t) = exit(m.code[i], m.d[i], m.a[i], m.b[i]) {
-                    let t = t as usize;
-                    if t >= b0 && t < b1 {
-                        g.succ[lb].push((t - b0) as u32);
-                    } else {
-                        outside += 1;
+                    match place.get(t as usize) {
+                        Some(&(tf, tl)) if tf == f as u32 => g.succ[lb].push(tl),
+                        _ => outside += 1,
                     }
                 }
                 if is_term(m.code[i]) {

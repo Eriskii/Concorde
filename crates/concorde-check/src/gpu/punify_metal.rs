@@ -14,8 +14,7 @@
 //!
 //! `ECHK_PUNIFY_GPU=k` (with `ECHK_PAR_DRAIN=1`): the k-th drain of every chunk (`all`: every drain, in batches of
 //! 256 per worker) also runs on the GPU, all of a worker's in one batch at its end, and every drain is compared with
-//! the sequential drain variable by variable (`Infer::drain`, resolved types). `ECHK_PUNIFY_REPS=n` runs each batch
-//! n times (warm) and reports the median time; `ECHK_PUNIFY_STATS=1` prints each batch's sizes and lanes.
+//! the sequential drain variable by variable (`Infer::drain`, resolved types).
 
 use super::metal::grow;
 use super::resident_metal::{LANE_STEP_NS, THROUGHPUT_DERATE};

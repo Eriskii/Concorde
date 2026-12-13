@@ -171,7 +171,7 @@ pub fn prepare_world_tables<T: Send + Sync + Clone>(
     tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), None, true).0
 }
 
-/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_beside`
+/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_early`
 /// runs it: the tables leave the traits of block `use`s to `Tables::add_body_records` all the same, so the caller can
 /// add them beside the body preparation. For a caller whose body records are made (or mostly made) by the time the
 /// tables are built: their wait and their fetch then take none of the tables' time.

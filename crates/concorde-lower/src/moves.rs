@@ -615,7 +615,7 @@ impl Fx<'_, '_, '_> {
         t: u32,
         vi: usize,
         fs: &[u32],
-        prefix: &mut Vec<u32>,
+        prefix: &[u32],
         parts: &[(Vec<u32>, Slot)],
     ) -> R<()> {
         let pack = match self.cx.kind_of(t) {
@@ -626,7 +626,7 @@ impl Fx<'_, '_, '_> {
         for (fi, &ft) in fs.iter().enumerate() {
             let fp = self.field_pl(pl, t, vi, fi)?;
             let fp = if self.cx.needs_drop(ft) { self.aligned_field(fp, ft, pack)? } else { fp };
-            let mut path = prefix.clone();
+            let mut path = prefix.to_vec();
             path.push(fi as u32);
             seq.push((fp, ft, path));
         }

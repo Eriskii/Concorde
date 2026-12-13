@@ -65,6 +65,10 @@ without them (elsewhere such an expression delimits itself); `ty` fragments befo
 of the type). A `literal` fragment matches an interpolated fragment (an invisible group) only when its first token can
 begin a literal (`-`, a literal, `true` / `false`: rustc's `can_begin_literal_maybe_minus` of the metavariable), so
 anyhow's `__anyhow!` takes its `$err:expr` arm for `bail!(MyError { .. })` (`frag::may_begin`, twin in `frag.metal`).
+An `expr` fragment ends before an invisible group that follows a complete operand (rustc's parser takes no invisible
+delimiter for a call's parentheses: `frag::expr::starts_operand`, twin in `frag_ty.metal`): rand's
+`impl_fill_arrays!(!div $n / 2, ..)` passes `!div <$n> / 2`, which only the arm starting with `!div` matches; taken for
+a call, the `($n:expr, ..)` arms matched `!div($n) / 2` and the impl lengths nothing could evaluate.
 
 ## Builtins and derives
 

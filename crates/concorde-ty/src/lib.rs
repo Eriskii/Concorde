@@ -21,6 +21,7 @@ mod preds;
 pub mod print;
 mod reserve;
 mod rounds;
+pub mod shorthand;
 pub mod solve_cpu;
 mod submit;
 pub mod tables;
@@ -39,7 +40,8 @@ pub use tables::{Limits, Lowered};
 /// Width of one list row of the predicates (elements), and the identity lists' average room per owner (a list is placed
 /// by a scan and may be longer); mirrors `LK` in `shaders/common.metal`.
 pub const LK: usize = 32;
-/// A W node's row of list elements holds its kid count plus this many; mirrors `ROW_SLACK` in `shaders/lower.metal`.
+/// A W node's row of list elements holds its kid count plus this many (a shorthand path's more: `shorthand::row_pad`);
+/// mirrors `ROW_SLACK` in `shaders/common.metal`.
 pub const ROW_SLACK: usize = 8;
 
 /// A shader library: sources after the generated header, and its kernels.

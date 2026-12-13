@@ -197,12 +197,16 @@ fn raw_borrow(r: &Rec, i: usize) -> bool {
 }
 
 /// Whether token `i`, right after a complete operand, starts another one (and so ends the expression before it): a
-/// literal, a lifetime, or a name or keyword other than `as`, `else` and `in`, which continue it. (A `{` ends it too
-/// after a group or a literal: `skip_expr`.)
+/// literal, a lifetime, a name or keyword other than `as`, `else` and `in`, which continue it, or an interpolated
+/// fragment (an invisible group: rustc's parser takes no invisible delimiter for a call's parentheses, so in
+/// `!div $n / 2` with `$n` an `expr` the expression is `!div`, and rand's `impl_fill_arrays!` arms that start with `!div`
+/// match; taken for a call, `$n:expr` matched `!div($n) / 2`). (A `{` ends it too after a group or a literal:
+/// `skip_expr`.)
 fn starts_operand(r: &Rec, i: usize) -> bool {
     match r.k(i) {
         kind::LIFETIME => true,
         kind::IDENT => r.raw(i) || !matches!(r.v.aux[i], KW_AS | KW_ELSE | KW_IN),
+        kind::OPEN_PAREN => r.v.flags[i] & F_INVIS != 0,
         k => kind::is_lit(k),
     }
 }

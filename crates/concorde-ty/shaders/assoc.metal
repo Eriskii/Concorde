@@ -201,16 +201,30 @@ inline uint elem_flags(device const uint4* ents, device const uint* pool, uint e
     return ents[e].w;
 }
 
-// A supertrait bound's argument seen from the sub-trait: parameter `k` becomes the sub-trait's argument `k`.
-inline uint map_hop_arg(device const uint4* ents, device const uint* pool, uint e, thread const uint* cur, uint ncur) {
+// The parameter index a hop's argument `e` names (`Self` is 0; a supertrait bound's arguments speak of the sub-trait's
+// parameters), NONE for any other type or const (CPU twin `shorthand::hop_param`).
+inline uint hop_param(device const uint4* ents, device const uint* pool, uint e) {
     if ((e & CONST_TAG) != 0u) {
         uint c = e & ~CONST_TAG;
-        if (pool[c] == CK_PARAM) { uint k = pool[c + 1u]; return k < ncur ? cur[k] : TY_ERROR; }
-        return e;
+        return pool[c] == CK_PARAM ? pool[c + 1u] : NONE;
     }
     uint4 t = ents[e];
-    if (t.x == TK_PARAM) return t.y < ncur ? cur[t.y] : TY_ERROR;
-    if ((t.w & TF_HAS_PARAM) != 0u) return TY_ERR0 + ERR_ASSOC_SHORTHAND;
-    return e;
+    return t.x == TK_PARAM ? t.y : NONE;
+}
+
+// What a hop's argument `e` that names no parameter is: itself, or the shorthand error when a parameter is inside.
+inline uint hop_other(device const uint4* ents, uint e) {
+    return ((e & CONST_TAG) == 0u && (ents[e].w & TF_HAS_PARAM) != 0u) ? TY_ERR0 + ERR_ASSOC_SHORTHAND : e;
+}
+
+// The row a shorthand path's W node needs past `ROW_SLACK` over its `nk` kids (kid entries nobody reads make it): the
+// trait ref of the item's trait and the item's own arguments (`Self::Name` in a trait of 9 parameters has no kid for
+// the trait's identity list). CPU twin `shorthand::row_pad`.
+inline uint shorthand_pad(device const uint4* d0, device const uint4* ginfo, uint4 info, uint nk) {
+    if ((info.x >> 28) == 0u || info.z != 0u || info.y == NONE) return 0u;
+    uint tr = d0[info.y].w;
+    if (tr == NONE) return 0u;
+    uint need = ginfo[d0[tr].x].x + ((info.x >> 16) & 0xFFFu);
+    return need > nk + ROW_SLACK ? need - nk - ROW_SLACK : 0u;
 }
 

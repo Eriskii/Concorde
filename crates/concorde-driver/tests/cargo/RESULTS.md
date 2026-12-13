@@ -97,8 +97,10 @@ build failures, as listed below.
 
 Each is a compiler bug the crate exposes (the Cargo side works for all of them):
 
-- c29_rand: lowering `Rng::fill` finds no `Fill` impl for `[u8; 8]` ("cannot resolve rand::rng::Fill::try_fill
-  <[u8; 8], StdRng> (No, None)"); rand's `impl_fill!` arrays; not reduced (the `$t:ty` parse error before it is fixed).
+- Since (agent "tail2", 2026-12-13): c29_rand behaves like rustc's build (TYPES.md rules 721-722: rand's
+  `impl_fill_arrays!` lengths, getrandom's pointer constant pattern; one run: rustc 2411 ms, concorde 1250 ms clean);
+  its row above is from before. b05_anyhow and c50_anyhow_thiserror also pass with rule 720 (a call's arguments
+  coerce to the inputs its expected type gives) on its own, without mc1's fixes.
 - c40_futures: `futures::select!` (futures-macro): `__PrivResult<_, _>` left open in `main`'s async block (the poll
   closures are `&mut dyn FnMut(&mut Context<'_>) -> Option<Poll<_>>`); the same shape without futures passes
   (scratch reductions), so not reduced yet. pin-project-lite and the empty-`vis` forwarding before it are fixed.

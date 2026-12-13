@@ -272,7 +272,19 @@ __attribute__((noinline)) uint skip_expr(thread const Rec& r, uint start) {
         if (is_term(r, i) || (!prefix && heads == 0 && ((starts_operand(r, i) && !label) || next_brace))) break;
         uint k = r.kind[i];
         closed = false;
-        if (is_open_k(k)) {
+        if (prefix && rp(r, i, '#') && rk(r, i + 1) == K_OPEN_BRACKET) {
+            // An outer attribute before an operand: the operand is still to come.
+            uint g = after_group(r, i + 1);
+            if (g == NONE) return NONE;
+            i = g;
+        } else if (prefix && i > start && rp(r, i - 1, '&') && rk(r, i) == K_IDENT && (r.flags[i] & F_RAW) == 0 &&
+                   r.aux[i] == SYM_RAW && (rkw(r, i + 1, SYM_CONST) || rkw(r, i + 1, SYM_MUT))) {
+            // `&raw const x`, `&raw mut x`.
+            i += 2;
+        } else if (prefix && rkw(r, i, SYM_DO) && rk(r, i + 1) == K_IDENT) {
+            // `do yeet x`.
+            i += 2;
+        } else if (is_open_k(k)) {
             uint g = after_group(r, i);
             if (g == NONE) return NONE;
             if (k == K_OPEN_BRACE && heads > 0) heads -= 1;

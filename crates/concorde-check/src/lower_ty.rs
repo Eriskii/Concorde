@@ -142,6 +142,7 @@ impl Chk<'_> {
                 self.mk(tk::ARRAY, t, c)
             }
             k::TY_PATH => self.lower_path_ty(bi, n),
+            k::TY_MACRO => self.field_of_ty(bi, n),
             k::TY_DYN => self.lower_dyn(bi, n),
             k::TY_FN => {
                 // A `#[rustc_splat]` parameter (an attribute before its type) marks the header (`fnh::SPLAT_SHIFT`).
@@ -175,6 +176,52 @@ impl Chk<'_> {
             }
             _ => {
                 self.unsupported(bi, "type kind");
+                ty::ERROR
+            }
+        }
+    }
+
+    /// `field_of!(T, f)` / `field_of!(Enum, V.f)` (the only `TY_MACRO` the flattener keeps; its field path in
+    /// `payload` and `litval`): `FieldRepresentingType<T, VARIANT, FIELD>`, the variant and field found by name or
+    /// tuple index (docs/TYPES.md rule 520).
+    fn field_of_ty(&mut self, bi: usize, n: u32) -> u32 {
+        use concorde_ty::solve_cpu::consts::lk;
+        let b = self.bodies[bi];
+        let Some(c) = b.children(n).next() else { return ty::ERROR };
+        let base = self.lower_ty(bi, c);
+        let (f, v) = (b.payload[n as usize], b.litval[n as usize]);
+        // A member's index: its tuple index, or the position of the def named so in `defs`.
+        let index = |ck: &Self, defs: Option<&Vec<u32>>, m: u32| -> Option<u32> {
+            if m == crate::ast::NONE {
+                return None;
+            }
+            if m & crate::ast::FIELD_INDEX != 0 {
+                return Some(m & !crate::ast::FIELD_INDEX);
+            }
+            defs?.iter().position(|&d| ck.f.names.get(d as usize) == Some(&m)).map(|p| p as u32)
+        };
+        let st = self.shallow(base);
+        let e = self.ent(st);
+        let found = match e[0] {
+            tk::TUPLE if v == u64::MAX => index(self, None, f).map(|fi| (0, fi)),
+            tk::ADT => match self.f.variants.get(&e[1]).cloned() {
+                Some(vs) if v != u64::MAX => index(self, Some(&vs), v as u32)
+                    .and_then(|vi| Some((vi, index(self, self.f.fields.get(vs.get(vi as usize)?), f)?))),
+                None if v == u64::MAX => index(self, self.f.fields.get(&e[1]), f).map(|fi| (0, fi)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let frt = self.w.lang_def[lk::FRT as usize - 1];
+        match found {
+            Some((vi, fi)) if frt != concorde_ty::consts::NONE => {
+                let u32_ty = ty::UINT0 + 2;
+                let vc = CONST_TAG | self.s.tcx.intern_list(&[ck::VALUE, u32_ty, vi, 0]);
+                let fc = CONST_TAG | self.s.tcx.intern_list(&[ck::VALUE, u32_ty, fi, 0]);
+                self.adt(frt, &[base, vc, fc])
+            }
+            _ => {
+                self.unsupported(bi, "field_of! of this container or field");
                 ty::ERROR
             }
         }

@@ -1507,6 +1507,21 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    (`generator_capture_no_lend`); a `move` closure's block takes the captures by value, so a closure owning a
    non-`Copy` capture is `FnOnce`, as rustc's has only `FnOnce` when its coroutine would borrow from it.
 
+### Field representing types (agent "expand3", 2026-12-13)
+
+520. **`field_of!(T, f)` is `FieldRepresentingType<T, VARIANT, FIELD>`** (field_projections; `concorde-expand`
+   `builtins/types.rs` `field_of`, `concorde-check` `lower_ty.rs` `field_of_ty`): core's `macro field_of` is a
+   builtin whose output is the container type `T`, under a `TY_MACRO` node that the splice and the flattener keep
+   (its field path, `f`, `V.f` or a tuple index, read from the call's tokens into the flat node's `payload` and
+   `litval`); the checker finds the variant (enums) and the field by name or index among the container's and makes
+   the lang item `field_representing_type` with `u32` const arguments. Only in bodies (no header lowers it).
+521. **The builtin `Field` impl** (`concorde-ty` `solve_cpu/builtin.rs` `frt_field`): `FieldRepresentingType<T, V,
+   F>: Field` when `T` is a struct, union or tuple with field `F` (not an enum: rustc gives an enum variant's field
+   none), `Base` is `T`, `Type` the field's type with `T`'s arguments; `OFFSET` resolves to the trait's default
+   (`resolve.rs`), `intrinsics::field_offset::<Self>()`, which lowering evaluates from `T`'s layout
+   (`concorde-lower` `intrinsics.rs`). Not done: the packed and unsized-field exclusions (`not-field-if-packed.rs`,
+   `not-field-if-unsized.rs`: compile-fail tests), the type's `Debug` (core's reads `type_info`).
+
 ### Checker-side rules of the const-evaluation groups (agent "lower3", 2026-12-12)
 
 160. **A closure bound by a `let` without a type takes its kind from its body** (`capture.rs`,

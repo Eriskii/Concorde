@@ -24,12 +24,20 @@ pub struct CrateMap {
     pub to_load: Vec<u32>,
 }
 
+/// Whether the user crate `c`'s root file has no tokens: the loader made it no `FILE` node (a file's node covers its
+/// tokens), and `expander` gives it one, so the crate exists (rustc's `--test` harness runs its zero tests:
+/// tests/ui `test-attrs/issue-16597-empty.rs`).
+fn empty_user_root(ld: &Loaded, c: &concorde_load::output::CrateRow) -> bool {
+    let f = c.root_file as usize;
+    c.user && c.root_file != NONE && ld.file_node[f] == NONE && ld.file_tok.get(f) == ld.file_tok.get(f + 1)
+}
+
 impl CrateMap {
     pub fn new(ld: &Loaded) -> CrateMap {
         let mut to_ex = vec![NONE; ld.crates.len()];
         let mut to_load = vec![];
         for (i, c) in ld.crates.iter().enumerate() {
-            if c.root_file != NONE && ld.file_node[c.root_file as usize] != NONE {
+            if c.root_file != NONE && ld.file_node[c.root_file as usize] != NONE || empty_user_root(ld, c) {
                 to_ex[i] = to_load.len() as u32;
                 to_load.push(i as u32);
             }
@@ -107,16 +115,32 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let mut src = Source::new(Vec::new());
     src.base = src_base.finish();
     let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());
-    let arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
+    let mut arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
     let crates = map
         .to_load
         .iter()
         .map(|&c| {
             let row = &ld.crates[c as usize];
+            let mut root = ld.file_node[row.root_file as usize];
+            if root == NONE {
+                // An empty root file (`empty_user_root`): a `FILE` node over no tokens, at the file's place.
+                let at = ld.file_tok[row.root_file as usize];
+                root = arena.head.len() as u32;
+                for (col, v) in [
+                    (&mut arena.head, k::FILE as u32),
+                    (&mut arena.parent, NONE),
+                    (&mut arena.size, 1),
+                    (&mut arena.tok_lo, at),
+                    (&mut arena.tok_hi, at),
+                    (&mut arena.payload, 0),
+                ] {
+                    col.push(v);
+                }
+            }
             CrateInfo {
                 name: row.name.clone(),
                 edition: row.edition,
-                root: ld.file_node[row.root_file as usize],
+                root,
                 cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
                 env: row.env.clone(),
                 deps: row
@@ -133,6 +157,16 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
         ld.files.iter().enumerate().map(|(f, r)| FileMeta { path: r.path.clone(), start: ld.file_start[f] }).collect();
     ex.mod_resolver = Some(ModResolver::new(mod_resolver(ld)));
     ex
+}
+
+/// Gives the empty root files the `FILE` nodes `expander` made for them (`empty_user_root`), as the loader's own.
+pub fn link_empty_roots(ld: &mut Loaded, map: &CrateMap, ex: &Expander) {
+    for (e, &c) in map.to_load.iter().enumerate() {
+        let f = ld.crates[c as usize].root_file as usize;
+        if ld.file_node[f] == NONE {
+            ld.file_node[f] = ex.crates[e].root;
+        }
+    }
 }
 
 /// `mod name;` node -> root `FILE` node of the loaded file, by the module the declaration sits in.

@@ -60,7 +60,7 @@ pub struct World {
     pub tseg: Vec<[u32; 3]>,
     pub spec_parent: Vec<u32>,
     pub assoc: FxMap<(u32, u32), u32>,
-    /// Fields of structs and unions in def order.
+    /// Fields of structs, unions and enum variants in def order; for an enum, its variants.
     pub fields: FxMap<u32, Vec<u32>>,
     pub lang_def: LangDefs,
     /// Associated fns of each trait, in def order.

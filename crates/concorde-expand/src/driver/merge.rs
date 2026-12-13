@@ -174,9 +174,7 @@ impl Expander {
                     Ev::Invis => self.arena.head[i as usize] |= crate::arena::F_PAREN_INVISIBLE << 16,
                 }
             }
-            if self.pm.is_some() {
-                self.pm_scan(&chunks);
-            }
+            self.attr_scan(&chunks);
             ranges = std::mem::take(&mut self.linked)
                 .into_iter()
                 .map(|f| (f as usize, self.arena.end(f as usize)))

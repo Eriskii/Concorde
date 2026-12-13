@@ -13,8 +13,14 @@ children are the argument expressions and whose `payload` indexes `Expander::for
    ast lowering does (`inline_literals`): a `{}` with no options whose argument is a string literal, or an integer
    literal that fits its type (`i32` unsuffixed), through parentheses and `&`, becomes literal text, an argument no
    other placeholder (or width or precision) uses is dropped, and adjacent literal pieces are joined. So
-   `format_args!("x {}", 5).as_str()` is `Some("x 5")`, and `panic!("x {}", 5)` has a `&str` payload. (rustc also
-   flattens a `format_args!` used as a `{}` argument of another; that is not done.)
+   `format_args!("x {}", 5).as_str()` is `Some("x 5")`, and `panic!("x {}", 5)` has a `&str` payload. Before that,
+   nested calls are flattened as rustc's `flatten_format_args` does: a `{}` or `{:?}` placeholder (its options do not
+   matter: `Arguments` ignores them) whose argument, through parentheses and `&`, is a call that resolves to
+   `format_args!`, `format_args_nl!` or `const_format_args!` and that no other placeholder names takes the inner
+   call's pieces in its place, and the inner arguments (captures with the inner literal's context) take its place
+   among the arguments, the later ones renumbered. So `todo!("x")` (`panic!("not yet implemented: {}",
+   format_args!("x"))`) panics with the `&str` `"not yet implemented: x"`, and `unreachable!("{}", n)` formats `n`
+   directly.
 2. `expand_bodies` parses the tokens as an expression (`ENTRY_EXPR`), finds the `E_ARRAY` node of the result (its
    root) and rewrites its head to `E_FORMAT_ARGS`, payload = record index. The children are untouched, so type
    checking sees ordinary parsed expressions. The kind is reserved in `concorde-syntax` (`ast::E_FORMAT_ARGS`).

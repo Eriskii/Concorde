@@ -21,6 +21,7 @@ mod services;
 
 use std::collections::HashMap;
 
+pub(crate) use input::Piece;
 pub use input::literal_parts;
 pub use output::lit_text;
 pub use services::span_text;
@@ -173,8 +174,6 @@ pub struct ProcMacros {
     /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
     pub attr_names: std::collections::HashSet<u32>,
     pub derive_names: std::collections::HashSet<u32>,
-    /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
-    pub(crate) attr_pending: Vec<u32>,
     /// Statements and expressions in bodies an attribute macro stands on, found by the scan, not expanded yet: the
     /// body rounds expand them (`calls.rs`), before anything inside them.
     pub(crate) body_targets: std::collections::HashSet<u32>,
@@ -234,7 +233,6 @@ impl crate::driver::Expander {
             crates,
             attr_names,
             derive_names,
-            attr_pending: vec![],
             body_targets: Default::default(),
             invocations: 0,
             hold: false,

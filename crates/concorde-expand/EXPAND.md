@@ -38,7 +38,13 @@ thread (ambiguity is a failed arm). Whether a fragment may begin at a token foll
 `nonterminal_may_begin_with` (`vis`: `,`, an identifier or a type, so `$(#[$m:meta])* $v:vis` is not ambiguous at
 `#`). Fragment recognizers (`frag/`, `shaders/frag*.metal`) find extents using the follow-set rules (an `expr` ends
 at a depth-0 `,` `;` `=>`) with turbofish, `as`, closure and qualified-path handling, glued operators taken whole
-(`a << b`); they never recurse (types are one loop). `extern "C" { .. }` is an `item`. Transcriber ops: `T_COPY` (runs of definition tokens per context
+(`a << b`); they never recurse (types are one loop). `extern "C" { .. }` is an `item`; `;` is a `stmt` (the empty
+statement); an `expr` takes outer attributes before an operand (`#[a] 1 + #[b] 2`), `&raw const x` and `do yeet x`;
+`guard` (`macro_guard_matcher`) is `if` and a condition up to a depth-0 `=>`, `,` or `;`. An empty `vis` substituted
+before a closing delimiter or `;` (`inner!($vis)`, where no parsed code has a visibility) is an empty invisible
+group (`VF_EMPTY_GROUP` on its `T_VAR`), which `skip_vis` takes as a visibility: rustc passes every fragment as an
+invisible group, so `inner!`'s `$v:vis` matches it (elsewhere an empty `vis` stays nothing, as the parser knows no
+invisible delimiters). Transcriber ops: `T_COPY` (runs of definition tokens per context
 class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
 match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The
@@ -60,7 +66,10 @@ comma allowed; every cfg predicate looks through the invisible parentheses of an
 `format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
 starting there ends, `emit::split_exprs`), `view_type!(T.{ fields })` (its output is the base type `T`: a view only
 restricts borrows), `pattern_type!(T is P)` (its output is
-the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
+the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs), `field_of!(T, f)`
+(core's `macro field_of`, whose body is builtin syntax, is this builtin by its name and crate: its output is the
+container type `T`; the `TY_MACRO` stays over it in bodies, the field path in the call's tokens, `field_of_path`, and
+the checker makes the field representing type, `docs/TYPES.md` rules 520-521). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
@@ -200,6 +209,36 @@ interpolated `expr` is wrapped in invisible parentheses; the nodes they make car
 field of type `pattern_type!(..)`), which the scan queues with the calls of bodies but no body round takes: the front
 calls it after the item rounds.
 
+## Attribute macros and custom derives (`driver/attrs.rs`)
+
+One path for the attribute and derive rules of `macro_rules!` (`#![feature(macro_attr, macro_derive)]`: `attr(ARGS)
+BODY => ..`, `derive() BODY => ..`) and for proc macros. A definition compiles to the macro of its `!` rules (possibly
+none) followed by one macro of its attribute rules and one of its derive rules if it has any (`compile_macro`, flagged
+`MF_ATTR` / `MF_DERIVE`, sharing the definition's context classes; `MacroInfo::attr` / `derive` name them, and their
+own `MacroInfo` entries are found by no name lookup), so a `!` call only ever tries `!` rules. Their matcher is the
+two groups `( ARGS ) { BODY }`, whatever delimiters the rule wrote, and an invocation is matched against the
+normalized input `( args ) { item }` (`attr_input`: the attribute's arguments, none for a derive, and the item's tokens
+without that attribute; a derive's item configured as for a proc macro, without its `#[derive]`s, `pm_configured`).
+The input is appended to the token buffer and dropped once the output has moved down over it (`Toks::move_down`;
+nothing is deferred), so the round's outputs stay contiguous.
+
+The scan queues items with an attribute whose path ends in an attribute macro's name (`attr_scan`; `attr_rule_names`
+and the proc macros' names; nothing when there are none, as for std; every scanned node again when a new name
+appears, since an exported macro may be named by path before its definition). A round expands them first
+(`expand_attrs`; the first attribute that resolves through `resolve_path` to a macro with attribute rules or to an
+attribute proc macro, `attr_macro_of`): the item's insides are marked dead, its derives are skipped, and the output
+replaces it. A derive list naming custom derives (`custom_derives_of`) gives one expansion of the item: the builtin
+derives' output, then each custom derive's in list order (`custom_derives`).
+
+**Statement position** (`stmt_position`: an item in a block, or among the statements a body macro's or an attribute's
+output made): the output is a statement list (`Out::stmts`), parsed with `ENTRY_STMTS` (a round parses each run of
+outputs of one kind with one call: items with `parse_items`, statements with `parse_fragments`), its roots hanging off
+the item (`Exp::root` is the first). `concorde-front`'s splice (`splice/body.rs`) and `concorde-check`'s flattener put
+an attribute's statements in the item's place and a derive's after the item. So `#[attr] struct S;` in `fn main` may
+expand to `println!(..);`, for proc-macro attributes too. Not done: the order of a `#[derive]` written before an
+attribute macro (rustc expands the derive first, with the attribute still on the item); attribute macros on
+statements and expressions (agent "pm2").
+
 ## Test harness (`--test`)
 
 `concorde build --test` builds a program as `rustc --test` does (rustc's `rustc_builtin_macros::test` and
@@ -235,9 +274,9 @@ calls `Expander::expand_test_harness` (`driver/harness.rs`) after the item round
 
 `tests/m11` (`run_m1.py --set m11`, in `gates.sh`) builds test programs with both compilers and runs them with
 `--test-threads=1` and their `//@ run-flags`, comparing stdout (the `finished in` time and the thread ids of captured
-panics masked) and the exit status; the tests/ui sweep runs its 36 `--test` cases the same way. Not done: a crate whose
-root file has no tokens (the loader makes no `FILE` node, so there is no crate to hang the harness on:
-`issue-16597-empty.rs`); a `should_panic` test that does not panic crashes the program (libtest's
+panics masked) and the exit status; the tests/ui sweep runs its 36 `--test` cases the same way. A user crate whose root
+file has no tokens gets a `FILE` node over none from the front (`concorde-front` `adapt::empty_user_root`; the loader
+makes none), so its harness runs zero tests (`issue-16597-empty.rs`). Not done: a `should_panic` test that does not panic crashes the program (libtest's
 `if .. { &format!(..) } else { "" }` is mistyped by the checker: the first arm's call is typed `str` when the second
 arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> String` shows it); libtest prints the
 `TypeId` of a non-string panic payload, which is the compiler's own value.
@@ -245,18 +284,20 @@ arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> S
 ## Proc macros (`procmacro/`)
 
 `docs/ARCHITECTURE.md`, "Proc macros", has the model. The expander's part: `Expander::pm_setup` (before `start`) takes
-the host (`PmHost`) and the macros of each stub crate; the scan queues items carrying an attribute that names an
-attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path). Proc macros go
-last: a round expands them only when nothing else expanded in it (so their order, and the build's output, does not
+the host (`PmHost`) and the macros of each stub crate; attributes and derives go through the path shared with
+`macro_rules!` attribute and derive rules (above: `attr_scan` queues the items, `expand_attrs` calls `pm_attr` for
+an attribute proc macro, `custom_derives` calls `pm_derive`). Proc macros go last: a round expands them only when nothing else expanded in it (so their order, and the build's output, does not
 depend on when the host comes up), and with `pm_hold(true)` not at all (the front's rounds then stop where only proc
 macros are left, `concorde-front` `run_with`); nothing inside an item an attribute macro will consume (calls, derives)
 expands before it (`pm_held_items`, `pm_in_held`), as in rustc, where the outer attribute goes first. The proc-macro
-turn expands the attributes first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro
-id, which the splice reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then
-derives: items with a proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names
-out) followed by each proc-macro derive's output, one `Out` per item. `pm_dependent_crates` marks the crates that can
+turn expands the attributes first (`expand_attrs(.., true)`: the item's insides are marked dead, its expansion has the
+stub's macro id, which the splice reads as "replaced"; on an item in statement position the output is statements),
+then function-like calls resolved to a stub's macro (`pm_calls`), then derives: items with a proc-macro derive get
+`derives_on_cpu`'s builtin part (`generate` leaves the custom names out) followed by each custom derive's output, one
+`Out` per item (`custom_derives`; an item whose custom derives are all `macro_rules!` ones does not wait for the
+turn). `pm_dependent_crates` marks the crates that can
 see a proc macro's output (the stub crates and what depends on them): the front parses the other crates' bodies before
-the proc macros' turn. Attribute macros on statements and expressions in bodies: the scan finds the attribute's target
+the proc macros' turn. Attribute macros on statements and expressions in bodies: the scan (`attr_scan`) finds the attribute's target
 (`pm_attr_target`: the `let` or macro statement it leads, an expression statement, or that statement's leftmost operand
 when it is a binary operator, an assignment or a cast, as rustc's parser attaches it; else the expression after it, the
 parser making an expression's attributes its siblings) and queues it with the body's macro calls (`body_targets`); the

@@ -263,6 +263,7 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    adapt::link_empty_roots(&mut ld, &map, &ex);
     if beside {
         // Not the shared pool, which the host's build uses (one job at a time).
         let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
@@ -429,10 +430,10 @@ pub fn run_with<R: Send>(
     if let Some(abort) = opts.harness {
         let _span = trace::span("front: test harness");
         // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
-        // an empty root file has no nodes, so no crate: rustc's harness would still run its zero tests).
+        // an empty root file has a `FILE` node of its own, `adapt::empty_user_root`).
         let user =
             ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
-        let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
+        let krate = user.ok_or("--test: no crate under test")? as u16;
         ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
         harness_crate = Some(krate);
     }

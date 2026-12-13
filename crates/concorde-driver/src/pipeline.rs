@@ -311,7 +311,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
         for d in &front.diags {
             let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
-            eprintln!("expand: crate {cr}: {}", d.msg);
+            // The node's tokens (the first 24).
+            let ex = &front.ex;
+            let text = (d.node != u32::MAX)
+                .then(|| (ex.arena.tok_lo[d.node as usize] as usize, ex.arena.tok_hi[d.node as usize] as usize))
+                .filter(|&(lo, hi)| lo < hi && hi <= ex.toks.len())
+                .map(|(lo, hi)| {
+                    let toks: Vec<String> = (lo..hi.min(lo + 24))
+                        .map(|i| String::from_utf8_lossy(ex.src.text(ex.toks.lo[i], ex.toks.hi[i])).into_owned())
+                        .collect();
+                    format!(" at `{}`", toks.join(" "))
+                })
+                .unwrap_or_default();
+            eprintln!("expand: crate {cr}: {}{text}", d.msg);
         }
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));

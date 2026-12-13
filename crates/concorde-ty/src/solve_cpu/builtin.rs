@@ -66,6 +66,36 @@ impl Solver<'_> {
         (t != 0).then(|| self.tcx.subst(t, args))
     }
 
+    /// A field representing type `FieldRepresentingType<T, VARIANT, FIELD>` whose field exists: `(T, the field's
+    /// type)` (rustc's builtin `Field` impl; `T` a struct, union, enum or tuple).
+    fn frt_field(&mut self, me: u32) -> Option<(u32, u32)> {
+        let e = self.tcx.ent(me);
+        let frt = self.w.lang_def[lk::FRT as usize - 1];
+        if e[0] != tk::ADT || frt == crate::consts::NONE || e[1] != frt {
+            return None;
+        }
+        let a = self.tcx.list(e[2]).to_vec();
+        let [base, v, f] = a[..] else { return None };
+        let value = |s: &Self, c: u32| {
+            let l = s.tcx.list(c & !crate::consts::CONST_TAG);
+            (c & crate::consts::CONST_TAG != 0 && l.first() == Some(&crate::consts::ck::VALUE)).then(|| l[2] as usize)
+        };
+        let (v, f) = (value(self, v)?, value(self, f)?);
+        let be = self.tcx.ent(base);
+        match be[0] {
+            tk::TUPLE => self.tcx.list(be[1]).get(f).map(|&t| (base, t)),
+            tk::ADT => {
+                let def = be[1];
+                let args = self.tcx.list(be[2]).to_vec();
+                let holder = if self.w.kind(def) == dk::ENUM { *self.w.fields.get(&def)?.get(v)? } else { def };
+                let fd = *self.w.fields.get(&holder)?.get(f)?;
+                let t = self.w.ty_of[fd as usize];
+                (t != 0).then(|| (base, self.tcx.subst(t, &args)))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `t` mentions something that may be unsized (a type argument of a struct that could be `?Sized`).
     fn maybe_unsized(&self, t: u32) -> bool {
         self.tcx.any_node(t, u32::MAX, &|tcx, x| {
@@ -176,6 +206,13 @@ impl Solver<'_> {
                 }
             }
             lk::TUPLE => (kind == tk::TUPLE).then(Vec::new),
+            // A struct's, union's or tuple's field (not an enum variant's: rustc gives those no impl).
+            lk::FIELD => self
+                .frt_field(me)
+                .filter(|&(base, _)| {
+                    !(self.tcx.kind(base) == tk::ADT && self.w.kind(self.tcx.ent(base)[1]) == dk::ENUM)
+                })
+                .map(|_| Vec::new()),
             lk::FN | lk::FN_MUT | lk::FN_ONCE | lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE => {
                 let sig = self.fn_sig(me)?;
                 if sig.header & fnh::UNSAFE != 0 || sig.header >> fnh::ABI_SHIFT != 0 {
@@ -333,6 +370,11 @@ impl Solver<'_> {
                     None => BiProj::Unsupported,
                 }
             }
+            l @ (lk::FIELD_BASE | lk::FIELD_TYPE) => match self.frt_field(me) {
+                Some((base, ft)) => BiProj::Term(if l == lk::FIELD_BASE { base } else { ft }),
+                None if matches!(e[0], tk::PARAM | tk::ALIAS_PROJ | tk::INFER) => BiProj::Rigid,
+                None => BiProj::Unsupported,
+            },
             lk::DISCRIMINANT_TYPE => match e[0] {
                 tk::PARAM | tk::ALIAS_PROJ | tk::INFER => BiProj::Rigid,
                 // `repr(int)`'s type, else `isize` (rustc's `ReprOptions::discr_type`).

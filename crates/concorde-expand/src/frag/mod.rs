@@ -94,8 +94,10 @@ pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
         FK_TY => ty::can_begin_type(r, i),
         FK_PAT | FK_PAT_PARAM => item::can_begin_pat(r, i),
         FK_EXPR | FK_EXPR_2021 => expr::can_begin_expr(r, i),
-        FK_STMT => expr::can_begin_expr(r, i) || item::can_begin_item(r, i),
+        // rustc's empty statement `;` too.
+        FK_STMT => expr::can_begin_expr(r, i) || item::can_begin_item(r, i) || r.p(i, b';'),
         FK_ITEM => item::can_begin_item(r, i),
+        FK_GUARD => r.kw(i, KW_IF),
         _ => false,
     }
 }
@@ -133,6 +135,7 @@ pub fn recognize(fk: u32, r: &Rec, i: usize) -> u32 {
         FK_EXPR | FK_EXPR_2021 => expr::skip_expr(r, i),
         FK_STMT => item::skip_stmt(r, i),
         FK_ITEM => item::skip_item(r, i),
+        FK_GUARD => item::skip_guard(r, i),
         _ => NONE,
     }
 }

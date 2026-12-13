@@ -80,7 +80,19 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
         }
         let k = r.v.kind[i];
         closed = false;
-        if kind::is_open(k) {
+        if prefix && r.p(i, b'#') && r.k(i + 1) == kind::OPEN_BRACKET {
+            // An outer attribute before an operand (`#[a] 1`, `x + #[a] 2`): the operand is still to come.
+            match r.after_group(i + 1) {
+                NONE => return NONE,
+                g => i = g as usize,
+            }
+        } else if prefix && i > start && r.p(i - 1, b'&') && raw_borrow(r, i) {
+            // `&raw const x`, `&raw mut x`.
+            i += 2;
+        } else if prefix && r.kw(i, KW_DO) && r.ident(i + 1) {
+            // `do yeet x`.
+            i += 2;
+        } else if kind::is_open(k) {
             let g = r.after_group(i);
             if g == NONE {
                 return NONE;
@@ -177,6 +189,11 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
         }
     }
     i as u32
+}
+
+/// `raw const` or `raw mut` at `i` (after a `&`).
+fn raw_borrow(r: &Rec, i: usize) -> bool {
+    r.ident(i) && !r.raw(i) && r.v.aux[i] == RAW && (r.kw(i + 1, KW_CONST) || r.kw(i + 1, KW_MUT))
 }
 
 /// Whether token `i`, right after a complete operand, starts another one (and so ends the expression before it): a

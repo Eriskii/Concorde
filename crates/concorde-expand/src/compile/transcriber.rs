@@ -84,7 +84,20 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> 
                 if let Some(x) = lookup(cx, i + 1) {
                     flush(&mut out, &mut run);
                     let prefix = i + 3 < hi && cx.is_punct(i + 2, b':') && cx.is_punct(i + 3, b':');
-                    out.push(ins(T_VAR, prefix as u32, x, 0, 0));
+                    // A `vis` before a closing delimiter or `;`, where no parsed code has one (`inner!($vis)`): an
+                    // empty one stays an empty invisible group, which another macro's `$v:vis` matches (rustc's
+                    // invisible group around every substituted fragment).
+                    let group = cx.bindings[x as usize].frag == FK_VIS
+                        && i + 2 < hi
+                        && (kind::is_close(t.kind[i + 2]) || cx.is_punct(i + 2, b';'));
+                    let mut fl = 0;
+                    if prefix {
+                        fl |= crate::plan::VF_PATH_PREFIX;
+                    }
+                    if group {
+                        fl |= crate::plan::VF_EMPTY_GROUP;
+                    }
+                    out.push(ins(T_VAR, fl, x, 0, 0));
                     vars.push(x);
                     i += 2;
                     continue;

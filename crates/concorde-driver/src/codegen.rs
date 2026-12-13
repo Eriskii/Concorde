@@ -15,12 +15,6 @@ pub fn on_gpu() -> bool {
     std::env::var("CONCORDE_CG").is_ok_and(|v| v == "gpu")
 }
 
-/// Whether the CPU back end leaves out of the executable the functions nothing in it refers to, as `ld -dead_strip`
-/// (every function is still generated and checked; `CONCORDE_STRIP=0` writes them all).
-pub fn strip() -> bool {
-    std::env::var_os("CONCORDE_STRIP").is_none_or(|v| v != "0")
-}
-
 /// Threads that look the imports up in libSystem.
 const IMPORT_THREADS: usize = 8;
 
@@ -228,32 +222,14 @@ pub fn compile(
         let r = concorde_codegen::compile::Backend::new(gpu, None).and_then(|(be, _)| be.compile(gpu, m, out, true));
         drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);
-        match r {
-            Ok(tm) => {
-                if std::env::var_os("CONCORDE_CG_TIME").is_some() {
-                    eprintln!(
-                        "[cg gpu] worst {:.1} image {:.2} file {:.2} buffers {:.2} encode {:.2} gpu wall {:.2} busy {:.2} touch {:.2} finish {:.2} total {:.2} ms",
-                        tm.worst_ms,
-                        tm.image_ms,
-                        tm.file_ms,
-                        tm.buffers_ms,
-                        tm.encode_ms,
-                        tm.gpu_wall_ms,
-                        tm.gpu_busy_ms,
-                        tm.touch_ms,
-                        tm.finish_ms,
-                        tm.total_ms
-                    );
-                }
-                return Ok(vec![]);
-            }
-            Err(e) if std::env::var_os("CONCORDE_CG_TIME").is_some() => eprintln!("[cg gpu] {e}; the CPU twin instead"),
-            Err(_) => {}
+        if r.is_ok() {
+            return Ok(vec![]);
         }
     }
     let mut rejected = vec![];
-    let be = CpuBackend::new().dead_strip(strip());
-    codegen_repeat(&be, m, out);
+    // The functions nothing in the executable refers to are left out of it, as `ld -dead_strip` (every function is
+    // still generated and checked).
+    let be = CpuBackend::new().dead_strip(true);
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
@@ -262,26 +238,6 @@ pub fn compile(
         let span = concorde_cpu::trace::span("codegen: back end run");
         let r = be.compile_collect(m, out);
         drop(span);
-        if std::env::var_os("CONCORDE_CG_TIME").is_some()
-            && let Ok(tm) = &r
-        {
-            eprintln!(
-                "[cg] strip {:.2} image {:.2} measure+scan {:.2} layout+copy {:.2} emit(+reloc+unwind) {:.2} sha {:.2} write {:.2} total {:.2} ms; file {} B text {} B, {} ops, {} of {} functions kept",
-                tm.strip_ms,
-                tm.image_ms,
-                tm.measure_scan_ms,
-                tm.layout_image_ms,
-                tm.emit_ms,
-                tm.sha_ms,
-                tm.write_ms,
-                tm.total_ms,
-                tm.file_bytes,
-                tm.text_bytes,
-                m.n_ops,
-                tm.kept_funcs,
-                tm.funcs
-            );
-        }
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         // Ops it could not emit in functions the executable leaves out do not need another run: their functions are
         // stubbed below like the others, which changes nothing in the executable already written.
@@ -313,9 +269,6 @@ pub fn compile(
             let op = m.ops()[n as usize];
             stub_in_place(m, f, end, &mut undo);
             let at = format!("op code {} type {} variant {}", op.code, op.ty, op.flags & 7);
-            if std::env::var_os("CONCORDE_REJECT_OPS").is_some() {
-                eprintln!("rejected {name}{}: {op:?}", if written { " (not in the executable)" } else { "" });
-            }
             rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
         }
         if written {
@@ -323,38 +276,4 @@ pub fn compile(
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
-}
-
-/// Development aid (`CONCORDE_CODEGEN_REPEAT=N`): before the real back end run, runs it N times on the same module into
-/// a file beside the output and prints each run's wall time and a hash of the file, so that a change to the back end's
-/// machinery can be timed alone (and shown to write the same file), without the rest of the build's noise.
-fn codegen_repeat(be: &CpuBackend, m: &concorde_codegen::ir::ModuleBuf, out: &str) {
-    let Some(n) = std::env::var("CONCORDE_CODEGEN_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
-    let path = format!("{out}.repeat");
-    let (mut walls, mut hashes) = (vec![], vec![]);
-    for i in 0..n {
-        let t = std::time::Instant::now();
-        let r = be.compile_collect(m, &path);
-        let wall = t.elapsed().as_secs_f64() * 1e3;
-        let hash = std::fs::read(&path).map_or(0, |b| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            b.hash(&mut h);
-            h.finish()
-        });
-        eprintln!(
-            "[codegen repeat] run {i}: {wall:.2} ms{}, file {hash:016x}",
-            if r.is_ok() { "" } else { " (failed)" }
-        );
-        walls.push(wall);
-        if !hashes.contains(&hash) {
-            hashes.push(hash);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let _ = std::fs::remove_file(&path);
-    walls.sort_by(f64::total_cmp);
-    if let (Some(min), Some(med)) = (walls.first(), walls.get(walls.len() / 2)) {
-        eprintln!("[codegen repeat] min {min:.2} median {med:.2} ms, {} distinct files", hashes.len());
-    }
 }

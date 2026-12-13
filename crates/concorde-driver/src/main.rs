@@ -282,93 +282,6 @@ fn stamp(main_ns: u64) {
     }
 }
 
-/// Development aid (`CONCORDE_EXIT_PROBE=tag,tag,...`, with `CONCORDE_EXIT_STAMP`): right before the exit, unmaps every
-/// region of each listed VM tag (0 untagged, 241 large blocks, 242 small chunks, 240 `PageBuf`s), timing each, then
-/// prints the exit stamp and `_exit`s (no handler may touch that memory again). With the outside measure of the
-/// teardown this splits it by kind of memory (docs/SPEED.md, "Exit").
-fn exit_probe(main_ns: u64) {
-    use std::fmt::Write;
-    let Ok(v) = std::env::var("CONCORDE_EXIT_PROBE") else { return };
-    // Everything the loop below reads lives on the stack or in a mapping of a tag of its own (250): the heap's own
-    // memory is among what it unmaps.
-    let mut tags = [u32::MAX; 16];
-    for (i, t) in v.split(',').filter_map(|t| t.parse::<u32>().ok()).take(16).enumerate() {
-        tags[i] = t;
-    }
-    use concorde_cpu::mem::Region;
-    let list = concorde_cpu::mem::vm_region_list();
-    let n = list.len();
-    let bytes = (n * std::mem::size_of::<Region>()).next_multiple_of(1 << 14);
-    // SAFETY: a fresh mapping (VM tag 250) that holds a copy of the region list.
-    let regions = unsafe {
-        let (rw, anon) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON);
-        let p = libc::mmap(std::ptr::null_mut(), bytes, rw, anon, 250 << 24, 0);
-        assert_ne!(p, libc::MAP_FAILED);
-        let p = p.cast::<Region>();
-        std::ptr::copy_nonoverlapping(list.as_ptr(), p, n);
-        std::slice::from_raw_parts(p, n)
-    };
-    let threads = {
-        let mut list: libc::thread_act_array_t = std::ptr::null_mut();
-        let mut n: libc::mach_msg_type_number_t = 0;
-        // SAFETY: lists our own threads (the array and its ports leak: the process ends below).
-        #[allow(deprecated)]
-        unsafe {
-            libc::task_threads(libc::mach_task_self(), &mut list, &mut n)
-        };
-        n
-    };
-    let res_all: u64 = regions.iter().map(|r| r.resident).sum();
-    eprintln!("[exitfree] regions {n} threads {threads} resident {} MB", res_all >> 20);
-    if std::env::var_os("CONCORDE_EXIT_PROBE_LIST").is_some() {
-        let mut h: std::collections::BTreeMap<(u32, u8, bool), (usize, u64)> = Default::default();
-        for r in regions {
-            let e = h.entry((r.tag, r.share_mode, r.pager)).or_default();
-            e.0 += 1;
-            e.1 += r.resident;
-        }
-        for ((tag, sm, pager), (k, res)) in h {
-            eprintln!("[exitfree] list tag {tag} share {sm} pager {pager}: {k} regions, {} MB", res >> 20);
-        }
-    }
-    let total = pipeline::TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed);
-    // Printed through a buffer on the stack: stderr's lock reaches the heap.
-    let mut out = StackText([0; 4096], 0);
-    for &tag in tags.iter().filter(|&&t| t != u32::MAX) {
-        let t = std::time::Instant::now();
-        let (mut k, mut res) = (0, 0u64);
-        // Untagged regions: only those of at least 1 MiB (the loader's columns), not the images' data.
-        let min = if tag == 0 { 1 << 20 } else { 0 };
-        for r in regions {
-            if r.tag == tag && r.private_anon && r.resident > 0 && r.end - r.start >= min {
-                // SAFETY: nothing runs after this but the stamp and `_exit` (measurement only).
-                unsafe { libc::munmap(r.start as *mut libc::c_void, (r.end - r.start) as usize) };
-                k += 1;
-                res += r.resident;
-            }
-        }
-        let ms = t.elapsed().as_secs_f64() * 1e3;
-        let _ = writeln!(out, "[exitfree] tag{tag} {ms:.2} ms ({k} regions, {} MB resident)", res >> 20);
-    }
-    let _ = writeln!(out, "[stamp] main {main_ns} total {total} exit {}", concorde_cpu::trace::uptime_ns());
-    // SAFETY: writes the stack buffer to stderr.
-    unsafe { libc::write(2, out.0.as_ptr().cast(), out.1) };
-    // SAFETY: ends the process without running handlers.
-    unsafe { libc::_exit(0) };
-}
-
-/// Text written into a fixed buffer (`exit_probe`).
-struct StackText([u8; 4096], usize);
-
-impl std::fmt::Write for StackText {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let n = s.len().min(self.0.len() - self.1);
-        self.0[self.1..self.1 + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.1 += n;
-        Ok(())
-    }
-}
-
 fn main() {
     // `CONCORDE_DETACH=1` (an experiment): this process only runs the build in a child and ends when the child reports
     // its end, leaving the child's teardown behind (docs/SPEED.md, "Exit").
@@ -490,7 +403,6 @@ fn run(
                 error(&e);
                 std::process::exit(1);
             }
-            exit_probe(main_ns);
             stamp(main_ns);
             // The executable is written and closed, the scoreboard printed: a launcher waiting for this process
             // (`CONCORDE_DETACH`) is told so, then the allocator's memory is given back on several threads and the

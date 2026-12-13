@@ -1530,6 +1530,14 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     its parent removed the whole list (`let t = (#[cfg(false)] 1, 2);` lost its initializer, `&(#[cfg(false)] 1, 2)`
     had no operand). Now the element and the attributes before it are stripped: `(2,)`, `f(a, #[cfg(false)] b)` is
     `f(a)`.
+332. **Coercions between instances of one ADT** (`fire_basic.rs`, `fire_cast`, `coerce_unsized_holds`): a cast with
+    an ADT target is a coercion cast (rustc allows no other), so `ptr as SmartPtr<_>` unifies (a `CoerceUnsized` ADT:
+    a slice argument takes the array argument's element type); a coercion `PtrWrapper<T>` to `PtrWrapper<Trait>` that
+    a where-clause (or impl) proves `CoerceUnsized` records an unsizing, which the instance performs (it unified the
+    two parameters, and the instance copied a thin pointer into a fat one); an unsizing to `dyn` whose source pointee
+    is still unknown after phase 0 unifies it with the target's (rustc's `coerce_unsized` fails on an unresolved
+    `?T: Unsize<dyn ..>` unless `?T` must be sized: `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>` against
+    `PtrWrapper<dyn Fn(u32) -> u32>`).
 
 ## T5: const eval
 

@@ -583,8 +583,15 @@ impl Chk<'_> {
                 let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
+                // Still unknown after phase 0, the pointee is the target's (rustc's `coerce_unsized` fails on an
+                // unresolved `?T: Unsize<dyn ..>` unless `?T` must be sized, and then unifies: `PtrWrapper<?Trait>`, the
+                // result of `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>`, against `PtrWrapper<dyn Fn(u32) -> u32>`).
+                // A literal's `{integer}` is sized and stays an unsizing (`Box<{integer}>` to `Box<dyn Bar>`).
                 if self.is_infer(sx) && self.phase == 0 {
                     return Fire::Wait;
+                }
+                if self.is_infer(sx) && !self.is_lit_var(sx) {
+                    return self.unify_coerce(from, to);
                 }
                 if self.kind(sy) == tk::DYN {
                     // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide.)
@@ -595,6 +602,12 @@ impl Chk<'_> {
                     // `Box<S<A16>>` to `Box<S<dyn Tr>>`: a struct unsizing behind the pointer.
                     self.struct_unsize_unify(bi, sx, sy);
                 }
+                self.record_adj(p.node, Adj::Unsize);
+                Fire::Done
+            }
+            // `PtrWrapper<T>` to `PtrWrapper<Trait>` in a fn with `where PtrWrapper<T>: CoerceUnsized<PtrWrapper<Trait>>`:
+            // an unsizing the where-clause (or an impl) proves; the instance does it with its arguments.
+            (tk::ADT, tk::ADT) if self.coerce_unsized_holds(bi, from, to) => {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
@@ -634,6 +647,22 @@ impl Chk<'_> {
         let (px, py) = (*self.list(ex[2]).first()?, *self.list(ey[2]).first()?);
         let (px, py) = (self.shallow(px), self.shallow(py));
         (self.kind(py) == tk::DYN && self.kind(px) != tk::DYN).then_some((px, py))
+    }
+
+    /// Two different instances of one `CoerceUnsized` ADT without unknowns, `from: CoerceUnsized<to>` proven (by a
+    /// where-clause of the body's fn, or an impl).
+    fn coerce_unsized_holds(&mut self, bi: usize, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
+            return false;
+        }
+        let (rf, rt) = (self.resolve(from), self.resolve(to));
+        let infer = concorde_ty::consts::tf::HAS_INFER;
+        if rf == rt || (self.s.tcx.arg_flags(rf) | self.s.tcx.arg_flags(rt)) & infer != 0 {
+            return false;
+        }
+        let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
+        tr != 0 && tr != concorde_ty::consts::NONE && self.solve_trait(bi, tr, &[rf, rt], false) == Status::Ok
     }
 
     fn unify_coerce(&mut self, from: u32, to: u32) -> Fire {
@@ -841,6 +870,27 @@ impl Chk<'_> {
                     self.unify(te, fe);
                 } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
                     return Fire::Wait;
+                }
+            }
+        }
+        // `ptr as SmartPtr<_>`, `w as PtrWrapper<[u8]>`: a cast between values of one ADT is a coercion cast (no
+        // other cast takes an ADT target), so it unifies, or with a `CoerceUnsized` ADT gives a slice argument the
+        // array argument's element type, as rustc's cast check coerces first.
+        if self.kind(target) == tk::ADT {
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.is_infer(from) && self.phase == 0 {
+                return Fire::Wait;
+            }
+            let (ef, et) = (self.ent(from), self.ent(target));
+            if ef[0] == tk::ADT && ef[1] == et[1] {
+                if !self.adt_coerces(et[1]) {
+                    self.unify(from, target);
+                } else if let (Some(&fa), Some(&ta)) = (self.list(ef[2]).first(), self.list(et[2]).first()) {
+                    let (sf, st) = (self.shallow(fa), self.shallow(ta));
+                    if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
+                        let (fe, te) = (self.ent(sf)[1], self.ent(st)[1]);
+                        self.unify(fe, te);
+                    }
                 }
             }
         }

@@ -61,12 +61,12 @@ pub struct Steps {
 }
 
 impl Steps {
-    fn new() -> Steps {
+    pub fn new() -> Steps {
         Steps { max: vec![0; SITES.len()], out: 0 }
     }
 
     /// One more step at `site` (`f` counts them); false when the site's budget is spent (the kernel leaves the loop).
-    fn step(&mut self, site: usize, f: &mut u32) -> bool {
+    pub fn step(&mut self, site: usize, f: &mut u32) -> bool {
         *f += 1;
         if *f > SITES[site].1.budget() {
             self.out += 1;

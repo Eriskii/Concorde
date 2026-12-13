@@ -35,10 +35,16 @@ impl Chk<'_> {
         if args.len() != ins.len() && !(variadic && args.len() >= ins.len()) {
             self.stats.mismatches += 1;
         }
+        // Each argument coerces to its expected input where the call has an expectation (rule 720).
+        let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
+        let ins = &targets[..];
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             let at = self.ty[ga as usize];
             if let Some(&inp) = ins.get(j) {
+                if let Some(e) = rvalue[j] {
+                    self.expect_at.insert(ga, (e, true));
+                }
                 self.coerce_site(bi, ga, at, inp);
                 // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
                 let to_out = self.pointee_is_output(inp, out);

@@ -55,7 +55,11 @@ whose identifiers alternate with `::`: `x as f32` is three identifiers, not a pa
 block, `unsafe`/`const`/labeled block, `loop`, `while`, `for`, `match`, `if` with its `else` chain: `plan::wrap`
 `block_like`, twin in `plan.metal`): rustc decides statement and match-arm boundaries looking through the invisible
 delimiters, so `{ $e |x| x }` with `$e` = `if c {}` is a statement and a closure, which the parser decides the same
-without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`.
+without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`, and before
+`<` keep an invisible group (`VF_LT_AFTER`: in rand's `1 as $u_scalar << precision` the `<<` opened generic arguments
+of the type). A `literal` fragment matches an interpolated fragment (an invisible group) only when its first token can
+begin a literal (`-`, a literal, `true` / `false`: rustc's `can_begin_literal_maybe_minus` of the metavariable), so
+anyhow's `__anyhow!` takes its `$err:expr` arm for `bail!(MyError { .. })` (`frag::may_begin`, twin in `frag.metal`).
 
 ## Builtins and derives
 

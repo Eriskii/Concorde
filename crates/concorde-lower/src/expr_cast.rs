@@ -52,7 +52,32 @@ impl Fx<'_, '_, '_> {
                 self.promote_base = self.cx.tkind(bt) == tk::ARRAY && self.promotable(base)?;
             }
         }
-        let (pl, t) = match self.adjusted(op)? {
+        let pc = if promoted {
+            let t = self.ety(op)?;
+            self.promoted_const(op, t)?.map(|pl| (pl, t))
+        } else {
+            None
+        };
+        let (pl, t) = match pc {
+            Some(x) => x,
+            None => self.ref_operand(op, promoted)?,
+        };
+        if self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) != 0 {
+            self.reinit_variants(op);
+        }
+        self.extending = saved;
+        let a = self.addr(pl);
+        let _ = t;
+        Ok(match pl.meta {
+            Some(m) => self.fat_v(a, m),
+            None => V::Sc(a, TY_PTR),
+        })
+    }
+
+    /// The place `&op` borrows, lowered where it stands (`promoted`: rustc promotes it, but `promoted_const` did not
+    /// place it).
+    fn ref_operand(&mut self, op: u32, promoted: bool) -> R<(Pl, u32)> {
+        Ok(match self.adjusted(op)? {
             // The referent of `&rvalue` in an initializer, or of `&<constant expression>` anywhere (rustc's promotion),
             // lives in the data image: it outlives the frame and is never dropped. (It is stored on every run; the
             // bytes are the same each time.)
@@ -63,14 +88,31 @@ impl Fx<'_, '_, '_> {
                 (self.promoted_place(v, t)?, t)
             }
             st => self.into_place(st)?,
-        };
-        self.extending = saved;
-        let a = self.addr(pl);
-        let _ = t;
-        Ok(match pl.meta {
-            Some(m) => self.fat_v(a, m),
-            None => V::Sc(a, TY_PTR),
         })
+    }
+
+    /// The place of the promoted constant `op` (of type `t`, after its adjustments) as rustc has it: its value is
+    /// evaluated at compile time (`Cx::eval_promoted`) and placed in the data image once per content (`Cx::install`;
+    /// the merge keeps one copy per content), so `&0u8` twice is one address and nothing is stored at run time. `None`
+    /// in a const or static initializer and during const evaluation (`promote`: the value is stored where it is made),
+    /// for a zero-sized value (its alignment), and when the evaluation fails (the value is computed where it stands).
+    pub(crate) fn promoted_const(&mut self, op: u32, t: u32) -> R<Option<Pl>> {
+        if self.promote || self.cx.ceval.mode {
+            return Ok(None);
+        }
+        let tl = self.tl(t)?;
+        if tl.size == 0 {
+            return Ok(None);
+        }
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_promoted(self.tb.def, op, &args, t) else { return Ok(None) };
+        if cv.bytes.len() != tl.size as usize {
+            return Ok(None);
+        }
+        let off = self.cx.install(self.b.m, &cv)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
@@ -135,7 +177,20 @@ impl Fx<'_, '_, '_> {
             return Ok(false);
         }
         let t = self.nty(n)?;
-        Ok(!self.cx.needs_drop(t) && self.freeze(t))
+        if self.cx.needs_drop(t) || !self.freeze(t) {
+            return Ok(false);
+        }
+        // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
+        // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
+        let mut b = n;
+        while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+            b = self.kids(b)[0];
+            let bt = self.nty(b)?;
+            if self.cx.needs_drop(bt) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn promotable_expr(&self, n: u32) -> bool {

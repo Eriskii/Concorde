@@ -49,6 +49,10 @@ pub struct TypedBody {
     pub adj: FxMap<u32, Vec<Adj>>,
     /// Pattern nodes: number of references peeled by default binding modes.
     pub padj: FxMap<u32, u32>,
+    /// Pattern nodes with deref-pattern derefs (`deref_patterns`): bit `i` (`i < 30`) set when peel step `i` is a smart
+    /// pointer's deref, an entry for every `deref!(p)`; bit 31 set when those derefs are `DerefMut` ones (the pattern
+    /// binds by `ref mut` inside).
+    pub pderef: FxMap<u32, u32>,
     /// Nodes with adjustments: the type after the coercion (valid for `Unsize`, `NeverToAny`, `Reify`).
     pub coerce_to: FxMap<u32, u32>,
     pub closures: Vec<ClosT>,
@@ -377,6 +381,11 @@ impl Chk<'_> {
         for (g, c) in std::mem::take(&mut self.padj) {
             let bi = self.body_of(g);
             out[bi].padj.insert(g - self.bi[bi].base, c);
+        }
+        for (g, c) in std::mem::take(&mut self.pover) {
+            let bi = self.body_of(g);
+            let m = if self.pat_has_ref_mut(bi, g) { 1 << 31 } else { 0 };
+            out[bi].pderef.insert(g - self.bi[bi].base, c | m);
         }
         for &g in &gs {
             let Some(&def) = cl_def.get(&g) else { continue };

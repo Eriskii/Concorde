@@ -184,19 +184,23 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I8, flag, one);
         let e = self.new_ent(pl, ty, flag);
         self.reg_temp_flag = flag;
-        if self.extending && self.ext_super {
-            self.super_pending.push(e);
-        } else if self.extending {
-            let si = self.extend_to.min(self.scopes.len() - 1);
-            match self.ext_at {
-                Some((s, ref mut at)) if s == si => {
-                    self.scopes[si].insert(*at, e);
-                    *at += 1;
-                }
-                _ => self.scopes[si].push(e),
-            }
+        if self.extending {
+            self.extend_ent(e);
         } else {
             self.temps.push(e);
+        }
+    }
+
+    /// Puts `e` where the `let` initializer being lowered extends what it makes: the end of the `let`'s scope
+    /// (`extend_to`), before its bindings (`ext_at`).
+    pub fn extend_ent(&mut self, e: DropEnt) {
+        let si = self.extend_to.min(self.scopes.len() - 1);
+        match self.ext_at {
+            Some((s, ref mut at)) if s == si => {
+                self.scopes[si].insert(*at, e);
+                *at += 1;
+            }
+            _ => self.scopes[si].push(e),
         }
     }
 
@@ -210,6 +214,7 @@ impl Fx<'_, '_, '_> {
 
     /// `if flag { flag = 0; drop_in_place(place) }`
     pub fn drop_ent(&mut self, e: DropEnt) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::DROP);
         let skip = self.b.new_block();
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
@@ -242,6 +247,7 @@ impl Fx<'_, '_, '_> {
 
     /// Runs the drop glue of the value at `pl`.
     pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::DROP);
         if !self.cx.needs_drop(ty) {
             return Ok(());
         }

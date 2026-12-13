@@ -73,6 +73,7 @@ impl Cx<'_> {
 
     /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
+        let _p = crate::prof::span(crate::prof::sp::MONO);
         let s = self.tcx().subst(t, args);
         let s = self.norm(s)?;
         self.eval_consts(s, args)
@@ -303,6 +304,24 @@ impl Cx<'_> {
         }
     }
 
+    /// How many of the arguments `args` of `def` rustc's printers show: without the trailing ones equal to their
+    /// defaults (`own_args_no_defaults`; the mangler's `own_args`).
+    fn own_args(&mut self, def: u32, args: &[u32]) -> usize {
+        let f = self.f;
+        let mut end = args.len();
+        let Some(pds) = f.param_defs.get(&def) else { return end };
+        while end > 0 {
+            let i = (end - 1) as u32;
+            let Some(&pd) = pds.iter().find(|&&d| f.param_index.get(&d) == Some(&i)) else { break };
+            let Some(&dt) = f.param_default.get(&pd) else { break };
+            if self.lc.tcx.solver.tcx.subst(dt, args) != args[end - 1] {
+                break;
+            }
+            end -= 1;
+        }
+        end
+    }
+
     /// `std::any::type_name::<t>()`: `show` with fn items as their paths and closures, coroutines and `async` blocks
     /// as rustc names them (`krate::f<u8>::{{closure}}`, one level per enclosing closure-like expression; the by-move
     /// future of an `async` closure that is not `FnOnce` adds `::{{call_once}}`).
@@ -313,6 +332,8 @@ impl Cx<'_> {
     /// `type_name` within `depth` owners' names (a closure's owner names its arguments).
     fn type_name_at(&mut self, t: u32, depth: u32) -> String {
         let mut info: FxMap<u32, (String, u32, bool)> = FxMap::default();
+        // ADT types whose trailing arguments equal their defaults: how many to print.
+        let mut own: FxMap<u32, usize> = FxMap::default();
         let mut stack = vec![t];
         let mut kids = vec![];
         let mut seen = 0;
@@ -346,12 +367,20 @@ impl Cx<'_> {
                     info.insert(x, (name, levels, once));
                 }
             }
-            // A fn item of an impl or inside one is named through the impl's self type (`krate::Bar<_>::foo::f`).
-            if self.tkind(x) == tk::FN_DEF {
+            if self.tkind(x) == tk::ADT {
                 let e = self.ent(x);
-                let args = self.list(e[2]);
-                if self.impl_ancestor(e[1]).is_some() {
-                    let name = self.owner_name(e[1], &args, depth);
+                let args = self.list(e[2]).to_vec();
+                let n = self.own_args(e[1], &args);
+                if n < args.len() {
+                    own.insert(x, n);
+                }
+            }
+            // A fn item under an impl: rustc names the impl by its self type (`krate::S<u8>::m`, a fn declared in
+            // a method `krate::S<_>::m::f`).
+            if self.tkind(x) == tk::FN_DEF {
+                let (def, l) = (self.ent(x)[1], self.ent(x)[2]);
+                let args = self.list(l).to_vec();
+                if let Some(name) = self.impl_item_name(def, &args, depth) {
                     info.insert(x, (name, 0, false));
                 }
             }
@@ -362,10 +391,71 @@ impl Cx<'_> {
         let f = self.f;
         let view = self.lc.tcx.solver.tcx.view();
         let names = |id: u32| info.get(&id).cloned();
+        let own_args = |id: u32| own.get(&id).copied();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            concorde_ty::print::Printer::new(view, f).rust_names(&names).ty(t)
+            concorde_ty::print::Printer::new(view, f).rust_names(&names).own_args(&own_args).ty(t)
         }))
         .unwrap_or_else(|_| format!("type#{t}"))
+    }
+
+    /// rustc's `type_name` of fn item `def` (arguments `args`) when an impl is among its parents: an impl's method is
+    /// `owner_name`'s; a fn declared inside one (`fn f` in `impl<M> S<M> { fn m() { fn f() {} } }`) has no arguments for
+    /// the impl, which prints with `_` for them: `krate::S<_>::m::f`. `None` without an impl.
+    fn impl_item_name(&mut self, def: u32, args: &[u32], depth: u32) -> Option<String> {
+        use concorde_resolve::consts::dk;
+        let mut chain = vec![def];
+        let mut p = self.w.parent(def);
+        // A trait's method named through the trait: `<krate::S as krate::Tr>::m`.
+        if p != concorde_ty::consts::UNSET && p != concorde_ty::consts::NONE && self.w.kind(p) == dk::TRAIT {
+            let n = (self.w.gen_total[p as usize] as usize).min(args.len());
+            let names: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            let self_name = names.first()?.clone();
+            let targs = if n > 1 { format!("<{}>", names[1..n].join(", ")) } else { String::new() };
+            let own = if args.len() > n { format!("<{}>", names[n..].join(", ")) } else { String::new() };
+            return Some(format!("<{self_name} as {}{targs}>::{}{own}", self.path(p), self.name_of(def)));
+        }
+        for _ in 0..16 {
+            if p == concorde_ty::consts::UNSET || p == concorde_ty::consts::NONE {
+                return None;
+            }
+            if self.w.kind(p) == dk::IMPL {
+                break;
+            }
+            if self.w.kind(p) == dk::MOD {
+                return None;
+            }
+            chain.push(p);
+            p = self.w.parent(p);
+        }
+        if self.w.kind(p) != dk::IMPL {
+            return None;
+        }
+        if chain.len() == 1 {
+            return Some(self.owner_name(def, args, depth));
+        }
+        let (self_ty, trait_def, tref) =
+            self.w.impls.iter().find(|r| r.def == p).map(|r| (r.self_ty, r.trait_def, r.tref))?;
+        let infer = self.tcx().mk(tk::INFER, 0, 0);
+        let holes = vec![infer; self.w.gen_total[p as usize] as usize];
+        let st = self.tcx().subst(self_ty, &holes);
+        let mut head = self.type_name_at(st, depth + 1);
+        if trait_def != concorde_ty::consts::NONE && tref != 0 {
+            let tl = self.tcx().list(tref).to_vec();
+            let ta = self.tcx().subst_all(&tl, &holes);
+            let v: Vec<String> = ta.get(1..).unwrap_or(&[]).iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            let targs = if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) };
+            head = format!("<{head} as {}{targs}>", self.path(trait_def));
+        }
+        for &d in chain.iter().rev() {
+            head.push_str("::");
+            head.push_str(&self.name_of(d));
+        }
+        // A fn declared in a body inherits no generics: its arguments are its own.
+        if !args.is_empty() {
+            let v: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            head.push_str(&format!("<{}>", v.join(", ")));
+        }
+        Some(head)
     }
 
     /// rustc's `type_name` path of fn `def` with its arguments `args` (parents first): `krate::f<u8>`, an inherent
@@ -384,10 +474,14 @@ impl Cx<'_> {
             .flatten();
         let Some((self_ty, trait_def, tref)) = imp else {
             let own = arg_names(self, args);
-            return match self.impl_nested_path(def, depth) {
-                Some(p) => format!("{p}{own}"),
-                None => format!("{}{own}", self.path(def)),
-            };
+            // A fn declared inside an impl's fn (a closure's owner): named through the impl (`krate::S<_>::m::f`).
+            let k = if parent == concorde_ty::consts::UNSET { u32::MAX } else { self.w.kind(parent) };
+            if !matches!(k, concorde_resolve::consts::dk::IMPL | concorde_resolve::consts::dk::TRAIT)
+                && let Some(name) = self.impl_item_name(def, args, depth)
+            {
+                return name;
+            }
+            return format!("{}{own}", self.path(def));
         };
         let np = (self.w.gen_total[parent as usize] as usize).min(args.len());
         let st = self.tcx().subst(self_ty, &args[..np]);
@@ -402,45 +496,6 @@ impl Cx<'_> {
         format!("{head}::{}{own}", self.name_of(def))
     }
 
-    /// The nearest impl among the ancestors of `def` (its parent included).
-    fn impl_ancestor(&self, def: u32) -> Option<u32> {
-        let mut a = self.w.parent(def);
-        for _ in 0..32 {
-            if a == concorde_ty::consts::UNSET || a == concorde_ty::consts::NONE {
-                return None;
-            }
-            if self.w.kind(a) == concorde_resolve::consts::dk::IMPL {
-                return Some(a);
-            }
-            a = self.w.parent(a);
-        }
-        None
-    }
-
-    /// rustc's `type_name` path of an item declared inside an impl's fn (`fn f` in `impl<M> Bar<M> { fn foo() { fn f()
-    /// {} } }` is `krate::Bar<_>::foo::f`): the impl's segment is its self type with `_` for the impl's parameters
-    /// (`<S<_> as Trait>` for a trait impl). `None` without such an impl.
-    fn impl_nested_path(&mut self, def: u32, depth: u32) -> Option<String> {
-        let imp = self.impl_ancestor(def)?;
-        let (p_def, p_imp) = (self.path(def), self.path(imp));
-        let suffix = p_def.strip_prefix(p_imp.as_str())?.to_string();
-        let (self_ty, trait_def, tref) =
-            self.w.impls.iter().find(|r| r.def == imp).map(|r| (r.self_ty, r.trait_def, r.tref))?;
-        let n = self.w.gen_total[imp as usize] as usize;
-        let hole = self.tcx().mk(tk::INFER, 0, 0);
-        let holes = vec![hole; n];
-        let st = self.tcx().subst(self_ty, &holes);
-        let mut head = self.type_name_at(st, depth + 1);
-        if trait_def != concorde_ty::consts::NONE && tref != 0 {
-            let tl = self.tcx().list(tref).to_vec();
-            let ta = self.tcx().subst_all(&tl, &holes);
-            let v: Vec<String> = ta.get(1..).unwrap_or(&[]).iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
-            let targs = if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) };
-            head = format!("<{head} as {}{targs}>", self.path(trait_def));
-        }
-        Some(format!("{head}{suffix}"))
-    }
-
     pub fn show(&mut self, t: u32) -> String {
         let f = self.f;
         let view = self.lc.tcx.solver.tcx.view();
@@ -452,6 +507,7 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
+        let _p = crate::prof::span(crate::prof::sp::TL);
         self.fix_shapes(t)?;
         self.measure_coros(t)?;
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
@@ -531,6 +587,7 @@ impl Cx<'_> {
         if let Some(&r) = self.nd.get(&t) {
             return r;
         }
+        let _p = crate::prof::span(crate::prof::sp::NEEDS_DROP);
         self.nd.insert(t, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,

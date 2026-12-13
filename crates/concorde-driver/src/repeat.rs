@@ -1,0 +1,81 @@
+//! Development aid: lowering timed alone (`CONCORDE_LOWER_REPEAT`, docs/SPEED.md "How to measure").
+
+use crate::pipeline::{LOWER_CAPS, cpu_ms};
+use concorde_check::session::{Provider, Session};
+use concorde_codegen::ir::ModuleBuf;
+use std::time::Instant;
+
+/// Development aid (`CONCORDE_LOWER_REPEAT=N`): before the real lowering, lowers everything N times from copies of its
+/// inputs and prints each run's wall and process CPU time, the shards' part of it, and a hash of the merged module's
+/// ops, so a change to lowering's machinery can be timed alone and shown to give the same module. Each run leaks what
+/// lowering leaves to the process's end (a few hundred MB).
+pub(crate) fn lower_repeat(
+    env: &concorde_lower::Env<'_>,
+    sess: &Session<'_>,
+    prov: Provider<'_>,
+    ctx: &concorde_gpu::MetalContext,
+    lo: &concorde_lower::Opts,
+) {
+    use std::hash::{Hash, Hasher};
+    let Some(n) = std::env::var("CONCORDE_LOWER_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+    let (mut walls, mut cpus) = (vec![], vec![]);
+    for i in 0..n {
+        let e = concorde_lower::Env {
+            facts: env.facts,
+            sworld: env.sworld,
+            dump: env.dump,
+            tcx: env.tcx.clone(),
+            user_krate: env.user_krate,
+            user_file: env.user_file.clone(),
+            libs: env.libs.clone(),
+            panic_abort: env.panic_abort,
+            overflow_checks: env.overflow_checks,
+            ctx: env.ctx,
+            adts: env.adts.clone(),
+        };
+        let Ok(m) = ModuleBuf::new(ctx, LOWER_CAPS) else { return };
+        let o = concorde_lower::Opts {
+            roots: lo.roots.clone(),
+            keep_going: lo.keep_going,
+            shards: lo.shards,
+            threads: lo.threads,
+            import_check: lo.import_check,
+        };
+        let c0 = cpu_ms();
+        let t0 = Instant::now();
+        let r = concorde_lower::lower_all(e, sess.share(), prov, m, &o);
+        let wall = t0.elapsed().as_secs_f64() * 1e3;
+        let cpu = cpu_ms() - c0;
+        let Ok((m, ls)) = r else {
+            eprintln!("[lower repeat] run {i} failed");
+            return;
+        };
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        for op in m.ops() {
+            (op.code, op.ty, op.flags, op.d, op.a, op.b).hash(&mut s);
+        }
+        (&m.rodata, &m.data, m.n_funcs, m.n_blocks).hash(&mut s);
+        let shard = ls.stages.iter().find(|x| x.0.contains("shards")).map_or(0.0, |x| x.1);
+        eprintln!(
+            "[lower repeat] run {i}: {wall:.2} ms (shards {shard:.2}), cpu {cpu:.1} ms, {} ops, hash {:016x}",
+            m.n_ops,
+            s.finish()
+        );
+        walls.push(wall);
+        cpus.push(cpu);
+        std::mem::forget(m);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cpus.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if !walls.is_empty() {
+        eprintln!(
+            "[lower repeat] wall min {:.2} median {:.2} ms, cpu min {:.1} median {:.1} ms, {} runs",
+            walls[0],
+            walls[walls.len() / 2],
+            cpus[0],
+            cpus[cpus.len() / 2],
+            walls.len()
+        );
+    }
+}

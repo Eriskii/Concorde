@@ -63,6 +63,7 @@ impl Fx<'_, '_, '_> {
 
     /// Marshals `vals` (value, type) and calls `target`; returns the result of type `ret`.
     pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let _p = crate::prof::span(crate::prof::sp::EMIT_CALL);
         let rtl = self.tl(ret)?;
         let rabi = Abi::of(&rtl);
         // The call of a `become` (taken first: the drops below make calls of their own).
@@ -222,9 +223,15 @@ impl Fx<'_, '_, '_> {
                     return Ok(v);
                 }
                 let mut args = self.cx.list(e[2]);
-                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish).
+                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish, which gives
+                // every const argument a value: the checker leaves the legacy form's without one).
                 let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
-                if legacy.iter().any(|&p| p >= argn.len()) {
+                let open = args.iter().any(|&c| {
+                    c & concorde_ty::consts::CONST_TAG != 0
+                        && self.cx.list(c & !concorde_ty::consts::CONST_TAG).first()
+                            != Some(&concorde_ty::consts::ck::VALUE)
+                });
+                if legacy.iter().any(|&p| p >= argn.len()) || !open {
                     legacy.clear();
                 }
                 if !legacy.is_empty() {
@@ -510,6 +517,14 @@ impl Fx<'_, '_, '_> {
             let (d, m) = self.ptr_parts(v, t)?;
             return Ok((d, m.ok_or("virtual call on a thin pointer")?));
         }
+        // The object by value (`self` of a method of `dyn Tr`, `unsized_fn_params`): its place; the slot is a vtable
+        // shim that moves the value out of it (`kind::VSHIM`).
+        if let V::Mem(p) = v
+            && let Some(m) = p.meta
+            && self.cx.tkind(t) == tk::DYN
+        {
+            return Ok((self.addr(p), m));
+        }
         let tl = self.tl(t)?;
         let mut p = match v {
             V::Mem(p) => p,
@@ -542,6 +557,38 @@ impl Fx<'_, '_, '_> {
         Err(format!("virtual call on a receiver of type {} without a vtable", self.cx.show(t)))
     }
 
+    /// `simd_shuffle_const_generic::<T, U, I>(a, b)`: `simd_shuffle(a, b, I)` with the indices of the const argument
+    /// `I` (a `&'static [u32]`, kept unevaluated by `eval_consts`).
+    fn shuffle_const_generic(&mut self, c: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+        use concorde_ty::consts::{CONST_TAG, ty};
+        let tcx = self.cx.tcx();
+        let st = tcx.mk(tk::SLICE, ty::UINT0 + 2, 0);
+        let it = tcx.mk(tk::REF, st, 0);
+        if c & CONST_TAG == 0 {
+            return Err("simd_shuffle_const_generic without its indices".into());
+        }
+        let cv = self.cx.kept_const(c & !CONST_TAG, it)?;
+        let (Some((0, target, add)), Some(n)) = (cv.ptrs.first(), cv.bytes.get(8..16)) else {
+            return Err("simd_shuffle_const_generic: indices that are not a slice".into());
+        };
+        let n = u64::from_le_bytes(n.try_into().unwrap()) as usize;
+        let bytes = match target {
+            crate::ceval::CTarget::Mem(m) | crate::ceval::CTarget::Own(m) => m.bytes.clone(),
+            crate::ceval::CTarget::Ro(b) => b.to_vec(),
+            _ => return Err("simd_shuffle_const_generic: indices in a static".into()),
+        };
+        let idx = bytes.get(*add as usize..*add as usize + 4 * n).ok_or("simd_shuffle_const_generic: short indices")?;
+        let len = self.cx.tcx().intern_list(&[concorde_ty::consts::ck::VALUE, ty::UINT0 + 5, n as u32, 0]);
+        let at = self.cx.tcx().mk(tk::ARRAY, ty::UINT0 + 2, len);
+        let p = self.obj(4 * n as u32, 4);
+        for (i, w) in idx.chunks(4).enumerate() {
+            let k = self.konst(TY_I32, u32::from_le_bytes(w.try_into().unwrap()) as u64);
+            self.st(p.at(4 * i as u32), TY_I32, k);
+        }
+        let v = vec![vals[0], vals[1], (V::Mem(p), at)];
+        self.simd_intrinsic("simd_shuffle", &v, ret)?.ok_or_else(|| "simd_shuffle of these types".into())
+    }
+
     /// The function pointer in slot `slot` of the vtable at `vt`.
     pub fn vtable_fn(&mut self, vt: Slot, slot: u32) -> Slot {
         let d = self.tmp(TY_PTR);
@@ -554,6 +601,14 @@ impl Fx<'_, '_, '_> {
         let w = self.cx.w;
         if matches!(w.kind(def), dk::STRUCT | dk::VARIANT) {
             return self.build_ctor(def, ret, &vals);
+        }
+        // A program's own declaration of an intrinsic with its indices as a const parameter
+        // (`#[rustc_intrinsic] unsafe fn simd_shuffle_const_generic<T, U, const I: &'static [u32]>(a: T, b: T) -> U`).
+        if self.cx.name_of(def) == "simd_shuffle_const_generic"
+            && self.cx.item_attr(def, "rustc_intrinsic")
+            && let [_, _, c] = args[..]
+        {
+            return self.shuffle_const_generic(c, &vals, ret);
         }
         if self.cx.is_foreign(def) {
             if self.cx.name_of(def) == "panic_impl" {
@@ -574,8 +629,15 @@ impl Fx<'_, '_, '_> {
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
+        // A `#[rustc_intrinsic]` fn the program or one of its libraries declares (`#![feature(intrinsics)]`) is the
+        // intrinsic of its name.
+        let own_name = (self.cx.in_user_crates(def) && self.cx.has_attr(def, "rustc_intrinsic"))
+            .then(|| path.rsplit("::").next().unwrap_or("").to_string());
         // (Methods of the traits in `core::intrinsics`, `bounds::FloatPrimitive::to_bits`, are not intrinsics.)
-        if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+        if let Some(name) = path
+            .strip_prefix("core::intrinsics::")
+            .or_else(|| path.strip_prefix("alloc::intrinsics::"))
+            .or(own_name.as_deref())
             && !matches!(w.kind(w.parent(def)), dk::TRAIT | dk::IMPL)
         {
             // An intrinsic without bespoke lowering that has a fallback body (`fabs`: `from_bits(to_bits() & !SIGN)`) is
@@ -605,7 +667,9 @@ impl Fx<'_, '_, '_> {
             self.variadic_args(&vals[n..], stk)?;
             vals.truncate(n);
         }
+        let psp = crate::prof::span(crate::prof::sp::RESOLVE);
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
+        drop(psp);
         match inst {
             Instance::Item { def: d, args: a } => {
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {

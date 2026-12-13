@@ -16,11 +16,6 @@ pub trait Names {
     fn parent_def(&self, def: u32) -> u32;
     /// Total number of generic arguments of a def (parent's included; `Self` counts for traits).
     fn generics_count(&self, def: u32) -> usize;
-    /// The default of the type parameter at index `i` of `def`'s argument list, if it has one (`type_name` leaves
-    /// out trailing arguments equal to their defaults).
-    fn param_default(&self, _def: u32, _i: usize) -> Option<u32> {
-        None
-    }
     /// The number of lifetime parameters `def` declares (`type_name` prints each as `'_`).
     fn lifetimes(&self, _def: u32) -> usize {
         0
@@ -32,6 +27,10 @@ pub trait Names {
 /// the by-move future of an `async` closure (`::{{call_once}}`).
 pub type ClosureName<'a> = &'a dyn Fn(u32) -> Option<(String, u32, bool)>;
 
+/// How many generic arguments of the ADT type `id` `std::any::type_name` prints (`Printer::own_args`): its trailing
+/// arguments equal to their defaults are left out (`Vec<u8>`, not `Vec<u8, Global>`); `None` prints them all.
+pub type OwnArgs<'a> = &'a dyn Fn(u32) -> Option<usize>;
+
 pub struct Printer<'a> {
     pub view: TyView<'a>,
     pub names: &'a dyn Names,
@@ -39,6 +38,8 @@ pub struct Printer<'a> {
     depth: std::cell::Cell<u32>,
     /// `std::any::type_name`'s spelling of fn items and closures (rustc's `type_name` printer).
     rust: Option<ClosureName<'a>>,
+    /// `std::any::type_name`'s ADT arguments without trailing defaults.
+    own: Option<OwnArgs<'a>>,
     /// Inside the sugar of a `dyn Fn*` (`rust_fn_sugar`): references print `&'_ T`, their elided lifetimes being the
     /// object's bound ones (`dyn FnMut(&'_ str)`).
     bound_refs: std::cell::Cell<bool>,
@@ -51,12 +52,25 @@ const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names, depth: std::cell::Cell::new(0), rust: None, bound_refs: std::cell::Cell::new(false) }
+        Printer {
+            view,
+            names,
+            depth: std::cell::Cell::new(0),
+            rust: None,
+            own: None,
+            bound_refs: std::cell::Cell::new(false),
+        }
     }
 
     /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.
     pub fn rust_names(mut self, closures: ClosureName<'a>) -> Self {
         self.rust = Some(closures);
+        self
+    }
+
+    /// ADT arguments as `std::any::type_name` prints them: without the trailing ones equal to their defaults.
+    pub fn own_args(mut self, own: OwnArgs<'a>) -> Self {
+        self.own = Some(own);
         self
     }
 
@@ -169,7 +183,7 @@ impl<'a> Printer<'a> {
                 });
                 self.ty_into(e.a, out);
             }
-            // (A fn item the caller names, `rust_names`: one in an impl is `krate::S<_>::f`.)
+            // A fn item whose path goes through an impl: the caller names it (`krate::S<_>::m::f`, `<S as Tr>::m`).
             tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
                 out.push_str(&self.rust.unwrap()(id).unwrap().0)
             }
@@ -198,7 +212,7 @@ impl<'a> Printer<'a> {
                 self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
             }
-            tk::ADT if self.rust.is_some() => self.rust_args(e.a, self.view.list(e.b), 0, out),
+            tk::ADT if self.rust.is_some() => self.rust_args(id, e.a, self.view.list(e.b), out),
             tk::ADT => self.def_args(e.a, e.b, out),
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
             tk::DYN => self.dyn_ty(e.a, out),
@@ -256,28 +270,21 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// `type_name`'s `Path<'_, .., A, B>` of `def` with `args` (after `skip` leading ones that are not printed, a
-    /// trait object's `Self`): a `'_` per lifetime parameter, trailing arguments equal to their defaults (without
-    /// parameters: `Global`, `RandomState`) left out, as rustc's `generic_args_to_print`.
-    fn rust_args(&self, def: u32, args: &[u32], skip: usize, out: &mut String) {
+    /// `type_name`'s `Path<'_, .., A, B>` of the ADT type `id` (`def` with `args`): a `'_` per lifetime parameter, the
+    /// arguments the caller's `own_args` counts (trailing ones equal to their defaults left out, as rustc's
+    /// `generic_args_to_print`).
+    fn rust_args(&self, id: u32, def: u32, args: &[u32], out: &mut String) {
         out.push_str(&self.names.def_path(def));
-        let mut n = args.len();
-        while n > skip {
-            let a = args[n - 1];
-            match self.names.param_default(def, n - 1) {
-                Some(d) if d == a && a & CONST_TAG == 0 && self.view.flags(d) & tf::HAS_PARAM == 0 => n -= 1,
-                _ => break,
-            }
-        }
+        let n = self.own.and_then(|f| f(id)).unwrap_or(args.len()).min(args.len());
         let lts = self.names.lifetimes(def);
-        if lts == 0 && n <= skip {
+        if lts == 0 && n == 0 {
             return;
         }
         out.push('<');
         for i in 0..lts {
             out.push_str(if i > 0 { ", '_" } else { "'_" });
         }
-        for (i, &a) in args[skip.min(n)..n].iter().enumerate() {
+        for (i, &a) in args[..n].iter().enumerate() {
             if i > 0 || lts > 0 {
                 out.push_str(", ");
             }

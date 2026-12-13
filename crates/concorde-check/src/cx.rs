@@ -271,6 +271,12 @@ pub struct Chk<'w> {
     pub tail_coerce: Vec<bool>,
     /// Per node: pattern adjustments (references peeled by default binding modes).
     pub padj: FxMap<u32, u32>,
+    /// Pattern nodes with deref-pattern derefs (`deref_patterns`): bit `i` set when peel step `i` is a smart pointer's
+    /// deref (rustc's `PatAdjust::OverloadedDeref`); an explicit `deref!(p)` has an entry too (`docs/TYPES.md`, 260).
+    pub pover: FxMap<u32, u32>,
+    /// Binding pattern nodes that bind by `ref mut` (explicitly or by default binding mode): a deref pattern around
+    /// one derefs with `DerefMut`.
+    pub pmut: FxMap<u32, ()>,
     /// Closure node -> capture analysis result; `(body, type)` -> is `Copy`.
     pub cl_info: FxMap<u32, crate::capture::ClosureInfo>,
     pub cap_copy: FxMap<(u32, u32), bool>,

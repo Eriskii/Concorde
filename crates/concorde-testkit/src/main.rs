@@ -121,7 +121,10 @@ fn cmd_diff(rest: &[String]) -> Result<(), String> {
 
 fn cmd_sweep(rest: &[String]) -> Result<(), String> {
     let jobs_given = rest.iter().any(|a| a == "--jobs" || a == "-j");
-    let (filter, extras) = cli::parse(rest)?;
+    let (mut filter, extras) = cli::parse(rest)?;
+    // Cases with aux crates are built too (their library crates as compiletest builds them, `aux.rs`); those that need a
+    // proc macro or an aux binary are skipped and counted by reason.
+    filter.allow_aux = true;
     let name = extras.name.clone().unwrap_or_else(|| "m4".to_string());
     let cases = index::load_index()?;
     let mut selected = differential::select(&cases, &filter);

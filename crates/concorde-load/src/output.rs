@@ -28,7 +28,7 @@ impl Default for Capacity {
 }
 
 /// A user crate added on top of the std graph.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UserCrate {
     pub name: String,
     pub root: PathBuf,
@@ -40,11 +40,27 @@ pub struct UserCrate {
     pub cfgs: Vec<String>,
 }
 
+/// A library crate compiled from source into the same build (`--extern`, an aux crate of a test): crate id
+/// `STD_GRAPH.len() + i` for `LoadOptions::libs[i]`, before the user crate (always the last crate).
+#[derive(Clone, Debug, Default)]
+pub struct LibCrate {
+    pub krate: UserCrate,
+    /// `(extern name, index in LoadOptions::libs)` of the libraries this one depends on.
+    pub externs: Vec<(String, usize)>,
+    /// What `env!` / `option_env!` read in this crate before the process environment (its build's `CARGO_*`,
+    /// `OUT_DIR`, ...).
+    pub env: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     /// `<sysroot>/lib/rustlib/src/rust/library`.
     pub library: PathBuf,
     pub user: Option<UserCrate>,
+    /// Library crates of the build besides the std graph, each compiled from source like every other crate.
+    pub libs: Vec<LibCrate>,
+    /// `(extern name, index in libs)`: the libraries the user crate names (`--extern`, an aux crate).
+    pub user_externs: Vec<(String, usize)>,
     /// Load the std graph (default). Without it only the user crate is read (for tools and tests).
     pub std: bool,
     /// Record `core_arch` / `core_simd` without reading them (`graph::LAZY_MODULES`). Off by default: a build compiles
@@ -74,6 +90,8 @@ impl LoadOptions {
         Self {
             library: library.into(),
             user: None,
+            libs: Vec::new(),
+            user_externs: Vec::new(),
             std: true,
             lazy: false,
             doc_includes: false,

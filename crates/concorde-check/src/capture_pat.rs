@@ -45,7 +45,14 @@ impl Vis<'_, '_> {
     pub fn cat_pat(&mut self, mut place: Place, pat: u32, out: &mut Vec<(Place, u32)>) {
         let b = self.b;
         let peeled = self.c.padj.get(&self.g(pat)).copied().unwrap_or(0);
-        for _ in 0..peeled {
+        let over = self.c.pover.get(&self.g(pat)).copied();
+        for i in 0..peeled {
+            // A deref pattern's deref of a smart pointer other than a box borrows the place and matches a temporary
+            // (rustc's `walk_pat` for `PatKind::Deref`): nothing under it is a place of the upvar.
+            if over.is_some_and(|o| o >> i & 1 != 0) && !self.is_box(place.ty()) {
+                self.deref_pat_borrow(&place, pat);
+                return;
+            }
             match self.deref_place(&place) {
                 Some(p) => place = p,
                 None => return,
@@ -58,6 +65,9 @@ impl Vis<'_, '_> {
                 for c in kids {
                     self.cat_pat(place.clone(), c, out);
                 }
+            }
+            k::PAT_BOX if b.fl(pat) & k::F_PAT_DEREF != 0 && !self.is_box(place.ty()) => {
+                self.deref_pat_borrow(&place, pat);
             }
             k::PAT_REF | k::PAT_BOX => {
                 if let (Some(&c), Some(p)) = (kids.first(), self.deref_place(&place)) {
@@ -139,6 +149,18 @@ impl Vis<'_, '_> {
         }
     }
 
+    fn is_box(&self, t: u32) -> bool {
+        let e = self.c.ent(t);
+        e[0] == tk::ADT && e[1] == self.c.lang.boxed
+    }
+
+    /// The borrow of a deref pattern's `Deref::deref` / `DerefMut::deref_mut` call.
+    fn deref_pat_borrow(&mut self, place: &Place, pat: u32) {
+        let g = self.g(pat);
+        let m = if self.c.pat_has_ref_mut(self.bi, g) { MUT } else { IMM };
+        self.borrow(place, m);
+    }
+
     fn is_const_def(&self, d: u32) -> bool {
         matches!(self.c.w.kind(d), dk::CONST | dk::ASSOC_CONST)
     }
@@ -205,7 +227,13 @@ impl Vis<'_, '_> {
                 _ => false,
             };
             if binding {
-                match self.c.bm[self.g(p) as usize] {
+                let f = b.fl(p);
+                let mode = if f & k::F_PAT_REF != 0 {
+                    if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                } else {
+                    self.c.bm[self.g(p) as usize]
+                };
+                match mode {
                     1 => self.borrow(&pl, IMM),
                     2 => self.borrow(&pl, MUT),
                     _ => self.consume_place(&pl),

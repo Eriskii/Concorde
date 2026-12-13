@@ -274,8 +274,22 @@ impl Fx<'_, '_, '_> {
     /// place of type `ty`: `bind_pat`'s walk, without code.
     fn scan_pat(&mut self, pat: u32, ty: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
         if self.tb.padj.get(&pat).is_some_and(|&n| n > 0) {
+            // Deref patterns through boxes only: their contents' parts.
+            let Some(nb) = self.box_peels(pat, ty) else { return };
+            let mut t = ty;
+            for _ in 0..nb {
+                t = self.cx.box_inner(t).unwrap_or(t);
+            }
+            let l = path.len();
+            path.extend((0..nb).map(|_| BOX_STEP));
+            self.scan_peeled(pat, t, path, out);
+            path.truncate(l);
             return;
         }
+        self.scan_peeled(pat, ty, path, out);
+    }
+
+    fn scan_peeled(&mut self, pat: u32, ty: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
         match self.nk(pat) {
             k::PAT_PAREN => self.scan_pat(self.kids(pat)[0], ty, path, out),
             k::PAT_OR => {
@@ -390,12 +404,94 @@ impl Fx<'_, '_, '_> {
             let m = self.scan_moves();
             self.move_cands = Some(m);
         }
-        let paths = self.move_cands.as_ref().and_then(|m| m.get(&node)).cloned().unwrap_or_default();
+        let mut paths = self.move_cands.as_ref().and_then(|m| m.get(&node)).cloned().unwrap_or_default();
         if paths.is_empty() {
             return;
         }
+        // A variant a path goes through is a path of its own (rustc's move path of `(x as Some)`), which a `match` on
+        // the enum forgets on the edges to the other variants (`forget_variants`).
+        for i in 0..paths.len() {
+            for j in 0..paths[i].len() {
+                let s = paths[i][j];
+                if s != BOX_STEP && s & VAR_STEP != 0 && !paths.iter().any(|p| p[..] == paths[i][..=j]) {
+                    let v = paths[i][..=j].to_vec();
+                    paths.push(v);
+                }
+            }
+        }
         let v: Vec<(Vec<u32>, Slot)> = paths.into_iter().map(|p| (p, self.flag_slot())).collect();
         self.part_flags.insert(whole, v);
+    }
+
+    /// A mutable borrow or raw address of the place expression `n`: if it is a part of a local, the variants a `match`
+    /// forgot under it count as there again (rustc's `MaybeInitializedPlaces` makes every path under a mutably borrowed
+    /// or raw-addressed place maybe-initialized, #90752: `opt.insert(x)` after `match opt { None => .. }`).
+    pub fn reinit_variants(&mut self, n: u32) {
+        if self.part_flags.is_empty() {
+            return;
+        }
+        let Some((v, path)) = self.move_path(n) else { return };
+        let Some(&whole) = self.lflag.get(&v) else { return };
+        let fs: Vec<Slot> = self
+            .part_flags
+            .get(&whole)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|(q, _)| {
+                        q.starts_with(&path) && q.last().is_some_and(|&s| s != BOX_STEP && s & VAR_STEP != 0)
+                    })
+                    .map(|&(_, f)| f)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in fs {
+            let z = self.konst(TY_I8, 0);
+            self.b.copy(TY_I8, f, z);
+        }
+    }
+
+    /// The arm of a `match` on the place at `path` of local `v` (of enum type) that pattern `pat` names a variant of
+    /// is entered: the other variants' paths count as moved out, as rustc's drop elaboration has it (its
+    /// `MaybeInitializedPlaces` forgets them along the switch's edges), so a variant written later behind the local's
+    /// back (through a raw pointer: `issue-90752-raw-ptr-shenanigans`) is not dropped where the paths say it is not
+    /// there. A whole assignment to the local initializes them again.
+    pub fn forget_variants(&mut self, v: u32, path: &[u32], pat: u32, ty: u32) {
+        let mut p = pat;
+        while self.nk(p) == k::PAT_PAREN {
+            p = self.kids(p)[0];
+        }
+        if !matches!(self.nk(p), k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_PATH | k::PAT_IDENT) || !self.is_enum(ty)
+        {
+            return;
+        }
+        let Some(def) = self.pat_def(p) else { return };
+        if self.cx.w.kind(def) != concorde_resolve::consts::dk::VARIANT {
+            return;
+        }
+        let vi = self.variant_of_def(def) as u32;
+        let Some(&whole) = self.lflag.get(&v) else { return };
+        let fs: Vec<Slot> = self
+            .part_flags
+            .get(&whole)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|(q, _)| {
+                        q.len() == path.len() + 1
+                            && q.starts_with(path)
+                            && q[path.len()] & VAR_STEP != 0
+                            && q[path.len()] != BOX_STEP
+                            && q[path.len()] != VAR_STEP | vi
+                    })
+                    .map(|&(_, f)| f)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in fs {
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, f, one);
+        }
     }
 
     /// The flag of part `path` of the temporary with drop flag `whole` (made on first use: a temporary is matched
@@ -506,6 +602,10 @@ impl Fx<'_, '_, '_> {
                         let c = self.konst(TY_I64, vi as u64);
                         self.b.jmp_cmp(OP_JMP_NE, TY_I64, idx, c, next);
                         prefix.push(VAR_STEP | vi as u32);
+                        // (A variant a `match` forgot: `forget_variants`.)
+                        if let Some(&(_, f)) = parts.iter().find(|(p, _)| p == prefix) {
+                            self.b.jmp_nz(f, end);
+                        }
                         let r = self.drop_part_fields(pl, t, vi, fs, prefix, parts);
                         prefix.pop();
                         r?;

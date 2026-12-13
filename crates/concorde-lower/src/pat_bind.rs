@@ -12,6 +12,7 @@ impl Fx<'_, '_, '_> {
     /// Binds the variables of `pat`, matched (`test_pat`) against the place `pl` of type `ty`. A binding that moves a
     /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::BIND_PAT);
         let mut path = match &origin {
             Some(Origin::Local(_, Some(p)) | Origin::Temp(_, _, Some(p))) => p.clone(),
             _ => vec![],
@@ -21,9 +22,24 @@ impl Fx<'_, '_, '_> {
 
     /// `bind_pat` at path `path` of the origin (the steps from it to `pl`: fields, `VAR_STEP` variants, elements).
     fn bind_at(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
-        // Behind a reference (default binding modes) nothing is moved out.
+        // Behind a reference (default binding modes) nothing is moved out; behind boxes (deref patterns) a move is of
+        // the boxes' contents.
+        let boxes = self.box_peels(pat, ty);
+        if let Some(nb) = boxes.filter(|&n| n > 0) {
+            let (pl, ty) = self.peel(pat, pl, ty)?;
+            let l = path.len();
+            path.extend((0..nb).map(|_| crate::moves::BOX_STEP));
+            let r = self.bind_peeled(pat, pl, ty, origin, path);
+            path.truncate(l);
+            return r;
+        }
         let origin = if self.tb.padj.get(&pat).is_some_and(|&n| n > 0) { None } else { origin };
         let (pl, ty) = self.peel(pat, pl, ty)?;
+        self.bind_peeled(pat, pl, ty, origin, path)
+    }
+
+    /// `bind_at` past the pattern's own peel steps.
+    fn bind_peeled(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
         match self.nk(pat) {
             k::PAT_WILD | k::PAT_REST | k::PAT_LIT | k::PAT_RANGE | k::PAT_PATH => Ok(()),
             k::PAT_PAREN => self.bind_at(self.kids(pat)[0], pl, ty, origin, path),
@@ -90,6 +106,12 @@ impl Fx<'_, '_, '_> {
                 r
             }
             // `box p`: `p` binds in the box's contents (a move out of them is a move of that part, `BOX_STEP`).
+            // `deref!(p)` of a smart pointer other than a box: `p` binds in the target, where nothing moves.
+            k::PAT_BOX if self.fl(pat) & k::F_PAT_DEREF != 0 && self.cx.box_inner(ty).is_none() => {
+                let m = self.tb.pderef.get(&pat).is_some_and(|&o| o >> 31 != 0);
+                let (bp, inner) = self.deref_pat_step(pl, ty, m)?;
+                self.bind_at(self.kids(pat)[0], bp, inner, None, path)
+            }
             k::PAT_BOX => {
                 let (bp, inner) = self.box_deref(pl, ty)?;
                 path.push(crate::moves::BOX_STEP);

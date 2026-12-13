@@ -7,7 +7,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | module | seam | what the receiving stage needed |
 | --- | --- | --- |
 | `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
-| `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
+| `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), a crate root's own expansion (the `--test` harness, concorde-expand's EXPAND.md) after the root's items, expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
 | `splice/deleg` | expand -> resolve, ty | fn delegation: each delegated fn an `FN` (named by its rename or last segment, children kept), a list's `REUSE` kept with an `FN` per `REUSE_ITEM`, a glob's with an `FN` per fn of its trait (found by name); `concorde-check` `prep/deleg.rs` gives them signatures and bodies |
 | `splice/types` | expand -> resolve, ty | an expanded type macro of a header replaced by its output; a pattern type (`pattern_type!(T is P)`, no syntax of its own) keeps its `TY_MACRO` node with the base type as first child, except in impl headers (left unexpanded) |
 | `cfgattr` | expand -> ty | `#[cfg_attr(p, repr(C))]` becomes the `ATTR` node `repr` (payload = name, `tok_lo` = its first token), applied by the splice to each row it emits |
@@ -461,6 +461,19 @@ parentheses: 290 tokens, 114 merged nodes; defs, imports, entries and paths are 
 the edition of the item's crate (`mark_derive_edition`: a 2015 field `try` or `dyn`). Not done: pin ergonomics
 (`&pin` stays an `unsupported:` error at the splice; see the agent's report). A re-sweep of 233 tests/ui cases
 (macros, parser, hygiene, async-await, delegation, editions, ..) against front4's: 44 more pass, none fewer.
+
+**Status (2026-12-12, agent "crates").** Several crates (`docs/ARCHITECTURE.md`, "Several crates"): `Options::libs`
+(`concorde_load::LibCrate`: a library compiled from source with the user crate, its `(extern name, lib index)`
+dependencies and compile-time environment), `Options::libs_given` (each library's root as named on its command line)
+and `Options::user_externs` go to the loader (`LoadOptions::libs`, `user_externs`: crate ids after the std graph,
+the user crate last). The expander's `lib_roots` name the libraries' files for `file!` (`display_path`: an exact root,
+else the crate whose root's directory is the longest prefix). Nothing else in the front changed: every stage was
+already generic over crates (`CrateMap`, `crate_infos`: a library's extern prelude is its dependencies, its edition,
+cfgs and `#![no_std]` its own). A library's `env!` / `option_env!` read the environment its own build recorded
+(`Expander::env_sealed`: no fallback to this process's environment, as rustc reads it when it compiles the crate). A
+macro name no definition has is looked up among the crate's renaming `use` leaves (`use std::unreachable as never;`,
+`pub use two_macros::macro_one as bar;`, `concorde-expand` `scope.rs`, `renamed`: an index over the arena, extended as it
+grows, built only on a failed lookup, which the std graph never has).
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

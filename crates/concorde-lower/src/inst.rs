@@ -41,6 +41,21 @@ pub mod kind {
     /// (`coro.rs`, `lower_coro_move`), and its `Future::poll`.
     pub const CORO_MOVE: u8 = 10;
     pub const CORO_MOVE_SHIM: u8 = 11;
+    /// The vtable slot of a method that takes `self` by value (`def`, `args` as for `ITEM`): rustc's `VTableShim`,
+    /// which takes a pointer to the value (`closure.rs`, `lower_vtable_shim`).
+    pub const VSHIM: u8 = 12;
+}
+
+/// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its
+/// `Location` paths).
+#[derive(Clone, Debug)]
+pub struct LibKrate {
+    pub krate: u32,
+    /// Its root file as `Location`s name it: as named on its command line (after `--remap-path-prefix`), and as loaded.
+    pub file: String,
+    pub root: std::path::PathBuf,
+    /// Its `-C overflow-checks`.
+    pub overflow_checks: bool,
 }
 
 impl Key {
@@ -62,6 +77,9 @@ pub struct Env<'a> {
     /// `-C overflow-checks`: the arithmetic of the user crate's functions and closures and of std's
     /// `#[rustc_inherit_overflow_checks]` ones checks for overflow (`Cx::ovf`).
     pub overflow_checks: bool,
+    /// The library crates compiled from source with the user crate (`--extern`, aux crates), which count as the user's
+    /// (their failures fail the build, their `#[link]`s, exported fns and externally implementable items count).
+    pub libs: std::sync::Arc<[LibKrate]>,
     /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
     /// `AdtTable::build(dump, sworld)` done ahead (while the bodies are checked, say); `None` builds it here.

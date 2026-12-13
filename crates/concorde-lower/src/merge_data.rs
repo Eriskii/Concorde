@@ -1,8 +1,9 @@
 //! The merged module's data, laid out by what each item is rather than by which shard made it (`merge.rs`).
 //!
 //! Every byte a shard adds to its rodata or data image belongs to an item it logged when it made it (`Cx::items`):
-//! a byte string in rodata (`Cx::rodata`), an immutable data item (a `Location`, a vtable), a static's room, or a
-//! promoted constant's room (written by the function that made it). Shards make their own copies of what they share,
+//! a byte string in rodata (`Cx::rodata`), an immutable data item (a `Location`, a vtable), a static's room (with its
+//! value and the memory that value owns, `Cx::static_value`), or a promoted constant's room (written by the function
+//! that made it). Shards make their own copies of what they share,
 //! so the merge keeps one of each: rodata strings and immutable items by content (their relocations' targets in merged
 //! terms), statics by def, promoted constants by the function that made them and their place in it. Each kind is laid
 //! out after the base in a fixed order (strings by a hash of their bytes, then their bytes; statics by def; immutable
@@ -297,7 +298,8 @@ pub fn layout(
         for (i, &(it, h, r)) in items.iter().enumerate() {
             let next = uniq.len() as u32;
             let at = (s as u32, i as u32);
-            if rels_of(s, r).iter().any(|x| x.1.0 == NEW) {
+            // (A static is placed by def; its relocations to new items are written once every item is placed.)
+            if it.kind != ik::STATIC && rels_of(s, r).iter().any(|x| x.1.0 == NEW) {
                 if it.kind != ik::CONTENT {
                     return Err("lowering shards: a mutable data item points at a new one".into());
                 }
@@ -348,9 +350,10 @@ pub fn layout(
     }) {
         return Err("lowering shards: two shards made the same promoted constant".into());
     }
-    // Placed in that order, each with its relocations.
+    // Placed in that order, each with its relocations (a static's to new items later: `pending`).
     let mut off = vec![0u32; uniq.len()];
     let mut new_relocs: Vec<Reloc> = vec![];
+    let mut pending: Vec<(u32, usize, u32, u32)> = vec![];
     let mut statics: FxMap<u32, u32> = FxMap::default();
     for &u in &order {
         let x = &uniq[u as usize];
@@ -363,7 +366,11 @@ pub fn layout(
         data.extend_from_slice(bytes_of(s, it));
         items.push((o, it.len));
         for &(r, t, a) in rels_of(s, *r) {
-            new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
+            if t.0 == NEW {
+                pending.push((o + r, s, t.1, a));
+            } else {
+                new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
+            }
         }
         if x.kind == 0 {
             statics.insert(x.key.0 as u32, o);
@@ -421,6 +428,15 @@ pub fn layout(
             ids[s as usize][i as usize] = kat[k as usize];
         }
         later = rest;
+    }
+    // A static's value pointing at new items (its own memory, which follows it in its item; immutable data placed by
+    // content; other statics: `Cx::static_value`).
+    for (at, s, j, a) in pending {
+        let u = ids[s][j as usize];
+        if u == u32::MAX {
+            return Err("lowering shards: a static points at an item that was not placed".into());
+        }
+        new_relocs.push(Reloc { at, target: RelocTarget::Data(off[u as usize]), addend: a });
     }
     for ((mp, (its, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
         mp.data = its.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();

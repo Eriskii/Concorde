@@ -100,10 +100,6 @@ impl Names for Facts {
     fn generics_count(&self, def: u32) -> usize {
         self.gen_total.get(def as usize).copied().unwrap_or(0) as usize
     }
-    fn param_default(&self, def: u32, i: usize) -> Option<u32> {
-        let p = self.param_defs.get(&def)?.iter().find(|&&p| self.param_index.get(&p) == Some(&(i as u32)))?;
-        self.param_default.get(p).copied()
-    }
     fn lifetimes(&self, def: u32) -> usize {
         self.lifetimes.get(&def).copied().unwrap_or(0) as usize
     }

@@ -102,6 +102,7 @@ impl Chk<'_> {
         let Some((aitem, iargs)) = self.trait_item(tr, &targs, aname, NS_TYPE, 0) else {
             return self.unsupported(bi, "qualified path: associated type not found");
         };
+        let iargs = self.gat_args(bi, aitem, iargs, segs[nt]);
         let alias = self.s.tcx.alias(aitem, &iargs);
         let at = self.norm_aliases(bi, alias);
         self.push(Pending { kind: pk::PATHREL, body: bi as u32, node: g, a: at, b: 1, c: NONE, seen: 0, alive: true });
@@ -134,49 +135,50 @@ impl Chk<'_> {
 
     pub fn lower_assoc_path(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
-        let (base, name, tr_given): (u32, u32, Option<(u32, Vec<Option<u32>>)>) = if b.fl(n) & k::F_QSELF != 0 {
-            let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.fail_ty(bi) };
-            if segs.len() != nt + 1 {
-                return self.fail_ty(bi);
-            }
-            let base = self.lower_ty(bi, ty_node);
-            let tr = if nt == 0 {
-                None
-            } else {
-                let r = b.res[n as usize];
-                if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
+        let (base, name, tr_given, last): (u32, u32, Option<(u32, Vec<Option<u32>>)>, u32) =
+            if b.fl(n) & k::F_QSELF != 0 {
+                let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.fail_ty(bi) };
+                if segs.len() != nt + 1 {
                     return self.fail_ty(bi);
                 }
-                Some((res::payload(r), self.seg_args(bi, segs[nt - 1]).unwrap_or_default()))
+                let base = self.lower_ty(bi, ty_node);
+                let tr = if nt == 0 {
+                    None
+                } else {
+                    let r = b.res[n as usize];
+                    if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
+                        return self.fail_ty(bi);
+                    }
+                    Some((res::payload(r), self.seg_args(bi, segs[nt - 1]).unwrap_or_default()))
+                };
+                (base, b.payload[segs[nt] as usize], tr, segs[nt])
+            } else {
+                let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+                let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+                if rest != 1 || segs.len() < 2 {
+                    return self.fail_ty(bi);
+                }
+                let prefix = segs[segs.len() - 2];
+                let base = match res::class(r) {
+                    res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
+                    res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+                        self.w.ty_of[res::payload(r) as usize]
+                    }
+                    res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
+                        let d = res::payload(r);
+                        let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                        self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
+                    }
+                    res::DEF if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                        let d = res::payload(r);
+                        let given = self.seg_args(bi, prefix).unwrap_or_default();
+                        let args = self.complete_args(d, &given, false);
+                        self.adt(d, &args)
+                    }
+                    _ => return self.fail_ty(bi),
+                };
+                (base, b.payload[segs[segs.len() - 1] as usize], None, segs[segs.len() - 1])
             };
-            (base, b.payload[segs[nt] as usize], tr)
-        } else {
-            let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
-            let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
-            if rest != 1 || segs.len() < 2 {
-                return self.fail_ty(bi);
-            }
-            let prefix = segs[segs.len() - 2];
-            let base = match res::class(r) {
-                res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
-                res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
-                    self.w.ty_of[res::payload(r) as usize]
-                }
-                res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
-                    let d = res::payload(r);
-                    let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
-                    self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
-                }
-                res::DEF if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
-                    let d = res::payload(r);
-                    let given = self.seg_args(bi, prefix).unwrap_or_default();
-                    let args = self.complete_args(d, &given, false);
-                    self.adt(d, &args)
-                }
-                _ => return self.fail_ty(bi),
-            };
-            (base, b.payload[segs[segs.len() - 1] as usize], None)
-        };
         let owner = self.bi_def_chain(bi);
         // The trait: explicit, else a bound of the owner (or the impl's trait for `Self::Assoc`) that provides `name`.
         let (tr, targs) = match tr_given {
@@ -191,7 +193,25 @@ impl Chk<'_> {
             },
         };
         let Some((item, iargs)) = self.trait_item(tr, &targs, name, NS_TYPE, 0) else { return self.fail_ty(bi) };
+        let iargs = self.gat_args(bi, item, iargs, last);
         self.assoc_alias(bi, item, &iargs)
+    }
+
+    /// The arguments of the associated type `item` (a generic one, `type Member<T>`): the trait's `iargs` and the
+    /// ones its segment `seg` writes (`Member::<f32>`), a fresh variable for each left out. The segment's arguments
+    /// were dropped, so `<F as Family>::Member::<f32>` was `Member` without them and none of its bounds applied.
+    fn gat_args(&mut self, bi: usize, item: u32, mut iargs: Vec<u32>, seg: u32) -> Vec<u32> {
+        let own = self.w.gen_own[item as usize] as usize;
+        if own == 0 || iargs.len() >= self.w.gen_total[item as usize] as usize {
+            return iargs;
+        }
+        let given = self.seg_args(bi, seg).unwrap_or_default();
+        let fresh = self.fresh_args(item);
+        let start = iargs.len();
+        for (j, &f) in fresh.iter().enumerate().skip(start) {
+            iargs.push(given.get(j - start).copied().flatten().unwrap_or(f));
+        }
+        iargs
     }
 
     fn fail_ty(&mut self, bi: usize) -> u32 {

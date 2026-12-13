@@ -175,7 +175,7 @@ its core first (the load 23.7 -> 21.9 ms at load 18-20).
 compiler_builtins, hashbrown, std_detect, rustc_demangle, addr2line, gimli, object, memchr, miniz_oxide, adler2,
 libc, unwind, panic_unwind, panic_abort, cfg_if, the two shims, then proc_macro and rustc_literal_escaper if asked for,
 then libtest's test, getopts and rustc_std_workspace_std if asked for: `LoadOptions::test`, set by the driver when the
-program says `extern crate test`), then the user crate. The user crate's dependencies are core, alloc, std, libc,
+program says `extern crate test` or is built with `--test`), then the user crate. The user crate's dependencies are core, alloc, std, libc,
 compiler_builtins, panic_unwind and those of the optional crates that are loaded (`extern crate libc;` names the std
 graph's libc). A level's files are the module files of the previous level's files in file order and item
 order, then its includes in token order. The same file may appear twice when two crates include it

@@ -62,7 +62,9 @@ above codegen.
 - **Few round trips.** A CPU round trip costs ~0.2 ms; a dependent dispatch ~1 us. Stages encode into one
   command buffer, with counts kept on the GPU (`Len::device` + indirect dispatch, ~4.5 us per op). Read sizes
   back only when unavoidable; prefer worst-case-bounded allocation plus a GPU overflow flag.
-- **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation).
+- **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation). The profile-guided
+  build (`crates/concorde-driver/tools/pgo.sh`, trained on std builds) takes 4-10% off the CPU stages' work with the
+  same output (`SPEED.md`, "Speed round four").
 - **Measure every stage** in a per-run timing breakdown, so the critical path is always visible. `concorde build
   --timings` prints it as a scoreboard: wall ms per stage (marked cpu or gpu), how many bodies got through each stage,
   the most common failure causes per stage, and what was emitted; `concorde scoreboard [file.rs]` prints the same for a
@@ -192,6 +194,59 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 - **MIR:** typed CFG with places, drops and unwinding; borrowck as per-body bitset dataflow.
 - **Mono and codegen:** mono as a worklist fixpoint; codegen per function (measure → scan → emit); Mach-O
   linking against libSystem (std needs libc).
+
+## Several crates
+
+A build compiles every crate the program links from source, in the one process that writes the executable: the std
+graph (`concorde-load`'s `STD_GRAPH`), the library crates the program names, and the program's own crate. No crate is
+compiled on its own and kept. A library's build, `concorde build lib.rs --crate-type lib` (any library type, or
+`#![crate_type = ".."]`), compiles nothing and touches no GPU: it writes a manifest (`lib<name>.rlib` in `--out-dir`,
+or `-o`; text, `concorde-lib 1`, `concorde-driver/src/libs.rs`) naming the crate's root source, crate name, edition,
+cfgs, overflow checks, `--extern`s, `-L` directories, compile-time environment (`--env-set`, and the `CARGO_*` and
+`OUT_DIR` of its build) and `-l` libraries. A program's build reads the manifests of its `--extern name=PATH`s (a
+manifest, or a `.rs` source taken with the program's own settings) and of the crates its `extern crate name;` items
+find in its `-L` directories (`libname.rlib`), follows their own externs, and loads them all with the std graph.
+
+- **Crate ids and the graph.** The loader's crates are the 25 std graph rows, then the libraries
+  (`LoadOptions::libs`, in the order the driver found them), then the program's crate, always last. A library's row
+  is built like the program's: its dependencies (the resolver's extern prelude and the expander's macro search
+  order) are the sysroot crates (`core`, `alloc`, `std`, `libc`, `test`, ...; the front drops the ones not loaded)
+  and its libraries under their extern names. Every later stage is generic over crates (std has twenty): one arena
+  range per crate, a cfg set per crate, the edition per crate (keyword marking in the loader and the expander,
+  the resolver's paths and injected prelude), `#![no_std]` / `#![no_core]` read from each root.
+- **Names.** A crate's name is `--crate-name`, else `#![crate_name]`, else its file stem; the name it is imported
+  under may differ (`--extern alias=libfoo.rlib`, `aux-crate: alias=foo.rs`). `type_name`, `module_path!`, def paths
+  and v0 symbols spell the crate name. Crate roots carry no disambiguator in symbols (as for std): two crates of one
+  name in one build would share symbol names (rustc separates them by `-C metadata`), not supported yet.
+- **`extern crate`, the extern prelude, `$crate`.** `extern crate name [as alias];` resolves through the crate's
+  extern prelude, and an `extern crate` at the root adds to it, as in rustc. A crate found through `-L` is in the
+  extern prelude of the crate that names it (rustc adds it only through the `extern crate` item: a difference only
+  for programs rustc rejects). `$crate` names the crate of the macro's definition through hygiene (the expander's
+  syntax contexts, `Hygiene::ctx_crate`), as for std's macros.
+- **Macros across crates.** `#[macro_export]` macros are exported by `(crate, name)`; a bare macro name looks at the
+  textual scope of its crate, then the exported macros of the crate and its dependencies (std first): what `#[macro_use]
+  extern crate` and 2018's `use krate::mac;` give a program rustc accepts; `krate::mac!` and `$crate::mac!` go to that
+  crate's exports. A library's `#[macro_use]` that shadows one of std's prelude macros is not modelled.
+- **Files.** `file!()` and panic locations name a library's files from its root as named on its own command line (the
+  manifest's `given`), as rustc embeds the path it compiled the library with.
+- **Flags per crate.** Edition, cfgs (`debug_assertions`, `overflow_checks`, `ub_checks` from its codegen options) and
+  its arithmetic's overflow checks (lowering's `LibKrate`) are each crate's own; the panic strategy and the native link
+  are the program's (plus the libraries' `-l`s and `#[link]`s).
+- **Linking.** Every library is linked, with the std crates it needs; its functions' failures fail the build as the
+  program's do, and its `#[no_mangle]` / `#[export_name]` fns, `#[panic_handler]` and externally implementable items
+  count as the program's.
+- **Cost.** A library is one more crate of the std graph's kind: the same stages run once over all crates, so a build
+  with libraries costs what the same code costs in one crate (`docs/SPEED.md`, "Several crates").
+
+**Cargo, later** (designed, not built). Cargo runs `rustc --crate-name foo --edition 2021 src/lib.rs --crate-type lib
+--emit=dep-info,metadata,link -C metadata=H -C extra-filename=-H --out-dir target/debug/deps -L dependency=.. --extern
+bar=target/debug/deps/libbar-H.rlib --cfg 'feature="x"'` per library, then the same for the binary. With a
+rustc-compatible entry point (`RUSTC=concorde-rustc`: rustc's flags, `--emit`, `--print`, `-vV`), each library
+invocation writes its manifest under every name cargo expects (`libfoo-H.rlib`, `libfoo-H.rmeta`) and a `.d` dep-info
+file listing its sources (the loader knows them: `Loaded::files`), capturing `CARGO_*` and `OUT_DIR`; the binary's
+invocation compiles the whole graph from source in one process. `-C metadata` becomes the crate disambiguator in
+symbols (two versions of one crate). Build scripts are binaries, built and run like any program. Proc-macro crates
+need a host library the compiler loads (the proc-macro work).
 
 ## Future: resident mode and what fast compiles enable
 

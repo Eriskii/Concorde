@@ -118,6 +118,8 @@ pub struct Stats {
     pub reach_funcs: usize,
     pub reach_statics: usize,
     pub all_statics: usize,
+    /// Of the statics `main` reaches, those whose value is data (`Cx::static_value`): no initializer runs for them.
+    pub data_statics: usize,
     /// Function ids of the roots (`Opts::roots`, in order), and how many of them were stubbed.
     pub root_fids: Vec<u32>,
     pub roots_stubbed: usize,
@@ -166,6 +168,25 @@ fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
     })
 }
 
+/// The user crate's fn with a live `#[rustc_main]`, rustc's entry point before any `main` (`rustc_passes::entry`): the
+/// test harness's (`concorde_expand`'s `expand_test_harness`, which also removes the crate's own under `--test`).
+fn rustc_main(cx: &Cx) -> Option<u32> {
+    let a = &cx.prov.ex.arena;
+    (0..cx.w.defs.len() as u32).find(|&d| {
+        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && {
+            let node = cx.w.defs[d as usize].node;
+            let tl = cx.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+            cx.prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
+                a.children(f as usize).any(|c| {
+                    a.kind(c) == concorde_syntax::ast::ATTR
+                        && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
+                        && !cx.prov.ex.is_dead(c)
+                })
+            })
+        }
+    })
+}
+
 /// The fn a `use` at the user crate's root brings in as `main` (`use foo::bar as main;`): a path from the crate root
 /// (`crate::`, `self::` or, at the root, none), found by its def path. Globs and re-exports are not followed.
 fn imported_main(cx: &Cx) -> Option<u32> {
@@ -209,10 +230,18 @@ fn imported_main(cx: &Cx) -> Option<u32> {
             leaves.push((prefix, name));
         }
     }
+    // A path may also start at one of the crate's libraries (`pub use lib::f as main;`): by its extern name.
+    let specs = &cx.prov.refs.corpus.specs;
+    let deps = specs.get(cx.user_krate as usize).map_or(&[][..], |s| &s.deps[..]);
     leaves.into_iter().filter(|l| l.1 == "main").find_map(|(path, _)| {
         let segs: Vec<&str> = path.iter().map(String::as_str).skip_while(|s| matches!(*s, "crate" | "self")).collect();
-        let full = format!("{krate}::{}", segs.join("::"));
-        cx.f.paths.find(&full).find(|&d| cx.w.kind(d) == dk::FN && user(d))
+        let mut fulls = vec![format!("{krate}::{}", segs.join("::"))];
+        if let Some((_, lib)) = deps.iter().find(|d| Some(&d.0.as_str()) == segs.first())
+            && let Some(s) = specs.get(*lib)
+        {
+            fulls.push(format!("{}::{}", s.name, segs[1..].join("::")));
+        }
+        fulls.iter().find_map(|full| cx.f.paths.find(full).find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d)))
     })
 }
 
@@ -227,7 +256,8 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     }
 }
 
-/// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
+/// Whether the instance's source is in the user crate or a library compiled with it (drop glue and shims are
+/// compiler-made: never).
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
@@ -237,7 +267,7 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
         },
         _ => return false,
     };
-    cx.f.krate.get(def as usize) == Some(&cx.user_krate)
+    cx.in_user_crates(def)
 }
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
@@ -300,12 +330,15 @@ impl Drain {
                     continue;
                 }
                 let t_fn = Instant::now();
+                let psp = crate::prof::span(crate::prof::sp::FN);
                 let r =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
+                drop(psp);
                 let fn_ms = t_fn.elapsed().as_secs_f64() * 1e3;
                 if fn_ms > self.slow.0 && trace_on() {
                     self.slow = (fn_ms, describe(cx, &key));
                 }
+                let psp = crate::prof::span(crate::prof::sp::STENCIL);
                 let err = match r {
                     Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
                         let op = m.ops()[saved.0 + i];
@@ -320,6 +353,7 @@ impl Drain {
                         Some(format!("lowerer panicked: {}", msg.unwrap_or_default()))
                     }
                 };
+                drop(psp);
                 let c = class_of(cx, &key);
                 let log = (log0, log_at(cx));
                 let span = |m: &ModuleBuf, stubbed| Span {
@@ -404,6 +438,7 @@ pub fn lower_all<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
+        libs: env.libs,
         small_reserve: 0,
         coro: Default::default(),
         mangle: Default::default(),
@@ -434,20 +469,28 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
+        static_vals: std::env::var_os("CONCORDE_STATIC_DATA").is_none_or(|v| v != "0").then(FxMap::default),
     };
+    let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
     cx.reveal_field_opaques()?;
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: fix discriminants");
     cx.fix_discriminants()?;
+    drop(tsp);
     let mut st = Stats::default();
+    let tsp = concorde_cpu::trace::span("lower start: link libs");
     st.link_libs = cx.link_libs();
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: main, handler");
     let t0 = Instant::now();
-    let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
-    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    let main = rustc_main(&cx)
+        .or_else(|| user_fn(&cx, "main"))
+        .or_else(|| imported_main(&cx))
+        .ok_or("no `main` function in the user crate")?;
+    // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
+    // when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
-        .find(|&d| {
-            cx.w.kind(d) == dk::FN
-                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-                && cx.has_attr(d, "panic_handler")
-        })
+        .find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d) && cx.has_attr(d, "panic_handler"))
         .or_else(|| {
             cx.f.paths
                 .find("std::panicking::panic_handler")
@@ -464,10 +507,14 @@ pub fn lower_all<'a>(
         let f = cx.func_id(&mut m, Key::item(p, vec![]));
         m.set_personality(f);
     }
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: thread locals");
     // Thread-locals, with their initial bytes, before anything addresses them.
     for (d, e) in cx.thread_locals(&mut m) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: lang_start");
     let entry = match cx.lang_start_for(main) {
         Some(start) => {
             let f = m.declare_func();
@@ -477,6 +524,7 @@ pub fn lower_all<'a>(
         None => cx.func_id(&mut m, Key::item(main, vec![])),
     };
     m.entry_func = entry.0;
+    drop(tsp);
     drop(span);
     let (shard_names, inits, namer) = match env.ctx {
         // Every function lowered once, by the shards, without rounds (`shards::run`).
@@ -526,6 +574,10 @@ pub fn lower_all<'a>(
             let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
             let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
             for def in order {
+                if cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&def)) {
+                    st.data_statics += 1;
+                    continue;
+                }
                 let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
                 inits.push((FuncId(fid_of[&def]), off, t));
             }

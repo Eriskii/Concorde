@@ -3,8 +3,8 @@
 #
 #   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
 #
-# Builds the driver, check and front examples, then runs M1-M7, the std hello (two builds byte-identical, the
-# program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
+# Builds the driver, check and front examples, then runs M1-M8, M10 (several crates) and M11 (test programs built with
+# `--test`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
 # set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
 
@@ -33,11 +33,12 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-d
     { echo "gates: build failed" >&2; exit 1; }
 
 fail=0
-for set in m1 m2 m3 m4 m5 m6 m7 m8; do
+for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
     echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')"
+    echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 done
 
 tripped
@@ -80,11 +81,21 @@ det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p conco
 # The codegen kernels against their CPU twin (rule 0), random IR and the unwind tables included.
 cg=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-codegen --test cpu_twin --test unwind -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
-echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN}"
-case "$gpu_tests$det$cg" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
+# The parser kernels against their CPU ports (std's files, bodies, errors), and the reminder that a changed shader is
+# ported (`cpu_sync`: the shaders' hashes; three agents changed shaders and ported them, but nobody ran these).
+syn=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-syntax --test cpu_sync --test cpu_exact \
+    --test cpu_bodies --test cpu_errors -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN} | parser twin ${syn:-FAILED TO RUN}"
+case "$gpu_tests$det$cg$syn" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1
 echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (front_timing --digest lines hashed; see $OUT/digest.log)"
+# Every program built by both compilers is 1-2 GB a run (gate runs filled the disk once): when every gate passed, only
+# the logs stay, unless CONCORDE_GATES_KEEP is set.
+if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
+    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do rm -rf "$OUT/$set"; done
+    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello"
+fi
 tripped
 exit "$fail"

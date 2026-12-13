@@ -37,6 +37,12 @@ agents, so every number says what the load was.
   process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
   the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
   whole builds.
+- Lowering alone: `CONCORDE_LOWER_REPEAT=N concorde build hello.rs` lowers everything N times from copies of its
+  inputs before the real lowering and prints each run's wall, the shards' part, process CPU time and a hash of the
+  merged module. `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
+  inclusive time, calls; about 40 ns per span, so the small kinds are inflated: confirm with the repeat runs).
+- The profile-guided compiler: `crates/concorde-driver/tools/pgo.sh` (about 3 minutes) builds `target/pgo/concorde`
+  (round four: 4-10% less CPU in the check and lowering, the same executables).
 
 ## Headline numbers
 
@@ -1542,6 +1548,159 @@ tables and the lexer give 4-6 ms. Not measured on a quiet machine (there was non
   serial map inserts).
 - Item rounds: seven rounds of fixed costs (derives, a parser call, cfg and scan; 0.9 ms each), and round 0's first
   waves at 0.5-1 ms each with the parser buffers' prefault thread faulting beside them.
+
+## Speed round four (2026-12-12, agent "speed4")
+
+Measured under heavy load all session (load 17-23 from other agents' builds and sweeps; every build waited 0.3-0.6 s
+for another process's GPU lock, which `total - ctx` leaves out; the disk was full for a while). Interleaved runs,
+medians (minimums in brackets), every run kept (`.worktrees/speed4-scratch/bench.py`, now also with trace-derived CPU
+sums, `--trace`).
+
+**Tools added.** `CONCORDE_LOWER_REPEAT=N` lowers everything N times from copies of its inputs before the real
+lowering and prints each run's wall, process CPU and a hash of the merged module (the lowering twin of
+`CONCORDE_CHECK_REPEAT`; a run leaks a few hundred MB, which the process's end takes back). `CONCORDE_LOWER_PROF=1`
+prints exclusive and inclusive time per kind of lowering work summed over the shards (`concorde_lower::prof`, on the
+solver's span stack, so the solver's own spans appear too; about 40 ns per span when on, one relaxed load when off).
+Lowering's start has trace spans per step.
+
+**Where lowering's CPU goes.** The profile is flat (16 shards, 485 ms instrumented): calls' own work 12%, per-function
+setup and the rest of `lower_key` 11%, adjustments 10%, uncached substitution and normalization (`Cx::mono`) 9%,
+uncached layouts 6%, paths (mostly consts) 5%, blocks 5%, `Fx::finish` 4%, the solver's driven roots 4%; nothing
+else above 3%. What changes with the shard count (the repeat harness, load 20): 2 shards 170 ms wall and 350 ms of
+process CPU, 6 shards 74 / 419, 12 shards 46 / 475-491, 16 shards 42 / 527. Per call, everything costs 45-60% more on
+16 shards than on 2 (calls' own work 293 -> 461 ns, layout misses 645 -> 968 ns, `body_of` 76 -> 134 ns): the 12
+slower cores, shared caches and the other processes. Work done twice across shards is a smaller part: layout misses
+18.9k -> 28.7k, driven solver roots 16.8k -> 24.2k (about 15 ms of CPU), and the shards' system time 7 -> 41 ms.
+
+**Tried and dropped** (each measured, none moved the numbers):
+
+- A shard-wide memo of `Cx::mono` by type and interned arguments: uncached calls 323k -> 118k, but lowering alone
+  (32 runs each, load 17-20) 42.76 -> 42.99 ms wall, 536 -> 536 ms CPU. The profile's span cost had made the small
+  categories look large; string copies on calls (`Cx::path`, `Cx::name_of`) likewise.
+- Lowering's start (1.6-5.8 ms) is mostly the thread-locals' first const evaluation (1.8-2.6 ms: lowering
+  `LOCAL_PANIC_COUNT`'s initializer, the base context's first function, with 0.6-0.9 ms of system time). Its scratch
+  module and interpreter stack made ahead during the check did not change it.
+- The CPU parser's jobs as claimed phases (`Pool::broadcast_claimed` with a gate that waits only for the workers that
+  entered the job, so a worker that never starts holds nothing up; tested against `cpu_deep`): item expansion 26.8 ->
+  26.3 ms, the body step 31.1 -> 31.3, total - ctx 221.0 -> 220.8 (21 runs each, load 20-23). Calls under 24k tokens
+  already run on the calling thread (`SMALL_PARSE`); the calls on 18 threads are 10 per build, 0.25-3.3 ms each. Kept
+  as a patch only (`speed4-scratch/gates.patch`).
+- `-Ctarget-cpu=native` (apple-m5) on top of the profile-guided build: lowering 38.11 -> 37.98 ms, the check 28.27 ->
+  28.16; LLVM's hot/cold splitting: 36.80 -> 36.73. Not used.
+
+**Changed:**
+
+1. **Profile-guided builds** (`crates/concorde-driver/tools/pgo.sh`): an instrumented compiler trained on std hello
+   (twice), a `--test` build and an M4 program, then built with `-Cprofile-use` (3 minutes; rustup's `llvm-tools`). The
+   same executables (std hello byte-identical). The check alone 33.48 -> 30.09 ms (CPU 481 -> 437, 24 runs each),
+   lowering alone 41.29 -> 37.97 (CPU 525 -> 479), and whole builds (21 each, load 21-23): total - ctx 219.3 (212.1)
+   -> 211.6 (198.5), the check 33.6 -> 31.1, lowering 39.8 -> 38.5, tables 11.7 -> 10.5, bodies prep 8.5 -> 7.9, item
+   expansion 21.6 -> 20.5. The plain `cargo build --release` is unchanged; making the profile the default (a profile
+   in the repository and `-Cprofile-use` in `.cargo/config.toml`, retrained after large merges) is the lead's call.
+2. **The replay beside the merge**: what `main` reaches is replayed from the shards' logs on a thread of its own as soon
+   as the merge has placed the functions, beside the copy of the ops and the data layout (`merge::merge`'s `beside`),
+   instead of after them: 0.4-0.7 ms off lowering's serial tail.
+3. **Lowering's module made beside the check** (the driver thread is idle there once the signature consts are
+   prepared): module alloc 0.1-0.3 -> 0 ms.
+
+**Altogether**, main (3f755bb) against this branch built plainly and with `pgo.sh`, interleaved, 21 runs each, load
+17-20, every run waited for another process's GPU lock (ms; minimums in brackets):
+
+| | main | branch | branch, profile-guided |
+| --- | ---: | ---: | ---: |
+| total - ctx | 217.1 (211.0) | 218.9 (211.3) | 206.5 (201.9) |
+| wall - ctx | 230.1 (223.9) | 231.8 (223.0) | 220.1 (214.2) |
+| front: load | 24.8 | 25.4 | 24.4 |
+| front: expand | 26.0 | 27.1 | 25.3 |
+| front: bodies | 31.7 | 31.7 | 31.4 |
+| tables | 11.8 | 11.8 | 10.5 |
+| bodies prep | 8.6 | 8.5 | 7.5 |
+| type check | 32.3 | 32.1 | 29.6 |
+| lower | 39.7 | 39.0 | 36.1 |
+| of which what main reaches (after the merge) | 0.40 | 0.01 | 0.01 |
+| codegen + link + sign | 4.9 | 5.0 | 4.5 |
+| exit (wall - total) | 12.7 | 12.1 | 13.6 |
+
+The plain branch is within the noise of main (lowering -0.7 ms, the front's expansion +1.1 in this set); the
+profile-guided build is 10.6 ms (5%) faster, mostly in the check, lowering and the tables.
+
+**Lowering's serial tail** (one trace, after the shards end; about 7 ms with 1-3 cores busy): the shards' keys 0.45 (in
+parallel), the claims' order and rodata 0.5, the merge's places 0.4, data and ops 1.9-2.3 (bound by the data layout on
+one thread, 1.3-1.6 ms, while the copy threads wait 0.9 ms for it), the entry wrapper and names 0.3, what the
+executable keeps 0.75-0.8, the symbols of what it keeps 1.4 (on the pool, one shard's interner per job). The strip plan
+and the symbols need the merged module and the entry wrapper; the data layout's dedup by content is serial. Each is
+under 2 ms.
+
+**The GPU, stage by stage, against today's measured costs:**
+
+- The check (31-33 ms on 16 threads, 440-490 ms of CPU, flat): the lockstep GPU rounds lost to their 0.25-0.55 ms
+  round trips (up to 29 rounds per chunk), and a branchy GPU step costs about 500 ns. Only a fully resident round
+  (unify, decide, apply, the solver's root cache, method probes and calls on the GPU, `TYPES.md`) could win; that is a
+  rewrite of the checker, not a kernel.
+- Lowering (36-40 ms): emission on the GPU (`CONCORDE_FLAT=gpu`) is built and does not win: emission is 10-15% of
+  lowering, the world queries the CPU walk makes (layouts, instances, consts) are the rest.
+- Code generation (5 ms): the GPU back end's 2.2-2.7 ms of GPU time is lost to the 16 ms of making the merged module's
+  512 MB of buffers resident; with buffers sized to the module (40 MB of ops) the whole call would still be about 8 ms
+  (encode, wall, touching the written pages) against the twin's 5.
+- The front already parses, resolves and collects on the GPU; the CPU's share there is expansion and the CPU parser,
+  both bound by dependent rounds.
+
+So no stage has a GPU kernel that clearly wins at today's costs, and none was built. The GPU is idle from the end of
+the front to the end of the build (about 75 ms); what could use it is work that does not depend on the check's results.
+
+**Next, by what the measurements show:**
+
+- Make the profile-guided build the one that is measured and shipped (above); retrain it after large merges.
+- Lowering's work done twice across shards (layouts, solver roots: about 15 ms of CPU, 1 ms of wall) and the shards'
+  system time (41 ms of CPU: their modules' and caches' first-touch faults).
+- The thread-locals' first const evaluation at lowering's start (1.8-2.6 ms on the critical path).
+- The merge's data layout on several threads (1.3-1.6 ms, serial).
+
+## What `--test` adds (2026-12-12, agent "harness", measured only)
+
+A test build compiles libtest (`test`, `getopts`, `rustc_std_workspace_std`: about 280 KB of source, 421 bodies)
+with the std graph every run, and its harness reaches much more of std than `println!` does. Std hello against a
+one-test `--test` build and hello built with `--test` (`concorde-expand` EXPAND.md, "Test harness"), medians of 21
+interleaved fresh builds, load 12-17 (other agents' builds and GPU work; `front-ctx` and `tot-ctx` leave out the wait
+for the GPU lock, which the front's `ctx` holds):
+
+| ms | total - ctx | front - ctx | load | expand | front bodies | tables | check | lower | codegen |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| hello | 223.1 | 116.1 | 23.3 | 28.1 | 31.1 | 11.9 | 34.6 | 41.9 | 5.1 |
+| one test, `--test` | 234.9 | 118.2 | 23.5 | 28.5 | 31.7 | 12.0 | 35.0 | 49.0 | 7.1 |
+| hello, `--test` | 236.4 | 120.5 | 23.5 | 29.4 | 31.8 | 12.1 | 34.7 | 48.4 | 6.9 |
+
+So about +12 ms (5%): the front (libtest's files go through the same parallel loader, expansion and body steps) about
+2 ms, the check under 1 ms, lowering 7 ms and codegen 2 ms. Lowering and codegen grow with what `main` reaches: 17,867
+functions against 9,743 (the harness's threads, channels, `getopts`, formatting and the `TestDescAndFn` collections),
+24,183 generic instances against 19,796, 67,681 functions emitted against 62,239; the non-generic functions lowered
+grow by 311 only. That work scales with the lowering shards: on 4 threads (9 runs) lowering is 106.7 -> 129.4 ms
+(+23 ms) against +7 ms on 16.
+
+## Several crates (2026-12-12, agent "crates")
+
+A program with library crates (`docs/ARCHITECTURE.md`, "Several crates") compiles them from source in its own build,
+as more crates of the std graph's kind: every stage already runs once over all crates, so splitting code into crates
+should cost nothing extra. Measured with a generated program (`crates/concorde-driver/tools/several_crates.py OUT`):
+three libraries of 40 items each (structs with derived `Debug`/`Clone`/`PartialEq`, generic methods over `HashMap`, a
+trait with a default method, `Display`, boxed trait objects, sorting), 2,423 lines in all, and a `main` that uses
+every item; the same code once as four crates (`extern crate`, `-L`) and once as one crate (each library an inline
+`mod`). Both print rustc's output. Medians of 11 interleaved fresh builds, load average 17-19, every run waited for
+the GPU lock (other agents' builds), so the lock wait (the front's `ctx`, 590-610 ms) is taken out ("net" = total -
+ctx):
+
+| build | net | load | expand | bodies | resolve | collect | tables | check | lower | codegen |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| one crate | 270.7 | 23.7 | 22.5 | 39.8 | 8.6 | 7.5 | 13.1 | 41.1 | 68.0 | 10.7 |
+| four crates | 276.9 | 23.3 | 22.6 | 39.7 | 10.0 | 7.7 | 13.8 | 40.4 | 70.5 | 10.5 |
+| std hello | 229.4 | 24.2 | 22.1 | 31.5 | 9.6 | 7.1 | 13.0 | 36.5 | 44.4 | 5.2 |
+
+Four crates cost 6 ms (2%) more than one, within the run-to-run spread of these stages under this load (resolve
++1.4 ms, lower +2.5). A library's own build (`concorde build lib.rs --crate-type lib`, which writes its manifest and
+compiles nothing) takes 5 ms with `CONCORDE_BOOT=0` (6 ms without: the boot constructor starts the device, which the
+process ends before it is used; a later change could skip the boot for library builds in the constructor itself).
+The std hello is unchanged: 222.3 ms on main (3d787a7) against 221.5 ms here (total - ctx, medians of 15 interleaved
+builds, load 20), and the two executables are byte-identical.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

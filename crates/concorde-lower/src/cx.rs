@@ -27,9 +27,15 @@ pub struct Cx<'a> {
     pub strs: HashMap<Vec<u8>, u32>,
     pub vtables: FxMap<(u32, u32), u32>,
     pub statics: FxMap<u32, u32>,
-    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
+    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`, but for those
+    /// whose value is data.
     pub static_list: Vec<(u32, u32, u32)>,
+    /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
+    /// module, whose statics get their values from the const evaluator (`ceval.rs`), and with `CONCORDE_STATIC_DATA=0`.
+    pub static_vals: Option<FxMap<u32, ()>>,
     pub user_krate: u32,
+    /// The library crates compiled with it (`Env::libs`).
+    pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
     /// Bytes `Fx::new` reserves for narrow slots (a retry of a function with too many slots; 0 normally).
     pub small_reserve: u32,
     /// The user's root file as named on the command line (for `Location`s).
@@ -42,7 +48,7 @@ pub struct Cx<'a> {
     /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
     /// overflow assertions.
     pub ovf: bool,
-    /// The user crate's exported fns by symbol (`exported_fn`), once looked up.
+    /// The exported fns of the user crate and its libraries by symbol (`exported_fn`), once looked up.
     pub exported: Option<HashMap<String, u32>>,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
@@ -118,6 +124,7 @@ impl<'a> Cx<'a> {
     /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
     /// it is a root, see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, mut key: Key) -> FuncId {
+        let _p = crate::prof::span(crate::prof::sp::FUNC_ID);
         // A use of an implemented EII declaration is a use of its implementation.
         if key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
@@ -147,6 +154,7 @@ impl<'a> Cx<'a> {
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
+        let _p = crate::prof::span(crate::prof::sp::BODY_OF);
         if !self.sess.typed.contains_key(&def) {
             let t = std::time::Instant::now();
             let tcx = &mut self.lc.tcx.solver.tcx;
@@ -250,21 +258,25 @@ impl<'a> Cx<'a> {
     pub fn overflow_checks(&mut self, key: &Key) -> bool {
         use crate::inst::kind;
         const INHERIT: &str = "rustc_inherit_overflow_checks";
-        if self.user_ovf {
-            return true;
-        }
-        let user = |cx: &Self, def: u32| cx.f.krate.get(def as usize) == Some(&cx.user_krate);
+        // The user crate's `-C overflow-checks`, or a library's own (`Env::libs`); `None` for std's crates.
+        let own = |cx: &Self, def: u32| cx.user_crate_ovf(cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX));
         match key.kind {
             kind::ITEM => {
                 if matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
                     return true;
                 }
-                !(user(self, key.def) || self.has_attr(key.def, INHERIT))
+                match own(self, key.def) {
+                    Some(o) => o,
+                    None => self.user_ovf || !self.has_attr(key.def, INHERIT),
+                }
             }
             kind::CLOSURE | kind::CORO | kind::CORO_MOVE => {
                 let Some(&(owner, node)) = self.sess.closures.get(&key.def) else { return true };
-                if user(self, owner) {
-                    return false;
+                if let Some(o) = own(self, owner) {
+                    return o;
+                }
+                if self.user_ovf {
+                    return true;
                 }
                 // The attribute on the closure expression (`#[rustc_inherit_overflow_checks] |a, b| a + b`): the
                 // parser makes an expression's outer attributes the leaves right before it in its parent.
@@ -292,6 +304,24 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether crate `k` is the user crate or a library compiled from source with it (`Env::libs`).
+    pub fn is_user_crate(&self, k: u32) -> bool {
+        k == self.user_krate || self.libs.iter().any(|l| l.krate == k)
+    }
+
+    /// Whether def `d` is in the user crate or such a library.
+    pub fn in_user_crates(&self, d: u32) -> bool {
+        self.f.krate.get(d as usize).is_some_and(|&k| self.is_user_crate(k))
+    }
+
+    /// The `-C overflow-checks` of crate `k` when it is the user crate or a library compiled with it.
+    pub fn user_crate_ovf(&self, k: u32) -> Option<bool> {
+        if k == self.user_krate {
+            return Some(self.user_ovf);
+        }
+        self.libs.iter().find(|l| l.krate == k).map(|l| l.overflow_checks)
+    }
+
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
     pub fn link_name(&self, def: u32) -> Option<String> {
         self.attr_str(def, "link_name")
@@ -304,10 +334,7 @@ impl<'a> Cx<'a> {
         if self.exported.is_none() {
             let mut m = HashMap::new();
             for d in 0..self.w.defs.len() as u32 {
-                if self.f.krate.get(d as usize) != Some(&self.user_krate)
-                    || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN)
-                    || self.is_foreign(d)
-                {
+                if !self.in_user_crates(d) || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN) || self.is_foreign(d) {
                     continue;
                 }
                 if let Some(s) = self.attr_str(d, "export_name") {
@@ -327,7 +354,7 @@ impl<'a> Cx<'a> {
     pub fn link_libs(&self) -> Vec<String> {
         let mut v: Vec<String> = vec![];
         for d in 0..self.w.defs.len() as u32 {
-            if self.f.krate.get(d as usize) != Some(&self.user_krate) || self.w.kind(d) != dk::FOREIGN_MOD {
+            if !self.in_user_crates(d) || self.w.kind(d) != dk::FOREIGN_MOD {
                 continue;
             }
             for c in self.item_attr_nodes(d, "link") {

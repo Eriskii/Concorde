@@ -59,7 +59,9 @@ struct Phase<'a> {
     vtables: &'a FxMap<(u32, u32), u32>,
     statics: &'a FxMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
+    static_vals: &'a Option<FxMap<u32, ()>>,
     user_krate: u32,
+    libs: &'a std::sync::Arc<[crate::inst::LibKrate]>,
     user_file: &'a str,
     panic_abort: bool,
     user_ovf: bool,
@@ -156,6 +158,7 @@ fn start_cx<'a>(
         statics: ph.statics.clone(),
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
+        libs: ph.libs.clone(),
         small_reserve: 0,
         coro: Default::default(),
         mangle: Default::default(),
@@ -186,6 +189,7 @@ fn start_cx<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
+        static_vals: ph.static_vals.clone(),
     }
 }
 
@@ -299,7 +303,9 @@ pub(crate) fn run<'a>(
         vtables: &cx.vtables,
         statics: &cx.statics,
         static_list: &cx.static_list,
+        static_vals: &cx.static_vals,
         user_krate: cx.user_krate,
+        libs: &cx.libs,
         user_file: &cx.user_file,
         panic_abort: cx.panic_abort,
         user_ovf: cx.user_ovf,
@@ -336,8 +342,10 @@ pub(crate) fn run<'a>(
             let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
             let mut sh = Shard::new(j)?;
             let span = trace::span_with(|| format!("lower: shard {i} work"));
+            crate::prof::enabled();
             sh.claim_work(pool, i, opts, fault)?;
             drop(span);
+            crate::prof::flush();
             let (placed, bound) = if flat_mode.emits() {
                 let sealed = sh.dr.flat.as_mut().and_then(|f| f.seal());
                 sent = true;
@@ -445,6 +453,9 @@ pub(crate) fn run<'a>(
         return Err(e);
     }
     drop(jobs);
+    if crate::prof::enabled() {
+        eprint!("{}", crate::prof::report());
+    }
     done::merged(cx, m, base, opts, st, outs, pool, claim_order, bm, flat_done, &start, t0, t_work)
 }
 

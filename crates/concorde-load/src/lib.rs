@@ -24,5 +24,5 @@ pub mod symbols;
 pub mod toks;
 pub mod walk;
 pub use driver::{LazyStats, Loader};
-pub use output::{Capacity, LoadOptions, Loaded, UserCrate};
+pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
 pub use stream::StreamStats;

@@ -196,6 +196,8 @@ impl<'w> Chk<'w> {
             closures: vec![],
             tail_coerce: vec![false; nn],
             padj: FxMap::default(),
+            pover: FxMap::default(),
+            pmut: Default::default(),
             cl_info: FxMap::default(),
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),

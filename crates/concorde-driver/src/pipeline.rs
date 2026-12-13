@@ -14,7 +14,7 @@ use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
-use concorde_load::UserCrate;
+use concorde_load::{LibCrate, UserCrate};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
@@ -38,10 +38,52 @@ pub struct Cfg {
     /// The user crate's edition and extra `--cfg`s.
     pub edition: u16,
     pub cfgs: Vec<String>,
-    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s).
+    /// `--test`: the user crate is built as rustc builds a test (cfg `test`, libtest's harness as the entry, libtest
+    /// compiled with the std graph); with `-Z panic-abort-tests` too (`Some(true)`), under `-C panic=abort` the
+    /// harness runs each test in a child process.
+    pub test: Option<bool>,
+    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s). The
+    /// directories are also where `extern crate name;` finds a library's manifest (`libs.rs`).
     pub lib_dirs: Vec<String>,
     pub libs: Vec<String>,
+    /// `--extern name[=path]`: library crates compiled from source with this one (`libs.rs`).
+    pub externs: Vec<(String, Option<String>)>,
+    /// `--crate-name`, `--crate-type`, `--out-dir` (where a library's manifest goes) and `--env-set` (`env!`).
+    pub crate_name: Option<String>,
+    pub crate_type: Option<String>,
+    pub out_dir: Option<String>,
+    pub env_set: Vec<(String, String)>,
+    /// `--remap-path-prefix FROM=TO` (the last matching one applies) and `--remap-path-scope` (`macro` or `all`, the
+    /// default, makes `file!` and panic locations show the remapped path).
+    pub remap: Vec<(String, String)>,
+    pub remap_scope: Option<String>,
     pub threads: usize,
+}
+
+impl Cfg {
+    /// `path` (as named on the command line) as `file!` and panic locations show it: rustc's `--remap-path-prefix`
+    /// applied to the path as given, when the scope includes macros.
+    pub fn shown_path(&self, path: &str) -> String {
+        let in_scope =
+            self.remap_scope.as_deref().is_none_or(|s| s.split(',').any(|x| matches!(x.trim(), "macro" | "all")));
+        if in_scope && let Some((from, to)) = self.remap.iter().rev().find(|(f, _)| path.starts_with(f.as_str())) {
+            return format!("{to}{}", &path[from.len()..]);
+        }
+        path.to_string()
+    }
+
+    /// The crate's `--cfg`s plus the cfgs its codegen options imply (`panic="abort"`, `debug_assertions`,
+    /// `overflow_checks`, `ub_checks`).
+    pub fn user_cfgs(&self) -> Vec<String> {
+        self.cfgs
+            .iter()
+            .cloned()
+            .chain(self.panic_abort.then(|| "panic=abort".to_string()))
+            .chain(self.debug_assertions.then(|| "debug_assertions".to_string()))
+            .chain(self.overflow_checks.then(|| "overflow_checks".to_string()))
+            .chain(self.ub_checks.then(|| "ub_checks".to_string()))
+            .collect()
+    }
 }
 
 fn ms(t: Instant) -> f64 {
@@ -125,8 +167,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
-    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it).
-    let name = abs.file_stem().unwrap().to_string_lossy().replace('-', "_");
+    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
+    // `--crate-name` or `#![crate_name]` says otherwise.
+    let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
+    let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
+    // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
+    let graph = crate::libs::graph(&abs, cfg)?;
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -143,19 +189,37 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         // rustc's `debug_assertions`, `overflow_checks` and `ub_checks`, one by one.
         debug: false,
         features: vec![],
-        cfgs: cfg
-            .cfgs
-            .iter()
-            .cloned()
-            .chain(cfg.panic_abort.then(|| "panic=abort".to_string()))
-            .chain(cfg.debug_assertions.then(|| "debug_assertions".to_string()))
-            .chain(cfg.overflow_checks.then(|| "overflow_checks".to_string()))
-            .chain(cfg.ub_checks.then(|| "ub_checks".to_string()))
-            .collect(),
+        // `--test` sets cfg `test` for the user crate only (not for the libraries it links).
+        cfgs: cfg.user_cfgs().into_iter().chain(cfg.test.is_some().then(|| "test".to_string())).collect(),
     });
-    opts.user_given = Some(cfg.file.clone());
-    // A program that links libtest (`extern crate test;`, for `test::black_box`) compiles it too.
-    opts.test = std::fs::read_to_string(&abs).is_ok_and(|s| names_extern_crate(&s, "test"));
+    // The root as `file!` and `Location`s show it: as named here, after `--remap-path-prefix`.
+    let shown = cfg.shown_path(&cfg.file);
+    opts.user_given = Some(shown.clone());
+    opts.libs = graph
+        .libs
+        .iter()
+        .zip(&graph.deps)
+        .map(|(m, deps)| LibCrate {
+            krate: UserCrate {
+                name: m.name.clone(),
+                root: m.root.clone(),
+                edition: m.edition,
+                debug: false,
+                features: vec![],
+                cfgs: m.cfgs.clone(),
+            },
+            externs: deps.clone(),
+            env: m.env.clone(),
+        })
+        .collect();
+    opts.libs_given = graph.libs.iter().map(|m| m.given.clone()).collect();
+    opts.user_externs = graph.user.clone();
+    // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
+    // it through libtest's harness) compiles it too.
+    opts.test = cfg.test.is_some()
+        || names_extern_crate(&user_src, "test")
+        || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
+    opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
@@ -211,6 +275,23 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
     let env_table = env_mode != "0";
     let user = user_crate(&dump)?;
+    // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
+    let lib_ids = lib_crates(&world.ld, graph.libs.len());
+    // The user crate's entry first (its `Location` paths), then the libraries'.
+    let user_entry = concorde_lower::inst::LibKrate {
+        krate: user,
+        file: shown.clone(),
+        root: abs.clone(),
+        overflow_checks: cfg.overflow_checks,
+    };
+    let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
+        .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
+            let krate = (*id)?;
+            let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
+            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks })
+        }))
+        .collect();
+    let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
     let env_thread = env_table.then(|| {
@@ -228,7 +309,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     });
     let specs = &world.corpus.specs;
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
-        let linked = linked_crates(specs, f, sw, user);
+        let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
         let defs = body_defs(f, sw, &linked);
         (linked, defs)
     };
@@ -354,6 +435,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // check.
     let mut sig = None;
     let beside = SigBeside::default();
+    let mut ahead = Ahead::default();
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -381,6 +463,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
+                ahead = Ahead::make(&world.ctx);
                 h.join().expect("type check thread")
             });
             drop(span);
@@ -585,7 +668,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         });
     }
     let t = Instant::now();
-    let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
+    let m = match ahead.module.take() {
+        Some(m) => m,
+        None => ModuleBuf::new(&world.ctx, LOWER_CAPS)?,
+    };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
@@ -595,6 +681,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         dump: &dump,
         tcx: p.tcx,
         user_krate: user,
+        libs: lib_krates.clone(),
         user_file: cfg.file.clone(),
         panic_abort: cfg.panic_abort,
         overflow_checks: cfg.overflow_checks,
@@ -610,6 +697,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         threads: cfg.threads,
         import_check: Some(crate::codegen::missing_of),
     };
+    crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();
@@ -693,8 +781,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Score::of_lowering(&ls, root_const)
         });
         let cg = || {
-            let names: Vec<String> = cfg.libs.iter().chain(&ls.link_libs).cloned().collect();
-            let libs = crate::native::NativeLibs::find(&names, &cfg.lib_dirs)?;
+            // The `-l`s and `-L`s of the library crates' manifests too.
+            let names: Vec<String> =
+                cfg.libs.iter().chain(graph.libs.iter().flat_map(|m| &m.link)).chain(&ls.link_libs).cloned().collect();
+            let dirs: Vec<String> =
+                cfg.lib_dirs.iter().chain(graph.libs.iter().flat_map(|m| &m.search)).cloned().collect();
+            let libs = crate::native::NativeLibs::find(&names, &dirs)?;
             let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs)?;
             let t_imports = ms(t);
             let mut runs = vec![];
@@ -815,6 +907,9 @@ fn check_repeat(
                 let mut c: Vec<_> = tb.padj.iter().collect();
                 c.sort_unstable();
                 c.hash(&mut s);
+                let mut c: Vec<_> = tb.pderef.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
                 let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
                 c.sort_unstable();
                 c.hash(&mut s);
@@ -858,8 +953,25 @@ fn check_repeat(
     }
 }
 
+/// The capacity of the module lowering merges into.
+pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
+
+/// Lowering's module, made on the driver thread (which holds the Metal context) while the check runs on its own.
+/// Empty when the check did not run beside.
+#[derive(Default)]
+struct Ahead {
+    module: Option<ModuleBuf>,
+}
+
+impl Ahead {
+    fn make(ctx: &concorde_gpu::MetalContext) -> Ahead {
+        let _span = trace::span("lowering's module (beside the check)");
+        Ahead { module: ModuleBuf::new(ctx, LOWER_CAPS).ok() }
+    }
+}
+
 /// User and system time of the process so far (ms).
-fn cpu_ms() -> f64 {
+pub(crate) fn cpu_ms() -> f64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage` fills the struct it is given.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -949,6 +1061,20 @@ impl AdtInputs<'_> {
     fn build(self) -> concorde_layout::AdtTable {
         concorde_layout::AdtTable::build(self.0, self.1)
     }
+}
+
+/// The crate index of each of the `n` library crates (`LoadOptions::libs`, after the std graph) among the crates the
+/// front kept (those with a loaded root; an empty root file has none).
+fn lib_crates(ld: &concorde_load::Loaded, n: usize) -> Vec<Option<u32>> {
+    let loaded =
+        |c: &concorde_load::output::CrateRow| c.root_file != u32::MAX && ld.file_node[c.root_file as usize] != u32::MAX;
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    (0..n)
+        .map(|i| {
+            let id = n_std + i;
+            ld.crates.get(id).filter(|c| loaded(c)).map(|_| ld.crates[..id].iter().filter(|c| loaded(c)).count() as u32)
+        })
+        .collect()
 }
 
 /// The crate index of the user crate: the last one the loader added.

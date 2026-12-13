@@ -13,6 +13,7 @@ mod chain;
 mod defer;
 mod defs;
 mod files;
+mod harness;
 mod jobs;
 mod merge;
 mod outs;
@@ -31,6 +32,7 @@ use std::collections::HashMap;
 pub use body::{BodyStats, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
+pub use harness::{HarnessCfg, HarnessStats};
 pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
 pub use stage::{StagePart, StagePlan};
@@ -176,6 +178,14 @@ pub struct Expander {
     /// The user crate's root file as loaded (canonical) and as named on the command line: `file!` shows the user's
     /// files the way rustc does, by the name given (`display_path`).
     pub user_root: Option<(std::path::PathBuf, String)>,
+    /// The same for the library crates compiled from source with the user crate (`--extern`, aux crates).
+    pub lib_roots: Vec<(std::path::PathBuf, String)>,
+    /// Crates whose `env!` / `option_env!` read their `CrateInfo::env` only, not this process's environment: the
+    /// libraries, whose env is that of their own build (rustc reads the environment when it compiles a crate).
+    pub env_sealed: Vec<u16>,
+    /// `use` leaves that rename (`use std::unreachable as never;`), by crate and new name, over the arena as far as it
+    /// was scanned: where a macro name no definition has is looked up (`scope.rs`, `renamed`).
+    pub(crate) renames: std::sync::Mutex<scope::Renames>,
     root_crate: HashMap<u32, u16>,
     by_name: HashMap<u32, Vec<u32>>,
     exports: HashMap<(u16, u32), u32>,
@@ -245,6 +255,9 @@ impl Expander {
             body_pending: vec![],
             files: vec![],
             user_root: None,
+            lib_roots: vec![],
+            env_sealed: vec![],
+            renames: Default::default(),
             root_crate,
             by_name: HashMap::new(),
             exports: HashMap::new(),

@@ -122,7 +122,12 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn peel(&mut self, pat: u32, mut pl: Pl, mut ty: u32) -> R<(Pl, u32)> {
-        for _ in 0..self.tb.padj.get(&pat).copied().unwrap_or(0) {
+        let over = self.tb.pderef.get(&pat).copied().unwrap_or(0);
+        for i in 0..self.tb.padj.get(&pat).copied().unwrap_or(0) {
+            if over >> i & 1 != 0 {
+                (pl, ty) = self.deref_pat_step(pl, ty, over >> 31 != 0)?;
+                continue;
+            }
             let pt = self.cx.pointee(ty).ok_or("pattern peels a non-reference")?;
             let tl = self.tl(ty)?;
             let v = self.load_v(pl, &tl);
@@ -131,6 +136,30 @@ impl Fx<'_, '_, '_> {
             ty = pt;
         }
         Ok((pl, ty))
+    }
+
+    /// One deref of a deref pattern (`deref_patterns`): a `Box`'s contents (builtin, rustc's `deref_pat_borrow_mode`),
+    /// else `*Deref::deref(&p)`, or `*DerefMut::deref_mut(&mut p)` when the pattern binds by `ref mut` inside.
+    pub fn deref_pat_step(&mut self, pl: Pl, ty: u32, want_mut: bool) -> R<(Pl, u32)> {
+        if self.cx.box_inner(ty).is_some() {
+            return self.box_deref(pl, ty);
+        }
+        let (t, p) = self.overloaded_deref(pl, ty, want_mut)?;
+        Ok((p, t))
+    }
+
+    /// The number of peel steps of pattern `pat` when every one is a `Box`'s deref (a move out of the contents is a
+    /// move of that part of the box), else `None`.
+    pub fn box_peels(&mut self, pat: u32, mut ty: u32) -> Option<u32> {
+        let n = self.tb.padj.get(&pat).copied().unwrap_or(0);
+        let over = self.tb.pderef.get(&pat).copied().unwrap_or(0);
+        for i in 0..n {
+            if over >> i & 1 == 0 {
+                return None;
+            }
+            ty = self.cx.box_inner(ty)?;
+        }
+        Some(n)
     }
 
     /// The variant a constructor-like pattern node names (its path child's resolution, or the node's own).
@@ -207,6 +236,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn test_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::TEST_PAT);
         let (pl, ty) = self.peel(pat, pl, ty)?;
         // A scrutinee of type `!` (`match return 1 { 2 => .. }`) is never reached.
         if self.cx.tkind(ty) == tk::NEVER {
@@ -273,7 +303,12 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_SLICE => self.test_slice(pat, pl, ty, fail),
             k::PAT_BOX => {
-                let (bp, inner) = self.box_deref(pl, ty)?;
+                let (bp, inner) = if self.fl(pat) & k::F_PAT_DEREF != 0 {
+                    let m = self.tb.pderef.get(&pat).is_some_and(|&o| o >> 31 != 0);
+                    self.deref_pat_step(pl, ty, m)?
+                } else {
+                    self.box_deref(pl, ty)?
+                };
                 self.test_pat(self.kids(pat)[0], bp, inner, fail)
             }
             k::PAT_OR => {
@@ -419,6 +454,11 @@ impl Fx<'_, '_, '_> {
     fn test_lit(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         if self.cx.tkind(ty) == tk::REF && self.tb.body.lit[pat as usize] == concorde_check::ast::lit::STR {
             return self.test_str_lit(pat, pl, fail);
+        }
+        // A string literal against a `str` place (`deref_patterns`).
+        if self.cx.tkind(ty) == tk::STR && self.tb.body.lit[pat as usize] == concorde_check::ast::lit::STR {
+            let d = self.addr(pl);
+            return self.compare_bytes(pat, d, Some(pl.meta.ok_or("str place without a length")?), fail);
         }
         if self.tb.body.lit[pat as usize] == concorde_check::ast::lit::BYTESTR {
             return self.test_bytes_lit(pat, pl, ty, fail);

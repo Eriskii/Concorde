@@ -20,7 +20,10 @@ impl Chk<'_> {
         let bt = match m {
             0 => x,
             1 => self.ref_(x, false),
-            _ => self.ref_(x, true),
+            _ => {
+                self.pmut.insert(g, ());
+                self.ref_(x, true)
+            }
         };
         self.unify(t, bt);
     }
@@ -89,37 +92,80 @@ impl Chk<'_> {
             }
             _ => {}
         }
-        // Everything else peels references off the matched type.
+        // Everything else peels references off the matched type, and with `deref_patterns` smart pointers too
+        // (rustc's `peel_off_references`; `docs/TYPES.md`, rule 260).
+        let dp = self.deref_patterns(bi);
+        let str_lit = kd == k::PAT_LIT && matches!(b.lit[n as usize], lit::STR | lit::BYTESTR);
+        // A type-relative path is resolved first: one that names an associated const (`i32::CONST_REF` of type
+        // `&[u8; 3]`) matches the type as it is, as a const path does (rustc's `AdjustMode::Pass`), a variant peels.
+        let rel = kd == k::PAT_PATH && b.rest[n as usize] & 0xFF != 0 && path_def_of(b, &kids, n).is_none();
+        if rel && !self.callee.contains_key(&g) {
+            match self.pathrel(bi, g, None) {
+                Fire::Done => {}
+                f => return f,
+            }
+        }
         let no_peel = match kd {
-            k::PAT_LIT => matches!(b.lit[n as usize], lit::STR | lit::BYTESTR),
+            k::PAT_LIT => str_lit && !dp,
             // A qualified path (`<i32 as Foo>::NUM`) names an associated const.
+            k::PAT_PATH if rel => {
+                b.fl(n) & k::F_QSELF != 0
+                    || self.callee.get(&g).is_some_and(|c| matches!(self.w.kind(c.def), dk::CONST | dk::ASSOC_CONST))
+            }
             k::PAT_PATH => {
                 b.fl(n) & k::F_QSELF != 0
                     || path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
             }
             _ => path_def.is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)),
         };
+        // With deref patterns the matched type decides what is peeled, so the pattern waits through phase 1 too (an
+        // array literal's element type is decided there: `for s in ["a"] { match s.to_string() { "a" => .. } }`).
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if self.phase >= 1 => self.shallow(x),
+            None if self.phase > u8::from(dp) => self.shallow(x),
             None => return Fire::Wait,
         };
+        // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
+        // only; a constructor pattern does not peel its own ADT (`Cow::Owned(_)` against a `Cow`).
+        let layers = u32::from(str_lit);
+        let until = if !dp || kd == k::PAT_BOX { STOP_ALL } else { self.pat_adt(bi, &kids, n, path_def) };
         let mut mode = m;
         let mut peeled = 0;
-        while !no_peel && matches!(self.kind(xs), tk::REF | tk::REF_MUT) {
-            let e = self.ent(xs);
-            mode = if e[0] == tk::REF {
-                1
-            } else if mode == 1 {
-                1
+        let mut over = 0u32;
+        while !no_peel && peeled < 30 {
+            let by_ref = matches!(self.kind(xs), tk::REF | tk::REF_MUT)
+                && (layers == 0
+                    || match self.peel_ref(bi, xs, layers, until) {
+                        Some(p) => p,
+                        None if self.phase <= 1 => return Fire::Wait,
+                        None => false,
+                    });
+            if by_ref {
+                let e = self.ent(xs);
+                mode = if e[0] == tk::REF || mode == 1 { 1 } else { 2 };
+                xs = self.shallow(e[1]);
+                peeled += 1;
+            } else if let Some(inner) = self.smart_target(bi, xs, until) {
+                // A smart pointer's deref keeps the binding mode (rustc's `PatAdjust::OverloadedDeref`).
+                over |= 1 << peeled;
+                xs = self.shallow(inner);
+                peeled += 1;
             } else {
-                2
-            };
-            xs = self.shallow(e[1]);
-            peeled += 1;
+                break;
+            }
+        }
+        // With deref patterns, what a peeled type still has to be peeled of is decided once it is known (rustc has
+        // resolved the scrutinee's type structurally by then): `&mut *s.to_string()` against `"x"`.
+        if dp && peeled > 0 && self.phase <= 1 && self.is_infer(xs) {
+            return Fire::Wait;
         }
         if peeled > 0 {
             self.padj.insert(g, peeled);
+        }
+        if over != 0 || (kd == k::PAT_BOX && b.fl(n) & k::F_PAT_DEREF != 0) {
+            self.pover.insert(g, over);
+        } else {
+            self.pover.remove(&g);
         }
         let pt = xs;
         match kd {
@@ -153,7 +199,7 @@ impl Chk<'_> {
                     // A type-relative path: an associated const (`Self::EXPONENT_MASK`) or a unit variant through an
                     // alias, typed and recorded (`callee`) like the expression.
                     None if kd == k::PAT_PATH && b.rest[n as usize] & 0xFF != 0 => {
-                        let f = self.pathrel(bi, g, None);
+                        let f = if self.callee.contains_key(&g) { Fire::Done } else { self.pathrel(bi, g, None) };
                         if matches!(f, Fire::Done) {
                             let tg = self.ty[g as usize];
                             self.unify(pt, tg);
@@ -314,6 +360,19 @@ impl Chk<'_> {
                 }
                 self.unify(t, pt);
             }
+            // With `deref_patterns` a string literal matches a `str` (typed `str`), a byte string an array or slice of
+            // bytes (typed `[u8; N]` / `[u8]`): rustc's `check_pat_lit`.
+            k::PAT_LIT if dp && b.lit[n as usize] == lit::STR && self.kind(pt) == tk::STR => self.unify(t, pt),
+            k::PAT_LIT if dp && b.lit[n as usize] == lit::BYTESTR && matches!(self.kind(pt), tk::ARRAY | tk::SLICE) => {
+                let lt = if self.kind(pt) == tk::ARRAY {
+                    let len = self.const_usize(b.litval[n as usize] & 0xFFFF_FFFF);
+                    self.mk(tk::ARRAY, concorde_ty::consts::ty::UINT0, len)
+                } else {
+                    self.mk(tk::SLICE, concorde_ty::consts::ty::UINT0, 0)
+                };
+                self.unify(t, lt);
+                self.unify(t, pt);
+            }
             k::PAT_LIT => {
                 self.gen_lit(bi, n);
                 self.unify(t, pt);
@@ -321,6 +380,28 @@ impl Chk<'_> {
             k::PAT_RANGE => {
                 for &c in &kids {
                     self.set_child(bi, c, pt, mode);
+                }
+                self.unify(t, pt);
+            }
+            // `deref!(p)` (`deref_patterns`): `p` matches `<T as Deref>::Target` of the matched `T` in the same binding
+            // mode; lowering derefs a `Box` as `box p` does and calls `Deref::deref` / `DerefMut::deref_mut` otherwise.
+            k::PAT_BOX if b.fl(n) & k::F_PAT_DEREF != 0 => {
+                let inner = match self.kind(pt) {
+                    tk::INFER => return Fire::Wait,
+                    tk::ADT => match self.deref_step(bi, pt) {
+                        Some((x, _)) => x,
+                        None => {
+                            self.stats.mismatches += 1;
+                            return Fire::Done;
+                        }
+                    },
+                    _ => {
+                        self.stats.mismatches += 1;
+                        return Fire::Done;
+                    }
+                };
+                if let Some(&c) = kids.first() {
+                    self.set_child(bi, c, inner, mode);
                 }
                 self.unify(t, pt);
             }
@@ -387,6 +468,74 @@ impl Chk<'_> {
     }
 
     fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
+
+    /// Whether the crate of body `bi` enables `deref_patterns`.
+    pub fn deref_patterns(&self, bi: usize) -> bool {
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == "deref_patterns"))
+    }
+
+    /// The ADT a constructor pattern names (`STOP_NONE` for other patterns, `STOP_ALL` when its path is type-relative
+    /// and not resolved yet): smart pointers of that ADT are not peeled.
+    fn pat_adt(&mut self, bi: usize, kids: &[u32], n: u32, path_def: Option<u32>) -> u32 {
+        let b = self.bodies[bi];
+        let kd = b.kind[n as usize];
+        if !matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_PATH | k::PAT_IDENT) {
+            return STOP_NONE;
+        }
+        match path_def.or_else(|| path_def_of(b, kids, n)) {
+            Some(d) if matches!(self.w.kind(d), dk::STRUCT | dk::VARIANT | dk::UNION) => self.adt_of(d),
+            Some(_) => STOP_NONE,
+            None => STOP_ALL,
+        }
+    }
+
+    /// The target of a smart pointer `t` a pattern peels (`should_peel_smart_pointer`): an ADT other than `until`
+    /// that implements `Deref`.
+    fn smart_target(&mut self, bi: usize, t: u32, until: u32) -> Option<u32> {
+        if until == STOP_ALL || self.kind(t) != tk::ADT || self.ent(t)[1] == until {
+            return None;
+        }
+        self.deref_step(bi, t).map(|x| x.0)
+    }
+
+    /// `should_peel_ref` for a pattern with `layers` reference layers of its own (a string literal): peel when the
+    /// matched type has more, a `&mut` among them, or a smart pointer under them.
+    /// `None` while the type under the references is unknown.
+    fn peel_ref(&mut self, bi: usize, t: u32, layers: u32, until: u32) -> Option<bool> {
+        let (mut cur, mut n) = (t, 0);
+        while matches!(self.kind(cur), tk::REF | tk::REF_MUT) && n < 64 {
+            if self.kind(cur) == tk::REF_MUT {
+                return Some(true);
+            }
+            n += 1;
+            cur = self.shallow(self.ent(cur)[1]);
+        }
+        if layers < n {
+            return Some(true);
+        }
+        if self.is_infer(cur) {
+            return None;
+        }
+        Some(self.smart_target(bi, cur, until).is_some())
+    }
+
+    /// Whether the pattern `g` (global node) has a binding by `ref mut` (rustc's `pat_has_ref_mut_binding`).
+    pub fn pat_has_ref_mut(&self, bi: usize, g: u32) -> bool {
+        if self.pmut.is_empty() {
+            return false;
+        }
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut stack = vec![g - base];
+        while let Some(n) = stack.pop() {
+            if self.pmut.contains_key(&(base + n)) {
+                return true;
+            }
+            stack.extend(b.kid_list(n).iter().copied().filter(|&c| crate::cx::is_pat_kind(b.kind[c as usize])));
+        }
+        false
+    }
 
     /// The length of an array type whose length is a known value.
     fn array_len_value(&self, t: u32) -> Option<u64> {
@@ -484,3 +633,7 @@ fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
 
 #[allow(dead_code)]
 const _: u32 = NONE;
+
+/// `pat_adt` answers: no ADT named, or any ADT stops the peeling.
+const STOP_NONE: u32 = u32::MAX;
+const STOP_ALL: u32 = u32::MAX - 1;

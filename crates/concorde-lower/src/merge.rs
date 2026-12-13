@@ -144,8 +144,11 @@ type Place = (u32, u32, u32);
 
 /// Merges the shards' appendices into `out`, which holds the base and the merged rodata (`ro`: where each shard's
 /// strings went, `merge_data::rodata`) and has room for everything. Returns where each shard's functions went and the
-/// merged data offset of each static the shards gave room to.
-pub fn merge(
+/// merged data offset of each static the shards gave room to, with what `beside` returned: it runs on a thread of its
+/// own as soon as the functions are placed (given where each shard's functions went and the number of merged
+/// functions), beside the copy of the ops and the data layout.
+#[allow(clippy::too_many_arguments)]
+pub fn merge<T: Send>(
     out: &mut ModuleBuf,
     base: Base,
     shards: &[Appendix],
@@ -153,7 +156,8 @@ pub fn merge(
     ro: Vec<crate::merge_data::Spots>,
     flat: Option<&crate::flat::FlatOut>,
     import_check: Option<crate::worklist::ImportCheck>,
-) -> Result<Merged, String> {
+    beside: impl FnOnce(&[Shift], usize) -> T + Send,
+) -> Result<(Merged, T), String> {
     let span = concorde_cpu::trace::span("merge: places");
     let n_claims = order.claims.len();
     let mut slots: Vec<(u32, u32)> = vec![(u32::MAX, 0); order.n_roots + n_claims];
@@ -271,7 +275,9 @@ pub fn merge(
         .collect();
     let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
     let (data, relocs, items) = (&mut out.data, &mut out.relocs, &mut out.data_items);
-    let (statics, misses, ext_calls) = std::thread::scope(|sc| {
+    let (statics, misses, ext_calls, aside) = std::thread::scope(|sc| {
+        let shifts = &shifts;
+        let aside = sc.spawn(move || beside(shifts, n_funcs));
         let hs: Vec<_> = (0..shards.len())
             .map(|s| {
                 let (funcs, pl, sf, im) = (&shards[s].funcs[..], &place[s], &shifts[s], &imports[s]);
@@ -297,7 +303,7 @@ pub fn merge(
         // (A panic here must still release the copy threads, which wait for the maps.)
         let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _span = concorde_cpu::trace::span("merge: data layout");
-            crate::merge_data::layout(data, relocs, items, &base, shards, &shifts, ro)
+            crate::merge_data::layout(data, relocs, items, &base, shards, shifts, ro)
         }))
         .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
         let (laid, statics) = match laid {
@@ -317,10 +323,11 @@ pub fn merge(
             }
         }
         exts.sort_unstable();
-        (statics, misses, exts)
+        (statics, misses, exts, aside.join())
     });
     drop(span);
     let statics = statics?;
+    let aside = aside.map_err(|_| "lowering shards: the work beside the merge panicked".to_string())?;
     if misses > 0 {
         return Err(format!("lowering shards: {misses} data addresses in no data item"));
     }
@@ -332,7 +339,7 @@ pub fn merge(
     unsafe { measured.funcs.set_len(n_placed as usize) };
     out.measured = Some(Box::new(measured));
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
-    Ok(Merged { shifts, statics, missing, ext_calls })
+    Ok((Merged { shifts, statics, missing, ext_calls }, aside))
 }
 
 /// What `merge` gives back: where each shard's functions went, the merged data offset of each static the shards gave

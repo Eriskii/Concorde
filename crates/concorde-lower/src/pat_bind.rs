@@ -101,11 +101,9 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// An or-pattern's bindings: the alternative that matched (`test_pat` recorded it) binds; none binds when no
-    /// alternative has bindings.
-    fn bind_or(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
-        // Each name binds one local in every alternative: link the later alternatives' bindings to the first's where
-        // the alias table does not.
+    /// Each name of the or-pattern `pat` binds one local in every alternative: links the later alternatives' bindings
+    /// to the first's where the alias table does not.
+    pub fn or_link(&mut self, pat: u32) {
         let alts = self.kids(pat);
         let mut first = vec![];
         if let Some(&a0) = alts.first() {
@@ -123,6 +121,12 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
+    }
+
+    /// An or-pattern's bindings: the alternative that matched (`test_pat` recorded it) binds; none binds when no
+    /// alternative has bindings.
+    fn bind_or(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
+        self.or_link(pat);
         {
             {
                 let alts = self.kids(pat);

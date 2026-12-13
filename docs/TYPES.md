@@ -893,6 +893,26 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
    on {error}"). Lowering: `LOWER.md`, "C-variadic definitions". tests/ui `c-variadic`: 5 of 5, and
    `consts/const-eval/c-variadic` (const evaluation runs the same code). M4 `f36_c_variadic`.
 
+From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
+
+260. **Deref patterns** (`deref_patterns`; `fire_pat.rs`, `pat.rs` / `pat_bind.rs` / `moves.rs` of the lowering,
+   `capture_pat.rs`): `builtin # deref(p)` (what core's `deref!(p)` expands to) parses as a `PAT_BOX` flagged
+   `F_PAT_DEREF`; `p` matches `<T as Deref>::Target` of the matched `T` after peeling references only. In a crate with
+   the feature, every other non-binding pattern peels smart pointers as it peels references (rustc's
+   `peel_off_references`): an ADT that implements `Deref` is peeled unless the pattern names that ADT
+   (`Cow::Owned(_)` against a `Cow`, a type-relative path stops at any ADT); a string or byte-string literal has one
+   reference layer of its own (a `&str` is not peeled for `"x"`, a `&String` is, a `&mut` always) and matches a `str`
+   typed `str`, an array or slice of bytes typed `[u8; N]` / `[u8]`. Such a pattern waits through phase 1 while the
+   type it peels is unknown (rustc has resolved the scrutinee by then; an array literal's element type is decided in
+   phase 1 here). Results: `padj` counts every step, `TypedBody::pderef` has bit `i` set for the steps that are smart
+   pointer derefs, an entry for each `deref!`, and bit 31 when the pattern binds by `ref mut` inside (`Chk::pmut`,
+   rustc's `pat_has_ref_mut_binding`). Lowering derefs a `Box` as `box p` does (a move out of it moves that part, so
+   the rest drops with the box) and calls `Deref::deref` / `DerefMut::deref_mut` otherwise. Capture analysis: such a
+   deref of an upvar borrows it (shared, or mutable for `DerefMut`) and nothing under it is captured (rustc's
+   `walk_pat` for `PatKind::Deref`), and explicit `ref` / `ref mut` bindings borrow (they read the inherited mode
+   before). Not done: the lockstep GPU rules (`gpu/rules_pat.rs`) treat `deref!` as `box`. tests/ui
+   `pattern/deref-patterns`: 9 of 9 run-pass cases (0 before). M4 `f45_deref_patterns`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

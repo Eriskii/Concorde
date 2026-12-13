@@ -815,6 +815,9 @@ fn check_repeat(
                 let mut c: Vec<_> = tb.padj.iter().collect();
                 c.sort_unstable();
                 c.hash(&mut s);
+                let mut c: Vec<_> = tb.pderef.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
                 let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
                 c.sort_unstable();
                 c.hash(&mut s);

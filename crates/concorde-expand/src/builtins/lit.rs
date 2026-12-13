@@ -108,7 +108,7 @@ fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath> {
 
 /// The bytes `concat_bytes!` makes of one argument: a byte or byte string literal, an array of byte and integer
 /// literals (`[68, b'E', 70]`, `[73u8; 3]`), or a nested `concat_bytes!` call.
-fn arg_bytes(ex: &Expander, call: &Call, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
+fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
     let (lo, hi) = strip_invis(ex, lo, hi);
     if lo >= hi {
         return Err("expected a byte literal".into());
@@ -175,7 +175,7 @@ fn arg_bytes(ex: &Expander, call: &Call, lo: usize, hi: usize, out: &mut Vec<u8>
         let name = ex.sym_text(t.aux[lo]);
         if name == "concat_bytes" {
             for (a, b) in split_commas(t, lo + 3, hi - 1) {
-                arg_bytes(ex, call, a, b, out)?;
+                arg_bytes(ex, a, b, out)?;
             }
             return Ok(());
         }
@@ -300,7 +300,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         BI_CONCAT_BYTES => {
             let mut bytes = vec![];
             for (a, b) in split_commas(&ex.toks, lo, hi) {
-                arg_bytes(ex, call, a, b, &mut bytes)?;
+                arg_bytes(ex, a, b, &mut bytes)?;
             }
             Emit::new(ex, p, call, m).byte_str_lit(&bytes);
         }

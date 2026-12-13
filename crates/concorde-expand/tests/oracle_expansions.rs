@@ -2,7 +2,6 @@
 //!
 //! Needs `target/release/concorde-oracle` (built with `RUSTC_BOOTSTRAP=1 cargo build --release -p concorde-oracle
 //! --features rustc`) and writes its dumps next to the test binary; set `CONCORDE_ORACLE_DIR` to reuse a dump.
-#![cfg(feature = "syntax")]
 mod support;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::tok::*;

@@ -20,6 +20,5 @@ pub mod print;
 pub mod print_expr;
 pub mod procmacro;
 pub mod program;
-#[cfg(feature = "syntax")]
 pub mod syntax_glue;
 pub mod tok;

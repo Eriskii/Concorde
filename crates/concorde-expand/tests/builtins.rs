@@ -1,4 +1,3 @@
-#![cfg(feature = "syntax")]
 //! Builtin macros on standalone snippets (no arena): `name!(args);` in the text is expanded and printed.
 mod support;
 use concorde_expand::arena::{Arena, NONE};

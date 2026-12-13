@@ -140,37 +140,11 @@ fn lookup_err(e: LookupErr) -> u32 {
     }
 }
 
-/// Runs the transcriber of `arm`. `ctx_base + class` is the output context of def tokens of context class `class`.
-pub fn plan_arm(
-    prog: &Program,
-    arm: u32,
-    tab: &Tables,
-    t: &Toks,
-    src: &Source,
-    ctx_base: u32,
-    op_cap: usize,
-) -> PlanOut {
-    plan_arm_host(prog, arm, tab, t, src, ctx_base, op_cap, None)
-}
-
 /// Interns the text of a new identifier (`${concat(..)}`): only the CPU interpreter can do that.
 pub type Intern<'a> = &'a mut dyn FnMut(&[u8]) -> u32;
 
-#[allow(clippy::too_many_arguments)]
-pub fn plan_arm_host(
-    prog: &Program,
-    arm: u32,
-    tab: &Tables,
-    t: &Toks,
-    src: &Source,
-    ctx_base: u32,
-    op_cap: usize,
-    host: Option<Intern>,
-) -> PlanOut {
-    plan_entry(prog, arm, tab, t, src, ctx_base, op_cap, host, false, &Entry::arm(prog, arm))
-}
-
-/// The general form: `defer` leaves `T_BODY` regions out (recording them in the result), `entry` selects the
+/// Runs the transcriber of `arm` (`ctx_base + class` is the output context of def tokens of context class `class`):
+/// `defer` leaves `T_BODY` regions out (recording them in the result), `entry` selects the
 /// stretch of the transcriber to run.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_entry(

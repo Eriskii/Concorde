@@ -182,10 +182,6 @@ impl<'a> Emit<'a> {
             _ => self.ident_in(name, ctx),
         }
     }
-    /// An identifier in the call site's context (what the user wrote).
-    pub fn user_ident(&mut self, sym: u32) {
-        self.raw(kind::IDENT, 0, self.span.0, self.span.1, sym, self.call_ctx);
-    }
     pub fn dollar_crate(&mut self) {
         self.raw(kind::IDENT, 0, self.span.0, self.span.1, DOLLAR_CRATE, self.ctx);
     }

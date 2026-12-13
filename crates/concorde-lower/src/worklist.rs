@@ -453,7 +453,12 @@ pub fn lower_all<'a>(
             concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
             1,
         );
-        let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
+        let mut tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
+        // On a prior lowering of the same world: its functions too.
+        let k = match cx.prior {
+            Some(on) => crate::prior::chain(k, on, &mut tcx),
+            None => k,
+        };
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings)));
     }
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens

@@ -88,11 +88,21 @@ macro allowed `edition_panic`, `debug_assert!` say, is looked through to its own
 Before 2021 `assert!(c, msg..)` passes its message to the `panic!` in scope at the call (a `panic` identifier in the
 call's context: std's or core's), so `assert!(c, "{}",)` panics with `{}`, and `unreachable!(msg)` is
 `unreachable_display(&msg)`.
+Under `#![feature(generic_assert)]` of the calling crate, `assert!(cond)` without a message is rustc's
+`assert/context.rs` (`builtins/asserting.rs`): the message is "Assertion failed: {cond}\nWith captures:\n  x = {:?}\n"
+over the condition's single-segment paths, each captured once through `core::asserting` (`__local_bindN = &x`, read as
+`(*__local_bindN)`; `Wrapper(..).try_capture(&mut __captureN)` where it stands when an operator that consumes its
+operands holds it, after the test failed otherwise; the checker picks the printable or the generic capture by rule
+640 of `docs/TYPES.md`). Which subexpressions rustc visits (not callees, method receivers, field bases, closures,
+blocks, macro calls) and which operators consume (arithmetic, bit and logic ones, `-`, `!`, `&mut`) come from a small
+precedence parser over the condition's tokens (`assert_tree.rs`); a condition it cannot follow gets the message without
+captures. The condition in both messages is printed as rustc's AST printer does an expression (`print_expr.rs`:
+`-a`, `&a`, `|x: u8| ..`, `S { x: a, ..b }`, `Vec::<u8>::new()`, `(f)(a)`; not done: the comma rustc prints after a `match`'s last arm).
 `stringify!` prints as rustc's `tts_to_string` (`print.rs`, through rustc's pretty printer `pp.rs`, which breaks lines
 at 78 columns): a space after a token tree only when its spacing is `Alone` (whitespace, a comment or the end of the
 file followed it in its source; a token of a macro's template, which is in an expansion's context, unless it is a
 delimiter; `F_ALONE`) and rustc's `space_between` allows it; braces spaced inside as their open brace was. The
-messages of `assert!` and derives' text keep the older printer (`tokens_to_string`, an AST printer's spacing).
+text of derives keeps the older printer (`tokens_to_string`, an AST printer's spacing).
 `iter!(CLOSURE)` (`builtins/iter.rs`) is the closure with its body in a `gen` block (`gen move` for a `move` closure),
 the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and the lowerer read as a coroutine-closure:
 its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's

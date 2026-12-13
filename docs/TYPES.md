@@ -1812,6 +1812,17 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
     `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
 
+(Rules 640-659: agent "tail1".)
+
+640. **Autoref specialization waits for the receiver** (`probe.rs`, `trait_status`, `later_trait_fits`): in phase 0,
+    when the only trait candidate at a probe position fits by an ambiguous evaluation (its impl's where-clauses may
+    hold through the receiver's unknowns) and another trait candidate fits a later position (an autoref, a later
+    step), the probe is ambiguous and waits, as rule 465 does for inherent candidates: rustc has checked the receiver
+    before the call. `(&Wrapper(__local_bind0)).try_capture(&mut __capture0)` of `assert!` under `generic_assert`
+    (`core::asserting`: `TryCapturePrintable` for `Wrapper<&E>` where `E: Copy + Debug`, `TryCaptureGeneric` for
+    `&Wrapper<&E>`) took the printable impl for a `Wrapper<?E>` whose `?E` was a `String` one round later, and the
+    lowering found no `Debug` for the capture.
+
 (Rules 420-439: agent "lower5".)
 
 420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**

@@ -93,6 +93,10 @@ impl Chk<'_> {
     }
 
     fn trait_applicable(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> bool {
+        matches!(self.trait_status(bi, tr, pbind), Status::Ok | Status::Ambig)
+    }
+
+    fn trait_status(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Status {
         let ng = self.w.gen_total[tr as usize] as usize;
         let mut args = vec![];
         for i in 0..ng {
@@ -115,7 +119,35 @@ impl Chk<'_> {
         if crate::dbg::on(crate::dbg::DEBUG) {
             eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
         }
-        matches!(st, Status::Ok | Status::Ambig)
+        st
+    }
+
+    /// Whether a trait candidate other than `hit` fits a later probe position than step `si`, mode `mode` (an
+    /// autoref of the same step, or a later step).
+    fn later_trait_fits(
+        &mut self,
+        bi: usize,
+        steps: &[(u32, bool)],
+        si: usize,
+        mode: u8,
+        hit: (u32, u32),
+        tcands: &[(u32, u32)],
+    ) -> bool {
+        for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
+            let first = if sj == si { mode + 1 } else { 0 };
+            for m2 in first..3 {
+                let adj2 = self.adjusted_ty(s, m2);
+                for &(tr, item) in tcands {
+                    if (tr, item) != hit
+                        && let Some(pb) = self.xform_matches(item, adj2)
+                        && self.trait_applicable(bi, tr, &pb)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
@@ -252,17 +284,35 @@ impl Chk<'_> {
                     (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
                 };
                 let mut hits: Vec<(u32, u32)> = vec![];
+                let mut ambig = false;
                 for &(tr, item) in &tcands {
                     if skip_into_iter && tr == self.lang.into_iterator {
                         continue;
                     }
-                    if let Some(pb) = self.xform_matches(item, adj)
-                        && self.trait_applicable(bi, tr, &pb)
-                    {
-                        hits.push((tr, item));
+                    if let Some(pb) = self.xform_matches(item, adj) {
+                        match self.trait_status(bi, tr, &pb) {
+                            Status::Ok => hits.push((tr, item)),
+                            Status::Ambig => {
+                                ambig = true;
+                                hits.push((tr, item));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 self.shadow_supertraits(&mut hits);
+                // Autoref specialization (rule 640): a trait whose impl only may hold through the receiver's unknowns
+                // (`Wrapper<&?E>: TryCapturePrintable` needs `?E: Copy + Debug`) while another trait fits a later
+                // autoref is not decided yet: rustc has checked the receiver before the call, so it knows which.
+                if hits.len() == 1
+                    && ambig
+                    && self.phase < 1
+                    && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                    && self.later_trait_fits(bi, &steps, si, mode, hits[0], &tcands)
+                {
+                    self.probe_ambiguous = true;
+                    return None;
+                }
                 // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
                 // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
                 if hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {

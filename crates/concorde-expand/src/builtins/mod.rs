@@ -10,6 +10,8 @@
 use crate::driver::Expander;
 use crate::tok::*;
 
+mod assert_tree;
+mod asserting;
 mod emit;
 pub mod format;
 mod items;

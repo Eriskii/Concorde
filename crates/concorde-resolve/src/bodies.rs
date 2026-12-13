@@ -147,20 +147,7 @@ impl Resolved {
         bodies: &[u32],
         merge: bool,
     ) -> Result<BodyRes, String> {
-        let t0 = Instant::now();
-        let gpu = (|| {
-            let count = Resolved::count_begin(ctx, arena, bodies, None, self.limits.pool_max)?;
-            self.paths_begin(ctx, arena, hyg, count, None, None)?.wait(bodies)
-        })();
-        let mut out = self.or_twin(gpu, arena, hyg, bodies, None)?;
-        if merge && !out.recs.is_empty() {
-            out.gpu_ms.push(self.merge_body_paths(ctx, arena, &out)?);
-        }
-        out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if bound::stats_on() {
-            bound::print(&out.fuel);
-        }
-        Ok(out)
+        self.body_pass(ctx, arena, hyg, bodies, None, merge)
     }
 
     /// The header pass (`res_head_count`, `res_head_paths`, then the merge): for every body in `bodies`, the records of
@@ -176,13 +163,26 @@ impl Resolved {
         flags: &GpuBuffer<u32>,
         bodies: &[u32],
     ) -> Result<BodyRes, String> {
+        self.body_pass(ctx, arena, hyg, bodies, Some(flags), true)
+    }
+
+    /// `resolve_bodies` (`heads: None`) or `resolve_body_heads` (the splice's node flags), waited for.
+    fn body_pass(
+        &self,
+        ctx: &MetalContext,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        bodies: &[u32],
+        heads: Option<&GpuBuffer<u32>>,
+        merge: bool,
+    ) -> Result<BodyRes, String> {
         let t0 = Instant::now();
         let gpu = (|| {
-            let count = Resolved::count_begin(ctx, arena, bodies, Some(flags), self.limits.pool_max)?;
-            self.paths_begin(ctx, arena, hyg, count, Some(flags), None)?.wait(bodies)
+            let count = Resolved::count_begin(ctx, arena, bodies, heads, self.limits.pool_max)?;
+            self.paths_begin(ctx, arena, hyg, count, heads, None)?.wait(bodies)
         })();
-        let mut out = self.or_twin(gpu, arena, hyg, bodies, Some(flags))?;
-        if !out.recs.is_empty() {
+        let mut out = self.or_twin(gpu, arena, hyg, bodies, heads)?;
+        if merge && !out.recs.is_empty() {
             out.gpu_ms.push(self.merge_body_paths(ctx, arena, &out)?);
         }
         out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;

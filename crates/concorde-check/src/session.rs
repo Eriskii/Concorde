@@ -35,13 +35,17 @@ pub struct Session<'w> {
 /// `Session::check_sig_consts` without a session, for a thread of the check's own (`exec::run_typed_shared`'s
 /// `after`): the consts checked as one wave into `tcx`, with the param env table `envs` when it is not installed in `w`
 /// (as the check's workers read it); `Session::put_sig_consts` takes the results. The interner ends as
-/// `check_sig_consts` leaves it.
+/// `check_sig_consts` leaves it. Their closures take the defs from `next_closure` on, which moves past them (the
+/// numbers the import into `tcx` gives out next: `AfterImport`), not the process-wide counter's (which the workers
+/// checking meanwhile move: the interner's closure types would differ from build to build, and collide with the defs
+/// the import renumbers the chunks' closures to).
 pub fn check_sig_consts_on(
     f: &Facts,
     w: &World,
     envs: Option<concorde_ty::solve_cpu::EnvTable<'_>>,
     tcx: &mut Tcx,
     bodies: Vec<crate::ast::Body>,
+    next_closure: &mut u32,
 ) -> Vec<((u32, u32), Arc<TypedBody>)> {
     if bodies.is_empty() {
         return vec![];
@@ -56,7 +60,9 @@ pub fn check_sig_consts_on(
         None => Solver::new(w, t),
     };
     let mut chk = Chk::new(f, w, solver, &lang, refs);
+    chk.closure_next = Some(*next_closure);
     chk.run();
+    *next_closure = chk.closure_next.unwrap_or(*next_closure);
     let out = chk.typed();
     *tcx = chk.into_solver().tcx;
     keys.into_iter().zip(out).map(|(k, tb)| (k, Arc::new(tb))).collect()

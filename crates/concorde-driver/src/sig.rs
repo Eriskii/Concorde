@@ -17,17 +17,19 @@ pub struct SigBeside {
 pub type SigTyped = Vec<((u32, u32), Arc<concorde_check::typed::TypedBody>)>;
 
 impl SigBeside {
-    /// On the import thread: waits for the bodies and checks them into `tcx` (`check_sig_consts_on`).
+    /// On the import thread: waits for the bodies and checks them into `tcx` (`check_sig_consts_on`), their closures
+    /// numbered from `next_closure` on.
     pub fn check(
         &self,
         f: &concorde_check::facts::Facts,
         w: &concorde_ty::solve_cpu::World,
         envs: Option<concorde_ty::solve_cpu::EnvTable<'_>>,
         tcx: &mut concorde_ty::solve_cpu::Tcx,
+        next_closure: &mut u32,
     ) {
         let Some(bodies) = self.bodies.wait().lock().unwrap().take() else { return };
         let _span = trace::span("signature consts: check (during the check)");
-        let done = concorde_check::session::check_sig_consts_on(f, w, envs, tcx, bodies);
+        let done = concorde_check::session::check_sig_consts_on(f, w, envs, tcx, bodies, next_closure);
         *self.done.lock().unwrap() = Some(done);
     }
 

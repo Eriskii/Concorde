@@ -205,7 +205,10 @@ impl<'a> Shard<'a> {
             fault.ops.fetch_add(self.m.n_ops - ops, Ordering::AcqRel);
             fault.blocks.fetch_add(self.m.n_blocks - bls, Ordering::AcqRel);
             (ops, bls) = (self.m.n_ops, self.m.n_blocks);
-            let it = match pool.own(me).or_else(|| pool.steal(me)).or_else(|| pool.idle(me)) {
+            // (`CONCORDE_CHAOS`: now and then another shard's work first, after a pause: timings rare under load.)
+            concorde_cpu::chaos::pause();
+            let first = if concorde_cpu::chaos::coin(4) { pool.steal(me) } else { None };
+            let it = match first.or_else(|| pool.own(me)).or_else(|| pool.steal(me)).or_else(|| pool.idle(me)) {
                 Some(it) => it,
                 None => break,
             };

@@ -116,6 +116,11 @@ non-negotiable.
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
     --bodies --digest` prints the same hashes before and after unless the change is meant to alter them. A changed
     digest is fine when the change needs it: say why, and show the behavior is unchanged (gates, M4, oracle).
+  - **Determinism** (gates.sh's `determinism:` line, 2026-12-13): m4 f12 and f34 built 4 times each on 16, 4, 1 and the
+    default threads (`tools/determinism.py`: executables and every stage's hash equal, "0 of 2 program(s) differ"),
+    std hello's check and lowering repeated under `CONCORDE_CHAOS` (one hash each) and the front repeated (one
+    digest). For a change to threads, pools, shards or the boot: `tools/determinism.py --set m4 --runs 4` and
+    `--launches 20000` (docs/SPEED.md, "Determinism").
   - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
     the flat path walks must equal the lowerer's ("0 different"). The walk (`concorde-lower/src/flat/build/`) mirrors
     the lowerer's paths it covers: a change there either goes into the walk too or makes the walk stop at it.

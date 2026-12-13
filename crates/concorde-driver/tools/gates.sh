@@ -70,6 +70,23 @@ stages=$(awk '/^  front \(/{f=$(NF-1)} /^  tables /{t=$(NF-1)} /^  bodies: /{b=$
 echo "stages (ms): $stages$(grep -q 'holds the GPU lock' "$OUT/hello.log" && echo ' (waited for the GPU lock: the front includes the wait)')"
 
 tripped
+# Determinism beyond the hello builds (`tools/determinism.py`): two programs that once built differently, four builds
+# each on 16, 4, 1 and the default threads, executables and stage hashes (`CONCORDE_BODY_HASH`) compared; std hello's
+# check (the env table handed over at different moments) and lowering (16 and 4 shards) repeated in one process with
+# random pauses where threads hand work over (`CONCORDE_CHAOS`); the front repeated in one process. One result each.
+dt=$(python3 crates/concorde-driver/tools/determinism.py --set m4 --only f12_lub,f34_discr --runs 4 --jobs 2 \
+    --threads 16,4,1,0 --out "$OUT/det" 2>&1 | tail -1 | sed -E 's/^determinism: //; s/ \(out: .*//')
+mkdir -p "$OUT/rep"
+rep=$(CONCORDE_CHAOS=200 CONCORDE_CHECK_REPEAT=3,16,3 CONCORDE_LOWER_REPEAT=2,16,4 target/release/concorde build \
+    "$hello" -o "$OUT/rep/hello" 2>&1 | grep -E 'distinct hashes' | sed -E 's/^\[lower repeat\] .*runs, /lower: /; s/^\[repeat beside\] /check: /' |
+    tr '\n' ' ')
+frep=$(target/release/examples/front_timing --bodies --defer --repeat 6 2>&1 | grep -E '^repeat:')
+echo "determinism: builds: ${dt:-no summary line (see $OUT/det)} | repeats: ${rep:-none} | front ${frep:-none}"
+case "$dt" in "0 of "*) ;; *) fail=1 ;; esac
+case "$rep" in *"check: 1 distinct"*"lower: 1 distinct"*) ;; *) fail=1 ;; esac
+case "$frep" in *" 1 distinct"*) ;; *) fail=1 ;; esac
+
+tripped
 # The flat lowering path (off by default) against the lowerer, function by function: it must stay equal.
 flat=$(CONCORDE_FLAT=check target/release/concorde build "$hello" -o "$OUT/flat-hello" 2>&1 | grep -E '^flat check:')
 echo "flat: ${flat:-no flat check line}"
@@ -108,7 +125,7 @@ echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (fron
 # the logs stay, unless CONCORDE_GATES_KEEP is set.
 if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
     for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12 cargo; do rm -rf "$OUT/$set"; done
-    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello"
+    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello" "$OUT/det" "$OUT/rep"
 fi
 tripped
 exit "$fail"

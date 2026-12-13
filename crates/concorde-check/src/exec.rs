@@ -388,6 +388,8 @@ pub(crate) fn finish_typed(
                 maps.push(imp.chunk(&p.delta));
             }
         }
+        // Closures the process makes from now on get numbers past those the import gave out.
+        crate::closure::note_closures_used(imp.state().closures_taken());
     }
     let new_types = tcx.ents.len() + tcx.pool.len() - n_before;
     let import_ms = t.elapsed().as_secs_f64() * 1e3;

@@ -18,9 +18,9 @@
 //! runs beside the resolver (Metal runs two command buffers of a queue at once when neither may
 //! write a buffer the other binds, `concorde-gpu/examples/queues.rs`); their paths pass is committed once the
 //! resolver's tables are final and reads collect's status words first, so it starts when collect is done
-//! (`Resolved::body_paths_begin`: beside collect it made collect as slow as itself). The largest bodies (half of the
+//! (`Resolved::body_paths_begin`: beside collect it made collect as slow as itself). The largest bodies (70% of the
 //! body nodes, `CONCORDE_BODY_PATHS_CPU`) are resolved by the CPU twin instead, on this thread while the GPU runs
-//! collect (the CPU is idle then): the GPU pass is one thread per body and takes as long as its longest walks, so
+//! collect (the CPU is idle then; 70% of the body nodes by default): the GPU pass is one thread per body and takes as long as its longest walks, so
 //! without them it ends sooner (`concorde_resolve::chained::BodySplit`). `CONCORDE_FRONT_EARLY_BODY_PATHS=0` leaves
 //! them to `World::body_paths` after the front; `=beside` runs them all on the GPU beside collect.
 
@@ -40,10 +40,12 @@ fn ms(t: Instant) -> f64 {
 }
 
 /// The share of every body's paths (percent of the body nodes, the largest bodies) that the CPU twin resolves while
-/// the GPU runs collect (`concorde_resolve::chained::BodySplit`): `CONCORDE_BODY_PATHS_CPU`, default 50; 0 leaves all
-/// of them to the GPU.
+/// the GPU runs collect (`concorde_resolve::chained::BodySplit`): `CONCORDE_BODY_PATHS_CPU`, default 70 (the GPU's
+/// share is waited for right after the front, where the bodies' preparation starts beside the tables: at 50 that wait
+/// was 5.5 ms; the twin's 70% took 3.3 ms of collect's 6.5-7, docs/SPEED.md "Speed round five"); 0 leaves all of them
+/// to the GPU.
 fn cpu_share() -> u32 {
-    std::env::var("CONCORDE_BODY_PATHS_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(50)
+    std::env::var("CONCORDE_BODY_PATHS_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(70)
 }
 
 /// The twin's threads: the machine's cores but two, at most 16 (the driver's default).

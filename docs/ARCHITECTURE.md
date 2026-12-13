@@ -223,7 +223,11 @@ library named by `.rlib` and by `.rmeta` (Cargo gives libraries the `.rmeta` of 
   crates of one name in one build (two versions, or a dependency named like a std graph crate: `memchr`, `libc`,
   `hashbrown`) never share a symbol; the std graph's crates have none.
 - **`extern crate`, the extern prelude, `$crate`.** `extern crate name [as alias];` resolves through the crate's
-  extern prelude, and an `extern crate` at the root adds to it, as in rustc; one in a block (serde_derive's `const _: ()
+  extern prelude, and an `extern crate` at the root adds to it, as in rustc (the front puts the root's items into the
+  extern prelude it gives the resolver, `inputs.rs`; the resolver's own table of them, `dyn_ext`, filled in the GPU's
+  order, held 32 rows and cut the rest silently, which left serde_json's `extern crate serde_core as serde;` out now and
+  then in the world of a program and its macro host: it now has a row per extern prelude entry, at least 32, and past
+  that the run is repeated with a larger one); one in a block (serde_derive's `const _: ()
   = { extern crate serde as _serde; .. }`) binds its name in that block only. A crate found through `-L` is in the
   extern prelude of the crate that names it (rustc adds it only through the `extern crate` item: a difference only
   for programs rustc rejects). `$crate` names the crate of the macro's definition through hygiene (the expander's
@@ -368,18 +372,27 @@ program's (its libraries, a stub crate per proc-macro crate, the user crate), lo
   thread), maps the defs the host's check made up (its opaque types by parent and node, its closures to numbers no
   checker gives out), and rewrites the bodies and signature consts on threads; only the program's own bodies are
   prepared and checked, with param envs of their own. `CONCORDE_PM_SHARE=front` checks everything again.
-- *Lowering, code generation.* As for any program: every non-generic body of the linked crates is a root (the std
-  graph is lowered for the host and again for the program). Not shared yet (docs/SPEED.md, "One world").
+- *Lowering.* The program's lowering starts from the host's (docs/LOWER.md, "On the macro host's lowering",
+  `concorde_lower::prior`): the host's merged module is its base (as lowering left it: what the host's code generation
+  changed in it is undone), a key the host lowered is the host's function (found by its canonical form, written in the
+  host's terms), and only the program's roots and the instances the host does not have are lowered; the replay of what
+  `main` reaches and the strip plan run over both. The host's typed bodies are rewritten into the program's interner
+  only when lowering reads one (`remap::LazyBodies`). Every std body is still lowered once per run, and the program's
+  executable keeps what it reaches (its data image holds the host's data too). `CONCORDE_PM_SHARE=check` lowers
+  everything again (a program whose `#[panic_handler]`, `#[global_allocator]`, exported fns, `-C panic` or overflow
+  checks differ from the host's does too).
+- *Code generation.* As for any program, over the whole module.
 
 `CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).
 
-**Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved and type-checked once; it is still
-lowered and generated twice, and the program's world is spliced, resolved and collected whole (docs/SPEED.md, "One
-world for a program and its macro host"). Measured: a program of ten structs with a small derive 399 ms against 236 ms
-with the same impls written by hand (in two worlds 446 ms; medians of 9 interleaved builds, load 12-17, GPU-lock waits
-taken out). What remains: the host's build is on the critical path (a std build's back end), then the program's world: its
-proc macros, splice, resolve and collect over the whole world, the tables, the remap of the host's typed bodies,
-lowering (the whole std graph again) and code generation.
+**Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved, type-checked and lowered once
+(each executable gets its own code generation), and the program's world is spliced, resolved and collected whole
+(docs/SPEED.md, "One world for a program and its macro host", "Lowering on the macro host's"). Measured: a program of
+ten structs with a small derive 345 ms against 224 ms with the same impls written by hand (front and check shared, the
+lowering not: 386 ms; in two worlds 446 ms; medians of 9 interleaved builds, load 10-19, GPU-lock waits taken out).
+What remains: the host's build is on the critical path (a std build's back end), then the program's world: its proc
+macros, splice, resolve and collect over the whole world, the tables, the remap of the host's types, the program's own
+lowering and code generation.
 
 ## Future: resident mode and what fast compiles enable
 

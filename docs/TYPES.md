@@ -1812,6 +1812,34 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
     `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
 
+(Rules 640-659: agent "tail1".)
+
+640. **Autoref specialization waits for the receiver** (`probe.rs`, `trait_status`, `later_trait_fits`): in phase 0,
+    when the only trait candidate at a probe position fits by an ambiguous evaluation (its impl's where-clauses may
+    hold through the receiver's unknowns) and another trait candidate fits a later position (an autoref, a later
+    step), the probe is ambiguous and waits, as rule 465 does for inherent candidates: rustc has checked the receiver
+    before the call. `(&Wrapper(__local_bind0)).try_capture(&mut __capture0)` of `assert!` under `generic_assert`
+    (`core::asserting`: `TryCapturePrintable` for `Wrapper<&E>` where `E: Copy + Debug`, `TryCaptureGeneric` for
+    `&Wrapper<&E>`) took the printable impl for a `Wrapper<?E>` whose `?E` was a `String` one round later, and the
+    lowering found no `Debug` for the capture.
+641. **Pin ergonomics in bodies** (pin_ergonomics; `lower_ty.rs`, `genr.rs`, `fire_basic.rs` `pin_coerce`, `probe.rs`
+    mode 4): `&pin mut T` / `&pin const T` are `Pin<&mut T>` / `Pin<&T>` (`Chk::pin_`), `&pin mut x` borrows as `&mut
+    x` with that type. A coercion site between a reference and a `Pin` of one (`&mut T` to `Pin<&mut T>` or
+    `Pin<&T>`, `&T` to `Pin<&T>`, back, and `Pin<&mut T>` to `Pin<&T>`) unifies the pointees and records no adjustment:
+    `Pin` is a transparent wrapper of the pointer, so lowering keeps the value. The `Unpin` requirement is not checked
+    (rustc rejects such programs). A method probe of a crate with the feature tries `Pin<&T>` for a `Pin<&mut T>`
+    step after the autorefs (rustc's `ReborrowPin`; no adjustment either), so `fn o(self: Pin<&SmartPtr2<Self>>)` is
+    found on a `Pin<&mut SmartPtr2<A>>` (tests/ui `self/arbitrary_self_types_niche_deshadowing.rs`). In a fn's
+    parameter and return types the header kernels lower `&pin` as the plain reference (`OP_REF` reads only the
+    mutability); `prep/pin_sig.rs` rebuilds those signature types with `Pin<..>` around each pinned reference reached
+    through references and parentheses (tests/ui `pin-ergonomics/pin-coercion.rs`). Not done (the splice's
+    `header_pin` fails the build): `&pin` in a field, an alias, a generic argument or an `fn` pointer type, and `&pin
+    mut self`.
+642. **Type ascription** (`type_ascribe!(e, T)`; `concorde-expand` `builtins/types.rs`, `prep/flatten.rs`, `genr.rs`):
+    the expansion `(e) as T` becomes an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`; its type is `T`, unified
+    with `e`'s (rustc's `check_expr_with_hint` and `demand_eqtype`, not a coercion), and lowering reads it as the
+    parenthesized `e` (a place stays a place: `type_ascribe!(v, Vec<u8>) = vec![..]`).
+
 (Rules 420-439: agent "lower5".)
 
 420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**

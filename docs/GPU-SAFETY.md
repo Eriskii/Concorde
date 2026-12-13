@@ -344,6 +344,9 @@ now and then; for a few hours the resolver prepaid whole runs of 16 instead, whi
   count 16,384 (4,466), body paths 65,536 (31,896: the longest body's walk; 2.1x), header pass count 2,048 (363),
   header pass paths 32,768 (8,823), merge 128 (18). Wide caps (`WIDE_*`, `Params::wide`) for the kernels with `Params`:
   the walks to the root 2^16 + a little, the others up to their loops' budgets.
+- **The crate roots' `extern crate` table** (`dyn_ext`, 2026-12-13, agent "pmshare2"): a row per extern prelude entry,
+  at least 32 (it held 32 and cut the rest silently); `ext_find`'s scan of it takes a step of fuel per 32 rows past the
+  first 32, so inputs of up to 32 rows take the steps they took. Past its rows, `OVERFLOW` bit 32 and the run again.
 - **Pools**: each looping dispatch adds a share to its command buffer's pool, 4x what its threads took on the std graph
   (prepaid) scaled by the arena (`consts::pool`); the body passes by their body nodes. The import rounds take 1.5x the
   bound of every import pending in every round.

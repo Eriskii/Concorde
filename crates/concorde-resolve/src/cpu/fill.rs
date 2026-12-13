@@ -61,10 +61,14 @@ impl CpuResult {
             return Err(format!("{} segment words for {} slots", segw.len(), r.segw.len()));
         }
         r.segw.as_mut_slice()[..segw.len()].copy_from_slice(&segw);
-        for (i, &(k, name, target)) in t.dyn_ext.iter().take(32).enumerate() {
+        let cap = r.params.dyn_cap as usize;
+        for (i, &(k, name, target)) in t.dyn_ext.iter().take(cap).enumerate() {
             r.dyn_ext.as_mut_slice()[i] = [k, name, target, 0];
         }
         r.status.as_mut_slice()[st::DYN_EXT] = t.dyn_ext.len() as u32;
+        if t.dyn_ext.len() > cap {
+            r.status.as_mut_slice()[st::OVERFLOW] |= 32;
+        }
         for (p, &(node, res, flags)) in self.paths.iter().enumerate() {
             r.pnode.as_mut_slice()[p] = node;
             r.pres.as_mut_slice()[p] = res;

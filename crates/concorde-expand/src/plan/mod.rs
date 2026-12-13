@@ -28,6 +28,9 @@ pub const MAX_FUEL: u32 = 1 << 24;
 pub const VF_PATH_PREFIX: u32 = 1;
 /// Flag of `T_VAR`: an empty `vis` fragment here is written as an empty invisible group (`compile::transcriber`).
 pub const VF_EMPTY_GROUP: u32 = 2;
+/// Flag of `T_VAR`: the variable is followed by `<` (`1 as $t << n`): a `ty` fragment there keeps rustc's invisible
+/// group, so the `<` cannot open generic arguments of its last segment.
+pub const VF_LT_AFTER: u32 = 4;
 
 /// A function body that the transcriber left out (`T_BODY` with deferral on): the output holds the two braces, and
 /// this says how to produce what goes between them. See `driver::defer`.

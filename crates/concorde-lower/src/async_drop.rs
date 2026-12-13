@@ -42,7 +42,10 @@ impl Cx<'_> {
             Kind::Array(e, n) => n != Some(0) && self.needs_async_drop(e),
             Kind::Tuple(v) | Kind::Closure(v) => v.into_iter().any(|x| self.needs_async_drop(x)),
             Kind::Adt(a) => match self.box_inner(t) {
-                Some(inner) => self.needs_async_drop(inner),
+                // (Its contents, or its allocator.)
+                Some(inner) => {
+                    self.needs_async_drop(inner) || a.variants.iter().flatten().any(|&x| self.needs_async_drop(x))
+                }
                 None => {
                     let e = self.ent(t);
                     let md =
@@ -67,10 +70,11 @@ impl Fx<'_, '_, '_> {
     /// Drops the value at `pl` of type `t` (which needs async drop) by awaiting its async drop glue, inline.
     pub fn async_drop_value(&mut self, pl: Pl, t: u32) -> R<()> {
         if self.cx.box_inner(t).is_some() {
-            // The contents, then the allocation (std's `Drop for Box` only frees it).
+            // The contents, then the allocation (std's `Drop for Box` only frees it), then its allocator.
             let (ip, it) = self.box_deref(pl, t)?;
             self.drop_async_or_sync(ip, it)?;
-            return self.drop_impl(pl, t);
+            self.drop_impl(pl, t)?;
+            return self.async_drop_box_fields(pl, t);
         }
         // Its async destructor replaces its `Drop::drop` (rustc runs one of them).
         if self.cx.has_async_drop_impl(t) {
@@ -132,6 +136,19 @@ impl Fx<'_, '_, '_> {
                 self.b.place(done);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// A box's own fields once `Drop for Box` freed it (a custom allocator: `Box::new_in(x, alloc)`), each awaited when
+    /// it needs async drop, else dropped.
+    pub fn async_drop_box_fields(&mut self, pl: Pl, t: u32) -> R<()> {
+        let Kind::Adt(a) = self.cx.kind_of(t) else { return Ok(()) };
+        for (fi, &ft) in a.variants.first().cloned().unwrap_or_default().iter().enumerate() {
+            if self.cx.needs_drop(ft) {
+                let fp = self.field_pl(pl, t, 0, fi)?;
+                self.drop_async_or_sync(fp, ft)?;
+            }
         }
         Ok(())
     }

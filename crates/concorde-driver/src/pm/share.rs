@@ -9,27 +9,31 @@
 //! host's part.
 //!
 //! What it does not take (the caller builds the two worlds of `mod.rs` instead): a host whose crates use proc macros
-//! of their own (a host of the host), and `--test` builds. `CONCORDE_PM_SHARE=0` turns it off.
+//! of their own (a host of the host), and `--test` builds. `CONCORDE_PM_SHARE=0` turns it off; `=front` shares the front
+//! only, `=check` the front and the check (the program's lowering then lowers the std graph again instead of starting
+//! from the host's, `concorde_lower::prior`).
 
 use super::*;
 use crate::back::back;
 use crate::pipeline::{Crates, Side, front_options, side_job};
 use crate::score::Score;
 use concorde_check::exec::Verdict;
-use concorde_check::remap::{DefMap, Remap};
+use concorde_check::remap::{DefMap, LazyBodies, Remap};
 use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::ModuleBuf;
+use concorde_lower::prior::{OnPrior, Prior};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Whether proc-macro programs share their world with their host: off by default for now (`CONCORDE_PM_SHARE=1` turns
-/// it on, `=front` shares the front only), since serde_derive + serde_json (cargo corpus p02) fails in the shared path:
-/// "method not found: .serialize on T" in `serde_json::value::to_value`, a library body checked without what the
-/// two-world path gives it; it passes with two worlds. Agent pmshare2 fixes it and turns it back on.
+/// Whether proc-macro programs share their world with their host (`CONCORDE_PM_SHARE` is not `0`).
 pub fn enabled() -> bool {
-    std::env::var_os("CONCORDE_PM_SHARE").is_some_and(|v| v != "0")
+    std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "0")
 }
+
+/// The macro host's root file as the host's `Location`s and scoreboard name it (`build`).
+const HOST_SHOWN: &str = "concorde_pm_host/host.rs";
 
 /// A stub crate's root as loaded: a placeholder item (a root without an item is not loaded as a crate); its macros
 /// come with the host's list (`Expander::pm_fill`).
@@ -136,12 +140,16 @@ pub fn build(
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let exe = dir.join("host");
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), None);
+    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), None);
     let host_graph = crate::libs::graph(&root, &host_cfg)?;
     // A host whose crates use proc macros needs a host of its own: the two worlds of `mod.rs` build it.
     if !used(&host_graph, true)?.is_empty() {
         return Ok(None);
     }
+    // The host's root as its panic locations name it (and those of its server's modules, beside it): not the scratch
+    // directory, whose name changes from run to run. The program's lowering starts from the host's module (its
+    // images included), and two builds of one program give one executable.
+    host_cfg.file = HOST_SHOWN.into();
     let host_name = "concorde_pm_host".to_string();
     let root_manifest = Manifest {
         name: host_name.clone(),
@@ -322,13 +330,23 @@ impl Prefix {
     }
 }
 
-/// What the program's back end takes of the macro host's check (`take_typed`), in the program's interner.
+/// What the program's back end takes of the macro host's check (`take_typed`), in the program's interner, and of its
+/// lowering: the module the program's lowering starts from, with what finds the host's functions in it.
 #[derive(Default)]
 pub(crate) struct Taken {
-    pub typed: Vec<(u32, Arc<TypedBody>)>,
+    /// The host's typed bodies of the program's crates (rewritten as lowering reads them: `lazy`), with their closures.
+    pub typed: Vec<u32>,
+    pub closures: Vec<(u32, (u32, u32))>,
+    pub lazy: Option<Arc<LazyBodies>>,
     pub verdicts: Vec<Verdict>,
     pub sig_consts: Vec<((u32, u32), Arc<TypedBody>)>,
     pub note: String,
+    pub lowered: Option<(OnPrior, ModuleBuf)>,
+}
+
+/// Whether the program's lowering starts from the macro host's (`CONCORDE_PM_SHARE=check` lowers everything again).
+fn take_lowering() -> bool {
+    std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "check")
 }
 
 /// The host's typed bodies of `defs` and its signature consts, moved into the program's interner `tcx`
@@ -345,6 +363,13 @@ pub(crate) fn take_typed(
     if h.n_real > n_real {
         return Err("shared world: the program's world has fewer defs than its macro host's".into());
     }
+    // The host's interner: its lowering's when it kept one (the check's and what lowering added), else the check's.
+    let HostTyped { tcx: check_tcx, typed: h_typed, sig_consts: h_sigs, verdicts: h_verdicts, lowered, .. } = &h;
+    let src: &Tcx = match (lowered, check_tcx) {
+        (Some((p, _)), _) => &p.tcx,
+        (None, Some(t)) => t,
+        (None, None) => return Err("shared world: the macro host's interner was not kept".into()),
+    };
     let at: FxMap<(u32, u32), u32> = (n_real..sw.defs.len() as u32)
         .map(|d| {
             let x = &sw.defs[d as usize];
@@ -352,15 +377,15 @@ pub(crate) fn take_typed(
         })
         .collect();
     let synth: Vec<u32> = h.synth.iter().map(|k| at.get(k).copied().unwrap_or(UNSET)).collect();
-    let (typed, sigs) = (&*h.typed, &*h.sig_consts);
+    let (typed, sigs) = (&**h_typed, &**h_sigs);
     // The host's closures (in its bodies and in its interner's closure types) move to numbers reserved here.
-    let in_types = h.tcx.ents.iter().filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
+    let in_types = src.ents.iter().filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
     let in_bodies = typed.values().chain(sigs.values()).flat_map(|tb| tb.closures.iter().map(|c| c.def));
     let top = in_types.chain(in_bodies).filter(|&c| c >= h.n_defs && c != UNSET).max();
     let span = top.map_or(0, |m| m + 1 - h.n_defs);
     let base = sw.defs.len() as u32 + concorde_check::closure::reserve_closures(span);
     let dm = DefMap { n_real: h.n_real, n_defs: h.n_defs, synth, closure_base: base };
-    let mut rm = Remap::new(&h.tcx, tcx, &dm);
+    let mut rm = Remap::new(src, tcx, &dm);
     // Every type of the host's interner, in id order (on this thread: what is new to this interner is interned in a
     // fixed order); then the bodies are rewritten on threads with lookups only.
     let t0 = Instant::now();
@@ -400,24 +425,6 @@ pub(crate) fn take_typed(
     }
     let scan_ms = ms(t1);
     let t2 = Instant::now();
-    let mapped: Vec<Vec<(u32, Arc<TypedBody>)>> = std::thread::scope(|s| {
-        let rm = &rm;
-        let hs: Vec<_> = bodies
-            .chunks(per)
-            .map(|c| {
-                s.spawn(move || {
-                    c.iter()
-                        .map(|&(d, tb)| {
-                            let mut tb = tb.clone();
-                            rm.body_mapped(&mut tb);
-                            (d, Arc::new(tb))
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("remap thread")).collect()
-    });
     let sig_bodies: Vec<((u32, u32), Arc<TypedBody>)> = sigs
         .iter()
         .map(|&(k, tb)| {
@@ -426,21 +433,37 @@ pub(crate) fn take_typed(
             (k, Arc::new(tb))
         })
         .collect();
-    let bodies: Vec<(u32, Arc<TypedBody>)> = mapped.into_iter().flatten().collect();
-    let rewrite_ms = ms(t2);
     if rm.missing > 0 {
         return Err(format!("shared world: {} opaque types of the macro host have no counterpart here", rm.missing));
     }
+    let n_types = src.ents.len();
+    let frozen = rm.freeze();
+    // The bodies themselves are rewritten when lowering first reads one (`LazyBodies`): it reads few (generic fns,
+    // consts, closures' owners), the host's lowering having the rest; the closures they define are listed now.
+    let mut closures = vec![];
+    for &(d, tb) in &bodies {
+        closures.extend(tb.closures.iter().map(|c| (frozen.defs.def(c.def), (d, c.node))));
+    }
+    let verdicts = bodies.iter().map(|(d, _)| h_verdicts.get(d).cloned().unwrap_or(Verdict::Clean)).collect();
+    let typed = bodies.iter().map(|x| x.0).collect();
+    let rewrite_ms = ms(t2);
+    // The host's lowering, for the program's to start from (`concorde_lower::prior`).
+    let tys = frozen.types().to_vec();
+    let lazy = Arc::new(LazyBodies::new(h_typed.clone(), frozen, h.n_real as usize));
+    let dm = lazy.map().defs.clone();
+    let lowered = h.lowered.filter(|_| take_lowering()).map(|(p, m)| (OnPrior::new(*p, tys, dm), m));
     Ok(Taken {
-        verdicts: bodies.iter().map(|(d, _)| h.verdicts.get(d).cloned().unwrap_or(Verdict::Clean)).collect(),
-        typed: bodies,
+        verdicts,
+        typed,
+        closures,
+        lazy: Some(lazy),
         sig_consts: sig_bodies,
         note: format!(
-            "{} host types mapped {types_ms:.1} ms, {} tagged consts {scan_ms:.1} ms, bodies rewritten {rewrite_ms:.1} ms \
-             on {threads} threads",
-            h.tcx.ents.len(),
+            "{n_types} host types mapped {types_ms:.1} ms, {} tagged consts {scan_ms:.1} ms, closures and signature \
+             consts {rewrite_ms:.1} ms; bodies rewritten as lowering reads them",
             extra.len()
         ),
+        lowered,
     })
 }
 
@@ -448,7 +471,8 @@ pub(crate) fn take_typed(
 /// check and its typed bodies, which the program's check takes instead of checking the std graph again
 /// (`concorde_check::remap`), and what maps the defs its check made up (opaque types, closures) to the program's.
 pub(crate) struct HostTyped {
-    pub tcx: Tcx,
+    /// The check's interner, when the host's lowering did not keep its own (which extends it: `lowered`).
+    pub tcx: Option<Tcx>,
     pub typed: Arc<FxMap<u32, Arc<TypedBody>>>,
     pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
     pub verdicts: FxMap<u32, Verdict>,
@@ -457,17 +481,19 @@ pub(crate) struct HostTyped {
     pub n_defs: u32,
     /// Per opaque type its preparation made (`n_real..n_defs`): its parent and node.
     pub synth: Vec<(u32, u32)>,
+    /// The host's lowering and its merged module as lowering left it (`codegen::Undo`), which the program's lowering
+    /// starts from (`concorde_lower::prior`).
+    pub lowered: Option<(Box<Prior>, ModuleBuf)>,
 }
 
-/// Typed bodies by def, and signature consts by (fn, header node), as the session holds them.
-type ByDef = FxMap<u32, Arc<TypedBody>>;
+/// Signature consts by (fn, header node), as the session holds them.
 type SigConsts = Vec<((u32, u32), Arc<TypedBody>)>;
 
 impl HostTyped {
     /// What the program's check will take of this build's (the macro host's) check: the interner (before lowering
     /// takes it), the session's typed bodies, the verdicts, the defs (`n_real` from the resolver) and opaque types.
     pub(crate) fn of(
-        tcx: &Tcx,
+        tcx: Option<&Tcx>,
         sw: &concorde_ty::solve_cpu::World,
         sess: &concorde_check::session::Session<'_>,
         verdicts: FxMap<u32, Verdict>,
@@ -476,13 +502,14 @@ impl HostTyped {
         let n_defs = sw.defs.len() as u32;
         let synth = (n_real..n_defs).map(|d| (sw.defs[d as usize].parent, sw.defs[d as usize].node)).collect();
         HostTyped {
-            tcx: tcx.clone(),
+            tcx: tcx.cloned(),
             typed: sess.typed.clone(),
             sig_consts: sess.sig_consts.clone(),
             verdicts,
             n_real,
             n_defs,
             synth,
+            lowered: None,
         }
     }
 }
@@ -495,20 +522,15 @@ pub(crate) fn take_into(
     sw: &concorde_ty::solve_cpu::World,
     n_real: u32,
     defs: &[u32],
-    (by_def, closures): (&mut ByDef, &mut FxMap<u32, (u32, u32)>),
+    closures: &mut FxMap<u32, (u32, u32)>,
     sc: &mut Score,
-) -> Result<SigConsts, String> {
+) -> Result<HostTaken, String> {
     let t = Instant::now();
     let _span = trace::span("the macro host's typed bodies");
-    let st = take_typed(h, tcx, sw, n_real, defs)?;
+    let mut st = take_typed(h, tcx, sw, n_real, defs)?;
+    let lowered = st.lowered.take();
     let n = st.typed.len();
-    by_def.reserve(n);
-    for (d, tb) in st.typed {
-        for c in &tb.closures {
-            closures.insert(c.def, (d, c.node));
-        }
-        by_def.insert(d, tb);
-    }
+    closures.extend(st.closures.iter().copied());
     st.verdicts.iter().for_each(|v| sc.verdict(v));
     // The bodies the host typed are this build's too (its front parsed them).
     sc.checked += n;
@@ -518,5 +540,9 @@ pub(crate) fn take_into(
     sc.stage("the macro host's typed bodies, into this world's interner [cpu]", ms(t));
     let k = st.sig_consts.len();
     sc.notes.push(format!("from the macro host: {n} typed bodies, {k} signature consts ({})", st.note));
-    Ok(st.sig_consts)
+    Ok((st.sig_consts, lowered, st.lazy))
 }
+
+/// What the program's back end takes of its macro host: the signature consts, its lowering with its module, and its
+/// typed bodies (rewritten as lowering reads them).
+pub(crate) type HostTaken = (SigConsts, Option<(OnPrior, ModuleBuf)>, Option<Arc<LazyBodies>>);

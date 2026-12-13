@@ -74,6 +74,12 @@ pub struct Cx<'a> {
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
     pub global_alloc: Option<Option<u32>>,
+    /// `core::mem::zeroed`, once looked up (`Fx::special_item`).
+    pub zeroed_def: Option<Option<u32>>,
+    /// The function being lowered is lowered again for colouring (`colour.rs`), and the largest far area of a function
+    /// finished since `Fx::lower_key` began (what decides that).
+    pub colour_retry: bool,
+    pub far_peak: u32,
     /// Per fn def, whether it cannot unwind (`cannot_unwind`).
     pub nounwind: FxMap<u32, bool>,
     /// In a phase-B shard (`shards.rs`): the roots and this shard's index. A root is only declared where it is
@@ -101,6 +107,9 @@ pub struct Cx<'a> {
     pub coro: crate::coro::CoroCx,
     /// What naming the instances looks up more than once (`mangle.rs`).
     pub mangle: crate::mangle::Cache,
+    /// A prior lowering of the same world whose module this one starts from (`prior.rs`): a key it lowered is its
+    /// function. Set aside during const evaluation (a scratch module holds none of its functions).
+    pub prior: Option<&'a crate::prior::OnPrior>,
 }
 
 /// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.
@@ -138,6 +147,13 @@ impl<'a> Cx<'a> {
             self.log_func(f);
             return f;
         }
+        if let Some(p) = self.prior
+            && let Some(f) = p.find(&self.lc.tcx.solver.tcx, &key)
+        {
+            self.fids.insert(key, f);
+            self.log_func(f);
+            return f;
+        }
         let id = m.declare_func();
         let root = key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
@@ -157,14 +173,17 @@ impl<'a> Cx<'a> {
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
         let _p = crate::prof::span(crate::prof::sp::BODY_OF);
-        if !self.sess.typed.contains_key(&def) {
-            let t = std::time::Instant::now();
-            let tcx = &mut self.lc.tcx.solver.tcx;
-            self.sess.ensure(tcx, &mut self.prov, &[def])?;
-            self.check_ms += t.elapsed().as_secs_f64() * 1e3;
-            self.bodies += 1;
-        }
-        let tb = self.sess.typed.get(&def).cloned().ok_or_else(|| format!("no body for {}", self.path(def)))?;
+        let tb = match self.sess.body(def) {
+            Some(tb) => tb,
+            None => {
+                let t = std::time::Instant::now();
+                let tcx = &mut self.lc.tcx.solver.tcx;
+                self.sess.ensure(tcx, &mut self.prov, &[def])?;
+                self.check_ms += t.elapsed().as_secs_f64() * 1e3;
+                self.bodies += 1;
+                self.sess.body(def).ok_or_else(|| format!("no body for {}", self.path(def)))?
+            }
+        };
         if let Some(u) = &tb.unsupported {
             return Err(format!("{}: checker: {u}", self.path(def)));
         }
@@ -333,22 +352,46 @@ impl<'a> Cx<'a> {
     /// name, `#[export_name = ".."]`): the program defines what it imports (rustc's linker binds the import to it),
     /// so a call goes there.
     pub fn exported_fn(&mut self, def: u32) -> Option<u32> {
+        self.exported_def(def).filter(|&d| matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN))
+    }
+
+    /// The static of the program exported under the symbol the foreign static `def` imports (`extern "C" { static X:
+    /// T; }` with a `#[no_mangle] static X` in the same program): it is that static.
+    pub fn exported_static(&mut self, def: u32) -> Option<u32> {
+        if !self.is_foreign(def) {
+            return None;
+        }
+        self.exported_def(def).filter(|&d| self.w.kind(d) == dk::STATIC)
+    }
+
+    /// The fn or static of the user crate and its libraries exported under the symbol foreign item `def` imports.
+    fn exported_def(&mut self, def: u32) -> Option<u32> {
+        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
+        self.exports().get(&sym).copied()
+    }
+
+    /// The fns and statics of the user crate and its libraries exported by symbol (`exported_def`).
+    pub fn exports(&mut self) -> &HashMap<String, u32> {
         if self.exported.is_none() {
             let mut m = HashMap::new();
             for d in 0..self.w.defs.len() as u32 {
-                if !self.in_user_crates(d) || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN) || self.is_foreign(d) {
+                if !self.in_user_crates(d)
+                    || !matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN | dk::STATIC)
+                    || self.is_foreign(d)
+                {
                     continue;
                 }
-                if let Some(s) = self.attr_str(d, "export_name") {
-                    m.insert(s, d);
-                } else if self.item_attr(d, "no_mangle") {
-                    m.insert(self.name_of(d), d);
+                // (The symbol as the mangler gives it: `#[no_mangle]`, `#[export_name]`, also inside `#[unsafe(..)]`.)
+                if (self.item_attr(d, "no_mangle") || self.item_attr(d, "export_name") || self.item_attr(d, "unsafe"))
+                    && let Some(s) = self.fixed_symbol(d)
+                    && let Some(s) = s.strip_prefix('_')
+                {
+                    m.insert(s.to_string(), d);
                 }
             }
             self.exported = Some(m);
         }
-        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
-        self.exported.as_ref()?.get(&sym).copied()
+        self.exported.get_or_insert_default()
     }
 
     /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate
@@ -393,9 +436,12 @@ impl<'a> Cx<'a> {
         text
     }
 
-    /// The string of the attribute `#[name = ".."]` of the item `def` (a `cfg_attr` whose predicate holds counts).
-    fn attr_str(&self, def: u32, name: &str) -> Option<String> {
-        let c = self.item_attr_node(def, name)?;
+    /// The string of the attribute `#[name = ".."]` of the item `def` (a `cfg_attr` whose predicate holds counts), also
+    /// inside `#[unsafe(..)]`.
+    pub fn attr_str(&self, def: u32, name: &str) -> Option<String> {
+        let c = self.item_attr_node(def, name).or_else(|| {
+            self.item_attr_nodes(def, "unsafe").find(|&c| self.attr_text(c).split_whitespace().any(|w| w == name))
+        })?;
         let ast = &self.prov.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
         let ex = self.prov.ex;

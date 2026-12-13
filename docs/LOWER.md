@@ -39,7 +39,9 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    the driver, at most one per thread): every non-generic fn, assoc fn, const and static initializer of every crate the
    program links is a root, and the generic instances, closures, drop glue and shims they need are lowered too, each
    function exactly once. Each shard copies the starting state (`main` and the `#[panic_handler]` declared, nothing
-   lowered: instance table, interner; the ADT table is shared) and the module, and runs on a thread of its own until
+   lowered: instance table, interner; the ADT table is shared) and the module's function ids, images, imports and
+   thread-locals but none of its ops or blocks (`merge::fork`: a shard's ops and blocks start at 0, no function names
+   another's block, and the merge places them after the base's), and runs on a thread of its own until
    no work is left anywhere (the threads are started in a tree, four from the driver's thread). The roots are one
    queue in root order that all shards take runs of consecutive roots from: each run a 32nd of what is left (at least
    16 roots), so the first runs are long (related roots together) and the last short (the shards end together); shard 0
@@ -80,6 +82,38 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    before `main`, in order, are phase A's (std hello: 3,084 functions, the same 31 of 78 statics in the same order).
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
+4. **On the macro host's lowering** (`prior.rs`, 2026-12-13, agent "pmshare2"). A program and its macro host share one
+   world (docs/ARCHITECTURE.md, "Proc macros"), whose host part is a prefix of the program's: the same defs, but the
+   program's interner spells the host's types again (`concorde_check::remap`). The host's lowering keeps what a later
+   lowering starts from (`Opts::keep`, `Stats::prior`): its main context's interner, the shards' shared prefix of it,
+   every claimed instance's canonical form with its merged id (the claims of `shards/claim.rs`) and the start's
+   instances, the roots by def, its statics and thread-locals, the shards' reference logs, its stubs and counts. Its
+   module goes through code generation and comes back as lowering left it (the driver's `codegen::Undo`: the stubs and
+   the imports bound to `abort` undone, the program decides them again). The program's lowering (`Env::prior`) takes
+   that module as its base when it lowers std as the host did (`prior::Settings`: the same `#[panic_handler]` and
+   `#[global_allocator]`, no exported fns, the same `-C panic` and overflow checks; else, and on one thread or with
+   `CONCORDE_FLAT`, a fresh module and everything lowered again):
+   - a key is the host's function when its canonical form, written in the host's terms (`prior::HostOlds`: a type of
+     the program that is one of the host's prefix types by the host's id, the remap's inverse; a list by the host's id
+     when the host's prefix holds the same words; the rest spelled out; defs in the host's numbering), is one of the
+     host's (`OnPrior::find`, in `Cx::func_id` before anything is declared): exactly when the instance is the same. A
+     key with no form (an anonymous const) is lowered again. Const evaluation sets the prior aside (a scratch module
+     holds none of its functions);
+   - the host's statics and thread-locals are this lowering's from the start (one room per static, one variable per
+     thread-local); only the program's crates' thread-locals are added;
+   - only the roots the host did not lower are queued; the shards fork the base without its ops (`merge::fork`), and
+     the merge places their functions after it; the replay of what `main` reaches walks the host's logs for the host's
+     functions (`refs::replay`; the start's references, hits included, are logged as its start), the statics' values
+     and initializers of the host's count; the merge's measured functions cover the host's, those between (the host's
+     entry, the program's start: measured here) and the program's (`prior::measured`), so the strip plan and the back
+     end read no op of theirs; a kept function of the host's is named as the host's executable named it, else from its
+     key read back into this interner (`OnPrior::key_of`).
+
+   The derive program of docs/SPEED.md ("One world"): 33 functions lowered for the program, 66,220 from the host;
+   lowering 39 -> 5.5 ms. Its typed bodies are taken lazily (`concorde_check::remap::LazyBodies`, `Session::body`):
+   the host's types are mapped up front, each body when lowering first reads it. The host's panic locations name its
+   root `concorde_pm_host/host.rs`, not its scratch directory (whose name changes from run to run: its rodata is the
+   program's too). `CONCORDE_PM_SHARE=check` lowers everything again.
 
 **Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
 without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason
@@ -1246,6 +1280,87 @@ pass; the sizes of every case in them equal rustc's).
   a place) are saved where rustc saves a MIR temporary of the same size, mostly.
 - **Debugging**: `CONCORDE_CORO_DEBUG=1` prints each coroutine's layout, saved locals and conflicts, `=2` also its ops
   with their events and folded branches (and on an analysis error), `=3` the conflict observations.
+
+### Values in their destination, huge frames, lazy statics ("lower7", 2026-12-13)
+
+Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_statics`, m8 `a15_async_drop_box_alloc`.
+
+- **Destination passing** (`expr.rs` `expr_dest`, `take_dest`): an expression whose value goes to a known place is made
+  there instead of in an object of its own that is then copied: a simple `let`'s binding (`expr_to`), a block's tail,
+  `if` / `match` arms and `break` values (`expr_into`, `result_dst_at`), the fields and elements of tuple, array,
+  struct and repeat expressions (`dest_or_obj`), a tuple-struct or variant constructor call (`call.rs` `ctor_into`), a
+  call's result (`sret_dst`: `call_node` gives the place to the final `emit_call`, whose callee writes it through
+  sret), the body of a fn or closure returned through sret and `return e` (`ret_place`: the caller's sret place), an
+  argument passed by pointer that is no place (`unwind.rs` `arg_value`: made in its own object, which `emit_call`
+  passes as the callee's copy, `built_args`), and `write_box_via_move(b, x)` (`vec![..]`: `x` made in the box, as
+  rustc's MIR building does). The place must be the value's final one that nothing reads or borrows before the
+  expression is done, the expression must have no adjustments, and the value must not be a scalar; a part made in place
+  is a drop entry while the later parts are made (`hold_part`), as before; a `return` or `break` inside a value being
+  made at the place it would store to (`Ok(Foo { x: Bar(..), a: return Err(..) })`, `'b: { S { a, b: break 'b .. } }`)
+  makes its own value elsewhere and stores it after the parts are dropped (`parts_in`). `store_v` copies nothing when the value is
+  already at its place (`same_pl`, also through a pointer now). Off in coroutine bodies (their layouts are rustc's,
+  measured from the objects the body makes). `CONCORDE_DEST=0` turns it off. Std hello: 2,511,676 -> 2,367,167 ops,
+  executable 6.33 -> 5.93 MB, lowering time unchanged (39.7 vs 40.0 ms, medians of 7 interleaved, under load).
+- **`mem::zeroed::<T>()` in place** (`item.rs` `special_item`; `#[inline(always)]`, `#[track_caller]` in core): the
+  result's place is zeroed (with `memset` from 256 bytes, `place.rs` `zero`); unoptimized, the call held two copies of
+  the value. `[x; N]` fills the rest with `memset` when the element is a byte or an integer literal zero
+  (`[0u8; u32::MAX as usize]` was a loop of four billion copies).
+- **Stack probes** (codegen `IR.md`, the prologue's long form): a frame of 16 KiB or more probes the stack every 4 KiB
+  on the way down, as rustc's builds do, so a frame larger than the guard page faults in it and std reports the
+  overflow (`abi/stack-probes`: its 1 MiB `MaybeUninit::uninit()` local, made in place, is never written, so nothing
+  touched the frame before).
+- **Huge frames** (`Base::Huge`, `place.rs` `HUGE`): an object of 16 MiB or more goes to an area above the far area
+  (`FuncBuilder::reserve_huge`), so the frame may pass 4 GiB; frame addresses past 16 MiB and prologues of 16 MiB or more
+  take their long forms (codegen `IR.md`; the interpreter runs the long prologue). Objects must start below 4 GiB (one
+  such object per frame, in practice).
+- Frames these give (`CONCORDE_FRAME_LOG=bytes` prints every lowered function with a frame at least that large,
+  `CONCORDE_FRAME_DUMP=name` also its ops): for a 32 KiB message, std's `zero::Channel::send` closure 920 -> 362 KB,
+  `mpmc::send` 329 -> 132 KB, `Option::unwrap` 131 -> 66 KB, `MaybeUninit::uninit` 66 KB -> 224 bytes (only its frame record and slots). `huge-stacks` (both
+  revisions), `init-large-type`, `issue-28950` (`vec![zeroed::<[u8; 32768]>()]` on a 16 KiB stack) and
+  `channel-stack-overflow-issue-102246` pass.
+- **The flat walk** mirrors destination passing where its instructions can (a result place, an aggregate's object, a
+  `let`, a constructor call: the place instruction is reused, and no store is made of a value made in place) and stops
+  where they cannot (a call whose result or by-pointer argument is made in place: its call instruction makes its own
+  copies; `mem::zeroed`; `write_box_via_move`). Std hello: 34,174 functions walked (38,795 before), all equal. Check
+  mode now rolls back the relocations a walk added (a walk that did not follow the lowerer left them pointing into the
+  lowerer's data).
+- **Stack colouring** (`colour.rs`, m4 `f77_stack_colouring`): a function (no coroutine body) whose frame objects of
+  more than 16 bytes pass 32 KiB (`CONCORDE_COLOUR_MIN`; `CONCORDE_COLOUR=0` turns it off) is lowered again with those
+  objects tracked as a coroutine body's are (`CoroFx` of flavor `COLOUR`: `Base::Obj`, `coro_live.rs`'s events; `in_coro`
+  tells a real coroutine body), and at its end the objects whose address never escapes (no `EV_BORROW`) get room by
+  liveness: an object is live from a write to the last read after it, over the rebuilt control flow (`body_flow`); two
+  objects conflict when one is written while the other is live after the write, or both are live at the entry; room is
+  given largest first at the lowest offset no conflicting object overlaps. A borrowed object keeps room of its own. An
+  address used later than where it is computed is a borrow when colouring (`addr_deferred`: a C call's by-pointer
+  aggregate, an LLVM intrinsic's operands, a byte comparison); the copies a call's arguments are and its result buffer
+  are read again at the call (`emit_call`), and an object made in place is not copied onto itself (`store_v`). A
+  colouring that fails lowers the function a third time as before (`CONCORDE_COLOUR_LOG=1` says why;
+  `CONCORDE_COLOUR_DEBUG=1` prints each coloured function's objects, room, conflicts and events;
+  `CONCORDE_COLOUR_ONLY=name|name` limits it). The flat walk stops where the lowerer colours (and at an object of
+  `HUGE` bytes). Frames for a 32 KiB message: the `zero::Channel::send` closure 362 -> 133 KB, `zero::read` 263 -> 99
+  KB, `mpmc::send` 132 -> 66 KB. M1-M8 and 800 sampled tests/ui cases pass with every function coloured
+  (`CONCORDE_COLOUR_MIN=0`; but `macros/proc_macro` and `proc-macro/macro-quote-cond`, whose proc-macro host traps with
+  main's build too).
+- **Statics are read lazily in const evaluation** (`ceval.rs` `run`, `interp.rs` `State::pending`): the statics the
+  scratch code addresses are evaluated when the run first reads one (the read stops the run before its op, which runs
+  again once the value is installed), not before the run. Statics that only take each other's addresses (`static A:
+  Node = Node { next: &B }` with `B` pointing back) are data now; they ran before `main` before. An evaluation that
+  addresses an extern static still fails (its address is no data offset).
+- **Extern statics the program defines** (`cx.rs` `exported_static`, `item.rs` `static_data`): `extern "C" { static X:
+  T; }` with a `#[no_mangle]` (or `#[export_name]`, also inside `#[unsafe(..)]`: the mangler's `fixed_symbol`) static
+  `X` in the user crate or a library is that static (`statics/check-recursion-foreign`).
+- **Extern statics of libraries** (`place_expr.rs` `static_place`): any other extern static is the address its import
+  is bound to, a `GlobalAddr` of `sub` 2 (codegen: `adrp`/`ldr` of its GOT entry; the merge maps its import as a
+  `CallExt`'s, dead-stripping counts no data item for it, the driver checks the import as a call's). It had a room of
+  zeros of its own, its "initializer" a build error (`abi/statics/static-mut-foreign`; libc's `mach_task_self_` read 0).
+  A function of the user crate that `main` does not reach and that names an import no library defines is stubbed, as
+  any library function is (rustc's linker strips it: `linking/executable-no-mangle-strip`); a reached one is still a
+  build error.
+- **Constructors in `__DATA,__mod_init_func`** (`item.rs` `init_func_statics`): `#[used]` statics in that section (the
+  `ctor` crate's way) are called by the generated C `main` first, in def order (`attributes/used_with_archive`).
+- **Async drop of a box's allocator** (`async_drop.rs` `async_drop_box_fields`): a `Box<T, A>` whose allocator needs
+  async drop needs async drop; in an `async` body its allocator is awaited after the allocation is freed, also when its
+  contents were moved out (`moves.rs` `drop_parts`) (`async-drop-box-allocator`).
 
 ## Intrinsics, shims and runtime pieces
 

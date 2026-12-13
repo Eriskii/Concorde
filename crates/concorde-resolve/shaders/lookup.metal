@@ -34,14 +34,17 @@ struct Tab {
     device atomic_uint* status;   // the resolution's status words (ST_DYN_EXT: the number of dyn_ext rows; ST_FUEL)
     uint sb;
     uint n_ext;
+    uint dyn_cap;                 // rows of dyn_ext
 };
 
-// Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots (at most 32).
+// Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots (the table's
+// rows, `Params::dyn_cap`; a step of fuel per 32 rows past the first 32).
 inline uint ext_find(thread const Tab& t, uint crate, uint name, thread RFuel& ovf) {
     uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name, ovf);
     if (r != NONE) return r;
     uint n = load_u32(&t.status[ST_DYN_EXT]);
-    for (uint i = 0; i < n && i < 32u; i++) {
+    for (uint i = 0; i < n && i < t.dyn_cap; i++) {
+        if (i != 0u && (i & 31u) == 0u && !rtake(ovf, false)) break;
         uint4 row = t.dyn_ext[i];
         if (row.x == crate && row.y == name) return row.z;
     }
@@ -306,5 +309,5 @@ inline Walk walk_prefix(
     device atomic_uint* tstatus   [[buffer(16)]]
 
 #define MAKE_TAB(P) { d1, cinfo, ekey, eval, evis, seg, glob0, gtarget, gseg, cprelude, croot, croot_def, ext_key, \
-                      ext_val, wk, dyn_ext, tstatus, P.sym_bits, P.n_ext }
+                      ext_val, wk, dyn_ext, tstatus, P.sym_bits, P.n_ext, P.dyn_cap }
 

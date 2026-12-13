@@ -1,5 +1,6 @@
 //! Development aids of the build: hashes of the check's results (`CONCORDE_BODY_HASH`), repeated check runs
-//! (`CONCORDE_CHECK_REPEAT`), typed bodies printed (`CONCORDE_SHOW`).
+//! (`CONCORDE_CHECK_REPEAT`), typed bodies printed (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`), whether a
+//! macro host's lowering's interner extends its check's (`CONCORDE_PM_SHARE_CHECK`).
 
 use crate::check::{cpu_ms, wave_sizes};
 use crate::pipeline::ms;
@@ -169,4 +170,42 @@ pub(crate) fn show<'a>(
             eprintln!("  {n:4} {:w$}{} : {ts}", "", concorde_syntax::ast::kind_name(tb.body.kind[n]), w = depth * 2);
         }
     }
+}
+
+/// `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
+pub(crate) fn expand_diags(front: &concorde_front::Front) {
+    if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
+        for d in &front.diags {
+            let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
+            // The node's tokens (the first 24).
+            let ex = &front.ex;
+            let text = (d.node != u32::MAX)
+                .then(|| (ex.arena.tok_lo[d.node as usize] as usize, ex.arena.tok_hi[d.node as usize] as usize))
+                .filter(|&(lo, hi)| lo < hi && hi <= ex.toks.len())
+                .map(|(lo, hi)| {
+                    let toks: Vec<String> = (lo..hi.min(lo + 24))
+                        .map(|i| String::from_utf8_lossy(ex.src.text(ex.toks.lo[i], ex.toks.hi[i])).into_owned())
+                        .collect();
+                    format!(" at `{}`", toks.join(" "))
+                })
+                .unwrap_or_default();
+            eprintln!("expand: crate {cr}: {}{text}", d.msg);
+        }
+    }
+}
+
+/// `CONCORDE_PM_SHARE_CHECK=1`: whether the macro host's lowering's interner (`prior`) extends its check's (`check`):
+/// the program's remap of the host's typed bodies reads it as the check's.
+pub(crate) fn prior_extends(check: &concorde_ty::solve_cpu::Tcx, prior: &concorde_ty::solve_cpu::Tcx) {
+    use std::hash::{Hash, Hasher};
+    let n = check.ents.len().min(prior.ents.len());
+    let same = n == check.ents.len() && prior.pool.starts_with(&check.pool) && check.ents[..n] == prior.ents[..n];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&prior.ents, &prior.pool).hash(&mut h);
+    eprintln!(
+        "[pm share] the host's lowering's interner extends its check's: {same}; {} types, {} pool words, hash {:016x}",
+        prior.ents.len(),
+        prior.pool.len(),
+        h.finish()
+    );
 }

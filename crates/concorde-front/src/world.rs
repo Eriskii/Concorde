@@ -200,6 +200,16 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
             sa[st::DUPLICATES],
             sa[st::OVERFLOW]
         );
+        // `CONCORDE_FRONT_TRACE=imports`: the imports (not globs) that found nothing in any namespace.
+        if std::env::var_os("CONCORDE_FRONT_TRACE").is_some_and(|v| v == "imports") {
+            use concorde_resolve::consts::{ABSENT, imp};
+            let none = |i: &concorde_resolve::output::Import| i.res.iter().all(|&x| x == 0 || x == ABSENT);
+            for i in r.imports().iter().filter(|i| i.flags & imp::GLOB == 0 && none(i)) {
+                let segs: Vec<String> =
+                    i.segs.iter().map(|&s| String::from_utf8_lossy(ex.syms.text(&ex.src, s)).into_owned()).collect();
+                eprintln!("[front] unresolved import {} in crate {}: {}", i.index, i.krate, segs.join("::"));
+            }
+        }
     }
 
     let mut body_paths = None;

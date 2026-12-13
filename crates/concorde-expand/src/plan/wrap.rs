@@ -1,6 +1,6 @@
 //! How a substituted fragment is wrapped (invisible parentheses and angle brackets) and the text of `${concat}` pieces.
 
-use super::{VF_EMPTY_GROUP, VF_PATH_PREFIX};
+use super::{VF_EMPTY_GROUP, VF_LT_AFTER, VF_PATH_PREFIX};
 use crate::frag::{Rec, ty};
 use crate::isa::*;
 use crate::tok::*;
@@ -27,6 +27,8 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
                     && (lo + 1..hi).all(|i| !(t.kind[i] == kind::IDENT && t.kind[i - 1] == kind::IDENT)));
             if atomic || block_like(t, &v, lo, hi) { Wrap::None } else { Wrap::Paren }
         }
+        // `1 as $t << n`: the invisible group ends the type (twin: `plan.metal`).
+        FK_TY if flags & VF_LT_AFTER != 0 && n > 0 => Wrap::Paren,
         FK_TY => {
             let rec = Rec { v, end: hi };
             let plain = n > 0

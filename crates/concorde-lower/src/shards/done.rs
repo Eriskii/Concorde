@@ -168,6 +168,7 @@ pub(super) fn merged(
     bm: ModuleBuf,
     flat_done: Option<FlatDone>,
     start: &[u32],
+    keep_start: Option<(Prefix, Vec<(Key, u32)>)>,
     t0: Instant,
     t_work: f64,
 ) -> R<Lowered> {
@@ -212,31 +213,48 @@ pub(super) fn merged(
     // What `main` reaches, replayed from the shards' logs beside the merge's copy and data layout (it needs only where
     // each shard's functions went).
     let rest_ref = &rest;
+    // On a prior lowering (`prior.rs`), what its functions reference comes from its logs, after the shards'.
+    let prior = cx.prior.map(|p| &p.prior);
     let replay = move |shifts: &[Shift], n_funcs: usize| {
         let _span = trace::span("lower: what main reaches (replay, beside the merge)");
         let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; n_funcs];
+        if let Some(p) = prior {
+            let n = shifts.len() as u32;
+            for (x, y) in lowered.iter_mut().zip(&p.lowered) {
+                *x = y.map(|(s, lo, hi)| (s + n, lo, hi));
+            }
+        }
         for (s, (r, sh)) in rest_ref.iter().zip(shifts).enumerate() {
             for sp in &r.0.spans {
                 lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
             }
         }
+        let prior_logs = prior.map_or(&[][..], |p| &p.logs[..]);
         let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> =
-            shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
-        let logs: Vec<ShardLog> =
-            rest_ref.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
+            shifts.iter().chain(prior_logs.iter().map(|x| &x.1)).map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
+        let refs = rest_ref.iter().map(|r| &r.2).chain(prior_logs.iter().map(|x| &x.0));
+        let logs: Vec<ShardLog> = refs.zip(&funcs).map(|(refs, f)| ShardLog { refs, func: f.as_ref() }).collect();
         let mut init_of: FxMap<u32, u32> = FxMap::default();
         for (r, sh) in rest_ref.iter().zip(shifts) {
             for &(def, f) in &r.3 {
                 init_of.entry(def).or_insert(sh.func(f));
             }
         }
+        for (&def, &f) in prior.iter().flat_map(|p| &p.init_of) {
+            init_of.entry(def).or_insert(f);
+        }
         let (reached, statics) = crate::refs::replay(n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
-        (reached, statics, init_of)
+        (reached, statics, init_of, lowered)
     };
-    let (merged, (reached, statics, init_of)) =
+    let (merged, (reached, statics, init_of, lowered)) =
         merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
-    st.missing_imports = merged.missing.map(|h| (h, merged.ext_calls, m.n_ops));
+    let mut ext_calls = merged.ext_calls;
+    if let Some(p) = prior {
+        ext_calls = p.ext_calls.iter().copied().chain(ext_calls).collect();
+    }
+    let keep_ext = keep_start.as_ref().map(|_| ext_calls.clone());
+    st.missing_imports = merged.missing.map(|h| (h, ext_calls, m.n_ops));
     drop(span);
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
     // A static whose value is data has no initializer to run: the merge kept one shard's room, so every shard that gave
@@ -248,6 +266,9 @@ pub(super) fn merged(
             let v = r.6.binary_search(&def).is_ok();
             val_of.entry(def).and_modify(|x| *x &= v).or_insert(v);
         }
+    }
+    for (&def, &v) in prior.iter().flat_map(|p| &p.val_of) {
+        val_of.entry(def).or_insert(v);
     }
     let mut inits = vec![];
     for &def in &statics {
@@ -265,6 +286,8 @@ pub(super) fn merged(
     st.reach_statics = statics.len();
     let mut all_statics: std::collections::HashSet<u32> = cx.static_list.iter().map(|s| s.0).collect();
     all_statics.extend(merged_statics.keys().copied());
+    // (A prior lowering's, but its thread-locals.)
+    all_statics.extend(prior.iter().flat_map(|p| &p.statics).filter(|x| x.1 & crate::item::TLV == 0).map(|x| *x.0));
     st.all_statics = all_statics.len();
     let t_reach = t0.elapsed().as_secs_f64() * 1e3;
     let mut names = Vec::with_capacity(rest.iter().map(|r| r.1.len()).sum());
@@ -336,6 +359,31 @@ pub(super) fn merged(
     if let Some(g) = graves.iter_mut().find(|g| !g.ceval.is_empty()) {
         cx.ceval = g.ceval.reuse();
     }
+    // What a later lowering of the same world takes (`Opts::keep`): the claims' forms, the logs, the statics.
+    let kept = match keep_start {
+        Some((prefix, start_keys)) => {
+            let claims = std::mem::take(&mut *pool.claims.lock().unwrap_or_else(|e| e.into_inner()));
+            let claim_fid: Vec<u32> =
+                (0..claim_pos.len() as u32).map(|g| (base.funcs as u32 + n_roots) + claim_pos[g as usize]).collect();
+            let logs = std::mem::take(&mut logs).into_iter().zip(shifts.iter().cloned()).collect();
+            let statics = cx.statics.iter().chain(&merged_statics).map(|(&d, &o)| (d, o)).collect();
+            let roots: Vec<(u32, u32)> = opts.roots.iter().copied().zip(st.root_fids.iter().copied()).collect();
+            let ext_calls = keep_ext.unwrap_or_default();
+            Some(crate::prior::Kept {
+                prefix,
+                start_keys,
+                claims: (claims.forms, claims.by_hash, claim_fid),
+                roots,
+                statics,
+                init_of,
+                val_of,
+                logs,
+                lowered,
+                ext_calls,
+            })
+        }
+        None => None,
+    };
     let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
     if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
         std::thread::spawn(move || {
@@ -357,7 +405,7 @@ pub(super) fn merged(
             .map(|((tcx, mangle, keys), sh)| (tcx, mangle, keys.into_iter().map(|(f, k)| (sh.func(f), k)).collect()))
             .collect(),
     };
-    Ok(Lowered { names, inits, namer })
+    Ok(Lowered { names, inits, namer, kept })
 }
 
 /// The shards' interners with the instances each lowered (merged function id, key): the symbols of those the
@@ -408,6 +456,7 @@ impl Namer {
                     prov: cx.prov,
                     closures: &cx.sess.closures,
                     typed: &cx.sess.typed,
+                    lazy: cx.sess.lazy.as_deref(),
                     fn_once: cx.sess.lang.fn_once,
                     panic_handler: cx.panic_handler,
                     user_krate: cx.user_krate,

@@ -26,11 +26,11 @@ impl Fx<'_, '_, '_> {
     pub fn tuple_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
-        let p = self.obj(tl.size, tl.align);
+        let p = self.dest_or_obj(n, &tl);
         let (kids, mark) = (self.kids(n), self.arg_ents.len());
         for (i, &c) in kids.iter().enumerate() {
-            let (v, ft) = self.expr_t(c)?;
             let fp = self.field_pl(p, t, 0, i)?;
+            let (v, ft) = self.expr_dest(c, Some(fp))?;
             let ftl = self.tl(ft)?;
             self.store_v(fp, v, &ftl);
             self.hold_part(fp, ft, i + 1 == kids.len());
@@ -49,10 +49,10 @@ impl Fx<'_, '_, '_> {
         }
         let (et, _) = self.array_parts(t)?;
         let etl = self.tl(et)?;
-        let p = self.obj(tl.size, tl.align);
+        let p = self.dest_or_obj(n, &tl);
         let (kids, mark) = (self.kids(n), self.arg_ents.len());
         for (i, &c) in kids.iter().enumerate() {
-            let (v, _) = self.expr_t(c)?;
+            let (v, _) = self.expr_dest(c, Some(p.at(i as u32 * etl.size)))?;
             self.store_v(p.at(i as u32 * etl.size), v, &etl);
             self.hold_part(p.at(i as u32 * etl.size), et, i + 1 == kids.len());
         }
@@ -65,9 +65,10 @@ impl Fx<'_, '_, '_> {
         let tl = self.tl(t)?;
         let (et, len) = self.array_parts(t)?;
         let etl = self.tl(et)?;
-        let p = self.obj(tl.size, tl.align);
+        let p = self.dest_or_obj(n, &tl);
         let op = self.kids(n)[0];
-        let (v, _) = self.expr_t(op)?;
+        // (The operand is made in the first element; `[x; 0]` has none.)
+        let (v, _) = self.expr_dest(op, (len > 0).then_some(p))?;
         if len == 0 {
             // `[x; 0]` takes `x` and holds none of it: it is dropped here (a constant is not: rustc's operand is the
             // constant itself, never materialized).
@@ -81,7 +82,21 @@ impl Fx<'_, '_, '_> {
         if etl.size == 0 || len == 1 {
             return Ok(self.load_v(p, &tl));
         }
-        if len <= 8 {
+        // A byte element, or an integer zero, fills the rest with `memset` (`[0u8; 1 << 32]` takes a loop of four
+        // billion copies otherwise).
+        let zero_lit = self.nk(op) == k::E_LIT && etl.sc.is_some_and(|t| t <= TY_I128) && self.lit128(op) == Some(0);
+        if len > 8 && (etl.size == 1 || zero_lit) {
+            let base = self.addr_as(p, crate::coro_live::EV_PART);
+            let byte = if etl.size == 1 { self.ld(p, TY_I8) } else { self.konst(TY_I8, 0) };
+            let rest = self.b.slot(TY_PTR);
+            self.b.imm(OP_ADDI, TY_I64, rest, base, etl.size);
+            let n_ = self.konst(TY_I64, (len - 1) * etl.size as u64);
+            let imp = self.b.m.import("_memset");
+            self.b.op(OP_ARG, TY_PTR, 0, 0, rest, 0);
+            self.b.op(OP_ARG, TY_I8, 1, 0, byte, 0);
+            self.b.op(OP_ARG, TY_I64, 2, 0, n_, 0);
+            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        } else if len <= 8 {
             for i in 1..len as u32 {
                 self.copy(p.at(i * etl.size), p, etl.size);
             }
@@ -100,6 +115,14 @@ impl Fx<'_, '_, '_> {
             }
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// The place for the value of aggregate `n`: where `expr_dest` put it, else an object of its own.
+    fn dest_or_obj(&mut self, n: u32, tl: &crate::ty::TL) -> crate::fx::Pl {
+        match self.take_dest(n, tl.size) {
+            Some(p) => p,
+            None => self.obj(tl.size, tl.align),
+        }
     }
 
     /// Whether `n` names a const item (possibly in parentheses).
@@ -143,7 +166,7 @@ impl Fx<'_, '_, '_> {
         let vi = self.variant_of_def(def);
         let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
         let ftys = self.field_tys(t, vi)?;
-        let p = self.obj(tl.size, tl.align);
+        let p = self.dest_or_obj(n, &tl);
         self.set_variant(p, t, vi)?;
         let mut given = vec![false; fields.len()];
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
@@ -155,8 +178,8 @@ impl Fx<'_, '_, '_> {
             let fi = (self.tb.body)
                 .field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
                 .ok_or("unknown field in a struct literal")?;
-            let (v, _) = self.expr_t(c)?;
             let fp = self.field_pl(p, t, vi, fi)?;
+            let (v, _) = self.expr_dest(c, Some(fp))?;
             let ftl = self.tl(ftys[fi])?;
             self.store_v(fp, v, &ftl);
             self.hold_part(fp, ftys[fi], ii + 1 == inits.len());

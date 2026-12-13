@@ -114,10 +114,11 @@ impl Maps {
     }
 }
 
-/// The maps of a prefix of an interner (`ents[..n_types]`, `pool[..pool_len]`), frozen and shared read-only by every
-/// copy made from it (`Tcx::clone`): a check worker, an env worker or a lowering shard reads one shared table, sized
-/// for a cluster's L2, instead of copying it, and adds what it interns to maps of its own.
-struct Frozen {
+/// The maps of one stretch of an interner (its types and lists from the previous layer's lengths up to `n_types` and
+/// `pool_len`), frozen and shared read-only by every copy made since: a check worker, an env worker or a lowering shard
+/// reads the shared tables (one copy, sized for a cluster's L2) instead of copying them, and adds what it interns to
+/// maps of its own.
+struct Layer {
     maps: Maps,
     n_types: usize,
     pool_len: usize,
@@ -126,13 +127,13 @@ struct Frozen {
 pub struct Tcx {
     pub ents: Vec<[u32; 4]>,
     pub pool: Vec<u32>,
-    /// The maps of the prefix this interner was copied from (`None`: none), and of what it added since (`own`): a
-    /// type or list is looked up in the prefix's first, so ids are those one map over everything would give.
-    base: Option<std::sync::Arc<Frozen>>,
+    /// The frozen maps of the prefix this interner was copied from, oldest first, and those of what it added since
+    /// (`own`). Each layer holds only keys the ones before it lack, and they are looked up in order, so ids are those
+    /// one map over everything would give.
+    layers: Vec<std::sync::Arc<Layer>>,
     own: Maps,
-    /// The frozen maps of everything this interner holds, made for its copies by the first `clone` (and again
-    /// after it grew), with `ents.len()` / `pool.len()` when made.
-    snap: std::sync::Mutex<Option<std::sync::Arc<Frozen>>>,
+    /// `own` frozen for this interner's copies, made by the first `clone` (and again after it grew).
+    snap: std::sync::Mutex<Option<std::sync::Arc<Layer>>>,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
@@ -141,13 +142,15 @@ pub struct Tcx {
 }
 
 impl Clone for Tcx {
-    /// A copy whose maps are the frozen maps of everything `self` holds (shared, made once per length of `self`), with
-    /// empty maps of its own: copying an interner copies its tables, not its hash maps.
+    /// A copy that shares this interner's frozen maps (its own frozen once per length of `self`) and starts with empty
+    /// maps of its own: copying an interner copies its tables, not its hash maps.
     fn clone(&self) -> Tcx {
+        let mut layers = self.layers.clone();
+        layers.extend(self.own_frozen());
         Tcx {
             ents: self.ents.clone(),
             pool: self.pool.clone(),
-            base: Some(self.frozen()),
+            layers,
             own: Maps::default(),
             snap: std::sync::Mutex::new(None),
             scratch: Default::default(),
@@ -163,7 +166,7 @@ impl Tcx {
         let mut t = Tcx {
             ents: v.ents[..n].to_vec(),
             pool: v.pool[..pool_words.max(1)].to_vec(),
-            base: None,
+            layers: Vec::new(),
             own: Maps::default(),
             snap: std::sync::Mutex::new(None),
             scratch: Default::default(),
@@ -245,14 +248,14 @@ impl Tcx {
         self.find_list(list_hash(elems), elems)
     }
 
-    /// The list equal to `elems` (whose `list_hash` is `h`), if interned: in the frozen prefix's maps, then in this
+    /// The list equal to `elems` (whose `list_hash` is `h`), if interned: in the frozen layers' maps, then in this
     /// interner's own.
     #[inline]
     fn find_list(&self, h: u64, elems: &[u32]) -> Option<u32> {
-        if let Some(b) = &self.base
-            && let Some(id) = self.find_list_in(&b.maps, h, elems)
-        {
-            return Some(id);
+        for l in &self.layers {
+            if let Some(id) = self.find_list_in(&l.maps, h, elems) {
+                return Some(id);
+            }
         }
         self.find_list_in(&self.own, h, elems)
     }
@@ -274,51 +277,43 @@ impl Tcx {
     /// The type `(kind, a, b)`, if interned.
     #[inline]
     fn find_ty(&self, key: (u32, u32, u32)) -> Option<u32> {
-        if let Some(b) = &self.base
-            && let Some(&id) = b.maps.tmap.get(&key)
-        {
-            return Some(id);
+        for l in &self.layers {
+            if let Some(&id) = l.maps.tmap.get(&key) {
+                return Some(id);
+            }
         }
         self.own.tmap.get(&key).copied()
     }
 
-    /// The frozen maps of everything this interner holds (`Clone`): the prefix's when nothing was added since, else
-    /// made once (the prefix's maps and this interner's own merged) and kept for the next copy of the same length.
-    fn frozen(&self) -> std::sync::Arc<Frozen> {
-        if let Some(b) = &self.base
-            && self.own.is_empty()
-            && b.n_types == self.ents.len()
-            && b.pool_len == self.pool.len()
-        {
-            return b.clone();
+    /// This interner's own maps, frozen for its copies (`Clone`; `None` when it added nothing to its layers): made once
+    /// per length and kept for the next copy.
+    fn own_frozen(&self) -> Option<std::sync::Arc<Layer>> {
+        if self.own.is_empty() {
+            return None;
         }
         let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_ref()
             && s.n_types == self.ents.len()
             && s.pool_len == self.pool.len()
         {
-            return s.clone();
+            return Some(s.clone());
         }
-        let mut maps = match &self.base {
-            Some(b) => b.maps.clone(),
-            None => Maps::default(),
-        };
-        maps.tmap.reserve(self.own.tmap.len());
-        // Own types and lists are newer than the prefix's (an equal key is never added twice): merged in id order.
-        let mut tys: Vec<(&(u32, u32, u32), &u32)> = self.own.tmap.iter().collect();
-        tys.sort_unstable_by_key(|x| *x.1);
-        for (&k, &id) in tys {
-            maps.tmap.entry(k).or_insert(id);
+        let l =
+            std::sync::Arc::new(Layer { maps: self.own.clone(), n_types: self.ents.len(), pool_len: self.pool.len() });
+        *g = Some(l.clone());
+        Some(l)
+    }
+
+    /// Freezes this interner's own maps into a layer (no copy): its copies share them from then on, and what it
+    /// interns later goes into new maps of its own. For an interner many threads copy (the tables' interner before the
+    /// check, whose workers each copy it).
+    pub fn freeze(&mut self) {
+        if self.own.is_empty() {
+            return;
         }
-        let mut lists: Vec<(u64, u32)> = self.own.lmap.iter().map(|(&h, &id)| (h, id)).collect();
-        lists.extend(self.own.lmore.iter().flat_map(|(&h, v)| v.iter().map(move |&id| (h, id))));
-        lists.sort_unstable_by_key(|x| x.1);
-        for (h, id) in lists {
-            maps.add_list(h, id);
-        }
-        let f = std::sync::Arc::new(Frozen { maps, n_types: self.ents.len(), pool_len: self.pool.len() });
-        *g = Some(f.clone());
-        f
+        let maps = std::mem::take(&mut self.own);
+        self.layers.push(std::sync::Arc::new(Layer { maps, n_types: self.ents.len(), pool_len: self.pool.len() }));
+        *self.snap.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is

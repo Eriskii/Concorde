@@ -394,6 +394,8 @@ fn tables<
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
             drop(sp);
+            // The interner every check worker, env worker and lowering shard copies: its maps are shared from here on.
+            tcx.freeze();
             match picks {
                 Some((cell, t)) => {
                     let _ = cell.set((sworld, tcx, t));

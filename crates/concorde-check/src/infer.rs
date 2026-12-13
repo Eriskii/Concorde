@@ -48,6 +48,8 @@ pub struct Infer {
     kids: (Vec<u32>, Vec<u32>),
     /// `drain_own`'s queue of one body's pairs and their origins, kept between calls (no allocation per call).
     own_q: (Vec<(u32, u32)>, Vec<u32>),
+    /// `occurs`'s stack, kept between calls.
+    occ: Vec<u32>,
     /// Drains of this chunk so far.
     pub n_drains: u32,
     /// The body of every variable and the chunk's bodies, kept only when `track_owner` (the GPU drain's check needs
@@ -90,6 +92,7 @@ impl Infer {
             own_drains: 0,
             kids: (vec![], vec![]),
             own_q: (vec![], vec![]),
+            occ: vec![],
             n_drains: 0,
             owner: vec![],
             n_bodies: 0,
@@ -313,8 +316,15 @@ impl Infer {
         if tcx.arg_flags(t) & tf::HAS_INFER == 0 {
             return false;
         }
-        let mut stack = vec![t];
-        let mut kids = vec![];
+        let mut stack = std::mem::take(&mut self.occ);
+        stack.clear();
+        stack.push(t);
+        let r = self.occurs_with(tcx, v, &mut stack);
+        self.occ = stack;
+        r
+    }
+
+    fn occurs_with(&self, tcx: &Tcx, v: u32, stack: &mut Vec<u32>) -> bool {
         let mut n = 0;
         while let Some(x) = stack.pop() {
             n += 1;
@@ -339,9 +349,7 @@ impl Infer {
                 }
                 continue;
             }
-            kids.clear();
-            tcx.kids(x, &mut kids);
-            stack.extend_from_slice(&kids);
+            tcx.kids(x, stack);
         }
         false
     }

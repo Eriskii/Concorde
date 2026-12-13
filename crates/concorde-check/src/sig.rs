@@ -131,45 +131,53 @@ impl Chk<'_> {
     /// Queues the obligations of `def` (and its parents) with `args`.
     pub fn register_preds(&mut self, bi: usize, def: u32, args: &[u32]) {
         let _p = prof::span(sp::REG_PREDS);
+        // (The world outlives the checker: its predicate rows are read in place while the checker changes.)
+        let w = self.w;
+        let mut es: Vec<u32> = Vec::new();
         let mut d = def;
         let mut hops = 0;
         while d != NONE && hops < 4 {
-            let own_args: Vec<u32> = args.to_vec();
-            if self.w.kind(d) == dk::TRAIT && d != def {
+            if w.kind(d) == dk::TRAIT && d != def {
                 // The `Self: Trait<..>` of a trait method.
-                let ng = self.w.gen_total[d as usize] as usize;
+                let ng = w.gen_total[d as usize] as usize;
                 if ng <= args.len() && ng > 0 {
                     let l = self.s.tcx.intern_list(&args[..ng]);
                     self.push(pk::OBLIG, bi, NONE, d, l, 0);
                 }
             }
-            for pr in self.w.preds_of(d).to_vec() {
+            for pr in w.preds_of(d) {
                 if pr.tags & ppk::TAG_PRED == 0 || pr.neg {
                     continue;
                 }
                 match pr.kind {
                     ppk::TRAIT if pr.a != 0 => {
-                        if self.w.lk(pr.b) == concorde_ty::solve_cpu::consts::lk::SIZED
-                            || self.w.lk(pr.b) == concorde_ty::solve_cpu::consts::lk::META_SIZED
+                        if w.lk(pr.b) == concorde_ty::solve_cpu::consts::lk::SIZED
+                            || w.lk(pr.b) == concorde_ty::solve_cpu::consts::lk::META_SIZED
                         {
                             continue;
                         }
-                        let es = self.list(pr.a);
-                        let es: Vec<u32> = es.iter().map(|&e| self.s.tcx.subst(e, &own_args)).collect();
-                        let es: Vec<u32> = es.into_iter().map(|e| self.norm_aliases(bi, e)).collect();
+                        // Every argument substituted, then every one's projections normalized, in order.
+                        es.clear();
+                        for j in 0..self.s.tcx.list(pr.a).len() {
+                            let e = self.s.tcx.list(pr.a)[j];
+                            es.push(self.s.tcx.subst(e, args));
+                        }
+                        for e in es.iter_mut() {
+                            *e = self.norm_aliases(bi, *e);
+                        }
                         let l = self.s.tcx.intern_list(&es);
                         self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
                     }
                     ppk::PROJ => {
-                        let alias = self.s.tcx.subst(pr.a, &own_args);
-                        let term = self.s.tcx.subst(pr.b, &own_args);
+                        let alias = self.s.tcx.subst(pr.a, args);
+                        let term = self.s.tcx.subst(pr.b, args);
                         let term = self.norm_aliases(bi, term);
                         self.push_proj(bi, alias, term);
                     }
                     _ => {}
                 }
             }
-            d = self.w.generics_parent(d);
+            d = w.generics_parent(d);
             hops += 1;
         }
     }

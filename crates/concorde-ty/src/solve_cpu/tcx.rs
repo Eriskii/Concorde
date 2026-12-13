@@ -88,21 +88,72 @@ pub fn dyn_parts(l: &[u32]) -> DynParts {
     DynParts { principal: l[0], autos, args, binds: q + 1..q + 1 + 2 * nb }
 }
 
-#[derive(Clone)]
+/// The hash maps of an interner's types and lists: a type by `(kind, a, b)`, a list by the hash of its elements
+/// (`list_hash`): the first list with each hash, and in `lmore` the others with an equal hash (rare). The keys own no
+/// memory.
+#[derive(Clone, Default)]
+struct Maps {
+    tmap: FxMap<(u32, u32, u32), u32>,
+    lmap: FxMap<u64, u32>,
+    lmore: FxMap<u64, Vec<u32>>,
+}
+
+impl Maps {
+    /// Records list `id` (not interned before) under its hash `h`.
+    fn add_list(&mut self, h: u64, id: u32) {
+        match self.lmap.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tmap.is_empty() && self.lmap.is_empty()
+    }
+}
+
+/// The maps of a prefix of an interner (`ents[..n_types]`, `pool[..pool_len]`), frozen and shared read-only by every
+/// copy made from it (`Tcx::clone`): a check worker, an env worker or a lowering shard reads one shared table, sized
+/// for a cluster's L2, instead of copying it, and adds what it interns to maps of its own.
+struct Frozen {
+    maps: Maps,
+    n_types: usize,
+    pool_len: usize,
+}
+
 pub struct Tcx {
     pub ents: Vec<[u32; 4]>,
     pub pool: Vec<u32>,
-    tmap: FxMap<(u32, u32, u32), u32>,
-    /// Lists by the hash of their elements (`list_hash`): the first list with each hash, and in `lmore` the others with
-    /// an equal hash (rare). The keys own no memory, so copying the interner (every check worker, env worker and
-    /// lowering shard does) copies a few flat tables instead of allocating every list again.
-    lmap: FxMap<u64, u32>,
-    lmore: FxMap<u64, Vec<u32>>,
+    /// The maps of the prefix this interner was copied from (`None`: none), and of what it added since (`own`): a
+    /// type or list is looked up in the prefix's first, so ids are those one map over everything would give.
+    base: Option<std::sync::Arc<Frozen>>,
+    own: Maps,
+    /// The frozen maps of everything this interner holds, made for its copies by the first `clone` (and again
+    /// after it grew), with `ents.len()` / `pool.len()` when made.
+    snap: std::sync::Mutex<Option<std::sync::Arc<Frozen>>>,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
     /// found without hashing.
     infer_ids: Vec<[u32; 3]>,
+}
+
+impl Clone for Tcx {
+    /// A copy whose maps are the frozen maps of everything `self` holds (shared, made once per length of `self`), with
+    /// empty maps of its own: copying an interner copies its tables, not its hash maps.
+    fn clone(&self) -> Tcx {
+        Tcx {
+            ents: self.ents.clone(),
+            pool: self.pool.clone(),
+            base: Some(self.frozen()),
+            own: Maps::default(),
+            snap: std::sync::Mutex::new(None),
+            scratch: Default::default(),
+            infer_ids: self.infer_ids.clone(),
+        }
+    }
 }
 
 impl Tcx {
@@ -112,16 +163,16 @@ impl Tcx {
         let mut t = Tcx {
             ents: v.ents[..n].to_vec(),
             pool: v.pool[..pool_words.max(1)].to_vec(),
-            tmap: FxMap::default(),
-            lmap: FxMap::default(),
-            lmore: FxMap::default(),
+            base: None,
+            own: Maps::default(),
+            snap: std::sync::Mutex::new(None),
             scratch: Default::default(),
             infer_ids: Vec::new(),
         };
-        t.tmap.reserve(n);
+        t.own.tmap.reserve(n);
         for id in 1..n {
             let e = t.ents[id];
-            t.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+            t.own.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
         }
         let mut p = 0usize;
         while p < t.pool.len() {
@@ -194,24 +245,80 @@ impl Tcx {
         self.find_list(list_hash(elems), elems)
     }
 
-    /// The list equal to `elems` (whose `list_hash` is `h`), if interned.
+    /// The list equal to `elems` (whose `list_hash` is `h`), if interned: in the frozen prefix's maps, then in this
+    /// interner's own.
     #[inline]
     fn find_list(&self, h: u64, elems: &[u32]) -> Option<u32> {
-        let &id = self.lmap.get(&h)?;
+        if let Some(b) = &self.base
+            && let Some(id) = self.find_list_in(&b.maps, h, elems)
+        {
+            return Some(id);
+        }
+        self.find_list_in(&self.own, h, elems)
+    }
+
+    #[inline]
+    fn find_list_in(&self, m: &Maps, h: u64, elems: &[u32]) -> Option<u32> {
+        let &id = m.lmap.get(&h)?;
         if self.list(id) == elems {
             return Some(id);
         }
-        self.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
+        m.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
     }
 
     /// Records list `id` (not interned before) under its hash `h`.
     fn add_list(&mut self, h: u64, id: u32) {
-        match self.lmap.entry(h) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(id);
-            }
-            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
+        self.own.add_list(h, id);
+    }
+
+    /// The type `(kind, a, b)`, if interned.
+    #[inline]
+    fn find_ty(&self, key: (u32, u32, u32)) -> Option<u32> {
+        if let Some(b) = &self.base
+            && let Some(&id) = b.maps.tmap.get(&key)
+        {
+            return Some(id);
         }
+        self.own.tmap.get(&key).copied()
+    }
+
+    /// The frozen maps of everything this interner holds (`Clone`): the prefix's when nothing was added since, else
+    /// made once (the prefix's maps and this interner's own merged) and kept for the next copy of the same length.
+    fn frozen(&self) -> std::sync::Arc<Frozen> {
+        if let Some(b) = &self.base
+            && self.own.is_empty()
+            && b.n_types == self.ents.len()
+            && b.pool_len == self.pool.len()
+        {
+            return b.clone();
+        }
+        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_ref()
+            && s.n_types == self.ents.len()
+            && s.pool_len == self.pool.len()
+        {
+            return s.clone();
+        }
+        let mut maps = match &self.base {
+            Some(b) => b.maps.clone(),
+            None => Maps::default(),
+        };
+        maps.tmap.reserve(self.own.tmap.len());
+        // Own types and lists are newer than the prefix's (an equal key is never added twice): merged in id order.
+        let mut tys: Vec<(&(u32, u32, u32), &u32)> = self.own.tmap.iter().collect();
+        tys.sort_unstable_by_key(|x| *x.1);
+        for (&k, &id) in tys {
+            maps.tmap.entry(k).or_insert(id);
+        }
+        let mut lists: Vec<(u64, u32)> = self.own.lmap.iter().map(|(&h, &id)| (h, id)).collect();
+        lists.extend(self.own.lmore.iter().flat_map(|(&h, v)| v.iter().map(move |&id| (h, id))));
+        lists.sort_unstable_by_key(|x| x.1);
+        for (h, id) in lists {
+            maps.add_list(h, id);
+        }
+        let f = std::sync::Arc::new(Frozen { maps, n_types: self.ents.len(), pool_len: self.pool.len() });
+        *g = Some(f.clone());
+        f
     }
 
     /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is
@@ -294,7 +401,7 @@ impl Tcx {
     /// Finds or creates the type `(kind, a, b)`.
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
         let _s = super::span::span2(super::span::k::INTERN);
-        if let Some(&id) = self.tmap.get(&(kind, a, b)) {
+        if let Some(id) = self.find_ty((kind, a, b)) {
             super::span::count_intern(false, false);
             return id;
         }
@@ -302,7 +409,7 @@ impl Tcx {
         let f = self.flags_for(kind, a, b);
         let id = self.ents.len() as u32;
         self.ents.push([kind, a, b, f]);
-        self.tmap.insert((kind, a, b), id);
+        self.own.tmap.insert((kind, a, b), id);
         id
     }
 

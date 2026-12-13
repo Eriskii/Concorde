@@ -87,6 +87,14 @@ def crate_name(path):
     m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"\]', open(path).read())
     return m.group(1) if m else os.path.splitext(os.path.basename(path))[0].replace("-", "_")
 
+def launch_noise(err):
+    """Whether stderr holds nothing but what the OS prints when a process fails at launch under load (macOS's objc
+    runtime: `task_restartable_ranges_register failed ... service not supported`; twice on 2026-12-13, a build killed by
+    SIGSEGV before `main`)."""
+    if isinstance(err, bytes):
+        err = err.decode(errors="replace")
+    return all("task_restartable_ranges_register" in l for l in err.strip().splitlines())
+
 def build_aux(pset, src, out_dir, concorde):
     """The library crates of `src` (its `aux-build`s, `aux-crate`s and `proc-macro`s, and theirs), each built once into
     `out_dir` by rustc (an rlib; a proc-macro crate as rustc's dylib) or concorde (its manifest; `--crate-type
@@ -139,10 +147,11 @@ def build_aux(pset, src, out_dir, concorde):
             cmd = ["rustc", "--crate-type", ty, "--edition", edition, rel, "--out-dir", dst, "-L", out_dir]
             cmd += ["--extern", "proc_macro"] if proc else []
             env = dict(os.environ, RUSTC_BOOTSTRAP="1", **cenv)
-        # A build killed by a signal with nothing on stderr died at launch (see `run`): retried.
+        # A build killed by a signal with nothing on stderr (or only the OS's launch noise) died at launch (see `run`):
+        # retried.
         for _ in range(3):
             rc, _, err = run(cmd + externs + flags, 120, env, cwd=HERE)
-            if not (isinstance(rc, int) and rc < 0 and not err.strip()):
+            if not (isinstance(rc, int) and rc < 0 and launch_noise(err)):
                 break
         if rc != 0:
             done[f] = "aux %s failed (%s): %s" % (f, rc, err.decode(errors="replace")[-300:])
@@ -244,7 +253,7 @@ def main():
                                dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
             wall = (time.time() - t) * 1e3
             cerr = cerr.decode(errors="replace")
-            if not (isinstance(crc, int) and crc != 0 and not cerr.strip()):
+            if not (isinstance(crc, int) and crc != 0 and launch_noise(cerr)):
                 break
             print("  note: %s: concorde died at launch (%s, no output); retrying"
                   % (name, "signal %d" % -crc if crc < 0 else "exit %d" % crc))

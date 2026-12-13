@@ -367,7 +367,7 @@ impl PmHost for Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.send(&[b'Q']);
+        let _ = self.send(b"Q");
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

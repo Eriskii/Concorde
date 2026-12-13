@@ -16,6 +16,9 @@ pub(crate) enum Piece {
     Attr { pound: usize, content: (usize, usize) },
 }
 
+/// An edit of a macro's input: tokens `.0..1` replaced by attributes around the token ranges `.2`.
+type Edit = (usize, usize, Vec<(usize, usize)>);
+
 /// `kind` of a literal token as the bridge's `LitKind`.
 fn lit_kind(k: u8) -> u8 {
     match k {
@@ -175,7 +178,7 @@ impl Expander {
         let a = &self.arena;
         let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
         // (first token, end token, replacement attributes) of each edit, in token order.
-        let mut edits: Vec<(usize, usize, Vec<(usize, usize)>)> = vec![];
+        let mut edits: Vec<Edit> = vec![];
         let end = a.end(node);
         let mut n = node;
         while n < end {
@@ -245,7 +248,7 @@ pub fn literal_parts(kind: u8, text: &str, suffix_len: usize) -> (u8, u8, String
         0 | 1 => (kind, 0, quoted(body, '\'')),
         4 | 6 | 8 => (kind, 0, quoted(body, '"')),
         5 | 7 | 9 => {
-            let start = body.find(|c| c == '#' || c == '"').unwrap_or(0);
+            let start = body.find(['#', '"']).unwrap_or(0);
             let hashes = body[start..].bytes().take_while(|&b| b == b'#').count();
             let inner = &body[start + hashes..body.len().saturating_sub(hashes)];
             (kind, hashes as u8, quoted(inner, '"'))

@@ -4,6 +4,11 @@
 //! `main` serves the macros (the server, `pm/server.rs`, compiled into it). It then starts the host and builds the
 //! program, in which each proc-macro crate is a stub crate naming its macros (`stub_N.rs`), so the expander finds
 //! them and sends their invocations to the host (`host.rs` here).
+//!
+//! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), and as dev aids
+//! `CONCORDE_PM_LOG` (each invocation, its input, time and requests), `CONCORDE_PM_TIMINGS` (the host build's
+//! scoreboard), `CONCORDE_PM_KEEP` (keep the scratch directory: host sources and executable, stub roots),
+//! `CONCORDE_PM_DEBUG` (the host says how far its start got).
 
 pub mod host;
 
@@ -180,12 +185,10 @@ fn prune(g: &mut Graph) -> Vec<Option<usize>> {
         v.iter().filter_map(|(name, i)| remap[*i].map(|j| (name.clone(), j))).collect()
     };
     let old = std::mem::take(g);
-    for i in 0..n {
-        if keep[i] {
-            g.libs.push(old.libs[i].clone());
-            g.deps.push(fix(&old.deps[i]));
-            g.paths.push(old.paths[i].clone());
-        }
+    for (i, _) in keep.iter().enumerate().filter(|k| *k.1) {
+        g.libs.push(old.libs[i].clone());
+        g.deps.push(fix(&old.deps[i]));
+        g.paths.push(old.paths[i].clone());
     }
     g.user = fix(&old.user);
     remap

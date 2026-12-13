@@ -8,7 +8,7 @@ use crate::sig::{SigBeside, SigGive};
 use concorde_check::exec::{AfterImport, EnvLater, Shared, Verdict, run_typed_shared};
 use concorde_check::prep::{
     BodySrc, Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, prepare_world_early,
-    prepare_world_tables, resolve_flat,
+    prepare_world_tables, prepare_world_tables_beside, resolve_flat,
 };
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
@@ -213,12 +213,23 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let defs = body_defs(f, sw, &linked);
         (linked, defs)
     };
-    // Every body's paths are still being made on the GPU (`World::body_paths`, queued behind collect in the front):
-    // the tables and body preparation go ahead without them, and the records are waited for where preparation puts them
-    // onto the flat bodies (`prepare_world_tables`, `prepare_flat`, then `resolve_flat`). `CONCORDE_RECORDS_LATE=0`
-    // waits for them here, beside the tables.
-    let records_late = std::env::var_os("CONCORDE_RECORDS_LATE").is_none_or(|v| v != "0");
-    let mut tables = if records_late {
+    // Every body's paths are still being made (`World::body_paths`: the GPU's share queued behind collect in the front,
+    // the CPU twin's made beside collect): the tables go ahead without them, and this thread fetches them meanwhile, the
+    // tables' solver world and serial tail running on a thread of their own (`prepare_world_tables_beside`; the GPU's
+    // share ends during the tables). The traits of block `use`s, which need the records, are added beside the body
+    // preparation, and the records waited for where preparation puts them onto the flat bodies (`prepare_flat`, then
+    // `resolve_flat`). `CONCORDE_RECORDS_LATE=wait` waits for them only there (`prepare_world_tables`, the tables on
+    // this thread); `=0` makes the tables wait for them (`prepare_world_early`).
+    let late_mode = std::env::var("CONCORDE_RECORDS_LATE").unwrap_or_default();
+    let records_late = late_mode != "0";
+    let mut tables = if records_late && late_mode != "wait" {
+        let (tables, bodies) =
+            prepare_world_tables_beside(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
+        if let Some(b) = bodies? {
+            world.bodies = Some(b);
+        }
+        tables
+    } else if records_late {
         prepare_world_tables(&world, &dump, &strips, cfg.threads, &early, pick)
     } else {
         let (tables, bodies) =
@@ -253,6 +264,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
     let span_prep = trace::span("bodies prep");
+    // With the records in already: the records indexed by leaf and the block traits added on threads of their own
+    // beside the preparation (neither needs what it makes).
+    let beside = records_late && world.bodies.is_some();
     let flat = {
         let refs = WorldRefs {
             corpus: &world.corpus,
@@ -261,9 +275,20 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             bodies: world.bodies.as_ref(),
             merged_old: &world.merged_old,
         };
-        prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
+        let (br, old) = (world.bodies.as_ref().filter(|_| beside), &world.merged_old);
+        match br {
+            Some(b) => std::thread::scope(|s| {
+                let ix = s.spawn(move || concorde_check::prep::records::leaf_index(b, old));
+                let flat = tables.add_body_records_beside(&dump, sw, b, || {
+                    prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
+                });
+                src.leaf_rec = ix.join().expect("leaf index thread");
+                flat
+            }),
+            None => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
+        }
     };
-    if records_late {
+    if records_late && !beside {
         let span = trace::span("bodies prep: wait for every body's paths");
         if let Some(b) = world.body_paths()? {
             world.bodies = Some(b);

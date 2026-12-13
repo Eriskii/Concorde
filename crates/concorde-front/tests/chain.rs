@@ -2,7 +2,8 @@
 //! (`chain.rs`, `Options::defer_body_paths`): on the std graph with every body in the arena, the resolver's outputs, the
 //! merged header path table, collect's types and node tables and every body's records equal those of the stages run
 //! one after the other, each waited for (`resolve_headers`, `resolve_body_heads`, `lower_headers`, `resolve_bodies`).
-//! Run with `--test-threads=1`.
+//! The chain's body paths are split between the CPU twin (the largest bodies, beside collect) and the GPU
+//! (`concorde_resolve::chained::BodySplit`), the stages' are all on the GPU. Run with `--test-threads=1`.
 
 mod common;
 

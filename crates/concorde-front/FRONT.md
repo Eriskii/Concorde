@@ -296,6 +296,11 @@ and CPU work.
   a gap and a round trip between them. Run beside collect instead (`CONCORDE_FRONT_EARLY_BODY_PATHS=beside`), the two
   took 19-20 ms together, collect as long as the body paths (8.5 and 15 ms after each other): the front waits for
   collect, so it is ordered first.
+- **The largest bodies' paths on the CPU twin** (2026-12-12, agent "speed2"): the bodies holding half of the body
+  nodes are resolved by the twin on the driver thread's helpers right after the header pass, while the GPU runs collect
+  (the CPU idled there); only the others go to the GPU behind collect (`concorde_resolve::chained::BodySplit`,
+  `CONCORDE_BODY_PATHS_CPU`, percent of the body nodes, default 50, 0 for all on the GPU). GPU time 22 -> 7.2 ms, so the
+  GPU's share ends while the driver builds the tables, which fetch it on the side (`docs/SPEED.md`, "Speed round two").
 - **What Metal runs at once** (`concorde-gpu/examples/queues.rs`): two command buffers of one queue that share no
   buffer one of them may write run concurrently (two latency-bound dispatches of 2.9 ms each: 3.3 ms as two command
   buffers, 5.9 ms as one; a second queue changes nothing). One that binds a buffer non-`const` that the other binds

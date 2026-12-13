@@ -20,8 +20,8 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 }
 
 /// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
-/// traits in scope (`scope_traits_all`) and the tables of `facts_world`, which the caller computes on other threads
-/// and after the solver world.
+/// traits in scope (`scope_traits_all`), the stability facts (`stability`) and the tables of `facts_world`, which the
+/// caller computes on other threads and after the solver world.
 pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
     let mut f = Facts::default();
@@ -121,58 +121,112 @@ pub fn facts(d: &Dump<'_>) -> Facts {
             *pos += 1;
         }
     }
-    stability(d, &mut f);
     f
 }
 
+type Parsed = concorde_resolve::harness::Parsed;
+
+/// The tokens' source bytes (`Parsed::tok_text` without an allocation or a Metal call per token: the passes below read
+/// every attribute token of every inherent method).
+#[derive(Clone, Copy)]
+struct Toks<'a> {
+    lo: &'a [u32],
+    hi: &'a [u32],
+    src: &'a [u8],
+}
+
+impl<'a> Toks<'a> {
+    fn new(p: &'a Parsed) -> Toks<'a> {
+        Toks { lo: p.lex.lo.as_slice(), hi: p.lex.hi.as_slice(), src: p.src() }
+    }
+
+    /// The source bytes of token `t`.
+    fn get(self, t: usize) -> &'a [u8] {
+        &self.src[self.lo[t] as usize..self.hi[t] as usize]
+    }
+}
+
 /// Whether token text `s` is a comment (doc comments are tokens).
-fn is_comment(s: &str) -> bool {
-    s.starts_with("//") || s.starts_with("/*")
+fn is_comment(s: &[u8]) -> bool {
+    s.starts_with(b"//") || s.starts_with(b"/*")
 }
 
 /// The token texts of the attribute group `#[ .. ]` / `#![ .. ]` that starts at token `t` (at `#`; an inner one starts
-/// with `!`), and the token after it; `None` when `t` does not start one. At most 256 tokens.
-fn attr_at(p: &concorde_resolve::harness::Parsed, t: usize, end: usize) -> Option<(Vec<String>, usize)> {
-    if t >= end || p.tok_text(t) != "#" {
+/// with `!`) into `out` (cleared first), and the token after it; `None` when `t` does not start one. At most 256
+/// tokens.
+fn attr_toks<'a>(p: Toks<'a>, t: usize, end: usize, out: &mut Vec<&'a [u8]>) -> Option<usize> {
+    out.clear();
+    if t >= end || p.get(t) != b"#" {
         return None;
     }
-    let (mut i, mut out) = (t + 1, vec![]);
-    if i < end && p.tok_text(i) == "!" {
-        out.push("!".to_string());
+    let mut i = t + 1;
+    if i < end && p.get(i) == b"!" {
+        out.push(b"!");
         i += 1;
     }
-    if i >= end || p.tok_text(i) != "[" {
+    if i >= end || p.get(i) != b"[" {
         return None;
     }
     let mut depth = 0i32;
     while i < end && out.len() < 257 {
-        let s = p.tok_text(i);
-        match s.as_str() {
-            "[" | "(" | "{" => depth += 1,
-            "]" | ")" | "}" => depth -= 1,
+        let s = p.get(i);
+        match s {
+            b"[" | b"(" | b"{" => depth += 1,
+            b"]" | b")" | b"}" => depth -= 1,
             _ => {}
         }
         out.push(s);
         i += 1;
         if depth == 0 {
-            return Some((out, i));
+            return Some(i);
         }
     }
     None
 }
 
+/// `attr_toks` as owned strings.
+fn attr_at(p: Toks<'_>, t: usize, end: usize) -> Option<(Vec<String>, usize)> {
+    let mut toks = vec![];
+    let next = attr_toks(p, t, end, &mut toks)?;
+    Some((toks.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect(), next))
+}
+
+/// The first token of the attribute group that ends with the `]` at token `end - 1`, if it is one (`#` then `[`, or
+/// `#` `!` `[`): the token the backward walks over an item's attributes go on from. At most 256 tokens back.
+fn attr_before(p: Toks<'_>, end: usize) -> Option<usize> {
+    let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
+    for _ in 0..256 {
+        match p.get(j) {
+            b"]" | b")" | b"}" => depth += 1,
+            b"[" | b"(" | b"{" => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if j == 0 {
+            break;
+        }
+        j -= 1;
+    }
+    open.filter(|&o| o > 0 && p.get(o - 1) == b"#").map(|o| o - 1)
+}
+
 /// The token texts of the outer attribute groups of the item at `node` (`attr_at`'s), found forward from its first
 /// token and backward from it (an item may start after its attributes), at most 32 each way.
-pub(super) fn outer_attrs(p: &concorde_resolve::harness::Parsed, node: u32) -> Vec<Vec<String>> {
-    let n_tok = p.n_tokens();
+pub(super) fn outer_attrs(parsed: &Parsed, node: u32) -> Vec<Vec<String>> {
+    let (p, n_tok) = (Toks::new(parsed), parsed.n_tokens());
     let mut out = vec![];
-    if node as usize >= p.ast.tok_lo.as_slice().len() {
+    if node as usize >= parsed.ast.tok_lo.as_slice().len() {
         return out;
     }
-    let t0 = (p.ast.tok_lo.as_slice()[node as usize] as usize).min(n_tok);
+    let t0 = (parsed.ast.tok_lo.as_slice()[node as usize] as usize).min(n_tok);
     let mut t = t0;
     for _ in 0..32 {
-        if t < n_tok && is_comment(&p.tok_text(t)) {
+        if t < n_tok && is_comment(p.get(t)) {
             t += 1;
             continue;
         }
@@ -185,58 +239,43 @@ pub(super) fn outer_attrs(p: &concorde_resolve::harness::Parsed, node: u32) -> V
         if end == 0 {
             break;
         }
-        let prev = p.tok_text(end - 1);
-        if is_comment(&prev) {
+        let prev = p.get(end - 1);
+        if is_comment(prev) {
             end -= 1;
             continue;
         }
-        if prev != "]" {
+        if prev != b"]" {
             break;
         }
-        let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
-        for _ in 0..256 {
-            match p.tok_text(j).as_str() {
-                "]" | ")" | "}" => depth += 1,
-                "[" | "(" | "{" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        open = Some(j);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            if j == 0 {
-                break;
-            }
-            j -= 1;
-        }
-        let Some(o) = open.filter(|&o| o > 0 && p.tok_text(o - 1) == "#") else { break };
-        if let Some((toks, _)) = attr_at(p, o - 1, n_tok) {
+        let Some(hash) = attr_before(p, end) else { break };
+        if let Some((toks, _)) = attr_at(p, hash, n_tok) {
             out.push(toks);
         }
-        end = o - 1;
+        end = hash;
     }
     out
 }
 
-/// The feature of an outer `#[unstable(feature = "..", ..)]` group (`toks` from `attr_at`).
-fn unstable_feature(toks: &[String]) -> Option<String> {
-    if toks.first().is_none_or(|x| x != "[") || toks.get(1).is_none_or(|x| x != "unstable") {
+/// The feature of an outer `#[unstable(feature = "..", ..)]` group (`toks` from `attr_toks`).
+fn unstable_feature(toks: &[&[u8]]) -> Option<String> {
+    if toks.first().is_none_or(|x| *x != b"[") || toks.get(1).is_none_or(|x| *x != b"unstable") {
         return None;
     }
-    let k = toks.iter().position(|x| x == "feature")?;
-    (toks.get(k + 1).is_some_and(|x| x == "=")).then(|| toks.get(k + 2).map(|l| l.trim_matches('"').to_string()))?
+    let k = toks.iter().position(|x| *x == b"feature")?;
+    let lit = toks.get(k + 2).filter(|_| toks.get(k + 1).is_some_and(|x| *x == b"="))?;
+    Some(String::from_utf8_lossy(lit).trim_matches('"').to_string())
 }
 
 /// rustc picks a stable method over an unstable one whose feature the calling crate does not enable (`u32::widen`,
 /// `integer_widen_truncate`, against libm's `HInt::widen`). The inherent methods marked `#[unstable(feature = ..)]`
 /// (read from the tokens around the item: the attribute is inert, so it is not in the arena) and each crate's
 /// `#![feature(..)]` lists (also inside `cfg_attr`), from the tokens at the start of its root file.
-fn stability(d: &Dump<'_>, f: &mut Facts) {
-    let p = &d.c.parsed;
-    let n_tok = p.n_tokens();
-    let n_nodes = p.ast.tok_lo.as_slice().len();
+pub fn stability(d: &Dump<'_>) -> Stability {
+    let mut f = Stability::default();
+    let parsed = &d.c.parsed;
+    let (p, n_tok, tok_lo) = (Toks::new(parsed), parsed.n_tokens(), parsed.ast.tok_lo.as_slice());
+    let n_nodes = tok_lo.len();
+    let mut toks = vec![];
     for def in &d.defs {
         if def.kind != dk::ASSOC_FN || def.node == NONE || def.parent == NONE || def.node as usize >= n_nodes {
             continue;
@@ -244,15 +283,15 @@ fn stability(d: &Dump<'_>, f: &mut Facts) {
         if d.defs[def.parent as usize].kind != dk::IMPL {
             continue;
         }
-        let t0 = (p.ast.tok_lo.as_slice()[def.node as usize] as usize).min(n_tok);
+        let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
         // Forward from the item's first token over its attribute groups and doc comments.
         let mut t = t0;
         for _ in 0..32 {
-            if t < n_tok && is_comment(&p.tok_text(t)) {
+            if t < n_tok && is_comment(p.get(t)) {
                 t += 1;
                 continue;
             }
-            let Some((toks, next)) = attr_at(p, t, n_tok) else { break };
+            let Some(next) = attr_toks(p, t, n_tok, &mut toks) else { break };
             if let Some(ft) = unstable_feature(&toks) {
                 f.unstable.insert(def.id, ft);
             }
@@ -264,39 +303,21 @@ fn stability(d: &Dump<'_>, f: &mut Facts) {
             if end == 0 {
                 break;
             }
-            let prev = p.tok_text(end - 1);
-            if is_comment(&prev) {
+            let prev = p.get(end - 1);
+            if is_comment(prev) {
                 end -= 1;
                 continue;
             }
-            if prev != "]" {
+            if prev != b"]" {
                 break;
             }
-            let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
-            for _ in 0..256 {
-                match p.tok_text(j).as_str() {
-                    "]" | ")" | "}" => depth += 1,
-                    "[" | "(" | "{" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            open = Some(j);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                if j == 0 {
-                    break;
-                }
-                j -= 1;
-            }
-            let Some(o) = open.filter(|&o| o > 0 && p.tok_text(o - 1) == "#") else { break };
-            if let Some((toks, _)) = attr_at(p, o - 1, n_tok)
+            let Some(hash) = attr_before(p, end) else { break };
+            if attr_toks(p, hash, n_tok, &mut toks).is_some()
                 && let Some(ft) = unstable_feature(&toks)
             {
                 f.unstable.insert(def.id, ft);
             }
-            end = o - 1;
+            end = hash;
         }
     }
     // Crate roots: the top modules (no parent); their node starts at the root file's first token.
@@ -308,22 +329,22 @@ fn stability(d: &Dump<'_>, f: &mut Facts) {
             continue;
         }
         let k = root.krate as usize;
-        let mut t = p.ast.tok_lo.as_slice()[root.node as usize] as usize;
+        let mut t = tok_lo[root.node as usize] as usize;
         let hi = n_tok;
         for _ in 0..8192 {
-            if t < hi && is_comment(&p.tok_text(t)) {
+            if t < hi && is_comment(p.get(t)) {
                 t += 1;
                 continue;
             }
-            let Some((toks, next)) = attr_at(p, t, hi) else { break };
-            if toks.first().is_some_and(|x| x == "!") {
+            let Some(next) = attr_toks(p, t, hi, &mut toks) else { break };
+            if toks.first().is_some_and(|x| *x == b"!") {
                 let mut i = 0;
                 while i < toks.len() {
-                    if toks[i] == "feature" && toks.get(i + 1).is_some_and(|x| x == "(") {
+                    if toks[i] == b"feature" && toks.get(i + 1).is_some_and(|x| *x == b"(") {
                         let mut j = i + 2;
-                        while j < toks.len() && toks[j] != ")" {
-                            if toks[j] != "," {
-                                f.crate_features[k].push(toks[j].clone());
+                        while j < toks.len() && toks[j] != b")" {
+                            if toks[j] != b"," {
+                                f.crate_features[k].push(String::from_utf8_lossy(toks[j]).into_owned());
                             }
                             j += 1;
                         }
@@ -335,6 +356,15 @@ fn stability(d: &Dump<'_>, f: &mut Facts) {
             t = next;
         }
     }
+    f
+}
+
+/// What `stability` finds: `Facts::unstable`, `crate_features` and `crate_edition`.
+#[derive(Default)]
+pub struct Stability {
+    pub unstable: FxMap<u32, String>,
+    pub crate_features: Vec<Vec<String>>,
+    pub crate_edition: Vec<u16>,
 }
 
 /// The tables that need the solver world: generics counts, inherent impls and the method indices.

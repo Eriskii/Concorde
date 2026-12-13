@@ -160,28 +160,44 @@ pub fn prepare_flat(
 ) -> Result<Flat, String> {
     let mut out = BodyBatch::default();
     let t = Instant::now();
-    let mut picked: Vec<(u32, u32, u32)> = vec![];
-    for &d in defs {
+    // Each def's body leaf, found on threads (lookups only), kept in def order; and whether the front parsed it already
+    // (it has a body root: every body, in a build).
+    enum Pick {
+        NoBody,
+        NoNode,
+        Leaf(u32, u32, bool),
+    }
+    let (tok_lo, fn_by_tok, arena, roots) =
+        (w.corpus.parsed.ast.tok_lo.as_slice(), &src.fn_by_tok, &ex.arena, &ex.body_root);
+    let found = par_blocks(defs, threads, PICK_BLOCK, |&d| {
         let kd = sworld.kind(d);
         if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
             || sworld.kind(sworld.parent(d)) == dk::FOREIGN_MOD
         {
-            out.no_body += 1;
-            continue;
+            return Pick::NoBody;
         }
         let node = sworld.defs[d as usize].node;
-        let tl = w.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
-        let Some(&fnode) = src.fn_by_tok.get(&tl) else {
-            out.fails.push((d, why::NO_NODE));
-            continue;
-        };
-        let a = &ex.arena;
+        let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else { return Pick::NoNode };
         let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
-        let Some(leaf) = a.children(fnode as usize).find(|&c| a.kind(c) == want_kind) else {
-            out.no_body += 1;
-            continue;
-        };
-        picked.push((d, fnode, leaf as u32));
+        match arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind) {
+            Some(leaf) => Pick::Leaf(fnode, leaf as u32, roots.contains_key(&(leaf as u32))),
+            None => Pick::NoBody,
+        }
+    });
+    let mut picked: Vec<(u32, u32, u32)> = Vec::with_capacity(defs.len());
+    // The leaves the front did not parse, in pick order: what staging copies and parses (it skips the others).
+    let mut leaves: Vec<u32> = vec![];
+    for (&d, f) in defs.iter().zip(found.into_iter().flatten()) {
+        match f {
+            Pick::NoBody => out.no_body += 1,
+            Pick::NoNode => out.fails.push((d, why::NO_NODE)),
+            Pick::Leaf(fnode, leaf, rooted) => {
+                picked.push((d, fnode, leaf));
+                if !rooted {
+                    leaves.push(leaf);
+                }
+            }
+        }
     }
     out.with_body = picked.len() + out.fails.len();
     out.ms.push(("pick [cpu]", ms(t)));
@@ -192,7 +208,6 @@ pub fn prepare_flat(
     // plain copies with the transcription of the deferred bodies was measured: no gain, since the second GPU call
     // pays its fixed costs again.)
     let t = Instant::now();
-    let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
     let n_diags = ex.diags.len();
     let first_seg = ex.arena.len();
     // The parser's buffers are allocated as soon as the staged size is known and made resident by a batch of their
@@ -230,7 +245,12 @@ pub fn prepare_flat(
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let t = Instant::now();
     let span = concorde_cpu::trace::span("prep: attribute diagnostics");
-    let leaf_ix: HashMap<u32, usize> = picked.iter().enumerate().map(|(i, p)| (p.2, i)).collect();
+    // (No new diagnostics, as in a build where the front parsed and expanded every body: no index of the leaves.)
+    let leaf_ix: HashMap<u32, usize> = if ex.diags.len() > n_diags {
+        picked.iter().enumerate().map(|(i, p)| (p.2, i)).collect()
+    } else {
+        HashMap::new()
+    };
     let mut bad = vec![false; picked.len()];
     let mut exp_failed = vec![false; picked.len()];
     for dg in &ex.diags[n_diags..] {
@@ -581,6 +601,9 @@ pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn
 /// Picks per unit of work of the take (`prepare_flat`): a take is a lookup and a move, so blocks are larger than
 /// `BLOCK`.
 const TAKE_BLOCK: usize = 512;
+
+/// Defs per block of the pick (`prepare_flat`).
+const PICK_BLOCK: usize = 2048;
 
 /// A raw pointer handed to a scoped thread.
 struct SendPtr<T>(*mut T);

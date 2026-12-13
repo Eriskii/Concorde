@@ -431,7 +431,7 @@ measured** (std hello, `CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCOR
 | | header paths x 2 | 40.8 ms each | 8.3M, 10.8M of 38.2M (4.6x, 3.5x); 394 of 2,048 per thread (5.2x) |
 | | header pass | 31.5 ms | 3.7M of 13.5M (3.6x); 8,823 of 32,768 (3.7x) |
 | | body count | 16.8 ms | 2.1M of 8.3M (4.0x); 4,466 of 16,384 (3.7x) |
-| | body paths x 2 | 48.0 ms each | 7.8M, 6.8M of 14.6M (1.9x, 2.2x); 31,896 of 65,536 (2.1x) |
+| | body paths x 2 | 48.0 ms each | 7.8M, 6.8M of 14.6M (1.9x, 2.2x); 31,896 of 65,536 (2.1x). Since 2026-12-12 (speed2) the default path gives the GPU only the bodies outside the largest half of the body nodes (the CPU twin takes those): one part, 7.2 ms of GPU time; the bounds are computed for whatever bodies the pass gets |
 | | queries | 10.2 ms (43.1 ms at most) | 0.22M of 1.9M |
 | type stage | preparation, W nodes, instances | 49.5 ms | 10.7M of 43.6M (4.1x); per-thread maxima 4-21x under |
 | | generics, lowering rounds, predicates, impl index | 43.3 ms | 4.1M of 22.6M (5.5x) |

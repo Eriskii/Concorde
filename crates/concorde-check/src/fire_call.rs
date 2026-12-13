@@ -180,7 +180,8 @@ impl Chk<'_> {
                     self.unify(ins[0], p.adjusted);
                     self.record_receiver_adjust(base + args[0], &p);
                     if mapped.is_empty() {
-                        self.call_args(bi, g, &args[1..], &ins[1..], out, variadic);
+                        let hdr = if variadic { concorde_ty::consts::fnh::VARIADIC } else { 0 };
+                        self.call_args(bi, g, &args[1..], &ins[1..], out, hdr);
                         return Fire::Done;
                     }
                     for (j, &a) in args.iter().enumerate().skip(1) {

@@ -231,7 +231,8 @@ impl Solver<'_> {
         let ok = |term| Answer { status: Status::Ok, term, binds: sel.binds, ..Default::default() };
         if term & CONST_TAG == 0 && self.tcx.flags(term) & tf::HAS_PROJ != 0 {
             let (canon, vars) = self.tcx.canonicalize(&[term]);
-            match self.child(g, Key([op::NORM << 24, canon[0], env, 0]), &mut pw.last[1]) {
+            let cenv = self.child_env(env, &canon);
+            match self.child(g, Key([op::NORM << 24, canon[0], cenv, 0]), &mut pw.last[1]) {
                 None => {
                     self.nodes[g as usize].work = Work::Proj(pw);
                     return Step::Wait;
@@ -353,7 +354,8 @@ impl Solver<'_> {
             }
             let (canon, vars) = self.tcx.canonicalize(&elems);
             let l = self.tcx.intern_list(&canon);
-            match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, env, 0]), &mut nw.last) {
+            let cenv = self.child_env(env, &canon);
+            match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, cenv, 0]), &mut nw.last) {
                 None => {
                     self.nodes[g as usize].work = Work::Norm(nw);
                     return Step::Wait;

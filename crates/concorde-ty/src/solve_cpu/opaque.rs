@@ -8,7 +8,11 @@ use super::solver::Solver;
 use crate::consts::{CONST_TAG, UNSET, pk, tf, tk};
 
 impl Solver<'_> {
+    /// `env` extended with the bounds of the opaque types in `elems`, a goal's canonical arguments. An env made for
+    /// another goal's opaque types with variables (`open_envs`) is replaced, not extended: its clauses are in that
+    /// goal's variable numbering.
     pub(crate) fn env_with_opaques(&mut self, env: u32, elems: &[u32]) -> u32 {
+        let env = self.open_envs.get(&env).copied().unwrap_or(env);
         if elems.iter().all(|&e| self.tcx.arg_flags(e) & tf::HAS_OPAQUE == 0) {
             return env;
         }
@@ -32,6 +36,7 @@ impl Solver<'_> {
             return env;
         }
         ops.sort_unstable();
+        let open = ops.iter().any(|&o| self.tcx.flags(o) & tf::HAS_INFER != 0);
         let key = (env, self.tcx.intern_list(&ops));
         if let Some(&e) = self.opaque_envs.get(&key) {
             return e;
@@ -83,6 +88,15 @@ impl Solver<'_> {
         self.add_item_bounds(&mut clauses);
         let id = self.add_env(clauses);
         self.opaque_envs.insert(key, id);
+        if open {
+            self.open_envs.insert(id, env);
+        }
         id
+    }
+
+    /// The env of a child goal whose arguments `canon` were canonicalized anew under a goal of env `env`: `env`
+    /// itself, unless it holds the bounds of opaque types over that goal's variables (then those of `canon`'s).
+    pub(crate) fn child_env(&mut self, env: u32, canon: &[u32]) -> u32 {
+        if self.open_envs.contains_key(&env) { self.env_with_opaques(env, canon) } else { env }
     }
 }

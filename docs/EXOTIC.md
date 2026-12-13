@@ -24,14 +24,14 @@ cross-process GPU lock). Medians unless said otherwise; GPU times are the comman
 | 6 | ray tracing as the coherence broad phase of impls | RT units | not prototyped: an equality join over categorical keys, about 20k impls once per build | **no** (the data needs a dump hook; described below) |
 | 7 | the Neural Engine as a scheduler's cost model | ANE | a call costs 85-140 us of wall and 20-70 us of CPU | **no**: a linear model on the CPU decides in nanoseconds |
 
-**What the numbers say.** Boolean work loses on every matrix unit for an arithmetic reason, not a tuning one: a
-64-bit OR does 64 boolean products per lane per instruction, and the matrix units do one per multiply-add (fp16 or
-int8). The GPU's simdgroup matrices do about 4 T multiply-adds per second; its shader cores do on the order of 4 T
-32-bit operations per second (estimate), over 100 T boolean operations as bit words. The Neural Engine's 8.8 T multiply-adds per
-second (17.7 TFLOP/s) lose the same way, and on top of that every call costs its CPU thread 20-70 us and the CPU has
+**What the numbers say.** Boolean work loses on every matrix unit for an arithmetic reason, not a tuning one: a 64-bit
+OR does 64 boolean products per lane per instruction, and the matrix units do one per multiply-add (fp16 or int8). The
+GPU's simdgroup matrices do about 4 T multiply-adds per second; its shader cores do on the order of 4 T 32-bit
+operations per second (estimate), over 100 T boolean operations as bit words. The Neural Engine's 8.8 T multiply-adds
+per second (17.7 TFLOP/s) lose the same way, and on top of that every call costs its CPU thread 20-70 us and the CPU has
 to expand bits into fp16 cells for it (16x the bytes). The units are idle; that is not enough: **a unit takes work off
-the CPU only if driving it costs the CPU less than the work**, and for every boolean problem the compiler has, the
-CPU's own bit-word solve is cheaper than feeding the engine.
+the CPU only if driving it costs the CPU less than the work**, and for every boolean problem the compiler has, the CPU's
+own bit-word solve is cheaper than feeding the engine.
 
 The one real win is the unremarkable one: the GPU's shader cores, idle while the CPU lowers, solve every small
 function's dataflow in microseconds with bit words, from buffers the producer can write in place.
@@ -199,9 +199,9 @@ functions a call, 24 calls; three runs on this branch's dump, two on the morning
 | functions that differ from the CPU | 0 of 46,936 (and 0 of 46,875 on the morning's dump) |
 
 **The engine loses on the CPU it costs, before its speed matters.** One core solves the same 46,936 functions in
-0.98 ms. Driving the engine costs 6.2-7.0 ms of CPU; even in the best design, where the producer writes
-the fp16 layout as it goes (no zeroing or packing pass) and the engine reduces its answer to a verdict per function (no
-read-back), the calls alone cost 1.7-1.9 ms of CPU: more than the solve. And the engine is 15x slower than that one core.
+0.98 ms. Driving the engine costs 6.2-7.0 ms of CPU; even in the best design, where the producer writes the fp16 layout
+as it goes (no zeroing or packing pass) and the engine reduces its answer to a verdict per function (no read-back), the
+calls alone cost 1.7-1.9 ms of CPU: more than the solve. And the engine is 15x slower than that one core.
 
 ### Beside lowering
 
@@ -393,11 +393,12 @@ time, `ls "${TMPDIR}concorde-gpu.tripped"` before and after:
 - tests: `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-exotic -- --test-threads=1`.
 
 GPU safety, as rule 0 asks: every kernel (`shaders/flow.metal`, `shaders/tex.metal`) has a CPU twin and a test against
-it (`tests/gpu.rs`, `tests/tex.rs`; the engine's programs `tests/ane.rs`); every loop runs a count from the uploaded problem or a host parameter, clamped in the shader; every command
-buffer's worst case is computed before its commit from those counts (`gpu::worst_ms`, `tex::read_worst_ms`; copies at
-20 GB/s) and checked against the 50 ms target, with work split into buffers that fit; the first runs were tiny at
-`CONCORDE_GPU_MAX_MS=100`; the tripwire was checked before and after every run. No run tripped. The engine's programs
-have no loops; every engine result was compared with the CPU before it was timed.
+it (`tests/gpu.rs`, `tests/tex.rs`; the engine's programs `tests/ane.rs`); every loop runs a count from the uploaded
+problem or a host parameter, clamped in the shader; every command buffer's worst case is computed before its commit from
+those counts (`gpu::worst_ms`, `tex::read_worst_ms`; copies at 20 GB/s) and checked against the 50 ms target, with work
+split into buffers that fit; the first runs were tiny at `CONCORDE_GPU_MAX_MS=100`; the tripwire was checked before and
+after every run. No run tripped. The engine's programs have no loops; every engine result was compared with the CPU
+before it was timed.
 
 ## What is not verified
 

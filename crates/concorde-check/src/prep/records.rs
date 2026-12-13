@@ -9,6 +9,7 @@ use crate::ast::{Body, NONE, k};
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::{dk, pf, res};
 use concorde_ty::solve_cpu::World as SWorld;
+use concorde_ty::solve_cpu::world::DefInfo;
 
 /// The record index of every body leaf, by its expander node.
 pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, u32> {
@@ -18,13 +19,48 @@ pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, 
 /// Fills `res`, `rest` and `alias` of `b` from its records, and `block_traits` from `blocks` (`Facts::block_traits` of
 /// its def: arena block nodes); returns the number of paths that resolved to nothing.
 pub fn apply(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], sw: &SWorld) -> usize {
+    apply_with(b, recs, blocks, merged_old, &sw.defs)
+}
+
+/// `apply` with the block traits left out, for a caller that has the records before the facts' block traits: the
+/// solver world's `defs` are all it reads of it (kinds and parents, final once it is built). `add_blocks` adds the
+/// block traits later, with the same result.
+pub fn apply_records(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], defs: &[DefInfo]) -> usize {
+    apply_with(b, recs, &[], merged_old, defs)
+}
+
+/// The `block_traits` part of `apply` (records leave them alone, so the order of the two does not matter).
+pub fn add_blocks(b: &mut Body, blocks: &[(u32, u32)], merged_old: &[u32]) {
+    if blocks.is_empty() {
+        return;
+    }
+    let by_old = by_old(b);
+    for &(blk, t) in blocks {
+        if let Some(n) = flat_of(&by_old, merged_old, blk) {
+            b.block_traits.push([n, n + b.size[n as usize], t]);
+        }
+    }
+}
+
+/// The flat nodes of `b` by the expander node each was made from.
+fn by_old(b: &Body) -> Vec<(u32, u32)> {
     let mut by_old: Vec<(u32, u32)> =
         b.old.iter().enumerate().filter(|x| *x.1 != NONE).map(|(i, &o)| (o, i as u32)).collect();
     by_old.sort_unstable();
-    let flat = |arena_node: u32| -> Option<u32> {
-        let o = *merged_old.get(arena_node as usize)?;
-        by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
-    };
+    by_old
+}
+
+/// The flat node of arena node `arena_node` (`by_old`: `by_old(b)`).
+fn flat_of(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32) -> Option<u32> {
+    let o = *merged_old.get(arena_node as usize)?;
+    by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
+}
+
+fn apply_with(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], defs: &[DefInfo]) -> usize {
+    let kind = |d: u32| defs.get(d as usize).map_or(0, |x| x.kind);
+    let parent = |d: u32| defs.get(d as usize).map_or(NONE, |x| x.parent);
+    let by_old = by_old(b);
+    let flat = |arena_node: u32| flat_of(&by_old, merged_old, arena_node);
     for &(blk, t) in blocks {
         if let Some(n) = flat(blk) {
             b.block_traits.push([n, n + b.size[n as usize], t]);
@@ -61,10 +97,10 @@ pub fn apply(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old:
                 (rv, rest) = (0, 0);
             } else if rest == 0
                 && res::class(rv) == res::DEF
-                && matches!(sw.kind(item), dk::ASSOC_FN | dk::ASSOC_CONST | dk::ASSOC_TY)
-                && sw.kind(sw.parent(item)) == dk::TRAIT
+                && matches!(kind(item), dk::ASSOC_FN | dk::ASSOC_CONST | dk::ASSOC_TY)
+                && kind(parent(item)) == dk::TRAIT
             {
-                rv = res::make(res::DEF, sw.parent(item));
+                rv = res::make(res::DEF, parent(item));
             } else {
                 rest = rest.saturating_sub(nseg.saturating_sub(nt));
             }

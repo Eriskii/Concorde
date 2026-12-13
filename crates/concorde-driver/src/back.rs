@@ -9,11 +9,9 @@ use crate::pipeline::*;
 use crate::pm::share::HostTyped;
 use crate::score::Score;
 use crate::sig::{SigBeside, SigGive};
+use crate::tables::tables_and_sources;
 use concorde_check::exec::{AfterImport, EnvLater, Shared, Verdict};
-use concorde_check::prep::{
-    BodySrc, Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, prepare_world_early,
-    prepare_world_tables, prepare_world_tables_beside, resolve_flat,
-};
+use concorde_check::prep::{Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, resolve_flat};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::ModuleBuf;
 use concorde_cpu::trace;
@@ -40,7 +38,6 @@ pub(crate) fn back(
     keep: bool,
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
-    let (pre, items) = side;
     let Crates { abs, shown, strip, .. } = cr;
     let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
     expand_diags(&front);
@@ -134,57 +131,14 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    // Every body's paths are still being made (`World::body_paths`: the GPU's share queued behind collect in the front,
-    // the CPU twin's made beside collect): the tables go ahead without them, and this thread fetches them meanwhile, the
-    // tables' solver world and serial tail running on a thread of their own (`prepare_world_tables_beside`; the GPU's
-    // share ends during the tables). The traits of block `use`s, which need the records, are added beside the body
-    // preparation, and the records waited for where preparation puts them onto the flat bodies (`prepare_flat`, then
-    // `resolve_flat`). `CONCORDE_RECORDS_LATE=wait` waits for them only there (`prepare_world_tables`, the tables on
-    // this thread); `=0` makes the tables wait for them (`prepare_world_early`).
-    let late_mode = std::env::var("CONCORDE_RECORDS_LATE").unwrap_or_default();
-    let records_late = late_mode != "0";
-    // The body sources (the parsers and the item nodes by token), made on this thread before it fetches every body's
-    // paths (the GPU's share is still running then), while the tables' thread is at work; without the records' leaf
-    // index, which the body preparation makes beside itself.
-    let mut made_src = None;
-    let mut items = Some(items);
-    let mut tables = if records_late && late_mode != "wait" {
-        let fetch = || {
-            let s = trace::span("tables: BodySrc (beside the tables)");
-            made_src = Some(BodySrc::with_items(&world, items.take()));
-            drop(s);
-            world.body_paths()
-        };
-        let (tables, bodies) = prepare_world_tables_beside(&world, &dump, &strips, cfg.threads, fetch, &early, pick);
-        if let Some(b) = bodies? {
-            world.bodies = Some(b);
-        }
-        tables
-    } else if records_late {
-        prepare_world_tables(&world, &dump, &strips, cfg.threads, &early, pick)
-    } else {
-        let (tables, bodies) =
-            prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
-        if let Some(b) = bodies? {
-            world.bodies = Some(b);
-        }
-        tables
-    };
-    drop(span_w);
-    let span_s = trace::span("tables: BodySrc");
-    let mut src = match made_src {
-        Some(src) => src?,
-        None => BodySrc::with_items(&world, items.take())?,
-    };
-    drop(span_s);
-    if let Some(pre) = &pre {
-        sc.notes.push(format!(
-            "flattened {} bodies ahead, beside the front's last stages: {:.1} ms",
-            pre.len(),
-            pre.ms
-        ));
+    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) =
+        tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
+    if let Some(b) = bodies {
+        world.bodies = Some(b);
     }
-    src.pre = pre;
+    // (`CONCORDE_RECORDS_LATE`, `tables.rs`.)
+    let records_late = std::env::var_os("CONCORDE_RECORDS_LATE").is_none_or(|v| v != "0");
+    drop(span_w);
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
     for (k, v) in &tables.stats.ms {
@@ -224,8 +178,23 @@ pub(crate) fn back(
             merged_old: &world.merged_old,
         };
         let (br, old) = (world.bodies.as_ref().filter(|_| beside), &world.merged_old);
-        match br {
-            Some(b) => std::thread::scope(|s| {
+        match (br, flat_ahead.take()) {
+            // Taken (and given the records but the block traits) beside the tables: the block traits now.
+            (Some(b), Some((flat, true))) => {
+                match block_uses {
+                    Some(u) => tables.add_block_uses(&dump, sw, u),
+                    None => tables.add_body_records(&dump, sw, Some(b)),
+                }
+                Ok(flat)
+            }
+            // Taken beside the tables: the block traits now, the records' leaf index beside them.
+            (Some(b), Some((flat, false))) => std::thread::scope(|s| {
+                let ix = s.spawn(move || concorde_check::prep::records::leaf_index(b, old));
+                tables.add_body_records(&dump, sw, Some(b));
+                src.leaf_rec = ix.join().expect("leaf index thread");
+                Ok(flat)
+            }),
+            (Some(b), None) => std::thread::scope(|s| {
                 let ix = s.spawn(move || concorde_check::prep::records::leaf_index(b, old));
                 let flat = tables.add_body_records_beside(&dump, sw, b, || {
                     prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
@@ -233,7 +202,8 @@ pub(crate) fn back(
                 src.leaf_rec = ix.join().expect("leaf index thread");
                 flat
             }),
-            None => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
+            (None, Some((flat, _))) => Ok(flat),
+            (None, None) => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
         }
     };
     if records_late && !beside {
@@ -276,6 +246,7 @@ pub(crate) fn back(
     let mut sig = None;
     let beside = SigBeside::default();
     let mut ahead = Ahead::default();
+    let mut pre_roots = None;
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -293,6 +264,7 @@ pub(crate) fn back(
                 check_repeat_beside(facts, sw, tcx, &bodies, cfg.threads, &later);
             }
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
+            let fails: Vec<u32> = b.fails.iter().map(|x| x.0).collect();
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
             let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
@@ -308,12 +280,17 @@ pub(crate) fn back(
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
                 ahead = Ahead::make(&world.ctx);
+                // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
+                let _sp = trace::span("lowering's roots (beside the check)");
+                pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
+                drop(_sp);
                 h.join().expect("type check thread")
             });
             drop(span);
             t_check = Some((prep_ms, ms(tc)));
             checked = Some((tr, adts, defs));
         }
+        let _sp = trace::span("back: join the param envs");
         let env_ms = env_thread.map(|h| h.join().expect("param env thread"));
         (batch, checked, env_ms)
     };
@@ -349,30 +326,28 @@ pub(crate) fn back(
         sc.notes.push(format!("body parse: {:.1} ms of GPU time", batch.parse_gpu_ms));
     }
     sc.take_batch(&batch);
-    let mut body_defs: Vec<u32> = match &checked {
-        Some((_, _, defs)) => defs.clone(),
-        None => batch.bodies.iter().map(|b| b.def).collect(),
+    let span_roots = trace::span("back: the roots");
+    sc.prepared = match &checked {
+        Some((_, _, defs)) => defs.len(),
+        None => batch.bodies.len(),
     };
-    sc.prepared = body_defs.len();
-    // The bodies the macro host's check typed are lowered here too (all of them are this build's roots).
-    body_defs.extend_from_slice(host_defs);
-    let mut body_kind: Vec<(u32, bool)> = body_defs.iter().map(|&d| (d, is_const(&p.sworld, d))).collect();
-    body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
+    let (body_kind, roots) = match pre_roots {
+        Some(r) => r,
+        None => {
+            let defs: Vec<u32> = match &checked {
+                Some((_, _, defs)) => defs.clone(),
+                None => batch.bodies.iter().map(|b| b.def).collect(),
+            };
+            let fails: Vec<u32> = batch.fails.iter().map(|x| x.0).collect();
+            roots_of(&defs, host_defs, &fails, &p.sworld, &p.tcx, dump.l.abits.as_slice())
+        }
+    };
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
     for &(_, why) in &batch.fails {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
     }
-    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs). A `#[rustc_comptime]`
-    // fn runs only in const evaluation: rustc emits no code for it (its intrinsics have none), and neither do we.
-    let abits = dump.l.abits.as_slice();
-    let comptime = |d: u32| {
-        let n = p.sworld.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
-        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
-    };
-    let mut roots: Vec<u32> =
-        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d) && !comptime(d)).collect();
-    roots.sort_unstable();
+    drop(span_roots);
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
 
@@ -423,6 +398,7 @@ pub(crate) fn back(
     };
     // The table of the overlapped check goes in now (the check's interner already holds its types).
     if let Some(et) = env_tab.take() {
+        let _sp = trace::span("back: install the param envs");
         let st = concorde_check::gpu::env::install(&mut p.sworld, et);
         sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
     }
@@ -468,6 +444,7 @@ pub(crate) fn back(
     // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were
     // prepared beside the check (else they are here) and are checked now, into the interner after the chunks' types.
     let t = Instant::now();
+    let span_sess = trace::span("back: the session");
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
     sess.lazy = host_bodies;
@@ -479,6 +456,7 @@ pub(crate) fn back(
             prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &from_host_def)
         }
     }?;
+    drop(span_sess);
     let span = trace::span("signature consts: check");
     // Checked during the check (`SigBeside`), else here.
     let sig = match sig_done {
@@ -601,4 +579,29 @@ pub(crate) fn back(
     // about 1 GB less to walk (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves it to the exit.
     std::mem::forget(dump);
     generate(cfg, sc, cr, world, m, ls, (p.facts, p.sworld), root_const, missing, keep, typed_out, user_files)
+}
+
+/// The defs with a body to lower (`defs` checked, `host_defs` the macro host's, `fails` those that failed before the
+/// check), each with whether it is a const, and of them the lowering roots in def order: the non-generic bodies
+/// (failed ones too: they become counted stubs) but `#[rustc_comptime]` fns, which run only in const evaluation (rustc
+/// emits no code for them: their intrinsics have none), and neither do we. `abits`: the attribute bits by node.
+#[allow(clippy::type_complexity)]
+fn roots_of(
+    defs: &[u32],
+    host_defs: &[u32],
+    fails: &[u32],
+    sw: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    abits: &[u32],
+) -> (Vec<(u32, bool)>, Vec<u32>) {
+    let body_kind: Vec<(u32, bool)> =
+        defs.iter().chain(host_defs).chain(fails).map(|&d| (d, is_const(sw, d))).collect();
+    let comptime = |d: u32| {
+        let n = sw.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
+    };
+    let mut roots: Vec<u32> =
+        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(sw, tcx, d) && !comptime(d)).collect();
+    roots.sort_unstable();
+    (body_kind, roots)
 }

@@ -36,6 +36,7 @@ mod rss;
 mod rustc;
 mod score;
 mod sig;
+mod tables;
 
 concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
 

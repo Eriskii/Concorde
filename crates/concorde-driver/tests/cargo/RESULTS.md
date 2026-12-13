@@ -49,14 +49,23 @@ by design (a program with proc macros also compiles it for its macro host); rust
 | p01_proc_macro | same output | 343 | 494 | 15 | 18 |
 | p01_thiserror | same output | 1776 | 1465 | 29 | 23 |
 | p02_serde_derive | same output | 2648 | 2390 | 22 | 24 |
-| b05_anyhow | BUILD failed: error: lowering b05_anyhow::parse: b05_anyhow::parse: checker: unexpanded macro | | | | |
+| b05_anyhow | same output (mc1) | 510 | 4329 | 23 | 19 |
 | b06_libc | BUILD failed: error: lowering libc::unix::bsd::apple::{extern#0}::mach_task_self_: no body for libc::unix::bsd::apple::{extern#0}::mach_task_self_ | | | | |
-| c20_regex_syntax | RUN: exit -11 vs 0 | | | | |
-| c21_aho_corasick | RUN: exit 101 vs 0 | | | | |
-| c22_regex | RUN: exit -11 vs 0 | | | | |
+| c20_regex_syntax | same output (mc1) | 1010 | 2183 | 15 | 21 |
+| c21_aho_corasick | same output (mc1) | 878 | 2486 | 17 | 19 |
+| c22_regex | same output (mc1) | 1953 | 2198 | 15 | 18 |
 | c25_nom | BUILD failed: error: lowering tables still overflow after 4 retries | | | | |
-| c29_rand | BUILD failed: error: parse error: in `ty`: expected one of gt at /Users/eris/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rand-0.8.8/src/distributions/float.rs:112:64 (and 3 more) | | | | |
+| c29_rand | BUILD failed (mc1 rerun): error: lowering rand::rng::Rng::fill: cannot resolve rand::rng::Fill::try_fill <[u8; 8], rand::rngs::std::StdRng> | | | | |
 | c34_uuid_sha2 | BUILD failed: error: lowering libc::unix::bsd::apple::{extern#0}::mach_task_self_: no body for libc::unix::bsd::apple::{extern#0}::mach_task_self_ | | | | |
+
+Rerun by agent "mc1" on 2026-12-13 (work/mc1 e0526a8, main 92bd3c4 merged): passed 44 / 46. b05_anyhow (which builds
+since tail1's fragment fixes), c20_regex_syntax, c21_aho_corasick and c22_regex run like rustc's builds (their rows
+above are from that run: one clean build each, under load). The four were memory-corrupting miscompiles (LOWER.md,
+"Memory-corrupting miscompiles of real crates"): a by-value method receiver that is a part of a local was no move of
+that part (aho-corasick's `self.start_bytes = self.start_bytes.ascii_case_insensitive(yes)` freed a `Vec` twice), and
+three checker rules (TYPES.md 600-602: `mem::replace(&mut x.ast, ..)` through a `Box` field in regex-syntax, a raw
+pointer coercion of two unknown pointees in anyhow's `object_ref`). Left: c25_nom (tables overflow) and c29_rand (now
+`Fill::try_fill` for `[u8; 8]` is not resolved), both build errors.
 
 ## What the failures are (2026-12-13, b271d75)
 

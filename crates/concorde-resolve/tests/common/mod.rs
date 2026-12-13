@@ -1,6 +1,7 @@
 //! Shared helpers of the integration tests: build a corpus, resolve it, and ask path questions in text.
 #![allow(dead_code)]
 
+use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::{NONE, NS_TYPE, res, seg};
 use concorde_resolve::harness::{Corpus, CrateSpec, Stack, stdgraph, write_crate};
 use concorde_resolve::query::{Query, QueryResult};
@@ -20,6 +21,11 @@ impl World {
         let stack = Stack::new().unwrap();
         let corpus = Corpus::build(&stack, specs).unwrap();
         let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+        World::of(stack, corpus, r)
+    }
+
+    /// A world of what a test built itself.
+    pub fn of(stack: Stack, corpus: Corpus, r: Resolved) -> World {
         let syms = corpus.symbols();
         World { stack, corpus, r, syms }
     }
@@ -114,6 +120,35 @@ impl World {
         }
         s
     }
+}
+
+/// A corpus of one 2021 crate `t` with the source `src` (with its bodies parsed when `bodies`).
+pub fn corpus(stack: &Stack, src: &str, bodies: bool) -> Corpus {
+    let dir = tmp_dir("t");
+    Corpus::build_opts(stack, vec![write_crate(&dir, "t", &[("lib.rs", src)], 2021, &[])], bodies).unwrap()
+}
+
+/// The token text of arena node `n` (without spaces).
+pub fn node_text(c: &Corpus, n: u32) -> String {
+    let a = &c.parsed.ast;
+    let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
+    (lo..hi).map(|t| c.parsed.tok_text(t)).collect::<Vec<_>>().join("")
+}
+
+/// The body kernels' records of `nodes` equal the CPU twin's (GPU safety rule 0); returns the kernels'.
+pub fn bodies_equal_twin(r: &Resolved, stack: &Stack, c: &Corpus, nodes: &[u32]) -> BodyRes {
+    let input = c.input();
+    let g = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, nodes, false).unwrap();
+    let tw = concorde_resolve::twin::resolve_bodies(
+        r,
+        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
+        nodes,
+        1,
+    );
+    assert_eq!(g.off, tw.off);
+    assert_eq!(g.recs, tw.recs);
+    assert_eq!(g.status, tw.status);
+    g
 }
 
 /// A fresh directory for generated test crates.

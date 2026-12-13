@@ -9,10 +9,10 @@
 //! GPU test: `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-resolve --test fuel_bound -- --test-threads=1`.
 
 mod common;
-use common::tmp_dir;
+use common::corpus;
 use concorde_gpu::GpuBuffer;
 use concorde_resolve::consts::{NONE, NS_VALUE};
-use concorde_resolve::harness::{Corpus, Stack, write_crate};
+use concorde_resolve::harness::{Corpus, Stack};
 use concorde_resolve::query::Query;
 use concorde_resolve::{ArenaView, Limits, ResolveInput, resolve_headers, resolve_headers_with};
 use concorde_syntax::ast;
@@ -21,11 +21,6 @@ use std::time::Instant;
 const SRC: &str = "pub mod a { pub struct S(pub u8); pub fn f(x: u8) -> u8 { let y: u8 = x; y } }
 pub use a::S;
 pub fn g() -> a::S { let s: a::S = a::S(a::f(1)); s }";
-
-fn corpus(stack: &Stack, src: &str, bodies: bool) -> Corpus {
-    let dir = tmp_dir("fuel");
-    Corpus::build_opts(stack, vec![write_crate(&dir, "t", &[("lib.rs", src)], 2021, &[])], bodies).unwrap()
-}
 
 /// Runs `f`, returning its error (it must fail) and the wall milliseconds.
 fn fails<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> (String, f64) {

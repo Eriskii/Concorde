@@ -1,7 +1,7 @@
 //! Paths inside bodies: locals and their scopes, block items and `use`s, patterns, generics, shadowing.
 
 mod common;
-use common::{World, tmp_dir};
+use common::{World, bodies_equal_twin, corpus, node_text, tmp_dir};
 use concorde_resolve::bodies::BodyPath;
 use concorde_resolve::consts::{pf, res};
 use concorde_resolve::harness::{Corpus, Stack, write_crate};
@@ -22,18 +22,15 @@ fn bodies_of(crates: Vec<concorde_resolve::harness::CrateSpec>) -> Bodies {
     let stack = Stack::new().unwrap();
     let corpus = Corpus::build_opts(&stack, crates, true).unwrap();
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
-    let syms = corpus.symbols();
     let nodes = corpus.body_nodes();
     let paths =
         r.resolve_bodies(&stack.ctx, &corpus.input().arena, corpus.input().hygiene, &nodes, false).unwrap().paths();
-    Bodies { w: World { stack, corpus, r, syms }, paths }
+    Bodies { w: World::of(stack, corpus, r), paths }
 }
 
 impl Bodies {
     fn text(&self, node: u32) -> String {
-        let a = &self.w.corpus.parsed.ast;
-        let (lo, hi) = (a.tok_lo.as_slice()[node as usize] as usize, a.tok_hi.as_slice()[node as usize] as usize);
-        (lo..hi).map(|t| self.w.corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
+        node_text(&self.w.corpus, node)
     }
 
     /// How the `nth` path whose text is `text` resolved: `local:NAME@line`-less text, or the def, or `none`.
@@ -222,9 +219,7 @@ fn block_local_names_in_the_headers_of_block_items() {
         }}"
     );
     let stack = Stack::new().unwrap();
-    let dir = tmp_dir("block_headers");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let corpus = corpus(&stack, &src, true);
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let cpu = concorde_resolve::cpu::resolve_cpu(&corpus.input(), true);
     assert_eq!(r.paths(), cpu.paths, "header paths: kernel and CPU twin");
@@ -232,13 +227,8 @@ fn block_local_names_in_the_headers_of_block_items() {
     let arena = corpus.input().arena;
     let br = r.resolve_bodies(&stack.ctx, &arena, corpus.input().hygiene, &nodes, false).unwrap();
     r.merge_body_paths(&stack.ctx, &arena, &br).unwrap();
-    let syms = corpus.symbols();
-    let w = World { stack, corpus, r, syms };
-    let a = &w.corpus.parsed.ast;
-    let text = |n: u32| {
-        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
-        (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
-    };
+    let w = World::of(stack, corpus, r);
+    let text = |n: u32| node_text(&w.corpus, n);
     let header: Vec<(String, String)> =
         w.r.paths()
             .iter()
@@ -275,31 +265,14 @@ fn a_module_declared_in_a_body_is_its_own_scope() {
         }}"
     );
     let stack = Stack::new().unwrap();
-    let dir = tmp_dir("body_mod");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let corpus = corpus(&stack, &src, true);
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let nodes = corpus.body_nodes();
-    let input = corpus.input();
-    let br = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
-    let tw = concorde_resolve::twin::resolve_bodies(
-        &r,
-        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
-        &nodes,
-        1,
-    );
-    assert_eq!(br.off, tw.off);
-    assert_eq!(br.recs, tw.recs);
-    assert_eq!(br.status, tw.status);
-    r.merge_body_paths(&stack.ctx, &input.arena, &br).unwrap();
+    let br = bodies_equal_twin(&r, &stack, &corpus, &nodes);
+    r.merge_body_paths(&stack.ctx, &corpus.input().arena, &br).unwrap();
     let body_recs = br.paths();
-    let syms = corpus.symbols();
-    let w = World { stack, corpus, r, syms };
-    let a = &w.corpus.parsed.ast;
-    let text = |n: u32| {
-        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
-        (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
-    };
+    let w = World::of(stack, corpus, r);
+    let text = |n: u32| node_text(&w.corpus, n);
     let show = |r: u32| if r == 0 || res::class(r) == res::ERR { "none".to_string() } else { w.text(r) };
     let header: Vec<(String, String)> =
         w.r.paths()
@@ -405,22 +378,9 @@ fn body_kernels_equal_the_twin_on_a_small_crate() {
         }}"
     );
     let stack = Stack::new().unwrap();
-    let dir = tmp_dir("bodies_twin");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let corpus = corpus(&stack, &src, true);
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
-    let nodes = corpus.body_nodes();
-    let input = corpus.input();
-    let g = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
-    let tw = concorde_resolve::twin::resolve_bodies(
-        &r,
-        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
-        &nodes,
-        1,
-    );
-    assert_eq!(g.off, tw.off);
-    assert_eq!(g.recs, tw.recs);
-    assert_eq!(g.status, tw.status);
+    bodies_equal_twin(&r, &stack, &corpus, &corpus.body_nodes());
 }
 
 /// A block's `extern crate x as y;` binds `y` to that crate's root in the block (serde_derive's `const _: () = { extern
@@ -448,18 +408,7 @@ fn block_extern_crates_name_crate_roots() {
     assert_eq!(b.get("d::m::S", 0), "struct dep::m::S");
     assert_eq!(b.get("me::m::free", 0), "fn t::m::free");
     assert!(!b.get("d::twice", 1).starts_with("fn "), "only in its block: {}", b.get("d::twice", 1));
-    let input = b.w.corpus.input();
-    let nodes = b.w.corpus.body_nodes();
-    let g = b.w.r.resolve_bodies(&b.w.stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
-    let tw = concorde_resolve::twin::resolve_bodies(
-        &b.w.r,
-        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
-        &nodes,
-        1,
-    );
-    assert_eq!(g.off, tw.off);
-    assert_eq!(g.recs, tw.recs);
-    assert_eq!(g.status, tw.status);
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
 }
 
 #[test]

@@ -1542,6 +1542,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     up to it whose type has unknowns selects `T: Deref` with its bindings applied (rustc registers the autoderef's
     obligations): `Bar<_>` with only `impl Deref for Bar<u8>` becomes `Bar<u8>` when the method is found on the
     target.
+334. **Rule 327 with every arm known at once** (`fire_basic.rs`, `ref_arm_lub`): when the reference arms disagree at
+    the top, the arms' variable is unified with their least upper bound even if it is the first arm's type (`if c {
+    "lit" } else { &owned }` with both arms known in the first round: each was unified with the variable and they
+    conflicted); arms that agree still unify one by one (rustc records no adjustment on the first).
 
 ## T5: const eval
 

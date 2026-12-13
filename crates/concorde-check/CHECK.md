@@ -47,7 +47,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   unknown: wait, then unify in phase 1. Target unknown, source known: unify (rustc does the same). Reference targets
   with unknown source wait (deref coercion, unsize).
 * `if`/`match` arms and array elements are coercion sites to the node's variable (first known arm decides, like
-  rustc's LUB for the common cases).
+  rustc's LUB for the common cases); fn item and closure arms meet as a fn pointer, and reference arms that disagree
+  meet in rustc's `CoerceMany` order (`docs/TYPES.md` rules 327, 334: `if c { &s() } else { "" }` is `&str`).
 * Diverging type variables (targets of a never-to-any coercion that were unknown then) still unknown at the integer
   fallback become `()`, or `!` in a body of edition 2024, like rustc's fallback (a `match` whose arms all diverge,
   `{ panic_fmt(..); }` arms; `docs/TYPES.md` rule 320).

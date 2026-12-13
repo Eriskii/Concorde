@@ -37,6 +37,13 @@ fn main() {
             false => "none",
         };
         println!("{a:?} {b:?} {m:?} {} {}", a.len(), m.len());
+        let owned = s(4);
+        let k = if c { "lit" } else { &owned };
+        let l = match c {
+            false => "lit",
+            true => &owned,
+        };
+        println!("{k} {l}");
         let arr = [7u8, 8, 9];
         let sl: &[u8] = &[4, 5];
         let x = if c { &v() } else { sl };

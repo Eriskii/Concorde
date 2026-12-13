@@ -74,7 +74,7 @@ impl Chk<'_> {
     /// first arm's type, replaced by a later arm's when that one does not coerce to it but the type so far coerces to
     /// it. `Err` (wait) in phase 0 while an arm or the pointee of a reference arm is unknown (`&s()` before the call's
     /// type is known: unifying `&?X` with the `""` arm made `s()` a `str`); `Ok(None)` when an arm is not a reference
-    /// or the arms agree (unification decides, as before).
+    /// (unification decides, as before).
     fn ref_arm_lub(&mut self, i: usize) -> Result<Option<u32>, ()> {
         let bi = self.pend[i].body as usize;
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
@@ -96,17 +96,22 @@ impl Chk<'_> {
             return Ok(None);
         }
         let mut prev = srcs[0];
-        let mut changed = false;
         for &new in &srcs[1..] {
-            if self.ref_coerces(bi, new, prev) {
-                continue;
-            }
-            if self.ref_coerces(bi, prev, new) {
+            if !self.ref_coerces(bi, new, prev) && self.ref_coerces(bi, prev, new) {
                 prev = new;
-                changed = true;
             }
         }
-        Ok(changed.then_some(prev))
+        // Arms that all agree with it at the top unify one by one, as before (rustc's first arm meets the fresh
+        // variable by unification, with no adjustment).
+        let pk_ = self.kind(prev);
+        let pp = self.shallow(self.ent(prev)[1]);
+        let agree = srcs.iter().all(|&s| {
+            let sp = self.shallow(self.ent(s)[1]);
+            self.kind(s) == pk_
+                && self.heads_compatible(sp, pp)
+                && !(self.kind(sp) == tk::ARRAY && self.kind(pp) != tk::ARRAY)
+        });
+        Ok((!agree).then_some(prev))
     }
 
     /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a

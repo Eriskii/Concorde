@@ -87,8 +87,14 @@ impl Fb<'_, '_, '_> {
                 self.ins(op::BLOCK, &[], 0)?;
                 self.ins(op::ZST, &[], 0)
             }
-            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                self.ins(op::ZST, &[], 0)
+            "assume" | "cold_path" => self.ins(op::ZST, &[], 0),
+            // (`Fx::init_check`: a type that fails panics, not covered.)
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let t = *targs.first().ok_or(bail!())?;
+                match self.cx.init_check_msg(name, t) {
+                    Ok(None) => self.ins(op::ZST, &[], 0),
+                    _ => Err(bail!()),
+                }
             }
             "overflow_checks" => self.konst(TY_I8, 1),
             "ub_checks" => self.konst(TY_I8, 0),

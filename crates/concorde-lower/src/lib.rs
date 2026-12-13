@@ -33,6 +33,7 @@ pub mod flat;
 pub mod fmt;
 pub mod fx;
 pub mod half;
+pub mod init_check;
 pub mod inst;
 pub mod interp;
 pub mod intrinsics;

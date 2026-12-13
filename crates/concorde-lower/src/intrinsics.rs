@@ -162,9 +162,11 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
-            // Valid programs only instantiate these with types they accept (rustc panics otherwise).
-            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                Ok(V::Zst)
+            "assume" | "cold_path" => Ok(V::Zst),
+            // rustc's validity checks of `assume_init`, `mem::zeroed` and `mem::uninitialized` (`init_check.rs`).
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let t = *targs.first().ok_or("an init check without its type")?;
+                self.init_check(name, t)
             }
             "disjoint_bitor" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);

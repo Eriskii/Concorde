@@ -438,9 +438,6 @@ pub(crate) struct HostTyped {
     pub pending: Option<std::sync::mpsc::Receiver<Result<crate::back::HostLowered, String>>>,
 }
 
-/// Signature consts by (fn, header node), as the session holds them.
-type SigConsts = Vec<((u32, u32), Arc<TypedBody>)>;
-
 impl HostTyped {
     /// What the program's check will take of this build's (the macro host's) check: the interner (before lowering
     /// takes it), the session's typed bodies, the verdicts, the defs (`n_real` from the resolver) and opaque types.
@@ -467,8 +464,8 @@ impl HostTyped {
     }
 }
 
-/// `take_typed`, its results put where the program's session reads them (`by_def`, `closures`) and counted on the
-/// scoreboard; returns the signature consts.
+/// `take_typed`, after the host's lowering of the rest if it is still being made, its closures put where the
+/// program's session reads them (`closures`) and its bodies counted on the scoreboard.
 pub(crate) fn take_into(
     h: HostTyped,
     tcx: &mut Tcx,
@@ -477,7 +474,7 @@ pub(crate) fn take_into(
     defs: &[u32],
     closures: &mut FxMap<u32, (u32, u32)>,
     sc: &mut Score,
-) -> Result<HostTaken, String> {
+) -> Result<Taken, String> {
     let mut h = h;
     // The host's lowering of everything, made beside the program's front and check.
     if let Some(rx) = h.pending.take() {
@@ -490,8 +487,7 @@ pub(crate) fn take_into(
     }
     let t = Instant::now();
     let _span = trace::span("the macro host's typed bodies");
-    let mut st = take_typed(h, tcx, sw, n_real, defs)?;
-    let lowered = st.lowered.take();
+    let st = take_typed(h, tcx, sw, n_real, defs)?;
     let n = st.typed.len();
     closures.extend(st.closures.iter().copied());
     st.verdicts.iter().for_each(|v| sc.verdict(v));
@@ -503,9 +499,5 @@ pub(crate) fn take_into(
     sc.stage("the macro host's typed bodies, into this world's interner [cpu]", ms(t));
     let k = st.sig_consts.len();
     sc.notes.push(format!("from the macro host: {n} typed bodies, {k} signature consts ({})", st.note));
-    Ok((st.sig_consts, lowered, st.lazy))
+    Ok(st)
 }
-
-/// What the program's back end takes of its macro host: the signature consts, its lowering with its module, and its
-/// typed bodies (rewritten as lowering reads them).
-pub(crate) type HostTaken = (SigConsts, Option<(OnPrior, ModuleBuf)>, Option<Arc<LazyBodies>>);

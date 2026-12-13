@@ -4,7 +4,7 @@
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::check::*;
 use crate::devaids::*;
-use crate::generate::generate;
+use crate::generate::{Lowered, generate};
 use crate::pipeline::*;
 use crate::pm::share::HostTyped;
 use crate::score::Score;
@@ -462,12 +462,12 @@ pub(crate) fn back(
     };
     let Shared { ordered, by_def, mut closures } = shared;
     // The program of a shared world: the host's typed bodies of the crates it links, into this world's interner.
-    let (host_sig, host_lowered, host_bodies) = match from_host {
+    let taken = match from_host {
         Some(h) => {
             let n_real = dump.defs.len() as u32;
             crate::pm::share::take_into(h, &mut p.tcx, &p.sworld, n_real, host_defs, &mut closures, sc)?
         }
-        None => (vec![], None, None),
+        None => Default::default(),
     };
     let sig_done = beside.take();
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
@@ -494,8 +494,8 @@ pub(crate) fn back(
     let span_sess = trace::span("back: the session");
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
-    sess.lazy = host_bodies;
-    sess.put_sig_consts(host_sig);
+    sess.lazy = taken.lazy;
+    sess.put_sig_consts(taken.sig_consts);
     let sig = match sig {
         Some(s) => s,
         None => {
@@ -533,7 +533,7 @@ pub(crate) fn back(
     });
     let t = Instant::now();
     // The program of a shared world starts from the macro host's lowering: its module (`concorde_lower::prior`).
-    let (m, prior) = match host_lowered {
+    let (m, prior) = match taken.lowered {
         Some((prior, m)) => (m, Some(prior)),
         None => match ahead.module.take() {
             Some(m) => (m, None),
@@ -579,7 +579,7 @@ pub(crate) fn back(
             (r, copy.map(|h| h.join().expect("expander copy thread")).or(ex_copy))
         });
         drop(span);
-        let (mut ma, mut lsa) = ra?;
+        let (ma, mut lsa) = ra?;
         sc.stage("lower (what main reaches; the rest beside the program's front) [cpu, shards]", ms(t));
         sc.funcs = ma.n_funcs;
         sc.ops = ma.n_ops;
@@ -588,9 +588,10 @@ pub(crate) fn back(
         let prior_a = lsa.prior.take();
         // What code generation changes in the module is undone after it: the second part starts from it.
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let paths = &p.facts.paths;
-        crate::generate::codegen(cfg, sc, cr, &mut ma, &lsa, paths, vec![], missing, &mut world.ctx, undo.as_mut())?;
+        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing };
+        crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut())?;
         crate::codegen::join_unlinks();
+        let Lowered { m: mut ma, ls: lsa, .. } = a;
         std::mem::forget(lsa);
         if let Some(u) = undo {
             u.apply(&mut ma);
@@ -685,7 +686,9 @@ pub(crate) fn back(
     // a thread of its own while codegen runs, all but the Metal context, so that the kernel's teardown at exit has
     // about 1 GB less to walk (docs/SPEED.md, "Exit").
     std::mem::forget(dump);
-    generate(cfg, sc, cr, world, m, ls, (p.facts, p.sworld), root_const, missing, keep, typed_out, user_files)
+    let lowered = Lowered { m, ls, root_const, missing };
+    let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out)?;
+    Ok(BackOut { user_files, keep, typed })
 }
 
 /// The files of the user crate (the loader's last crate): what its dep-info lists.

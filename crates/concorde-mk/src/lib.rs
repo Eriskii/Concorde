@@ -9,6 +9,7 @@ pub mod base;
 pub mod budget;
 pub mod chain;
 pub mod clock;
+pub mod hybrid;
 pub mod live;
 pub mod mtl4;
 pub mod resident;

@@ -389,6 +389,10 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
     let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
     let (iter, item) =
         (f.lookup("core::iter::traits::iterator::Iterator"), f.lookup("core::iter::traits::iterator::Iterator::Item"));
+    let (aiter, aitem) = (
+        f.lookup("core::async_iter::async_iter::AsyncIterator"),
+        f.lookup("core::async_iter::async_iter::AsyncIterator::Item"),
+    );
     if [fut, output, iter, item].contains(&NONE) {
         return;
     }
@@ -401,6 +405,7 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
         let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
             (true, false) => (fut, output),
             (false, true) => (iter, item),
+            (true, true) if aiter != NONE && aitem != NONE => (aiter, aitem),
             _ => continue,
         };
         let d = def.id;
@@ -409,10 +414,8 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
             continue;
         }
         let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
-        let t = if tr == fut {
-            if l.last() != Some(&(ty::ERR0 + err::ASYNC)) {
-                continue;
-            }
+        // An `async fn`'s (`async gen fn`'s) output is an error from the header kernel: the return type node's.
+        let t = if tr != iter && l.last() == Some(&(ty::ERR0 + err::ASYNC)) {
             // The return type node follows `PARAMS` (found by skipping subtrees).
             let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
             while c < end && dump.kind(c) != k::PARAMS {
@@ -428,6 +431,8 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
                 true => continue,
                 false => ty::UNIT,
             }
+        } else if tr == fut {
+            continue;
         } else {
             *l.last().unwrap()
         };

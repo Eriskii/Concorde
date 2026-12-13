@@ -94,7 +94,12 @@ impl Cx<'_> {
             coro::PLAIN => ("core::ops::coroutine::CoroutineState", vec![c.yield_, c.ret]),
             coro::ASYNC => ("core::task::poll::Poll", vec![c.ret]),
             coro::GEN => ("core::option::Option", vec![c.yield_]),
-            _ => return Err("async gen blocks are not supported yet".into()),
+            _ => {
+                // `async gen`: `Poll<Option<Y>>`.
+                let o = self.f.def("core::option::Option").ok_or("no Option")?;
+                let opt = self.tcx().adt(o, &[c.yield_]);
+                ("core::task::poll::Poll", vec![opt])
+            }
         };
         let d = self.f.def(path).ok_or_else(|| format!("no {path}"))?;
         Ok(self.tcx().adt(d, &args))
@@ -434,6 +439,22 @@ impl Fx<'_, '_, '_> {
         self.st(Pl { b: Base::Ptr(env), off, meta: None }, TY_I32, k);
     }
 
+    /// An `async gen` body's `Poll::Ready(Some(v))` (`Some(v)`), or `Poll::Ready(None)` (`None`).
+    fn coro_ready_opt(&mut self, v: Option<(V, u32)>) -> R<V> {
+        let st = self.cf().state_ty;
+        let opt = *self.cx.targs(st).first().ok_or("async gen state without Option")?;
+        let tl = self.tl(opt)?;
+        let p = self.obj(tl.size, tl.align);
+        self.set_variant(p, opt, v.is_some() as usize)?;
+        if let Some((v, t)) = v {
+            let fp = self.field_pl(p, opt, 1, 0)?;
+            let ftl = self.tl(t)?;
+            self.store_v(fp, v, &ftl);
+        }
+        let ov = self.load_v(p, &tl);
+        self.coro_state_value(0, Some((ov, opt)))
+    }
+
     /// A value of the body's result type (`CoroutineState` / `Poll` / `Option`): variant `vi` with `payload`.
     fn coro_state_value(&mut self, vi: usize, payload: Option<(V, u32)>) -> R<V> {
         let st = self.cf().state_ty;
@@ -493,7 +514,7 @@ impl Fx<'_, '_, '_> {
             return Err("yield outside a coroutine body".into());
         }
         let (flavor, yty) = (self.cf().flavor, self.cf().yield_ty);
-        if flavor != coro::PLAIN && flavor != coro::GEN {
+        if flavor == coro::ASYNC {
             return Err("yield in an async block".into());
         }
         let val = self.kids(n).into_iter().find(|&c| self.nk(c) != k::LIFETIME);
@@ -501,9 +522,16 @@ impl Fx<'_, '_, '_> {
             Some(e) => self.expr(e)?,
             None => V::Zst,
         };
-        let vi = if flavor == coro::GEN { 1 } else { 0 };
-        let rv = self.coro_state_value(vi, Some((v, yty)))?;
+        let rv = match flavor {
+            coro::ASYNC_GEN => self.coro_ready_opt(Some((v, yty)))?,
+            coro::GEN => self.coro_state_value(1, Some((v, yty)))?,
+            _ => self.coro_state_value(0, Some((v, yty)))?,
+        };
         self.coro_suspend(rv)?;
+        // An `async gen` block's `yield` is `()`: the resume argument is the next poll's context, read by `await`.
+        if flavor == coro::ASYNC_GEN {
+            return Ok(V::Zst);
+        }
         let p = self.coro_arg_copy()?;
         let at = self.cf().arg_ty;
         let tl = self.tl(at)?;
@@ -513,7 +541,7 @@ impl Fx<'_, '_, '_> {
     /// `e.await`: `match IntoFuture::into_future(e) { mut f => loop { match Future::poll(Pin::new_unchecked(&mut f),
     /// cx) { Ready(v) => break v, Pending => {} } cx = yield () } }`, with `cx` the current resume argument.
     pub fn coro_await(&mut self, n: u32) -> R<V> {
-        if self.coro.as_ref().is_none_or(|c| c.flavor != coro::ASYNC) {
+        if self.coro.as_ref().is_none_or(|c| c.flavor != coro::ASYNC && c.flavor != coro::ASYNC_GEN) {
             return Err("await outside an async body".into());
         }
         let e = *self.kids(n).first().ok_or("await without an operand")?;
@@ -588,6 +616,7 @@ impl Fx<'_, '_, '_> {
         let rv = match flavor {
             coro::PLAIN => self.coro_state_value(1, v)?,
             coro::ASYNC => self.coro_state_value(0, v)?,
+            coro::ASYNC_GEN => self.coro_ready_opt(None)?,
             _ => self.coro_state_value(0, None)?,
         };
         self.drop_live()?;
@@ -609,10 +638,12 @@ impl Fx<'_, '_, '_> {
         let drop_blk = self.b.new_block();
         self.b.jmp_cmp(OP_JMP_NE, TY_I64, mode, zero, drop_blk);
         self.jmp_state(st, kc, UNRESUMED, start);
-        // Resumed after completion or a panic: rustc's panics (a `gen` block keeps returning `None`), without a pad.
+        // Resumed after completion or a panic: rustc's panics (a `gen` block keeps returning `None`, an `async gen`
+        // one `Ready(None)`), without a pad.
         let (done, poisoned) = match flavor {
             coro::PLAIN => ("panic_const_coroutine_resumed", "panic_const_coroutine_resumed_panic"),
             coro::ASYNC => ("panic_const_async_fn_resumed", "panic_const_async_fn_resumed_panic"),
+            coro::ASYNC_GEN => ("", "panic_const_async_gen_fn_resumed_panic"),
             _ => ("", "panic_const_gen_fn_none_panic"),
         };
         let saved = self.unwind_override.replace(0);
@@ -638,7 +669,8 @@ impl Fx<'_, '_, '_> {
         }
         self.b.place(none_blk);
         if db.is_none() {
-            let rv = self.coro_state_value(0, None)?;
+            let rv =
+                if flavor == coro::ASYNC_GEN { self.coro_ready_opt(None)? } else { self.coro_state_value(0, None)? };
             let sty = self.cf().state_ty;
             self.emit_ret_value(Some((rv, sty)), false)?;
         } else {
@@ -741,6 +773,7 @@ fn const_path(name: &str) -> &'static str {
         "panic_const_coroutine_resumed_panic" => "panic_const::panic_const_coroutine_resumed_panic",
         "panic_const_async_fn_resumed" => "panic_const::panic_const_async_fn_resumed",
         "panic_const_async_fn_resumed_panic" => "panic_const::panic_const_async_fn_resumed_panic",
+        "panic_const_async_gen_fn_resumed_panic" => "panic_const::panic_const_async_gen_fn_resumed_panic",
         _ => "panic_const::panic_const_gen_fn_none_panic",
     }
 }

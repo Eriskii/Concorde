@@ -1161,7 +1161,7 @@ read, not any id order in lowering.)
 
 76. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
    yield), fn(resume) -> return, upvars])`; flavor 0 a `#[coroutine]` closure (`Coroutine<R>`), 1 `async` (`Future`,
-   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (not supported yet).
+   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (`AsyncIterator`, rule 145).
    Everything that handles closures (renumbering, merge, captures, canonical forms) handles them as closures; where
    they differ, `coro_of` says so. Completion (`typed.rs`) keeps the marker in the kind slot, its yield type resolved.
 77. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
@@ -1234,6 +1234,11 @@ read, not any id order in lowering.)
    reveals such an opaque at its place in the body coroutine's return type (`Cx::async_output_opaque`), and an
    `impl Trait` of a trait method's output (an `async fn` in a trait) by the method the arguments select (an impl's
    overriding one returns its own type there).
+
+145. **`async gen` blocks and fns** (`coroutine.rs`, `synth.rs`): flavor 3, resume `ResumeTy`, return `()`; `yield v`
+   has type `()` (the resume argument is the next poll's context, which `await` reads), `.await` is allowed; `async
+   gen fn f() -> T` returns `impl AsyncIterator<Item = T>`. Postfix `x.yield` parses as `yield x` (`concorde-syntax`,
+   `define_postfix`: an `E_YIELD` wrapped around the receiver, `F_HAS_VALUE`).
 
 ## T5: const eval
 

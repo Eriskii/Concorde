@@ -71,7 +71,7 @@ pub(super) fn define_path_primary(a: &mut Asm, g: &G, x: &ExprSets, path: Label,
     let _ = x;
 }
 
-/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `(..)` calls and `[..]` indexing, in a loop.
+/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `.yield`, `(..)` calls and `[..]` indexing, in a loop.
 pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     let s = &g.s;
     let r = &g.r;
@@ -109,14 +109,17 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.bind(dot);
     let (method, field, await_l, tfield, ffield, bad) =
         (a.label(), a.label(), a.label(), a.label(), a.label(), a.label());
+    let yield_l = a.label();
     let dot_s = a.s(&[c::DOT]);
     let await_s = a.s(&[c::KW_AWAIT]);
+    let yield_s = a.s(&[c::KW_YIELD]);
     let int_s = a.s(&[c::LIT_INT]);
     let float_s = a.s(&[c::LIT_FLOAT]);
     a.if_((dot_s, s.ident, s.cc), method);
     a.if_((dot_s, s.ident, s.lparen), method);
     a.if_((dot_s, s.ident), field);
     a.if_((dot_s, await_s), await_l);
+    a.if_((dot_s, yield_s), yield_l);
     a.if_((dot_s, int_s), tfield);
     a.if_((dot_s, float_s), ffield);
     a.jmp(bad);
@@ -138,6 +141,14 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(top);
     a.bind(await_l);
     a.wrap(k::E_AWAIT);
+    a.adv();
+    a.adv();
+    a.close();
+    a.jmp(top);
+    // `x.yield` (`yield_expr`): `yield x`.
+    a.bind(yield_l);
+    a.wrap(k::E_YIELD);
+    a.flag(k::F_HAS_VALUE);
     a.adv();
     a.adv();
     a.close();

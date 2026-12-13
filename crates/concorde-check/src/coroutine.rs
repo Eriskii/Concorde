@@ -131,11 +131,8 @@ impl Chk<'_> {
             Some(&r) => r,
             None => self.fresh(),
         };
-        if flavor == coro::GEN {
+        if flavor == coro::GEN || flavor == coro::ASYNC_GEN {
             self.unify(value, ty::UNIT);
-        }
-        if flavor == coro::ASYNC_GEN {
-            self.unsupported(bi, "async gen block");
         }
         self.closure_ret.insert(g, value);
         let b = self.bodies[bi];
@@ -174,7 +171,9 @@ impl Chk<'_> {
             }
             None => self.unify(info.yield_, ty::UNIT),
         }
-        self.unify(t, info.resume);
+        // An `async gen` block's `yield` is `()` (the resume argument, the next context, is the body's own).
+        let r = if info.flavor == coro::ASYNC_GEN { ty::UNIT } else { info.resume };
+        self.unify(t, r);
     }
 
     /// `e.await`: `<<E as IntoFuture>::IntoFuture as Future>::Output`.

@@ -349,7 +349,10 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **Also**: `Clone::clone` of a tuple or closure that is not `Copy` clones its fields (it was a bitwise copy: a
   closure capturing a `String` was freed twice); a `FnOnce` closure called as a temporary (`make()()`) is moved
   (`note_move_at`), not dropped again; a projection that normalizes to an opaque type is revealed (`norm`).
-- **Not done**: `async gen` blocks, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
+- **`async gen`**: the body returns `Poll<Option<Y>>`: `yield v` is `Ready(Some(v))`, a pending `.await` `Pending`,
+  the end (and any resume after it: fused) `Ready(None)`; resumed after a panic,
+  `panic_const_async_gen_fn_resumed_panic`.
+- **Not done**: async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
   `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future).
 - **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
 

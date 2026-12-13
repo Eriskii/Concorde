@@ -2054,6 +2054,23 @@ rustc and Concorde and compares what they print.
     argument's `Box<D>`, an 8-byte option passed where a 16-byte one was read (SIGSEGV). A site that decides nothing
     of `?T` (an unsizing to `Box<dyn ..>` or `Box<[U]>`: rustc has no sized expected input there) releases the call,
     and the arguments decide as before. `CONCORDE_EXPECT_CALLS=0` turns the rule off. M4 `f91_call_expected_inputs`.
+    An arm, tail or argument whose source points at something unsized already (`Box<dyn Tr>`, `&[T]`, `&str`) has
+    nothing left to unsize to and decides at once (`points_to_unsized`).
+783. **An assignment's value waits through the first half of phase 1 too** (`genr.rs`, `c = 9`; `fire_basic.rs`):
+    rustc checks the statements before it first, so the place's type is not decided by the value when an earlier
+    expression decides it only in phase 1. `let mut v = vec![if c { Box::new(D(51)) as Box<dyn Tr> } else { .. }]
+    .pop().unwrap(); .. v = Box::new(String::new());`: the array element waited through phase 0 for an expected type
+    (`c = 1`), and so did the assignment's value; in phase 1 both decided `v` at once and the `Box<String>` won: the first
+    box was read as a `String`. Now the element decides, then the value unsizes to `Box<dyn Tr>`. M4
+    `f91_assign_waits_for_earlier`.
+784. **A `let` statement in a closure reads nothing of its initializer's place beyond what its bindings take**
+    (`capture_expr.rs`; rustc's `walk_local` without `maybe_read_scrutinee`): `let (_, b) = v;` captures `v.1` only. A
+    shared borrow of all of `v` was recorded as for a `match` scrutinee, so with `v.1` moved, all of `v` was captured
+    by value: the closure dropped `v.0` while the fn still used it (a use after free, a double free). A `let`-`else`
+    still reads (it tests its pattern). The lowering binds such a `let` through the captures of the parts
+    (`concorde-lower` `pat_bind.rs`, `bind_captured`, `Origin::Captured`); a place a closure does not capture at all
+    (`match p.0 { (_,) => .. }`) is not looked up (it was an unbound local of the closure's body). M7
+    `d38_closure_let_partial_captures`, M4 `f91_closure_uncaptured_scrutinee`.
 
 ## T5: const eval
 

@@ -469,8 +469,9 @@ impl Chk<'_> {
                         let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
                         self.coerce_site(bi, self.g(bi, kids[1]), r, l);
                         // rustc checks the place first: a value that may coerce waits for the place's type
-                        // (`s.c = &[5, 6]` into a `*const [u32]` field).
-                        self.pend.last_mut().unwrap().c = 1;
+                        // (`s.c = &[5, 6]` into a `*const [u32]` field), also through the first half of phase 1
+                        // (`c = 9`, rule 783), where what waited before it decides first.
+                        self.pend.last_mut().unwrap().c = 9;
                     }
                     _ => self.item(pk::ASSIGN_OP, bi, g),
                 }

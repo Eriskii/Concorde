@@ -28,7 +28,17 @@ impl Vis<'_, '_> {
                     match init {
                         Some(init) => {
                             let pl = self.cat(init);
-                            let pl = self.scrutinee(pl, init, &[pat]);
+                            // A `let` statement reads nothing of its initializer's place beyond what its bindings
+                            // take (rustc's `walk_local` without a read of the scrutinee): `let (_, b) = v;` in a
+                            // closure captures `v.1` alone (rule 784). It took a shared borrow of all of `v`, which,
+                            // with `v.1` moved, captured all of `v` by value: the closure dropped `v.0`, still in use.
+                            // A `let`-`else` tests its pattern, as a `match` does.
+                            let pl = if els.is_none() {
+                                self.walk(init, false);
+                                pl
+                            } else {
+                                self.scrutinee(pl, init, &[pat])
+                            };
                             if let Some(e) = els {
                                 self.consume(e);
                             }

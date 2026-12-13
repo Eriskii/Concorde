@@ -22,6 +22,9 @@ pub enum Origin {
     /// .. }`): a binding that moves a part leaves the rest to the box's drop, which then frees it (`note_temp_move`).
     /// All of the contents are `Temp(box's flag, box type, Some([BOX_STEP]))`.
     BoxTemp,
+    /// In a closure, the place `var` + projections that the closure captured only in parts (edition 2021: `let (_, b)
+    /// = v;` captures `v.1`, TYPES.md rule 784): each binding reads its own capture (`bind_captured`).
+    Captured(u32, Vec<concorde_check::capture_place::PK>),
 }
 
 impl Fx<'_, '_, '_> {
@@ -54,6 +57,26 @@ impl Fx<'_, '_, '_> {
     /// local, or the temporary its value is put in (in the enclosing scope when `extend`: a `let` whose pattern binds
     /// by `ref`), or the temporary a place of it lies in.
     pub fn scrutinee(&mut self, scr: u32, extend: bool) -> R<(Pl, u32, Option<Origin>)> {
+        // In a closure, a place the closure did not capture (edition 2021: `match p.0 { (_,) => .. }` reads nothing of
+        // it, so rustc captures nothing): the patterns never read it, so any room of its type will do. Its root was
+        // an unbound local of the closure's body before.
+        if self.clo.is_some()
+            && let Some((var, projs)) = self.chain_of_named(scr)
+            && !self.locals.contains_key(&var)
+            && self.capture_prefix(var, &projs)?.is_none()
+        {
+            let t = self.ety(scr)?;
+            let tl = self.tl(t)?;
+            // Parts of it captured (a `let` whose bindings take them): the bindings read the captures.
+            let parts = self.clo.as_ref().is_some_and(|c| {
+                c.info
+                    .caps
+                    .iter()
+                    .any(|cap| cap.var == var && cap.projs.len() > projs.len() && cap.projs.starts_with(&projs))
+            });
+            let origin = parts.then(|| Origin::Captured(var, projs));
+            return Ok((self.obj(tl.size, tl.align), t, origin));
+        }
         let origin = self.scrutinee_origin(scr);
         let mark = self.temps.len();
         // A `let` that borrows a constant scrutinee (`let [_, ref x @ .., _] = [N(1), N(2), N(3)];`, `x` returned) is
@@ -128,8 +151,8 @@ impl Fx<'_, '_, '_> {
     /// scan of `moves.rs` gave it one), a part of a temporary a flag made for it; a whole value clears its owner's flag.
     pub fn note_pat_move(&mut self, origin: Option<&Origin>, path: &[u32]) {
         let (flag, set) = match origin {
-            // (`bind_var_at` notes the move by its place.)
-            None | Some(Origin::BoxTemp) => return,
+            // (`bind_var_at` notes the move by its place; `bind_captured` by its capture.)
+            None | Some(Origin::BoxTemp) | Some(Origin::Captured(..)) => return,
             Some(Origin::Local(v, p)) => {
                 let Some(&whole) = self.lflag.get(v) else { return };
                 let l = match self.locals.get(v) {

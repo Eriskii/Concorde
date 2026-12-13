@@ -63,6 +63,21 @@ impl Chk<'_> {
         p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && self.ref_expect.contains_key(&(base + p))
     }
 
+    /// Whether the pointer `t` (a reference, raw pointer or pointer-like ADT) points at a `dyn`, a slice or a `str`
+    /// (its first type argument for an ADT).
+    fn points_to_unsized(&mut self, t: u32) -> bool {
+        let p = match self.kind(t) {
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => self.ent(t)[1],
+            tk::ADT => match self.list(self.ent(t)[2]).first() {
+                Some(&a) => a,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let p = self.shallow(p);
+        matches!(self.kind(p), tk::DYN | tk::SLICE | tk::STR)
+    }
+
     /// Whether node `g` (through parentheses) is a block, `if` or `match` in an expected position (rule 781), or a
     /// call whose arguments wait for its expected output (rule 782).
     fn expected_node(&self, g: u32) -> bool {
@@ -437,8 +452,12 @@ impl Chk<'_> {
         // (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`; `f(if c { Box::new(D) } else {
         // Box::new(S) })` against `Box<dyn Debug>`: the first arm decided the `if`'s type and the second was stored as
         // that type). A block's tail does the same (`c = 7`). Fn items and closures meet by their own rule (`arm_lub`).
-        let unsizes = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
-            || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1])));
+        // (A pointer to something unsized already, `Box<dyn Tr>`, `&[T]`, `&str`, has nothing left to unsize to: it
+        // decides at once. Waiting let a later statement decide the type: `let mut v = vec![if c { b as Box<dyn Tr> }
+        // else { .. }].pop().unwrap(); .. v = Box::new(String::new());` made it a `Box<String>`.)
+        let unsizes = (matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+            || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]))))
+            && !self.points_to_unsized(from);
         if tk_ == tk::INFER && self.phase == 0 && unsizes && (p.c == 7 || (p.c == 4 && self.arm_of_ref_operand(p.node)))
         {
             return Fire::Wait;
@@ -497,7 +516,14 @@ impl Chk<'_> {
             // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
             // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
             // (`vec!["p", "q"].join(&dash)`: the array's element type is decided there, then `Join<&str>`).
-            if (p.c == 1 || p.c == 3) && (self.phase == 0 || (p.c == 3 && self.pat_hold)) && may_coerce {
+            // `c = 9`: an assignment's value (rule 783) waits like `c = 1`, and through the first half of phase 1 too:
+            // rustc checked the statements before it first, so a place whose type an earlier expression decides only
+            // in phase 1 (an array element that waited for an expectation: `let mut v = vec![if c { b as Box<dyn Tr> }
+            // else { .. }].pop().unwrap(); .. v = Box::new(String::new());`) is not decided by the assigned value.
+            if (p.c == 1 || p.c == 3 || p.c == 9)
+                && (self.phase == 0 || ((p.c == 3 || p.c == 9) && self.pat_hold))
+                && may_coerce
+            {
                 return Fire::Wait;
             }
             // About to take the source's type for an unknown target: rustc has unified everything checked before

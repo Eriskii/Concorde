@@ -1534,7 +1534,9 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    read nothing.
 247. **Dropping auto traits is a coercion** (`unsize.rs`, `drops_autos`, `adt_drops_autos`): `&(dyn Tr + Send)` to
    `&dyn Tr`, `&S<dyn Tr + Send>` to `&S<dyn Tr>`, `Box` / `Arc<dyn Tr + Send>` to `..<dyn Tr>`: the same pointer and
-   vtable, a reborrow (no `Unsize` adjustment); the objects' arguments and binding terms unify.
+   vtable, a reborrow (no `Unsize` adjustment); the objects' arguments and binding terms unify. Unification compares
+   auto traits as a set (`impl dyn Trait + Send + Send`). The unstable `reborrow`: `CustomMut<T>` coerces to
+   `CustomRef<T>` when `CustomMut<T>: CoerceShared<CustomRef<T>>` (`coerces_shared`).
 248. **A byte string pattern against `&[u8]` is that slice** (`fire_pat`, rustc's `check_pat_lit`); elsewhere `&[u8;
    N]`.
 249. **`&[T; N] as *const U` unifies `T` and `U`** (`fire_cast`, rustc's array-pointer cast: `&[] as *const _` into
@@ -1555,7 +1557,10 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    also says `No` for bounds that hold (`i32: MetaSized`, `String: Default`, `Chars: DoubleEndedIterator`,
    `dyn Debug: TryAsDynCompatible` in m4/m8 programs that run right). With the flag, `need_copy(String::new())` is
    rejected; without it, it builds as before. An `Err` (the solver cannot answer) is reported (`ek::SOLVER`), and so is
-   a `No` when a stuck obligation is asked again on the final types.
+   a `No` when a stuck obligation is asked again on the final types. Also off by default: an obligation still
+   ambiguous on types inference settled completely (the solver's gap, rustc decides it: overlapping impls of a
+   `#[marker]` trait), and a mismatch one of whose sides the header lowering left unsupported (`{unsupported:..}`: an
+   `impl Trait` type alias, a default with const parameters).
 255. **A deref of a type parameter or alias goes through `<P as Deref>::Target`** (`deref_step`; was only ADTs):
    `fn f<P: Deref<Target = u32>>(p: P) -> u32 { *p }` had no deref (the result was the node's variable, unified later
    by luck), as `Pin::as_ref`'s `&*self.pointer`.

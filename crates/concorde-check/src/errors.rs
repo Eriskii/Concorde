@@ -119,6 +119,10 @@ impl Chk<'_> {
                         Status::Ok => continue,
                         Status::No => self.type_err(p.body as usize, ek::OBLIG, node, p.a, p.b),
                         Status::Err => self.type_err(p.body as usize, ek::SOLVER, node, p.a, p.b),
+                        // Ambiguous on types inference settled completely: the solver's gap (rustc decides it:
+                        // overlapping impls of a `#[marker]` trait), not "type annotations needed"; off by default
+                        // (rule 254).
+                        _ if !strict_all() && !self.args_open(&args) => {}
                         _ => self.type_err(p.body as usize, ek::STUCK, node, p.kind as u32, p.a),
                     }
                     continue;
@@ -166,6 +170,14 @@ impl Chk<'_> {
         }
         let a0 = self.list(p.b).first().copied().unwrap_or(UNSET);
         a0 != UNSET && self.is_unresolved_var(a0)
+    }
+
+    /// Whether one of `args` (resolved) still holds an inference variable.
+    fn args_open(&mut self, args: &[u32]) -> bool {
+        args.iter().any(|&a| {
+            let r = self.resolve(a);
+            r & CONST_TAG == 0 && self.s.tcx.flags(r) & concorde_ty::consts::tf::HAS_INFER != 0
+        })
     }
 
     /// Whether pending item `i` is a pattern its parent pattern relates instead (a struct pattern's fields, the path

@@ -554,6 +554,11 @@ impl Chk<'_> {
                 }
                 Fire::Done
             }
+            // `CustomMut<T>` to `CustomRef<T>` by `impl CoerceShared<CustomRef<T>> for CustomMut<T>` (the unstable
+            // `reborrow`: a bitwise copy into the shared type).
+            (tk::ADT, tk::ADT) if self.ent(from)[1] != self.ent(to)[1] && self.coerces_shared(bi, from, to) => {
+                Fire::Done
+            }
             _ => {
                 self.unify(from, to);
                 Fire::Done
@@ -614,6 +619,12 @@ impl Chk<'_> {
     }
 
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
+    /// Whether `from: CoerceShared<to>` holds (the unstable `reborrow`).
+    fn coerces_shared(&mut self, bi: usize, from: u32, to: u32) -> bool {
+        let tr = self.f.lookup("core::marker::CoerceShared");
+        tr != u32::MAX && self.solve_trait(bi, tr, &[from, to], false) == Status::Ok
+    }
+
     fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
         if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] || !self.adt_coerces(ef[1]) {

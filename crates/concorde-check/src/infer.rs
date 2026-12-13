@@ -387,7 +387,30 @@ impl Infer {
         self.st.mismatches += 1;
         self.last_fail = Some((p, t));
         let never = |s: &mut Self, x: u32| x & CONST_TAG == 0 && tcx.kind(s.shallow(tcx, x)) == tk::NEVER;
-        if self.fails.len() < MAX_FAILS && !never(self, p) && !never(self, t) {
+        // A side the header lowering left unsupported (`{unsupported:impl-trait}` of a type alias, a default with const
+        // parameters) is the lowering's gap, not the program's: off by default (`CONCORDE_STRICT_ALL=1`, rule 254).
+        let unsup = |s: &mut Self, x: u32| {
+            let (mut stack, mut kids) = (vec![x], vec![]);
+            for _ in 0..256 {
+                let Some(y) = stack.pop() else { return false };
+                if y == UNSET || y == 0 || y & CONST_TAG != 0 {
+                    continue;
+                }
+                let y = s.shallow(tcx, y);
+                let fl = tcx.flags(y);
+                if fl & tf::HAS_UNSUPPORTED != 0 {
+                    return true;
+                }
+                if fl & tf::HAS_INFER != 0 && tcx.as_infer(y).is_none() {
+                    kids.clear();
+                    tcx.kids(y, &mut kids);
+                    stack.extend_from_slice(&kids);
+                }
+            }
+            false
+        };
+        let gap = !crate::errors::strict_all() && (unsup(self, p) || unsup(self, t));
+        if self.fails.len() < MAX_FAILS && !never(self, p) && !never(self, t) && !gap {
             self.fails.push((o, p, t));
         }
     }

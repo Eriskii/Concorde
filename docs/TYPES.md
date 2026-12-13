@@ -1598,6 +1598,11 @@ Further items of check7's (rule numbers 320-339 being used up):
   Foo` ambiguous until `?T` is known (it took the `Box<i32>` impl, and `x.push(0_i32)` pushed an `i32` into a
   `Vec<Box<i32>>`: tests/ui `method-two-trait-defer-resolution-2`). The oracle and std hello's function list are
   unchanged.
+- **Type parameters with `Deref` bounds are autoderef steps** (`fire_basic.rs`, `deref_step`): a parameter or rigid
+  projection that its where-clauses make `Deref` steps to `<P as Deref>::Target`, for deref coercions, method probes
+  and fields (`p.0`, `p.len()` on `P: Deref<Target = ..>`, "field not found" before). std's `PinHelper::deref_mut`
+  (`&mut self.pointer` as `&mut Ptr::Target`) unified `&mut Ptr` with the target instead, so `Pin::deref_mut`
+  returned the address of the pointer: `&mut *pin` and `*pin = ..` on a `Pin<&mut T>` wrote into the `Pin` (silently).
 
 ## T5: const eval
 

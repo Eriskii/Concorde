@@ -239,6 +239,13 @@ pub fn run_with<R: Send>(
     let mut ex = adapt::expander(&mut ld, &map);
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
+    // A library's `env!` reads the environment of its own build (its manifest), not this process's.
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    ex.env_sealed = (0..opts.libs.len())
+        .filter_map(|i| map.to_ex.get(n_std + i))
+        .filter(|&&c| c != u32::MAX)
+        .map(|&c| c as u16)
+        .collect();
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.

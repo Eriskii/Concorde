@@ -43,12 +43,14 @@ pub mod kind {
     pub const CORO_MOVE_SHIM: u8 = 11;
 }
 
-/// A library crate of the build compiled from source with the user crate.
+/// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its
+/// `Location` paths).
 #[derive(Clone, Debug)]
 pub struct LibKrate {
     pub krate: u32,
-    /// Its root file as named on its command line (`Location`s).
+    /// Its root file as `Location`s name it: as named on its command line (after `--remap-path-prefix`), and as loaded.
     pub file: String,
+    pub root: std::path::PathBuf,
     /// Its `-C overflow-checks`.
     pub overflow_checks: bool,
 }

@@ -209,10 +209,18 @@ fn imported_main(cx: &Cx) -> Option<u32> {
             leaves.push((prefix, name));
         }
     }
+    // A path may also start at one of the crate's libraries (`pub use lib::f as main;`): by its extern name.
+    let specs = &cx.prov.refs.corpus.specs;
+    let deps = specs.get(cx.user_krate as usize).map_or(&[][..], |s| &s.deps[..]);
     leaves.into_iter().filter(|l| l.1 == "main").find_map(|(path, _)| {
         let segs: Vec<&str> = path.iter().map(String::as_str).skip_while(|s| matches!(*s, "crate" | "self")).collect();
-        let full = format!("{krate}::{}", segs.join("::"));
-        cx.f.paths.find(&full).find(|&d| cx.w.kind(d) == dk::FN && user(d))
+        let mut fulls = vec![format!("{krate}::{}", segs.join("::"))];
+        if let Some((_, lib)) = deps.iter().find(|d| Some(&d.0.as_str()) == segs.first())
+            && let Some(s) = specs.get(*lib)
+        {
+            fulls.push(format!("{}::{}", s.name, segs[1..].join("::")));
+        }
+        fulls.iter().find_map(|full| cx.f.paths.find(full).find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d)))
     })
 }
 

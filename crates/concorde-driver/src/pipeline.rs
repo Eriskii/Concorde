@@ -49,10 +49,25 @@ pub struct Cfg {
     pub crate_type: Option<String>,
     pub out_dir: Option<String>,
     pub env_set: Vec<(String, String)>,
+    /// `--remap-path-prefix FROM=TO` (the last matching one applies) and `--remap-path-scope` (`macro` or `all`, the
+    /// default, makes `file!` and panic locations show the remapped path).
+    pub remap: Vec<(String, String)>,
+    pub remap_scope: Option<String>,
     pub threads: usize,
 }
 
 impl Cfg {
+    /// `path` (as named on the command line) as `file!` and panic locations show it: rustc's `--remap-path-prefix`
+    /// applied to the path as given, when the scope includes macros.
+    pub fn shown_path(&self, path: &str) -> String {
+        let in_scope =
+            self.remap_scope.as_deref().is_none_or(|s| s.split(',').any(|x| matches!(x.trim(), "macro" | "all")));
+        if in_scope && let Some((from, to)) = self.remap.iter().rev().find(|(f, _)| path.starts_with(f.as_str())) {
+            return format!("{to}{}", &path[from.len()..]);
+        }
+        path.to_string()
+    }
+
     /// The crate's `--cfg`s plus the cfgs its codegen options imply (`panic="abort"`, `debug_assertions`,
     /// `overflow_checks`, `ub_checks`).
     pub fn user_cfgs(&self) -> Vec<String> {
@@ -172,7 +187,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         features: vec![],
         cfgs: cfg.user_cfgs(),
     });
-    opts.user_given = Some(cfg.file.clone());
+    // The root as `file!` and `Location`s show it: as named here, after `--remap-path-prefix`.
+    let shown = cfg.shown_path(&cfg.file);
+    opts.user_given = Some(shown.clone());
     opts.libs = graph
         .libs
         .iter()
@@ -252,14 +269,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let user = user_crate(&dump)?;
     // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
     let lib_ids = lib_crates(&world.ld, graph.libs.len());
-    let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = graph
-        .libs
-        .iter()
-        .zip(&lib_ids)
-        .filter_map(|(m, id)| {
+    // The user crate's entry first (its `Location` paths), then the libraries'.
+    let user_entry = concorde_lower::inst::LibKrate {
+        krate: user,
+        file: shown.clone(),
+        root: abs.clone(),
+        overflow_checks: cfg.overflow_checks,
+    };
+    let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
+        .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
             let krate = (*id)?;
-            Some(concorde_lower::inst::LibKrate { krate, file: m.given.clone(), overflow_checks: m.overflow_checks })
-        })
+            let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
+            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks })
+        }))
         .collect();
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());

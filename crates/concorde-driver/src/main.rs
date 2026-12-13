@@ -334,6 +334,12 @@ fn main() {
         crate_name: long_values(&args, "--crate-name").pop(),
         crate_type: long_values(&args, "--crate-type").pop(),
         out_dir: long_values(&args, "--out-dir").pop(),
+        remap: long_values(&args, "--remap-path-prefix")
+            .iter()
+            .filter_map(|e| e.rsplit_once('='))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        remap_scope: long_values(&args, "--remap-path-scope").pop(),
         env_set: long_values(&args, "--env-set")
             .iter()
             .filter_map(|e| e.split_once('='))

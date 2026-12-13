@@ -130,13 +130,11 @@ impl Cx<'_> {
         if let Some(rest) = p.strip_prefix(RUST_SRC) {
             return format!("/rustc/{RUSTC_COMMIT}/{rest}");
         }
-        let files = std::iter::once(self.user_file.as_str()).chain(self.libs.iter().map(|l| l.file.as_str()));
         let mut best: Option<(usize, String)> = None;
-        for file in files {
-            let given = std::path::Path::new(file);
-            let Ok(root) = std::fs::canonicalize(given) else { continue };
+        for l in self.libs.iter() {
+            let (given, root) = (std::path::Path::new(&l.file), &l.root);
             if root.to_string_lossy() == p {
-                return file.to_string();
+                return l.file.clone();
             }
             if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
                 && let Ok(rel) = std::path::Path::new(&p).strip_prefix(dir)

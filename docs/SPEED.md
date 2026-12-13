@@ -1543,6 +1543,29 @@ tables and the lexer give 4-6 ms. Not measured on a quiet machine (there was non
 - Item rounds: seven rounds of fixed costs (derives, a parser call, cfg and scan; 0.9 ms each), and round 0's first
   waves at 0.5-1 ms each with the parser buffers' prefault thread faulting beside them.
 
+## Several crates (2026-12-12, agent "crates")
+
+A program with library crates (`docs/ARCHITECTURE.md`, "Several crates") compiles them from source in its own build,
+as more crates of the std graph's kind: every stage already runs once over all crates, so splitting code into crates
+should cost nothing extra. Measured with a generated program (`crates/concorde-driver/tools/several_crates.py OUT`):
+three libraries of 40 items each (structs with derived `Debug`/`Clone`/`PartialEq`, generic methods over `HashMap`, a
+trait with a default method, `Display`, boxed trait objects, sorting), 2,423 lines in all, and a `main` that uses
+every item; the same code once as four crates (`extern crate`, `-L`) and once as one crate (each library an inline
+`mod`). Both print rustc's output. Medians of 11 interleaved fresh builds, load average 17-19, every run waited for
+the GPU lock (other agents' builds), so the lock wait (the front's `ctx`, 590-610 ms) is taken out ("net" = total -
+ctx):
+
+| build | net | load | expand | bodies | resolve | collect | tables | check | lower | codegen |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| one crate | 270.7 | 23.7 | 22.5 | 39.8 | 8.6 | 7.5 | 13.1 | 41.1 | 68.0 | 10.7 |
+| four crates | 276.9 | 23.3 | 22.6 | 39.7 | 10.0 | 7.7 | 13.8 | 40.4 | 70.5 | 10.5 |
+| std hello | 229.4 | 24.2 | 22.1 | 31.5 | 9.6 | 7.1 | 13.0 | 36.5 | 44.4 | 5.2 |
+
+Four crates cost 6 ms (2%) more than one, within the run-to-run spread of these stages under this load (resolve
++1.4 ms, lower +2.5). A library's own build (`concorde build lib.rs --crate-type lib`, which writes its manifest and
+compiles nothing) takes 5 ms with `CONCORDE_BOOT=0` (6 ms without: the boot constructor starts the device, which the
+process ends before it is used; a later change could skip the boot for library builds in the constructor itself).
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

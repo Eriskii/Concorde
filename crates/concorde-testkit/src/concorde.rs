@@ -335,7 +335,8 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
         args.push("--cfg".to_string());
         args.push(r);
     }
-    translate_flags(&case.compile_flags, &mut args, false)?;
+    let flags: Vec<String> = case.compile_flags.iter().map(|f| o.substitute(f)).collect();
+    translate_flags(&flags, &mut args, false)?;
     Ok(args)
 }
 
@@ -414,6 +415,11 @@ pub fn translate_flags(flags: &[String], args: &mut Vec<String>, lib: bool) -> R
             if v != "bin" && !lib {
                 return Err(format!("flag: --crate-type {v}"));
             }
+        } else if let Some(v) = value("--remap-path-prefix") {
+            // What `file!` and panic locations show (compiletest's `{{src-base}}` substituted by `plan`).
+            args.extend(["--remap-path-prefix".to_string(), v]);
+        } else if let Some(v) = value("--remap-path-scope") {
+            args.extend(["--remap-path-scope".to_string(), v]);
         } else if let Some(v) = value("--crate-name") {
             args.extend(["--crate-name".to_string(), v]);
         } else if let Some(v) = value("--extern") {

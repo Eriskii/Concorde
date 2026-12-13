@@ -5,7 +5,8 @@
 //! `--extern`s, search directories, compile-time environment and native libraries. A later `concorde build main.rs`
 //! given `--extern name=PATH` (a manifest, or a `.rs` source taken with the main crate's settings) or `-L DIR` (where
 //! `extern crate name;` finds `libname.rlib`) reads the manifests, follows their own externs, and compiles every crate
-//! from source in its one process, as it compiles the std graph. Nothing compiled is kept between runs.
+//! from source in its one process, as it compiles the std graph. Nothing compiled is kept between runs. A library's
+//! `env!` reads the environment its own build saw (recorded in the manifest), as rustc's does.
 
 use crate::pipeline::Cfg;
 use std::collections::HashMap;
@@ -35,8 +36,9 @@ pub struct Manifest {
     /// `--extern name[=path]` (path absolute) and `-L` directories (absolute), for its own dependencies.
     pub externs: Vec<(String, Option<String>)>,
     pub search: Vec<String>,
-    /// What `env!` reads in this crate before the process environment: `--env-set`, and the `CARGO_*` and `OUT_DIR`
-    /// variables of its build (Cargo sets them per crate).
+    /// What `env!` and `option_env!` read in this crate: the environment of its own build (Cargo sets `CARGO_*` and
+    /// `OUT_DIR` per crate; compiletest's `rustc-env` sets an aux crate's) and its `--env-set`s, not the environment of
+    /// the program's build.
     pub env: Vec<(String, String)>,
     /// `-l` native libraries the program links because of this crate.
     pub link: Vec<String>,
@@ -167,7 +169,7 @@ pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
     let name = crate_name(&root, &src, cfg.crate_name.as_deref());
     let mut env: Vec<(String, String)> = cfg.env_set.clone();
     for (k, v) in std::env::vars() {
-        if (k.starts_with("CARGO_") || k == "OUT_DIR") && !env.iter().any(|e| e.0 == k) {
+        if !env.iter().any(|e| e.0 == k) {
             env.push((k, v));
         }
     }
@@ -177,7 +179,7 @@ pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
         crate_type: ty.to_string(),
         edition: cfg.edition,
         root,
-        given: cfg.file.clone(),
+        given: cfg.shown_path(&cfg.file),
         cfgs: cfg.user_cfgs(),
         overflow_checks: cfg.overflow_checks,
         externs: cfg.externs.iter().map(|(n, p)| (n.clone(), p.as_deref().map(abs))).collect(),
@@ -231,7 +233,8 @@ impl Walk<'_> {
                 overflow_checks: c.overflow_checks,
                 externs: vec![],
                 search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
-                env: c.env_set.clone(),
+                // Compiled with the program, in its environment.
+                env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
                 link: vec![],
             });
         }

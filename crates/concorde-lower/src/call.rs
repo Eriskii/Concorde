@@ -574,8 +574,15 @@ impl Fx<'_, '_, '_> {
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
+        // A `#[rustc_intrinsic]` fn the program or one of its libraries declares (`#![feature(intrinsics)]`) is the
+        // intrinsic of its name.
+        let own_name = (self.cx.in_user_crates(def) && self.cx.has_attr(def, "rustc_intrinsic"))
+            .then(|| path.rsplit("::").next().unwrap_or("").to_string());
         // (Methods of the traits in `core::intrinsics`, `bounds::FloatPrimitive::to_bits`, are not intrinsics.)
-        if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+        if let Some(name) = path
+            .strip_prefix("core::intrinsics::")
+            .or_else(|| path.strip_prefix("alloc::intrinsics::"))
+            .or(own_name.as_deref())
             && !matches!(w.kind(w.parent(def)), dk::TRAIT | dk::IMPL)
         {
             // An intrinsic without bespoke lowering that has a fallback body (`fabs`: `from_bits(to_bits() & !SIGN)`) is

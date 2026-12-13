@@ -174,6 +174,23 @@ pub fn prepare_world_tables<T: Send + Sync>(
     tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), true).0
 }
 
+/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_beside`
+/// runs it: the tables leave the traits of block `use`s to `Tables::add_body_records` all the same, so the caller can
+/// add them beside the body preparation. For a caller whose body records are made (or mostly made) by the time the
+/// tables are built: their wait and their fetch then take none of the tables' time.
+pub fn prepare_world_tables_beside<E, T: Send + Sync>(
+    w: &World,
+    dump: &Dump<'_>,
+    strips: &[String],
+    threads: usize,
+    bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
+    early: &Early<T>,
+    pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
+) -> (Tables, Result<Option<BodyRes>, E>) {
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), true);
+    (p, r.expect("the body records were made"))
+}
+
 /// What `prepare_world_early` returns: `Prepared` without the solver world and the interner.
 pub struct Tables {
     pub facts: Facts,
@@ -194,6 +211,30 @@ impl Tables {
         let globbed: Vec<u32> = uses.globs.iter().map(|g| g.2).collect();
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
+    }
+}
+
+impl Tables {
+    /// `add_body_records` on a thread of its own while this thread runs `f` (the body preparation, which needs neither
+    /// the block traits nor these tables). The thread only reads `dump`'s arrays (`Ro`).
+    pub fn add_body_records_beside<R>(
+        &mut self,
+        dump: &Dump<'_>,
+        sworld: &SWorld,
+        br: &BodyRes,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let (dr, sr, br) = (Ro(dump), Ro(sworld), Ro(br));
+        let me = &mut *self;
+        std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let (dump, sworld, br) = (dr, sr, br);
+                me.add_body_records(dump.0, sworld.0, Some(br.0))
+            });
+            let r = f();
+            h.join().expect("block traits thread");
+            r
+        })
     }
 }
 

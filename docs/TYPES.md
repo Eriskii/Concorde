@@ -1736,6 +1736,11 @@ Further items of check7's (rule numbers 320-339 being used up):
 541. **`PointeeSized` in a trait object is no bound** (`lower_dyn.rs`): rustc removes it before the solver, so `dyn
     PointeeSized + Send` is `dyn Send` (one `TypeId`, tests/ui `dyn-compatibility/pointeesized.rs`). Types in
     signatures (concorde-ty's lowering) keep it.
+542. **A reference coerced to a raw slice pointer waits for its source** (`fire_basic.rs`, `fire_coerce`, reference to
+    raw pointer): as for `*const dyn Tr`, a source pointee still unknown in the first phase (`&*p`, `&arr()`) waits
+    instead of being unified with the target's (`[u8]`); unified, `&*p` of a `*const [u8; 2]` was a `&[u8]` coerced by
+    `MutToConst` alone, and lowering read a length that was never there (a silent miscompile; tests/ui
+    `cast/cast-rfc0401.rs`, m4 `f70`).
 
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,

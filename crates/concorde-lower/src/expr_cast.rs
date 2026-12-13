@@ -506,6 +506,13 @@ impl Fx<'_, '_, '_> {
         if st == tt {
             return Ok(v);
         }
+        // A wide pointer to an integer (no such cast in Rust: a `_` the checker made a slice, `&l as *const _ as
+        // usize`): its address, as the thin pointer rustc infers.
+        if self.cx.is_fat(st) && self.tint(tt).is_some() {
+            let (d, _) = self.ptr_parts(v, st)?;
+            let usize_t = concorde_ty::consts::ty::UINT0 + 5;
+            return self.num_cast(V::Sc(d, TY_PTR), usize_t, tt);
+        }
         let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
         let sint = self.tint(st);
         let tint = self.tint(tt);

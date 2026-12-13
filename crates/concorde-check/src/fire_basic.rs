@@ -448,10 +448,12 @@ impl Chk<'_> {
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
-                // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`: the source decides first (an unsizing, not
-                // a unification).
+                // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`, `&*p` to `*const [T]`: the source decides
+                // first (an unsizing, not a unification: unifying made `&*p` of a `*const [u8; 2]` a `&[u8]`, whose
+                // length the lowering then had no source for).
                 if self.phase == 0
-                    && ((self.kind(sb) == tk::DYN && self.is_unresolved_var(sa)) || self.struct_unsize_waits(sa, sb))
+                    && ((matches!(self.kind(sb), tk::DYN | tk::SLICE) && self.is_unresolved_var(sa))
+                        || self.struct_unsize_waits(sa, sb))
                 {
                     return Fire::Wait;
                 }

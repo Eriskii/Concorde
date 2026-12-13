@@ -1109,7 +1109,7 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
 
 ### The lowering long tail ("lower6", 2026-12-13)
 
-Regression programs `tests/m4/f62`-`f69`, `tests/m6/u17`, `tests/m7/d34`.
+Regression programs `tests/m4/f62`-`f70`, `tests/m6/u17`, `tests/m7/d34`.
 
 - **`Fn*` methods of a closure named as methods or paths** (`zero.call_mut(())`, `f.call((x,))`,
   `FnOnce::call_once(c, args)`): the solver answers with the closure's body, whose stand-in def is past the world's
@@ -1170,6 +1170,10 @@ Regression programs `tests/m4/f62`-`f69`, `tests/m6/u17`, `tests/m7/d34`.
   flat walk has the same rule.
 - **A trait const of type `Self` named without its `Self`** (`Zero::ZERO` as a pattern, `item.rs` `const_inst`) has
   the use's type as `Self` (`consts/const_in_pattern/issue-73431`).
+- **References to raw slice pointers** (`let p: *const [u8] = &*q;`, `&arr()`): the checker's coercion now waits for
+  the source (TYPES.md 542), so the lowering gets `Deref, Borrow, Unsize, MutToConst` and the array's length (it got
+  `MutToConst` of a reference typed `&[u8]` with no length: garbage). A wide pointer cast to an integer (no such cast in
+  Rust; a `_` inferred as a slice) gives its address (`expr_cast.rs`, `num_cast`).
 - **A struct update in a closure that captured the base field by field** (`S { a, ..s }` captures `s.b` in edition
   2021, `aggr.rs`): each field taken is its own capture, moved out of the environment of a `FnOnce` closure (`s` was
   "unbound local", `2229_closure_analysis/run_pass/fru_syntax`).

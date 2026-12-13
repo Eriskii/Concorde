@@ -28,28 +28,14 @@ impl World {
         World::new(stdgraph::std_graph(Some(names)))
     }
 
+    /// The whole std graph.
+    pub fn std_all() -> World {
+        World::new(stdgraph::std_graph(None))
+    }
+
     /// The std graph plus a user crate `user` (2021, std prelude and macro_use of std) with the given root source.
     pub fn std_user(files: &[(&str, &str)]) -> World {
-        let mut specs = stdgraph::std_graph(Some(&[
-            "core",
-            "compiler_builtins",
-            "alloc",
-            "libc",
-            "unwind",
-            "cfg_if",
-            "hashbrown",
-            "std_detect",
-            "rustc_demangle",
-            "adler2",
-            "miniz_oxide",
-            "memchr",
-            "gimli",
-            "object",
-            "addr2line",
-            "panic_abort",
-            "panic_unwind",
-            "std",
-        ]));
+        let mut specs = stdgraph::std_graph(None);
         let dir = tmp_dir("user");
         let idx = |n: &str| specs.iter().position(|c| c.name == n).unwrap();
         let deps = [("core", idx("core")), ("alloc", idx("alloc")), ("std", idx("std"))];

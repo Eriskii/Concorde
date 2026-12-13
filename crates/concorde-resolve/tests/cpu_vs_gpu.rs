@@ -54,26 +54,7 @@ fn compare(w: &World) {
 
 #[test]
 fn std_graph() {
-    compare(&World::std(&[
-        "core",
-        "compiler_builtins",
-        "alloc",
-        "libc",
-        "unwind",
-        "cfg_if",
-        "hashbrown",
-        "std_detect",
-        "rustc_demangle",
-        "adler2",
-        "miniz_oxide",
-        "memchr",
-        "gimli",
-        "object",
-        "addr2line",
-        "panic_abort",
-        "panic_unwind",
-        "std",
-    ]));
+    compare(&World::std_all());
 }
 
 #[test]

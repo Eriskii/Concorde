@@ -1,7 +1,7 @@
-//! Test harness: a stand-in for `concorde-load` that builds a [`ResolveInput`] from crate sources on disk. It
-//! discovers modules with a small cfg evaluator, lexes and parses every file with the GPU stages, marks cfg-dead
-//! nodes, and ignores everything macros would generate. It exists only so the resolver can be tested and
-//! benchmarked before `concorde-load` and `concorde-expand` land; the real crates produce the same inputs.
+//! Test harness: builds a [`ResolveInput`] from crate sources on disk without the front. It discovers modules with a
+//! small cfg evaluator, lexes and parses every file with the GPU stages, marks cfg-dead nodes, and ignores everything
+//! macros would generate. The tests of this crate, of concorde-ty and of a few later stages use it to run the resolver
+//! (and the type stage) on their own; the compiler's inputs come from `concorde-load` and `concorde-front`.
 
 pub mod cfg;
 pub mod discover;

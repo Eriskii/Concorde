@@ -2,6 +2,7 @@
 
 #define TG 256u
 #define NO_REQ 0xFFFFFFFFu
+#define ROW_SLACK 8u  // a W node's row in `lsc` holds (kids + ROW_SLACK) elements, or more for a shorthand path (mirrors `ROW_SLACK` in lib.rs)
 #define LK 32u  // width of a predicate list row; the identity lists' average room (mirrors `LK` in lib.rs)
 #define TOK_IDENT 0u
 #define TOK_LIT_INT 2u

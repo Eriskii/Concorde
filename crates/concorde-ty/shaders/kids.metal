@@ -536,7 +536,7 @@ kernel void ty_kids_count(
     uint4 info = enum_kids(c, w, r.x, r.w, k);
     winfo[w] = info;
     wrec[w].z = k.n;
-    kcount[w] = k.n;
+    kcount[w] = k.n + (r.w == OP_PATH ? shorthand_pad(d0, ginfo, info, k.n) : 0u);
 }
 
 kernel void ty_kids_emit(

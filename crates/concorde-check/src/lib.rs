@@ -13,6 +13,7 @@ pub mod coroutine;
 pub mod cx;
 pub mod dbg;
 pub mod exec;
+pub mod expect;
 pub mod facts;
 pub mod fire;
 pub mod fire_basic;

@@ -26,6 +26,9 @@ impl Chk<'_> {
         let e = self.s.tcx.ent(t);
         if e[0] == tk::ALIAS_OPAQUE && self.w.parent(e[1]) == own {
             let v = self.fresh();
+            if let Some((id, _)) = self.s.tcx.as_infer(v) {
+                self.opaque_vars.push(id);
+            }
             for pr in self.w.preds_of(e[1]).to_vec() {
                 if pr.neg || pr.a == 0 {
                     continue;

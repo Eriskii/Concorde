@@ -57,7 +57,7 @@ pub(super) fn is_def_kind(x: u32) -> bool {
     .any(|&d| kk(d) == x)
 }
 
-/// `owner_of`: the nearest def node above body leaf `b` (`NONE` if there is none or the walk runs out of fuel).
+/// The owner of body leaf `b`: the nearest def node above it (`NONE` if there is none or the walk runs out of fuel).
 pub(super) fn owner_node(a: &Arena<'_>, b: u32, o: &mut u32, m: &mut Meter) -> u32 {
     let mut up = a.parent[b as usize];
     let mut f = 0;

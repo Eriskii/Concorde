@@ -444,8 +444,9 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             }
             // A closure as a fn pointer: rustc's `ClosureOnceShim`, `<{closure} as FnOnce<(A,)>>::call_once`.
             kind::REIFY => self.reify(key),
-            // A `#[track_caller]` fn as a fn pointer or vtable slot: rustc's `ReifyShim`, `f::{shim:reify#0}`.
-            kind::TRACK => {
+            // A `#[track_caller]` fn as a fn pointer or vtable slot, or a `dyn Tr` method as a fn pointer: rustc's
+            // `ReifyShim`, `f::{shim:reify#0}`.
+            kind::TRACK | kind::VIRT => {
                 self.sc.out.push_str("NS");
                 self.path(key.def, &key.args);
                 self.ident(0, "reify");

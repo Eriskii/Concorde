@@ -1188,6 +1188,8 @@ impl Fx<'_, '_, '_> {
             match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
                 Instance::Item { def, args } if self.cx.track_caller(def) => Key { kind: kind::TRACK, def, args },
                 Instance::Item { def, args } => Key::item(def, args),
+                // A method of a `dyn Tr` (`<dyn Tr>::m`, `Tr::m` with `Self = dyn Tr`): a shim that calls the slot.
+                Instance::Virtual { .. } => Key { kind: kind::VIRT, def, args },
                 other => return Err(format!("fn pointer to {other:?}")),
             }
         };

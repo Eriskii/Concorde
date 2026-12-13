@@ -246,6 +246,34 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
+    /// `kind::VIRT`: the trait method `key` of a `dyn Tr` as a fn pointer (rustc's `ReifyShim` of the `Virtual`
+    /// instance): takes the method's parameters (`Self` the object) and makes the virtual call, through the receiver's
+    /// vtable slot.
+    pub fn lower_virtual_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let sig = cx.w.ty_of[key.def as usize];
+        if sig == 0 || cx.tkind(sig) != tk::FN_PTR {
+            return Err("a virtual shim of a method without a signature".into());
+        }
+        let sig = cx.mono(sig, &key.args)?;
+        let l = cx.ent(sig)[1];
+        let l = cx.list(l);
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
+        let ret = l[l.len() - 1];
+        fx.ret_ty = ret;
+        let pts = l[1..l.len() - 1].to_vec();
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let mut vals = vec![];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let v = fx.call_def(key.def, key.args, vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
     /// The byte where the body's item starts after its attributes and doc comments (rustc's `def_span`: the
     /// visibility, qualifiers or `fn`).
     fn def_site_byte(&self) -> u32 {

@@ -60,9 +60,8 @@ time is the command buffer's own (`GPUStartTime` to `GPUEndTime`), so the GPU lo
    receivers, `canonicalize` and `unify_args` (`probe.rs`'s `xform_matches`). The deref answers come from a hash
    map, where today asks the solver (mostly root-cache hits), so this is cheaper than today's probe.
 3. All 33,209 drains of the build take 26 ms of CPU summed; the first drain's share is estimated from its pair
-   count (627k of 1.44M steps). The GPU
-   number is `TYPES.md`'s ("The exact drain round on the GPU", median 0.60 ms for the first drain, 0.25-0.55 ms per
-   later round with the exact redo of mismatching bodies).
+   count (627k of 1.44M steps). The GPU number is `TYPES.md`'s ("The exact drain round on the GPU", median 0.60 ms
+   for the first drain, 0.25-0.55 ms per later round with the exact redo of mismatching bodies).
 
 What the two new kernels show:
 
@@ -91,7 +90,8 @@ What the two new kernels show:
 
   The twin equals today's structures on every call. It leaves 11 to the CPU: receivers whose `dyn` step has an
   auto-trait list unlike an inherent impl's (`dyn Any + Send` against `impl dyn Any`). The twin gives up there
-  instead of comparing the lists as sets, as `run_fuel` does. The GPU equals the twin on every word of every call, step counts included.
+  instead of comparing the lists as sets, as `run_fuel` does. The GPU equals the twin on every word of every call,
+  step counts included.
 
   The answer of the join alone:
 
@@ -286,8 +286,9 @@ The GPU checker is a twin of `exec::run_typed`, body for body:
   kernel runs (as K1 and K2 are here);
 - a verification mode (`CONCORDE_CHECK_GPU2_VERIFY=1`) checks every GPU body on the CPU too and compares the typed
   results field by field (`devaids::results_hash` per body);
-- the gates: the oracle (no worse than 10,724 / 99.46% / semantic 115), M4, the check hashes of `CONCORDE_CHECK_REPEAT`,
-  std hello byte-identical, determinism (ids by rank, never by timing: K1's `atomic_min` representatives).
+- the gates: the oracle (no worse than 10,724 / 99.46% / semantic 115), M4, the check hashes of
+  `CONCORDE_CHECK_REPEAT`, std hello byte-identical, determinism (ids by rank, never by timing: K1's `atomic_min`
+  representatives).
 
 Variable tables may differ from the CPU's (equivalent, not equal), as with `punify`: what must be equal are the typed
 results and the interner they are in.
@@ -316,11 +317,12 @@ load class's 3,850 for coherent lanes.
 - **The target.** The check takes **12-15 ms of wall** with the GPU on about 65% of the nodes (11-16 ms of GPU time)
   and the CPU checking the rest at the same time (35% of 37 ms on 16 cores, 13 ms). Lowering overlaps the GPU's
   share: the CPU lowers the bodies the GPU finished, wave by wave, while the GPU checks the next. Check plus
-  lowering, today 77 ms in a row (37 + 40), becomes about the CPU's lowering plus its check share. That is the
-  "every transistor" payoff: the GPU does the check's bulk while the CPU's cores do something else.
+  lowering, today 77 ms in a row (37 + 40), becomes about 53 ms (the CPU's 40 of lowering plus its 13 of
+  checking), and less as lowering gets faster. That is the "every transistor" payoff: the GPU does the check's bulk
+  while the CPU's cores do something else.
 - **What it rests on**, each a measurement still to make:
-  - (a) item rules at 15-40 steps per decided item: today's CPU rules are 300-1,000 instructions each, the lean
-    kernels must be written that way;
+  - (a) item rules at 15-40 steps per decided item, where today's CPU rules take hundreds of instructions each (340
+    ns per node in all): the lean kernels must be written that way;
   - (b) about 2,700 steps per microsecond on kind-sorted kernels, which K2 reached with thread-local arrays that
     spill; leaner kernels may reach the load class;
   - (c) the goal table's dedup holding for all goals as for the probe's (3x);
@@ -374,7 +376,7 @@ Reuse the rules, replace the loop.
 Proven on real data, equal to today's code:
 
 - the build-wide term stream interns in one GPU pass, with ids identical to today's interner, in 3 ms of GPU time,
-  as fast as 16 workers each with a copy, without the merge;
+  about as fast as 16 workers each with a copy (2.7 ms), without their merge;
 - method probing is a join: 61% of calls are decided by tables alone, the rest become a 3x smaller set of goals, and
   the GPU runs it at 2.6x the CPU twin's 16-thread rate and 3.2x today's structures on 16 threads;
 - unification over every body at once is about 1 ns per pair, exact with the redo of the marked bodies (`punify`).

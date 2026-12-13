@@ -16,6 +16,7 @@ use concorde_resolve::consts::{dk, res};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, err, tk};
 use concorde_ty::dump::Dump;
+use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// `concorde_lower::ceval::CONST_ITEM`: the fourth word of an `UNEVAL` const naming a const item.
@@ -42,6 +43,21 @@ fn has_candidate(tcx: &Tcx, t: u32) -> bool {
     kids.into_iter().any(|c| if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) })
 }
 
+/// `t` with every occurrence of the type `from` replaced by `to`.
+fn replace_ty(tcx: &mut Tcx, t: u32, from: u32, to: u32, depth: u32) -> u32 {
+    if t == from {
+        return to;
+    }
+    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() || depth > 64 {
+        return t;
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    let new: Vec<u32> =
+        kids.iter().map(|&c| if c & CONST_TAG != 0 { c } else { replace_ty(tcx, c, from, to, depth + 1) }).collect();
+    if new == kids { t } else { tcx.rebuild(t, &new) }
+}
+
 struct Rw<'a, 'b> {
     d: &'a Dump<'b>,
     paths: &'a PathRes<'a>,
@@ -56,15 +72,24 @@ struct Rw<'a, 'b> {
     args: u32,
 }
 
-/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
-/// through `array_impl_default!`'s invisible groups, `{ 4 * 3 }`), from its tokens.
+/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
+/// `array_impl_default!`, `{ 4 * 3 }`), from its tokens.
 fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-    if t1 <= t0 || t1 - t0 > 256 {
+    if t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    let mut toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+    // An invisible group (an interpolated `expr` fragment: rand's `impl_fill_arrays!` writes `[T; $n - 1]` with `$n`
+    // one, 32 deep) has no text: it groups as parentheses.
+    let kind = p.lex.kind.as_slice();
+    let mut toks: Vec<String> = (t0..t1)
+        .map(|t| match kind[t] {
+            k if k == concorde_lex::TokenKind::OpenParen as u8 => "(".into(),
+            k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
+            _ => p.tok_text(t),
+        })
+        .collect();
     if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
         toks = toks[1..toks.len() - 1].to_vec();
     }
@@ -214,6 +239,7 @@ pub fn anon_consts(
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
+    let mut impl_selves: Vec<(u32, u32, u32)> = vec![];
     // Type aliases first (an alias naming another one is rewritten in a later round, at most four deep): a field or
     // signature that names one takes its rewritten type (`Rw::walk`).
     let cands: Vec<&concorde_resolve::output::Def> =
@@ -264,6 +290,7 @@ pub fn anon_consts(
             w.ty_of[def.id as usize] = nt;
             // An impl's self type is also its record's, and the first argument of its trait ref.
             if def.kind == dk::IMPL {
+                impl_selves.push((def.id, t, nt));
                 for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
                     if rec.self_ty == t {
                         rec.self_ty = nt;
@@ -280,6 +307,21 @@ pub fn anon_consts(
                         }
                     }
                 }
+            }
+        }
+    }
+    // The items of an impl whose self type changed speak of the old one where they say `Self` (`&mut self`, `-> Self`):
+    // rand's `impl<T> Fill for [T; $n]` with `fn try_fill(&mut self, ..)` read its array length as the error const.
+    if !impl_selves.is_empty() {
+        let changed: FxMap<u32, (u32, u32)> = impl_selves.iter().map(|&(d, t, nt)| (d, (t, nt))).collect();
+        for def in &dump.defs {
+            if !matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) {
+                continue;
+            }
+            let Some(&(t, nt)) = changed.get(&w.parent(def.id)) else { continue };
+            let it = w.ty_of[def.id as usize];
+            if it != 0 {
+                w.ty_of[def.id as usize] = replace_ty(tcx, it, t, nt, 0);
             }
         }
     }

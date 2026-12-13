@@ -21,6 +21,7 @@ mod codegen;
 mod libs;
 mod native;
 mod pipeline;
+mod pm;
 mod rss;
 mod score;
 mod sig;
@@ -350,6 +351,7 @@ fn main() {
             .map(|(k, v)| (k.into(), v.into()))
             .collect(),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
+        pm_host: false,
     };
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
     let mut scratch: Option<std::path::PathBuf> = None;

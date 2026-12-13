@@ -1,0 +1,210 @@
+//! Proc macros (`docs/ARCHITECTURE.md`, "Proc macros"). A program's proc-macro crates are compiled from source into a
+//! *host* executable earlier in the same build; this module is the expander's side of running them:
+//!
+//! * In the program's build each proc-macro crate is a *stub crate* whose root holds one `#[macro_export]
+//!   macro_rules!` per macro, so `extern crate`, `use`, `#[macro_use]` and paths find them as they find other macros;
+//!   a call resolved to a stub crate's macro is sent to the host (`PmHost`) instead of being transcribed.
+//! * Derives (`#[derive(Name)]` naming a stub's derive), attributes (an item's attribute naming a stub's attribute
+//!   macro: the item is replaced by the output) and function-like calls in items and bodies (`invoke.rs`).
+//! * The tokens go to the host as `PmTok`s: rustc's view of them (spacing from the source, a span per token: its
+//!   bytes, syntax context and file); the output comes back the same way and is appended with each token's span's
+//!   context (`output.rs`). What the host asks while a macro runs (lexing text, where a span is) is answered from the
+//!   expander (`services.rs`).
+//! * In the host's own build, each proc-macro crate gets a function listing its macros (`decls.rs`), as rustc's
+//!   proc-macro harness gives it its declarations.
+
+mod decls;
+mod input;
+mod invoke;
+mod output;
+mod services;
+
+use std::collections::HashMap;
+
+pub use input::literal_parts;
+pub use output::lit_text;
+pub use services::span_text;
+
+/// A span as the host sees it: global byte range in the expander's source, syntax context, file (`NO_FILE`: synthesized
+/// text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct PmSpan {
+    pub lo: u32,
+    pub hi: u32,
+    pub ctx: u32,
+    pub file: u32,
+}
+
+pub const NO_FILE: u32 = u32::MAX;
+
+/// Token tags of a `PmTok`.
+pub mod tag {
+    pub const IDENT: u8 = 0;
+    pub const LIFETIME: u8 = 1;
+    pub const LIT: u8 = 2;
+    pub const OP: u8 = 3;
+    pub const OPEN: u8 = 4;
+    pub const CLOSE: u8 = 5;
+    pub const DOC: u8 = 6;
+}
+
+/// Spacing after a token, as rustc's lexer records it.
+pub mod spacing {
+    pub const ALONE: u8 = 0;
+    pub const JOINT: u8 = 1;
+    pub const JOINT_HIDDEN: u8 = 2;
+}
+
+/// Delimiters (the bridge's numbering).
+pub mod delim {
+    pub const PAREN: u8 = 0;
+    pub const BRACE: u8 = 1;
+    pub const BRACKET: u8 = 2;
+    pub const NONE: u8 = 3;
+}
+
+/// One token of a stream sent to or received from the host; groups are an `OPEN` and a `CLOSE` token.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PmTok {
+    pub tag: u8,
+    /// Identifier or lifetime name (no quote), operator (one character to the host, glued from it), a literal's
+    /// symbol (its text without quotes, prefix and suffix), a doc comment's text (without `///` etc.).
+    pub text: String,
+    /// Raw identifier or lifetime; inner doc comment.
+    pub raw: bool,
+    /// Block doc comment.
+    pub block: bool,
+    /// Literal kind (`bridge::LitKind` tag) or delimiter.
+    pub kind: u8,
+    /// `#`s of a raw literal.
+    pub hashes: u8,
+    pub suffix: Option<String>,
+    pub spacing: u8,
+    pub span: PmSpan,
+}
+
+/// A macro of a stub crate: its name, kind (`DERIVE`, `ATTR`, `BANG`), number in the host, helper attributes.
+#[derive(Clone, Debug)]
+pub struct PmDecl {
+    pub name: String,
+    pub kind: u8,
+    pub index: u32,
+    pub attrs: Vec<String>,
+}
+
+pub const DERIVE: u8 = 0;
+pub const ATTR: u8 = 1;
+pub const BANG: u8 = 2;
+
+/// What the host made of one invocation.
+#[derive(Debug)]
+pub struct PmOut {
+    /// The output stream, or the macro's panic (with its message, if it had one).
+    pub tokens: Result<Vec<PmTok>, Option<String>>,
+    /// `(level, message, spans)`: level 0 error, 1 warning, 2 note, 3 help.
+    pub diags: Vec<(u8, String, Vec<PmSpan>)>,
+}
+
+impl Default for PmOut {
+    fn default() -> Self {
+        PmOut { tokens: Ok(vec![]), diags: vec![] }
+    }
+}
+
+/// Where a span is, for `Span::line` and friends.
+#[derive(Clone, Debug, Default)]
+pub struct PmSpanInfo {
+    pub file: String,
+    pub local: Option<String>,
+    pub line: u32,
+    pub col: u32,
+    pub byte_lo: u32,
+    pub byte_hi: u32,
+    pub text: Option<String>,
+}
+
+/// What the host asks of the compiler while a macro runs.
+pub trait PmServices {
+    /// `TokenStream::from_str`: `text` lexed, every token with `span` (the call site).
+    fn lex(&mut self, text: &str, span: PmSpan) -> Result<Vec<PmTok>, String>;
+    /// `Literal::from_str`: `(kind, hashes, symbol, suffix)`.
+    fn literal(&mut self, text: &str) -> Result<(u8, u8, String, Option<String>), String>;
+    fn span_info(&mut self, s: PmSpan) -> PmSpanInfo;
+    /// A non-ASCII identifier, validated (`None`: not an identifier).
+    fn ident(&mut self, text: &str) -> Option<String>;
+}
+
+/// The running host: expands one invocation of its macro `index` (`attr`: an attribute macro's arguments).
+pub trait PmHost: Send {
+    fn expand(
+        &mut self,
+        index: u32,
+        globals: [PmSpan; 3],
+        attr: Option<&[PmTok]>,
+        input: &[PmTok],
+        cx: &mut dyn PmServices,
+    ) -> Result<PmOut, String>;
+}
+
+/// The program build's proc macros: the host, and the macros of each stub crate (by its index among the libraries).
+#[derive(Clone)]
+pub struct PmSetup {
+    pub host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
+    pub crates: Vec<(usize, Vec<PmDecl>)>,
+}
+
+impl std::fmt::Debug for PmSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PmSetup({} crates)", self.crates.len())
+    }
+}
+
+/// The expander's proc-macro state.
+pub struct ProcMacros {
+    pub host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
+    /// Expander crate id of a stub crate -> its macros.
+    pub crates: HashMap<u16, Vec<PmDecl>>,
+    /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
+    pub attr_names: std::collections::HashSet<u32>,
+    pub derive_names: std::collections::HashSet<u32>,
+    /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
+    pub(crate) attr_pending: Vec<u32>,
+    /// Invocations sent to the host.
+    pub invocations: usize,
+}
+
+impl crate::driver::Expander {
+    /// Turns on proc macros: `crates` are the stub crates (expander crate id) and their macros. Before `start`.
+    pub fn pm_setup(
+        &mut self,
+        host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
+        crates: HashMap<u16, Vec<PmDecl>>,
+    ) {
+        let mut attr_names = std::collections::HashSet::new();
+        let mut derive_names = std::collections::HashSet::new();
+        for d in crates.values().flatten() {
+            let s = self.syms.intern(&mut self.src, d.name.as_bytes());
+            match d.kind {
+                ATTR => attr_names.insert(s),
+                DERIVE => derive_names.insert(s),
+                _ => true,
+            };
+        }
+        self.pm =
+            Some(Box::new(ProcMacros { host, crates, attr_names, derive_names, attr_pending: vec![], invocations: 0 }));
+    }
+
+    /// The effective attributes of the attribute node `attr` (a `cfg_attr` gives what it holds when its predicate
+    /// holds), as token ranges of their contents.
+    pub(crate) fn attr_effective(&self, attr: usize) -> Vec<(usize, usize)> {
+        let (lo, hi) = self.attr_content(attr);
+        let cr = self.crate_of(attr as u32) as usize;
+        let cx = crate::cfg::CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+        let mut out = vec![];
+        self.push_attr(&cx, cr, lo, hi, &mut out);
+        out
+    }
+}
+
+/// Hygiene contexts a proc-macro expansion takes (its mixed-site and def-site marks): the body rounds predict them.
+pub const CTXS: u32 = 2;

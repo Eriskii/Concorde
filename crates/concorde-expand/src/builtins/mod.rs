@@ -15,6 +15,7 @@ pub mod format;
 mod items;
 mod lit;
 mod panics;
+mod quote;
 pub mod types;
 pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
 pub use format::FormatArgs;
@@ -43,7 +44,7 @@ builtins! {
     BI_CORE_PANIC = 25 => "core_panic", BI_STD_PANIC = 26 => "std_panic", BI_ASSERT = 27 => "assert",
     BI_PATTERN_TYPE = 28 => "pattern_type", BI_ITER = 29 => "iter", BI_VIEW_TYPE = 30 => "view_type",
     BI_CFG_ACCESSIBLE = 31 => "cfg_accessible", BI_CFG_EVAL = 32 => "cfg_eval", BI_DEFINE_OPAQUE = 33 => "define_opaque",
-    BI_MATCHES = 34 => "matches",
+    BI_MATCHES = 34 => "matches", BI_QUOTE = 35 => "quote",
     // Attribute-like.
     BI_DERIVE = 50 => "derive", BI_DERIVE_CONST = 51 => "derive_const", BI_TEST = 52 => "test", BI_BENCH = 53 => "bench",
     BI_TEST_CASE = 54 => "test_case", BI_GLOBAL_ALLOCATOR = 55 => "global_allocator",
@@ -94,6 +95,7 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
         BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, p, m, id, call),
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
         BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
+        BI_QUOTE => quote::expand(ex, p, m, call),
         _ => Err(format!("builtin macro `{}` is not implemented yet", builtin_name(id))),
     }
 }

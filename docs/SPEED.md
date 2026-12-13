@@ -13,7 +13,8 @@ git: `git show 26211dcc:docs/SPEED.md`.
 
 ## Current numbers
 
-Std hello (`examples/hello_m3.rs`, `--timings`), medians of 7 fresh builds, load average 9, no GPU-lock wait:
+Std hello (`examples/hello_m3.rs`, `--timings`), medians of 7 fresh builds of main at `26211dcc`, load average 9, no
+GPU-lock wait:
 
 | stage | ms | what bounds it |
 | --- | ---: | --- |
@@ -26,10 +27,10 @@ Std hello (`examples/hello_m3.rs`, `--timings`), medians of 7 fresh builds, load
 | total (main .. end of the stages) | 204.3 | |
 | external wall (process start .. exit) | 217.8 | `exec .. main` about 4 ms, the printing, the release of the allocator's memory and the kernel's teardown |
 
-Inside the front (`--timings`' `front:` note): the load about 24 ms (12 loader threads: read, lex, header parse,
-modules, cfg), item expansion about 25, the bodies (parse and expand every body: an early GPU batch during item
-expansion, the late pieces split between the GPU and the CPU twin) about 30, the splice about 8, resolve, header paths
-and collect as one chain of command buffers with every body's paths queued behind collect. The profile-guided build
+Inside the front (`--timings`' `front:` note, one run at load 13): the load 22.5 ms (12 loader threads: read, lex,
+header parse, modules, cfg), adapt 3.0, item expansion 26.4, the bodies 31.2 (parse and expand every body: an early GPU
+batch during item expansion, the late pieces split between the GPU and the CPU twin), the splice 7.1, then resolve 9.8,
+header paths 7.2 and collect 6.6 as one chain of command buffers, with every body's paths queued behind collect. The profile-guided build
 (`tools/pgo.sh`) takes about 5% off the total, mostly from the check, lowering and the tables.
 
 Per run the build does about 2.2 s of user CPU and 1-1.5 s of system time; peak footprint about 2.2 GB.

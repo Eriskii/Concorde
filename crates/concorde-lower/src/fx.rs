@@ -128,6 +128,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub reg_temp_flag: Slot,
     /// Per or-pattern node, the slot `test_pat` puts the index of the matching alternative in (`bind_pat` reads it).
     pub or_sel: FxMap<u32, Slot>,
+    /// Per or-pattern node of a guarded arm being retried (`match_expr`): the slot holding the one alternative
+    /// `test_pat` tests.
+    pub or_force: FxMap<u32, Slot>,
     /// A match guard is being bound (`match_expr`): by-value bindings name the matched place (`guard_ptrs`, by binding
     /// root), listed in `guard_aliased` until the arm binds them for real.
     pub guard_bind: bool,
@@ -251,6 +254,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             ext_at: None,
             reg_temp_flag: 0,
             or_sel: FxMap::default(),
+            or_force: FxMap::default(),
             guard_bind: false,
             guard_ptrs: FxMap::default(),
             guard_aliased: vec![],

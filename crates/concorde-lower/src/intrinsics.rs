@@ -56,7 +56,59 @@ impl Fx<'_, '_, '_> {
         Ok(Some(self.load_v(out, &rtl)))
     }
 
+    /// The intrinsics that mean something else in const evaluation (`ceval.rs`, lowering into a scratch module):
+    /// `const_eval_select` calls its const arm; `const_allocate` allocates on the interpreter's const heap (its
+    /// fallback body, null, is what a call at run time returns), `const_deallocate` does nothing (the allocation is
+    /// transient or global already), `const_make_global` keeps the pointer; `ptr_guaranteed_cmp` answers as rustc's
+    /// const evaluator (2 when the answer is only known at run time, `Interp::guaranteed_cmp`).
+    fn ceval_intrinsic(&mut self, name: &str, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let sc = |s: &mut Self, i: usize, ty: u8| s.sc(vals[i].0, ty);
+        Ok(Some(match name {
+            "const_eval_select" => return self.const_eval_select(vals, 1, ret).map(Some),
+            "const_allocate" => {
+                let (n, a) = (sc(self, 0, TY_I64)?, sc(self, 1, TY_I64)?);
+                let imp = self.b.m.import("#const_allocate");
+                V::Sc(self.b.call_ext(imp, &[(TY_I64, n), (TY_I64, a)], Some(TY_PTR)).unwrap(), TY_PTR)
+            }
+            "const_deallocate" => V::Zst,
+            "const_make_global" => V::Sc(sc(self, 0, TY_PTR)?, TY_PTR),
+            "ptr_guaranteed_cmp" => {
+                let (a, b) = (sc(self, 0, TY_PTR)?, sc(self, 1, TY_PTR)?);
+                let imp = self.b.m.import("#guaranteed_cmp");
+                V::Sc(self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b)], Some(TY_I8)).unwrap(), TY_I8)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// `const_eval_select(args, const_fn, rt_fn)`: a call of arm `arm` (1 the const one, 2 the runtime one, a fn item)
+    /// with the elements of the argument tuple.
+    fn const_eval_select(&mut self, vals: &[(V, u32)], arm: usize, ret: u32) -> R<V> {
+        let (tv, tt) = vals[0];
+        let fnt = vals[arm].1;
+        if self.cx.tkind(fnt) != tk::FN_DEF {
+            return Err("const_eval_select with a non-fn-item arm".into());
+        }
+        let e = self.cx.ent(fnt);
+        let fargs = self.cx.list(e[2]);
+        let tys = self.field_tys(tt, 0).unwrap_or_default();
+        let tl = self.tl(tt)?;
+        let tp = self.v_place(tv, &tl);
+        let mut cv = vec![];
+        for (i, &ft) in tys.iter().enumerate() {
+            let fp = self.field_pl(tp, tt, 0, i)?;
+            let ftl = self.tl(ft)?;
+            cv.push((self.load_v(fp, &ftl), ft));
+        }
+        self.call_def(e[1], fargs, cv, ret)
+    }
+
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        if self.cx.ceval.mode
+            && let Some(v) = self.ceval_intrinsic(name, &vals, ret)?
+        {
+            return Ok(v);
+        }
         if let Some(v) = self.sve_intrinsic(name, targs, &vals, ret)? {
             return Ok(v);
         }
@@ -471,26 +523,8 @@ impl Fx<'_, '_, '_> {
                 Ok(self.fat_v(p, n))
             }
             "is_val_statically_known" => Ok(V::Sc(self.konst(TY_I8, 0), TY_I8)),
-            "const_eval_select" => {
-                // The runtime arm: call the third argument (a fn item) with the elements of the argument tuple.
-                let (tv, tt) = vals[0];
-                let fnt = vals[2].1;
-                if self.cx.tkind(fnt) != tk::FN_DEF {
-                    return Err("const_eval_select with a non-fn-item arm".into());
-                }
-                let e = self.cx.ent(fnt);
-                let fargs = self.cx.list(e[2]);
-                let tys = self.field_tys(tt, 0).unwrap_or_default();
-                let tl = self.tl(tt)?;
-                let tp = self.v_place(tv, &tl);
-                let mut cv = vec![];
-                for (i, &ft) in tys.iter().enumerate() {
-                    let fp = self.field_pl(tp, tt, 0, i)?;
-                    let ftl = self.tl(ft)?;
-                    cv.push((self.load_v(fp, &ftl), ft));
-                }
-                self.call_def(e[1], fargs, cv, ret)
-            }
+            // The runtime arm (the const one in const evaluation: `ceval_intrinsic`).
+            "const_eval_select" => self.const_eval_select(&vals, 2, ret),
             "select_unpredictable" => {
                 let c = sc(self, 0)?;
                 let res = self.obj(rtl.size.max(1), rtl.align);

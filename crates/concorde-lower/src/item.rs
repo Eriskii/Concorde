@@ -63,14 +63,19 @@ impl Cx<'_> {
             };
             let (t, tl) = tl;
             let init = match self.eval_key(Key::item(d, vec![]), t) {
-                Ok(b) => Some(b),
+                // A thread-local's template has no relocations.
+                Ok(v) if !v.ptrs.is_empty() => {
+                    failed.push((d, "its initial value holds a pointer".into()));
+                    None
+                }
+                Ok(v) => Some(v),
                 Err(e) => {
                     failed.push((d, e));
                     None
                 }
             };
-            let init = init.filter(|b| b.iter().any(|&x| x != 0));
-            let i = m.add_tlv(init.as_ref().map(|b| &b[..]), tl.size, tl.align.min(16));
+            let init = init.filter(|v| v.bytes.iter().any(|&x| x != 0));
+            let i = m.add_tlv(init.as_ref().map(|v| &v.bytes[..]), tl.size, tl.align.min(16));
             self.statics.insert(d, TLV | i);
         }
         failed
@@ -318,8 +323,46 @@ impl Fx<'_, '_, '_> {
                 return Err(format!("const {} <{}> resolves to {other:?}", self.cx.path(def), a.join(", ")));
             }
         };
-        let f = self.cx.func_id(self.b.m, Key::item(d, a));
+        let key = Key::item(d, a);
+        if let Some(v) = self.const_evaluated(key.clone(), t)? {
+            return Ok(v);
+        }
+        let f = self.cx.func_id(self.b.m, key);
         self.emit_call(crate::call::Target::Direct(f), &[], t)
+    }
+
+    /// The value of const instance `key` of type `t` as rustc has it: evaluated at compile time (`ceval.rs`), a
+    /// constant or a copy of the data the value is placed in. `None` when the evaluation fails (the const is then
+    /// computed where it is used, by a call of its initializer).
+    pub fn const_evaluated(&mut self, key: Key, t: u32) -> R<Option<V>> {
+        let Ok(cv) = self.cx.eval_key(key, t) else { return Ok(None) };
+        let tl = self.tl(t)?;
+        if tl.size == 0 {
+            return Ok(Some(V::Zst));
+        }
+        if cv.bytes.len() != tl.size as usize {
+            return Ok(None);
+        }
+        if let Some(ty) = tl.sc
+            && cv.ptrs.is_empty()
+        {
+            let mut b = [0u8; 16];
+            b[..cv.bytes.len().min(16)].copy_from_slice(&cv.bytes[..cv.bytes.len().min(16)]);
+            let x = u128::from_le_bytes(b);
+            let s = if ty == TY_I128 { self.konst128(x) } else { self.konst(ty, x as u64) };
+            return Ok(Some(V::Sc(s, ty)));
+        }
+        let off = self.cx.install(self.b.m, &cv)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        let src = Pl { b: Base::Ptr(p), off: 0, meta: None };
+        if let Some(ty) = tl.sc {
+            return Ok(Some(V::Sc(self.ld(src, ty), ty)));
+        }
+        // A copy: the use may write to it (the data is shared by every use of the value).
+        let dst = self.obj(tl.size, tl.align);
+        self.copy(dst, src, tl.size);
+        Ok(Some(V::Mem(dst)))
     }
 
     pub fn special_item(&mut self, _def: u32, _args: &[u32], _vals: &[(V, u32)], _ret: u32) -> R<Option<V>> {

@@ -46,6 +46,13 @@ pub struct Scratch {
     stacks: Vec<Vec<u8>>,
     /// Whether the anonymous const `(owner, node)` uses its owner's generic arguments (`anon_is_generic`).
     generic: FxMap<(u32, u32), bool>,
+    /// Lowering for const evaluation (a scratch module): `Fx::ceval_intrinsic` lowers the intrinsics whose meaning
+    /// differs at compile time (`const_eval_select`'s const arm, the const heap, `ptr_guaranteed_cmp`).
+    pub mode: bool,
+    /// Consts whose evaluation failed (with why): they are not tried again.
+    failed: HashMap<(u32, u32, Vec<u32>), String>,
+    /// Values placed in the current module (`install`), by the address of their `Rc`: their data offsets.
+    installed: FxMap<usize, (Rc<CVal>, u32)>,
 }
 
 impl Scratch {
@@ -53,6 +60,38 @@ impl Scratch {
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty() && self.stacks.is_empty()
     }
+
+    /// The scratch modules and stacks, for another context (the rest names the interner and module of this one).
+    pub fn reuse(&mut self) -> Scratch {
+        Scratch {
+            modules: std::mem::take(&mut self.modules),
+            stacks: std::mem::take(&mut self.stacks),
+            generic: std::mem::take(&mut self.generic),
+            ..Default::default()
+        }
+    }
+}
+
+/// A value computed at compile time, as data: its bytes and the pointers in them (rustc's interned allocation with its
+/// provenance). A use of a const places it in the module (`Cx::install`).
+#[derive(Debug)]
+pub struct CVal {
+    pub bytes: Vec<u8>,
+    pub align: u32,
+    /// `(offset, target, offset in the target)` of each pointer in `bytes` (8 bytes at a multiple of 8).
+    pub ptrs: Vec<(u32, CTarget, u32)>,
+}
+
+/// What a pointer in a `CVal` points at.
+#[derive(Debug)]
+pub enum CTarget {
+    Func(Key),
+    /// A byte string in rodata.
+    Ro(Rc<Vec<u8>>),
+    /// A static's room (its def).
+    Static(u32),
+    /// Memory of its own: a promoted constant, a const heap allocation, a vtable or `Location`.
+    Mem(Rc<CVal>),
 }
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
@@ -82,10 +121,12 @@ struct ModState {
     locs: HashMap<(String, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
+    installed: FxMap<usize, (Rc<CVal>, u32)>,
 }
 
 impl Cx<'_> {
     fn swap_state(&mut self, st: &mut ModState) {
+        std::mem::swap(&mut self.ceval.installed, &mut st.installed);
         std::mem::swap(&mut self.fids, &mut st.fids);
         std::mem::swap(&mut self.queue, &mut st.queue);
         std::mem::swap(&mut self.strs, &mut st.strs);
@@ -98,7 +139,7 @@ impl Cx<'_> {
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
-    pub fn eval_const(&mut self, def: u32, args: &[u32]) -> R<Rc<Vec<u8>>> {
+    pub fn eval_const(&mut self, def: u32, args: &[u32]) -> R<Rc<CVal>> {
         let (d, a) = match self.lc.tcx.solver.resolve_instance(def, args, 0) {
             Instance::Item { def, args } => (def, args),
             other => return Err(format!("const {} resolves to {other:?}", self.path(def))),
@@ -110,11 +151,11 @@ impl Cx<'_> {
 
     /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args` (dropped
     /// when the const does not use them, so that every instance of the owner shares one evaluation).
-    pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<Vec<u8>>> {
+    pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
         if node & SIG_BIT == 0
             && let Some(n) = self.inferred_len(owner, node, args)?
         {
-            return Ok(Rc::new(n.to_le_bytes().to_vec()));
+            return Ok(Rc::new(CVal { bytes: n.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }));
         }
         let mut a = vec![node];
         if !args.is_empty() {
@@ -246,10 +287,13 @@ impl Cx<'_> {
         r.unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
 
-    pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
+    pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {
             return Ok(v.clone());
+        }
+        if let Some(e) = self.ceval.failed.get(&ckey) {
+            return Err(e.clone());
         }
         let def = key.def;
         if self.const_active.contains(&ckey) || self.const_active.len() > 32 {
@@ -267,22 +311,43 @@ impl Cx<'_> {
         let owners = self.owners.take();
         let refs = self.refs.take();
         self.const_active.push(ckey.clone());
+        let mode = std::mem::replace(&mut self.ceval.mode, true);
+        // (What the scratch module addresses is not what the function being lowered addresses.)
+        let static_refs = self.static_refs.len();
         // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key, &tl)));
+        self.ceval.mode = mode;
+        self.static_refs.truncate(static_refs);
         self.const_active.pop();
         self.owners = owners;
         self.refs = refs;
         self.swap_state(&mut st);
         self.ceval.modules.push(recycle(m));
         let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
-        let v = Rc::new(r.map_err(|e| format!("evaluating a const of {}: {e}", self.path(def)))?);
+        let v = match r {
+            Ok(v) => Rc::new(v),
+            Err(e) => {
+                let e = format!("evaluating a const of {}: {e}", self.path(def));
+                if std::env::var_os("CONCORDE_CEVAL_LOG").is_some() {
+                    eprintln!("[ceval] {e}");
+                }
+                // (A cycle depends on what is being evaluated around it.)
+                if !e.contains("const evaluation cycle") {
+                    self.ceval.failed.insert(ckey, e.clone());
+                }
+                return Err(e);
+            }
+        };
+        if std::env::var_os("CONCORDE_CEVAL_LOG").is_some_and(|x| x == "2") {
+            eprintln!("[ceval] {} = {:?}", self.path(def), v);
+        }
         self.const_vals.insert(ckey, v.clone());
         Ok(v)
     }
 
     /// Runs `key` in the scratch module `m`, lowering each function only when the run first calls it (lowering
     /// everything reachable would also lower panic paths whose types need the const being evaluated).
-    fn eval_in(&mut self, m: &mut ModuleBuf, key: Key, tl: &crate::ty::TL) -> R<Vec<u8>> {
+    fn eval_in(&mut self, m: &mut ModuleBuf, key: Key, tl: &crate::ty::TL) -> R<CVal> {
         let f = self.func_id(m, key);
         let n = tl.size as usize;
         let abi = Abi::of(tl);
@@ -299,16 +364,26 @@ impl Cx<'_> {
         } else {
             None
         };
-        let r = self.run(m, &mut st, abi, ret, n);
+        let r = self.run(m, &mut st, abi, ret, n, tl.align);
         self.ceval.stacks.push(st.take_stack());
         r
     }
 
     /// Runs the evaluation in `st` to its end, lowering what it calls; `ret` is the result's place when it returns by
-    /// pointer, `n` its size.
-    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, n: usize) -> R<Vec<u8>> {
+    /// pointer, `n` its size and `align` its alignment.
+    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, n: usize, align: u32) -> R<CVal> {
         let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut statics = 0;
         loop {
+            // The statics the lowered code addresses hold their values (a const may read an immutable static).
+            while statics < self.static_list.len() {
+                let (def, off, t) = self.static_list[statics];
+                statics += 1;
+                let v = self.eval_key(Key::item(def, vec![]), t).map_err(|e| format!("reads a static: {e}"))?;
+                self.install_at(m, off, &v)?;
+            }
+            st.statics =
+                self.items.iter().filter(|it| it.kind == crate::merge::ik::STATIC).map(|it| (it.off, it.len)).collect();
             let ready = |g: u32| lowered.contains(&g);
             let out = Interp::new(m, st, &ready).run()?;
             match out {
@@ -316,28 +391,72 @@ impl Cx<'_> {
                     // Functions of the scratch module are declared in worklist order.
                     let k = self.queue.get(g as usize).cloned().ok_or("const eval: call of an undeclared function")?;
                     Fx::lower_key(self, m, k, concorde_codegen::ir::FuncId(g))?;
-                    if !self.static_list.is_empty() {
-                        return Err("reads a static".into());
-                    }
                     lowered.insert(g);
                 }
                 Outcome::Done(x0, x1) => {
-                    return Ok(match (abi, ret) {
+                    let ready = |g: u32| lowered.contains(&g);
+                    let mut it = Interp::new(m, st, &ready);
+                    let bytes = match (abi, ret) {
                         (Abi::Zst, _) => vec![],
-                        (_, Some(p)) => {
-                            let ready = |g: u32| lowered.contains(&g);
-                            Interp::new(m, st, &ready).bytes(p, n)?
-                        }
+                        (_, Some(p)) => it.bytes(p, n)?,
                         _ => {
                             let mut b = x0.to_le_bytes().to_vec();
                             b.extend_from_slice(&x1.to_le_bytes());
                             b.truncate(n);
                             b
                         }
-                    });
+                    };
+                    let mut ex = Extract { items: &self.items, queue: &self.queue, memo: FxMap::default() };
+                    return ex.value(&mut it, bytes, align);
                 }
             }
         }
+    }
+
+    /// Places `v` in module `m` as an immutable data item (once per value and module); returns its data offset.
+    pub fn install(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>) -> R<u32> {
+        let id = Rc::as_ptr(v) as usize;
+        if let Some(&(_, o)) = self.ceval.installed.get(&id) {
+            return Ok(o);
+        }
+        let align = v.align.max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
+        // (Every item has a place of its own: a zero-sized one takes a byte.)
+        let bytes: &[u8] = if v.bytes.is_empty() { &[0] } else { &v.bytes };
+        let off = m.add_data(bytes, align);
+        self.log_item(off, bytes.len(), align, crate::merge::ik::CONTENT, 0);
+        self.ceval.installed.insert(id, (v.clone(), off));
+        self.relocate(m, off, v)?;
+        Ok(off)
+    }
+
+    /// Writes `v` over the room at data offset `off` of `m` (a static of a scratch module), with its pointers.
+    fn install_at(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
+        let o = off as usize;
+        let room = m.data.get_mut(o..o + v.bytes.len()).ok_or("a static's value does not fit its room")?;
+        room.copy_from_slice(&v.bytes);
+        self.relocate(m, off, v)
+    }
+
+    /// The relocations of `v`'s pointers, `v` being at data offset `off` of `m`.
+    fn relocate(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
+        use concorde_codegen::ir::RelocTarget;
+        for (at, t, add) in &v.ptrs {
+            let target = match t {
+                CTarget::Func(k) => RelocTarget::Func(self.func_id(m, k.clone())),
+                CTarget::Ro(b) => RelocTarget::Rodata(self.rodata(m, b)),
+                CTarget::Static(d) => {
+                    let t = self.static_ty(*d)?;
+                    let o = self.static_data(m, *d, t)?;
+                    if o & crate::item::TLV != 0 {
+                        return Err("a const points at a thread-local static".into());
+                    }
+                    RelocTarget::Data(o)
+                }
+                CTarget::Mem(c) => RelocTarget::Data(self.install(m, c)?),
+            };
+            m.add_reloc(off + at, target, *add);
+        }
+        Ok(())
     }
 
     /// `t` with every const that names a const item or is an anonymous const replaced by its value (array lengths);
@@ -363,6 +482,7 @@ impl Cx<'_> {
                 None
             };
             if let Some(v) = value {
+                let v = &v.bytes;
                 let mut b = [0u8; 8];
                 let k = v.len().min(8);
                 b[..k].copy_from_slice(&v[..k]);
@@ -478,6 +598,7 @@ impl Cx<'_> {
                 continue;
             }
             let v = self.eval_anon(fd, SIG_BIT | len, args, ty::UINT0 + 5)?;
+            let v = &v.bytes;
             let mut b = [0u8; 8];
             b[..v.len().min(8)].copy_from_slice(&v[..v.len().min(8)]);
             let n = u64::from_le_bytes(b);
@@ -559,4 +680,78 @@ fn replace_arrays(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, map: &[(u32, u3
     }
     let new: Vec<u32> = kids.iter().map(|&c| replace_arrays(tcx, c, map, next)).collect();
     if new == kids { t } else { tcx.rebuild(t, &new) }
+}
+
+/// Reads an evaluated value out of the interpreter: its bytes, and what each pointer-sized word that holds a fake
+/// address points at (`interp::Word`).
+struct Extract<'a> {
+    items: &'a [crate::merge::Item],
+    queue: &'a [Key],
+    /// The memory read so far, by base address (`None` while being read: a cycle).
+    memo: FxMap<u64, Option<Rc<CVal>>>,
+}
+
+impl Extract<'_> {
+    fn value(&mut self, it: &mut Interp, mut bytes: Vec<u8>, align: u32) -> R<CVal> {
+        use crate::interp::Word;
+        let mut ptrs = vec![];
+        for at in (0..bytes.len() / 8).map(|i| i * 8) {
+            let w = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let (t, add) = match Word::of(w) {
+                Word::Int(_) => continue,
+                Word::Zst(a) => {
+                    bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
+                    continue;
+                }
+                Word::Stack => return Err("the value points into the evaluation's stack".into()),
+                Word::Func(f, o) => {
+                    let k = self.queue.get(f as usize).ok_or("the value points at an undeclared function")?;
+                    (CTarget::Func(k.clone()), o)
+                }
+                Word::Ro(o) => {
+                    let i = self.item(o, true).ok_or("the value points into rodata outside every string")?;
+                    let b = it.bytes(crate::interp::ro_addr(i.off), i.len as usize)?;
+                    (CTarget::Ro(Rc::new(b)), o - i.off)
+                }
+                Word::Data(o) => {
+                    let i = self.item(o, false).ok_or("the value points into data outside every item")?;
+                    if i.kind == crate::merge::ik::STATIC {
+                        (CTarget::Static(i.who), o - i.off)
+                    } else {
+                        let base = crate::interp::data_addr(i.off);
+                        (CTarget::Mem(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
+                    }
+                }
+                Word::Heap(h, o) => {
+                    let (n, a) = it.heap_info(h).ok_or("the value points at a freed or unknown allocation")?;
+                    (CTarget::Mem(self.mem(it, crate::interp::heap_addr(h), n, a)?), o)
+                }
+            };
+            ptrs.push((at as u32, t, add));
+        }
+        Ok(CVal { bytes, align, ptrs })
+    }
+
+    /// The item of rodata (`ro`) or data that holds offset `o` (or ends there: a pointer one past the end).
+    fn item(&self, o: u32, ro: bool) -> Option<crate::merge::Item> {
+        let mine = |i: &&crate::merge::Item| (i.kind == crate::merge::ik::RO) == ro;
+        let items = || self.items.iter().filter(mine);
+        items()
+            .find(|i| o >= i.off && o - i.off < i.len)
+            .or_else(|| items().find(|i| o >= i.off && o - i.off == i.len))
+            .copied()
+    }
+
+    fn mem(&mut self, it: &mut Interp, base: u64, n: usize, align: u32) -> R<Rc<CVal>> {
+        match self.memo.get(&base) {
+            Some(Some(v)) => return Ok(v.clone()),
+            Some(None) => return Err("the value's memory points at itself".into()),
+            None => {}
+        }
+        self.memo.insert(base, None);
+        let bytes = it.bytes(base, n)?;
+        let v = Rc::new(self.value(it, bytes, align)?);
+        self.memo.insert(base, Some(v.clone()));
+        Ok(v)
+    }
 }

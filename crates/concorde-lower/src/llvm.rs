@@ -167,7 +167,8 @@ impl Fx<'_, '_, '_> {
     /// The value of the immediate argument `node` (a const generic, a const item, a literal or an expression of them),
     /// evaluated as an anonymous const of this body.
     fn arch_imm(&mut self, node: u32, t: u32) -> R<i64> {
-        let bytes = self.cx.eval_anon(self.tb.def, node, &self.args.clone(), t)?;
+        let v = self.cx.eval_anon(self.tb.def, node, &self.args.clone(), t)?;
+        let bytes = &v.bytes;
         // A constant splat vector: its first lane.
         let lane = match self.cx.kind_of(t) {
             Kind::Adt(a) if a.repr.simd => {

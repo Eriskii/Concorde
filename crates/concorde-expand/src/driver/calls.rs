@@ -56,7 +56,7 @@ fn builtin_ctxs(id: u32) -> u32 {
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR | BI_FORMAT_ARGS
         | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS | BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT
-        | BI_CONCAT_BYTES | BI_TRACE_MACROS | BI_LOG_SYNTAX => 1,
+        | BI_CONCAT_BYTES | BI_TRACE_MACROS | BI_LOG_SYNTAX | BI_ITER | BI_QUOTE => 1,
         _ => 0,
     }
 }
@@ -170,7 +170,14 @@ impl Expander {
                 let start = end;
                 self.last_format = None;
                 let mut replan = false;
-                let r = if self.macros[c.m as usize].builtin != 0 {
+                let r = if self.pm_is(c.m) {
+                    // A proc macro: in place, after the outputs placed before it are written.
+                    replan = self.hyg.ctx.len() as u32 != bases[i];
+                    self.flush(&mut placed, end);
+                    let r = self.pm_bang(c.node, c.m, &c.call).map(|_| 0);
+                    end = self.toks.len();
+                    r
+                } else if self.macros[c.m as usize].builtin != 0 {
                     match plans[i].take() {
                         Some(CallPlan::Builtin(mut p, r))
                             if (p.begin.is_none() || p.base == self.hyg.ctx.len() as u32) && !eager(&r) =>
@@ -276,6 +283,9 @@ impl Expander {
             if self.expansions[first_exp + j].root == NONE {
                 self.expansions[first_exp + j].root = i as u32;
             }
+            if self.macros[jobs[j].1 as usize].builtin == builtins::BI_ITER {
+                self.mark_gen_closure(i);
+            }
             if let Some(f) = jobs[j].3 {
                 // The array of arguments becomes the `format_args` node.
                 if let Some(arr) =
@@ -291,6 +301,21 @@ impl Expander {
         Ok(())
     }
 
+    /// Flags the closure an `iter!` expanded to (output root `root`, the closure itself or, in statement position,
+    /// its statement) as a `gen` coroutine-closure (`builtins/iter.rs`).
+    fn mark_gen_closure(&mut self, root: usize) {
+        let mut n = root;
+        if matches!(self.arena.kind(n), k::STMT_EXPR | k::STMT_SEMI) {
+            match self.arena.children(n).find(|&c| self.arena.kind(c) != k::ATTR) {
+                Some(c) => n = c,
+                None => return,
+            }
+        }
+        if self.arena.kind(n) == k::E_CLOSURE {
+            self.arena.head[n] |= crate::arena::F_GEN << 16;
+        }
+    }
+
     /// The plans of `calls` (`None` for the item-position builtins), made on the pool with the context base each is
     /// predicted to get (see the module comment), and those bases.
     fn plan_calls(&self, calls: &[BodyCall]) -> (Vec<Option<CallPlan>>, Vec<u32>) {
@@ -302,6 +327,11 @@ impl Expander {
         for (i, c) in calls.iter().enumerate() {
             bases.push(next);
             let info = &self.macros[c.m as usize];
+            // A proc macro is expanded in place, after its `CTXS` contexts (`crate::procmacro`).
+            if self.pm_is(c.m) {
+                next += crate::procmacro::CTXS;
+                continue;
+            }
             if info.builtin != 0 {
                 if !builtins::is_item(info.builtin) {
                     built.push(i);

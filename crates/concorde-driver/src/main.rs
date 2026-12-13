@@ -12,21 +12,43 @@
 //! build writes a manifest naming its sources and settings (`libs.rs`), and every program that links it compiles it
 //! from source with the rest (`--extern name=manifest`, `--extern name=lib.rs`, or `-L dir` for `extern crate name;`).
 //!
+//! `concorde rustc ARGS`, or `concorde ARGS` whenever the first argument is not a command: rustc's command line, which is
+//! what Cargo runs as `$RUSTC` (`rustc.rs`).
+//!
 //! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
 //! top failure reasons and what was emitted.
 
 mod bodies;
+mod cfgtext;
 mod codegen;
 mod libs;
+mod modwalk;
 mod native;
 mod pipeline;
+mod pm;
 mod repeat;
 mod rss;
+mod rustc;
 mod score;
 mod sig;
 
-concorde_gpu::boot_at_start!(boot_specs);
+concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
+
+/// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
+/// prints and libraries (whose builds write a manifest and compile nothing) do not.
+fn wants_gpu() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if rustc::wanted(&args) {
+        // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
+        // wait for another process's GPU lock is not worth a line there.
+        concorde_gpu::quiet_lock_wait();
+        return rustc::builds_program(&rustc::args_of(&args));
+    }
+    let library = args.get(1).is_some_and(|a| a == "build")
+        && long_values(&args, "--crate-type").last().is_some_and(|t| t != "bin" && !args.iter().any(|a| a == "--test"));
+    !library
+}
 
 /// The system allocator, counted when `CONCORDE_MEM=1` (with `CONCORDE_TRACE`; docs/SPEED.md, "Memory").
 #[global_allocator]
@@ -170,6 +192,69 @@ impl CodegenOpts {
     }
 }
 
+/// The build settings of a command line (`concorde build`'s or rustc's), with `edition` when it names none: the user
+/// crate's edition and extra `--cfg`s (`name` or `name="value"`), its codegen options, libraries and names.
+fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
+    let edition = match long_values(args, "--edition").last() {
+        Some(e) => e.parse().unwrap_or_else(|_| usage()),
+        None => edition,
+    };
+    let cfgs: Vec<String> = long_values(args, "--cfg")
+        .iter()
+        .map(|c| match c.split_once('=') {
+            Some((k, v)) => format!("{}={}", k.trim(), v.trim().trim_matches('"')),
+            None => c.trim().to_string(),
+        })
+        .collect();
+    let cg = codegen_opts(args);
+    // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
+    let z = flag_values(args, "-Z");
+    let ub_checks = z
+        .iter()
+        .rev()
+        .find_map(|z| {
+            let (k, v) = z.split_once('=').unwrap_or((z.as_str(), "yes"));
+            (k.replace('_', "-") == "ub-checks").then_some(!matches!(v, "n" | "no" | "off" | "false"))
+        })
+        .unwrap_or_else(|| cg.debug_assertions());
+    pipeline::Cfg {
+        file: String::new(),
+        out: String::new(),
+        timings: args.iter().any(|a| a == "--timings"),
+        dump_ir: args.iter().any(|a| a == "--dump-ir"),
+        // rustc's `-C panic=abort` (`-Cpanic=abort`).
+        panic_abort: cg.iter().any(|(k, v)| k == "panic" && v.as_deref() == Some("abort")),
+        debug_assertions: cg.debug_assertions(),
+        ub_checks,
+        overflow_checks: cg.overflow_checks(),
+        keep_going: false,
+        edition,
+        cfgs,
+        // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
+        test: args.iter().any(|a| a == "--test").then(|| z.iter().any(|v| v.replace('_', "-") == "panic-abort-tests")),
+        lib_dirs: flag_values(args, "-L"),
+        libs: flag_values(args, "-l"),
+        externs: long_values(args, "--extern").iter().map(|e| extern_arg(e)).collect(),
+        crate_name: long_values(args, "--crate-name").pop(),
+        crate_type: long_values(args, "--crate-type").pop(),
+        out_dir: long_values(args, "--out-dir").pop(),
+        remap: long_values(args, "--remap-path-prefix")
+            .iter()
+            .filter_map(|e| e.rsplit_once('='))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        remap_scope: long_values(args, "--remap-path-scope").pop(),
+        env_set: long_values(args, "--env-set")
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
+        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
+        pm_host: false,
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [--test] [-O] [-C OPT[=VALUE]]... \
@@ -291,73 +376,34 @@ fn main() {
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();
     let args: Vec<String> = std::env::args().collect();
+    // rustc's command line (`RUSTC=concorde cargo build`): versions, prints and libraries end here; a program's build
+    // runs below, then writes the outputs rustc would (`rustc.rs`).
+    if rustc::wanted(&args) {
+        match rustc::job(&rustc::args_of(&args)) {
+            Ok(rustc::Job::Exit(code)) => {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(rustc::Job::Build(cfg, out)) => return run(*cfg, None, Some(out), t0, main_ns),
+            Err((report, e)) => {
+                report.error(&e);
+                std::process::exit(1);
+            }
+        }
+    }
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
     let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
-    // The user crate's edition (rustc's `--edition`, default 2021 here) and extra `--cfg`s (`name` or `name="value"`).
-    let edition = match long_values(&args, "--edition").last() {
-        Some(e) => e.parse().unwrap_or_else(|_| usage()),
-        None => 2021,
-    };
-    let cfgs: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--cfg")
-        .map(|w| match w[1].split_once('=') {
-            Some((k, v)) => format!("{k}={}", v.trim_matches('"')),
-            None => w[1].clone(),
-        })
-        .collect();
-    let cg = codegen_opts(&args);
-    // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
-    let z = flag_values(&args, "-Z");
-    let ub_checks = z
-        .iter()
-        .rev()
-        .find_map(|z| {
-            let (k, v) = z.split_once('=').unwrap_or((z.as_str(), "yes"));
-            (k.replace('_', "-") == "ub-checks").then(|| !matches!(v, "n" | "no" | "off" | "false"))
-        })
-        .unwrap_or_else(|| cg.debug_assertions());
-    let mut cfg = pipeline::Cfg {
-        file: String::new(),
-        out: String::new(),
-        timings: args.iter().any(|a| a == "--timings"),
-        dump_ir: args.iter().any(|a| a == "--dump-ir"),
-        // rustc's `-C panic=abort` (`-Cpanic=abort`).
-        panic_abort: cg.iter().any(|(k, v)| k == "panic" && v.as_deref() == Some("abort")),
-        debug_assertions: cg.debug_assertions(),
-        ub_checks,
-        overflow_checks: cg.overflow_checks(),
-        keep_going: false,
-        edition,
-        cfgs,
-        // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
-        test: args.iter().any(|a| a == "--test").then(|| z.iter().any(|v| v.replace('_', "-") == "panic-abort-tests")),
-        lib_dirs: flag_values(&args, "-L"),
-        libs: flag_values(&args, "-l"),
-        externs: long_values(&args, "--extern").iter().map(|e| extern_arg(e)).collect(),
-        crate_name: long_values(&args, "--crate-name").pop(),
-        crate_type: long_values(&args, "--crate-type").pop(),
-        out_dir: long_values(&args, "--out-dir").pop(),
-        remap: long_values(&args, "--remap-path-prefix")
-            .iter()
-            .filter_map(|e| e.rsplit_once('='))
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect(),
-        remap_scope: long_values(&args, "--remap-path-scope").pop(),
-        env_set: long_values(&args, "--env-set")
-            .iter()
-            .filter_map(|e| e.split_once('='))
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect(),
-        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
-    };
+    // The user crate's edition: `--edition`, default 2021 here.
+    let mut cfg = cfg_of(&args, 2021);
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
     let mut scratch: Option<std::path::PathBuf> = None;
     match mode {
         "build" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
-            // A library: its manifest, nothing compiled (`libs.rs`); no GPU work, so `CONCORDE_BOOT=0` spares the boot.
+            // A library: its manifest, nothing compiled (`libs.rs`); no GPU work (with `--crate-type`, `wants_gpu` spared
+            // the boot; `CONCORDE_BOOT=0` does it for `#![crate_type]`).
             let src = std::fs::read_to_string(&cfg.file).unwrap_or_default();
             let ty = libs::crate_type(&src, cfg.crate_type.as_deref());
             if ty != "bin" {
@@ -391,6 +437,18 @@ fn main() {
         }
         _ => usage(),
     }
+    run(cfg, scratch, None, t0, main_ns)
+}
+
+/// The build of `cfg` on a big stack, then the exit: `scratch` is removed, `outputs` (rustc's command line) are written
+/// after a success, and an error is reported as rustc would (`--error-format=json`) or as concorde's.
+fn run(
+    cfg: pipeline::Cfg,
+    scratch: Option<std::path::PathBuf>,
+    outputs: Option<rustc::Outputs>,
+    t0: std::time::Instant,
+    main_ns: u64,
+) {
     // Lowering and checking catch panics per function / chunk and count them; keep their messages off stderr
     // (`CONCORDE_PANICS=1` prints them). A panic that escapes is reported below from its payload.
     std::panic::set_hook(Box::new(|info| {
@@ -410,8 +468,18 @@ fn main() {
     }
     concorde_cpu::trace::mark("exit");
     concorde_cpu::trace::finish();
+    let error = |e: &str| match &outputs {
+        Some(o) => o.report.error(e),
+        None => eprintln!("concorde: error: {e}"),
+    };
     match r {
-        Ok(Ok(())) => {
+        Ok(Ok(files)) => {
+            if let Some(o) = &outputs
+                && let Err(e) = o.finish(&files)
+            {
+                error(&e);
+                std::process::exit(1);
+            }
             exit_probe(main_ns);
             stamp(main_ns);
             // The executable is written and closed, the scoreboard printed: a launcher waiting for this process
@@ -426,14 +494,14 @@ fn main() {
             }
         }
         Ok(Err(e)) => {
-            eprintln!("concorde: error: {e}");
+            error(&e);
             stamp(main_ns);
             concorde_cpu::exit::report(1);
             std::process::exit(1);
         }
         Err(p) => {
             let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-            eprintln!("concorde: internal error: {}", msg.unwrap_or_default());
+            error(&format!("internal error: {}", msg.unwrap_or_default()));
             concorde_cpu::exit::report(101);
             std::process::exit(101);
         }

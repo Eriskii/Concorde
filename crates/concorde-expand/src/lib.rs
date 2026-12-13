@@ -15,7 +15,9 @@ pub mod isa;
 pub mod matcher;
 pub mod parse;
 pub mod plan;
+mod pp;
 pub mod print;
+pub mod procmacro;
 pub mod program;
 #[cfg(feature = "syntax")]
 pub mod syntax_glue;

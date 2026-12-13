@@ -1,0 +1,11 @@
+[package]
+name = "c17_indexmap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+indexmap = "=2.14.2"
+
+# Not a member of the Concorde workspace.
+[workspace]

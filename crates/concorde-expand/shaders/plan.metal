@@ -36,15 +36,20 @@ inline bool e_push(thread Emit& e, uint w0, uint a, uint b, uint c, uint ctx, ui
     return true;
 }
 
-inline bool e_copy(thread Emit& e, uint opc, uint lo, uint len, uint ctx) {
+// `last`: `PF_ALONE` or 0, on the op that ends the run (`P::copy_with`).
+inline bool e_copy_with(thread Emit& e, uint opc, uint lo, uint len, uint ctx, uint last) {
     while (len > 0) {
         uint n = min(len, PLAN_CH);
-        uint cont = n < len ? PF_CONT : 0u;
+        uint cont = n < len ? PF_CONT : last;
         if (!e_push(e, opc | cont, lo, n, 0u, ctx, n)) return false;
         lo += n;
         len -= n;
     }
     return true;
+}
+
+inline bool e_copy(thread Emit& e, uint opc, uint lo, uint len, uint ctx) {
+    return e_copy_with(e, opc, lo, len, ctx, 0u);
 }
 
 inline bool e_emit(thread Emit& e, uint k, uint fl, uint lo, uint hi, uint aux, uint ctx) {
@@ -180,7 +185,8 @@ inline uint plan_run(thread PCx& c, thread Emit& e, device const uchar* kind, de
             } else if (w == 2u) {
                 if (!e_emit(e, K_PUNCT, F_INVIS, lo[at], lo[at], '<', 0u)) return PS_OVER_OPS;
             }
-            if (!e_copy(e, P_COPY_ARG, r.x, r.y - r.x, 0u)) return PS_OVER_OPS;
+            uint alone = (fk != FK_TT && w != 1u) ? PF_ALONE : 0u;
+            if (!e_copy_with(e, P_COPY_ARG, r.x, r.y - r.x, 0u, alone)) return PS_OVER_OPS;
             if (w == 1u) {
                 if (!e_emit(e, K_CLOSE_PAREN, F_INVIS, lo[at], lo[at], ')', 0u)) return PS_OVER_OPS;
             } else if (w == 2u) {

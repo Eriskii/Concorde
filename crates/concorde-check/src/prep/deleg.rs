@@ -395,6 +395,7 @@ pub fn synth_deleg(
         ctx_crate: &[],
         ctx_site: &[],
         ctx_strip: &[],
+        ctx_def: &[],
     };
     let this = f.syms.len() as u32;
     f.syms.push("This".to_string());

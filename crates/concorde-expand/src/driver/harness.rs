@@ -130,7 +130,7 @@ impl Expander {
 
     /// A context whose `$crate` is crate `c`: an expansion of a marker macro of that crate (no definition, never
     /// called), as derives use core's `Clone` for theirs.
-    fn crate_ctx(&mut self, c: u16, call_node: u32) -> u32 {
+    pub(crate) fn crate_ctx(&mut self, c: u16, call_node: u32) -> u32 {
         let id = self.macros.len() as u32;
         let mut p = crate::program::Program::default();
         p.meta.push(0);
@@ -187,10 +187,12 @@ impl Expander {
                 continue;
             };
             let Some(mods) = self.module_of(item) else { continue };
-            let mut segs: Vec<String> = mods.iter().map(|&m| self.ident_text(m, krate)).collect();
-            segs.push(self.ident_text(a.payload[item as usize], krate));
-            let name = segs.join("::");
-            cases.push(Case { item, kind, path: format!("crate::{name}"), name });
+            let ed = self.crates[krate as usize].edition;
+            let names = mods.iter().copied().chain([a.payload[item as usize]]);
+            let name = names.clone().map(|m| self.ident_text(m, ed)).collect::<Vec<_>>().join("::");
+            // The harness text is lexed as the latest edition: a 2015 `fn try` is `r#try` there.
+            let path = names.map(|m| self.ident_text(m, 2024)).collect::<Vec<_>>().join("::");
+            cases.push(Case { item, kind, path: format!("crate::{path}"), name });
         }
         cases
     }
@@ -198,7 +200,7 @@ impl Expander {
     /// The outer attributes of `item` as `(name, first token, end token)` (from the name to before the `]`), with
     /// `cfg_attr` applied (`effective_attrs`): rustc expands it before the `test` attribute runs; the splice applies it
     /// later for everything else.
-    fn item_attrs(&self, item: usize) -> Vec<(u32, usize, usize)> {
+    pub(crate) fn item_attrs(&self, item: usize) -> Vec<(u32, usize, usize)> {
         let t = &self.toks;
         let named = |&(lo, hi): &(usize, usize)| (lo < hi && t.kind[lo] == kind::IDENT).then(|| (t.aux[lo], lo, hi));
         self.effective_attrs(item).iter().filter_map(named).collect()
@@ -206,7 +208,7 @@ impl Expander {
 
     /// The module names from the crate root to `item`'s module, if `item` is an item of a module (not of a body, an
     /// impl, a trait or an extern block) and nothing on the way is configured out.
-    fn module_of(&self, item: u32) -> Option<Vec<u32>> {
+    pub(crate) fn module_of(&self, item: u32) -> Option<Vec<u32>> {
         let a = &self.arena;
         let mut mods = vec![];
         let mut n = a.parent[item as usize];
@@ -229,11 +231,10 @@ impl Expander {
         None
     }
 
-    /// A name as a path segment of crate `krate`: raw (`r#match`) when it is a keyword of the crate's edition, as
-    /// rustc prints it (`Ident`'s `is_raw_guess`).
-    fn ident_text(&self, s: u32, krate: u16) -> String {
+    /// A name as a path segment in edition `ed`: raw (`r#match`) when it is a keyword there, as rustc prints it
+    /// (`Ident`'s `is_raw_guess`).
+    pub(crate) fn ident_text(&self, s: u32, ed: u16) -> String {
         let t = self.sym_text(s);
-        let ed = self.crates[krate as usize].edition;
         let kw = matches!(
             t.as_str(),
             "as" | "break"

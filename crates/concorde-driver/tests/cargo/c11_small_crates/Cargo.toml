@@ -1,0 +1,13 @@
+[package]
+name = "c11_small_crates"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cfg-if = "=1.0.5"
+scopeguard = "=1.2.0"
+static_assertions = "=1.1.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

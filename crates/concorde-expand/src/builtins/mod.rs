@@ -13,8 +13,10 @@ use crate::tok::*;
 mod emit;
 pub mod format;
 mod items;
+mod iter;
 mod lit;
 mod panics;
+mod quote;
 pub mod types;
 pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
 pub use format::FormatArgs;
@@ -43,7 +45,7 @@ builtins! {
     BI_CORE_PANIC = 25 => "core_panic", BI_STD_PANIC = 26 => "std_panic", BI_ASSERT = 27 => "assert",
     BI_PATTERN_TYPE = 28 => "pattern_type", BI_ITER = 29 => "iter", BI_VIEW_TYPE = 30 => "view_type",
     BI_CFG_ACCESSIBLE = 31 => "cfg_accessible", BI_CFG_EVAL = 32 => "cfg_eval", BI_DEFINE_OPAQUE = 33 => "define_opaque",
-    BI_MATCHES = 34 => "matches", BI_CONCAT_BYTES = 35 => "concat_bytes",
+    BI_MATCHES = 34 => "matches", BI_CONCAT_BYTES = 35 => "concat_bytes", BI_QUOTE = 36 => "quote",
     // Attribute-like.
     BI_DERIVE = 50 => "derive", BI_DERIVE_CONST = 51 => "derive_const", BI_TEST = 52 => "test", BI_BENCH = 53 => "bench",
     BI_TEST_CASE = 54 => "test_case", BI_GLOBAL_ALLOCATOR = 55 => "global_allocator",
@@ -135,6 +137,10 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
 /// The call `path ! (..)` that tokens `lo..hi` are (through invisible groups), when its macro is not a builtin: the
 /// macro and the call.
 fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(u32, Call)> {
+    // A call outside an arena (the unit tests) has no scope to resolve a macro in.
+    if node == crate::arena::NONE {
+        return None;
+    }
     let t = &ex.toks;
     while hi > lo + 1 && t.flags[lo] & F_INVIS != 0 && t.flags[hi - 1] & F_INVIS != 0 {
         lo += 1;
@@ -182,6 +188,8 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
         BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, p, m, id, call),
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
         BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
+        BI_VIEW_TYPE => types::view(ex, p, call),
+        BI_ITER => iter::expand(ex, p, m, call),
         // `trace_macros!(..)` and `log_syntax!(..)` print nothing here (rustc prints to its own output while
         // compiling); they expand to nothing as an item and to `()` elsewhere (rustc's `DummyResult::any_valid`).
         BI_TRACE_MACROS | BI_LOG_SYNTAX => {
@@ -194,6 +202,7 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
             }
             Ok(())
         }
+        BI_QUOTE => quote::expand(ex, p, m, call),
         _ => Err(format!("builtin macro `{}` is not implemented yet", builtin_name(id))),
     }
 }

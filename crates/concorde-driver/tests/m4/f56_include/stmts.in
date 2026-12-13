@@ -1,0 +1,5 @@
+{
+    println!("included statement");
+    let included_local = 5;
+    println!("{}", included_local);
+}

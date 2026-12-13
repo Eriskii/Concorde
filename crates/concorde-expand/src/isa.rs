@@ -212,6 +212,8 @@ pub fn msl_defs() -> String {
         ("F_INVIS", crate::tok::F_INVIS as u32),
         ("F_JOINT", crate::tok::F_JOINT as u32),
         ("F_RAW", crate::tok::F_RAW as u32),
+        ("F_ALONE", crate::tok::F_ALONE as u32),
+        ("PF_ALONE", crate::plan::PF_ALONE),
         ("EXT_BASE", crate::tok::EXT_BASE),
         ("NUM_TEXTS", crate::tok::NUM_TEXTS),
         ("K_IDENT", 0),

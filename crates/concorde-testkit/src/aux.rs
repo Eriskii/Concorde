@@ -5,7 +5,8 @@
 //! `--env-set`) and the case's revision cfg. That writes the manifest `lib<crate>.rlib` (`concorde-driver`'s
 //! `libs.rs`); nothing is compiled until the test's own build, which gets `-L <out>/aux` (where `extern crate name;`
 //! finds an `aux-build` crate) and `--extern name=<out>/aux/lib<crate>.rlib` per `aux-crate`, and compiles every crate
-//! from source. Aux crates that need a proc macro, and aux binaries, are not attempted.
+//! from source. A `proc-macro` aux crate is "built" the same way with `--crate-type proc-macro` (its manifest; the
+//! test's build compiles it into its macro host) and named by `--extern`. Aux binaries are not attempted.
 
 use crate::directives;
 use crate::options::{AuxKind, Options, aux_deps_of};
@@ -57,13 +58,16 @@ pub fn plan(o: &Options, aux_dir: &Path, helpers: Option<&Path>) -> Result<Plan,
     let mut done: Vec<PathBuf> = vec![];
     for a in &o.aux {
         match a.kind {
-            AuxKind::ProcMacro => return Err("proc macro".into()),
+            AuxKind::ProcMacro => step(o, &a.source, aux_dir, helpers, &mut done, &mut p.steps, 0, true)?,
             AuxKind::Bin => return Err("aux-bin".into()),
-            AuxKind::Lib => step(o, &a.source, aux_dir, helpers, &mut done, &mut p.steps, 0)?,
+            AuxKind::Lib => step(o, &a.source, aux_dir, helpers, &mut done, &mut p.steps, 0, false)?,
         }
     }
     p.main_args.extend(["-L".to_string(), aux_dir.to_string_lossy().into_owned()]);
-    for a in o.aux.iter().filter(|a| a.kind == AuxKind::Lib) {
+    for a in &o.aux {
+        if a.kind == AuxKind::Bin {
+            continue;
+        }
         if let Some(name) = &a.extern_name {
             let src = std::fs::read_to_string(&a.source).unwrap_or_default();
             let lib = aux_dir.join(format!("lib{}.rlib", crate_name(&a.source, &src)));
@@ -75,6 +79,7 @@ pub fn plan(o: &Options, aux_dir: &Path, helpers: Option<&Path>) -> Result<Plan,
 
 /// The step of the aux file `path` after those of its own `aux-build`s, in the order compiletest builds them (a later
 /// library of one crate name replaces an earlier one in the aux directory, as rustc's output does).
+#[allow(clippy::too_many_arguments)]
 fn step(
     o: &Options,
     path: &Path,
@@ -83,6 +88,7 @@ fn step(
     done: &mut Vec<PathBuf>,
     steps: &mut Vec<Step>,
     depth: u32,
+    proc_macro: bool,
 ) -> Result<(), String> {
     if done.iter().any(|d| d == path) {
         return Ok(());
@@ -94,12 +100,19 @@ fn step(
     let rev = o.revision.as_deref();
     let src = std::fs::read_to_string(path).map_err(|e| format!("aux crate {}: {e}", path.display()))?;
     let (builds, procs, _) = aux_deps_of(&src, rev);
-    if !procs.is_empty() {
-        return Err("proc macro (of an aux crate)".into());
-    }
     let dir = path.parent().unwrap_or(Path::new("."));
     for b in &builds {
-        step(o, &dir.join(b), aux_dir, helpers, done, steps, depth + 1)?;
+        step(o, &dir.join(b), aux_dir, helpers, done, steps, depth + 1, false)?;
+    }
+    // The proc-macro crates it uses, by `--extern` (as compiletest passes them).
+    let mut pm_args = vec![];
+    for pm in &procs {
+        let f = dir.join(pm);
+        step(o, &f, aux_dir, helpers, done, steps, depth + 1, true)?;
+        let stem = Path::new(pm).file_stem().map(|s| s.to_string_lossy().replace('-', "_")).unwrap_or_default();
+        let fsrc = std::fs::read_to_string(&f).unwrap_or_default();
+        let lib = aux_dir.join(format!("lib{}.rlib", crate_name(&f, &fsrc)));
+        pm_args.extend(["--extern".to_string(), format!("{stem}={}", lib.display())]);
     }
     // The aux file's own header, as the oracle reads it (`rustc::build_aux_crate`): edition (default 2015),
     // compile-flags, rustc-env.
@@ -120,7 +133,9 @@ fn step(
         args.extend(["--cfg".to_string(), r]);
     }
     crate::concorde::translate_flags(&flags, &mut args, true).map_err(|e| format!("aux crate {e}"))?;
-    args.extend(["--crate-type".to_string(), "lib".to_string()]);
+    let ty = if proc_macro { "proc-macro" } else { "lib" };
+    args.extend(["--crate-type".to_string(), ty.to_string()]);
+    args.extend(pm_args);
     args.extend(["--out-dir".to_string(), aux_dir.to_string_lossy().into_owned()]);
     args.extend(["-L".to_string(), aux_dir.to_string_lossy().into_owned()]);
     if let Some(h) = helpers {

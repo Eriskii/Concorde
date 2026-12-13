@@ -1,0 +1,317 @@
+//! Invocations of proc macros: function-like calls (in item rounds and in bodies), attributes on items (the item is
+//! replaced by the output: its expansion has the stub's macro id, and the splice emits the output in its place), and
+//! derives (each derive's output follows the builtin derives' output of the item, one expansion per item).
+
+use super::services::Services;
+use super::*;
+use crate::arena::{NONE as NO_NODE, k};
+use crate::builtins::{Call, split_commas};
+use crate::driver::{Diag, Expander, Out, RoundStats, SyntaxError};
+use crate::hygiene::{TRANSP_OPAQUE, TRANSP_SEMI};
+use crate::tok::*;
+
+/// Node kinds an attribute macro may stand on (items of modules, blocks, impls, traits and extern blocks).
+fn is_item_kind(kd: u16) -> bool {
+    (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE
+}
+
+impl Expander {
+    /// The proc macro behind the stub macro `m`, if it is one.
+    pub(crate) fn pm_decl(&self, m: u32) -> Option<PmDecl> {
+        let pm = self.pm.as_ref()?;
+        let info = self.macros.get(m as usize)?;
+        let decls = pm.crates.get(&info.crate_id)?;
+        let name = self.sym_text(info.name);
+        decls.iter().find(|d| d.name == name).cloned()
+    }
+
+    pub(crate) fn pm_is(&self, m: u32) -> bool {
+        self.pm.is_some() && self.pm_decl(m).is_some()
+    }
+
+    /// The hygiene contexts of one expansion of `m` called at token `call_tok` (`CTXS` of them: mixed site, def
+    /// site) and the expansion's def-site, call-site and mixed-site spans.
+    /// The call site's span runs from `call_tok` to `end_tok` (a call's closing delimiter), as rustc's covers the
+    /// whole invocation.
+    fn pm_begin(&mut self, m: u32, call_tok: u32, end_tok: u32) -> [PmSpan; 3] {
+        let call_ctx = self.toks.ctx[call_tok as usize];
+        let (_, mixed) = self.hyg.begin(m, TRANSP_SEMI, &[call_ctx], call_tok, call_ctx);
+        let (_, def) = self.hyg.begin(m, TRANSP_OPAQUE, &[0], call_tok, call_ctx);
+        let mut s = self.pm_span(call_tok as usize);
+        let e = self.pm_span(end_tok as usize);
+        if e.file == s.file && e.hi > s.hi {
+            s.hi = e.hi;
+        }
+        [PmSpan { ctx: def, ..s }, PmSpan { ctx: call_ctx, ..s }, PmSpan { ctx: mixed, ..s }]
+    }
+
+    /// Runs macro `d` on the host. Its warnings go to stderr; an error (a panic, an error diagnostic) fails the build
+    /// (`syntax_errors`, which the front stops at) and the expansion.
+    fn pm_run(
+        &mut self,
+        node: u32,
+        d: &PmDecl,
+        g: [PmSpan; 3],
+        attr: Option<Vec<PmTok>>,
+        input: Vec<PmTok>,
+    ) -> Result<Vec<PmTok>, String> {
+        let host = self.pm.as_ref().ok_or("no proc-macro host")?.host.clone();
+        self.pm.as_mut().unwrap().invocations += 1;
+        let out = {
+            let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = Services { ex: self };
+            h.expand(d.index, g, attr.as_deref(), &input, &mut cx)
+        };
+        let fail = |ex: &mut Expander, msg: String| {
+            let token = ex.arena.tok_lo.get(node as usize).copied().unwrap_or(0);
+            // `error: `: the front reports it as it is, not as a parse error.
+            ex.syntax_errors.push(SyntaxError { token, call: NO_NODE, message: format!("error: {msg}") });
+            msg
+        };
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => return Err(fail(self, e)),
+        };
+        let mut err = None;
+        for (level, msg, spans) in &out.diags {
+            let at = spans.first().map_or(String::new(), |s| self.pm_where(*s));
+            match level {
+                0 => err = err.or(Some(format!("{msg}{at}"))),
+                1 => eprintln!("warning: {msg}{at}"),
+                2 => eprintln!("note: {msg}{at}"),
+                _ => eprintln!("help: {msg}{at}"),
+            }
+        }
+        match out.tokens {
+            Ok(_) if err.is_some() => Err(fail(self, err.unwrap())),
+            Ok(t) => Ok(t),
+            Err(p) => {
+                let what = if d.kind == DERIVE { "proc-macro derive" } else { "custom attribute" };
+                let what = if d.kind == BANG { "proc macro" } else { what };
+                let msg = match p {
+                    Some(m) => format!("{what} panicked\n  = help: message: {m}"),
+                    None => format!("{what} panicked"),
+                };
+                Err(fail(self, msg))
+            }
+        }
+    }
+
+    /// ` (file:line:col)` of a span, for messages.
+    fn pm_where(&mut self, s: PmSpan) -> String {
+        if s.file == NO_FILE {
+            return String::new();
+        }
+        let i = Services { ex: self }.span_info(s);
+        format!(" (at {}:{}:{})", i.file, i.line, i.col)
+    }
+
+    /// A function-like call of `m` at `node` (`call` its arguments): the output appended at the end of the token
+    /// buffer, its range returned.
+    pub(crate) fn pm_bang(&mut self, node: u32, m: u32, call: &Call) -> Result<(usize, usize), String> {
+        let d = self.pm_decl(m).ok_or("not a proc macro")?;
+        let g = self.pm_begin(m, call.path_tok, call.args.1 as u32);
+        if d.kind != BANG {
+            return Err(format!("`{}` is not a function-like proc macro", d.name));
+        }
+        let input = self.pm_tokens(&[super::input::Piece::Run(call.args.0, call.args.1)]);
+        let out = self.pm_run(node, &d, g, None, input)?;
+        self.pm_append(&out, self.crate_of(node))
+    }
+
+    /// The function-like proc-macro calls of an item round, in node order.
+    pub(crate) fn pm_calls(&mut self, calls: &[(u32, u32, Call)], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        for &(node, m, ref call) in calls {
+            match self.pm_bang(node, m, call) {
+                Ok((lo, hi)) => {
+                    let args = (call.args.0 as u32, call.args.1 as u32);
+                    outs.push(Out::new(lo as u32, hi as u32, node, m, 0, 0, args));
+                    st.invocations += 1;
+                }
+                Err(msg) => {
+                    self.diags.push(Diag { node, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+    }
+
+    /// The path of an attribute's content `lo..hi` (`a::b` before its arguments): `(segments, global, end)`.
+    fn pm_attr_path(&self, lo: usize, hi: usize) -> (Vec<(u32, u32)>, bool, usize) {
+        let t = &self.toks;
+        let mut segs = vec![];
+        let mut i = lo;
+        let global = i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32;
+        if global {
+            i += 2;
+        }
+        while i < hi && t.kind[i] == kind::IDENT {
+            segs.push((t.aux[i], i as u32));
+            i += 1;
+            if i + 2 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.kind[i + 1] == kind::PUNCT {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        (segs, global, i)
+    }
+
+    /// The first attribute of item `n` naming an attribute macro: `(attribute node, macro, its content's range)`.
+    fn pm_attr_of(&self, n: usize) -> Option<(u32, u32, (usize, usize))> {
+        let pm = self.pm.as_ref()?;
+        let a = &self.arena;
+        for c in a.children(n) {
+            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            for (lo, hi) in self.attr_effective(c) {
+                let (segs, global, _) = self.pm_attr_path(lo, hi);
+                let Some(&(last, _)) = segs.last() else { continue };
+                if !pm.attr_names.contains(&last) {
+                    continue;
+                }
+                if let Some(m) = self.resolve_path(n as u32, &segs, global)
+                    && self.pm_decl(m).is_some_and(|d| d.kind == ATTR)
+                {
+                    return Some((c as u32, m, (lo, hi)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Queues the items among the node ranges just scanned that carry an attribute macro (`kill_scan`).
+    pub(crate) fn pm_scan(&mut self, ranges: &[(usize, usize)]) {
+        if self.pm.as_ref().is_none_or(|p| p.attr_names.is_empty()) {
+            return;
+        }
+        let mut found = vec![];
+        for &(lo, hi) in ranges {
+            for n in lo..hi.min(self.arena.len()) {
+                if self.dead[n] != 0 || !is_item_kind(self.arena.kind(n)) {
+                    continue;
+                }
+                if self.pm_attr_of(n).is_some() {
+                    found.push(n as u32);
+                }
+            }
+        }
+        self.pm.as_mut().unwrap().attr_pending.extend(found);
+    }
+
+    /// The attribute macros queued by the scan: each item's output replaces it (`Out` with the stub's macro id).
+    pub(crate) fn pm_attrs(&mut self, outs: &mut Vec<Out>, st: &mut RoundStats) {
+        let Some(pm) = self.pm.as_mut() else { return };
+        let mut items = std::mem::take(&mut pm.attr_pending);
+        items.sort_unstable();
+        items.dedup();
+        for item in items {
+            let n = item as usize;
+            if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
+                continue;
+            }
+            let Some((attr, m, (lo, hi))) = self.pm_attr_of(n) else { continue };
+            let Some(d) = self.pm_decl(m) else { continue };
+            let (_, _, path_end) = self.pm_attr_path(lo, hi);
+            // `#[attr(args)]`: the arguments inside the delimiters; `#[attr]`: none.
+            let args = if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
+                vec![super::input::Piece::Run(path_end + 1, hi - 1)]
+            } else {
+                vec![]
+            };
+            let g = self.pm_begin(m, lo as u32, hi as u32);
+            let attr_toks = self.pm_tokens(&args);
+            let pieces = self.pm_configured(n, false, attr);
+            let input = self.pm_tokens(&pieces);
+            // The item is consumed: nothing inside it is expanded any more.
+            let end = self.arena.end(n);
+            self.dead[n + 1..end].fill(1);
+            match self.pm_run(item, &d, g, Some(attr_toks), input).and_then(|o| self.pm_append(&o, self.crate_of(item)))
+            {
+                Ok((lo, hi)) => {
+                    outs.push(Out::new(lo as u32, hi as u32, item, m, 0, g[2].ctx, (0, 0)));
+                    st.invocations += 1;
+                }
+                Err(msg) => {
+                    self.diags.push(Diag { node: item, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+    }
+
+    /// The proc-macro derives of `item`: `(index in its derive list, macro, first token of the path)`.
+    pub(crate) fn pm_derives_of(&self, item: usize) -> Vec<(u32, u32, u32)> {
+        let Some(pm) = self.pm.as_ref() else { return vec![] };
+        if pm.derive_names.is_empty() {
+            return vec![];
+        }
+        let t = &self.toks;
+        let mut out = vec![];
+        let mut k = 0u32;
+        for (lo, hi) in self.effective_attrs(item) {
+            let Some(name) = self.derive_head(lo, hi) else { continue };
+            for (a, b) in split_commas(t, name + 2, hi - 1) {
+                if !(a..b).any(|i| t.kind[i] == kind::IDENT) {
+                    continue;
+                }
+                let (segs, global, _) = self.pm_attr_path(a, b);
+                if let Some(&(last, _)) = segs.last()
+                    && pm.derive_names.contains(&last)
+                    && let Some(m) = self.resolve_path(item as u32, &segs, global)
+                    && self.pm_decl(m).is_some_and(|d| d.kind == DERIVE)
+                {
+                    out.push((k, m, a as u32));
+                }
+                k += 1;
+            }
+        }
+        out
+    }
+
+    /// The derives of a round split into the items with a proc-macro derive and the others.
+    pub(crate) fn pm_split_derives(&self, items: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+        if self.pm.is_none() {
+            return (vec![], items);
+        }
+        items.into_iter().partition(|&i| !self.pm_derives_of(i as usize).is_empty())
+    }
+
+    /// The derives of `items` (each with a proc-macro derive): the builtin derives' output (`derives_on_cpu`, which
+    /// leaves the proc-macro ones out), then each proc-macro derive's output, as one expansion of the item.
+    pub(crate) fn pm_derives(&mut self, items: &[u32], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        for &item in items {
+            let before = outs.len();
+            let failed = self.derives_on_cpu(&[item], outs);
+            let mut o = if outs.len() > before {
+                outs.pop().unwrap()
+            } else {
+                let at = self.toks.len() as u32;
+                Out::new(at, at, item, NO_NODE, 0, 0, (0, 0))
+            };
+            debug_assert_eq!(o.hi as usize, self.toks.len());
+            let mut ok = failed == 0;
+            let input = self.pm_derive_input(item as usize);
+            for (_, m, path_tok) in self.pm_derives_of(item as usize) {
+                let Some(d) = self.pm_decl(m) else { continue };
+                let g = self.pm_begin(m, path_tok, path_tok);
+                match self
+                    .pm_run(item, &d, g, None, input.clone())
+                    .and_then(|t| self.pm_append(&t, self.crate_of(item)))
+                {
+                    Ok(_) => st.derives += 1,
+                    Err(msg) => {
+                        self.diags.push(Diag { node: item, msg });
+                        ok = false;
+                    }
+                }
+            }
+            o.hi = self.toks.len() as u32;
+            if !ok {
+                st.failed += 1;
+            }
+            outs.push(o);
+        }
+    }
+}

@@ -174,6 +174,9 @@ impl Expander {
                     Ev::Invis => self.arena.head[i as usize] |= crate::arena::F_PAREN_INVISIBLE << 16,
                 }
             }
+            if self.pm.is_some() {
+                self.pm_scan(&chunks);
+            }
             ranges = std::mem::take(&mut self.linked)
                 .into_iter()
                 .map(|f| (f as usize, self.arena.end(f as usize)))
@@ -229,27 +232,12 @@ impl Expander {
             let cr = self.crate_of(i as u32) as usize;
             match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
                 Ok(false) => {
-                    let mut target = self.arena.parent[i] as usize;
-                    if self.arena.flags(i) & 1 != 0 && self.arena.kind(target) == k::ITEM_LIST {
-                        target = self.arena.parent[target] as usize;
-                    }
-                    // An attribute on an element of a tuple, array or argument list is a sibling `ATTR` just before
-                    // the element (AST.md, "Statements and expressions"): it strips that element (and the attributes
-                    // between), not the list (`(#[cfg(false)] 1, 2)` is `(2,)`, `f(a, #[cfg(false)] b)` is `f(a)`).
-                    if matches!(self.arena.kind(target), k::E_TUPLE | k::E_PAREN | k::E_ARRAY | k::E_CALL | k::E_METHOD)
-                    {
-                        let (mut e, end) = (self.arena.end(i), self.arena.end(target));
-                        while e < end && self.arena.kind(e) == k::ATTR {
-                            e = self.arena.end(e);
-                        }
-                        kills.push((i as u32, self.arena.end(e).min(end) as u32));
-                        continue;
-                    }
+                    let (target, end) = self.cfg_target(i);
                     // A false `#![cfg]` of a crate root empties the crate (rustc keeps the crate, without items or
                     // attributes); of a module file, it removes the module.
                     let crate_root =
                         self.arena.kind(target) == k::FILE && self.root_crate.contains_key(&(target as u32));
-                    kills.push((target as u32 + crate_root as u32, self.arena.end(target) as u32));
+                    kills.push((target as u32 + crate_root as u32, end as u32));
                 }
                 Ok(true) => {}
                 Err(e) => diags.push(Diag { node: i as u32, msg: format!("cfg: {}", e.0) }),

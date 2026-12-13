@@ -245,18 +245,40 @@ __attribute__((noinline)) uint closure_params(thread const Rec& r, uint i) {
     return NONE;
 }
 
+// A literal, a lifetime, or a name or keyword other than `as`, `else` and `in`: right after a complete operand, it
+// starts another one, which ends the expression (`frag::expr::starts_operand`).
+inline bool starts_operand(thread const Rec& r, uint i) {
+    uint k = rk(r, i);
+    if (k == K_LIFETIME) return true;
+    if (k == K_IDENT) {
+        uint a = r.aux[i];
+        return (r.flags[i] & F_RAW) != 0 || !(a == SYM_AS || a == SYM_ELSE || a == SYM_IN);
+    }
+    return is_lit_k(k);
+}
+
 __attribute__((noinline)) uint skip_expr(thread const Rec& r, uint start) {
     if (!can_begin_expr(r, start)) return NONE;
     uint i = start;
     bool prefix = true;
+    // `if` / `while` / `match` / `for` heads whose block is still to come (`frag::expr::skip_expr`).
+    uint heads = 0;
+    // The complete operand before `i` ended with a group or a literal: a `{` cannot continue it.
+    bool closed = false;
     while (i < r.end) {
-        if (is_term(r, i)) break;
+        bool next_brace = rk(r, i) == K_OPEN_BRACE && closed;
+        // `continue 'a`: the label is the `continue`'s.
+        bool label = rlifetime(r, i) && i > start && rkw(r, i - 1, SYM_CONTINUE);
+        if (is_term(r, i) || (!prefix && heads == 0 && ((starts_operand(r, i) && !label) || next_brace))) break;
         uint k = r.kind[i];
+        closed = false;
         if (is_open_k(k)) {
             uint g = after_group(r, i);
             if (g == NONE) return NONE;
+            if (k == K_OPEN_BRACE && heads > 0) heads -= 1;
             i = g;
             prefix = false;
+            closed = true;
         } else if (is_close_k(k)) {
             break;
         } else if (rp(r, i, '<') && prefix) {
@@ -297,9 +319,22 @@ __attribute__((noinline)) uint skip_expr(thread const Rec& r, uint start) {
             uint c = r.aux[i] & 255u;
             i += glue_len(r, i, r.end);
             prefix = c != '?';
-        } else {
+        } else if (rkw(r, i, SYM_IF) || rkw(r, i, SYM_WHILE) || rkw(r, i, SYM_MATCH) || rkw(r, i, SYM_FOR)) {
+            heads += 1;
             i += 1;
-            prefix = false;
+            prefix = true;
+        } else {
+            // A keyword that takes an operand leaves the expression expecting one; a label changes nothing.
+            if (k == K_IDENT) {
+                uint a = r.aux[i];
+                prefix = (r.flags[i] & F_RAW) == 0 && reserved_sym(a) &&
+                         !(a == SYM_TRUE || a == SYM_FALSE || a == SYM_SELF_LOWER || a == SYM_SELF_UPPER || a == SYM_CRATE ||
+                           a == SYM_SUPER || a == SYM_AWAIT || a == SYM_CONTINUE);
+            } else if (k != K_LIFETIME) {
+                prefix = false;
+            }
+            closed = is_lit_k(k);
+            i += 1;
         }
     }
     return i;

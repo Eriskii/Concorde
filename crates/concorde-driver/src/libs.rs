@@ -4,7 +4,7 @@
 //! `--out-dir`, or the `-o` path) that names the crate's root source, its name, edition, cfgs, overflow checks,
 //! `--extern`s, search directories, compile-time environment and native libraries. A later `concorde build main.rs`
 //! given `--extern name=PATH` (a manifest, or a `.rs` source taken with the main crate's settings) or `-L DIR` (where
-//! `extern crate name;` finds `libname.rlib`) reads the manifests, follows their own externs, and compiles every crate
+//! `extern crate name;`, in any file of the crate, finds `libname.rlib`) reads the manifests, follows their own externs, and compiles every crate
 //! from source in its one process, as it compiles the std graph. Nothing compiled is kept between runs. A library's
 //! `env!` reads the environment its own build saw (recorded in the manifest), as rustc's does.
 
@@ -42,6 +42,28 @@ pub struct Manifest {
     pub env: Vec<(String, String)>,
     /// `-l` native libraries the program links because of this crate.
     pub link: Vec<String>,
+    /// `-C metadata` values: the crate's disambiguator in symbols (`disambiguator`).
+    pub metadata: Vec<String>,
+}
+
+/// The disambiguator of a crate named `name` built with `-C metadata` values `metadata` (rustc's `StableCrateId` plays
+/// this part): 0 (none, as for the std graph's crates) without any, else a 64-bit hash of the name and the values, never 0.
+pub fn disambiguator(name: &str, metadata: &[String]) -> u64 {
+    if metadata.is_empty() {
+        return 0;
+    }
+    let mut v: Vec<&str> = metadata.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.dedup();
+    // FNV-1a: stable across builds and platforms.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in std::iter::once(name).chain(v) {
+        for b in part.bytes().chain([0xff]) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h.max(1)
 }
 
 fn abs(p: &str) -> String {
@@ -84,6 +106,9 @@ impl Manifest {
         for l in &self.link {
             line("link", l);
         }
+        for m in &self.metadata {
+            line("metadata", m);
+        }
         s
     }
 
@@ -111,6 +136,7 @@ impl Manifest {
                 "search" => m.search.push(v.into()),
                 "env" => m.env.extend(pair(v)),
                 "link" => m.link.push(v.into()),
+                "metadata" => m.metadata.push(v.into()),
                 _ => {}
             }
         }
@@ -164,6 +190,17 @@ pub fn extern_crates(src: &str) -> Vec<String> {
 
 /// The library step: the manifest of `cfg.file` as a crate of type `ty`, written to `cfg.out`.
 pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
+    let m = manifest_of(cfg, ty)?;
+    let out = if cfg.out.is_empty() {
+        Path::new(cfg.out_dir.as_deref().unwrap_or(".")).join(format!("lib{}.rlib", m.name))
+    } else {
+        PathBuf::from(&cfg.out)
+    };
+    std::fs::write(&out, m.to_text()).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// The manifest of `cfg.file` as a crate of type `ty`: its settings, and the environment of this process.
+pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
     let root = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let src = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", cfg.file))?;
     let name = crate_name(&root, &src, cfg.crate_name.as_deref());
@@ -186,13 +223,9 @@ pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
         search: cfg.lib_dirs.iter().map(|d| abs(d)).collect(),
         env,
         link: cfg.libs.clone(),
+        metadata: cfg.metadata.clone(),
     };
-    let out = if cfg.out.is_empty() {
-        Path::new(cfg.out_dir.as_deref().unwrap_or(".")).join(format!("lib{name}.rlib"))
-    } else {
-        PathBuf::from(&cfg.out)
-    };
-    std::fs::write(&out, m.to_text()).map_err(|e| format!("{}: {e}", out.display()))
+    Ok(m)
 }
 
 /// The libraries of a build: every crate the user crate names, transitively, each once.
@@ -203,6 +236,8 @@ pub struct Graph {
     pub deps: Vec<Vec<(String, usize)>>,
     /// The user crate's dependencies among the libraries.
     pub user: Vec<(String, usize)>,
+    /// Per library: the manifest (or source) it was read from.
+    pub paths: Vec<PathBuf>,
 }
 
 struct Walk<'a> {
@@ -236,6 +271,7 @@ impl Walk<'_> {
                 // Compiled with the program, in its environment.
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
                 link: vec![],
+                metadata: vec![],
             });
         }
         Err(format!(
@@ -261,12 +297,15 @@ impl Walk<'_> {
     }
 
     /// The dependencies of a crate with root `root`, `--extern`s `externs` and search directories `search`: its
-    /// `--extern`s, then each `extern crate NAME` of its root file that a search directory holds.
+    /// `--extern`s, then each `extern crate NAME` of its files that a search directory holds. The files are its root
+    /// and, unless Cargo builds it (`cargo`: Cargo names every dependency with `--extern`), its modules' files
+    /// (`modwalk`).
     fn deps(
         &mut self,
         root: &Path,
         externs: &[(String, Option<String>)],
         search: &[String],
+        cargo: bool,
         depth: u32,
     ) -> Result<Vec<(String, usize)>, String> {
         if depth > 64 {
@@ -281,8 +320,11 @@ impl Walk<'_> {
             };
             wanted.push((n.clone(), path));
         }
-        let src = std::fs::read_to_string(root).unwrap_or_default();
-        for n in extern_crates(&src) {
+        let files = match search.is_empty() || cargo {
+            true => vec![(root.to_path_buf(), std::fs::read_to_string(root).unwrap_or_default())],
+            false => crate::modwalk::crate_files(root),
+        };
+        for n in files.iter().flat_map(|f| extern_crates(&f.1)) {
             if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
                 continue;
             }
@@ -301,7 +343,9 @@ impl Walk<'_> {
                     self.seen.insert(key, i);
                     self.g.libs.push(m.clone());
                     self.g.deps.push(vec![]);
-                    let d = self.deps(&m.root, &m.externs, &m.search, depth + 1)?;
+                    self.g.paths.push(path.clone());
+                    let cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
+                    let d = self.deps(&m.root, &m.externs, &m.search, cargo, depth + 1)?;
                     self.g.deps[i] = d;
                     i
                 }
@@ -316,7 +360,8 @@ impl Walk<'_> {
 pub fn graph(root: &Path, cfg: &Cfg) -> Result<Graph, String> {
     let mut w = Walk { cfg, g: Graph::default(), seen: HashMap::new() };
     let search: Vec<String> = cfg.lib_dirs.iter().map(|d| abs(d)).collect();
-    w.g.user = w.deps(root, &cfg.externs, &search, 0)?;
+    let cargo = std::env::var_os("CARGO_PKG_NAME").is_some();
+    w.g.user = w.deps(root, &cfg.externs, &search, cargo, 0)?;
     Ok(w.g)
 }
 
@@ -338,9 +383,18 @@ mod tests {
             search: vec!["/x".into()],
             env: vec![("CARGO_PKG_NAME".into(), "foo".into())],
             link: vec!["m".into()],
+            metadata: vec!["0123abcd".into()],
         };
         assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);
         assert!(Manifest::parse("fn main() {}").is_err());
+    }
+
+    #[test]
+    fn disambiguators() {
+        assert_eq!(disambiguator("foo", &[]), 0);
+        let a = disambiguator("foo", &["1".into()]);
+        assert!(a != 0 && a != disambiguator("foo", &["2".into()]) && a != disambiguator("bar", &["1".into()]));
+        assert_eq!(disambiguator("foo", &["1".into(), "2".into()]), disambiguator("foo", &["2".into(), "1".into()]));
     }
 
     #[test]

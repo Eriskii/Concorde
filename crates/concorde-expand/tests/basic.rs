@@ -49,6 +49,25 @@ fn expr_fragment_is_grouped() {
     assert!(lab.toks.flags[n - 7..n].iter().any(|f| f & concorde_expand::tok::F_INVIS != 0));
 }
 
+/// An `expr` fragment ends where rustc's parser ends the expression: before a token that starts another operand, or a
+/// `{` after a group or a literal; `else`, `in`, the blocks of `if` / `match` / `for` and struct literals continue it
+/// (`$($e:expr)+` without a separator, as hex's `from_hex_array_impl! { 1 2 3 .. }`).
+#[test]
+fn expr_fragments_end_as_rustc_ends_them() {
+    let s = expand1(
+        "macro_rules! m { ($($e:expr)+) => { $( [$e] )+ }; } \
+         m!(1 2 x.len() f(y) -3 if a { b } else if c { d } else { e } { f } match x { _ => 1 } \
+         for i in v { s } S { x: 1 } |x| x + 1 { g } return break 'a 'b' a as u8 'c' continue 'd e);",
+    );
+    assert_eq!(
+        s,
+        // As rustc splits it (`-Zunpretty=expanded` of `stringify!($e)`): `S { x: 1 } |x| x + 1` is a bit-or.
+        "[ 1 ] [ 2 ] [ x . len ( ) ] [ f ( y ) - 3 ] [ if a { b } else if c { d } else { e } ] [ { f } ] \
+         [ match x { _ => 1 } ] [ for i in v { s } ] [ S { x : 1 } | x | x + 1 ] [ { g } ] [ return break 'a 'b' ] \
+         [ a as u8 ] [ 'c' ] [ continue 'd ] [ e ]"
+    );
+}
+
 #[test]
 fn ty_path_prefix_gets_angle_brackets() {
     let s = expand1("macro_rules! m { ($t:ty) => { $t::new() }; } m!(Vec<u8>);");

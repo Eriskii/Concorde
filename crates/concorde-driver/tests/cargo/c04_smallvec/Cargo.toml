@@ -1,0 +1,11 @@
+[package]
+name = "c04_smallvec"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+smallvec = "=1.16.6"
+
+# Not a member of the Concorde workspace.
+[workspace]

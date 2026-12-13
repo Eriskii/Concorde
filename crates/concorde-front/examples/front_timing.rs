@@ -24,15 +24,14 @@ use std::time::Instant;
 
 concorde_gpu::boot_at_start!(concorde_front::specs);
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn main() {
     concorde_gpu::boot::main_entered();
     let args: Vec<String> = std::env::args().collect();
-    let lib = args.iter().position(|a| a == "--library").map(|i| args[i + 1].clone().into()).unwrap_or_else(library);
+    let lib = args
+        .iter()
+        .position(|a| a == "--library")
+        .map(|i| args[i + 1].clone().into())
+        .unwrap_or_else(concorde_load::library_dir);
     // The sysroot lookup above is not part of the measurement (a driver knows its library path).
     let t0 = Instant::now();
     let mut o = Options::new(lib);

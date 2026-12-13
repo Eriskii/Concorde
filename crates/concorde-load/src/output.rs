@@ -72,9 +72,6 @@ pub struct LoadOptions {
     pub proc_macro: bool,
     /// Also load libtest (`test`, `getopts`, `rustc_std_workspace_std`): the user crate says `extern crate test`.
     pub test: bool,
-    /// Place each level in the global columns on a background thread while the next level is read and lexed
-    /// (default); `false` places it before going on, for measuring.
-    pub overlap_placement: bool,
     /// Load with the streaming loader (default): one job on one pool, files lexed, walked, parsed and placed as they
     /// are found. `false` loads level by level (the slower, exact reference; also what the streaming loader falls
     /// back to when its discovery on tokens disagrees with the arena's).
@@ -97,7 +94,6 @@ impl LoadOptions {
             doc_includes: false,
             proc_macro: false,
             test: false,
-            overlap_placement: true,
             stream: true,
             split_bytes: 512 << 10,
             capacity: Capacity::default(),

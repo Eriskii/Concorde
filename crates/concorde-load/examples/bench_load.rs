@@ -18,11 +18,6 @@ use concorde_load::{LoadOptions, Loader};
 use std::process::Command;
 use std::time::Instant;
 
-fn library() -> std::path::PathBuf {
-    let out = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -63,7 +58,6 @@ fn run(args: &[String], t0: Instant) {
     let mut opts = LoadOptions::new(lib);
     opts.lazy = !eager;
     opts.stream = !args.iter().any(|a| a == "--level");
-    opts.overlap_placement = !args.iter().any(|a| a == "--sync-merge");
     let repeat: usize = arg(args, "--repeat", 1);
     // `--repeat K`: K further loads, for external sampling profilers (`sample`); the reported numbers are the first's.
     let ld = loader.load(opts.clone()).unwrap();
@@ -169,7 +163,7 @@ fn scale(args: &[String], exe: &std::path::Path) {
     let runs: usize = arg(args, "--runs", 20);
     let list: String = arg(args, "--threads", "8,12,17".to_string());
     let level = args.iter().any(|a| a == "--level");
-    let lib = library().display().to_string();
+    let lib = concorde_load::library_dir().display().to_string();
     let cfgs: Vec<(String, bool)> =
         list.split(',').flat_map(|t| [(t.to_string(), true), (t.to_string(), false)]).collect();
     let mut rows: Vec<Vec<Row>> = cfgs.iter().map(|_| Vec::new()).collect();
@@ -246,7 +240,7 @@ fn scale(args: &[String], exe: &std::path::Path) {
 fn ab(args: &[String]) {
     let (a, b) = (args[1].clone(), args[2].clone());
     let runs: usize = arg(args, "--runs", 30);
-    let lib = library().display().to_string();
+    let lib = concorde_load::library_dir().display().to_string();
     let mut extra2: Vec<&str> = Vec::new();
     let mut rest = args[3..].iter();
     while let Some(x) = rest.next() {
@@ -280,7 +274,7 @@ fn device(args: &[String], exe: &std::path::Path) {
     let runs: usize = arg(args, "--runs", 20);
     let t: String = arg(args, "--threads", "17".to_string());
     let eager = args.iter().any(|a| a == "--eager");
-    let lib = library().display().to_string();
+    let lib = concorde_load::library_dir().display().to_string();
     let (mut alone, mut load_alone, mut both) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..runs {
         let mut e = vec!["--threads", t.as_str()];
@@ -331,7 +325,7 @@ fn main() {
         Some("device") => device(&args, &exe),
         Some("ab") => ab(&args),
         Some("levels") => {
-            let lib = library().display().to_string();
+            let lib = concorde_load::library_dir().display().to_string();
             let t: String = arg(&args, "--threads", "17".to_string());
             let mut e = vec!["--threads", t.as_str()];
             if args.iter().any(|a| a == "--eager") {

@@ -13,11 +13,6 @@ use std::time::Instant;
 #[global_allocator]
 static ALLOC: concorde_cpu::mem::Counting = concorde_cpu::mem::Counting;
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
@@ -102,7 +97,7 @@ fn once(lib: std::path::PathBuf) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let lib = library();
+    let lib = concorde_load::library_dir();
     if args.iter().any(|a| a == "--once") {
         once(lib);
         return;

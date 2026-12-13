@@ -92,10 +92,10 @@ Module discovery is level by level (`level.rs`) in this loader. One level is:
    of the arena, walk the items of every file for `mod` declarations (and, on tokens, into `cfg_if!` /
    `cfg_select!` branches), find `include!`-family sites; the result is the next level's files;
 5. **place** the batch into the global columns (`merge.rs`) on a background thread that runs on the *parser's* pool,
-   while the next level is resolved, read and lexed on the lexer's pool (`LoadOptions::overlap_placement`, on by
-   default: 4 ms of 24 at 8 threads). The next level's placement waits for this one (symbol numbering is ordered), the
-   module names that depend on the symbol map are filled in when it finishes (`Loaded::finish_merge`), and the
-   lexer's and parser's buffers of the level are freed on that thread too.
+   while the next level is resolved, read and lexed on the lexer's pool (4 ms of 24 at 8 threads). The next level's
+   placement waits for this one (symbol numbering is ordered), the module names that depend on the symbol map are
+   filled in when it finishes (`Loaded::finish_merge`), and the lexer's and parser's buffers of the level are freed
+   on that thread too.
 
 **Decision: concatenate per-level outputs, do not re-lex/re-parse.** Each level is lexed and parsed once; its
 tokens, trees and arena are copied into the global columns with indices relocated. Re-lexing everything per level

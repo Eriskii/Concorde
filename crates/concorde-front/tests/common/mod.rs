@@ -10,8 +10,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub fn library_dir() -> PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
+    concorde_load::library_dir()
 }
 
 /// The whole std graph (stdarch and portable-simd included), expanded, resolved, collected.

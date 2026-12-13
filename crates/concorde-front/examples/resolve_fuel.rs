@@ -14,11 +14,6 @@ use concorde_resolve::consts::{cap, pool};
 use concorde_resolve::twin::{self, steps::Steps};
 use std::collections::HashMap;
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn main() -> Result<(), String> {
     let root = match std::env::args().nth(1) {
         Some(f) => std::fs::canonicalize(&f).map_err(|e| format!("{f}: {e}"))?,
@@ -31,7 +26,7 @@ fn main() -> Result<(), String> {
         }
     };
     let t0 = std::time::Instant::now();
-    let mut lo = LoadOptions::new(library());
+    let mut lo = LoadOptions::new(concorde_load::library_dir());
     lo.user = Some(UserCrate {
         name: root.file_stem().unwrap().to_string_lossy().into(),
         root: root.clone(),

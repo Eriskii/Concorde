@@ -15,16 +15,11 @@ use std::time::Instant;
 
 concorde_gpu::boot_at_start!(concorde_front::specs);
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let threads = args.iter().position(|a| a == "--threads").map_or(8, |i| args[i + 1].parse().unwrap());
     let t0 = Instant::now();
-    let mut o = Options::new(library());
+    let mut o = Options::new(concorde_load::library_dir());
     o.lazy = args.iter().any(|a| a == "--lazy");
     o.bodies = true;
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));

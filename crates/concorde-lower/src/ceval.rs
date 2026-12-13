@@ -477,7 +477,19 @@ impl Cx<'_> {
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON {
                 Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
-                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, args, ty::UINT0 + 5)?)
+                // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
+                // the instance's.
+                // (Those arguments may name anonymous consts of the instance: `make_array::<{ N * 2 }>()`.)
+                let own = if l[2] != 0 && l[2] != concorde_ty::consts::UNSET {
+                    let mut v = vec![];
+                    for a in self.list(l[2]) {
+                        v.push(self.eval_consts(a, args)?);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, own.as_deref().unwrap_or(args), ty::UINT0 + 5)?)
             } else {
                 None
             };

@@ -154,6 +154,26 @@ impl Tcx {
         }
     }
 
+    /// The const `t` with the arguments of an `UNEVAL` (an anonymous const of a generic fn's signature) folded.
+    fn fold_uneval_args<F: Folder>(&mut self, t: u32, f: &mut F, mask: u32) -> u32 {
+        let l = self.list(t & !CONST_TAG);
+        let (kind, def, al, w3) = match *l {
+            [k, d, a, w] => (k, d, a, w),
+            _ => return t,
+        };
+        if kind != ck::UNEVAL || al == 0 || al == UNSET || self.const_flags(t & !CONST_TAG) & mask == 0 {
+            return t;
+        }
+        let args = self.list(al).to_vec();
+        // (A fold of its own: this one's scratch is in use.)
+        let new: Vec<u32> = args.iter().map(|&a| self.fold(a, f)).collect();
+        if new == args {
+            return t;
+        }
+        let nl = self.intern_list(&new);
+        CONST_TAG | self.intern_list(&[ck::UNEVAL, def, nl, w3])
+    }
+
     fn interesting(&self, t: u32, mask: u32) -> bool {
         t != UNSET && t != 0 && self.ents[t as usize][3] & mask != 0
     }
@@ -194,7 +214,7 @@ impl Tcx {
                 };
                 let leaf = match done {
                     Some(v) => Some(v),
-                    None if t & CONST_TAG != 0 => Some(t),
+                    None if t & CONST_TAG != 0 => Some(self.fold_uneval_args(t, f, mask)),
                     None => {
                         let k0 = sc.kids.len();
                         self.kids(t, &mut sc.kids);

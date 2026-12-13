@@ -1,8 +1,8 @@
 # concorde-expand
 
-Macro expansion for Concorde v2: `macro_rules!` and `macro` compiled to bytecode with a Rust and a Metal
-interpreter, builtins, derives, hygiene, item-position rounds over the std graph, and on-demand expansion in bodies.
-`FORMAT.md` specifies `format_args!`.
+Macro expansion: `macro_rules!` and `macro` compiled to bytecode with a Rust interpreter (the build's) and a Metal one
+(opt-in, below), builtins, derives, hygiene, attribute macros and proc macros, item-position rounds over the whole
+crate graph, and the expansion of every body (driven by `concorde-front`). `FORMAT.md` specifies `format_args!`.
 
 ## Data
 
@@ -25,8 +25,7 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   `macro` with `#[rustc_macro_transparency = "semiopaque"]` (or `"transparent"`: std's `pin!`, `panic_2015!`,
   `thread_local_inner!`, `ready!`, `addr_of!`), whose marks are semi-transparent like a `macro_rules!`'s (rustc's
   mixed site; `driver/defs.rs`, `semiopaque`; the resolver's def-site fallback of opaque contexts then does not apply
-  to them). A
-  metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
+  to them). A metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
   `MacroRulesNormalizedIdent`): a macro a macro makes may declare `$arg` twice from two expansions; a `$x` with no
   binding of its context takes the one of its name (rustc removes transparent marks first, which are not modelled).
   `line!`, `column!` and `file!` report the call that `Expander::expansion_cause` finds (rustc's): the walk goes from
@@ -37,7 +36,7 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
 Instructions are `[w0, a, b, c]`. Matcher ops are a Thompson NFA over *glued tokens* (`tok::glue_len`: `=>` is one
 token as in rustc) run in lockstep like rustc's macro parser: `M_TOKI/TOKL/TOKLT/TOKP/OPEN/CLOSE`, `M_FRAG`
 (binding, fragment kind; a `pat` of a macro defined in an edition-2015 or 2018 crate compiles as `pat_param`),
-`M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END`. Threads share a persistent capture
+`M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END` (TYPES.md rule 506). Threads share a persistent capture
 log (`[prev, tag|id, lo, hi]`), so forking costs one word. A fragment is parsed only when it is the single pending
 thread (ambiguity is a failed arm). Whether a fragment may begin at a token follows rustc's
 `nonterminal_may_begin_with` (`vis`: `,`, an identifier or a type, so `$(#[$m:meta])* $v:vis` is not ambiguous at
@@ -50,8 +49,8 @@ before a closing delimiter or `;` (`inner!($vis)`, where no parsed code has a vi
 group (`VF_EMPTY_GROUP` on its `T_VAR`), which `skip_vis` takes as a visibility: rustc passes every fragment as an
 invisible group, so `inner!`'s `$v:vis` matches it (elsewhere an empty `vis` stays nothing, as the parser knows no
 invisible delimiters; so does the group `inner!` matched when it substitutes `$v` before an item: pin-project-lite's
-`$proj_vis fn project` of a private struct, `plan` and `plan.metal`'s `empty_group`). Transcriber ops: `T_COPY` (runs of definition tokens per context
-class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
+`$proj_vis fn project` of a private struct, `plan` and `plan.metal`'s `empty_group`). Transcriber ops: `T_COPY` (runs
+of definition tokens per context class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
 match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The
 plan is written by `write_plan` / `exp_write`, one thread per op of at most 64 tokens: *count -> scan -> write*.
@@ -90,10 +89,9 @@ a parenthesized `e` of type `T`, `docs/TYPES.md` rule 642). `matches!` and `cfg_
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
 position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
-`tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
-two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
-gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). A literal's value reads a `\r\n` line ending as `\n`, raw or not, and `\` before one continues the line (rustc
-normalizes the line endings of source files: `emit::unquote` here, `concorde-check` `prep/flatten.rs` for the literals of
+`tables.metal`; tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment (a library's, the
+environment its build recorded: `Expander::env_sealed`). A literal's value reads a `\r\n` line ending as `\n`, raw or
+not, and `\` before one continues the line (rustc normalizes the line endings of source files: `emit::unquote` here, `concorde-check` `prep/flatten.rs` for the literals of
 bodies); `include_str!` and `include_bytes!` keep the file's bytes. `cfg(version("1.50"))` compares with
 1.99.1 (or `RUSTC_OVERRIDE_VERSION_STRING`, as rustc). A raw identifier (`r#struct`) can begin an `expr`, `ty`,
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
@@ -126,7 +124,7 @@ the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and th
 its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's
 coroutine borrows what it captured, so the closure can be called twice.
 The macro-use prelude looks in `std` before a crate's other dependencies (`driver/scope.rs`, `exported`), so a std
-program's `panic!` is std's (it was core's: the same in 2021, but core's `panic_2015` takes only `&str`). A captured
+program's `panic!` is std's (core's `panic_2015` takes only `&str`). A captured
 `format_args!` argument named by a keyword is written raw (`format!("{type}")`, `Emit::user_ident_in`).
 Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
 and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
@@ -135,14 +133,14 @@ expansion it begins (one context, at the base the plan was made for) and its `fo
 applies those in call order and `write_raw` writes the tokens; `expand_builtin` is plan + apply, so the serial path
 and the planned one are the same code. A round plans its builtins on the pool and applies them in node order
 (`driver/calls.rs`, `Expander::builtins_planned`).
-Eager arguments (agent complete6): `concat!`, `concat_bytes!`, `env!`, `option_env!`, `include_str!` and
+Eager arguments: `concat!`, `concat_bytes!`, `env!`, `option_env!`, `include_str!` and
 `include_bytes!` expand the calls of `macro_rules!` / `macro` macros among their arguments first, as rustc does
 (`concat!(foo!(), "bar")` with `foo!()` expanding to `foo2!()`, then `"foo"`): the plan of such a call fails with an
 error starting `builtins::EAGER`, the callers expand it in place instead, and `expand_builtin` replaces each such
 argument by its expansion (`eager_args`, again while it is a call; the scratch tokens are dropped after the output is
 written, `Toks::move_down`). `concat_bytes!` takes byte and byte string literals, arrays of byte and integer literals
 (`[68, b'E']`, `[73u8; 3]`) and nested `concat_bytes!` calls, and makes a byte string literal. `trace_macros!` and
-`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments (agent "corpus"): to a
+`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments: to a
 `macro_rules!` / `macro` macro, a doc comment in its input is the attribute rustc's `desugar_doc_comments` makes of
 it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text needs), for
 matching and transcription alike: `#[$m:meta]` and `$(#[$m:meta])*` capture it, `$t:tt` takes `#` and the bracket
@@ -150,17 +148,16 @@ group (two trees), `$i:ident` does not skip it. The arguments of a call that hol
 (`driver/round.rs`, `docs_as_attrs` and `desugar_docs`) and the call takes the copy, made serially before the outputs
 of the round (an item round before its `round_lo`, a body pass before its `lo`), so no copy sits in a range that is
 parsed; deferred bodies re-match against it (`Exp::args`). A chained call (`driver/chain.rs`) whose arguments hold a
-doc comment is left to the next round. Builtins and proc macros keep the doc comments. syn's
-`define_delimiters! { Brace pub struct Brace /// `{`...`}` .. }` against `$($delim:ident pub struct $name:ident
-#[$doc:meta])*` defined nothing before (the matcher skipped the comment). `expand_call`, the serial path, still
-retries a call no arm matched with its doc comments written so (the calls it gets from the round paths hold none).
-Such an attribute that reaches an output is inert and is dropped again after the output is parsed (`merge.rs`,
-`cfg_chunk`, recognized by its `doc` token spanning the comment): a doc comment made no node, and std_detect's
-`is_aarch64_feature_detected` with ~150 of them ran the resolver's attribute scan past its per-thread fuel, so the
-front redid its resolution (+15 ms on every build). A derive's input therefore lacks them (as before).
+doc comment is left to the next round. Builtins and proc macros keep the doc comments (syn's `define_delimiters! {
+Brace pub struct Brace /// `{`...`}` .. }` against `$($delim:ident pub struct $name:ident #[$doc:meta])*`).
+`expand_call`, the serial path, retries a call no arm matched with its doc comments written so (the calls it gets from
+the round paths hold none). Such an attribute that reaches an output is inert and is dropped again after the output is
+parsed (`merge.rs`, `cfg_chunk`, recognized by its `doc` token spanning the comment): a doc comment makes no node, and
+std_detect's `is_aarch64_feature_detected` with ~150 of them would run the resolver's attribute scan past its
+per-thread fuel (+15 ms on every build). A derive's input therefore lacks them.
 A builtin called by a path among `concat!`'s arguments (`$crate::__private::stringify!(..)`, syn's
-`custom_keyword!`) is resolved like any macro path and taken as that builtin (`builtins/lit.rs`, `call_path`); only a
-bare name was recognized. A bare macro name looks for `#[macro_export]` macros in the crate's dependencies, not for
+`custom_keyword!`) is resolved like any macro path and taken as that builtin (`builtins/lit.rs`, `call_path`). A bare
+macro name looks for `#[macro_export]` macros in the crate's dependencies, not for
 their `macro` (2.0) items, except core's, alloc's and std's (`driver/scope.rs`, `exported`): proc_macro's builtin
 `quote` hid the `quote` crate's `quote!` from the proc-macro crates that import it.
 Outside `cfg(test)` (every crate but the one built with `--test`), a bare outer `#[test]` or `#[bench]` removes its fn
@@ -177,7 +174,7 @@ ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in th
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may
 be written as a path (`#[::core::prelude::v1::derive(..)]`, libc's `s!`: `derive_head`). `Clone` of an item that also
 derives `Copy` (in any of its derive attributes) and has no type parameters is `*self`, as rustc's `is_simple` (a
-field's own `Clone` does not run; a 64-variant enum no longer matches every variant).
+field's own `Clone` does not run, and a 64-variant enum does not match every variant).
 
 ## Driver (`driver/`)
 
@@ -205,15 +202,15 @@ order, every job matches and transcribes to a plan in parallel (dynamic claiming
 plan sizes places the outputs, and one parallel write fills the reserved end of the token buffer. Job order, not
 thread timing, fixes the layout. Invocations that need the host (`${concat(..)}`) or fail go through the serial
 path. The calls an output ends with are expanded in further waves of the same round (`chain.rs`: `tt`-munchers
-such as `array_impl_default!` and `tuple_impls!` took 30 rounds); the nested call is found again in the parsed tree
-and gets its expansion attached as a later round would have (`ExpandOptions::chain_calls`).
+such as `array_impl_default!` and `tuple_impls!` would take 30 rounds); the nested call is found again in the parsed
+tree and gets its expansion attached as a later round would have.
 
 Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
 tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __concorde_body }`).
 Synthesized texts and `include!`d files are lexed on four threads, or on the calling thread under 64 KiB
 (`Expander::lexer_for`: a pool job costs more than such a lex). The expander's pool jobs are claimed jobs
-(`concorde_cpu::Pool::run_claimed`: every one takes its work from a shared counter, and workers that start after the
-caller's share is done skip it).
+(`Expander::par_each`, `concorde_cpu::Pool::for_each_claimed`: every one takes its work from a shared counter, and
+workers that start after the caller's share is done skip it); fewer than 64 items run on the calling thread.
 
 **Deferred bodies** (`driver/defer.rs`, `ExpandOptions::defer_bodies`, on by default). A function body written
 literally in an item-level stretch of a template (after `fn`, in the template itself or in `impl`/`trait`/`mod`/
@@ -228,11 +225,10 @@ the item (`derive_body_tokens`; they compare as text, because the names they int
 needed). `tests/defer.rs` checks all of std against eager expansion, and that every placeholder is an opaque leaf.
 `stage_bodies(leaves)` (`driver/stage.rs`) stages a whole batch on the pool: deferred template bodies are planned
 per expansion (one match of its arguments for all its bodies), derived bodies are generated per item and lexed in one
-call, their text and new symbols are added in leaf order as the one-at-a-time path (`stage_bodies_serial`, the twin;
-`CONCORDE_STAGE_SERIAL=1`) adds them, and all pieces are written in parallel after a scan of their sizes. Tokens,
-source and symbols come out byte-identical (`tests/defer.rs`); for the std graph 81 ms serial becomes 11-12 ms.
-`ExpandOptions::strip_inert_attrs` (off, not exact) also leaves `#[doc]`, `#[stable]`, `#[unstable]`,
-`#[rustc_const_stable]` and `#[rustc_const_unstable]` out of item-level template text.
+call, their text and new symbols are added in leaf order as the one-at-a-time path (`stage_bodies_serial`, the twin and
+the fallback for a deferred body listed twice) adds them, and all pieces are written in parallel after a scan of their
+sizes. Tokens, source and symbols come out byte-identical (`tests/defer.rs`); for the std graph 81 ms serial becomes
+11-12 ms.
 
 A body round's macro calls (`driver/calls.rs`) are planned on the pool in one job, `macro_rules!` calls and builtins
 alike, each for the context base predicted from the calls before it; the serial commit then only begins expansions and
@@ -277,8 +273,8 @@ the item (`Exp::root` is the first). `concorde-front`'s splice (`splice/body.rs`
 an attribute's statements in the item's place and a derive's after the item. So `#[attr] struct S;` in `fn main` may
 expand to `println!(..);`, for proc-macro attributes too. A `#[derive]` written before the attribute macro expands first (rustc's order), on the item with the attribute
 still on it: the derives' output, then the attribute's, is the item's expansion, and the attribute's input lacks them
-(`derives_before`, `derive_first`; the derived bodies are not deferred). Not done: attribute macros on
-statements and expressions (agent "pm2").
+(`derives_before`, `derive_first`; the derived bodies are not deferred). Attribute macros on statements and
+expressions in bodies: below, "Proc macros".
 
 ## Test harness (`--test`)
 
@@ -361,11 +357,23 @@ build starts from while the host is still being built. `quote!` is `builtins/quo
 
 ## Tests and numbers
 
-`cargo test --release -p concorde-expand` (needs `target/release/concorde-oracle` for the oracle tests, created on first run
-under `target/oracle/`). `oracle_expansions.rs` compares every item-position `macro_rules!` expansion with the exact
-traced output of concorde-oracle; `oracle_derives.rs` compares derived impl headers; `gpu_vs_cpu.rs` and
-`core_rounds.rs` compare the two interpreters; `compile_time.rs` asserts the Metal libraries build in < 1 s cold.
-`cargo run --release -p concorde-expand --example bench_expand -- --cpu-only --cpu-runs 21 --quiet --variants default,eager,nochain,strip`
-runs the CPU variants alternately (so machine load hits them alike) and prints medians; `CONCORDE_POOL=threads[,spin_us]`
-sets the expander's pool and `CONCORDE_THREADS` the parser's. Run the tests with `-- --test-threads 1` while another
+`cargo test --release -p concorde-expand -- --test-threads=1`. `oracle_expansions.rs` compares every item-position
+`macro_rules!` expansion of core, alloc and std with concorde-oracle's exact traced output (`CONCORDE_ORACLE_DIR`: a
+directory with `{core,alloc,std}/expansions.txt`, such as the main checkout's `target/oracle`; without it the test
+builds the dumps with `target/release/concorde-oracle`); `oracle_derives.rs` compares derived impl headers;
+`defer.rs` checks deferred against eager expansion and parallel against serial staging; `compile_time.rs` asserts the
+Metal libraries build in under a second cold.
+
+The Metal interpreters' twin tests need `CONCORDE_GPU_UNBOUNDED=1` and skip without it: `frag_rules.rs`'s
+`*_gpu_equal_cpu` (tiny inputs: run them first, at `CONCORDE_GPU_MAX_MS=100`, after a change to a fragment
+recognizer), `gpu_vs_cpu.rs` (core's round 0) and `core_rounds.rs` (the std graph; not a small input, so GPU safety
+rule 5 keeps it off until the kernels are bounded, `docs/GPU-SAFETY.md`).
+
+`cargo run --release -p concorde-expand --example bench_expand -- --cpu-only --cpu-runs 21 --quiet --variants
+default,eager [--pool THREADS[,SPIN_US]]` runs the CPU variants alternately (so machine load hits them alike) and
+prints medians (`CONCORDE_THREADS` sets the parser's threads). Run the tests with `--test-threads=1` while another
 process lexes with the CPU lexer's pool (two corpus loads at once can hang there).
+
+`ExpandOptions::strip_inert_attrs` (leave `#[doc]`, `#[stable]` and the other inert attributes out of item-level
+template text, 35% of the std expansions' tokens) was never exact and stayed off; the last commit with it is
+`26211dcc`.

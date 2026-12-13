@@ -148,6 +148,40 @@ low, but whether it holds the clocks up is not measured: under this load the GPU
 idle (`mk_clock`: the same burst took 2.21 ms after idling, 2.10 after the lease, 2.36 after the pump). The pump is in
 the boot window, off the critical path: expected wall payoff about 0, about 20 ms of GPU time freed.
 
+## The hybrid runtime (prototype, `crates/concorde-mk/src/hybrid.rs`)
+
+What the user's idea can be on this machine: one instruction graph, each instruction on the CPU or the GPU, run by CPU
+worker threads and bounded GPU leases at the same time, meeting at lease boundaries only.
+
+- The GPU's instructions are one queue that persists across leases. A lease (`shaders/hybrid.metal`) claims entries
+  `lo..hi` in order, where `lo` is the first entry not done and `hi` the first whose CPU inputs were not done when the
+  lease was committed (the CPU's words are visible to it because its command buffer started after they were written).
+  Its cores wait for GPU inputs through done flags with fuel, run the entry, set its flag.
+- CPU workers claim the CPU's entries in order and wait (bounded by a deadline) for their inputs. A GPU entry counts as
+  done for them only once the scheduler saw its lease complete: then its results are visible.
+- A lease that runs out of fuel just ends; the entries it claimed and did not run go to the next lease (instructions
+  are single assignment and deterministic, so running one twice is harmless). No co-residency is needed: claims are in
+  order and inputs point backwards.
+- Its twin is sequential evaluation; `tests/hybrid.rs` checks every run against it (graphs with 0, 10, 50, 90 and 100%
+  CPU instructions, both memory layouts, with and without the keep-awake lease, leases of 3 steps of fuel that end
+  before their work does).
+
+Measured (`mk_hybrid`, random graphs of 4,000 instructions, 4 GPU cores of 64 threads, 4 CPU workers, 5 runs each):
+
+| CPU share | leases | wall ms | per lease | with keep-awake: wall ms | per lease |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | 1 | 1.4-2.5 | | 1.5-1.8 | |
+| 10% | 114 | 18.4-18.8 | 162-164 us | 9.0-9.3 | 76-79 us |
+| 50% | 229 | 34.4-35.5 | 152-154 us | 16.0 | 67-70 us |
+| 90% | 140 | 20.3-20.7 | 147-148 us | 8.9-9.3 | 63-65 us |
+
+Every run equal to the twin (80 in the table, and the tests). A crossing between the CPU and the GPU costs about 150
+us, 65-80 us with the keep-awake lease, so the hybrid pays only when each lease does far more than that of GPU work
+and the CPU's share is fed in large batches: the opposite of these toy graphs, whose instructions are single adds.
+The CPU's and the GPU's results sharing cache lines (`Layout::Interleaved`) lost nothing in 40 runs and the tests; the
+runtime still keeps them in separate 256-byte regions by default (`Layout::Split`), since the GPU's write-back
+granularity is not documented.
+
 ## Safety design (what every probe kernel follows, and what a stage interpreter must)
 
 - **Fuel on every loop**, spin-waits included, set by the host. A polling step is charged 1 us (`budget::POLL_STEP_NS`,
@@ -173,7 +207,8 @@ the boot window, off the critical path: expected wall payoff about 0, about 20 m
    queue while held, held by the driver around the phases that wait on the GPU (the front). Measure std hello's front
    and the whole build A/B, and the determinism gate. Check that it does not hold the GPU lock or the clocks of other
    processes in a way the user notices (one thread spinning; power).
-2. **A stage interpreter for (C)**: `concorde-mk`'s VM is the seed. An instruction becomes "run kernel K over items
+2. **A stage interpreter for (C)**: `concorde-mk`'s VM is the seed, and its hybrid runtime the shape of the boundary
+   (a queue that persists across leases, done flags, relaunch on fuel). An instruction becomes "run kernel K over items
    lo..hi of table T" (a whole threadgroup per instruction, so the 1 us fixed cost buys a few thousand items), the
    schedule is a queue the CPU writes before the lease, dependencies are counters with fuel, a lease runs as many
    instructions as its fuel allows and the CPU relaunches it for the rest. Build its CPU twin first (rule 0).

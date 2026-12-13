@@ -17,6 +17,7 @@ and every example refuses to start while the GPU tripwire is set. Run one at a t
 | `mk_resident` | 5 | threadgroups alive at once (256 and 1,024 threads; 0, 16, 32 KiB), then a fueled grid barrier at and past that number |
 | `mk_vm` | 6 | the tiny VM's cost per instruction and per cross-core wait, against dependent dispatches and command buffers; the VM without its fences or `coherent(device)` |
 | `mk_clock` | 7 | whether the keep-awake lease holds the clocks up like the boot's pump |
+| `mk_hybrid` | - | the hybrid runtime prototype (`src/hybrid.rs`): random graphs split between CPU workers and GPU leases, against the twin, per CPU share and layout, with and without the keep-awake lease |
 | `mk_msl` | - | which memory-model features the OS's Metal compiler accepts (compile only) |
 
 ```
@@ -27,5 +28,6 @@ cargo test --release -p concorde-mk -- --test-threads=1
 
 `tests/vm.rs` checks the VM against its CPU twin (`vm::Program::run_cpu`) on chains and random graphs in both
 schedules (per-core streams and one claimed queue), that the twin equals plain sequential evaluation, and that a
-deadlock ends on fuel on both. `base::Awake` is the keep-awake lease: a one-thread kernel kept running on a queue of
-its own while its handle lives.
+deadlock ends on fuel on both. `tests/hybrid.rs` checks the hybrid runtime against sequential evaluation, including
+leases that run out of fuel and are relaunched. `base::Awake` is the keep-awake lease: a one-thread kernel kept
+running on a queue of its own while its handle lives.

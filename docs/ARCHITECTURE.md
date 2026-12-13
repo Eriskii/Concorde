@@ -59,7 +59,9 @@ above codegen.
 - **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
   our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
   no instruction selection or register allocation search on the critical path.
-- **Few round trips.** A CPU round trip costs ~0.2 ms; a dependent dispatch ~1 us. Stages encode into one
+- **Few round trips.** A CPU round trip costs ~0.2 ms; a dependent dispatch ~1 us. A running kernel and the CPU
+  cannot see each other's writes until its command buffer ends, and a tiny round trip is mostly the GPU starting the
+  work (95-117 us; 29-57 us while a one-thread lease keeps the GPU busy): `docs/MEGAKERNEL.md`. Stages encode into one
   command buffer, with counts kept on the GPU (`Len::device` + indirect dispatch, ~4.5 us per op). Read sizes
   back only when unavoidable; prefer worst-case-bounded allocation plus a GPU overflow flag.
 - **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation). The profile-guided

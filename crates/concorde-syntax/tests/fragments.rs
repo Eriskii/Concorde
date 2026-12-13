@@ -253,3 +253,15 @@ fn malformed_closure_after_brace_macro_is_an_error() {
     let (_, _, errors) = parse_edition(&[("{ unit! {} | X }", ENTRY_EXPR), ("x.use.", ENTRY_EXPR)], 2024);
     assert_eq!(errors, 2);
 }
+
+/// A statement list of any size parses as one fragment (its unit is cut into chunks): every statement is a root.
+#[test]
+fn big_statement_list_fragment() {
+    let step = "s = s.wrapping_add(id(x) + 1); b = b ^ (id(x as u8) < 7) as u8; w = w + id(x as u16) as u32 * 3; \
+                x = id(x) + 1;";
+    let big: String = (0..480).map(|_| step).collect();
+    let (roots, _, errors) = parse_edition(&[(&big, ENTRY_STMTS)], 2024);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0].len(), 4 * 480);
+    assert!(roots[0].iter().all(|&k| k == STMT_SEMI));
+}

@@ -211,7 +211,7 @@ fn define_entries(a: &mut Asm, g: &G, _x: &ExprSets) {
     let entry = |a: &mut Asm, which: u32, name: &str, body: &dyn Fn(&mut Asm)| {
         let rule = a.rule();
         a.def(rule, name);
-        let top = if which == ENTRY_BODY_BASE { CTX_TOP } else { 0 };
+        let top = if which == ENTRY_BODY_BASE || which == ENTRY_STMTS { CTX_TOP } else { 0 };
         a.ctx(CTX_INLINE | top, CTX_INLINE | CTX_TOP);
         body(a);
         finish(a);
@@ -224,7 +224,16 @@ fn define_entries(a: &mut Asm, g: &G, _x: &ExprSets) {
         entry(a, which, name, &|a| a.callx(r.expr, 0, CTX_ALL));
     }
     entry(a, ENTRY_BODY_BASE + 4, "body_const_arg", &|a| a.call(r.const_arg_inline));
-    entry(a, ENTRY_STMTS, "chunk_stmts", &|a| a.call(r.stmts));
+    // A statement list: a chunk of a block, or the output of a macro in statement position, which may be any size
+    // (480 statements of one expansion ran out of the unit's instruction budget, `isa::unit_fuel`). A big one is cut
+    // into chunks as a block's contents are (`CTX_TOP`: a list that cannot be cut is parsed here, not queued again).
+    entry(a, ENTRY_STMTS, "chunk_stmts", &|a| {
+        let done = a.label();
+        a.splitbody(0, done);
+        a.ctx(0, CTX_TOP);
+        a.call(r.stmts);
+        a.bind(done);
+    });
     entry(a, ENTRY_ELEMS, "chunk_elems", &|a| a.call(r.elem_list));
     entry(a, ENTRY_ARMS, "chunk_arms", &|a| a.call(r.arms));
     entry(a, ENTRY_FIELDS, "chunk_fields", &|a| a.call(r.fields));

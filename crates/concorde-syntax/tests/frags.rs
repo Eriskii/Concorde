@@ -121,6 +121,20 @@ fn many_units_with_long_bodies_split_alike() {
     compare(&frags, true);
 }
 
+/// A macro's output in statement position is one `ENTRY_STMTS` unit of any size: 480 statements of four
+/// assignments ran out of the unit's instruction budget (an error the front ignored then, so the statements after
+/// about 300 were dropped). Big lists are cut into chunk units like a block's contents, on both sides.
+#[test]
+fn big_statement_list_fragments_are_cut() {
+    let step = "s = s.wrapping_add(id(x) + 1); b = b ^ (id(x as u8) < 7) as u8; w = w + id(x as u16) as u32 * 3; \
+                x = id(x) + 1;";
+    let big: String = (0..480).map(|_| step).collect();
+    let lets: String = (0..2000).map(|i| format!("let v{i}: u64 = {i}; s += v{i};")).collect();
+    let frags: Vec<(&str, u32)> = vec![(&big, ENTRY_STMTS), (&lets, ENTRY_STMTS), ("let a = 1;", ENTRY_STMTS)];
+    compare(&frags, true);
+    compare(&frags, false);
+}
+
 /// Bodies nested four deep (and errors and unbalanced delimiters inside nested bodies): the body passes in the units
 /// pass's batch (`concorde_syntax::deep`), and the passes after them, give the CPU twin's arena and errors.
 #[test]

@@ -63,7 +63,9 @@ pub fn unit_error_message(program: &Program, code: u32, stack_words: u32) -> Str
         ERR_SKIPG | ERR_ENTER | ERR_EXIT => "unbalanced or unexpected delimiter".to_string(),
         ERR_SKIPX => "expected an expression".to_string(),
         ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
-        f if f & 0xFFF0_0000 == ERR_FUEL => format!("{NO_PROGRESS} {}", program.describe(f & 0xF_FFFF)),
+        f if f & 0xFFF0_0000 == ERR_FUEL => {
+            format!("{NO_PROGRESS} {} (out of its instruction budget)", program.describe(f & 0xF_FFFF))
+        }
         pc => program.describe(pc),
     }
 }

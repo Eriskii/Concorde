@@ -13,8 +13,8 @@ pub mod synth;
 mod tait;
 
 pub use bodies::{
-    BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, prepare, prepare_batch, prepare_defs,
-    prepare_flat, prepare_sig_consts, resolve_flat, why,
+    BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
+    prepare_defs, prepare_flat, prepare_sig_consts, resolve_flat, why,
 };
 
 use crate::ast::{Body, NONE};

@@ -8,7 +8,7 @@
 //! flattens every taken body again and fails on a difference.
 
 use super::flatten::{flatten_const, flatten_fn};
-use super::par_map;
+use super::par_map_threads;
 use crate::ast::{Body, NONE, k};
 use concorde_expand::driver::Expander;
 use std::sync::Mutex;
@@ -53,7 +53,7 @@ impl PreFlat {
                 ok.then_some((owner, leaf))
             })
             .collect();
-        let flat = par_map(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
+        let flat = par_map_threads(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
         let index = pairs.iter().enumerate().map(|(i, &p)| (p, i as u32)).collect();
         let slots = flat.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let check = std::env::var_os("CONCORDE_EARLY_FLATTEN").is_some_and(|v| v == "check");

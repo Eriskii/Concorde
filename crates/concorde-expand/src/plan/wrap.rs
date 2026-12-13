@@ -53,6 +53,16 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
     }
 }
 
+/// Whether tokens `lo`, `lo + 1` are an empty invisible group (an empty `vis` passed on: `skip_vis`). GPU twin:
+/// `empty_group` in `plan.metal`.
+pub(super) fn empty_group(t: &Toks, lo: usize) -> bool {
+    lo + 1 < t.kind.len()
+        && t.kind[lo] == kind::OPEN_PAREN
+        && t.flags[lo] & F_INVIS != 0
+        && t.kind[lo + 1] == kind::CLOSE_PAREN
+        && t.flags[lo + 1] & F_INVIS != 0
+}
+
 /// Whether tokens `lo..hi` are one block-like expression ending at `hi`: a block (also `unsafe`, `const`, labeled),
 /// `loop`, `while`, `for`, `match`, or `if` with its `else` chain (rustc's `expr_requires_semi_to_be_stmt` is false for
 /// it). rustc decides statement and match-arm boundaries looking through an interpolated expression's invisible

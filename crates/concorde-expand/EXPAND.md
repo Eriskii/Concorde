@@ -44,7 +44,8 @@ statement); an `expr` takes outer attributes before an operand (`#[a] 1 + #[b] 2
 before a closing delimiter or `;` (`inner!($vis)`, where no parsed code has a visibility) is an empty invisible
 group (`VF_EMPTY_GROUP` on its `T_VAR`), which `skip_vis` takes as a visibility: rustc passes every fragment as an
 invisible group, so `inner!`'s `$v:vis` matches it (elsewhere an empty `vis` stays nothing, as the parser knows no
-invisible delimiters). Transcriber ops: `T_COPY` (runs of definition tokens per context
+invisible delimiters; so does the group `inner!` matched when it substitutes `$v` before an item: pin-project-lite's
+`$proj_vis fn project` of a private struct, `plan` and `plan.metal`'s `empty_group`). Transcriber ops: `T_COPY` (runs of definition tokens per context
 class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
 match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The

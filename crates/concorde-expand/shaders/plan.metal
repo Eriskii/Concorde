@@ -149,6 +149,12 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
     return 0u;
 }
 
+// Whether tokens lo, lo + 1 are an empty invisible group (an empty `vis` passed on); CPU twin `wrap::empty_group`.
+inline bool empty_group(device const uchar* kind, device const uchar* flg, uint lo) {
+    return kind[lo] == K_OPEN_PAREN && (flg[lo] & F_INVIS) != 0 && kind[lo + 1u] == K_CLOSE_PAREN &&
+           (flg[lo + 1u] & F_INVIS) != 0;
+}
+
 inline uint num_off(uint k) {
     if (k < 10) return k;
     if (k < 100) return 10 + (k - 10) * 2;
@@ -180,6 +186,7 @@ inline uint plan_run(thread PCx& c, thread Emit& e, device const uchar* kind, de
             uint2 r;
             if (t_lookup(c, ins.y, idx, depth, r) != 0) return PS_BAD_REPEAT;
             uint fk = bi_frag(c, ins.y);
+            if (fk == FK_VIS && r.y == r.x + 2u && empty_group(kind, flg, r.x)) r.y = r.x;
             uint w = wrap_for(fk, fl, kind, flg, aux, r.x, r.y);
             uint at = min(r.x, total_toks - 1);
             if (w == 1u) {

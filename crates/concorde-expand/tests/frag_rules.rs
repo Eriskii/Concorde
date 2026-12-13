@@ -177,3 +177,67 @@ fn empty_vis_gpu_equal_cpu() {
         }
     }
 }
+
+/// The empty invisible group another macro's `$v:vis` matched is empty again when that macro substitutes it before an
+/// item (pin-project-lite forwards a private struct's `$vis` into `$proj_vis fn project`), and a new group before a
+/// closing delimiter.
+const FWD: &str = "macro_rules! outer { ($v:vis struct) => { inner!([$v] fn) }; } \
+                   macro_rules! inner { ([$v:vis] fn) => { $v fn f() {} again!([$v]) }; } outer!(struct);";
+
+/// `outer!`'s output and the arguments of the `inner!` call in it.
+fn fwd_inner_args(lab: &mut Lab) -> (u32, (usize, usize)) {
+    let outs = vis_outputs(lab);
+    let (lo, _) = outs[0];
+    // `inner ! ( [ <(> <)> ] fn )`
+    let close = group_end(&lab.toks.view(), lo + 2, lab.toks.len());
+    (lab.names["inner"], (lo + 3, close))
+}
+
+#[test]
+fn forwarded_empty_vis_is_nothing_before_an_item() {
+    let mut lab = Lab::new(FWD);
+    let (inner, args) = fwd_inner_args(&mut lab);
+    let mut scr = MatchScratch::new(MatchCaps::default());
+    let e = expand_rules(&lab.prog, inner, &mut lab.toks, &lab.src, args, 100, &mut scr).expect("inner! matches");
+    let t = &lab.toks;
+    // `fn f ( ) { } again ! ( [ <(> <)> ] )`
+    assert_eq!(e.hi - e.lo, 14, "{}", lab.pretty(e.lo, e.hi));
+    assert_eq!((t.kind[e.lo], t.aux[e.lo]), (kind::IDENT, concorde_lex::sym::KW_FN), "{}", lab.pretty(e.lo, e.hi));
+    for (j, want) in [(e.lo + 10, kind::OPEN_PAREN), (e.lo + 11, kind::CLOSE_PAREN)] {
+        assert_eq!((t.kind[j], t.flags[j] & F_INVIS != 0), (want, true), "{}", lab.pretty(e.lo, e.hi));
+    }
+}
+
+/// The Metal transcriber drops the forwarded group too (tiny input, GPU safety rule 0).
+#[test]
+fn forwarded_empty_vis_gpu_equal_cpu() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let mut lab = Lab::new(FWD);
+    let (inner, args) = fwd_inner_args(&mut lab);
+    let caps = GpuCaps::default();
+    let mut mctx = MetalContext::empty().unwrap();
+    mctx.set_source_salt(Some(format!("f{}", std::process::id())));
+    gpu::register(&mut mctx).unwrap();
+    let mut g = GpuExpander::new(&mctx, caps, lab.toks.len() + 4096).unwrap();
+    g.sync_program(&lab.prog).unwrap();
+    g.sync_tokens(&lab.toks, &lab.src).unwrap();
+    let jobs = [RuleJob { macro_id: inner, args: (args.0 as u32, args.1 as u32) }];
+    let mut gpu_toks = lab.toks.clone();
+    let res = g.expand(&jobs, &[100], &mut gpu_toks, true).unwrap();
+    let mut scr = MatchScratch::new(MatchCaps::default());
+    let e = expand_rules(&lab.prog, inner, &mut lab.toks, &lab.src, args, 100, &mut scr).unwrap();
+    assert_eq!(res[0].status, PS_OK);
+    let (a, n) = (res[0].out_lo as usize, res[0].n_tok as usize);
+    assert_eq!(n, e.hi - e.lo);
+    for k in 0..n {
+        let (c, gg) = (e.lo + k, a + k);
+        assert_eq!(
+            (gpu_toks.kind[gg], gpu_toks.flags[gg], gpu_toks.aux[gg], gpu_toks.ctx[gg]),
+            (lab.toks.kind[c], lab.toks.flags[c], lab.toks.aux[c], lab.toks.ctx[c]),
+            "token {k}"
+        );
+    }
+}

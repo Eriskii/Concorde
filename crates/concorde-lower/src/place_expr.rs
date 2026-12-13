@@ -205,6 +205,16 @@ impl Fx<'_, '_, '_> {
 
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
+        // An extern static the program does not define is a library's data symbol: its address is bound by dyld
+        // (`GlobalAddr` of its import).
+        if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local")
+        {
+            let name = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
+            let imp = self.b.m.import(&format!("_{name}"));
+            let p = self.tmp(TY_PTR);
+            self.b.got_addr(p, imp);
+            return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t));
+        }
         let off = self.cx.static_data(self.b.m, def, t)?;
         let p = if off & crate::item::TLV != 0 {
             self.b.tls_addr(off & !crate::item::TLV)

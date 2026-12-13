@@ -41,12 +41,17 @@ pub fn define(g: &mut Gen) {
         a.st(3, 0, SP, S_D);
         g.def(OP_PTRIDX, TY_I64, sh, a);
     }
-    // FrameAddr: d = sp + a (a < 16 MiB)
+    // FrameAddr: d = sp + a (a < 16 MiB); variant 1: any `a` (a frame past 16 MiB).
     let mut a = Asm::new();
     a.add_hole(true, 0, SP, false, K_ADD12_LO, S_A);
     a.add_hole(true, 0, 0, true, K_ADD12_HI, S_A);
     a.st(3, 0, SP, S_D);
     g.def(OP_FRAMEADDR, TY_PTR, 0, a);
+    let mut a = Asm::new();
+    a.movz_hole(true, 0, 0, S_A).movk_hole(true, 0, 1, S_A);
+    a.add_ext(0, SP, 0);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_FRAMEADDR, TY_PTR, 1, a);
     // ParamAddr: d = x29 + a (a < 4096)
     let mut a = Asm::new();
     a.add_hole(true, 0, FP, false, K_ADD12, S_A);
@@ -60,6 +65,14 @@ pub fn define(g: &mut Gen) {
         a.st(3, 0, SP, S_D);
         g.def(code, TY_PTR, sub, a);
     }
+    // GlobalAddr sub 2: the address import `a` is bound to (a data symbol of a library: an extern static), loaded
+    // from its GOT entry.
+    let mut a = Asm::new();
+    a.adrp_hole(0, S_GOT_A);
+    a.ld(3, Ext::Zero, 0, 0, S_NONE);
+    a.hole(K_PAGEOFF3, S_GOT_A);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_GLOBALADDR, TY_PTR, 2, a);
     // TlsAddr: d = &thread_local[a]: x0 = descriptor, call its thunk (`tlv_get_addr`, installed by dyld), result in x0.
     let mut a = Asm::new();
     a.adrp_hole(0, S_TVAR_A);
@@ -68,11 +81,26 @@ pub fn define(g: &mut Gen) {
     a.blr(16);
     a.st(3, 0, SP, S_D);
     g.def(OP_TLSADDR, TY_PTR, 0, a);
-    // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it.
+    // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it; variant 1 (a frame
+    // of 16 KiB or more): `a | b << 32` bytes (< 256 TiB), the stack probed every 4 KiB on the way down (as rustc's
+    // inline stack probes: a frame larger than the guard page cannot jump over it), x16 the size, x17 the new `sp`.
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);
     a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
     a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
     g.def(OP_PROLOGUE, TY_I64, 0, a);
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.movz_hole(true, 16, 0, S_IMM64).movk_hole(true, 16, 1, S_IMM64).movk_hole(true, 16, 2, S_IMM64);
+    a.sub_ext(17, SP, 16);
+    a.addsub_imm(true, false, true, SP, SP, 1, true);
+    a.cmp_sp(17);
+    a.b_cond_skip(9, 3);
+    a.raw(0xF900_03FF, "str xzr, [sp]");
+    a.raw(0x17FF_FFFC, "b #-16");
+    a.mov_sp_from(SP, 17);
+    a.raw(0xF900_03FF, "str xzr, [sp]");
+    g.def(OP_PROLOGUE, TY_I64, 1, a);
 }

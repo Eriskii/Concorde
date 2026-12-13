@@ -52,6 +52,25 @@ impl<'m> Fx<'_, '_, 'm> {
         live.into_iter().map(|x| x.1).collect()
     }
 
+    /// Whether a part of a value being made (`arg_ents`: a field made in its place, `hold_part`) lies in the `n` bytes
+    /// at `p`.
+    pub fn parts_in(&self, p: Pl, n: u32) -> bool {
+        use crate::fx::Base;
+        self.arg_ents.iter().any(|e| {
+            let (a, b) = (e.pl, p);
+            let (x, y) = match (a.b, b.b) {
+                (Base::Fr(x), Base::Fr(y)) | (Base::Far(x), Base::Far(y)) => (x + a.off, y + b.off),
+                (Base::Ptr(s), Base::Ptr(t)) | (Base::Obj(s), Base::Obj(t)) | (Base::Huge(s), Base::Huge(t))
+                    if s == t =>
+                {
+                    (a.off, b.off)
+                }
+                _ => return false,
+            };
+            x >= y && x < y + n.max(1)
+        })
+    }
+
     /// Drops what a jump out of a loop or labeled block leaves (`ents_from`), without removing anything.
     pub fn drop_exit(&mut self, depth: usize, marks: (usize, usize)) -> R<()> {
         let ents = self.ents_from(depth, marks);
@@ -92,7 +111,7 @@ impl<'m> Fx<'_, '_, 'm> {
         if self.temps.is_empty()
             && self.arg_ents.is_empty()
             && self.scopes.iter().all(|s| s.is_empty())
-            && self.coro.is_none()
+            && !self.in_coro()
         {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
@@ -116,7 +135,7 @@ impl<'m> Fx<'_, '_, 'm> {
         let mark = self.arg_ents.len();
         let mut vals = Vec::with_capacity(nodes.len());
         for (i, &a) in nodes.iter().enumerate() {
-            let (v, t) = self.expr_t(a)?;
+            let (v, t) = self.arg_value(a)?;
             if self.unwinds && i + 1 < nodes.len() && self.cx.needs_drop(t) {
                 let pl = match v {
                     V::Mem(p) => Some(p),
@@ -134,6 +153,28 @@ impl<'m> Fx<'_, '_, 'm> {
         }
         self.arg_ents.truncate(mark);
         Ok(vals)
+    }
+
+    /// The value of argument `a`. One passed by pointer that is no place (a call, an aggregate, a block) is made in
+    /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
+    fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
+        use crate::expr::V;
+        if self.in_coro() || !crate::expr::dest_on() || !self.takes_dest(a) {
+            return self.expr_t(a);
+        }
+        let t = self.nty(a)?;
+        let tl = self.tl(t)?;
+        if crate::abi::Abi::of(&tl) != crate::abi::Abi::Ind || self.tb.adj.get(&a).is_some_and(|x| !x.is_empty()) {
+            return self.expr_t(a);
+        }
+        let p = self.obj(tl.size, tl.align);
+        let (v, t) = self.expr_dest(a, Some(p))?;
+        if let V::Mem(q) = v
+            && crate::expr::same_pl(p, q)
+        {
+            self.built_args.push(p);
+        }
+        Ok((v, t))
     }
 
     /// A part of an aggregate being built (a field of a struct literal or tuple, an array element), stored at `pl`:
@@ -202,8 +243,10 @@ impl<'m> Fx<'_, '_, 'm> {
             }
             self.b.place(blk);
             self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
-            if self.coro.is_some() {
+            if self.in_coro() {
                 self.coro_set_state(crate::coro::POISONED);
+            }
+            if self.coro.is_some() {
                 self.coro_dead_all_but(&live);
             }
             self.b.br(next);

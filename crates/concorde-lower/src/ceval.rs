@@ -523,21 +523,37 @@ impl Cx<'_> {
         let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut statics = 0;
         loop {
-            // The statics the lowered code addresses hold their values (a const may read an immutable static).
+            // The statics the lowered code addresses get their values when the run first reads them (a const may read
+            // an immutable static): one whose address is all that is taken is not evaluated (`static A: &T = &B` with
+            // `B` pointing back at `A`).
             while statics < self.static_list.len() {
                 let (def, off, t) = self.static_list[statics];
+                // (An extern static's address is no value the data image can hold here.)
+                if self.is_foreign(def) {
+                    return Err(format!("takes the address of extern static {}", self.path(def)));
+                }
+                let len = self.tl(t)?.size;
+                st.pending.push((off, len.max(1), statics as u32));
                 statics += 1;
+            }
+            st.statics =
+                self.items.iter().filter(|it| it.kind == crate::merge::ik::STATIC).map(|it| (it.off, it.len)).collect();
+            let ready = |g: u32| lowered.contains(&g);
+            let out = Interp::new(m, st, &ready).run();
+            if out.is_err()
+                && let Some(i) = st.need_static.take()
+            {
+                let (def, off, t) = self.static_list[i as usize];
                 let v = self.eval_key(Key::item(def, vec![]), t).map_err(|e| format!("reads a static: {e}"))?;
                 if self.ceval.need.is_some() {
                     return Err(NEEDED.into());
                 }
                 self.install_at(m, off, &v)?;
+                st.pending.retain(|p| p.2 != i);
+                st.resume_with_static(m, off, v.bytes.len() as u32);
+                continue;
             }
-            st.statics =
-                self.items.iter().filter(|it| it.kind == crate::merge::ik::STATIC).map(|it| (it.off, it.len)).collect();
-            let ready = |g: u32| lowered.contains(&g);
-            let out = Interp::new(m, st, &ready).run()?;
-            match out {
+            match out? {
                 Outcome::Need(g) => {
                     // Functions of the scratch module are declared in worklist order.
                     let k = self.queue.get(g as usize).cloned().ok_or("const eval: call of an undeclared function")?;

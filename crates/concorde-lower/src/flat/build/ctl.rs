@@ -23,10 +23,29 @@ impl Fb<'_, '_, '_> {
         self.ins(op::LOAD_V, &[dst, l.size, l.sc], 32)
     }
 
+    /// `Fx::result_dst_at`: the place `expr_dest` gave node `n`'s value, else `result_dst`.
+    fn result_dst_at(&mut self, n: u32, t: u32) -> B<(u32, super::Tl)> {
+        let l = self.tl(t)?;
+        if let Some(p) = self.take_dest(n, l.size) {
+            return Ok((p, l));
+        }
+        self.result_dst(t)
+    }
+
+    /// `Fx::ret_place`: the sret place (`PARAM_PL` of the sret pointer, which emits nothing) when the result is
+    /// returned through memory.
+    pub(super) fn ret_place(&mut self) -> B<u32> {
+        let l = self.tl(self.ret_ty)?;
+        if Self::abi(l.size) != 3 {
+            return Ok(NONE);
+        }
+        self.ins(op::PARAM_PL, &[0, 3], 8)
+    }
+
     /// `Fx::expr_into`: `n`'s value stored into `dst` (or only computed).
     fn expr_into(&mut self, n: u32, dst: u32) -> B<()> {
-        let v = self.expr_t(n)?;
-        if dst != NONE {
+        let (v, taken) = self.expr_dest(n, dst)?;
+        if dst != NONE && !taken {
             let vl = self.tl(v.t)?;
             self.ins(op::STORE_V, &[dst, v.i, vl.size], 32)?;
         }
@@ -47,7 +66,7 @@ impl Fb<'_, '_, '_> {
         if fl & k::F_CONST != 0 {
             return Err(bail!());
         }
-        let (dst, l) = self.result_dst(t)?;
+        let (dst, l) = self.result_dst_at(n, t)?;
         if fl & k::F_BLOCK_LABEL != 0 {
             return Err(bail!());
         }
@@ -114,7 +133,7 @@ impl Fb<'_, '_, '_> {
 
     pub(super) fn if_expr(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
-        let (dst, l) = self.result_dst(t)?;
+        let (dst, l) = self.result_dst_at(n, t)?;
         let tb = self.tb;
         let kids: Vec<u32> = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).collect();
         let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
@@ -185,7 +204,7 @@ impl Fb<'_, '_, '_> {
     /// `Fx::loop_expr` for `loop` and `while` (`for` stops the walk).
     pub(super) fn loop_expr(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
-        let (dst, l) = self.result_dst(t)?;
+        let (dst, l) = self.result_dst_at(n, t)?;
         let tb = self.tb;
         let all: Vec<u32> = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).collect();
         let label =
@@ -242,7 +261,9 @@ impl Fb<'_, '_, '_> {
     pub(super) fn return_expr(&mut self, n: u32) -> B<u32> {
         let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
             let c = self.kid(n, 0)?;
-            Some(self.expr_t(c)?)
+            let dst = self.ret_place()?;
+            let (v, taken) = self.expr_dest(c, dst)?;
+            (!taken).then_some(v)
         } else {
             None
         };

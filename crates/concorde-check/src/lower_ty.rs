@@ -99,7 +99,8 @@ impl Chk<'_> {
             k::TY_REF => {
                 let inner = b.children(n).find(|&c| b.kind[c as usize] != k::LIFETIME).unwrap();
                 let t = self.lower_ty(bi, inner);
-                self.ref_(t, b.fl(n) & k::F_PTR_MUT != 0)
+                let r = self.ref_(t, b.fl(n) & k::F_PTR_MUT != 0);
+                if b.fl(n) & k::F_TY_PIN != 0 { self.pin_(r) } else { r }
             }
             k::TY_PTR => {
                 let inner = b.children(n).next().unwrap();

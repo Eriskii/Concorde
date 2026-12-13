@@ -465,7 +465,7 @@ pub(crate) fn measured(
             }
             match op.code {
                 OP_CALL | OP_TAILCALL | OP_FUNCADDR => mine.push(op.a),
-                OP_GLOBALADDR if op.flags & 1 == 0 => mine.push(REF_DATA | op.a),
+                OP_GLOBALADDR if op.flags & 7 == 0 => mine.push(REF_DATA | op.a),
                 _ => {}
             }
             words += stencils.op_words(op);

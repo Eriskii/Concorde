@@ -587,9 +587,14 @@ impl Fx<'_, '_, '_> {
             prefix.pop();
             r?;
             let _ = inner;
-            // `Drop for Box` frees it; its fields (a custom allocator) are dropped after, as the box's glue does.
+            // `Drop for Box` frees it; its fields (a custom allocator) are dropped after, as the box's glue does (awaited
+            // in an `async` body when they need async drop).
             self.drop_impl(pl, t)?;
-            self.drop_field_values(pl, t)?;
+            if self.async_drops() && self.cx.needs_async_drop(t) {
+                self.async_drop_box_fields(pl, t)?;
+            } else {
+                self.drop_field_values(pl, t)?;
+            }
         } else {
             match self.cx.kind_of(t) {
                 Kind::Adt(a) if a.variants.len() > 1 => {

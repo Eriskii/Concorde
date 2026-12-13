@@ -50,3 +50,18 @@ kernel void tx_write_tex(device const uint* b [[buffer(0)]], texture2d<uint, acc
     }
     t.write(uint4(b[g.y * p.w + g.x], 0, 0, 0), g);
 }
+
+// The same fold over the column narrowed to bytes (a u8 column of the same W x H values).
+kernel void tx_read_buf8(device const uchar* b [[buffer(0)]], device uint* out [[buffer(1)]],
+                         constant TxP& p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    uint rows = p.h / max(p.k, 1u);
+    if (g.x >= p.w || g.y >= rows) {
+        return;
+    }
+    uint k = min(p.k, TX_K_CAP);
+    uint acc = 0;
+    for (uint i = 0; i < k; i++) {
+        acc = acc * 31u + uint(b[(g.y * k + i) * p.w + g.x]);
+    }
+    out[g.y * p.w + g.x] = acc;
+}

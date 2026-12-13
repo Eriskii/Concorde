@@ -22,7 +22,7 @@ use concorde_mk::budget;
 use concorde_mk::rig::{Cmd, Rig, refuse_if_tripped, wait};
 
 pub const SRC: &str = include_str!("../shaders/tex.metal");
-pub const KERNELS: &[&str] = &["tx_read_buf", "tx_read_tex", "tx_write_tex"];
+pub const KERNELS: &[&str] = &["tx_read_buf", "tx_read_tex", "tx_write_tex", "tx_read_buf8"];
 pub const K_CAP: u32 = 256;
 /// The rate copies are charged at for their worst case (bytes per ms): 20 GB/s.
 const COPY_BYTES_PER_MS: f64 = 20e6;
@@ -186,6 +186,37 @@ impl Tex {
             enc.endEncoding();
         })?;
         Ok((ms, out.as_slice()[..w * rows].to_vec()))
+    }
+
+    /// The fold over the column narrowed to bytes (`tx_read_buf8`); returns (GPU ms, the folds), equal to
+    /// `fold_twin` of the widened values.
+    pub fn read8(&self, buf: &GpuBuffer<u8>, w: usize, h: usize, k: usize) -> Result<(f64, Vec<u32>), String> {
+        let k = k.min(K_CAP as usize);
+        let rows = h / k;
+        let out: GpuBuffer<u32> = self.rig.ctx.alloc_zeroed((w * rows).max(16))?;
+        let p = TxP { w: w as u32, h: h as u32, k: k as u32 };
+        let ms = self.run("tx_read_buf8", read_worst_ms(w, h, k), |cmd| {
+            let enc = cmd.computeCommandEncoder().expect("compute encoder");
+            enc.setComputePipelineState(self.rig.pso("tx_read_buf8"));
+            // SAFETY: resources retained by the command buffer; `p` is plain data.
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(buf.raw()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(out.raw()), 0, 1);
+                enc.setBytes_length_atIndex(std::ptr::NonNull::from(&p).cast(), std::mem::size_of::<TxP>(), 2);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: w.div_ceil(32), height: rows.div_ceil(8), depth: 1 },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            enc.endEncoding();
+        })?;
+        Ok((ms, out.as_slice()[..w * rows].to_vec()))
+    }
+
+    pub fn upload8(&self, v: &[u8]) -> Result<GpuBuffer<u8>, String> {
+        let mut b: GpuBuffer<u8> = self.rig.ctx.alloc_zeroed(v.len().max(16))?;
+        b.as_mut_slice()[..v.len()].copy_from_slice(v);
+        Ok(b)
     }
 
     pub fn upload(&self, v: &[u32]) -> Result<GpuBuffer<u32>, String> {

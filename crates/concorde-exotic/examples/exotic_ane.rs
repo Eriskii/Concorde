@@ -1,5 +1,6 @@
 //! Bitset dataflow (slot liveness) on the Neural Engine: `cargo run --release -p concorde-exotic --example exotic_ane --
-//! [shapes | attrs B M K N | tile N F R T batched|slices MODULE.dump | all N R T batched|slices MODULE.dump]`.
+//! [shapes | attrs B M K N | tile N F R T batched|slices MODULE.dump | all N R T batched|slices MODULE.dump |
+//! loop SECONDS N R T MODULE.dump]`.
 //!
 //! - `shapes`: which batched products compile (`[1, B, 8, 8] x [1, B, 8, 32]` and friends), checked against the CPU;
 //! - `tile`: one tile program on the first functions of the real data, against the twin, with the call's wall time,
@@ -42,6 +43,11 @@ fn main() {
             let batched = args.get(4).map(|s| s.as_str()) == Some("batched");
             let p = problems(args.get(5).expect("MODULE.dump"));
             all(&ane, &p, n, r, t, batched);
+        }
+        "loop" => {
+            let (secs, n, r, t) = (num(1, 60), num(2, 64), num(3, 8), num(4, 256));
+            let p = problems(args.get(5).expect("MODULE.dump"));
+            run_loop(&ane, &p, secs as f64, n, r, t);
         }
         other => panic!("unknown probe {other}"),
     }
@@ -258,5 +264,44 @@ fn all(ane: &Ane, p: &Problems, n: usize, r: usize, t: usize, batched: bool) {
         .count();
     println!(
         "all: {total} functions in {calls} calls; engine calls {eval_ms:.1} ms of wall (our thread's CPU in them {thread_ms:.1} ms, aned's {aned_ms:.0} ms over the run); zeroing {zero_ms:.1} ms, packing the ones {pack_ms:.1} ms, reading back {unpack_ms:.1} ms (one thread); {wall_ms:.0} ms in all with the compiles; {bad} functions differ from the CPU"
+    );
+}
+
+/// The whole pipeline of `all` (zero, pack, call, read back; batched tiles) over and over for `secs` seconds: the
+/// engine kept busy beside a build (`tools/overlap.py`). Prints the passes made and the engine's share of the wall.
+fn run_loop(ane: &Ane, p: &Problems, secs: f64, n: usize, r: usize, t: usize) {
+    let progs: Vec<(Shape, Program)> = [32usize, 64]
+        .iter()
+        .map(|&f| {
+            let s = Shape { n, f, r, t, batched: true };
+            (s, compile(ane, s).expect("compile"))
+        })
+        .collect();
+    let mut got = vec![0u64; p.words()];
+    let start = Instant::now();
+    let (mut passes, mut eval_s) = (0usize, 0.0);
+    println!("ready");
+    while start.elapsed().as_secs_f64() < secs {
+        for (s, prog) in &progs {
+            let fs = small_set(p, s.f);
+            let (sb, ub, db) = surfaces(prog);
+            for chunk in fs.chunks(s.funcs_per_call()) {
+                sb.fill(0);
+                ub.fill(0);
+                db.fill(0);
+                pack_sparse(p, chunk, *s, sb, ub, db);
+                let t0 = Instant::now();
+                prog.eval().expect("eval");
+                eval_s += t0.elapsed().as_secs_f64();
+                unpack(chunk, *s, output(prog), &mut got);
+            }
+        }
+        passes += 1;
+    }
+    let wall = start.elapsed().as_secs_f64();
+    println!(
+        "loop: {passes} passes over the set in {wall:.1} s ({:.1} ms a pass), engine calls {:.0}% of the wall",
+        wall * 1e3 / passes as f64,
+        100.0 * eval_s / wall
     );
 }

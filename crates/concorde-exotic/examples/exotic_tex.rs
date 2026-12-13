@@ -93,6 +93,24 @@ fn run_one(tex: &Tex, name: &str, data: &[u32], w: usize, h: usize, k: usize, ru
         let m = median(&ms[v]);
         line += &format!(" {label} {m:.3} ms ({:.0} GB/s{})", bytes / m / 1e6, if same[v] { "" } else { ", DIFFERS" });
     }
+    // The column narrowed to bytes, when its values fit: GB/s of the u32 column it stands for.
+    if data.iter().all(|&x| x < 256) {
+        let narrow: Vec<u8> = data.iter().map(|&x| x as u8).collect();
+        let b8 = tex.upload8(&narrow).expect("upload");
+        let mut m8 = vec![];
+        let mut ok = true;
+        for _ in 0..runs {
+            let (m, got) = tex.read8(&b8, w, h, k).expect("read8");
+            ok &= got == want;
+            m8.push(m);
+        }
+        let m = median(&m8);
+        line += &format!(
+            " | as u8: {m:.3} ms ({:.0} GB/s of u32 values{})",
+            bytes / m / 1e6,
+            if ok { "" } else { ", DIFFERS" }
+        );
+    }
     println!("{line}");
     println!(
         "{:>26}  fills: blit to plain {blit_plain:.3} ms, blit to compressed {blit_packed:.3} ms, kernel to compressed {kern:.3} ms; allocated {} / {} / {} MB",

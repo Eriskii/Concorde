@@ -12,6 +12,7 @@ fn main() {
     }
     let path = args.first().expect("the module dump");
     let want = |s: &str| args.len() == 1 || args.iter().any(|a| a == s);
+    let args: Vec<String> = args.clone();
     let t = Instant::now();
     let m = Ops::load(std::path::Path::new(path)).expect("dump");
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -42,6 +43,19 @@ fn main() {
     }
     if want("gpu") {
         gpu(&p);
+    }
+    if let Some(i) = args.iter().position(|a| a == "cpuloop") {
+        // One thread solving every function over and over (the CPU control of `tools/overlap.py`).
+        let secs: f64 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60.0);
+        let mut li = vec![0u64; p.words()];
+        let t = Instant::now();
+        let mut n = 0;
+        println!("ready");
+        while t.elapsed().as_secs_f64() < secs {
+            solve_all(&p, &mut li);
+            n += 1;
+        }
+        println!("cpuloop: {n} solves in {:.1} s", t.elapsed().as_secs_f64());
     }
 }
 
@@ -91,6 +105,28 @@ fn gpu(p: &Problems) {
             median(&gms),
             gms.iter().cloned().fold(f64::MAX, f64::min),
             median(&wms)
+        );
+    }
+    // Per size class, and the feeding thread's CPU time (encode, commit, wait; the item lists uploaded).
+    let classes = [(0u32, 8u32), (9, 32), (33, 256), (257, 1024), (1025, u32::MAX), (0, 1024)];
+    for &(lo, hi) in &classes {
+        let items: Vec<(u32, u32)> =
+            all.iter().copied().filter(|&(f, _)| (lo..=hi).contains(&p.funcs[f as usize].nb)).collect();
+        let (mut gms, mut cpu) = (vec![], vec![]);
+        let mut bufs = 0;
+        for _ in 0..5 {
+            let c = concorde_exotic::ane::thread_cpu_ns();
+            let (ms, b, _) = g.rr(p, &dev, &items, 16).expect("fl_rr");
+            cpu.push((concorde_exotic::ane::thread_cpu_ns() - c) as f64 / 1e6);
+            gms.push(ms);
+            bufs = b;
+        }
+        println!(
+            "fl_rr, functions of {lo}-{} blocks: {} items, GPU {:.3} ms, {bufs} command buffers, the feeding thread's CPU {:.2} ms",
+            if hi == u32::MAX { "".to_string() } else { hi.to_string() },
+            items.len(),
+            median(&gms),
+            median(&cpu)
         );
     }
     for rounds in [8u32, 4] {

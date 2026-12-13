@@ -212,9 +212,10 @@ impl Fx<'_, '_, '_> {
         }
         // The vector whose lanes the result (or the store) has: the last argument, or the only one.
         let (data, dt) = match op {
-            "select_bitmask" => (1usize, vals[1].1),
-            "gather" => (0, vals[0].1),
-            "scatter" | "masked_load" | "masked_store" => (vals.len() - 1, vals[vals.len() - 1].1),
+            // `simd_select_bitmask(mask, yes, no)`: `no` where a bit is clear.
+            "select_bitmask" => (2usize, vals[2].1),
+            "gather" | "scatter" => (0, vals[0].1),
+            "masked_load" | "masked_store" => (vals.len() - 1, vals[vals.len() - 1].1),
             _ => (0, vals[0].1),
         };
         let (et, n) = self.vec_shape(dt)?;

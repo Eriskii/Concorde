@@ -120,25 +120,6 @@ impl<'a> Import<'a> {
         x
     }
 
-    /// What `arg` returned for `e` before, without importing anything (`None`: not imported yet).
-    pub fn imported_arg(&self, e: u32) -> Option<u32> {
-        if e == UNSET || e == 0 {
-            Some(e)
-        } else if e & CONST_TAG != 0 {
-            let l = e & !CONST_TAG;
-            if l < self.p0 { Some(e) } else { self.lists.get(&(l, 1)).map(|&x| CONST_TAG | x) }
-        } else if e < self.n0 {
-            Some(e)
-        } else {
-            self.tys.get(&e).copied()
-        }
-    }
-
-    /// What `args` returned for `l` before, without importing anything (`None`: not imported yet).
-    pub fn imported_args(&self, l: u32) -> Option<u32> {
-        if l == 0 || l == UNSET || l < self.p0 { Some(l) } else { self.lists.get(&(l, 0)).copied() }
-    }
-
     /// A list of generic arguments (0 / `UNSET` kept).
     pub fn args(&mut self, dst: &mut Tcx, l: u32, d: u32) -> u32 {
         if l == 0 || l == UNSET {

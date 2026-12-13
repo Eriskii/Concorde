@@ -27,6 +27,14 @@ impl Tys<'_> {
     pub fn flags(&self, t: u32) -> u32 {
         self.ent(t)[3]
     }
+    /// Whether a variable of class `class` (1 integer, 2 float, else any) may be bound to `t`.
+    pub fn class_ok(&self, class: u32, t: u32) -> bool {
+        match class {
+            1 => matches!(self.kind(t), tk::INT | tk::UINT | tk::INFER | tk::ERROR),
+            2 => matches!(self.kind(t), tk::FLOAT | tk::INFER | tk::ERROR),
+            _ => true,
+        }
+    }
     #[inline]
     pub fn list(&self, id: u32) -> &[u32] {
         let len = self.pool[id as usize - 1] as usize;

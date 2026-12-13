@@ -4,7 +4,7 @@
 //! CPU rule would intern a type, call the solver, or report. Keep them in step with `fire_*.rs`: the twin test diffs
 //! the hybrid checker against `exec::run` on every body.
 
-use super::out::{CPU, DONE, Out, WAIT, adj, st};
+use super::out::{Out, WAIT, adj, st};
 use super::rules_pat::fire_pat;
 use super::tys::{Fuel, Snap};
 use crate::ast::{NONE, k, lit};
@@ -474,6 +474,3 @@ pub fn wait_proj(s: &Snap, p: &Pending, o: &mut Out, f: &mut Fuel) {
     }
     o.cpu()
 }
-
-#[allow(dead_code)]
-const _: (u32, u32) = (DONE, CPU);

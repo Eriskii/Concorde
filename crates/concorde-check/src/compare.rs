@@ -181,10 +181,11 @@ impl Report {
                 ks.push(s);
             }
             let p = b.parent[n as usize];
-            if p != crate::ast::NONE && b.kind[p as usize] == k::E_PAREN {
-                if let Some(s) = fm.key(b.span[p as usize]) {
-                    ks.push(s);
-                }
+            if p != crate::ast::NONE
+                && b.kind[p as usize] == k::E_PAREN
+                && let Some(s) = fm.key(b.span[p as usize])
+            {
+                ks.push(s);
             }
             ks
         };

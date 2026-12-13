@@ -208,10 +208,10 @@ impl<'w> Chk<'w> {
 
     /// `truncate_capture_for_optimization`: fields read through a shared reference need no precision.
     fn optimize(&self, p: &mut Place, kd: &mut u8) {
-        if let Some(i) = p.projs.iter().rposition(|x| x.k == PK::Deref) {
-            if self.kind(p.ty_before(i)) == tk::REF {
-                self.truncate_place(p, kd, i + 1);
-            }
+        if let Some(i) = p.projs.iter().rposition(|x| x.k == PK::Deref)
+            && self.kind(p.ty_before(i)) == tk::REF
+        {
+            self.truncate_place(p, kd, i + 1);
         }
     }
 
@@ -287,13 +287,13 @@ impl<'w> Chk<'w> {
                 }
                 !desc
             });
-            if list.len() == before {
-                if let Some(e) = list.iter_mut().find(|(p2, _)| p2.is_prefix_of(&pl)) {
-                    let (mut q, mut kk) = (pl.clone(), kd);
-                    q.truncate(e.0.projs.len(), &mut kk, &mut_ref);
-                    e.1 = e.1.max(kk);
-                    continue;
-                }
+            if list.len() == before
+                && let Some(e) = list.iter_mut().find(|(p2, _)| p2.is_prefix_of(&pl))
+            {
+                let (mut q, mut kk) = (pl.clone(), kd);
+                q.truncate(e.0.projs.len(), &mut kk, &mut_ref);
+                e.1 = e.1.max(kk);
+                continue;
             }
             list.push((pl, kd2));
         }
@@ -301,10 +301,10 @@ impl<'w> Chk<'w> {
         for (_, mut list) in roots {
             list.sort_by(|a, b| {
                 for (x, y) in a.0.projs.iter().zip(b.0.projs.iter()) {
-                    if let (PK::Field(i, _), PK::Field(j, _)) = (x.k, y.k) {
-                        if i != j {
-                            return i.cmp(&j);
-                        }
+                    if let (PK::Field(i, _), PK::Field(j, _)) = (x.k, y.k)
+                        && i != j
+                    {
+                        return i.cmp(&j);
                     }
                 }
                 std::cmp::Ordering::Equal

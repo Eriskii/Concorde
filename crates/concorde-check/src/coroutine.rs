@@ -5,7 +5,7 @@
 //! go to the return type.
 
 use crate::ast::{Body, NONE, k};
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_ty::consts::{coro, ty};
 
 /// What the rounds need of a coroutine: its flavor, resume and yield types (the return type is `closure_ret`).
@@ -152,8 +152,7 @@ impl Chk<'_> {
     pub fn coro_block_tail(&mut self, bi: usize, e: u32, value: u32) {
         let ge = self.g(bi, e);
         let et = self.ty[ge as usize];
-        self.push(Pending { kind: pk::COERCE, body: bi as u32, node: ge, a: et, b: value, c: 1, seen: 0, alive: true });
-        self.stats.created[pk::COERCE as usize] += 1;
+        self.push(pk::COERCE, bi, ge, et, value, 1);
     }
 
     /// `yield v`: `v` (or `()`) coerces to the enclosing coroutine's yield type; the expression has its resume type.

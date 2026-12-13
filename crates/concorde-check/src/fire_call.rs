@@ -41,7 +41,7 @@ impl Chk<'_> {
         // rustc coerces the argument to the input its expected output gives (`gid(Some(gbox(d)))` against
         // `Option<Box<dyn Tr>>`: `Some`'s argument to `Box<dyn Tr>`). Where the expected type is known already, rule
         // 720 gives the targets; rule 782 makes the arguments wait for an expected type that comes later.
-        let expected = self.ref_expect_calls && self.tuple_expected(bi, g - base);
+        let expected = self.in_expected_position(bi, g - base);
         // Each argument coerces to its expected input where the call has an expectation (rule 720).
         let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
         let ins = &targets[..];
@@ -53,83 +53,33 @@ impl Chk<'_> {
                     self.expect_at.insert(ga, (e, true));
                 }
                 self.coerce_site(bi, ga, at, inp);
-                // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
+                // `c` (`fire_coerce`): 2 the pointee `?T` is in another input too, 5 it is the output, 6 both; 3 an
+                // earlier input decides `?T`; 8 an argument that could unsize waits for the expected output (rule 782).
+                // A call in an expected position whose `&?T` input's `?T` is the output, and in no other input, waits
+                // for its expected output to decide `?T` (rule 782, as an expected type known now does: rule 720).
+                // Not with `?T` in another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut
+                // self.0, Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.
                 let to_out = self.pointee_is_output(inp, out);
-                // (A call in an expected position whose `&?T` input's `?T` is the output, and in no other input: the
-                // expected output decides `?T` first, rule 782, as a `let` annotation does, rule 602. Not with `?T` in
-                // another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut self.0,
-                // Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.)
-                if to_out && expected && !self.shared_pointee(ins, j) {
-                    self.ref_expect.insert(g, ());
-                }
-                if self.shared_pointee(ins, j) {
-                    self.pend.last_mut().unwrap().c = if to_out { 6 } else { 2 };
+                let c = if self.shared_pointee(ins, j) {
+                    if to_out { 6 } else { 2 }
                 } else if to_out {
-                    self.pend.last_mut().unwrap().c = 5;
+                    if expected {
+                        self.ref_expect.insert(g, ());
+                    }
+                    5
                 } else if self.decided_earlier(ins, j) {
-                    self.pend.last_mut().unwrap().c = 3;
+                    3
                 } else if expected && self.input_in_output(inp, out) {
-                    // (`c = 8`: an argument that could unsize waits for the expected output, `fire_coerce`.)
-                    self.pend.last_mut().unwrap().c = 8;
                     self.ref_expect.insert(g, ());
-                }
+                    8
+                } else {
+                    0
+                };
+                self.pend.last_mut().unwrap().c = c;
             }
         }
         let t = self.ty[g as usize];
         self.unify(t, out);
-    }
-
-    /// rustc's expected inputs from the expected output, for pointer inputs: an input `*mut ?U` (`&?U`) whose `?U`
-    /// is an argument of the ADT output, when the call's value coerces to a known instance of that ADT, gets the
-    /// instance's argument (`Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>` tail: `?U = [T]`, and the
-    /// argument unsizes; unifying with the argument first made the box `Box<[T; 1]>`).
-    fn expected_pointee_inputs(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) {
-        let so = self.shallow(out);
-        if self.kind(so) != tk::ADT {
-            return;
-        }
-        let oargs = self.list(self.ent(so)[2]);
-        let mut wanted = vec![];
-        for &i in ins {
-            let si = self.shallow(i);
-            if !matches!(self.kind(si), tk::PTR_MUT | tk::PTR_CONST | tk::REF | tk::REF_MUT) {
-                continue;
-            }
-            let pv = self.shallow(self.ent(si)[1]);
-            if !self.is_unresolved_var(pv) {
-                continue;
-            }
-            if let Some(k) =
-                oargs.iter().position(|&x| x & concorde_ty::consts::CONST_TAG == 0 && self.shallow(x) == pv)
-            {
-                wanted.push((pv, k));
-            }
-        }
-        if wanted.is_empty() {
-            return;
-        }
-        let t = self.shallow(self.ty[g as usize]);
-        let mut expected = None;
-        let mut k = 0;
-        while let Some(j) = self.body_item(bi as u32, k) {
-            k += 1;
-            let q = self.pend[j];
-            if !q.alive || q.kind != pk::COERCE || self.shallow(q.a) != t {
-                continue;
-            }
-            let e = self.shallow(q.b);
-            if self.kind(e) == tk::ADT && self.ent(e)[1] == self.ent(so)[1] {
-                expected = Some(e);
-                break;
-            }
-        }
-        let Some(e) = expected else { return };
-        let eargs = self.list(self.ent(e)[2]);
-        for (pv, k) in wanted {
-            if let Some(&ea) = eargs.get(k) {
-                self.unify(pv, ea);
-            }
-        }
     }
 
     /// Whether input `j` is `&?T` / `&mut ?T` with `?T` also in another input (`mem::swap(x: &mut T, y: &mut T)`,
@@ -145,36 +95,7 @@ impl Chk<'_> {
         if !self.is_unresolved_var(pt) {
             return false;
         }
-        ins.iter().enumerate().any(|(k, &x)| {
-            k != j
-                && self.s.tcx.any_node(x, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| {
-                    tcx.as_infer(y).is_some_and(|(w, _)| w == v)
-                })
-        })
-    }
-
-    /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` the call's output `out` (`mem::take(dest: &mut T) -> T`,
-    /// `Clone::clone(&self) -> Self`): a `let` annotation of the call's value may decide `?T` (`fire_coerce`).
-    fn pointee_is_output(&mut self, inp: u32, out: u32) -> bool {
-        let t = self.shallow(inp);
-        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
-            return false;
-        }
-        let pt = self.shallow(self.ent(t)[1]);
-        self.is_unresolved_var(pt) && self.shallow(out) == pt
-    }
-
-    /// Whether input `inp` is an unresolved variable `?T` that the output `out` holds (`Some(x)`, `gid(x)`,
-    /// `Box::new(x)`): the call's expected output decides it (rule 782).
-    fn input_in_output(&mut self, inp: u32, out: u32) -> bool {
-        let t = self.shallow(inp);
-        let Some((v, _)) = self.s.tcx.as_infer(t) else { return false };
-        if !self.is_unresolved_var(t) {
-            return false;
-        }
-        self.s
-            .tcx
-            .any_node(out, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| tcx.as_infer(y).is_some_and(|(w, _)| w == v))
+        ins.iter().enumerate().any(|(k, &x)| k != j && self.mentions_var(x, v))
     }
 
     /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.
@@ -195,11 +116,7 @@ impl Chk<'_> {
         if !self.is_unresolved_var(t) {
             return false;
         }
-        ins[..j].iter().any(|&x| {
-            self.s
-                .tcx
-                .any_node(x, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| tcx.as_infer(y).is_some_and(|(w, _)| w == v))
-        })
+        ins[..j].iter().any(|&x| self.mentions_var(x, v))
     }
 
     pub fn fire_call(&mut self, i: usize) -> Fire {

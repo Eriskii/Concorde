@@ -65,10 +65,10 @@ impl Chk<'_> {
                     return 0;
                 }
                 let mut t = self.resolve(self.ty[g]);
-                if self.kind(t) == concorde_ty::consts::tk::NEVER {
-                    if let Some(&to) = self.never_to.get(&(g as u32)) {
-                        t = self.resolve(to);
-                    }
+                if self.kind(t) == concorde_ty::consts::tk::NEVER
+                    && let Some(&to) = self.never_to.get(&(g as u32))
+                {
+                    t = self.resolve(to);
                 }
                 let bi = self.body_of(g as u32);
                 self.norm_now(bi, t)
@@ -96,25 +96,24 @@ impl Chk<'_> {
         };
         let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
         gs.sort_unstable();
-        let mut cls: Vec<(usize, String, u8, Vec<(String, u8, u32)>)> = vec![];
+        let mut cls = vec![];
         for g in gs {
             let info = self.cl_info[&g].clone();
             let path = self.closure_path.get(&g).cloned().unwrap_or_default();
-            let caps =
+            let caps: Vec<(String, u8, u32)> =
                 info.caps.iter().map(|c| (self.place_text(&c.place), c.kind, self.resolve(c.place.ty()))).collect();
             cls.push((self.body_of(g), path, info.kind, caps));
         }
         let names = ChkNames { f: self.f, closures: &self.closures };
         let pr = Printer::new(self.s.tcx.view(), &names);
         let mut out: Vec<BodyResult> = (0..self.bodies.len()).map(|_| BodyResult::default()).collect();
-        for bi in 0..self.bodies.len() {
-            let base = self.bi[bi].base as usize;
-            let len = self.bi[bi].len as usize;
-            out[bi].unsupported = self.bi[bi].unsupported.clone();
-            for l in 0..len {
+        for (o, info) in out.iter_mut().zip(&self.bi) {
+            let base = info.base as usize;
+            o.unsupported = info.unsupported.clone();
+            for l in 0..info.len as usize {
                 let t = resolved[base + l];
                 if t != 0 {
-                    out[bi].tys.push((l as u32, safe(|| pr.ty(t))));
+                    o.tys.push((l as u32, safe(|| pr.ty(t))));
                 }
             }
         }

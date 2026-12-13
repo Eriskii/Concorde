@@ -432,19 +432,6 @@ pub(super) fn progress(msg: &str) {
     }
 }
 
-/// The old entry point: the prepared bodies only.
-pub fn prepare_defs(
-    ex: &mut Expander,
-    w: &WorldRefs<'_>,
-    dump: &Dump<'_>,
-    src: &mut BodySrc,
-    facts: &Facts,
-    sworld: &SWorld,
-    defs: &[u32],
-) -> Result<Vec<Body>, String> {
-    Ok(prepare_batch(ex, w, dump, src, facts, sworld, defs, 1)?.bodies)
-}
-
 /// Items per unit of work handed to a worker: bodies differ a lot in size (and big ones cluster, `core_arch`), so
 /// workers take small blocks as they go instead of one contiguous share each.
 const BLOCK: usize = 64;

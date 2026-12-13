@@ -21,8 +21,6 @@ pub struct Lang {
     pub deref_mut: u32,
     pub index: u32,
     pub index_mut: u32,
-    pub partial_eq: u32,
-    pub partial_ord: u32,
     pub iterator: u32,
     pub into_iterator: u32,
     pub fn_once: u32,
@@ -31,15 +29,13 @@ pub struct Lang {
     pub fn_once_output: u32,
     /// `AsyncFn`, `AsyncFnMut`, `AsyncFnOnce`.
     pub async_fns: [u32; 3],
-    /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`, `AsyncFnOnce::Output`.
+    /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`.
     pub call_ref_future: u32,
     pub call_once_future: u32,
-    pub async_fn_once_output: u32,
     pub iter_item: u32,
     pub deref_target: u32,
     pub receiver_target: u32,
     pub into_iter_into_iter: u32,
-    pub into_iter_item: u32,
     pub option: u32,
     pub result: u32,
     pub range: [u32; 6],
@@ -95,8 +91,6 @@ impl Lang {
             deref_mut: op("DerefMut", "deref"),
             index: op("Index", "index"),
             index_mut: op("IndexMut", "index"),
-            partial_eq: l("core::cmp::PartialEq"),
-            partial_ord: l("core::cmp::PartialOrd"),
             iterator: l("core::iter::traits::iterator::Iterator"),
             into_iterator: l("core::iter::traits::collect::IntoIterator"),
             fn_once: op("FnOnce", "function"),
@@ -110,12 +104,10 @@ impl Lang {
             ],
             call_ref_future: item("core::ops::async_function::AsyncFnMut", "CallRefFuture"),
             call_once_future: item("core::ops::async_function::AsyncFnOnce", "CallOnceFuture"),
-            async_fn_once_output: item("core::ops::async_function::AsyncFnOnce", "Output"),
             iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
             deref_target: item("core::ops::deref::Deref", "Target"),
             receiver_target: item("core::ops::deref::Receiver", "Target"),
             into_iter_into_iter: item("core::iter::traits::collect::IntoIterator", "IntoIter"),
-            into_iter_item: item("core::iter::traits::collect::IntoIterator", "Item"),
             option: l("core::option::Option"),
             result: l("core::result::Result"),
             range: [
@@ -151,11 +143,9 @@ pub mod pk {
     pub const CAST: u8 = 9;
     pub const CLOSURE: u8 = 10;
     pub const TRY: u8 = 11;
-    pub const FOR: u8 = 12;
     pub const OBLIG: u8 = 13;
     pub const PROJ: u8 = 14;
     pub const PAT: u8 = 15;
-    pub const BIND: u8 = 16;
     pub const BLOCK: u8 = 17;
     pub const ASSIGN_OP: u8 = 18;
     pub const TUPLE_FIELD: u8 = 19;
@@ -228,7 +218,6 @@ pub struct BodyInfo {
     pub unsupported_node: u32,
     pub scope_traits: Vec<u32>,
     pub bound_traits: Vec<u32>,
-    pub next_closure: u32,
 }
 
 pub struct Chk<'w> {
@@ -263,7 +252,6 @@ pub struct Chk<'w> {
     /// decides about the expressions they match (a closure's return type, a coercion's) comes first, as rustc checks a
     /// scrutinee before its patterns; then with them released.
     pub pat_hold: bool,
-    pub const_seen: bool,
     /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
     pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
@@ -271,7 +259,6 @@ pub struct Chk<'w> {
     /// Closure stand-in def -> its `E_CLOSURE` node (global): closures are found by it, not by their path, which two
     /// crates of one name (two versions) share.
     pub closure_g: FxMap<u32, u32>,
-    pub probe_ambiguous: bool,
     /// `solve_trait` evaluates nested obligations too (index and operator goals).
     pub use_eval: bool,
     /// `solve_trait` registers the where-clauses of the impl it selected that still hold inference variables as
@@ -290,11 +277,9 @@ pub struct Chk<'w> {
     pub tail_coerce: Vec<bool>,
     /// Blocks, `if`s and `match`es checked against an expected type that a coercion site gives them later: the
     /// operand of a borrow (`&mut { Box::new(x) }`, rule 780), an argument, a field's value, an array element
-    /// (`tuple_expected`, rule 781). Their tail or arms wait in phase 0 for that type when they could unsize
+    /// (`in_expected_position`, rule 781). Their tail or arms wait in phase 0 for that type when they could unsize
     /// (`fire_coerce`), and the site gives it to them first.
     pub ref_expect: FxMap<u32, ()>,
-    /// Rule 782 on (`CONCORDE_EXPECT_CALLS=0` turns it off, to compare).
-    pub ref_expect_calls: bool,
     /// Per node: pattern adjustments (references peeled by default binding modes).
     pub padj: FxMap<u32, u32>,
     /// Pattern nodes with deref-pattern derefs (`deref_patterns`): bit `i` set when peel step `i` is a smart pointer's
@@ -342,12 +327,6 @@ pub struct Chk<'w> {
 impl<'w> Chk<'w> {
     pub fn body_of(&self, g: u32) -> usize {
         self.bi.partition_point(|b| b.base <= g) - 1
-    }
-    pub fn local(&self, g: u32) -> u32 {
-        g - self.bi[self.body_of(g)].base
-    }
-    pub fn tcx(&mut self) -> &mut concorde_ty::solve_cpu::Tcx {
-        &mut self.s.tcx
     }
     pub fn unify(&mut self, a: u32, b: u32) {
         self.inf.push(a, b);
@@ -400,14 +379,15 @@ impl<'w> Chk<'w> {
     pub fn list(&self, l: u32) -> Vec<u32> {
         self.s.tcx.list(l).to_vec()
     }
-    pub fn push(&mut self, p: Pending) {
-        let b = p.body as usize;
-        if self.by_body.len() <= b {
-            self.by_body.resize_with(b + 1, Vec::new);
+    /// Queues a pending item of `kind` for body `bi` at global node `node` (`NONE`: none), with its operands.
+    pub fn push(&mut self, kind: u8, bi: usize, node: u32, a: u32, b: u32, c: u32) {
+        if self.by_body.len() <= bi {
+            self.by_body.resize_with(bi + 1, Vec::new);
         }
-        self.by_body[b].push(self.pend.len() as u32);
-        self.pend.push(Pending { alive: true, ..p });
+        self.by_body[bi].push(self.pend.len() as u32);
+        self.pend.push(Pending { kind, alive: true, body: bi as u32, node, a, b, c, seen: 0 });
         self.pend_org.push(self.inf.cur_node);
+        self.stats.created[kind as usize] += 1;
     }
 
     /// The node an error of pending item `i` is reported at: its own, else the node whose generation or item made it.
@@ -430,14 +410,8 @@ impl<'w> Chk<'w> {
     pub fn usize_ty() -> u32 {
         ty::UINT0 + 5
     }
-    pub fn is_int(&self, t: u32) -> bool {
-        matches!(self.kind(t), tk::INT | tk::UINT)
-    }
     pub fn is_infer(&self, t: u32) -> bool {
         self.kind(t) == tk::INFER
-    }
-    pub fn is_unset(t: u32) -> bool {
-        t == UNSET
     }
     pub fn node_kind(&self, g: u32) -> u16 {
         let b = self.body_of(g);

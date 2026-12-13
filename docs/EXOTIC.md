@@ -393,7 +393,7 @@ time, `ls "${TMPDIR}concorde-gpu.tripped"` before and after:
 - tests: `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-exotic -- --test-threads=1`.
 
 GPU safety, as rule 0 asks: every kernel (`shaders/flow.metal`, `shaders/tex.metal`) has a CPU twin and a test against
-it; every loop runs a count from the uploaded problem or a host parameter, clamped in the shader; every command
+it (`tests/gpu.rs`, `tests/tex.rs`; the engine's programs `tests/ane.rs`); every loop runs a count from the uploaded problem or a host parameter, clamped in the shader; every command
 buffer's worst case is computed before its commit from those counts (`gpu::worst_ms`, `tex::read_worst_ms`; copies at
 20 GB/s) and checked against the 50 ms target, with work split into buffers that fit; the first runs were tiny at
 `CONCORDE_GPU_MAX_MS=100`; the tripwire was checked before and after every run. No run tripped. The engine's programs
@@ -414,4 +414,16 @@ have no loops; every engine result was compared with the CPU before it was timed
 
 ## Commits (branch `work/exotic`)
 
-PENDING_COMMITS
+- `739e1642` concorde-exotic: slot liveness of every std function as a bitset dataflow probe; CPU solvers, GPU bit
+  words and simdgroup matrix kernels with twins
+- `9a532609` concorde-exotic: dataflow on the Neural Engine (block-diagonal and batched fp16 tiles) and lossless
+  texture compression under a streaming pass; concorde-hw: engine inputs bind by name, `Program::attributes`
+- `74b58827` concorde-exotic: per-class GPU dataflow and feeding CPU, the engine and CPU loops beside a std build
+  (`tools/overlap.py`), u8 columns beside compressed textures
+- `f394dd2b` this document
+- `b93302a7` TRANSISTORS.md: the engine's batched products and input order
+- `0f599772` concorde-exotic: tests of the texture folds and the engine's dataflow programs against their twins
+
+Tests (serial, `CONCORDE_GPU_MAX_MS=100`): `concorde-exotic` 4 of 4 (`gpu.rs`: `fl_rr` and `fl_sg8` against their
+twins; `tex.rs`; `ane.rs`), `concorde-hw` 10 of 10. The workspace builds. No compiler crate was changed, so the gates
+were not rerun (`main` had not moved: the merge was a no-op).

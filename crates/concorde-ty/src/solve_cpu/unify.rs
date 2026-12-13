@@ -294,8 +294,16 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
                 let same_binds = dp.binds.len() == dt.binds.len()
                     && lp[dp.binds.clone()].chunks(2).zip(lt[dt.binds.clone()].chunks(2)).all(|(a, b)| a[0] == b[0]);
+                // Auto traits are a set: `dyn Tr + Send + Send` is `dyn Tr + Send` (the header kernel keeps an impl
+                // header's duplicate).
+                let dedup = |s: &[u32]| {
+                    let mut v = s.to_vec();
+                    v.dedup();
+                    v
+                };
                 if dp.principal != dt.principal
-                    || lp[dp.autos.clone()] != lt[dt.autos.clone()]
+                    || (lp[dp.autos.clone()] != lt[dt.autos.clone()]
+                        && dedup(&lp[dp.autos.clone()]) != dedup(&lt[dt.autos.clone()]))
                     || dp.args.len() != dt.args.len()
                     || !same_binds
                 {

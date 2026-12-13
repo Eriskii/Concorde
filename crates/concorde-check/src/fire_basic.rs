@@ -760,17 +760,25 @@ impl Chk<'_> {
             );
             if coerces {
                 let fp = self.shallow(self.ent(from)[1]);
+                // An inner cast is checked first (rustc's deferred cast checks run in order): its target's pointee is
+                // this source's.
+                if self.is_unresolved_var(fp)
+                    && b.kind[x as usize] == k::E_CAST
+                    && self.pend.iter().any(|q| q.alive && q.node == base + x && q.kind == pk::CAST)
+                {
+                    return Fire::Wait;
+                }
                 if self.is_unresolved_var(tp) {
-                    // rustc checks casts last: the expected type decides `_` first (`(&raw mut addr) as *mut _` passed
-                    // as `*mut sockaddr` is a pointer cast from `*mut sockaddr_un`, not `*mut sockaddr_un`).
-                    if self.phase == 0 {
+                    // rustc checks casts after the fallback, inner casts first: the context decides the target's
+                    // pointee before the cast coerces (`&mut p as *mut _ as *mut _` passed as a `*mut Byte`: the outer
+                    // target is `Byte`, the inner the type of `p`; unifying the two casts' variables made `p` a `Byte`).
+                    if self.phase < 2 {
                         return Fire::Wait;
                     }
                     self.unify(tp, fp);
                 } else if self.is_unresolved_var(fp) {
-                    // Something else may still decide the source's pointee; the cast coerces last. A source that is a
-                    // cast itself is decided first (`&x as *const _ as *const u8`: rustc checks casts in order).
-                    if self.phase == 0 || (b.kind[x as usize] == k::E_CAST && self.phase < 2) {
+                    // Something else may still decide the source's pointee; the cast coerces last.
+                    if self.phase == 0 {
                         return Fire::Wait;
                     }
                     self.unify(tp, fp);

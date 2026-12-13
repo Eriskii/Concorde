@@ -893,6 +893,59 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
    on {error}"). Lowering: `LOWER.md`, "C-variadic definitions". tests/ui `c-variadic`: 5 of 5, and
    `consts/const-eval/c-variadic` (const evaluation runs the same code). M4 `f36_c_variadic`.
 
+From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
+
+260. **Deref patterns** (`deref_patterns`; `fire_pat.rs`, `pat.rs` / `pat_bind.rs` / `moves.rs` of the lowering,
+   `capture_pat.rs`): `builtin # deref(p)` (what core's `deref!(p)` expands to) parses as a `PAT_BOX` flagged
+   `F_PAT_DEREF`; `p` matches `<T as Deref>::Target` of the matched `T` after peeling references only. In a crate with
+   the feature, every other non-binding pattern peels smart pointers as it peels references (rustc's
+   `peel_off_references`): an ADT that implements `Deref` is peeled unless the pattern names that ADT
+   (`Cow::Owned(_)` against a `Cow`, a type-relative path stops at any ADT); a string or byte-string literal has one
+   reference layer of its own (a `&str` is not peeled for `"x"`, a `&String` is, a `&mut` always) and matches a `str`
+   typed `str`, an array or slice of bytes typed `[u8; N]` / `[u8]`. Such a pattern waits through phase 1 while the
+   type it peels is unknown (rustc has resolved the scrutinee by then; an array literal's element type is decided in
+   phase 1 here). Results: `padj` counts every step, `TypedBody::pderef` has bit `i` set for the steps that are smart
+   pointer derefs, an entry for each `deref!`, and bit 31 when the pattern binds by `ref mut` inside (`Chk::pmut`,
+   rustc's `pat_has_ref_mut_binding`). Lowering derefs a `Box` as `box p` does (a move out of it moves that part, so
+   the rest drops with the box) and calls `Deref::deref` / `DerefMut::deref_mut` otherwise. Capture analysis: such a
+   deref of an upvar borrows it (shared, or mutable for `DerefMut`) and nothing under it is captured (rustc's
+   `walk_pat` for `PatKind::Deref`), and explicit `ref` / `ref mut` bindings borrow (they read the inherited mode
+   before). Not done: the lockstep GPU rules (`gpu/rules_pat.rs`) treat `deref!` as `box`. tests/ui
+   `pattern/deref-patterns`: 9 of 9 run-pass cases (0 before). M4 `f45_deref_patterns`.
+
+261. **Casts coerce after the fallback, inner casts first** (`fire_basic.rs`, `fire_cast`): a pointer cast whose
+   target pointee is a variable waits until phase 2 before it gives it the source's pointee, so the context decides it
+   first (rustc checks casts after the fallback), and a cast whose source is a cast still pending with a pointee
+   variable waits for it (rustc checks deferred casts in order, inner first). `&mut p as *mut _ as *mut _` passed as a
+   `*mut Byte` unified the two casts' variables, so `p` became a `Byte` (tests/ui `consts/const-eval/ptr_fragments`);
+   std's `&mut data as *mut _ as *mut u8` (sip's `load_int_le!`) typed the inner cast `*mut u8`. Oracle: 10,300 bodies
+   fully exact (10,288), 99.45% (99.44%), semantic 130 (138). M4 `f47_cast_order_const_ref_pats`.
+262. **A type-relative path pattern is resolved before peeling** (`fire_pat.rs`): one naming an associated const
+   (`i32::CONST_REF` of type `&[u8; 3]`) matches the type as it is, like a const path (rustc's `AdjustMode::Pass`); it
+   peeled the matched reference first and never matched (tests/ui `rfc-2005-default-binding-mode/constref`).
+
+263. **Auto traits of a `dyn` are a set** (`solve_cpu/unify.rs`): two object types whose auto traits differ only by
+   duplicates unify (`impl dyn Trait + Send + Send`, whose self type keeps the duplicate from the header kernel, is an
+   impl of `dyn Trait + Send`: tests/ui `traits/object/auto-dedup`).
+264. **`type_name` spellings** (`print.rs` in rust mode, `Names::arg_default`; lowering `ty.rs`, `impl_item_name`):
+   trailing generic arguments equal to their declared defaults are left out (`alloc::vec::Vec<i32>`), the `Fn` traits
+   of a `dyn` print with their sugar (`dyn core::ops::function::Fn(u32) -> u32`), a fn item under an impl is named by
+   the impl's self type (`krate::S<u8>::m`; a fn declared in a method, which has no arguments for the impl,
+   `krate::S<_>::m::f`; in a trait impl `<krate::S as krate::Tr>::m::f`), a trait's method named through the trait
+   `<krate::S as krate::Tr>::m`. Higher-ranked fn pointers (`fn(&'_ u8)`) stay with agent check7. The oracle's
+   printing is unchanged. tests/ui `type-name-intrinsic-usage-61894`, `issue-94187-verbose-type-name` (both
+   revisions). M4 `f48_type_name_defaults`.
+
+265. **A generic associated type's own arguments** (`qpath.rs`, `gat_args`): the arguments written on its segment
+   (`<C::Family as CollectionFamily>::Member::<f32>::empty()`, `<F as Family>::Member<u8>` as a type) follow the
+   trait's in the projection, a fresh variable for each left out; they were dropped, so the projection was `Member`
+   without them and none of its item bounds applied ("method not found: .add"). tests/ui
+   `generic-associated-types/collections`.
+266. Solver: **an alias-bound candidate binds the goal's variables** (`step_trait.rs`, `lone`;
+   `assemble.rs`, `alias_bound_args`), as a where-clause does: `<F as Family>::Member<u8>: Collection<?T>` by
+   `type Member<T>: Collection<T>` gives `?T = u8` (`m.add(7)` took `i32` from the literal's fallback). M4
+   `f49_gat_segment_args`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

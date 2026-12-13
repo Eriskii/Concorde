@@ -43,13 +43,20 @@ struct BodyCall {
 
 /// Contexts a builtin call takes (see `builtins::expand_builtin`): one for those that emit through `Emit`, none for
 /// the item-position ones and for the ones not implemented (they fail first).
+/// A builtin's plan that found a macro call among its arguments: it is expanded in place instead
+/// (`builtins::expand_builtin` expands such calls first).
+fn eager(r: &Result<(), String>) -> bool {
+    r.as_ref().is_err_and(|e| e.starts_with(builtins::EAGER))
+}
+
 fn builtin_ctxs(id: u32) -> u32 {
     use builtins::*;
     match id {
         BI_CFG_SELECT | BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM => 0,
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR | BI_FORMAT_ARGS
-        | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS | BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => 1,
+        | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS | BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT
+        | BI_CONCAT_BYTES | BI_TRACE_MACROS | BI_LOG_SYNTAX => 1,
         _ => 0,
     }
 }
@@ -166,7 +173,7 @@ impl Expander {
                 let r = if self.macros[c.m as usize].builtin != 0 {
                     match plans[i].take() {
                         Some(CallPlan::Builtin(mut p, r))
-                            if p.begin.is_none() || p.base == self.hyg.ctx.len() as u32 =>
+                            if (p.begin.is_none() || p.base == self.hyg.ctx.len() as u32) && !eager(&r) =>
                         {
                             let res = self.apply_effects(&mut p);
                             // A failed call's tokens are dropped (as an expansion in place truncates them).
@@ -384,7 +391,9 @@ impl Expander {
         for (&(node, m, call), plan) in calls.iter().zip(plans) {
             let start = end;
             let r = match plan {
-                Some(CallPlan::Builtin(mut p, r)) if p.begin.is_none() || p.base == self.hyg.ctx.len() as u32 => {
+                Some(CallPlan::Builtin(mut p, r))
+                    if (p.begin.is_none() || p.base == self.hyg.ctx.len() as u32) && !eager(&r) =>
+                {
                     let res = self.apply_effects(&mut p);
                     r.map(|()| {
                         end += p.n_tok as usize;

@@ -104,9 +104,15 @@ impl Solver<'_> {
     /// Whether a declared bound of the associated type that `goal[0]` projects (elaborated with its supertraits) is
     /// `goal[0]: tr<goal[1..]>`. At most 64 bounds of one item are read.
     fn alias_bound_holds(&mut self, tr: u32, goal: &[u32]) -> bool {
+        self.alias_bound_args(tr, goal).is_some()
+    }
+
+    /// The arguments of the declared bound of the associated type `goal[0]` projects that matches `goal[0]: tr<..>`
+    /// (`alias_bound_holds`).
+    pub(crate) fn alias_bound_args(&mut self, tr: u32, goal: &[u32]) -> Option<Vec<u32>> {
         let g0 = goal[0];
         if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
-            return false;
+            return None;
         }
         let e = self.tcx.ent(g0);
         let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
@@ -118,11 +124,11 @@ impl Solver<'_> {
             let sub = self.tcx.subst_all(&elems, &pargs);
             for (t, a2) in self.elaborate(pr.b, &sub) {
                 if t == tr && clause_matches(&self.tcx, &a2, goal, &mut UState::new(0)) {
-                    return true;
+                    return Some(a2);
                 }
             }
         }
-        false
+        None
     }
 
     /// Whether the clause `args[0]: tr<args[1..]>` (`args` a list id) is one of the declared bounds of the associated

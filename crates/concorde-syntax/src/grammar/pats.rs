@@ -269,6 +269,8 @@ fn define_pats(a: &mut Asm, g: &G) {
     // path based patterns
     a.bind(pathp);
     let (quick, macro_l, tstruct, sstruct, range2) = (a.label(), a.label(), a.label(), a.label(), a.label());
+    let (builtin_s, derefp) = (a.s(&[c::BUILTIN]), a.label());
+    a.if_((builtin_s, s.hash), derefp);
     let quick_follow = a.s(&[c::COLON, c::COMMA, c::AT, c::EOF, c::PIPE, c::EQ, c::RPAREN, c::RBRACK, c::KW_IF]);
     a.if_((s.ident, quick_follow), quick);
     a.ifx(Look::AfterPath, s.bang_only, false, macro_l);
@@ -325,6 +327,18 @@ fn define_pats(a: &mut Asm, g: &G) {
     a.ret();
     a.bind(range2);
     emit_range(a, g);
+    a.ret();
+    // `builtin # deref(p)` (`deref_patterns`, what `deref!(p)` expands to): a `PAT_BOX` flagged `F_PAT_DEREF`.
+    a.bind(derefp);
+    a.open(k::PAT_BOX);
+    a.flag(k::F_PAT_DEREF);
+    a.adv();
+    a.adv();
+    a.exp(s.ident);
+    a.enter();
+    a.call(r.pat);
+    a.exit();
+    a.close();
     a.ret();
     a.bind(err);
     a.err();

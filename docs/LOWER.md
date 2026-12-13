@@ -813,6 +813,20 @@ rustc's build. rustc 1.99 mangles with v0 on this target (`_R..`), and std's sym
 - **Cost on std hello** (medians under load): naming about 1.5 ms (9.8k names on the pool), the symbol table 0.7 ms in
   the image template, 1.3 MB more executable (5.19 -> 6.50 MB); `CONCORDE_SYMBOLS=0` leaves the table out.
 
+## C-variadic definitions (agent "complete5", 2026-12-12)
+
+`unsafe extern "C" fn f(n: u32, mut args: ...)`: Apple arm64 passes the variadic arguments on the stack, 8 bytes each
+after C's default promotions (16, aligned, for 128-bit integers), and C's `va_list` is a pointer into them; ours are
+the same, so a `VaList` passes to C too.
+
+- **The caller** (`call_def`, `Fx::variadic_args`, as for a libSystem callee): the named arguments in the internal
+  convention, the variadic ones with `ArgStk` after the named ones' stack words (`named_stack_bytes`).
+- **The definition** (`item.rs`, `va_list_param`): the `...` parameter is a `VaList` whose pointer is the caller's
+  outgoing stack area past the named parameters' words, `x29 + 16 + their bytes`, from the new op `ParamAddr`
+  (codegen `IR.md`; the const interpreter runs it too).
+- **`va_arg`** (the intrinsic behind `VaList::next_arg`): loads the value at the pointer (16-aligned first for a 16-byte
+  one) and moves the pointer past it; `va_copy` and `va_end` are their bodies (a copy of the pointer, nothing).
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

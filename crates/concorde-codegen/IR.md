@@ -163,6 +163,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `RetVal` / `RetValF` | any / F32,F64 | s | - | - | store `x0` (`x0,x1`) / `d0` after a call |
 | `ArgStk` | any | - | s | byte off | store `a` (zero-extended to 8 bytes; `I128` two words) at `[sp, #b]`, `b` multiple of 8 < 32 KiB |
 | `ParamStk` | any | s | byte off | - | load `[x29, #a]` (`a >= 16`, multiple of 8) into slot `d` |
+| `ParamAddr` | PTR | s | byte off | - | `d = x29 + a` (`a < 4096`): the incoming stack area's address, a C-variadic definition's `VaList` |
 | `TlsAddr` | PTR | s | TLV index | - | `d` = address of thread-local `a` for the calling thread (`adrp`/`add` the descriptor, call its thunk) |
 | `AtomicLoad` | I8..I64, PTR, I128 | s | s(ptr) | - | `d = *a`; `sub`: relaxed (plain `ldr`), acquire / acqrel (`ldar`); `I128`: `casp` |
 | `AtomicStore` | I8..I64, PTR, I128 | s(ptr) | s | - | `*d = a`; `sub`: relaxed (`str`), release / acqrel (`stlr`); `I128`: `casp` loop |

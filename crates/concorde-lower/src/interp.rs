@@ -312,6 +312,7 @@ impl<'m> Interp<'m> {
                 }
                 OP_COPYN => self.copy(self.s.sp + d as u64, self.s.sp + a as u64, b as usize)?,
                 OP_FRAMEADDR => self.wr(TY_PTR, d, (self.s.sp + a as u64) as u128)?,
+                OP_PARAMADDR => self.wr(TY_PTR, d, (self.s.fp + a as u64) as u128)?,
                 OP_GLOBALADDR => {
                     let base = if op.flags & 1 != 0 { RO_BASE } else { DATA_BASE };
                     self.wr(TY_PTR, d, (base + a as u64) as u128)?;

@@ -376,6 +376,30 @@ impl Fx<'_, '_, '_> {
                     }
                 }
             }
+            // `VaList::next_arg`: the argument at the list's pointer (16-aligned for a 16-byte one), which then moves
+            // past it (8 bytes per argument, 16 for those: Apple arm64's variadic arguments, `Fx::variadic_args`).
+            "va_arg" => {
+                let ap = sc(self, 0)?;
+                let lp = Pl { b: Base::Ptr(ap), off: 0, meta: None };
+                let cur = self.ld(lp, TY_PTR);
+                let tl = self.tl(ret)?;
+                let step = if tl.size > 8 { 16 } else { 8 };
+                let cur = if step == 16 {
+                    let t = self.tmp(TY_PTR);
+                    self.b.op(OP_ADDI, TY_I64, 0, t, cur, 15);
+                    let m = self.konst(TY_I64, !15u64);
+                    let r = self.tmp(TY_PTR);
+                    self.b.op(OP_AND, TY_I64, 0, r, t, m);
+                    r
+                } else {
+                    cur
+                };
+                let v = self.load_v(Pl { b: Base::Ptr(cur), off: 0, meta: None }, &tl);
+                let next = self.tmp(TY_PTR);
+                self.b.op(OP_ADDI, TY_I64, 0, next, cur, step);
+                self.st(lp, TY_PTR, next);
+                Ok(v)
+            }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 let p = sc(self, 0)?;
                 let tl = self.tl(ret)?;

@@ -47,6 +47,11 @@ pub fn define(g: &mut Gen) {
     a.add_hole(true, 0, 0, true, K_ADD12_HI, S_A);
     a.st(3, 0, SP, S_D);
     g.def(OP_FRAMEADDR, TY_PTR, 0, a);
+    // ParamAddr: d = x29 + a (a < 4096)
+    let mut a = Asm::new();
+    a.add_hole(true, 0, FP, false, K_ADD12, S_A);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_PARAMADDR, TY_PTR, 0, a);
     // GlobalAddr: sub 0 = data, sub 1 = rodata; FuncAddr: code address.
     for (code, sub, src) in [(OP_GLOBALADDR, 0, S_DATA_A), (OP_GLOBALADDR, 1, S_RODATA_A), (OP_FUNCADDR, 0, S_FUNC_A)] {
         let mut a = Asm::new();

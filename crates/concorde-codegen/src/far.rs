@@ -51,7 +51,7 @@ fn operands(op: &Op) -> Vec<Opnd> {
                 vec![o(0, t), i(1, t)]
             }
         }
-        OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR => vec![o(0, 8)],
+        OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR | OP_PARAMADDR => vec![o(0, 8)],
         OP_LOAD | OP_ATOMIC_LOAD => vec![o(0, t), i(1, 8)],
         OP_STORE | OP_ATOMIC_STORE => vec![i(0, 8), i(1, t)],
         OP_MEMCPY => vec![i(0, 8), i(1, 8)],

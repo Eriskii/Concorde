@@ -102,7 +102,17 @@ impl Chk<'_> {
         let mut pi = 0;
         if let Some(ps) = b.first_of(0, k::PARAMS) {
             for c in b.children(ps).collect::<Vec<_>>() {
-                let pt = params.get(pi).copied().unwrap_or(ty::ERROR);
+                // A C-variadic definition's `args: ...` (past the signature's inputs) is a `VaList`.
+                let pt = match params.get(pi) {
+                    Some(&t) => t,
+                    None if self.sig_hdr(b.def) & concorde_ty::consts::fnh::VARIADIC != 0 => {
+                        match self.f.def("core::ffi::va_list::VaList") {
+                            Some(d) => self.s.tcx.adt(d, &[]),
+                            None => ty::ERROR,
+                        }
+                    }
+                    None => ty::ERROR,
+                };
                 pi += 1;
                 let g = base + c;
                 self.unify(self.ty[g as usize], pt);

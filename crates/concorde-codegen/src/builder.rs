@@ -196,6 +196,11 @@ impl<'m> FuncBuilder<'m> {
         self.op(OP_FRAMEADDR, TY_PTR, 0, d, off, 0);
     }
 
+    /// `d = x29 + off`: the caller's outgoing stack area from `off = 16` (`ParamAddr`).
+    pub fn param_addr(&mut self, d: Slot, off: u32) {
+        self.op(OP_PARAMADDR, TY_PTR, 0, d, off, 0);
+    }
+
     pub fn global_addr(&mut self, d: Slot, rodata: bool, off: u32) {
         self.op(OP_GLOBALADDR, TY_PTR, rodata as u16, d, off, 0);
     }

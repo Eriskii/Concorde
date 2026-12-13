@@ -887,6 +887,12 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
    done: fn pointer types with the attribute in item signatures (the header kernel's types; `fn f(g: fn(#[rustc_splat]
    (u32,)))`). tests/ui `splat`: 20 of 20 attempted run-pass cases (7 before). M4 `f35_splat`.
 
+221. **A C-variadic definition's `args: ...` is a `VaList`** (`genr.rs`, `gen_body`): the parameter past the
+   signature's inputs of a fn whose header is C-variadic gets `core::ffi::va_list::VaList` (its lifetime erased), so
+   `ap.next_arg::<i32>()`, `ap.clone()` and passing it on check (it was the error type: "method not found: .next_arg
+   on {error}"). Lowering: `LOWER.md`, "C-variadic definitions". tests/ui `c-variadic`: 5 of 5, and
+   `consts/const-eval/c-variadic` (const evaluation runs the same code). M4 `f36_c_variadic`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

@@ -183,6 +183,26 @@ impl Rw<'_, '_> {
                 let args = seg.map(|s| d.children(s)).unwrap_or_default();
                 args.into_iter().filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING)).collect()
             }
+            // `dyn Iterator<Item = [(); { 4 }]>`: the principal's arguments, then each binding's term with the binding
+            // of its item's name (`u32::MAX`: none written).
+            (tk::DYN, k::TY_DYN) => {
+                let l = tcx.list(tcx.ent(t)[1]).to_vec();
+                let parts = concorde_ty::solve_cpu::tcx::dyn_parts(&l);
+                let bound = d.children(n).into_iter().find(|&c| d.kind(c) == k::TRAIT_BOUND);
+                let seg = bound.and_then(|b| d.children(b).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG));
+                let written = seg.map(|s| d.children(s)).unwrap_or_default();
+                let mut syn: Vec<u32> =
+                    written.iter().copied().filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING)).collect();
+                if syn.len() != parts.args.len() {
+                    return t;
+                }
+                for pair in l[parts.binds].chunks(2) {
+                    let name = self.w.defs.get(pair[0] as usize).map_or(u32::MAX, |x| x.name);
+                    let ab = written.iter().copied().find(|&c| d.kind(c) == k::ASSOC_BINDING && d.payload(c) == name);
+                    syn.push(ab.and_then(|ab| d.children(ab).into_iter().last()).unwrap_or(u32::MAX));
+                }
+                syn
+            }
             _ => return t,
         };
         let mut kids = vec![];
@@ -190,6 +210,9 @@ impl Rw<'_, '_> {
         let mut new = kids.clone();
         for (i, &c) in kids.iter().enumerate() {
             let Some(&m) = syn.get(i) else { break };
+            if m == u32::MAX {
+                continue;
+            }
             new[i] = match self.leaf(tcx, c, m) {
                 Some(x) => x,
                 None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
@@ -379,6 +402,7 @@ pub fn anon_consts(
             }
         }
     }
+    opaque_bound_consts(dump, &paths, facts, w, tcx, &mut sites);
     // Enum discriminants given by an expression that is not one of literals (`Bar = { let x = 1; 3 }`): the layout's
     // ADT table evaluates those that name consts and variants from their tokens, lowering evaluates the others as
     // these anonymous consts of their variants (`Cx::fix_discriminants`), typed as the discriminant.
@@ -395,4 +419,89 @@ pub fn anon_consts(
         }
     }
     sites
+}
+
+/// The bounds of a return-position `impl Trait` (`-> impl Iterator<Item = [(); { |x: u32| x; 4 }]>`, `-> impl
+/// Into<[T; { const FOO: usize = 1; FOO }]>`): `synth_params` made its opaque type's rows from the header lowering's
+/// types, so their array lengths and const arguments are rewritten here as anonymous consts of the fn, with the fn's
+/// identity arguments (the opaque type's: its arguments are the fn's). A trait row is walked with its bound's path, a
+/// projection row's term with the binding of the same name.
+fn opaque_bound_consts(
+    dump: &Dump<'_>,
+    paths: &PathRes<'_>,
+    facts: &crate::facts::Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    sites: &mut Vec<(u32, u32)>,
+) {
+    let cand = |tcx: &Tcx, x: u32| if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate(tcx, x) };
+    for od in dump.defs.len()..w.defs.len() {
+        let info = &w.defs[od];
+        let (node, fd) = (info.node, info.parent);
+        if info.kind != 0 || node == u32::MAX || dump.kind(node) != k::TY_IMPL || fd as usize >= w.defs.len() {
+            continue;
+        }
+        if !matches!(w.kind(fd), dk::FN | dk::ASSOC_FN) {
+            continue;
+        }
+        let (first, n) = (w.pred_first[od] as usize, w.pred_count[od] as usize);
+        let any = (first..first + n).any(|i| {
+            let p = w.preds[i];
+            match p.kind {
+                concorde_ty::consts::pk::TRAIT => tcx.list(p.a).iter().skip(1).any(|&x| cand(tcx, x)),
+                concorde_ty::consts::pk::PROJ => cand(tcx, p.b),
+                _ => false,
+            }
+        });
+        if !any {
+            continue;
+        }
+        let args = if w.gen_total[fd as usize] > 0 {
+            let id = super::synth::identity(facts, w, tcx, fd, facts.impl_sym);
+            tcx.intern_list(&id)
+        } else {
+            0
+        };
+        let bounds: Vec<u32> = dump.children(node).into_iter().filter(|&c| dump.kind(c) == k::TRAIT_BOUND).collect();
+        let mut rw = Rw { d: dump, paths, w: &*w, def: fd, sites: vec![], values_only: false, args };
+        let mut new_rows = vec![];
+        for i in first..first + n {
+            let p = rw.w.preds[i];
+            match p.kind {
+                concorde_ty::consts::pk::TRAIT => {
+                    let Some(&b) = bounds
+                        .iter()
+                        .find(|&&b| paths.get(b).is_some_and(|r| res::class(r) == res::DEF && res::payload(r) == p.b))
+                    else {
+                        continue;
+                    };
+                    let l = tcx.list(p.a).to_vec();
+                    let nl = rw.walk_trait_args(tcx, &l, b);
+                    if nl != l {
+                        new_rows.push((i, tcx.intern_list(&nl), p.b));
+                    }
+                }
+                concorde_ty::consts::pk::PROJ if tcx.kind(p.a) == tk::ALIAS_PROJ => {
+                    let name = rw.w.defs[tcx.ent(p.a)[1] as usize].name;
+                    let binding = bounds.iter().find_map(|&b| {
+                        let seg = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG)?;
+                        dump.children(seg)
+                            .into_iter()
+                            .find(|&c| dump.kind(c) == k::ASSOC_BINDING && dump.payload(c) == name)
+                    });
+                    let Some(term) = binding.and_then(|ab| dump.children(ab).into_iter().last()) else { continue };
+                    let nt = rw.walk(tcx, p.b, term);
+                    if nt != p.b {
+                        new_rows.push((i, p.a, nt));
+                    }
+                }
+                _ => {}
+            }
+        }
+        sites.append(&mut rw.sites);
+        for (i, a, b) in new_rows {
+            w.preds[i].a = a;
+            w.preds[i].b = b;
+        }
+    }
 }

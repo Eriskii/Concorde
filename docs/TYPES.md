@@ -1828,6 +1828,14 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `function_with_bytes::<{ &[0x41, 0x41] }>()` is a coercion site to `&'static [u8]` (its literals were `i32`s, and
     lowering read four bytes of the first as the slice's bytes; `-5` for an `i8` was an `i32`). Only a parameter type
     without parameters of its own. tests/ui `const-generics/slice-const-param.rs`. M4 `f76_anon_const_arg_param_type`.
+627. **Anonymous consts in the bounds of a return-position `impl Trait` and in a `dyn`'s bindings** (`prep/anon.rs`,
+    `opaque_bound_consts`, `Rw::walk` on `TY_DYN`): the opaque type's rows (`-> impl Iterator<Item = [(); { .. }]>`)
+    and a signature's `Box<dyn Iterator<Item = [(); { .. }]>>` kept the header lowering's error const; a trait row is
+    rewritten with its bound's path, a projection row's term and a `dyn`'s binding term with the binding of the same
+    name, as anonymous consts of the fn with its identity arguments (the opaque type's are the fn's). tests/ui
+    `impl-trait/closure-in-impl-trait.rs`. Not done: an item declared inside such a const (`{ const FOO: usize = 1;
+    FOO }`, `impl-trait/nesting.rs`) has no def (the front does not collect items of a header's anonymous consts), so
+    its body's path stays unresolved. M4 `f79_anon_consts_in_impl_trait_bounds`.
 
 ## T5: const eval
 

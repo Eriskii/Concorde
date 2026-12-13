@@ -152,38 +152,17 @@ impl Parser {
             };
             let first_rec = state.chunks * CHUNK as usize;
             let gpu_ms = self.run_pass(ctx, &pass, &state.pool, &inp, init, Some(&state.counts), first_rec)?;
-            let ctl = pass.ctl.as_slice();
-            let (qtail, chunks) = (ctl[0] as usize, ctl[1] as usize);
             let lvl = pass.lvl.as_slice();
-            let leftover = lvl[lim.levels + 1].saturating_sub(lvl[lim.levels]);
-            let mut grow = false;
-            if chunks * CHUNK as usize > state.pool.cap {
-                lim.pool_cap = ((chunks * CHUNK as usize).next_multiple_of(4096) * 5 / 4).max(state.pool.cap * 2);
-                grow = true;
-            }
-            if qtail > lim.unit_cap {
-                lim.unit_cap = (qtail + qtail / 4 + 64).max(lim.unit_cap * 2);
-                grow = true;
-            }
-            if leftover > 0 {
+            let leftover = lvl[lim.levels + 1] > lvl[lim.levels];
+            let mut grow = lim.grow_after(&pass, state.pool.cap);
+            if leftover {
                 lim.levels *= 2;
                 grow = true;
             }
-            let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
-            if stack_overflow && lim.stack_words < lim.max_stack_words {
-                lim.stack_words *= 4;
-                grow = true;
-            }
-            let total = pass.total.as_slice()[0] as usize;
-            if total > lim.nodes_cap && !grow {
-                lim.nodes_cap = total + total / 8;
+            if pass.total.as_slice()[0] as usize > lim.nodes_cap && !grow {
                 let mut pass = pass;
-                pass.ast = Ast::alloc(ctx, lim.nodes_cap)?;
-                let b = ctx.begin_batch()?;
-                pass.arm_fuel();
-                self.encode_relocate(ctx, &b, &pass, &state.pool, &pass.ast, lim.nodes_cap);
-                b.commit_and_wait()?;
-                return self.finish(pass, state.pool, trees, qtail, chunks, gpu_ms, retries + 1, lim);
+                self.relocate_again(ctx, &mut pass, &state.pool, &mut lim)?;
+                return self.finish(pass, state.pool, trees, gpu_ms, retries + 1, lim);
             }
             if grow && retries < 10 {
                 retries += 1;
@@ -192,7 +171,7 @@ impl Parser {
             if grow {
                 return Err(format!("parser capacities still exceeded after {retries} retries: {lim:?}"));
             }
-            return self.finish(pass, state.pool, trees, qtail, chunks, gpu_ms, retries, lim);
+            return self.finish(pass, state.pool, trees, gpu_ms, retries, lim);
         }
     }
 

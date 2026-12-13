@@ -452,32 +452,19 @@ impl Parser {
         // Running out of fuel first: then the capacities below are not what the input needs.
         Self::check_fuel(&pass, Some(gpu_ms))?;
         let ctl = pass.ctl.as_slice();
-        let (qtail, chunks, rank_over, probe) = (ctl[0] as usize, ctl[1] as usize, ctl[2], ctl[3]);
+        let (rank_over, probe) = (ctl[2], ctl[3]);
         if rank_over != 0 {
             return Err(format!("parser: a chain of nodes at one token exceeds {RANK_FUEL} (nested bodies)"));
         }
         let lvl = pass.lvl.as_slice();
         let leftover = |p: usize| lvl[lay.end(p) + 1] > lvl[lay.end(p)];
-        let mut grow = false;
-        if chunks * CHUNK as usize > lim.pool_cap {
-            lim.pool_cap = ((chunks * CHUNK as usize).next_multiple_of(4096) * 5 / 4).max(lim.pool_cap * 2);
-            grow = true;
-        }
-        if qtail > lim.unit_cap {
-            lim.unit_cap = (qtail + qtail / 4 + 64).max(lim.unit_cap * 2);
-            grow = true;
-        }
+        let mut grow = lim.grow_after(&pass, lim.pool_cap);
         if leftover(0) {
             lim.levels *= 2;
             grow = true;
         }
         if (1..=passes).any(leftover) {
             lb *= 2;
-            grow = true;
-        }
-        let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
-        if stack_overflow && lim.stack_words < lim.max_stack_words {
-            lim.stack_words *= 4;
             grow = true;
         }
         if grow && *retries < 10 {
@@ -495,18 +482,11 @@ impl Parser {
             // each, sized for a header parse (`run_pass`). The CPU twin parses the batch.
             return Err(format!("{FUEL_ERR} bodies nested more than {passes} deep"));
         }
-        let total = pass.total.as_slice()[0] as usize;
-        if total > lim.nodes_cap {
-            // Only the arena was too small: the pool and positions are intact, so just scatter again.
-            lim.nodes_cap = total + total / 8;
-            pass.ast = crate::parse::Ast::alloc(ctx, lim.nodes_cap)?;
-            let b = ctx.begin_batch()?;
-            pass.arm_fuel();
-            self.encode_relocate(ctx, &b, &pass, &pool, &pass.ast, lim.nodes_cap);
-            b.commit_and_wait()?;
+        if pass.total.as_slice()[0] as usize > lim.nodes_cap {
+            self.relocate_again(ctx, &mut pass, &pool, &mut lim)?;
             *retries += 1;
         }
-        let mut res = self.finish(pass, pool, trees, qtail, chunks, gpu_ms, *retries, lim)?;
+        let mut res = self.finish(pass, pool, trees, gpu_ms, *retries, lim)?;
         // `parse_all_bodies` gathers the errors of every pass, and each pass reports the delimiter errors again.
         let tree_errs: Vec<_> = res.errors.iter().filter(|e| e.unit == usize::MAX).cloned().collect();
         for _ in 0..ran {

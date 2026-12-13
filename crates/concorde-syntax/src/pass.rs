@@ -60,6 +60,30 @@ pub(crate) struct ParseState {
     pub chunks: usize,
 }
 
+impl ParseLimits {
+    /// Grows the limits a pass outgrew: the record pool (it had `pool_cap` records), the unit queue and, while below
+    /// `max_stack_words`, the stack. Whether any grew (then the pass runs again); the caller checks the levels.
+    pub(crate) fn grow_after(&mut self, pass: &Pass, pool_cap: usize) -> bool {
+        let ctl = pass.ctl.as_slice();
+        let (qtail, records) = (ctl[0] as usize, ctl[1] as usize * CHUNK as usize);
+        let mut grow = false;
+        if records > pool_cap {
+            self.pool_cap = (records.next_multiple_of(4096) * 5 / 4).max(pool_cap * 2);
+            grow = true;
+        }
+        if qtail > self.unit_cap {
+            self.unit_cap = (qtail + qtail / 4 + 64).max(self.unit_cap * 2);
+            grow = true;
+        }
+        let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
+        if stack_overflow && self.stack_words < self.max_stack_words {
+            self.stack_words *= 4;
+            grow = true;
+        }
+        grow
+    }
+}
+
 /// What one parse attempt reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Inputs<'a> {
@@ -367,21 +391,39 @@ impl Parser {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Only the arena was too small (the pool and the positions are intact): scatters the records again, into an arena
+    /// of the node count plus an eighth.
+    pub(crate) fn relocate_again(
+        &self,
+        ctx: &MetalContext,
+        pass: &mut Pass,
+        pool: &Pool,
+        lim: &mut ParseLimits,
+    ) -> Result<(), String> {
+        let total = pass.total.as_slice()[0] as usize;
+        lim.nodes_cap = total + total / 8;
+        pass.ast = Ast::alloc(ctx, lim.nodes_cap)?;
+        let b = ctx.begin_batch()?;
+        pass.arm_fuel();
+        self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
+        b.commit_and_wait()?;
+        Ok(())
+    }
+
+    /// The result of a pass that fit its limits: the arena, the errors and the state the next pass builds on.
     pub(crate) fn finish(
         &self,
         pass: Pass,
         pool: Pool,
         trees: &TokenTrees,
-        qtail: usize,
-        chunks: usize,
         gpu_ms: f64,
         retries: usize,
         lim: ParseLimits,
     ) -> Result<ParseResult, String> {
         Self::check_fuel(&pass, Some(gpu_ms))?;
         let lvl = pass.lvl.as_slice();
-        let units = qtail;
+        let ctl = pass.ctl.as_slice();
+        let (units, chunks) = (ctl[0] as usize, ctl[1] as usize);
         let errors = self.collect_errors(&pass, trees, units, &lim);
         let n_nodes = pass.total.as_slice()[0] as usize;
         let mut ast = pass.ast;

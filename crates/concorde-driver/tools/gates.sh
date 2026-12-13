@@ -54,6 +54,10 @@ if [ "$fail" = 0 ] && cmp -s "$a" "$b" && cmp -s "$a" "$OUT/t4/hello"; then same
 printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subprocess,sys;p=subprocess.run([sys.argv[1]],capture_output=True,close_fds=False);print(repr(p.stdout.decode()), 'exit', p.returncode)" "$a")" \
     "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
 
+# Stage times of the first build (noisy under load; for spotting a stage that jumps, as tables did 8 -> 27 ms once).
+stages=$(awk '/^  front \(/{f=$(NF-1)} /^  tables /{t=$(NF-1)} /^  bodies: /{b=$(NF-1)} /^  type check/{c=$(NF-1)} /^  lower \(/{l=$(NF-1)} /^  codegen/{g=$(NF-1)} END{printf "front %s | tables %s | bodies %s | check %s | lower %s | codegen %s", f, t, b, c, l, g}' "$OUT/hello.log" | sed 's/ms//g')
+echo "stages (ms): $stages$(grep -q 'holds the GPU lock' "$OUT/hello.log" && echo ' (waited for the GPU lock: the front includes the wait)')"
+
 tripped
 # The flat lowering path (off by default) against the lowerer, function by function: it must stay equal.
 flat=$(CONCORDE_FLAT=check target/release/concorde build "$hello" -o "$OUT/flat-hello" 2>&1 | grep -E '^flat check:')

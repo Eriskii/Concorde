@@ -167,8 +167,6 @@ pub struct PhaseTimes {
     pub finish: f64,
     /// Waking the pool and classifying (a header pass).
     pub classify: f64,
-    /// Not used any more (the seeds are planned in `setup`).
-    pub seed: f64,
     /// Delimiter matching and the interpreter, fused per file.
     pub parse: f64,
     pub fixup: f64,
@@ -202,8 +200,8 @@ pub struct CpuStats {
 /// Where units are cut (the parameters of the interpreter's `SPAWN` and `SPLITIF`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cuts {
-    /// The GPU's own (`ParseLimits::for_tokens`, honouring `CONCORDE_SYN_SPLIT_BIG` / `CONCORDE_SYN_CHUNK`): the result is
-    /// byte-identical to the GPU's for every input, including the units that fail.
+    /// The GPU's own (`ParseLimits::for_tokens`, `ParseLimits::for_bodies`): the result is byte-identical to the GPU's
+    /// for every input, including the units that fail.
     Gpu,
     /// Explicit cuts. The arena equals the GPU's for syntactically valid input whatever the cuts; for invalid input
     /// it need not, because a cut can land inside an item that the grammar would otherwise swallow (an opaque

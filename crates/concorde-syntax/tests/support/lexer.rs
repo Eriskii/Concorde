@@ -1,6 +1,5 @@
-//! TEMPORARY scaffolding: contract-format token buffers built from `proc-macro2` output, standing in for the GPU
-//! lexer (concorde-lex) until it lands. Delete once concorde-lex produces the same buffers. Not a compiler stage: it only
-//! feeds tests, benchmarks and the oracle.
+//! Contract-format token buffers built from `proc-macro2` output, the tokens of the GPU parser tests and the `syn`
+//! oracle (the same token streams `syn` parses). Not a compiler stage: it only feeds tests and the oracle.
 
 use concorde_lex::{TokenFlags, TokenKind, sym};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};

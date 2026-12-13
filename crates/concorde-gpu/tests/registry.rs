@@ -16,7 +16,7 @@ fn salted_ctx() -> MetalContext {
 fn every_library_builds_cold_in_under_one_second() {
     let mut ctx = salted_ctx();
     let specs = concorde_gpu::all_specs();
-    assert!(specs.len() >= 6);
+    assert!(specs.len() >= 5);
     for spec in &specs {
         ctx.add_libraries(&[*spec]).unwrap();
     }

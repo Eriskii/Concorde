@@ -10,15 +10,9 @@ publish.workspace = true
 concorde-gpu.workspace = true
 concorde-cpu = { path = "../concorde-cpu" }
 concorde-lex = { path = "../concorde-lex" }
-# Page-aligned anonymous mmap for the CPU parser's output (no new crate: concorde-gpu already depends on libc).
-libc = "0.2"
 
 [dev-dependencies]
-# The no-copy wrap test (tests/cpu_wrap.rs) wraps the CPU parser's pages as Metal buffers; both are already in the
-# graph through concorde-gpu.
-objc2.workspace = true
-objc2-metal = { workspace = true, features = ["block2"] }
-# Test-only oracles and scaffolding (see tests/support/mod.rs): proc-macro2 stands in for the GPU lexer until it lands.
+# Test-only oracles and scaffolding (see tests/support/mod.rs): proc-macro2 tokens and the `syn` oracle.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "extra-traits"] }
 quote = "1"

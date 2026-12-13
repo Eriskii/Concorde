@@ -31,11 +31,6 @@ impl ScanU32 {
     pub fn total(&self) -> u32 {
         self.total.as_slice()[0]
     }
-
-    /// The buffer holding the total (element 0), for later kernels in the same batch.
-    pub fn total_buffer(&self) -> &GpuBuffer<u32> {
-        &self.total
-    }
 }
 
 /// Encodes `output[i] = input[0] + .. + input[i-1]` for `i < n` and allocates a 1-element buffer for the total.

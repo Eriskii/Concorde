@@ -382,12 +382,6 @@ impl MetalContext {
         self.libs.prewarm_all(&self.device)
     }
 
-    pub fn new(shader_sources: &[(&str, &str)], kernel_names: &[&str]) -> Result<Self, String> {
-        let mut ctx = Self::empty()?;
-        ctx.add_library("default", shader_sources, kernel_names)?;
-        Ok(ctx)
-    }
-
     /// Whether a library with this label was registered.
     pub fn has_library(&self, label: &str) -> bool {
         self.libs.has_library(label)
@@ -429,10 +423,6 @@ impl MetalContext {
         self.device.hasUnifiedMemory()
     }
 
-    pub fn max_buffer_mb(&self) -> u64 {
-        (self.device.maxBufferLength() as u64) / (1024 * 1024)
-    }
-
     pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
     }
@@ -440,11 +430,6 @@ impl MetalContext {
     #[cfg(test)]
     pub(crate) fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
         &self.queue
-    }
-
-    /// Whether a kernel of this name is registered (it may not be built yet).
-    pub fn has_pipeline(&self, name: &str) -> bool {
-        self.libs.has_kernel(name)
     }
 
     /// The compute pipeline of kernel `name`, built on first use if it was not prewarmed. Panics if the kernel is

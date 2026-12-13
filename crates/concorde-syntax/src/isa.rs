@@ -216,7 +216,6 @@ pub const SET_RANGE_OPS: u16 = 3;
 pub const SET_ITEM_START: u16 = 4;
 /// Classes that can only begin a new statement when they follow a `{..}` group (used to cut statement lists).
 pub const SET_STMT_AFTER_BRACE: u16 = 5;
-pub const FIRST_USER_SET: u16 = 6;
 
 /// Entry points of a unit.
 pub const ENTRY_FILE: u32 = 0;
@@ -292,10 +291,10 @@ pub const UNIT_FUEL_FREE: u32 = 0;
 /// The largest run of steps a unit prepays at a time (runs double from 1 up to it): std's units pass took 9.0M of its
 /// pool with runs up to `safety::CHUNK` (256), 7.5M up to 64.
 pub const UNIT_FUEL_CHUNK: u32 = 64;
-/// The pool of one command buffer, whatever its size (it grew with the input: 2^26 plus 32 per token, up to 2^31, 558 ms
-/// at that limit). Measured (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's two body batches take 3.8M and 1.7M,
-/// the body passes over all of rust-src in one buffer (`tests/body_split.rs`) at most 19.8M, the 6,000-term expression
-/// of `concorde-front/tests/deep_nesting.rs` 21.9M (its record chains: every record walks up to 6,000 links).
+/// The pool of one command buffer, whatever its size (it grew with the input: 2^26 plus 32 per token, up to 2^31, 558
+/// ms at that limit). Measured (`CONCORDE_SYN_FUEL=1`): the std graph's two body batches take 3.8M and 1.7M, the body
+/// passes over all of rust-src in one buffer (`tests/body_split.rs`) at most 19.8M, the 6,000-term expression of
+/// `concorde-front/tests/deep_nesting.rs` 21.9M (its record chains: every record walks up to 6,000 links).
 pub const POOL: u32 = 1 << 26;
 /// Links one record chain walk (`syn_rec_pos`, `syn_deep_queue`) takes before it prepays from the pool (none: every
 /// record of a buffer is a thread of five walks, and the pool alone bounds them), and the largest run it prepays at a
@@ -309,8 +308,8 @@ pub const REC_WALK_MAX: u32 = 1 << 13;
 /// The path budget of one command buffer: the steps (instructions and the steps of their scans) of the longest unit of
 /// every parse level, added up over its levels (`ctl[CTL_PATH]`, `syn_parse_plan`). Bounds the buffer's latency, which
 /// grew with its level count (a deep batch has 60 levels: 60 units at their cap in a row were 1.8 s). Measured
-/// (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's body batches 22,059 and 3,858; the header parse of all of
-/// rust-src in one buffer 105,294, its body passes up to 132,051 (one unit's scan of a whole file is one step per token).
+/// (`CONCORDE_SYN_FUEL=1`): the std graph's body batches 22,059 and 3,858; the header parse of all of rust-src in one
+/// buffer 105,294, its body passes up to 132,051 (one unit's scan of a whole file is one step per token).
 pub const PATH_MAX: u32 = 1 << 18;
 /// The path budget of each command buffer of a deep batch (`Parser::deep_attempt`: the front's body batches), which
 /// holds its units pass or some of its body passes (`deep::Layout::buffers`): std's early batch takes 15,086 in its
@@ -345,8 +344,6 @@ pub const fn unit_fuel(range: u32) -> u32 {
 pub const fn unit_fuel_uncapped(range: u32) -> u32 {
     UNIT_FUEL_BASE.saturating_add(UNIT_FUEL_PER_TOKEN.saturating_mul(range))
 }
-
-pub const ERR_USER: u32 = 0xFFFF_0000;
 
 /// Records per pool chunk.
 pub const CHUNK: u32 = 16;

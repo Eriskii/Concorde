@@ -16,7 +16,7 @@ fn run(ctx: &MetalContext, corpus: &Corpus) -> tree::TokenTrees {
 
 fn ctx() -> MetalContext {
     let mut ctx = MetalContext::empty().unwrap();
-    tree::register(&mut ctx).unwrap();
+    concorde_syntax::register(&mut ctx).unwrap();
     ctx
 }
 

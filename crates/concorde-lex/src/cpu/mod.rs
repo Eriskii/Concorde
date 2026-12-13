@@ -1,12 +1,12 @@
 //! A multithreaded CPU lexer whose output is byte-identical to the GPU lexer's.
 //!
 //! Why it exists: creating the Metal device takes 25-30 ms per process and the GPU can do nothing before it, while
-//! every CPU core is idle (`docs/ARCHITECTURE.md`, "CPU exceptions"). During that window the CPU reads the files
-//! and lexes them into page-aligned memory ([`CpuLexOutput`]), which is wrapped as Metal buffers without a copy
-//! once the device exists ([`CpuLexOutput::wrap_no_copy`]). Everything after the lexer cannot tell which of the two
-//! produced the tokens: same `kind`/`flags`/`lo`/`hi`/`aux` arrays, same symbol ids (pre-seeded ones fixed, the
-//! rest by rank of first occurrence), same symbol table, same `n_tokens` and status words, same overflow
-//! behaviour. `tests/cpu_vs_gpu.rs` enforces this on all of rust-src and on the fuzz corpus.
+//! every CPU core is idle (`docs/ARCHITECTURE.md`, "CPU exceptions"). During that window the CPU reads the files and
+//! lexes them into page-aligned memory ([`CpuLexOutput`]), which can be wrapped as Metal buffers without a copy once
+//! the device exists (`concorde_gpu::MetalContext::wrap_pages`). Everything after the lexer cannot tell which of the
+//! two produced the tokens: same `kind`/`flags`/`lo`/`hi`/`aux` arrays, same symbol ids (pre-seeded ones fixed, the
+//! rest by rank of first occurrence), same symbol table, same `n_tokens` and status words, same overflow behaviour.
+//! `tests/cpu_vs_gpu.rs` enforces this on all of rust-src and on the fuzz corpus.
 //!
 //! Design.
 //! - A file is the unit of work (the biggest file of core+alloc+std is 1.5% of the whole; one huge file would be
@@ -34,8 +34,6 @@
 //! - [`stream`] has the per-file pieces (a worker's symbol table, lexing one file, the symbol merge steps) for
 //!   callers that schedule files themselves: `concorde-load` lexes files as it finds them and merges the symbols once.
 //!
-//! Debugging: `CONCORDE_LEX_TRACE=1` prints every thread's timeline of one lex to stderr.
-//!
 //! Limits: waits are spins, so a thread that is descheduled for long (an oversubscribed machine) delays the
 //! barriers of the merge, whose work is statically partitioned.
 
@@ -55,13 +53,12 @@ mod simd;
 pub mod stream;
 mod symtab;
 mod token;
-mod wrap;
 
 pub use files::LoadedLex;
 pub use out::{CpuLexOutput, LexTiming, Regions};
 pub use pool::{Pool, lower_current_thread_priority};
 pub use region::{PageRegion, SRC_PAD, SrcRegion, page_size, round_up_page};
-pub use wrap::{MetalBuffer, MetalTokens, wrap_range};
+pub(crate) use run::check_input;
 
 use crate::lexer::LexLimits;
 

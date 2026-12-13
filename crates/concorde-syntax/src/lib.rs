@@ -1,7 +1,12 @@
 //! GPU syntax stage: token classes, token trees, the AST arena and the header parser.
 //!
-//! See `docs/ARCHITECTURE.md` ("Syntax") and `AST.md`. Everything here is a Metal kernel or host orchestration of
-//! kernels; shaders live in `shaders/` and are registered by `register`.
+//! See `docs/ARCHITECTURE.md` ("Syntax") and `AST.md`. The GPU path is Metal kernels (`shaders/`, registered by
+//! `register`) and their host orchestration; `cpu` is its CPU twin, with byte-identical output.
+//!
+//! Diagnostics: `CONCORDE_SYN_FUEL=1` prints what every command buffer of a GPU parse took of its path budget and pool
+//! (docs/GPU-SAFETY.md); `CONCORDE_CPU_MARKS=1` prints the CPU parser's phase marks per call, and
+//! `CONCORDE_PARSE_CAPTURE=DIR` writes every CPU parser call's input to `DIR` for `examples/cpu_calls.rs`
+//! (docs/SPEED.md). Tests lower the token limit of a deep batch on the GPU with `CONCORDE_DEEP_MAX_TOKENS`.
 
 pub mod ast;
 pub mod bodies;
@@ -17,19 +22,29 @@ pub mod program;
 pub mod shaderdefs;
 pub mod tree;
 
+use std::sync::OnceLock;
+
 use concorde_gpu::MetalContext;
 
-/// Registers every concorde-syntax shader library. Idempotent.
+/// Registers every concorde-syntax shader library and builds it now, one library at a time (each must compile in under
+/// a second cold, `tests/compile_time.rs`), with the scan, ops and compaction libraries it uses declared. Idempotent.
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    tree::register(ctx)?;
-    parse::register(ctx)?;
-    concorde_gpu::compact::register(ctx)
+    concorde_gpu::compact::register(ctx)?;
+    for spec in specs() {
+        ctx.add_libraries(&[spec])?;
+    }
+    Ok(())
 }
 
-/// The libraries `register` builds, with `'static` sources, for `concorde_gpu::boot_at_start!`: they compile on boot
-/// threads while the front half runs, and `register` then finds them declared. (The scan, ops and compaction
-/// libraries come with `concorde_gpu::all_specs`.)
+/// The libraries `register` builds, with `'static` sources, also for `concorde_gpu::boot_at_start!`: they compile on
+/// boot threads while the front half runs, and `register` then adopts them. (The scan, ops and compaction libraries
+/// come with `concorde_gpu::all_specs`.)
 pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
+    static SPECS: OnceLock<Vec<concorde_gpu::LibrarySpec<'static>>> = OnceLock::new();
+    SPECS.get_or_init(build_specs).clone()
+}
+
+fn build_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let header = leak(shaderdefs::header());
     let parse_header = leak(format!("{}{}{}", shaderdefs::header(), parse::msl_defs(), concorde_gpu::safety::FUEL_MSL));

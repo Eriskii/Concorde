@@ -81,10 +81,6 @@ impl Libraries {
         self.libs.iter().any(|l| l.label == label)
     }
 
-    pub(crate) fn has_kernel(&self, name: &str) -> bool {
-        self.kernels.contains_key(name)
-    }
-
     pub(crate) fn build_ms(&self) -> f64 {
         self.build_ms.get()
     }

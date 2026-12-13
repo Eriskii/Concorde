@@ -1,6 +1,6 @@
 //! Page-aligned anonymous memory: the home of the CPU lexer's output (and optionally its source), so that Metal
-//! can later wrap it with `newBufferWithBytesNoCopy`, which needs a page-aligned address and a whole number of
-//! pages (16 KiB on Apple Silicon).
+//! can later wrap it without a copy (`concorde_gpu::MetalContext::wrap_pages`), which needs a page-aligned address
+//! and a whole number of pages (16 KiB on Apple Silicon).
 
 use concorde_cpu::PageBuf;
 

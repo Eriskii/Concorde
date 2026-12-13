@@ -1,4 +1,5 @@
-//! Shared test scaffolding. `lexer` is TEMPORARY (proc-macro2 in place of concorde-lex); the rest is permanent.
+//! Shared scaffolding of the GPU parser tests and the `syn` oracle: `lexer` makes contract-format tokens from
+//! `proc-macro2` (and walks `syn`'s token streams for `synp*`), `dump`/`sx`/`ours*`/`synp*` print both ASTs.
 #![allow(dead_code)]
 
 pub mod dump;
@@ -21,7 +22,6 @@ pub struct Uploaded {
     pub kind: GpuBuffer<u8>,
     pub flags: GpuBuffer<u8>,
     pub lo: GpuBuffer<u32>,
-    pub hi: GpuBuffer<u32>,
     pub aux: GpuBuffer<u32>,
     pub file_start: GpuBuffer<u32>,
     pub n: usize,
@@ -34,7 +34,6 @@ impl Uploaded {
             kind: ctx.upload_slice(&c.toks.kind).unwrap(),
             flags: ctx.upload_slice(&c.toks.flags).unwrap(),
             lo: ctx.upload_slice(&c.toks.lo).unwrap(),
-            hi: ctx.upload_slice(&c.toks.hi).unwrap(),
             aux: ctx.upload_slice(&c.toks.aux).unwrap(),
             file_start: ctx.upload_slice(&c.file_start).unwrap(),
             n: c.n_tokens(),
@@ -59,10 +58,4 @@ pub fn library_dir() -> std::path::PathBuf {
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let root = String::from_utf8(out.stdout).unwrap().trim().to_string();
     std::path::PathBuf::from(root).join("lib/rustlib/src/rust/library")
-}
-
-pub fn rs_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut v = Vec::new();
-    lexer::collect_rs_files(dir, &mut v);
-    v
 }

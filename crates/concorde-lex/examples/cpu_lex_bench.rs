@@ -44,21 +44,6 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// (user, system) CPU milliseconds of the process so far.
-fn rusage() -> (f64, f64) {
-    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
-    let t = |v: libc::timeval| v.tv_sec as f64 * 1e3 + v.tv_usec as f64 / 1e3;
-    (t(r.ru_utime), t(r.ru_stime))
-}
-
-/// Page faults (minor) of the process so far.
-fn minflt() -> i64 {
-    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
-    r.ru_minflt as i64
-}
-
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
@@ -112,34 +97,15 @@ fn child_lex(threads: usize, early: bool) {
         };
     }
     let limits = LexLimits::for_source(total);
-    let f0 = minflt();
     let t = Instant::now();
     let lexer = early_lexer.unwrap_or_else(|| CpuLexer::new(threads));
-    if std::env::args().any(|a| a == "--spin") {
-        // Experiment: ramp up the cores before the timed lex.
-        let s = Instant::now();
-        lexer.pool().run(&|_| while s.elapsed().as_micros() < 3000 {});
-    }
-    let t = if std::env::args().any(|a| a == "--spin") { Instant::now() } else { t };
     let pool_ms = ms(t);
     let out = lexer.lex_region(&src, &file_start, limits, None).unwrap();
     let wall = ms(t);
     out.check().unwrap();
-    let f1 = minflt();
-    let (u0, s0) = rusage();
     let t2 = Instant::now();
     let out2 = lexer.lex_region(&src, &file_start, limits, None).unwrap();
     let warm = ms(t2);
-    let (u1, s1) = rusage();
-    if std::env::var_os("CONCORDE_LEX_TRACE").is_some() {
-        eprintln!(
-            "cold lex: {} page faults; warm lex: wall {warm:.2} ms, cpu user {:.2} ms, sys {:.2} ms, {} page faults",
-            f1 - f0,
-            u1 - u0,
-            s1 - s0,
-            minflt() - f1
-        );
-    }
     assert_eq!(out2.token_count(), out.token_count());
     println!(
         "RESULT wall={wall:.3} pool={pool_ms:.3} setup={:.3} lex={:.3} symbols={:.3} warm={warm:.3} tokens={} syms={}",
@@ -160,8 +126,7 @@ fn child_boot(threads: usize) {
     let no_device = std::env::args().any(|a| a == "--no-device");
     let no_cpu = std::env::args().any(|a| a == "--no-cpu");
     let t_start = Instant::now();
-    let spin_only = std::env::args().any(|a| a == "--spin-only");
-    let cpu = (!no_cpu && !spin_only).then(|| {
+    let cpu = (!no_cpu).then(|| {
         std::thread::spawn(move || {
             concorde_lex::cpu::lower_current_thread_priority();
             let lexer = CpuLexer::new(threads);
@@ -170,40 +135,39 @@ fn child_boot(threads: usize) {
             (pool_ms, ms(t_start), loaded, lexer)
         })
     });
-    let spinners = spin_only.then(|| {
-        std::thread::spawn(move || {
-            // Experiment: CPU load without memory activity (at the default priority: pass --low to lower it).
-            if std::env::args().any(|a| a == "--low") {
-                concorde_lex::cpu::lower_current_thread_priority();
-            }
-            let lexer = CpuLexer::new(threads);
-            let s = Instant::now();
-            lexer.pool().run(&|_| while s.elapsed().as_micros() < 8000 {});
-        })
-    });
     let ctx = if no_device { None } else { Some(concorde_gpu::MetalContext::empty().unwrap()) };
     let dev_ready = ms(t_start);
-    if let Some(h) = spinners {
-        h.join().unwrap();
-    }
     let Some(cpu) = cpu else {
         println!("RESULT list={list_ms:.3} dev_ready={dev_ready:.3}");
         return;
     };
     let (pool_ms, lex_done, loaded, _lexer) = cpu.join().unwrap();
     loaded.lex.check().unwrap();
-    // After both: wrap the output as Metal buffers.
+    // After both: the output and the source as Metal buffers, without a copy (the used part of each array).
     let t = Instant::now();
-    let device = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
-    let get_device = ms(t);
-    let t = Instant::now();
-    let m = loaded.lex.wrap_no_copy(&device).unwrap();
-    let s = loaded.src.wrap_no_copy(&device).unwrap();
+    if let Some(ctx) = &ctx {
+        let (n, syms, r) = (loaded.lex.token_count(), loaded.lex.symbol_count(), loaded.lex.regions());
+        let src = loaded.src.region();
+        let parts = [
+            (&r.kind, n),
+            (&r.flags, n),
+            (&r.lo, 4 * n),
+            (&r.hi, 4 * n),
+            (&r.aux, 4 * n),
+            (&r.head, r.head.len()),
+            (&r.sym_lo, 4 * syms),
+            (&r.sym_hi, 4 * syms),
+            (src, src.len()),
+        ];
+        for (region, bytes) in parts {
+            // SAFETY: a page-aligned mapping of at least `bytes` bytes, kept alive by the `Arc` the buffer holds.
+            unsafe { ctx.wrap_pages(region.as_ptr(), bytes.max(1), region.clone()) }.unwrap();
+        }
+    }
     let wrap_ms = ms(t);
-    let _ = (&m, &s, &ctx);
     println!(
         "RESULT list={list_ms:.3} pool={pool_ms:.3} stat={:.3} lex_done={lex_done:.3} dev_ready={dev_ready:.3} slack={:.3} \
-         lex_only={:.3} symbols={:.3} get_device={get_device:.3} wrap={wrap_ms:.3} threads={threads}",
+         lex_only={:.3} symbols={:.3} wrap={wrap_ms:.3} threads={threads}",
         loaded.stat_ms,
         dev_ready - lex_done,
         loaded.lex.timing.lex_ms,
@@ -327,20 +291,20 @@ fn main() {
             let mut child_args = vec!["child-boot", "--threads"];
             let t = threads.to_string();
             child_args.push(&t);
-            for flag in ["--no-device", "--no-cpu", "--spin-only"] {
+            for flag in ["--no-device", "--no-cpu"] {
                 if args.iter().any(|a| a == flag) {
                     child_args.push(flag);
                 }
             }
             let rows = children(runs, &child_args);
             println!("boot window, {runs} runs; columns median/p90/min in ms (from the moment the threads start)");
-            if args.iter().any(|a| a == "--no-cpu" || a == "--spin-only") {
+            if args.iter().any(|a| a == "--no-cpu") {
                 report("device alone", &rows, &["dev_ready"]);
             } else {
                 report(
                     &format!("{threads} threads"),
                     &rows,
-                    &["pool", "stat", "lex_done", "dev_ready", "slack", "get_device", "wrap"],
+                    &["pool", "stat", "lex_done", "dev_ready", "slack", "wrap"],
                 );
             }
         }

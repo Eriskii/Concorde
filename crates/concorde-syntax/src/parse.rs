@@ -13,9 +13,8 @@ use crate::grammar;
 use crate::isa::*;
 use crate::pass::{Inputs, ParseState, Pool};
 use crate::program::Program;
-use crate::shaderdefs;
 use crate::tree::{TokenInput, TokenTrees};
-use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, ops, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext};
 
 /// Largest explicit per-unit stack the driver will retry with before reporting a stack-limit error. All of
 /// rust-src peaks at 93 words; a higher cap only lets pathological nesting run one GPU thread for over a second.
@@ -42,28 +41,6 @@ pub(crate) const PARSE_TG: usize = 256;
 pub const PROG_MAX: usize = 2304;
 pub const SETS_MAX: usize = 112;
 pub const JT_MAX: usize = 40;
-
-/// Compiles the parser libraries. Idempotent.
-pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    scan::register(ctx)?;
-    ops::register(ctx)?;
-    let header = format!("{}{}{}", shaderdefs::header(), msl_defs(), concorde_gpu::safety::FUEL_MSL);
-    ctx.add_library(
-        "concorde-syntax/parse",
-        &[
-            ("header", &header),
-            ("parse_look.metal", include_str!("../shaders/parse_look.metal")),
-            ("parse_split.metal", include_str!("../shaders/parse_split.metal")),
-            ("parse.metal", include_str!("../shaders/parse.metal")),
-        ],
-        KERNELS_PARSE,
-    )?;
-    ctx.add_library(
-        "concorde-syntax/arena",
-        &[("header", &header), ("arena.metal", include_str!("../shaders/arena.metal"))],
-        KERNELS_ARENA,
-    )
-}
 
 pub(crate) fn msl_defs() -> String {
     format!(
@@ -95,7 +72,6 @@ pub struct ParseLimits {
 
 impl ParseLimits {
     pub fn for_tokens(n_tokens: usize, n_files: usize) -> Self {
-        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let split_min = 256;
         let unit_cap = n_files + n_tokens / 64 + 64;
         let nodes_cap = (n_tokens * 3 / 10).max(4096);
@@ -107,8 +83,8 @@ impl ParseLimits {
             stack_words: 128,
             max_stack_words: MAX_STACK_WORDS,
             split_min,
-            split_big: env("CONCORDE_SYN_SPLIT_BIG", 128),
-            chunk: env("CONCORDE_SYN_CHUNK", 32),
+            split_big: 128,
+            chunk: 32,
             levels: 12,
         }
     }
@@ -299,39 +275,17 @@ impl Parser {
                 Ok(())
             };
             let gpu_ms = self.run_pass(ctx, &pass, &pool, &inp, encode_init, None, 0)?;
-            let ctl = pass.ctl.as_slice();
-            let (qtail, chunks) = (ctl[0] as usize, ctl[1] as usize);
             let lvl = pass.lvl.as_slice();
-            let leftover = lvl[lim.levels + 1].saturating_sub(lvl[lim.levels]);
-            let mut grow = false;
-            if chunks * CHUNK as usize > lim.pool_cap {
-                lim.pool_cap = ((chunks * CHUNK as usize).next_multiple_of(4096) * 5 / 4).max(lim.pool_cap * 2);
-                grow = true;
-            }
-            if qtail > lim.unit_cap {
-                lim.unit_cap = (qtail + qtail / 4 + 64).max(lim.unit_cap * 2);
-                grow = true;
-            }
-            if leftover > 0 {
+            let leftover = lvl[lim.levels + 1] > lvl[lim.levels];
+            let mut grow = lim.grow_after(&pass, lim.pool_cap);
+            if leftover {
                 lim.levels *= 2;
                 grow = true;
             }
-            let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
-            if stack_overflow && lim.stack_words < lim.max_stack_words {
-                lim.stack_words *= 4;
-                grow = true;
-            }
-            let total = pass.total.as_slice()[0] as usize;
-            if total > lim.nodes_cap && !grow {
-                // Only the arena was too small: the pool and positions are intact, so just scatter again.
-                lim.nodes_cap = total + total / 8;
+            if pass.total.as_slice()[0] as usize > lim.nodes_cap && !grow {
                 let mut pass = pass;
-                pass.ast = Ast::alloc(ctx, lim.nodes_cap)?;
-                let b = ctx.begin_batch()?;
-                pass.arm_fuel();
-                self.encode_relocate(ctx, &b, &pass, &pool, &pass.ast, lim.nodes_cap);
-                b.commit_and_wait()?;
-                return self.finish(pass, pool, trees, qtail, chunks, gpu_ms, retries + 1, lim);
+                self.relocate_again(ctx, &mut pass, &pool, &mut lim)?;
+                return self.finish(pass, pool, trees, gpu_ms, retries + 1, lim);
             }
             if grow && retries < 10 {
                 retries += 1;
@@ -340,7 +294,7 @@ impl Parser {
             if grow {
                 return Err(format!("parser capacities still exceeded after {retries} retries: {lim:?}"));
             }
-            return self.finish(pass, pool, trees, qtail, chunks, gpu_ms, retries, lim);
+            return self.finish(pass, pool, trees, gpu_ms, retries, lim);
         }
     }
 }

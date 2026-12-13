@@ -39,16 +39,6 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     ctx.declare_libraries(&[ops::SPEC, scan::SPEC, SPEC_U32, SPEC_U64])
 }
 
-/// Registers only the `u32`-key sort kernels, lazily. Idempotent.
-pub fn register_u32(ctx: &mut MetalContext) -> Result<(), String> {
-    ctx.declare_libraries(&[ops::SPEC, scan::SPEC, SPEC_U32])
-}
-
-/// Registers only the `u64`-key sort kernels, lazily. Idempotent.
-pub fn register_u64(ctx: &mut MetalContext) -> Result<(), String> {
-    ctx.declare_libraries(&[ops::SPEC, scan::SPEC, SPEC_U64])
-}
-
 /// `(passes, digit_bits)` for `key_bits > 0`: an even number of passes of equal width.
 fn plan(key_bits: u32) -> (u32, u32) {
     let mut passes = key_bits.div_ceil(8);
@@ -130,18 +120,6 @@ pub fn encode_radix_sort_u32_to<'a>(
     key_bits: u32,
 ) -> Result<(), String> {
     encode_sort(ctx, batch, &U32, input, output, n.into(), key_bits)
-}
-
-/// `u64`-key version of `encode_radix_sort_u32_to`.
-pub fn encode_radix_sort_u64_to<'a>(
-    ctx: &MetalContext,
-    batch: &CommandBatch,
-    input: (&GpuBuffer<u64>, &GpuBuffer<u32>),
-    output: (&GpuBuffer<u64>, &GpuBuffer<u32>),
-    n: impl Into<Len<'a>>,
-    key_bits: u32,
-) -> Result<(), String> {
-    encode_sort(ctx, batch, &U64, input, output, n.into(), key_bits)
 }
 
 fn encode_sort<K: Copy>(

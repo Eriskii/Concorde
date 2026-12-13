@@ -25,7 +25,6 @@ mod registry;
 pub mod safety;
 pub mod scan;
 mod scratch;
-pub mod segscan;
 mod sendable;
 mod wrap;
 
@@ -47,9 +46,9 @@ pub fn register_command_buffer(
     flight::register(cmd, Vec::new(), label, None)
 }
 
-/// Specs of every concorde-gpu library (ops, scan, reduce, segscan, radix u32 and u64).
+/// Specs of every concorde-gpu library (ops, scan, reduce, radix u32 and u64).
 pub fn all_specs() -> Vec<LibrarySpec<'static>> {
-    vec![ops::SPEC, scan::SPEC, reduce::SPEC, segscan::SPEC, radix::SPEC_U32, radix::SPEC_U64]
+    vec![ops::SPEC, scan::SPEC, reduce::SPEC, radix::SPEC_U32, radix::SPEC_U64]
 }
 
 /// Registers every concorde-gpu library into `ctx`. Cheap and lazy: nothing compiles until a kernel is first used or

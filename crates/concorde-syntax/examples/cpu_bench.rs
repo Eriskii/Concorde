@@ -99,11 +99,10 @@ fn run_once(args: &[String]) {
         };
         let p = &out.stats.phase_us;
         println!(
-            "RESULT run={r} threads={threads} grammar_us={grammar_us:.0} setup_us={setup_us:.0} pool_us={pool_us:.0} prefault_us={prefault_us:.0} parse_us={us:.0} setup={:.0} finish={:.0} classify={:.0} seed={:.0} parse={:.0} fixup={:.0} scan={:.0} relocate={:.0} bodies={:.0} nodes={} units={} errors={} reruns={} busy_min={:.0} busy_max={:.0} bodies_us={bodies_us:.0} body_passes={passes} body_nodes={body_nodes}",
+            "RESULT run={r} threads={threads} grammar_us={grammar_us:.0} setup_us={setup_us:.0} pool_us={pool_us:.0} prefault_us={prefault_us:.0} parse_us={us:.0} setup={:.0} finish={:.0} classify={:.0} parse={:.0} fixup={:.0} scan={:.0} relocate={:.0} bodies={:.0} nodes={} units={} errors={} reruns={} busy_min={:.0} busy_max={:.0} bodies_us={bodies_us:.0} body_passes={passes} body_nodes={body_nodes}",
             p.setup,
             p.finish,
             p.classify,
-            p.seed,
             p.parse,
             p.fixup,
             p.scan,
@@ -237,17 +236,14 @@ fn profile(args: &[String]) {
             a.relocate.min(b.relocate),
             a.bodies.min(b.bodies),
         );
-        if r.stats.phase_us.classify <= a.classify {
-            a.seed = b.seed;
-        }
     }
     opts.profile = true;
     let out = parser.parse(&pool, &h.tokens(), &opts).unwrap();
     let steps: u64 = out.stats.pc_counts.iter().sum();
     let p = &plain.stats.phase_us;
     println!(
-        "1 thread warm, best of 12: {plain_us:.0} us total: classify {:.0} seed {:.0} parse {:.0} scan {:.0} reloc {:.0} bodies {:.0}",
-        p.classify, p.seed, p.parse, p.scan, p.relocate, p.bodies
+        "1 thread warm, best of 12: {plain_us:.0} us total: classify {:.0} parse {:.0} scan {:.0} reloc {:.0} bodies {:.0}",
+        p.classify, p.parse, p.scan, p.relocate, p.bodies
     );
     println!(
         "{} tokens, {} nodes, {} units, {steps} interpreter instructions",

@@ -188,7 +188,7 @@ impl Chk<'_> {
 
     /// Whether `a` and `b` could be the same type: equal, or equal where neither holds an unknown (a variable fits
     /// anything; an integer or float variable fits numbers of its class).
-    fn fits(&mut self, a: u32, b: u32, depth: u32) -> bool {
+    pub(crate) fn fits(&mut self, a: u32, b: u32, depth: u32) -> bool {
         if a == b {
             return true;
         }

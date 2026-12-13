@@ -243,7 +243,7 @@ impl Chk<'_> {
 
     /// Does `t` (resolved) still contain an inference variable? A walk of at most 256 type nodes; a larger type
     /// counts as having one.
-    fn has_vars(&mut self, t: u32) -> bool {
+    pub(crate) fn has_vars(&mut self, t: u32) -> bool {
         let mut todo = vec![self.resolve(t)];
         let mut kids = vec![];
         for _ in 0..256 {

@@ -1107,6 +1107,63 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
   of a value are zero in its bytes (their relocations say what they hold), so equal values from different evaluations
   are equal bytes and are placed once.
 
+### The lowering long tail ("lower6", 2026-12-13)
+
+Regression programs `tests/m4/f62`-`f68`, `tests/m6/u17`, `tests/m7/d34`.
+
+- **`Fn*` methods of a closure named as methods or paths** (`zero.call_mut(())`, `f.call((x,))`,
+  `FnOnce::call_once(c, args)`): the solver answers with the closure's body, whose stand-in def is past the world's
+  defs; `call_def` took it for an ordinary fn (a lowerer panic, index out of bounds). It goes through the
+  `closure_once` shim's untupling, which no longer drops a `FnOnce` closure's environment after the call (the body
+  owns it).
+- **A trait method of a `dyn Trait` as a fn pointer** (`<dyn Tr>::m as fn(_)`, `ToString::to_string as
+  fn(&dyn ToString) -> String`, `Trait::foo` with `Self = dyn Trait`): rustc's `Virtual` instance reified, instance
+  kind `VIRT` (`closure.rs`, `lower_virtual_shim`), a function of the method's signature that makes the virtual call
+  through the receiver's vtable slot, mangled `..::{shim:reify#0}`. Not done: `#[rustc_align]` on the method (no
+  function alignment in the back end, tests/ui `attributes/fn-align-dyn.rs`).
+- **A const borrowed by an autoref** (`TEST_DATA.len()`, `CONST == x`; `expr.rs` `adjusted_at`, `expr_cast.rs`
+  `promoted_borrowed_const`): promoted as rustc promotes `&CONST`, the reference points at the value placed in the data
+  image once per content instead of a copy in the frame (a 32 MiB array made `main`'s frame too big for the back end,
+  `mir/mir_heavy_promoted`). Not for a value that needs drop or has interior mutability, nor in const initializers.
+  Array repeats (`aggr.rs`, `repeat_expr`) fill by doubling copies of what is filled (about log2(len) copies of sizes
+  known at lowering, where a loop copied one element per iteration: 200M steps of const evaluation for `[42u8; 32 <<
+  20]`). The const evaluator's stack (`interp.rs`) covers the top of a 256 MiB region and grows on demand (it was a
+  fixed 8 MiB); a grown stack is not kept for the next evaluation. A function of the user crate that the back end
+  rejects but the executable leaves out (that array's const initializer, a 64 MiB frame) is stubbed and counted like
+  std's, not a build error (`codegen.rs`). The flat walk stops at such a borrow.
+- **Uninhabited code that must compile**: a `match` on a scrutinee of type `!` is unreachable after it (`match return
+  () { () => .. }`); a field of a variant a single-variant layout leaves out (`B(Empty)`, `Some` of `Option<!>`) is at
+  offset 0, as rustc's `for_variant` gives it.
+- **`assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`** (`init_check.rs`): rustc's
+  `check_validity_requirement` in its lax form (`might_permit_raw_init_lax`: the scalars of the representation accept
+  all-zero or all-`0x01` bytes, a reference or box points at nothing aligned or sized, fields recursively, not array
+  elements, union fields or a multi-variant enum's variants; a wide pointer's vtable is a `&[usize; N]`), decided per
+  instance as rustc's codegen does; a failing type calls `panic_nounwind` with rustc's message (the type with full
+  paths, the local crate's from its root: `type_name` without the crate's name). They were no-ops: `mem::zeroed::<&T>()`
+  went on with a null reference. `-Zstrict-init-checks` is not supported. The flat walk stops at a failing check.
+- **Floats**: the `*_fast` intrinsics are the plain operations; SIMD `maximumNumber` / `minimumNumber` lanes
+  (`simd_lanes.rs`, `lane_fmax`) by compares (a signaling NaN lane yields the other; libm's `fminf` returned a NaN);
+  float-to-integer `as` in the const evaluator saturates at the target's width (`f32::INFINITY as i8` was -128: the
+  64-bit conversion clamped at `2^63 - 1` as an `f64`, which is `2^63`, and wrapped).
+- **`&x as &U` by dereferencing** (`expr_cast.rs`, `deref_cast`): `&String as &str`, `&Box<[i32]> as &[_]`, `&&str as
+  &str`: the pointee is dereferenced (boxes, references, `Deref` impls) until it is `U` or an array of `U`'s element,
+  as rustc's coercion does; the checker records none of the steps (TYPES.md 540 gives `[_]` its element).
+- **`offset_of!` of any type its tokens spell** (`offset_of.rs`): a small parser over the macro's tokens (paths with
+  generic arguments, turbofish or not, references, raw and fn pointers, tuples, arrays, slices, `dyn` of traits,
+  primitives), names resolved by last segment among structs, unions, enums and type aliases (crate, then module, then
+  the prelude's item decide between several), fields through `.` with float tokens split (`0.1.1`), an enum's variant
+  first (`Some.0`). A struct whose tail is a projection that normalizes to an unsized type may be unsized
+  (concorde-layout `may_be_unsized`, `<[i32] as Mirror>::Assoc`). Not done: generic parameters of the enclosing fn
+  (`offset_of!(T, f)`), defaulted generic arguments left out.
+- **Temporaries**: parentheses are transparent for extending expressions (a macro's `$e:expr` comes in invisible
+  ones: `let _ = (temp().1);` kept `temp()` to the end of the block), and a field's or index's base temporary is
+  extended only under a `&` (`place_ext`): `let v = (temp().1, 77)` drops `temp()` with the statement
+  (`let-else/let-else-drop-order`).
+- **A `ref` / `ref mut` binding of a guarded arm** is one local in the guard and the arm (`guard_refs`): `&z` was a
+  different address in each (`match/match-ref-mut-stability`).
+- **Libtest from a module file**: the driver looks for `extern crate test;` (and `proc_macro`) in the program's module
+  files too, not only its root (`numbers-arithmetic/saturating-float-casts.rs`).
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

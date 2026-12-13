@@ -1728,6 +1728,16 @@ Further items of check7's (rule numbers 320-339 being used up):
     [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
     const variables.
 
+540. **`&x as &[_]` through a dereference** (`fire_basic.rs`, `fire_cast`): when the target's slice element is still
+    unknown and the operand is a reference whose pointee is not an array, the element is the one of the first slice
+    or array the pointee's autoderef chain reaches (`&boxed as &[_]` with `boxed: Box<[i32]>`, a `Vec<T>`): rustc's
+    cast check coerces first (tests/ui `iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`). The lowerer makes
+    the dereferences (`LOWER.md`, "lower6").
+541. **Closures are looked up by def or node, never by path** (`closure_node`: closure def -> its `E_CLOSURE` node;
+    `typed.rs`, `capture.rs`): two closures may have one def path (`fn f` declared in two blocks of one body, each with
+    a closure: `main::f::{closure#0}` twice), and the lookups by path gave the second the first's def and info, so a
+    closure type named a def no typed body listed ("unknown closure", tests/ui `closures/many-closures.rs`).
+
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
 object lifetime defaults from an ADT's `T: 'a` bounds, the late-bound regions of fn items (a fn item reified without a

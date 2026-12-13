@@ -175,6 +175,13 @@ impl Chk<'_> {
                 // has the array's expectation.
                 k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
                 k::E_ARRAY => c = p,
+                // The operand of a borrow has the expected referent (rustc's `check_expr_addr_of`: `&[(1, &[7, 8])]`
+                // against `&[(u64, &[u8])]` checks the array, then the tuples, against it).
+                k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => c = p,
+                // An element of a tuple that has an expected type (rustc's `check_expr_tup`).
+                k::E_TUPLE => c = p,
+                // The initializer of a const or static has the declared type.
+                _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
                 k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
                 k::ARM if b.kid_list(p).last() == Some(&c) => {

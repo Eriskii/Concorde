@@ -125,10 +125,12 @@ impl Expander {
             }
             for m in kills {
                 let (ks, ds) = m.into_inner().unwrap();
-                // Clamped: after a parse error (which the front stops at once the round ends) a size may be off.
+                // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
+                // even wrap.
                 let len = self.dead.len();
                 for (a, b) in ks {
-                    self.dead[(a as usize).min(len)..(b as usize).min(len)].fill(1);
+                    let a = (a as usize).min(len);
+                    self.dead[a..(b as usize).clamp(a, len)].fill(1);
                 }
                 self.diags.extend(ds);
             }

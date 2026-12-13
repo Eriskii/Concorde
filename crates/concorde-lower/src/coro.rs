@@ -59,17 +59,23 @@ impl Cx<'_> {
         let mut stack = vec![t];
         let mut found = vec![];
         while let Some(x) = stack.pop() {
-            if x == 0 || x == u32::MAX || x & CONST_TAG != 0 || self.coro.seen.insert(x, ()).is_some() {
+            if x == 0 || x == u32::MAX || x & CONST_TAG != 0 {
                 continue;
             }
-            if self.tcx().coro_of(x).is_some() && !self.lc.tcx.coro_body.contains_key(&x) {
+            // (A coroutine seen while another one was measured may still be unmeasured: the by-move future of an
+            // `async` closure holds its body's coroutine.)
+            if self.tcx().coro_of(x).is_some() && !self.lc.tcx.coro_body.contains_key(&x) && !found.contains(&x) {
                 found.push(x);
+            }
+            if self.coro.seen.insert(x, ()).is_some() {
+                continue;
             }
             let mut kids = vec![];
             self.tcx().kids(x, &mut kids);
             stack.extend(kids.into_iter().filter(|&c| c & CONST_TAG == 0));
         }
-        for x in found {
+        // Inner coroutines first (found parents first).
+        for x in found.into_iter().rev() {
             if self.lc.tcx.coro_body.contains_key(&x) {
                 continue;
             }

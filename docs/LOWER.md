@@ -350,7 +350,8 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   borrow) with the arguments (`by_move_value`). Its body (`kind::CORO_MOVE`, `lower_coro_move`; poll
   `CORO_MOVE_SHIM`) calls the closure's body on the stored closure (by value if it is `FnOnce`) and awaits the future
   that returns (`coro_await_value`); it drops the closure after that future; unresumed, the arguments, then the
-  closure (rustc's order). An `async` closure body's parameters drop before the captures it took by value, last first.
+  closure (rustc's order). `measure_coros` measures inner coroutines first and measures a coroutine it saw while
+  measuring another one if it is still unmeasured (the by-move future's layout needs its body's coroutine's). An `async` closure body's parameters drop before the captures it took by value, last first.
 - **`type_name`** (`Cx::type_name`): closures and coroutines as rustc names them, `krate::f<u8>::{{closure}}` (one
   level per enclosing closure-like expression; an inherent method's owner is `krate::S::m`, a trait impl's `<krate::S
   as krate::T>::m`), a by-move future of a closure that is not `FnOnce` adds `::{{call_once}}`; fn items as their

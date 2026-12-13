@@ -1,0 +1,11 @@
+[package]
+name = "c33_clap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+clap = { version = "=4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

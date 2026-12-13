@@ -1,0 +1,11 @@
+[package]
+name = "p01_thiserror"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+thiserror = "=2.0.21"
+
+# Not a member of the Concorde workspace.
+[workspace]

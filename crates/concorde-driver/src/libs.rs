@@ -334,7 +334,14 @@ impl Walk<'_> {
         }
         let mut out = vec![];
         for (n, path) in wanted {
+            // Cargo names a library `lib<name>-H.rmeta` to the libraries that depend on it (pipelining) and
+            // `lib<name>-H.rlib` to the binary: the same manifest, one crate (two made `syn`'s `ToTokens` impls a
+            // different trait from the program's `quote::ToTokens`).
             let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            let key = match key.extension().and_then(|e| e.to_str()) {
+                Some("rlib" | "rmeta") => key.with_extension(""),
+                _ => key,
+            };
             let i = match self.seen.get(&key) {
                 Some(&i) => i,
                 None => {

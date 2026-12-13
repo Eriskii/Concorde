@@ -53,13 +53,12 @@ mod simd;
 pub mod stream;
 mod symtab;
 mod token;
-mod wrap;
 
 pub use files::LoadedLex;
 pub use out::{CpuLexOutput, LexTiming, Regions};
 pub use pool::{Pool, lower_current_thread_priority};
 pub use region::{PageRegion, SRC_PAD, SrcRegion, page_size, round_up_page};
-pub use wrap::{MetalBuffer, MetalTokens, wrap_range};
+pub(crate) use run::check_input;
 
 use crate::lexer::LexLimits;
 

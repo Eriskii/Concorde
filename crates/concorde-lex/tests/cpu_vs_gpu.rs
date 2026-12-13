@@ -247,28 +247,28 @@ fn lex_paths_matches_lex_of_the_loaded_bytes() {
     assert!(lexer().lex_paths(&[root.join("does-not-exist.rs")]).err().unwrap().contains("does-not-exist"));
 }
 
+/// The CPU lexer's output and source live in page-aligned memory the GPU reads in place (`wrap_pages`, no copy).
 #[test]
-fn wrap_without_copy_shares_the_memory() {
-    use objc2_metal::{MTLBuffer, MTLCreateSystemDefaultDevice};
+fn output_wraps_without_copy() {
     let files: Vec<&[u8]> = vec![b"fn main() { let x = 1; }", b"struct S<'a>(&'a str);"];
     let (src, file_start) = concat(&files);
     let out = lexer().lex_blocking(&src, &file_start).unwrap();
-    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-    let m = out.wrap_no_copy(&device).unwrap();
+    let ctx = concorde_gpu::MetalContext::empty().unwrap();
+    let wrap = |region: &std::sync::Arc<concorde_lex::cpu::PageRegion>| {
+        // SAFETY: a page-aligned mapping of `len()` bytes, kept alive by the `Arc` the buffer holds.
+        unsafe { ctx.wrap_pages(region.as_ptr(), region.len(), region.clone()) }.unwrap()
+    };
     let r = out.regions();
-    assert_eq!(m.kind.contents().as_ptr() as usize, r.kind.as_ptr() as usize);
-    assert_eq!(m.aux.contents().as_ptr() as usize, r.aux.as_ptr() as usize);
-    assert_eq!(m.sym_hi.contents().as_ptr() as usize, r.sym_hi.as_ptr() as usize);
-    assert_eq!(m.status.contents().as_ptr() as usize, r.status_ptr() as usize);
-    assert!(m.token_capacity >= out.token_count());
-    assert_eq!(m.n_tokens.length(), concorde_lex::cpu::page_size());
+    let (kind, aux, head) = (wrap(&r.kind), wrap(&r.aux), wrap(&r.head));
+    assert_eq!(kind.as_slice().as_ptr(), r.kind.as_ptr() as *const u8);
+    assert_eq!(aux.as_slice().as_ptr(), r.aux.as_ptr() as *const u8);
     let region = concorde_lex::cpu::SrcRegion::from_bytes(&src).unwrap();
-    let sb = region.wrap_no_copy(&device).unwrap();
-    assert_eq!(sb.contents().as_ptr() as usize, region.region().as_ptr() as usize);
+    assert_eq!(&wrap(region.region()).as_slice()[..src.len()], &src[..]);
     // The wrapped buffer keeps the memory alive after the output is dropped.
+    let (n, kinds) = (out.token_count(), out.kind().to_vec());
     drop(out);
-    let n = m.n_tokens.contents().as_ptr() as *const u32;
-    assert!(unsafe { *n } > 0);
+    assert_eq!(head.reinterpret::<u32>().as_slice()[0] as usize, n);
+    assert_eq!(&kind.as_slice()[..n], &kinds[..]);
 }
 
 #[test]

@@ -219,13 +219,8 @@ impl Lexer {
         // one 300 KB line took 151 ms in one command buffer): runs only with CONCORDE_GPU_UNBOUNDED=1. The loader and
         // the test harnesses lex on the CPU (`cpu::CpuLexer`, the twin).
         concorde_gpu::safety::unbounded("the GPU lexer (lex_main, lex_intern_insert)")?;
-        if file_start.is_empty() || file_start.windows(2).any(|w| w[0] > w[1]) {
-            return Err("file_start must be non-empty and non-decreasing".into());
-        }
+        crate::cpu::check_input(src.len(), file_start)?;
         let n_src = *file_start.last().unwrap() as usize;
-        if n_src > src.len() {
-            return Err(format!("file_start ends at {n_src} but src has {} bytes", src.len()));
-        }
         let n_files = file_start.len() - 1;
         let slot_lo = slot_table(file_start, self.chunk_bytes);
         let n_slots = *slot_lo.last().unwrap() as usize;

@@ -14,7 +14,7 @@ use crate::lexer::LexLimits;
 
 /// The result of `CpuLexer::lex_paths`.
 pub struct LoadedLex {
-    /// All files back to back in page-aligned memory (wrap it with `SrcRegion::wrap_no_copy` for the GPU).
+    /// All files back to back in page-aligned memory (`MetalContext::wrap_pages` makes it a GPU buffer, no copy).
     pub src: SrcRegion,
     /// `paths.len() + 1` entries: file `i` is `src[file_start[i]..file_start[i + 1]]`.
     pub file_start: Vec<u32>,

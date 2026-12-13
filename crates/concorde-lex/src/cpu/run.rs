@@ -21,7 +21,7 @@ const READERS: usize = 8;
 /// Inputs smaller than this skip the prefaulting of the output.
 const PREFAULT_MIN_SRC: usize = 1 << 20;
 
-/// Validates the inputs like the GPU lexer does.
+/// Validates the inputs (the GPU lexer's too).
 pub fn check_input(src_len: usize, file_start: &[u32]) -> Result<(), String> {
     if file_start.is_empty() || file_start.windows(2).any(|w| w[0] > w[1]) {
         return Err("file_start must be non-empty and non-decreasing".into());

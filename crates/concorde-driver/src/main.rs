@@ -252,6 +252,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
         pm_host: false,
+        pm_decls: None,
     }
 }
 

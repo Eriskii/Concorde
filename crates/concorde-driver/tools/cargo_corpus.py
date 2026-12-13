@@ -21,8 +21,18 @@ CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
 # The programs gates.sh builds (`--set gate`): small, and between them libraries named like std-graph crates (`memchr`,
 # `hashbrown`: the crate disambiguator), macros across crates, `#[cfg]` on call arguments (ryu), `expr` fragments
-# without separators (hex), and a build script with generated code, cfgs and env.
-GATE = ["b01_build_script", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags", "c10_hashbrown", "c12_hex_base64"]
+# without separators (hex), a build script with generated code, cfgs and env, and a proc-macro crate (its manifest under
+# rustc's dylib name, the program's build with its macro host).
+GATE = [
+    "b01_build_script",
+    "c01_itoa",
+    "c02_ryu",
+    "c03_memchr",
+    "c05_bitflags",
+    "c10_hashbrown",
+    "c12_hex_base64",
+    "p01_proc_macro",
+]
 
 
 def cargo_path():

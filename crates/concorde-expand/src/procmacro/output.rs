@@ -45,9 +45,10 @@ fn tok_kind(k: u8) -> u8 {
 }
 
 impl Expander {
-    /// `(lo, hi)` of `text` for a token with span `s`: the span's own bytes when they hold this text, else new text
-    /// (followed by a space when the token is `Alone`, so the spacing seen by a later macro is the same), whose place
-    /// in the sources is recorded as the span's (`ext_site`: a panic's `Location`, `line!`).
+    /// `(lo, hi)` of `text` for a token with span `s`: the span's own bytes when they hold this text with the same
+    /// spacing after them, else new text (followed by a space when the token is `Alone`), so the spacing a later macro
+    /// sees is the one this macro gave (a macro that collects its input again makes every token `Alone`, as in rustc),
+    /// whose place in the sources is recorded as the span's (`ext_site`: a panic's `Location`, `line!`).
     fn pm_text(&mut self, s: PmSpan, text: &str, spacing: u8) -> (u32, u32) {
         let fits = s.lo <= s.hi
             && (s.hi - s.lo) as usize == text.len()
@@ -56,7 +57,7 @@ impl Expander {
             } else {
                 (s.hi as usize) <= self.src.base.len()
             });
-        if fits && self.src.text(s.lo, s.hi) == text.as_bytes() {
+        if fits && self.src.text(s.lo, s.hi) == text.as_bytes() && self.spacing_after(s.lo, s.hi) == spacing {
             return (s.lo, s.hi);
         }
         let (lo, hi) = self.src.add(text.as_bytes());

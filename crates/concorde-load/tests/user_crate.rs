@@ -172,8 +172,11 @@ fn user_crate_on_top_of_std() {
     assert_eq!(ld.n_files(), 1038 + 16);
 }
 
+/// A `mod name;` without its file loads (an attribute macro may consume the module around it, as rustc only loads
+/// the file when expansion reaches the declaration): it is recorded, and the front fails the build if the declaration
+/// is still there after expansion.
 #[test]
-fn missing_module_file_is_an_error() {
+fn missing_module_file_is_recorded() {
     let r = scratch("user_missing");
     write(&r, "main.rs", "mod nope;\nfn main() {}\n");
     let mut o = LoadOptions::new(library());
@@ -186,6 +189,9 @@ fn missing_module_file_is_an_error() {
         features: vec![],
         cfgs: vec![],
     });
-    let err = loader(2).load(o).err().expect("must fail");
+    let ld = loader(2).load(o).expect("loads");
+    assert_eq!(ld.missing_mods.len(), 1);
+    let (m, err) = &ld.missing_mods[0];
     assert!(err.contains("nope.rs") && err.contains("nope/mod.rs") && err.contains("main.rs"), "{err}");
+    assert_ne!(ld.modules[*m as usize].decl_node, u32::MAX);
 }

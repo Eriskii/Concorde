@@ -287,6 +287,23 @@ impl Host {
                 w.u32(i.byte_hi);
                 w.opt_str(i.text.as_deref());
             }
+            5 => {
+                let toks = r.stream()?;
+                match cx.expand_expr(&toks) {
+                    Some(t) => {
+                        w.u8(0);
+                        w.stream(&t);
+                    }
+                    None => w.u8(1),
+                }
+            }
+            4 => match cx.span_parent(r.span()?) {
+                Some(s) => {
+                    w.u8(0);
+                    w.span(s);
+                }
+                None => w.u8(1),
+            },
             _ => match cx.ident(&r.str()?) {
                 Some(s) => {
                     w.u8(0);

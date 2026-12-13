@@ -63,6 +63,8 @@ pub struct Cfg {
     /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
     /// macros are not run.
     pub pm_host: bool,
+    /// A host's build: where the macro list goes once its front has made it (`concorde_front::Options::pm_decls`).
+    pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
 }
 
 impl Cfg {
@@ -165,6 +167,10 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     TOTAL_NS.store(trace::uptime_ns(), Relaxed);
+    let lock = concorde_gpu::lock_wait_ms();
+    if lock > 0.0 {
+        sc.notes.push(format!("GPU lock: waited {lock:.1} ms for another process's GPU work (in the total)"));
+    }
     if cfg.timings || (cfg.keep_going && r.is_err()) {
         sc.print(&cfg.file, r.as_ref().err());
     } else if sc.reach_stubs > 0 {
@@ -199,14 +205,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
     let mut graph = crate::libs::graph(&abs, cfg)?;
-    // Proc-macro crates: the macro host is built and started first, and each becomes a stub crate here (`pm.rs`).
-    let pm = if !cfg.pm_host && graph.libs.iter().any(crate::pm::is_pm) {
-        let span = trace::span("proc-macro host (build and start)");
-        let p = crate::pm::prepare(cfg, &mut graph, t0)?;
+    // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host is
+    // built on a thread of its own and started; each becomes a stub crate here as soon as the host's build has listed
+    // the macros, and this build runs beside the host's (`pm.rs`).
+    let used = crate::pm::used(&graph, cfg.pm_host)?;
+    let pm = if !used.is_empty() {
+        let span = trace::span("proc-macro host: wait for its macro list");
+        let p = crate::pm::prepare(cfg, &mut graph, &used, t0)?;
         drop(span);
-        let wait = FRONT_CTX_US.load(Relaxed) as f64 / 1e3;
-        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start", p.host_ms);
-        sc.stage_sub("of which the host build's Metal context (the GPU lock's wait)", wait);
+        sc.stage("proc-macro host: its build's macro list (then this build starts beside it)", p.list_ms);
         Some(p)
     } else {
         None
@@ -266,7 +273,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
     if cfg.pm_host {
         opts.proc_macro = true;
-        opts.pm_host_crates = (0..graph.libs.len()).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+        // The crates it serves, in the order its root lists them (the stubs of a host of its own are not).
+        opts.pm_host_crates = graph.user.iter().map(|d| d.1).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+        opts.pm_decls = cfg.pm_decls.clone();
     }
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
@@ -297,6 +306,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         }
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
+    // The program's back end runs once the host is up (its build's error fails this one).
+    if let Some(p) = &pm {
+        let (host_ms, waited) = p.wait()?;
+        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start, beside", host_ms);
+        sc.stage_sub("of which the front's invocations waited for it", p.front_wait_ms());
+        sc.stage_sub("of which this build waited for it after its front", waited);
+        sc.stage_sub("the GPU lock's wait (another process held it), in both", concorde_gpu::lock_wait_ms());
+    }
     sc.notes.push(format!("front: {}", front.timings.report()));
     FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();

@@ -234,7 +234,10 @@ build-script cfgs; user crate: plus `debug_assertions`, `overflow_checks`, `ub_c
 `mod name;` items, in the arena or produced by expansion, resolve to files through `(parent, name)` in this table.
 Descendants of cfg-false modules are not recorded. `branches: Vec<BranchRow>`: every `cfg_if!`/`cfg_select!` call
 `(call_node, tok_lo, tok_hi)` with the selected branch's contents (`tok_lo = tok_hi = 0` if no branch holds; `call_node == NONE` for a call
-inside another's branch). `diags`: parse errors with file and token (none on std). `stats`: per-level timings.
+inside another's branch). `diags`: parse errors with file and token (none on std). `missing_mods: Vec<(module id,
+message)>`: `mod name;` declarations whose file is not there (the streaming load records them instead of failing: rustc
+loads a module's file when expansion reaches the declaration, so an attribute macro that consumes the module around it
+leaves it out; the front fails the build for each declaration still live after expansion). `stats`: per-level timings.
 
 ## What the loader decides, exactly as rustc does
 
@@ -247,7 +250,7 @@ inside another's branch). `diags`: parse errors with file and token (none on std
   normalized, and the file it names owns its directory; `#[path]` on an inline module replaces the directory.
 - **Macro branches** (`macro_items.rs`): `cfg_if! { if #[cfg(..)] { .. } else if .. else { .. } }` and
   `cfg_select! { pred => { .. } _ => { .. } }` select the first branch that holds; its items are walked on tokens
-  (attributes, `pub`, `mod x;`, `mod x { .. }`, nested calls, other items skipped by their shape). `graph::MACRO_MODULES` lists
+  (attributes, `pub`, `mod x;`, `mod x { .. }`, `unsafe mod`, nested calls, other items skipped by their shape). `graph::MACRO_MODULES` lists
   the one macro of the std graph that expands to a `mod` (libc's `prelude!()` declares `mod types;`); a user
   `macro_rules!` that declares modules is not followed.
 - **Includes**: `include!("f.rs")` (Rust, lexed and parsed as a file of the including module), `include_str!`/`include_bytes!` (data). Sites

@@ -60,8 +60,10 @@ impl Fx<'_, '_, '_> {
                 // `Deref::deref(&op)`: a place is borrowed where it is (`*guard` leaves the guard in its local), a value
                 // becomes a temporary that is dropped with the statement's (`match *LOCK.read().unwrap()` releases the
                 // lock: it leaked, and std's `set_hook` after a caught panic waited for it forever).
+                // In a mutable context (`&mut *x`, `*x = v`, a `&mut self` receiver) it is `DerefMut::deref_mut`.
                 let (pl, t) = self.into_place(st)?;
-                let (target, p2) = self.overloaded_deref(pl, t, false)?;
+                let want_mut = self.is_mut_context(n);
+                let (target, p2) = self.overloaded_deref(pl, t, want_mut)?;
                 Ok((p2, target))
             }
             kd => Err(format!("{} is not a place", concorde_check::ast::k::kind_name(kd))),
@@ -211,8 +213,12 @@ impl Fx<'_, '_, '_> {
 
     fn index_place(&mut self, n: u32) -> R<(Pl, u32)> {
         let kids = self.kids(n);
+        let promote = std::mem::take(&mut self.promote_base);
         let st = self.adjusted(kids[0])?;
-        let (bp, bt) = self.into_place(st)?;
+        let (bp, bt) = match st {
+            St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
+            st => self.into_place(st)?,
+        };
         let it = self.ety(kids[1])?;
         let usize_idx = self.cx.tkind(it) == tk::UINT && self.cx.ent(it)[1] == 5;
         let bk = self.cx.tkind(bt);

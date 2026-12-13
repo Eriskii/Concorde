@@ -33,6 +33,10 @@ pub mod kind {
     /// `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine (`def`, `args` as for `CLOSURE`): its body
     /// in mode 0.
     pub const CORO_SHIM: u8 = 8;
+    /// A `#[track_caller]` fn (`def`, `args` as for `ITEM`) reached without a caller location (a fn pointer, the vtable
+    /// slot of a method whose trait declaration does not track): calls it with the location of its definition, as
+    /// rustc's `ReifyShim`.
+    pub const TRACK: u8 = 9;
 }
 
 impl Key {

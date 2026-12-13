@@ -47,7 +47,7 @@ impl Cx<'_> {
         let mut i = 0;
         while i < traits.len() {
             let (tr, args) = traits[i].clone();
-            for s in self.lc.tcx.solver.super_refs(tr, &args) {
+            for s in self.lc.tcx.solver.super_refs_norm(tr, &args) {
                 if !traits.contains(&s) {
                     traits.push(s);
                 }
@@ -63,11 +63,10 @@ impl Cx<'_> {
                     continue;
                 };
                 let key = match self.lc.tcx.solver.resolve_instance(meth, &cargs, 0) {
-                    Instance::Item { def, .. } if self.track_caller(def) => {
-                        return Err(format!(
-                            "vtable slot for the #[track_caller] fn {} (needs a shim)",
-                            self.path(def)
-                        ));
+                    // A method that tracks where its trait declaration does not: the call through the vtable passes
+                    // no location, so the slot is the shim that passes the definition's.
+                    Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
+                        Some(Key { kind: kind::TRACK, def, args })
                     }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
                     // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
@@ -81,7 +80,18 @@ impl Cx<'_> {
                 entries.push((slot, key));
             }
         }
-        let nslots = entries.iter().map(|e| e.0 + 1).max().unwrap_or(3).max(3) as usize;
+        // The supertraits' vptrs (rustc's `TraitVPtr`, for upcasting): their vtables are made first (each is a data
+        // item of its own, before this one: `merge_data` places an item after those it points at).
+        let mut vptrs = vec![];
+        for ((tr, args), _, vptr) in self.lc.tcx.solver.vtable_segments(dynty) {
+            if let Some(slot) = vptr {
+                let args = args.iter().map(|&a| self.norm(a)).collect::<R<Vec<u32>>>()?;
+                let sup = self.dyn_of(tr, &args);
+                vptrs.push((slot, self.vtable(m, t, sup)?));
+            }
+        }
+        let nslots = entries.iter().map(|e| e.0 + 1).chain(vptrs.iter().map(|v| v.0 + 1)).max().unwrap_or(3).max(3);
+        let nslots = nslots as usize;
         let tl = self.tl(t)?;
         let mut bytes = vec![0u8; nslots * 8];
         bytes[8..16].copy_from_slice(&(tl.size as u64).to_le_bytes());
@@ -99,16 +109,118 @@ impl Cx<'_> {
                 m.add_reloc(off + slot * 8, RelocTarget::Func(f), 0);
             }
         }
+        for (slot, o) in vptrs {
+            m.add_reloc(off + slot * 8, RelocTarget::Data(o), 0);
+        }
         self.vtables.insert((t, dynty), off);
         self.vtable_made(off);
         Ok(off)
     }
 }
 
+impl Cx<'_> {
+    /// `dyn Tr<..>` for the trait ref `(tr, args)` (`args` with `Self` first), without auto traits or bindings.
+    pub fn dyn_of(&mut self, tr: u32, args: &[u32]) -> u32 {
+        let mut l = vec![tr, 0, args.len().saturating_sub(1) as u32];
+        l.extend_from_slice(args.get(1..).unwrap_or(&[]));
+        l.push(0);
+        let tcx = self.tcx();
+        let lid = tcx.intern_list(&l);
+        tcx.mk(tk::DYN, lid, 0)
+    }
+
+    /// The slots of the vtable of `dynty`: drop, size and align, then its methods and vptrs.
+    pub fn vtable_slots(&mut self, dynty: u32) -> u32 {
+        let segs = self.lc.tcx.solver.vtable_segments(dynty);
+        let mut n = 3;
+        for ((tr, _), first, vptr) in segs {
+            let m = self.w.trait_fns.get(&tr).map_or(0, |v| v.len() as u32);
+            n = n.max(if m > 0 { first + 1 } else { first }).max(vptr.map_or(0, |v| v + 1));
+        }
+        n
+    }
+
+    /// Whether `t` implements the traits of the object type `dynty` (its principal with its arguments, and its auto
+    /// traits), so that it unsizes to it.
+    pub fn implements_dyn(&mut self, t: u32, dynty: u32) -> bool {
+        use concorde_ty::solve_cpu::goal::Status;
+        let lid = self.ent(dynty)[1];
+        let l = self.list(lid);
+        let parts = dyn_parts(&l);
+        let mut goals = vec![];
+        if parts.principal != 0 && parts.principal != u32::MAX {
+            let mut args = vec![t];
+            args.extend_from_slice(&l[parts.args.clone()]);
+            goals.push((parts.principal, args));
+        }
+        for &a in &l[parts.autos.clone()] {
+            goals.push((a, vec![t]));
+        }
+        goals.into_iter().all(|(tr, args)| self.lc.tcx.solver.eval(tr, &args, 0).ans.status == Status::Ok)
+    }
+
+    /// Whether a pointer to `from` as a pointer to `to` is trait upcasting (`dyn Sub` to `dyn Super`): a new vtable,
+    /// not the same metadata.
+    pub fn is_upcast(&mut self, from: u32, to: u32) -> bool {
+        if self.tkind(from) != tk::DYN || self.tkind(to) != tk::DYN {
+            return false;
+        }
+        let (fe, te) = (self.ent(from)[1], self.ent(to)[1]);
+        let (fl, tl) = (self.list(fe), self.list(te));
+        let (fp, tp) = (dyn_parts(&fl), dyn_parts(&tl));
+        let none = |p: u32| p == 0 || p == u32::MAX;
+        !none(tp.principal) && (fp.principal != tp.principal || fl[fp.args] != tl[tp.args])
+    }
+}
+
 impl Fx<'_, '_, '_> {
-    /// Metadata for unsizing a pointer to `from` into a pointer to `to`.
-    pub fn unsize_meta(&mut self, from: u32, to: u32) -> R<Slot> {
+    /// The vtable of `from` as `to` for trait upcasting, from `old`, the vtable of `from`: the same pointer when the
+    /// target's vtable is a prefix of it, else its supertrait vptr (rustc's `TraitVPtr`).
+    fn upcast_meta(&mut self, from: u32, to: u32, old: Slot) -> R<Slot> {
+        if !self.cx.is_upcast(from, to) {
+            return Ok(old);
+        }
+        let te = self.cx.ent(to)[1];
+        let tl = self.cx.list(te);
+        let tp = dyn_parts(&tl);
+        let mut target = vec![from];
+        for &a in &tl[tp.args] {
+            target.push(self.cx.norm(a)?);
+        }
+        // rustc's `vtable_trait_upcasting_coercion_new_vptr_slot`: the segment of the target trait ref (arguments
+        // normalized) has a vptr, or is a prefix of this vtable.
+        for ((tr, args), _, vptr) in self.cx.lc.tcx.solver.vtable_segments(from) {
+            if tr != tp.principal || args.len() != target.len() {
+                continue;
+            }
+            let args = args.iter().map(|&a| self.cx.norm(a)).collect::<R<Vec<u32>>>()?;
+            if args != target {
+                continue;
+            }
+            return Ok(match vptr {
+                None => old,
+                Some(slot) => {
+                    let p = self.tmp(TY_PTR);
+                    self.b.load(TY_PTR, p, old, slot * 8);
+                    p
+                }
+            });
+        }
+        // A target without methods (`dyn MetaSized`, `dyn Send`-like markers): any vtable serves (drop, size, align).
+        if self.cx.lc.tcx.solver.vtable_segments(to).iter().all(|s| s.2.is_none()) && self.cx.vtable_slots(to) == 3 {
+            return Ok(old);
+        }
+        Err(format!("upcast {} to {}: not a supertrait", self.cx.show(from), self.cx.show(to)))
+    }
+
+    /// Metadata for unsizing a pointer to `from` into a pointer to `to`; `old` is the source pointer's metadata when
+    /// `from` is unsized too (trait upcasting).
+    pub fn unsize_meta(&mut self, from: u32, to: u32, old: Option<Slot>) -> R<Slot> {
         match self.cx.tkind(to) {
+            tk::DYN if self.cx.tkind(from) == tk::DYN => match old {
+                Some(old) => self.upcast_meta(from, to, old),
+                None => Err(format!("upcast {} to {} without a vtable", self.cx.show(from), self.cx.show(to))),
+            },
             tk::SLICE if self.cx.tkind(from) == tk::ARRAY => {
                 let (_, n) = self.array_parts(from)?;
                 Ok(self.konst(TY_I64, n))
@@ -124,7 +236,7 @@ impl Fx<'_, '_, '_> {
             tk::ADT | tk::TUPLE if self.cx.tkind(from) == self.cx.tkind(to) => {
                 let (ff, tf) = (self.field_tys(from, 0)?, self.field_tys(to, 0)?);
                 match (ff.last(), tf.last()) {
-                    (Some(&a), Some(&b)) if a != b => self.unsize_meta(a, b),
+                    (Some(&a), Some(&b)) if a != b => self.unsize_meta(a, b, old),
                     _ => Err(format!("unsize {} to {}", self.cx.show(from), self.cx.show(to))),
                 }
             }
@@ -136,8 +248,8 @@ impl Fx<'_, '_, '_> {
     /// `CoerceUnsized` struct (`Box<T>`, `Rc<T>`, `NonNull<T>`, ..) is rebuilt with its one pointer field unsized.
     pub fn unsize_value(&mut self, v: V, from: u32, to: u32) -> R<V> {
         if let (Some(fp), Some(tp)) = (self.cx.pointee(from), self.cx.pointee(to)) {
-            let (d, _) = self.ptr_parts(v, from)?;
-            let meta = self.unsize_meta(fp, tp)?;
+            let (d, old) = self.ptr_parts(v, from)?;
+            let meta = self.unsize_meta(fp, tp, old)?;
             return Ok(self.fat_v(d, meta));
         }
         let (fk, tk_) = (self.cx.tkind(from), self.cx.tkind(to));
@@ -148,8 +260,14 @@ impl Fx<'_, '_, '_> {
         // `NonNull` is a transparent raw pointer (its field is a pattern type).
         if self.cx.path(def) == "core::ptr::non_null::NonNull" {
             let (fp, tp) = (self.cx.targs(from)[0], self.cx.targs(to)[0]);
-            let d = self.sc(v, TY_PTR)?;
-            let meta = self.unsize_meta(fp, tp)?;
+            let (d, old) = match v {
+                V::Mem(p) if self.cx.is_unsized(fp) => {
+                    let (d, m) = self.load_fat(p);
+                    (d, Some(m))
+                }
+                _ => (self.sc(v, TY_PTR)?, None),
+            };
+            let meta = self.unsize_meta(fp, tp, old)?;
             return Ok(self.fat_v(d, meta));
         }
         let (ftl, ttl) = (self.tl(from)?, self.tl(to)?);

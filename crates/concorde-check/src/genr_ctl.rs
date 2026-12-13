@@ -238,7 +238,8 @@ impl Chk<'_> {
         self.unify(t, ty::NEVER);
         let val = b.kid_list(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
         match b.kind[n as usize] {
-            k::E_RETURN => {
+            // `become f(..)` (an explicit tail call) returns the call's value.
+            k::E_RETURN | k::E_BECOME => {
                 let ret = self.closure_ret_of(bi, n);
                 let vt = match val {
                     Some(v) => self.ty[self.g(bi, v) as usize],

@@ -425,6 +425,7 @@ pub fn lower_all<'a>(
         ceval: Default::default(),
         items: vec![],
         cur_fn: u32::MAX,
+        static_refs: vec![],
     };
     cx.reveal_field_opaques()?;
     let mut st = Stats::default();
@@ -506,9 +507,17 @@ pub fn lower_all<'a>(
                 ("  of which: phase B (everything else)", total - t_a),
             ];
             let mut inits = vec![];
-            for i in 0..st.reach_statics {
-                let (def, off, t) = cx.static_list[i];
-                inits.push((cx.func_id(&mut m, Key::item(def, vec![])), off, t));
+            let reached: Vec<u32> = cx.static_list[..st.reach_statics].iter().map(|s| s.0).collect();
+            let mut deps: FxMap<u32, Vec<u32>> = FxMap::default();
+            for &(f, d) in &cx.static_refs {
+                deps.entry(f).or_default().push(d);
+            }
+            let fids: Vec<u32> = reached.iter().map(|&d| cx.func_id(&mut m, Key::item(d, vec![])).0).collect();
+            let fid_of: FxMap<u32, u32> = reached.iter().copied().zip(fids).collect();
+            let order = crate::refs::init_order(&reached, |d| deps.get(&fid_of[&d]).cloned().unwrap_or_default());
+            for def in order {
+                let &(_, off, t) = cx.static_list[..st.reach_statics].iter().find(|s| s.0 == def).unwrap();
+                inits.push((FuncId(fid_of[&def]), off, t));
             }
             (vec![], inits)
         }
@@ -517,7 +526,7 @@ pub fn lower_all<'a>(
     if !inits.is_empty() {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let wrapper = m.declare_func();
-        Fx::build_entry(&mut cx, &mut m, wrapper, entry, &inits)?;
+        Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_entry(cx, m, wrapper, entry, &inits))?;
         m.entry_func = wrapper.0;
     }
     if let Some(byte) = crate::item::poison_byte() {

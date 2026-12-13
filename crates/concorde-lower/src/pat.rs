@@ -237,6 +237,7 @@ impl Fx<'_, '_, '_> {
                 let pats = self.kids(pat);
                 for (p, fi) in self.positional(&pats, tys.len()) {
                     let fp = self.field_pl(pl, ty, 0, fi)?;
+                    let fp = self.tail_meta(fp, pl, tys[fi]);
                     self.test_pat(p, fp, tys[fi], fail)?;
                 }
                 Ok(())
@@ -249,6 +250,7 @@ impl Fx<'_, '_, '_> {
                 let pats = self.sub_pats(pat);
                 for (p, fi) in self.positional(&pats, tys.len()) {
                     let fp = self.field_pl(pl, ty, vi, fi)?;
+                    let fp = self.tail_meta(fp, pl, tys[fi]);
                     self.test_pat(p, fp, tys[fi], fail)?;
                 }
                 Ok(())
@@ -260,6 +262,7 @@ impl Fx<'_, '_, '_> {
                 let tys = self.field_tys(ty, vi)?;
                 for (c, fi) in self.struct_fields(pat, def) {
                     let fp = self.field_pl(pl, ty, vi, fi)?;
+                    let fp = self.tail_meta(fp, pl, tys[fi]);
                     if self.fl(c) & k::F_SHORTHAND == 0 {
                         self.test_pat(self.kids(c)[0], fp, tys[fi], fail)?;
                     }
@@ -453,6 +456,16 @@ impl Fx<'_, '_, '_> {
         for c in self.kids(pat) {
             let is_lo = self.tb.body.span[c as usize][0] == my_lo;
             let cv = self.lit_slot(c, sty)?;
+            // Floats: `lo <= a`, `a <= hi`, `a < hi` must hold (false for NaN), as float compares.
+            if sty == TY_F32 || sty == TY_F64 {
+                let ok = match (is_lo, incl) {
+                    (true, _) => self.b.cmp_new(OP_FCMP_LE, sty, cv, a),
+                    (false, true) => self.b.cmp_new(OP_FCMP_LE, sty, a, cv),
+                    (false, false) => self.b.cmp_new(OP_FCMP_LT, sty, a, cv),
+                };
+                self.b.jmp_z(ok, fail);
+                continue;
+            }
             if is_lo {
                 self.b.jmp_cmp(lt, sty, a, cv, fail);
             } else if incl {
@@ -462,6 +475,11 @@ impl Fx<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// A field place `fp` of the value at `pl`: an unsized tail field keeps the value's metadata.
+    pub fn tail_meta(&mut self, fp: Pl, pl: Pl, fty: u32) -> Pl {
+        if self.cx.is_unsized(fty) { Pl { meta: pl.meta, ..fp } } else { fp }
     }
 
     pub fn slice_parts(&mut self, pl: Pl, ty: u32) -> R<(u32, u64, Option<Slot>)> {

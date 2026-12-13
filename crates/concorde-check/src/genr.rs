@@ -143,7 +143,7 @@ impl Chk<'_> {
                 return false;
             }
             match b.kind[p as usize] {
-                k::E_RETURN => return true,
+                k::E_RETURN | k::E_BECOME => return true,
                 k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
@@ -326,7 +326,7 @@ impl Chk<'_> {
                 let gp = self.g(bi, kids[0]);
                 self.bm[gp as usize] = 0;
             }
-            k::E_BREAK | k::E_CONTINUE | k::E_RETURN => self.gen_jump(bi, n),
+            k::E_BREAK | k::E_CONTINUE | k::E_RETURN | k::E_BECOME => self.gen_jump(bi, n),
             k::E_CALL => self.item(pk::CALL, bi, g),
             k::E_METHOD => self.item(pk::METHOD, bi, g),
             k::E_FIELD => self.item(pk::FIELD, bi, g),

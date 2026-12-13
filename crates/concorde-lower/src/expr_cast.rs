@@ -62,7 +62,12 @@ impl Fx<'_, '_, '_> {
         };
         let (pl, t) = match pc {
             Some(x) => x,
-            None => self.ref_operand(op, promoted)?,
+            None => {
+                let pe = std::mem::replace(&mut self.place_ext, true);
+                let r = self.ref_operand(op, promoted);
+                self.place_ext = pe;
+                r?
+            }
         };
         if self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) != 0 {
             self.reinit_variants(op);

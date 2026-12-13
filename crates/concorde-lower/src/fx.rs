@@ -120,6 +120,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub temps: Vec<DropEnt>,
     /// Temporaries are extended to the enclosing scope (a `let` initializer's `&rvalue`): to scope `extend_to`.
     pub extending: bool,
+    /// The place being computed is (part of) the operand of a `&` (`ref_expr`): its base's temporary is extended with
+    /// the borrow. A value expression clears it (`expr_raw`): a field read by value in an extending context
+    /// (`let v = (temp().1, 2);`) drops the temporary with the statement.
+    pub place_ext: bool,
     pub extend_to: usize,
     /// While a simple `let`'s initializer runs: (its scope, the index of its binding's entry there), where extended
     /// temporaries go (before the binding: rustc drops them after it).
@@ -257,6 +261,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             lflag: FxMap::default(),
             temps: vec![],
             extending: false,
+            place_ext: false,
             extend_to: 0,
             ext_at: None,
             reg_temp_flag: 0,

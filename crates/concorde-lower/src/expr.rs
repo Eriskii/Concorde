@@ -438,12 +438,16 @@ impl Fx<'_, '_, '_> {
     /// of a method call or a call's argument inside them is an ordinary temporary (`let v = (D(1).len(), ..)` dropped
     /// `D(1)` at the end of the scope instead of the statement).
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
-        if !self.extending || self.extending_expr(n)? {
-            return self.expr_kind(n);
-        }
-        self.extending = false;
-        let r = self.expr_kind(n);
-        self.extending = true;
+        let pe = std::mem::replace(&mut self.place_ext, false);
+        let r = if !self.extending || self.extending_expr(n)? {
+            self.expr_kind(n)
+        } else {
+            self.extending = false;
+            let r = self.expr_kind(n);
+            self.extending = true;
+            r
+        };
+        self.place_ext = pe;
         r
     }
 
@@ -459,9 +463,12 @@ impl Fx<'_, '_, '_> {
             | k::E_FIELD_INIT
             | k::E_CAST
             | k::E_BLOCK
-            | k::E_PAREN
             | k::E_IF
             | k::E_MATCH => true,
+            // Parentheses are not there for rustc (HIR has none): `(temp().1)` extends nothing, `(&temp())` does
+            // (a macro's `$e:expr` comes in invisible parentheses: `let _ = $e;` kept `temp()` to the end of the
+            // block, tests/ui `let-else/let-else-drop-order.rs`).
+            k::E_PAREN => self.extending_expr(self.kids(n)[0])?,
             k::E_CALL => {
                 let ct = self.nty(self.kids(n)[0])?;
                 self.cx.tkind(ct) == tk::FN_DEF && {

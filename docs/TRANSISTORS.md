@@ -44,7 +44,7 @@ ranges where runs disagreed. Estimates are marked as such.
 | Super cores (6), scalar | about 4.0 GHz under load (3.6-4.3), IPC 2.26 on the build (FLOOR) | none | L2 16 MiB per 6 | every CPU stage | the critical unit |
 | Performance cores (12, two clusters of 6), scalar | same clocks measured; L1d 64 KiB, L2 8 MiB per 6 | none | | every CPU stage | |
 | NEON (128-bit, every core) | class per byte 16.4 GB/s, bitmasks 13.1, two-byte scan 56-72, newline count 54-77 GB/s per core | none | per core | lexer runs, SHA-256 (codegen), `memchr` | **use more** (proof, tasks below) |
-| SME2 (512-bit, ZA 4 KiB) on the Super cluster | fp32 1.96 TFLOP/s, fp16 4.1, int8 3.9 TOP/s, bf16 2.0, fp64 0.49, 1-bit 31.3 T/s; ZA loads 220-240 GB/s (L1/L2), 107 (DRAM) | `smstart`+`smstop` 10 ns; a call with one product and one row out 85-98 ns | one unit per cluster, its 6 cores share it (two threads on one cluster halve) | none | no work at today's shapes |
+| SME2 (512-bit, ZA 4 KiB) on the Super cluster | fp32 1.96 TFLOP/s, fp16 4.1, int8 3.9 TOP/s, bf16 2.0, fp64 0.49, 1-bit 31.3 T/s; ZA loads 220-240 GB/s (L1/L2), 107 (DRAM) | `smstart`+`smstop` 10 ns; a call with one product and one row out 85-98 ns | one unit per cluster, its 6 cores share it (two threads on one cluster get 0.5-0.7 of a lone thread each) | none | no work at today's shapes |
 | SME2 on each Performance cluster | about 3.6x less (fp32 0.94 ns an instruction) | same | as above | none | |
 | Streaming SVE (vectors on the SME unit) | loads 270-450 GB/s; a branch on a vector result about 37 ns | same | as above | none | no (branchy work 30x slower than NEON) |
 | GPU shader ALUs (20 cores) | fp16 (`half2`) fma 6.2 TFLOP/s, fp32 1.65 (dependent chains) | 95-117 us a command buffer, 29-57 with a keep-awake lease (MEGAKERNEL) | the GPU lock, other processes | parse, resolve, collect, lowering's emission, codegen (opt-in) | as FLOOR says |
@@ -113,9 +113,9 @@ on the 4-cycle latency), and each Performance cluster's unit is about 3.6x slowe
   109, `str za` 176 / 162 / 86; NEON loads on the same core 120 / 90 / 70. The SME unit reads L2 faster than a core's
   NEON does.
 - **Sharing:** T threads issuing for one 40 ms window: fp32 totals 545 (1 thread) -> 1,248 G mul-add/s (18 threads),
-  `bmopa` 21 -> 48 T/s; two threads that both sit on the Super cluster get half each. That is one unit per cluster
-  (three on the chip): about 31 T one-bit products per second on the Super cluster plus about 8.5 on each Performance
-  cluster.
+  `bmopa` 21 -> 48 T/s; two threads that both sit on the Super cluster get 0.5-0.7 of a lone thread each. That is one
+  unit per cluster (three on the chip): about 31 T one-bit products per second on the Super cluster plus about 8.5 on
+  each Performance cluster.
 - **Streaming SVE against NEON:** the lexer's two-byte scan in streaming mode (`cmpeq`, `orrs`, a branch per 64
   bytes) runs at 1.7 GB/s against NEON's 56; in short scans 376 ns against 18. A branch on a predicate waits for the
   SME unit, about 37 ns. Streaming mode has no `MATCH`/`HISTCNT` (no FA64 here).
@@ -197,7 +197,7 @@ numbers are from above; everything marked "estimate" is not measured.
 | expansion, body parse | matcher, transcription, parser interpreter | CPU cores | Branchy, pointer-chasing: no SIMD or matrix shape. NEON for token-kind scans at most. |
 | resolve, collect | latency-bound walks over tables | GPU shaders (FLOOR) | Matrix units have nothing dense here. |
 | type check | per-node rules, unification, trait solving | CPU cores (GPU co-checker, FLOOR task 7) | Supertrait questions (`is_supertrait`) are a closure over a few thousand traits: components on the CPU, as below. |
-| borrow check (FLOOR task 8) | gen/kill bitset dataflow and reachability per body | **CPU cores with NEON bitsets** | Measured: every std function's all-pairs block reachability by components in 19.5 ms on one core (about 1.3 ms on 16); dense squarings lose 9-130x on every matrix unit (the proof below). Bitsets of at most 64 locals fit a register; wider ones are NEON ORs. |
+| borrow check (FLOOR task 8) | gen/kill bitset dataflow and reachability per body | **CPU cores with NEON bitsets** | Measured: every std function's all-pairs block reachability by components in 19.5 ms on one core (about 1.3 ms on 16); dense squarings lose 40-280x on every matrix unit as built (the proof below). Bitsets of at most 64 locals fit a register; wider ones are NEON ORs. |
 | lower | layouts, instances, walks, emission; line tables for `#[track_caller]` | CPU cores, **NEON** for the line tables | Proof below: the newline index 3.1-3.3x faster; with one table per file per build instead of per lowering context (16 shards each build their own today) the 13.1 ms of CPU becomes well under 1 ms (estimate). |
 | codegen | copy-and-patch: copies, patches, page hashes | CPU NEON / GPU (FLOOR); SHA-256 on the crypto units (done) | Bandwidth-bound; the matrix units have no role. |
 | exit, faults | memory | silicon | |

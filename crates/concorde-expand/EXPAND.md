@@ -38,8 +38,11 @@ and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with 
 plan is written by `write_plan` / `exp_write`, one thread per op of at most 64 tokens: *count -> scan -> write*.
 Junctions: the last token of each copied run loses its `JOINT` flag (a glued pair is one token in rustc and must not
 re-glue); `expr` fragments are wrapped in invisible parens unless atomic (one token, one delimited group, or a path
-whose identifiers alternate with `::`: `x as f32` is three identifiers, not a path); `ty` fragments before `::` become
-`<T>::`.
+whose identifiers alternate with `::`: `x as f32` is three identifiers, not a path) or one block-like expression (a
+block, `unsafe`/`const`/labeled block, `loop`, `while`, `for`, `match`, `if` with its `else` chain: `plan::wrap`
+`block_like`, twin in `plan.metal`): rustc decides statement and match-arm boundaries looking through the invisible
+delimiters, so `{ $e |x| x }` with `$e` = `if c {}` is a statement and a closure, which the parser decides the same
+without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`.
 
 ## Builtins and derives
 

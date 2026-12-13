@@ -298,7 +298,7 @@ lockstep path drains on the CPU already).
 
 ### concorde-ty (collect: default)
 
-Every one of the 20 looping kernels starts one `TyFuel` per thread (a `GpuFuel` with the kernel's cap in this run, no
+Every one of the 21 looping kernels starts one `TyFuel` per thread (a `GpuFuel` with the kernel's cap in this run, no
 free steps, runs doubling up to 4) that it passes to its helpers (`thread TyFuel* fu`), and `FUEL_STEP` leaves its loop
 when the site's budget is spent or the thread's fuel is gone (2026-12-12, caps2):
 
@@ -306,17 +306,20 @@ when the site's budget is spent or the thread's fuel is gone (2026-12-12, caps2)
   `ty_insert` 64 (3), `ls_insert` 512 (69), `ls_assign` 256 (34), `ty_attrs` 64 (10), `ty_gen_info` 1,024 (136),
   `ty_classify` 256 (29), `ty_wscatter` 64 (6), `ty_leaf_info` 256 (32), kids 2,048 (406), `ty_inst_size` 1,024 (132),
   `ty_inst_copy` 256 (36), `ty_ident_req` 1,024 (132), `ty_step_a` 512 (65), `ty_pred_flag` 128 (18), predicates
-  4,096 (943), `ix_flag` 128 (13), `ix_rec` 1,024 (178), `ix_spec` 4,096 (723). The host writes the run's caps into
-  each command buffer's region (`W_CAPS`); `TY_CAP_*` are the wide caps (`FLAT` 4,096, `NESTED` 16,384, `WALK` 65,536).
-- **Pools**: each group of dispatches (`fuel::GROUPS`: preparation, W nodes and kids, instance rounds, generics, four
-  lowering rounds, predicate sources, predicates, impls, impl index) adds its share, 4x what it took on the std graph
-  scaled by the arena (`CONCORDE_TY_SPLIT=1` measures them: 7.2M, 2.4M, 1.0M, 0.8M, 1.9M, 0.23M, 0.43M, 0.06M, 0.46M;
-  later instance and lowering rounds a quarter of the first's). The host writes the pool (`W_POOLV`) and
-  `ty_fuel_init` fills it, or leaves it empty after a buffer that ran out.
+  4,096 (943), `ix_flag` 128 (13), `ix_rec` 1,024 (178), `ix_spec` 4,096 (723), `ty_binder` 512 (111; 2026-12-13,
+  agent hrfn: the binder signatures of fn pointer and trait object types, `binder.metal`, its CPU twin `binder.rs`,
+  GPU == twin on the std graph in `tests/binder.rs`). The host writes the run's caps into each command buffer's region
+  (`W_CAPS`); `TY_CAP_*` are the wide caps (`FLAT` 4,096, `NESTED` 16,384, `WALK` 65,536).
+- **Pools**: each group of dispatches (`fuel::GROUPS`: preparation, W nodes and kids, instance rounds, binder
+  signatures, generics, four lowering rounds, predicate sources, predicates, impls, impl index) adds its share, 4x what
+  it took on the std graph scaled by the arena (`CONCORDE_TY_SPLIT=1` measures them: 7.2M, 2.4M, 1.0M, 0.011M, 0.8M,
+  1.9M, 0.23M, 0.43M, 0.06M, 0.46M; later instance and lowering rounds a quarter of the first's). The host writes the
+  pool (`W_POOLV`) and `ty_fuel_init` fills it, or leaves it empty after a buffer that ran out.
 - **Command buffers**: `Submit::fit` starts a new one when the next group would take the current one over the target
   in `branchy_buffer_ms`. On the std graph two (six before): the preparation, the W nodes and the instance rounds
-  (**49.5 ms**, 10.7M of 43.6M taken, 4.1x), then the generics, 16 lowering rounds, the predicates and the impl index
-  (**43.3 ms**, 4.1M of 22.6M, 5.5x); 3.5 and 6.2 ms of GPU.
+  (**49.5 ms**, 10.7M of 43.6M taken, 4.1x), then the binder signatures, the generics, 16 lowering rounds, the
+  predicates and the impl index (**44.7 ms** since the binder signatures, 43.3 ms before; 4.1M of 22.6M, 5.5x); 3.5
+  and 6.2 ms of GPU.
 - **Redo**: a run that runs out (`fuel::FUEL_ERR`) runs again with the wide caps and 4x shares; the predicates and the
   impl index are cut into two groups each so that a group's wide caps fit one buffer (`ty_pred_flag` and `ix_flag` walk
   to the root: 32.8 ms each). The 6,000-term chain: 12 command buffers, every worst case within 50 ms.
@@ -434,7 +437,7 @@ measured** (std hello, `CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCOR
 | | body paths x 2 | 48.0 ms each | 7.8M, 6.8M of 14.6M (1.9x, 2.2x); 31,896 of 65,536 (2.1x). Since 2026-12-12 (speed2) the default path gives the GPU only the bodies outside the largest half of the body nodes (the CPU twin takes those): one part, 7.2 ms of GPU time; the bounds are computed for whatever bodies the pass gets |
 | | queries | 10.2 ms (43.1 ms at most) | 0.22M of 1.9M |
 | type stage | preparation, W nodes, instances | 49.5 ms | 10.7M of 43.6M (4.1x); per-thread maxima 4-21x under |
-| | generics, lowering rounds, predicates, impl index | 43.3 ms | 4.1M of 22.6M (5.5x) |
+| | binder signatures, generics, lowering rounds, predicates, impl index | 44.7 ms | 4.1M of 22.6M (5.5x) |
 | after a fuel redo | every wide-run buffer of the resolver and the type stage | within 50 ms (checked before each commit) | 6,000-term chain: 31 + 12 buffers |
 
 **Every default-path command buffer is now within 50 ms of GPU time by construction in the conservative model** (the

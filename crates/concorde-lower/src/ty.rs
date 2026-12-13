@@ -374,6 +374,11 @@ impl Cx<'_> {
                 if n < args.len() {
                     own.insert(x, n);
                 }
+                // A type declared in a method's body: named through the impl, as a fn there is
+                // (`krate::main::Wrap<&()>::get::Info`).
+                if let Some(name) = self.impl_item_name(e[1], &args, depth) {
+                    info.insert(x, (name, 0, false));
+                }
             }
             // A fn item under an impl: rustc names the impl by its self type (`krate::S<u8>::m`, a fn declared in
             // a method `krate::S<_>::m::f`).

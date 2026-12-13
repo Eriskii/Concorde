@@ -268,7 +268,9 @@ impl Fx<'_, '_, '_> {
         let e = self.kids(n)[0];
         let (v, st) = self.expr_t(e)?;
         let tt = self.nty(n)?;
-        if st == tt {
+        // Types that differ only in their binders (`Box<for<'a> fn(&'a u8)> as Box<fn(&'static u8)>`, subtyping in
+        // rustc) are the same value.
+        if st == tt || self.cx.tcx().same_mod_binders(st, tt) {
             return Ok(v);
         }
         let (sk, tk_) = (self.cx.tkind(st), self.cx.tkind(tt));

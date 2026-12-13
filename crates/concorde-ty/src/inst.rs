@@ -434,13 +434,17 @@ pub fn compare(
         return Err(format!("counts: twin ({}, {}, status {}), kernels ({cw}, {ck})", t.cw, t.ck, t.status));
     }
     let (cw, ck) = (cw as usize, ck as usize);
+    fn leaf3(v: &[[u32; 4]]) -> Vec<[u32; 3]> {
+        v.iter().map(|x| [x[0], x[1], x[2]]).collect()
+    }
     fn first<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
         a.iter().zip(b).position(|(x, y)| x != y)
     }
     let diffs = [
         ("wrec", first(&l.wrec.as_slice()[..cw], &t.wrec[..cw])),
         ("winfo", first(&l.winfo.as_slice()[..cw], &t.winfo[..cw])),
-        ("wleaf", first(&l.wleaf.as_slice()[..cw], &t.wleaf[..cw])),
+        // Word 3 of a holder's leaf is its binder signature, which the binder stage writes after the instances.
+        ("wleaf", first(&leaf3(&l.wleaf.as_slice()[..cw]), &leaf3(&t.wleaf[..cw]))),
         ("wkids", first(&l.wkids.as_slice()[..ck], &t.wkids[..ck])),
         ("wkaux", first(&l.wkaux.as_slice()[..ck], &t.wkaux[..ck])),
         ("wenv", first(&l.wenv.as_slice()[..cw], &t.wenv[..cw])),

@@ -174,6 +174,13 @@ impl LowerBegun {
     }
 }
 
+/// Words of the binder signatures' scratch (`Prep::binders`): the holders are few (a fn pointer or trait object type
+/// per hundreds of W nodes) and most lists are a few words; a run whose lists do not fit sets status bit 1024 and runs
+/// again with doubled limits.
+fn binder_words(lim: Limits) -> usize {
+    lim.nwt() / 8 + 4096
+}
+
 pub(crate) fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl FnOnce(&CommandBatch)) {
     b.bind_pipeline(ctx.pipeline(kernel));
     bind(b);
@@ -237,6 +244,8 @@ fn begin_run(
         sub.fit(ctx, it, &mut b, if round == 0 { &fuel::INST } else { &fuel::INST_LATER })?;
         g.inst_round(ctx, &b, round == 0)?;
     }
+    sub.fit(ctx, it, &mut b, &fuel::BINDERS)?;
+    g.binders(ctx, &b)?;
     sub.fit(ctx, it, &mut b, &fuel::GENERICS)?;
     g.generics(ctx, &b)?;
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
@@ -495,6 +504,65 @@ impl Prep<'_> {
             b.set_buffer(3, &ts);
             b.set_buffer(4, &tk_);
             b.set_bytes(5, &[nwt as u32, lim.kt() as u32, 0, 0]);
+        });
+        Ok(())
+    }
+
+    /// The binder signatures (`fuel::BINDERS`, `binder.rs`): every holder W node (a fn pointer type, a trait object,
+    /// a bare trait object; instances included) counts the words of its signature, a scan places them, the second
+    /// pass writes them and their list requests, one interning round makes the lists, and `wleaf[w].w` gets each
+    /// holder's list (0: no region bound by its own binder).
+    fn binders(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, lim) = (self.input, self.l, self.lim);
+        let (r, a, it) = (input.res, input.arena, &l.interner);
+        let nwt = lim.nwt();
+        let all = Len::device(&l.cw, nwt);
+        let al = Launch::plan(ctx, b, all)?;
+        let cap = binder_words(lim);
+        let (bcount, boff, btot) =
+            (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, 1)?);
+        let bsc = ctx.scratch::<u32>(b, cap)?;
+        let lreq = ctx.scratch::<[u32; 2]>(b, nwt)?;
+        let lres = ctx.scratch::<u32>(b, nwt)?;
+        let syms = &input.wk.attrs;
+        let params =
+            |mode: u32| [mode, cap as u32, syms[crate::consts::attr::SYM_STATIC], syms[crate::consts::attr::SYM_ANON]];
+        let bind = |b: &CommandBatch| {
+            b.set_buffer(0, a.head);
+            b.set_buffer(1, a.parent);
+            b.set_buffer(2, a.size);
+            b.set_buffer(3, a.payload);
+            b.set_buffer(4, &l.ppos);
+            b.set_buffer(5, &r.pres);
+            b.set_buffer(6, &r.pflags);
+            b.set_buffer(7, &r.d0);
+            b.set_buffer(8, &l.ginfo);
+            b.set_buffer(9, &l.wpos);
+            b.set_buffer(10, &l.wrec);
+            b.set_buffer(11, &l.winfo);
+            b.set_buffer(12, &l.wkids);
+            b.set_buffer(13, &l.wkaux);
+            b.set_buffer(14, &bcount);
+            b.set_buffer(15, &boff);
+            b.set_buffer(16, &bsc);
+            b.set_buffer(17, &lreq);
+            b.set_buffer(18, &l.status);
+            it.bind_fuel(b, "ty_binder");
+        };
+        al.run(ctx, b, "ty_binder", 20, |b| {
+            bind(b);
+            b.set_bytes(19, &params(0));
+        });
+        scan::encode_scan_u32_total(ctx, b, &bcount, &boff, &btot, all)?;
+        al.run(ctx, b, "ty_binder", 20, |b| {
+            bind(b);
+            b.set_bytes(19, &params(1));
+        });
+        l.interner.encode_lists(ctx, b, &bsc, &lreq, &lres, all)?;
+        al.run(ctx, b, "ty_binder_fin", 3, |b| {
+            b.set_buffer(0, &lreq);
+            b.set_buffer(1, &lres);
+            b.set_buffer(2, &l.wleaf);
         });
         Ok(())
     }

@@ -214,7 +214,7 @@ kernel void ty_step_a(
                 row[q++] = bt[i];
                 af |= elem_flags(ents, pool, bt[i]);
             }
-            treq[w] = uint4(TK_DYN, 0u, 0u, af);
+            treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
             req_list(s, total, 2u);
             break;
         }
@@ -263,7 +263,8 @@ kernel void ty_step_a(
             }
             row[1u + n_in] = has_ret ? out[w + wkids[kid0 + n_in]] : TY_UNIT;
             if (sig && leaf.y != 0u) row[1u + n_in] = TY_ERR0 + ERR_ASYNC;
-            treq[w] = uint4(TK_FN_PTR, 0u, 0u, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
+            // `b`: the binder signature (`binder.metal`; 0 for a fn signature and a pointer binding no region).
+            treq[w] = uint4(TK_FN_PTR, 0u, leaf.w, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
             req_list(s, n_in + 2u, 2u);
             break;
         }
@@ -373,7 +374,7 @@ kernel void ty_step_a(
                     row[q++] = bt[i];
                     af |= elem_flags(ents, pool, bt[i]);
                 }
-                treq[w] = uint4(TK_DYN, 0u, 0u, af);
+                treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
                 req_list(s, total, 2u);
                 break;
             }

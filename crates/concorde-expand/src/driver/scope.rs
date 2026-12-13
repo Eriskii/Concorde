@@ -11,6 +11,8 @@ use crate::arena::k;
 const USE_TREE: u16 = 6;
 const F_GLOB: u32 = 1;
 const F_GROUP: u32 = 2;
+/// `NAME` (an `extern crate`'s alias).
+const NAME: u16 = 38;
 
 /// The renaming `use` leaves of the arena's first `upto` nodes: `(crate, new name) -> USE_TREE nodes`.
 #[derive(Default)]
@@ -21,6 +23,9 @@ pub struct Renames {
     plain: HashMap<(u16, u32), Vec<u32>>,
     /// The glob leaves (`use proc_macro::*;`), by crate.
     globs: HashMap<u16, Vec<u32>>,
+    /// `extern crate name as alias;` items: `(crate, alias) -> name` (serde_derive's `extern crate serde as _serde;`
+    /// in a `const _` block).
+    externs: HashMap<(u16, u32), u32>,
 }
 
 impl Expander {
@@ -131,10 +136,19 @@ impl Expander {
     /// name no definition has may be a `use` rename of one (`use std::unreachable as never;`, `pub use m::a as b;`):
     /// the renamed path is resolved instead.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
-        self.resolve_path_in(at, segs, global, 0)
+        self.resolve_path_in(at, segs, global, 0, &mut Vec::new())
     }
 
-    fn resolve_path_in(&self, at: u32, segs: &[(u32, u32)], global: bool, depth: u32) -> Option<u32> {
+    /// `seen`: the `use` leaves followed so far; each is followed once (a crate's `use`s of a name may lead back to
+    /// themselves), and at most 256 in all.
+    fn resolve_path_in(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        global: bool,
+        depth: u32,
+        seen: &mut Vec<u32>,
+    ) -> Option<u32> {
         if let Some(m) = self.resolve_direct(at, segs, global) {
             return Some(m);
         }
@@ -149,10 +163,16 @@ impl Expander {
         // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
         // a dependency: `exported`), after the renames.
         let bare = segs.len() == 1 && !global;
-        let plain = if bare { plain } else { vec![] };
+        // So does a path into a crate (`futures::join!` is futures' `pub use futures_util::join;`, not the `join!` of
+        // core that a dependency's exports would give first).
+        let plain = if bare || rc.is_some() { plain } else { vec![] };
         for t in renamed.into_iter().chain(plain) {
+            if seen.contains(&t) || seen.len() >= 256 {
+                continue;
+            }
+            seen.push(t);
             let (path, glob) = self.use_path(t);
-            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
+            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen) {
                 return Some(m);
             }
         }
@@ -160,23 +180,45 @@ impl Expander {
         // proc_macro's), as `path::name`.
         if bare {
             for t in globs {
+                if seen.contains(&t) || seen.len() >= 256 {
+                    continue;
+                }
+                seen.push(t);
                 let (mut path, glob) = self.use_path(t);
                 path.push(segs[0]);
-                if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
+                if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen) {
                     return Some(m);
                 }
             }
         }
-        None
+        // Last, a path into a crate finds the exported macros of its dependencies (std first).
+        rc.and_then(|c| self.exported(c, last, 4))
     }
 
     /// The `USE_TREE` leaves of crate `c` that rename something to `name`, those that import `name` as it is, and
     /// its glob leaves, the arena scanned as far as it grew.
     fn renamed(&self, c: u16, name: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        self.scan_uses(c, name, false)
+    }
+
+    /// The crate name an `extern crate name as alias;` of crate `c` gives `alias`.
+    fn extern_alias(&self, c: u16, alias: u32) -> Option<u32> {
+        self.scan_uses(c, alias, true).0.first().copied()
+    }
+
+    /// `renamed`, or with `want_extern` the `extern crate` aliases (in the first list), the arena scanned as far as it
+    /// grew.
+    fn scan_uses(&self, c: u16, name: u32, want_extern: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
         let a = &self.arena;
         let n = a.len().min(self.dead.len());
         for i in r.upto..n {
+            if a.kind(i) == k::EXTERN_CRATE && !self.is_dead(i) {
+                if let Some(alias) = a.children(i).find(|&c| a.kind(c) == NAME) {
+                    r.externs.insert((self.crate_of(i as u32), a.payload[alias]), a.payload[i]);
+                }
+                continue;
+            }
             if a.kind(i) != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
                 continue;
             }
@@ -195,6 +237,9 @@ impl Expander {
             }
         }
         r.upto = r.upto.max(n);
+        if want_extern {
+            return (r.externs.get(&(c, name)).map(|&x| vec![x]).unwrap_or_default(), vec![], vec![]);
+        }
         (
             r.map.get(&(c, name)).cloned().unwrap_or_default(),
             r.plain.get(&(c, name)).cloned().unwrap_or_default(),
@@ -233,14 +278,19 @@ impl Expander {
             return Some(self.macros[m as usize].crate_id);
         }
         let own = self.crate_of(at);
-        match self.sym_text(first).as_str() {
-            "crate" | "self" | "super" => Some(own),
-            name => self.crates[own as usize]
+        let by_name = |name: &str| {
+            self.crates[own as usize]
                 .deps
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|&(_, c)| c)
-                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16)),
+                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16))
+        };
+        match self.sym_text(first).as_str() {
+            "crate" | "self" | "super" => Some(own),
+            // An `extern crate` alias (`_serde::__require_serde_not_serde_core!()` after `extern crate serde as
+            // _serde;`: serde's no-op, not serde_core's `compile_error!` that ron's dependency on serde_core gave).
+            name => by_name(name).or_else(|| by_name(&self.sym_text(self.extern_alias(own, first)?))),
         }
     }
 
@@ -290,11 +340,14 @@ impl Expander {
             return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));
         }
         if first == DOLLAR_CRATE {
+            // As for a path into a named crate (below): futures-util's `$crate::join_internal!` is its `pub use
+            // futures_macro::join_internal;`, not core's `join_internal`.
             let c = self.path_crate(call, segs)?;
-            return self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last));
+            return self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last));
         }
         match self.path_crate(call, segs) {
-            Some(c) => self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last)),
+            // That crate's own macros; its `use`s and then its dependencies' exports come after (`resolve_path_in`).
+            Some(c) => self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last)),
             // A module path: the macro is this crate's, or one of its dependencies' that a `use` brought in
             // (`io::const_error!` in std is core's `macro const_error`, re-exported through alloc's and std's `io`).
             None => self.any_in_crate(own, last).or_else(|| self.exported(own, last, 4)),

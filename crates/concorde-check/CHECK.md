@@ -100,7 +100,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   Array lengths that name a const item are `[UNEVAL, def, 0, 1]`; other repeat counts are anonymous consts of the body
   (`[UNEVAL, owner, 0, 2 | node << 2]`), and so is a const argument that is an expression (`enc_16lsd::<{ N - 16 }>`);
   all are evaluated by lowering. `_` there is a const variable, and a slice pattern of fixed length decides an open
-  array length (`docs/TYPES.md` rules 620, 622). The solver treats the checker's const variables like errors (not
+  array length (`docs/TYPES.md` rules 560, 622). The solver treats the checker's const variables like errors (not
   canonicalized), except that an impl's const parameter they bound takes a concrete const met later in the header,
   which the checker's `bind_consts` gives them (rule 621). Its
   own fresh variables for an impl's const parameters are const variables `[INFER, v, LOCAL, 0]` bound in the

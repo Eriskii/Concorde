@@ -1793,10 +1793,9 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
 
 ### Const generics (agent "constgen", 2026-12-13; rules 620-639 are constgen's)
 
-620. **A slice pattern of fixed length decides an array length still open** (`fire_pat.rs`, `PAT_SLICE`; rustc's
-    `check_array_pat_len`): without a rest pattern, `[a, b]` against `[T; ?N]` unifies the type with `[T; 2]`
-    (`let [_, _] = a.arr` with `arr: [u8; N]` of `A::new()`; `if let Some([p, q]) = s.last_chunk()`). The length was
-    left to the error const. M4 `f71_array_len_from_slice_pattern`.
+620. **A slice pattern of fixed length decides an array length still open**: agent "corpus2"'s rule 560 (the same code,
+    taken from its branch: `let [_, _] = a.arr` with `arr: [u8; N]` of `A::new()`, tests/ui
+    `const-generics/infer_arg_from_pat.rs`). M4 `f71_array_len_from_slice_pattern`.
 621. **A selection decides the const variables of its goal** (concorde-ty `solve_cpu/unify.rs`, `Mode::Pat`;
     `fire.rs`, `bind_consts`, `bind_const_positions`): the solver still matches the checker's const variables like
     errors (they are not canonicalized), but an impl's const parameter first bound to one takes a concrete const met
@@ -1819,6 +1818,16 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `unsize_hint`): `bar(&true)` with `fn bar<const N: u8>(arg: &dyn Traitor<N>)` gets `bool: Traitor<?N, ?N>`, whose
     impl (`impl Traitor<2> for bool`) decides `N` (rule 37); only type variables counted before, so `N` fell back to
     the error const and the vtable's `owo` had none. M4 `f74_dyn_const_args_from_impl`.
+625. **An object candidate decides the const variables of its goal** (`fire.rs`, `bind_consts`, `object_trait_ref`):
+    a method of `dyn Foo<N>` gets the trait's const arguments from the object type (its principal's trait ref, or a
+    supertrait's), as an impl or a where-clause gives them (rule 37); they were the error const, so `v.test()` with
+    `fn test(&self) -> [u8; N + 1]` evaluated its signature's const without `N` (tests/ui
+    `generic_const_exprs/dyn-compatibility-ok.rs`). M4 `f75_dyn_method_const_args`.
+626. **A const argument written as an expression is typed by its parameter** (`gen_misc.rs`,
+    `anon_const_arg_expects`): rustc types an anonymous const with the parameter's type, so the expression of
+    `function_with_bytes::<{ &[0x41, 0x41] }>()` is a coercion site to `&'static [u8]` (its literals were `i32`s, and
+    lowering read four bytes of the first as the slice's bytes; `-5` for an `i8` was an `i32`). Only a parameter type
+    without parameters of its own. tests/ui `const-generics/slice-const-param.rs`. M4 `f76_anon_const_arg_param_type`.
 
 ## T5: const eval
 

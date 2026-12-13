@@ -144,7 +144,7 @@ impl Chk<'_> {
             }
         }
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
-            self.bind_consts(&sol, r, env);
+            self.bind_consts(&sol, trait_def, r, env);
         }
         if sol.ans.status == Status::Ok && apply && self.register_nested {
             self.nested_obligations(bi, &sol);
@@ -255,7 +255,7 @@ impl Chk<'_> {
     /// (`R: Sw<?N>` selecting `impl Sw<3> for R` makes `?N` 3; the where-clause `Self: Sw<N>`, `N`;
     /// `Simd<i16, N>: Shr<Simd<i16, ?M>>` selecting `impl Shr<Simd<i16, N>> for Simd<i16, N>`, `?M` N). rustc unifies
     /// the goal with the candidate's header the same way.
-    fn bind_consts(&mut self, sol: &concorde_ty::solve_cpu::Solution, goal: &[u32], env: u32) {
+    fn bind_consts(&mut self, sol: &concorde_ty::solve_cpu::Solution, trait_def: u32, goal: &[u32], env: u32) {
         use concorde_ty::solve_cpu::CandKind;
         let tref: Vec<u32> = match sol.ans.cand {
             CandKind::Impl => {
@@ -272,6 +272,12 @@ impl Chk<'_> {
             CandKind::Env => match self.s.env_list(env).get(sol.ans.rec as usize) {
                 Some(&concorde_ty::solve_cpu::goal::Clause::Trait { args, .. }) => self.s.tcx.list(args).to_vec(),
                 _ => return,
+            },
+            // The object's trait ref (its principal's, or a supertrait's): a method called on `dyn Foo<N>` gets `N` for
+            // the trait's const parameter (`v.test()` in `fn use_dyn<const N: usize>(v: &dyn Foo<N>)`).
+            CandKind::Object => match self.object_trait_ref(goal.first().copied().unwrap_or(UNSET), trait_def) {
+                Some(r) => r,
+                None => return,
             },
             _ => return,
         };
@@ -292,6 +298,33 @@ impl Chk<'_> {
                 self.bind_const_positions(a, c, bad);
             }
         }
+    }
+
+    /// The trait ref `[dyn, args..]` of trait `tr` among the principal of object type `d` and its supertraits.
+    fn object_trait_ref(&mut self, d: u32, tr: u32) -> Option<Vec<u32>> {
+        if self.kind(d) != tk::DYN {
+            return None;
+        }
+        let l = self.list(self.ent(d)[1]);
+        let parts = concorde_ty::solve_cpu::tcx::dyn_parts(&l);
+        if parts.principal == NONE || parts.principal == 0 {
+            return None;
+        }
+        let mut refs = vec![(parts.principal, std::iter::once(d).chain(l[parts.args].iter().copied()).collect())];
+        let mut i = 0;
+        while i < refs.len() && i < 64 {
+            if refs[i].0 == tr {
+                return Some(refs.swap_remove(i).1);
+            }
+            let (t, a): (u32, Vec<u32>) = refs[i].clone();
+            for s in self.s.super_refs_norm(t, &a) {
+                if !refs.contains(&s) {
+                    refs.push(s);
+                }
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Unifies each const variable of `a` with the const at the same position of `c` when that one is free of

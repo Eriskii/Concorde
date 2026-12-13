@@ -18,6 +18,37 @@ impl Chk<'_> {
         vec![]
     }
 
+    /// A const argument written as an expression of this body (`function_with_bytes::<{ &[0x41, 0x41] }>()`: an
+    /// anonymous const `[UNEVAL, owner, 0, 2 | node << 2]`) for parameter `j` of fn `d` is a coercion site to the
+    /// parameter's type, as rustc types an anonymous const by its parameter: the literals are `u8`, the array a slice.
+    fn anon_const_arg_expects(&mut self, bi: usize, d: u32, j: usize, a: u32) {
+        use concorde_ty::consts::{CONST_TAG, ck};
+        if a & CONST_TAG == 0 {
+            return;
+        }
+        let owner = self.bi[bi].def;
+        let node = match *self.s.tcx.list(a & !CONST_TAG) {
+            [ck::UNEVAL, o, 0, w] if o == owner && w & 3 == 2 => w >> 2,
+            _ => return,
+        };
+        let pd = self
+            .f
+            .param_defs
+            .get(&d)
+            .and_then(|v| v.iter().copied().find(|&p| self.f.param_index.get(&p) == Some(&(j as u32))));
+        let Some(pt) = pd.and_then(|p| self.f.const_param_ty.get(&p).copied()) else { return };
+        // Only a parameter type without parameters of its own (`&'static [u8]`, `&'static str`, `u8`).
+        if pt == 0 || self.s.tcx.flags(pt) & concorde_ty::consts::tf::HAS_PARAM != 0 {
+            return;
+        }
+        let b = self.bodies[bi];
+        if node as usize >= b.len() {
+            return;
+        }
+        let et = self.ty[self.g(bi, node) as usize];
+        self.coerce_site(bi, node, et, pt);
+    }
+
     /// The ADT def of a ctor def (struct or variant).
     pub fn adt_of(&self, d: u32) -> u32 {
         if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d }
@@ -82,6 +113,7 @@ impl Chk<'_> {
                         for (j, a) in given {
                             if let (Some(a), Some(&v)) = (a, args.get(j)) {
                                 self.unify(v, a);
+                                self.anon_const_arg_expects(bi, d, j, a);
                             }
                         }
                         let l = self.s.tcx.intern_list(&args);

@@ -430,23 +430,24 @@ impl Chk<'_> {
                         return Fire::Done;
                     }
                 };
+                // An array whose length is not a value yet (a callee's `const N`: `tokens.last_chunk()` against
+                // `Some([a, b])`) takes the pattern's length when the pattern has no `..` (rustc's
+                // `check_array_pat_len`: the pattern's array type is equated with the expected one).
+                let has_rest = kids.iter().any(|&c| {
+                    b.kind[c as usize] == k::PAT_REST
+                        || (b.kind[c as usize] == k::PAT_IDENT
+                            && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST))
+                });
+                if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_value(pt).is_none() {
+                    let l = self.const_usize(kids.len() as u64);
+                    let at = self.mk(tk::ARRAY, e, l);
+                    self.unify(pt, at);
+                }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_REST {
                         continue;
                     }
                     self.set_child(bi, c, e, mode);
-                }
-                // A pattern of fixed length decides an array length still open (rustc's `check_array_pat_len`):
-                // `let [_, _] = a.arr` with `arr: [u8; ?N]` makes `N` 2 (`last_chunk::<N>()` matched by `[a, b]`).
-                let has_rest = kids.iter().any(|&c| {
-                    b.kind[c as usize] == k::PAT_REST
-                        || b.kind[c as usize] == k::PAT_IDENT
-                            && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
-                });
-                if !has_rest && self.kind(pt) == tk::ARRAY && self.const_is_var(self.ent(pt)[2]) {
-                    let l = self.const_usize(kids.len() as u64);
-                    let fixed = self.mk(tk::ARRAY, e, l);
-                    self.unify(pt, fixed);
                 }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_IDENT

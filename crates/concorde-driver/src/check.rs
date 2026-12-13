@@ -9,19 +9,10 @@ use concorde_cpu::trace;
 use std::time::Instant;
 
 /// Chunk sizes of the type checker's waves (nodes, bodies). A body's results do not depend on the other bodies of its
-/// chunk, so these only trade per-chunk overhead against balance; `CONCORDE_CHECK_CHUNK=nodes,bodies` overrides them.
+/// chunk, so these only trade per-chunk overhead against balance.
 pub(crate) const WAVE_NODES: usize = 4000;
 
 pub(crate) const WAVE_BODIES: usize = 64;
-
-pub(crate) fn wave_sizes() -> (usize, usize) {
-    let v = std::env::var("CONCORDE_CHECK_CHUNK").unwrap_or_default();
-    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().ok());
-    match (it.next().flatten(), it.next().flatten()) {
-        (Some(n), Some(b)) if n > 0 && b > 0 => (n, b),
-        _ => (WAVE_NODES, WAVE_BODIES),
-    }
-}
 
 /// Whether the type checker's rounds run on the GPU. Off by default until the lockstep kernels implement the typing
 /// rules the CPU checker gained for M2 (const inference variables, bindings from ambiguous answers, operator and probe
@@ -60,8 +51,7 @@ pub(crate) fn check_cpu<'w>(
             let _s = trace::span("ADT table");
             (inputs.build(), ms(t))
         });
-        let (wn, wb) = wave_sizes();
-        let r = run_typed_shared(f, w, tcx, bodies, threads, wn, wb, later, after);
+        let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later, after);
         (r, adts.join().expect("ADT table thread"))
     })
 }
@@ -77,8 +67,7 @@ pub(crate) fn check_gpu(
     sc: &mut Score,
 ) -> (Option<concorde_check::exec::TypedRun>, Vec<concorde_check::ast::Body>) {
     let opts = concorde_check::gpu::lockstep::Opts::from_env();
-    let (wn, wb) = wave_sizes();
-    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, wn, wb, opts) {
+    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, opts) {
         Ok((r, rec, gs)) => {
             sc.notes.push(format!(
                 "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \

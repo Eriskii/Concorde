@@ -92,9 +92,8 @@ pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Phase B of lowering runs in at most this many shards, one per thread (`CONCORDE_LOWER_SHARDS` overrides; 1 =
-/// serial, a different path). The output does not depend on it (nor on the thread count): the merge places everything
-/// by key (docs/LOWER.md).
+/// Phase B of lowering runs in at most this many shards, one per thread. The output does not depend on it (nor on the
+/// thread count): the merge places everything by key (docs/LOWER.md).
 pub(crate) const LOWER_SHARDS: usize = 16;
 
 /// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
@@ -169,9 +168,9 @@ pub(crate) fn front_options(
     opts.lazy = false;
     opts.bodies = true;
 
-    // Every body's paths are made on this thread beside the tables (`prepare_world_beside`), not in the front, which
-    // still resolves what collect needs (its header pass). `CONCORDE_DEFER_BODY_PATHS=0` makes them in the front.
-    opts.defer_body_paths = std::env::var_os("CONCORDE_DEFER_BODY_PATHS").is_none_or(|v| v != "0");
+    // Every body's paths are made on this thread beside the tables (`tables.rs`), not in the front, which still
+    // resolves what collect needs (its header pass).
+    opts.defer_body_paths = true;
     opts.user = Some(UserCrate {
         name: cr.name.clone(),
         root: cr.abs.clone(),
@@ -331,13 +330,8 @@ impl Ahead {
         let span = trace::span("lowering's module (beside the check)");
         let module = ModuleBuf::new(ctx, LOWER_CAPS).ok();
         drop(span);
-        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, lower_shards().min(threads))) }
+        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, LOWER_SHARDS.min(threads))) }
     }
-}
-
-/// How many shards lowering runs on (`CONCORDE_LOWER_SHARDS`, else `LOWER_SHARDS`; at most the threads).
-pub(crate) fn lower_shards() -> usize {
-    std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS)
 }
 
 /// The crate index of each of the library crates `libs` (by their index in `LoadOptions::libs`, after the std graph)

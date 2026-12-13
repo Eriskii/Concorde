@@ -18,16 +18,33 @@ pub(crate) struct SendWorld(pub concorde_front::WorldRest);
 unsafe impl Send for SendWorld {}
 
 impl SendWorld {
-    /// Frees the world but its Metal context (its parts at once, `WorldRest::free`).
+    /// Frees the world but its Metal context (its parts at once, `WorldRest::free`). A method, so that a closure
+    /// captures the `SendWorld` whole.
     fn free(self) {
         self.0.free();
     }
 }
 
-/// Whether the front's world and the GPU scratch are freed on threads of their own before the exit
-/// (`CONCORDE_FREE_WORLD` is not `0`).
-pub(crate) fn free_world() -> bool {
-    std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
+/// Frees `world` (`SendWorld::free`) on a thread of its own, and trims the
+/// large blocks' reservations to what they hold on another, while codegen runs: the kernel's teardown at exit walks the
+/// whole range of every mapping with touched pages (docs/SPEED.md, "Exit"). Both run at the pool workers' class
+/// (`Utility`): codegen is short, and what they have not done by the exit is left to the kernel's teardown (at
+/// `Background` they ended after codegen and the teardown grew by 7 ms).
+fn free_beside(world: SendWorld) {
+    std::thread::spawn(|| {
+        concorde_cpu::Qos::Utility.set_current();
+        let _s = trace::span("trim the large blocks' reservations");
+        concorde_cpu::big::trim()
+    });
+    std::thread::spawn(move || {
+        concorde_cpu::Qos::Utility.set_current();
+        let s = trace::span("free the front's world");
+        world.free();
+        drop(s);
+        // The large blocks the world held went to the allocator's cache: unmapped too.
+        let _s = trace::span("trim the blocks the world held");
+        concorde_cpu::big::trim();
+    });
 }
 
 /// Code generation of the lowered module `m` (with lowering's `ls`), after the front's `world` is handed to threads
@@ -55,44 +72,13 @@ pub(crate) fn generate(
     // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
     let (mut gpu, rest) = world.into_parts();
     // The macro host of a shared world gives the expander and the loader's output back to the front (the rest of its
-    // world is freed on a thread of its own).
-    let mut kept = None;
-    let world = if keep {
-        kept = Some(rest.into_front());
-        None
-    } else if free_world() {
-        Some(SendWorld(rest))
+    // world is freed on a thread of its own); any other build frees its world beside codegen.
+    let kept = if keep {
+        Some(rest.into_front())
     } else {
-        std::mem::forget(rest);
+        free_beside(SendWorld(rest));
         None
     };
-    // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
-    // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
-    // `CONCORDE_TRIM=0` leaves them.
-    let trim = !keep && std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
-    if trim {
-        std::thread::spawn(|| {
-            // At the pool workers' class (`Utility`): codegen is short (about 6 ms for std hello since dead-stripping),
-            // and what this and the world's freeing have not done by the exit is left to the kernel's teardown (at
-            // `Background` they ended after codegen and the teardown grew by 7 ms; docs/SPEED.md, "Dead-stripping").
-            concorde_cpu::Qos::Utility.set_current();
-            let _s = trace::span("trim the large blocks' reservations");
-            concorde_cpu::big::trim()
-        });
-    }
-    if let Some(w) = world {
-        std::thread::spawn(move || {
-            concorde_cpu::Qos::Utility.set_current();
-            let s = trace::span("free the front's world");
-            w.free();
-            drop(s);
-            // The large blocks the world held went to the allocator's cache: unmapped too.
-            if trim {
-                let _s = trace::span("trim the blocks the world held");
-                concorde_cpu::big::trim();
-            }
-        });
-    }
     let mut m = m;
     codegen(cfg, sc, cr, &mut m, &ls, &facts.paths, root_const, missing, &mut gpu, undo.as_mut())?;
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).

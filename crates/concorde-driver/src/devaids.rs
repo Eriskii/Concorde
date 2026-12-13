@@ -2,7 +2,7 @@
 //! (`CONCORDE_CHECK_REPEAT`), typed bodies printed (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`), whether a
 //! macro host's lowering's interner extends its check's (`CONCORDE_PM_SHARE_CHECK`).
 
-use crate::check::{cpu_ms, wave_sizes};
+use crate::check::{WAVE_BODIES, WAVE_NODES, cpu_ms};
 use crate::pipeline::ms;
 use concorde_check::exec::{Verdict, run_typed_shared};
 use std::time::Instant;
@@ -136,14 +136,13 @@ pub(crate) fn check_repeat(
     if ts.is_empty() {
         ts.push(threads);
     }
-    let (wn, wb) = wave_sizes();
     for &t in &ts {
         let (mut walls, mut cpus) = (vec![], vec![]);
         for i in 0..n {
             let copy = bodies.to_vec();
             let c0 = cpu_ms();
             let t0 = Instant::now();
-            let (tr, sh, dst) = run_typed_shared(f, w, tcx, copy, t, wn, wb, None, None);
+            let (tr, sh, dst) = run_typed_shared(f, w, tcx, copy, t, WAVE_NODES, WAVE_BODIES, None, None);
             let wall = ms(t0);
             let cpu = cpu_ms() - c0;
             walls.push(wall);
@@ -244,7 +243,6 @@ pub(crate) fn check_repeat_beside(
         eprintln!("[repeat beside] no env table");
         return;
     };
-    let (wn, wb) = wave_sizes();
     let mut seen: Vec<u64> = vec![];
     for &t in &ts {
         for i in 0..n {
@@ -270,7 +268,7 @@ pub(crate) fn check_repeat_beside(
                         give();
                     });
                 }
-                run_typed_shared(f, w, tcx, copy, t, wn, wb, Some(&l2), None)
+                run_typed_shared(f, w, tcx, copy, t, WAVE_NODES, WAVE_BODIES, Some(&l2), None)
             });
             let wall = ms(t0);
             let hash = results_hash(&tr, &sh, &dst);

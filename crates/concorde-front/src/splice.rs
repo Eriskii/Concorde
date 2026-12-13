@@ -414,6 +414,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
     let head_cap = AtomicUsize::new(0);
     // The first node (lowest) of a file whose nodes do not nest.
     let bad = AtomicUsize::new(usize::MAX);
+    let unsup = AtomicUsize::new(usize::MAX);
     {
         let dst: [Dst<u32>; 8] = [
             Dst(cols.head.as_mut_slice().as_mut_ptr()),
@@ -429,7 +430,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
             .iter()
             .map(|&j| {
                 let (c, b, w) = (order[j].0, base[j], &walked[j]);
-                let (cfg_attr, head_cap, bad) = (&cfg_attr, &head_cap, &bad);
+                let (cfg_attr, head_cap, bad, unsup) = (&cfg_attr, &head_cap, &bad, &unsup);
                 Box::new(move || {
                     let dst = dst;
                     // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
@@ -443,6 +444,9 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
                     if let Err(at) = nested(parent, size, b) {
                         bad.fetch_min(b as usize + at, Ordering::Relaxed);
                         return;
+                    }
+                    if let Some(at) = head.iter().position(|&h| unsupported(h).is_some()) {
+                        unsup.fetch_min(b as usize + at, Ordering::Relaxed);
                     }
                     head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
                 }) as upload::Task
@@ -458,6 +462,14 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
         let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
         return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{at}", ex.arena.kind(o)));
+    }
+    let unsup = unsup.into_inner();
+    if unsup != usize::MAX {
+        let o = old[unsup] as usize;
+        let what = unsupported(ex.arena.head[o]).unwrap_or("syntax");
+        let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
+        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
+        return Err(format!("unsupported: {what}{at}"));
     }
     let deads: Vec<usize> = walked.iter().map(|w| w.dead).collect();
     let decls: Vec<Vec<(u32, u32)>> =
@@ -542,6 +554,21 @@ fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> {
         }
     }
     Ok(())
+}
+
+/// Syntax that parses but whose meaning no later stage gives yet: a build with it fails here instead of compiling the
+/// program without it (an ignored `reuse` item fell back to a trait's default method).
+fn unsupported(head: u32) -> Option<&'static str> {
+    use concorde_syntax::ast as k;
+    let (kind, flags) = (k::kind_of(head), k::flags_of(head));
+    match kind {
+        k::REUSE => Some("fn delegation (`reuse`)"),
+        k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
+        k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
+        k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),
+        k::E_FOR if flags & k::F_FOR_AWAIT != 0 => Some("`for await` (async iteration)"),
+        _ => None,
+    }
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

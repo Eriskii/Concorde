@@ -419,9 +419,10 @@ so what macros make is not checked):
   but `payload`, the token columns but `aux`, the header paths and the body records hash the same.
 - **Semantics**: ergonomic clones (TYPES.md rules 120-121; tests/ui ergonomic-clones 3/3, m4 `f33_ergonomic_clones`);
   return-type notation is ignored by the later stages, which is what a run needs (`duplicate-bound.rs` passes). Not
-  done: delegation (the items are parsed and then ignored: calls to a delegated fn fail to resolve; 5 of 25 tests pass
-  because they never reach one), pin ergonomics (the flags are parsed, `Pin<&mut T>` and its coercions are not
-  made), `for await` (async iteration, agent "async2"'s coroutines).
+  done, and failing the build at the splice with `unsupported: ..` and the position (`splice::unsupported`, one pass
+  over each file's kinds on the splice's workers; `tests/syntax_errors.rs`): fn delegation (ignored, a `reuse` in a
+  trait impl fell back to the trait's default method, and 5 of the 25 tests "passed" that way), pin ergonomics
+  (`Pin<&mut T>` and its coercions are not made), `for await` (async iteration, agent "async2"'s coroutines).
 - **A macro's statement-position output of any size** (agent lower2's frame-slot program kept about 300 of 480 steps
   of one expansion): such an output is one `ENTRY_STMTS` unit, which ran out of its instruction budget
   (`isa::unit_fuel`, 2^17); the front ignored parse errors then, so the statements after that point were dropped.

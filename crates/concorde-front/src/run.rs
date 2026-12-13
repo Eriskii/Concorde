@@ -261,9 +261,10 @@ pub fn run_with<R: Send>(
     // utility class, which kept them from delaying the device's creation, to the driver's level. At utility they lose
     // the cores to other processes' threads and run on the slower ones: item expansion 32.9 -> 29.3 ms, the bodies
     // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18).
-    // `CONCORDE_POOL_QOS=utility` leaves them.
-    if std::env::var_os("CONCORDE_POOL_QOS").is_none_or(|v| v != "utility") {
-        let q = concorde_cpu::Qos::UserInitiated;
+    // `CONCORDE_POOL_QOS=utility` leaves them. Pools made from now on start at that class (`concorde_cpu::after_boot`).
+    concorde_cpu::note_boot_done();
+    if concorde_cpu::boot_done() {
+        let q = concorde_cpu::after_boot();
         concorde_cpu::shared_pool().set_qos_others(q);
         syn.set_qos(q);
     }

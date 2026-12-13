@@ -7,6 +7,7 @@
 //! so nothing compiles twice. A library whose build failed is ignored here; the normal path compiles it again and
 //! reports the error.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -59,7 +60,7 @@ impl LibBuild {
     fn fail(&self, error: String) {
         let mut st = self.lock();
         st.error.get_or_insert(error);
-        st.done = true;
+        finish(&mut st);
         self.ready.notify_all();
     }
 
@@ -75,6 +76,20 @@ impl LibBuild {
         let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
         let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
         Ok(Built { lib, compile_ms: st.compile_ms, psos })
+    }
+}
+
+/// Builds started and not finished. When the last of them finishes, the boot is done for the CPU's pools
+/// (`concorde_cpu::note_boot_done`: the loader's workers and the pools made from then on leave the utility class).
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks a build done (once) and counts it finished.
+fn finish(st: &mut State) {
+    if !st.done {
+        st.done = true;
+        if OPEN.fetch_sub(1, Ordering::AcqRel) == 1 {
+            concorde_cpu::note_boot_done();
+        }
     }
 }
 
@@ -130,8 +145,14 @@ pub(crate) fn register(specs: &[LibrarySpec]) -> Vec<Arc<LibBuild>> {
         });
         reg.all.push(b.clone());
         match super::gpu() {
-            Some(Ok(gpu)) => start_build(gpu, b.clone()),
-            Some(Err(e)) => b.fail(e.clone()),
+            Some(Ok(gpu)) => {
+                OPEN.fetch_add(1, Ordering::AcqRel);
+                start_build(gpu, b.clone())
+            }
+            Some(Err(e)) => {
+                OPEN.fetch_add(1, Ordering::AcqRel);
+                b.fail(e.clone())
+            }
             None => reg.waiting.push(b.clone()),
         }
         out.push(b);
@@ -142,6 +163,11 @@ pub(crate) fn register(specs: &[LibrarySpec]) -> Vec<Arc<LibBuild>> {
 /// Called by the device thread right after it published the device: starts every build registered so far.
 pub(super) fn device_ready(gpu: &'static BootGpu) {
     let waiting = std::mem::take(&mut registry().waiting);
+    if waiting.is_empty() && OPEN.load(Ordering::Acquire) == 0 {
+        concorde_cpu::note_boot_done();
+    }
+    // All counted before any starts, so the count reaches zero only once every one of them is done.
+    OPEN.fetch_add(waiting.len(), Ordering::AcqRel);
     for b in waiting {
         start_build(gpu, b);
     }
@@ -149,9 +175,12 @@ pub(super) fn device_ready(gpu: &'static BootGpu) {
 
 /// Called by the device thread when there is no device: fails every build registered so far.
 pub(super) fn device_failed(error: &str) {
-    for b in std::mem::take(&mut registry().waiting) {
+    let waiting = std::mem::take(&mut registry().waiting);
+    OPEN.fetch_add(waiting.len(), Ordering::AcqRel);
+    for b in waiting {
         b.fail(error.to_string());
     }
+    concorde_cpu::note_boot_done();
 }
 
 /// The finished (or still running, then waited for) build of the library with this label and source, if one was
@@ -179,7 +208,7 @@ fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
             st.compile_ms = t.elapsed().as_secs_f64() * 1000.0;
             st.open = b.kernels.len();
             if st.open == 0 {
-                st.done = true;
+                finish(&mut st);
                 b.ready.notify_all();
             }
         }
@@ -220,7 +249,7 @@ fn create_pipeline(gpu: &BootGpu, b: &Arc<LibBuild>, lib: &Library, kernel: &str
     }
     st.open -= 1;
     if st.open == 0 {
-        st.done = true;
+        finish(&mut st);
         b.ready.notify_all();
     }
 }

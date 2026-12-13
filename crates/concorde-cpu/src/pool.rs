@@ -7,8 +7,9 @@
 //! - Threads start in a tree (each starts two more), so a fresh process gets all its workers in a few spawn
 //!   latencies and the calling thread pays for two spawns, not seventeen (`std::thread::scope` would spawn them per
 //!   job, about 0.5 ms for 17 threads).
-//! - Workers run in `PoolConfig::qos` (utility by default). See [`crate::qos`] for why this matters while Metal
-//!   creates its device; [`Pool::set_qos`] raises it again once the GPU is up.
+//! - Workers run in `PoolConfig::qos` (utility by default until the device has booted, `crate::after_boot`). See
+//!   [`crate::qos`] for why this matters while Metal creates its device; [`Pool::set_qos`] raises a pool made before
+//!   then.
 //! - [`shared_pool`] is one process-wide pool, so the lexer and the parser do not each spin their own workers.
 //! - [`Pool::run_claimed`] is for jobs whose threads take their work from a shared queue: the calling thread does not
 //!   wait for workers that start after its own share is done (they skip the job). A broadcast waits for every worker,
@@ -32,7 +33,8 @@ type JobRef<'a> = &'a (dyn Fn(usize) + Sync + 'a);
 pub struct PoolConfig {
     /// Total threads including the caller (at least 1).
     pub threads: usize,
-    /// Class the workers run in; `None` inherits the class of the thread that spawned them.
+    /// Class the workers run in; `None` inherits the class of the thread that spawned them. By default `Utility`
+    /// until the device has booted (`crate::note_boot_done`), `UserInitiated` after.
     pub qos: Option<Qos>,
     /// How long an idle worker spins before it parks.
     pub spin: Duration,
@@ -50,7 +52,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
-            qos: Some(Qos::Utility),
+            qos: Some(crate::qos::after_boot()),
             spin: default_spin(),
             name: "concorde-cpu",
         }

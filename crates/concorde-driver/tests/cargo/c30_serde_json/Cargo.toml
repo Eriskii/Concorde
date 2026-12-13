@@ -1,0 +1,11 @@
+[package]
+name = "c30_serde_json"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.157"
+
+# Not a member of the Concorde workspace.
+[workspace]

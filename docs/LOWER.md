@@ -1476,3 +1476,12 @@ make it win:
 
 Each milestone is measured against rustc by running the program (concorde-testkit's differential runner), and
 timed end to end.
+
+### Destructuring assignment from a place (agent "corpus", 2026-12-13)
+
+`_ = place;`, `(_, ..) = place;` and other assignees that assign no place (`expr_ops.rs`, `assigns_nothing`) evaluate
+the place (an index still checks its bounds) and move nothing: rustc's desugaring is `let _ = place;`. The place was
+copied into a temporary and its parts dropped, so a value with `Drop` was dropped while still in use (syn's
+`parenthesized!` writes `_ = $content;`). An assignee that assigns some parts from a place (`(a, _) = t`) still
+moves the whole place into a temporary and drops the rest at the statement, where rustc leaves the rest in `t`.
+

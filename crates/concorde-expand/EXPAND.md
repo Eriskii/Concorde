@@ -117,6 +117,15 @@ doc comment is left to the next round. Builtins and proc macros keep the doc com
 `define_delimiters! { Brace pub struct Brace /// `{`...`}` .. }` against `$($delim:ident pub struct $name:ident
 #[$doc:meta])*` defined nothing before (the matcher skipped the comment). `expand_call`, the serial path, still
 retries a call no arm matched with its doc comments written so (the calls it gets from the round paths hold none).
+Such an attribute that reaches an output is inert and is dropped again after the output is parsed (`merge.rs`,
+`cfg_chunk`, recognized by its `doc` token spanning the comment): a doc comment made no node, and std_detect's
+`is_aarch64_feature_detected` with ~150 of them ran the resolver's attribute scan past its per-thread fuel, so the
+front redid its resolution (+15 ms on every build). A derive's input therefore lacks them (as before).
+A builtin called by a path among `concat!`'s arguments (`$crate::__private::stringify!(..)`, syn's
+`custom_keyword!`) is resolved like any macro path and taken as that builtin (`builtins/lit.rs`, `call_path`); only a
+bare name was recognized. A bare macro name looks for `#[macro_export]` macros in the crate's dependencies, not for
+their `macro` (2.0) items, except core's, alloc's and std's (`driver/scope.rs`, `exported`): proc_macro's builtin
+`quote` hid the `quote` crate's `quote!` from the proc-macro crates that import it.
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may

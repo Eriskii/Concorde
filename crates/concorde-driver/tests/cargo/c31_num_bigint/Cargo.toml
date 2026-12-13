@@ -1,0 +1,13 @@
+[package]
+name = "c31_num_bigint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+num-bigint = "=0.4.8"
+num-traits = "=0.2.19"
+num-integer = "=0.1.47"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -78,7 +78,9 @@ measured, and what broke it:
   `dlopen` of the GPU driver bundle and Open Directory's first use while dyld still ran image initializers on the main
   thread (a pointer-authentication trap in `runInitializersBottomUp`; a fault in dyld's allocator on a helper thread).
   The threads now wait for `main` (`concorde-gpu/src/boot/threads.rs`). Launches that end at `main`: 6 crashes in 54,000
-  before, 0 in 50,000 after.
+  before, 0 in 50,000 after. The tests/ui sweep's compiler crash "on a worker thread" (sweep2, 2026-12-12 21:17, report
+  `concorde-2026-12-12-211734.ips`, parent `concorde-testkit`) is this race: the main thread in dyld's initializers, the
+  four helpers and the device thread at work, the confstr helper faulting in dyld's allocator.
 - **A two-world macro host's scratch path (fixed).** m12 p13 (a host whose crates use proc macros of their own) built
   its hosts from a root in `$TMPDIR/concorde-pm-<pid>-<n>` and their panic locations named it: the hosts' modules
   differed in every build (the program's did not). The host's build now remaps that directory to `concorde_pm_host/`.

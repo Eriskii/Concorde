@@ -123,22 +123,34 @@ impl Expander {
                 }
             }
         }
-        let n = out.len();
-        for j in 0..n {
-            let i = out[j].1;
-            if i == usize::MAX {
-                continue;
+        for (t, i) in out.iter_mut() {
+            if *i != usize::MAX {
+                t.spacing = self.pm_spacing(*i);
             }
-            let next = out.get(j + 1).map(|x| x.1).filter(|&x| x != usize::MAX);
-            let s = match next {
-                Some(nx) if self.toks.hi[i] == self.toks.lo[nx] && self.toks.lo[i] < self.toks.hi[i] => {
-                    if self.toks.kind[nx] == kind::PUNCT { spacing::JOINT } else { spacing::JOINT_HIDDEN }
-                }
-                _ => spacing::ALONE,
-            };
-            out[j].0.spacing = s;
         }
         out.into_iter().map(|x| x.0).collect()
+    }
+
+    /// The spacing rustc's lexer gave token `i`, from the text after it where it was lexed (it stays with the token
+    /// wherever a macro moves it): `Alone` before whitespace, a comment or the end, `Joint` before punctuation,
+    /// `JointHidden` before anything else.
+    fn pm_spacing(&self, i: usize) -> u8 {
+        let (lo, hi) = (self.toks.lo[i], self.toks.hi[i]);
+        if lo >= hi {
+            return spacing::ALONE;
+        }
+        let rest: &[u8] = if hi >= EXT_BASE {
+            self.src.ext.get((hi - EXT_BASE) as usize..).unwrap_or(&[])
+        } else {
+            self.src.base.get(hi as usize..).unwrap_or(&[])
+        };
+        match rest.first() {
+            None => spacing::ALONE,
+            Some(c) if c.is_ascii_whitespace() => spacing::ALONE,
+            Some(b'/') if matches!(rest.get(1), Some(b'/') | Some(b'*')) => spacing::ALONE,
+            Some(c) if b"~!@#$%^&*-=+|;:,.<>/?".contains(c) => spacing::JOINT,
+            Some(_) => spacing::JOINT_HIDDEN,
+        }
     }
 
     /// The input of a derive on `item`: its tokens, configured, without its `#[derive]` attributes.

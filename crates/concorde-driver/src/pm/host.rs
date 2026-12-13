@@ -300,6 +300,14 @@ impl PmHost for Host {
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String> {
         let name = self.decls.get(index as usize).map_or(String::new(), |d| format!("`{}`", d.1.name));
+        // A dev aid: each invocation, its input, and (below) its time and the requests it made of the compiler.
+        let log = std::env::var_os("CONCORDE_PM_LOG").is_some();
+        if log {
+            let text: Vec<&str> = input.iter().map(|t| t.text.as_str()).collect();
+            eprintln!("[pm] {name} attr {:?} input {}", attr.map(|a| a.len()), text.join(" "));
+        }
+        let t0 = Instant::now();
+        let mut asks = 0;
         let mut w = W(vec![b'E']);
         w.u32(index);
         for s in g {
@@ -317,6 +325,7 @@ impl PmHost for Host {
             let mut r = R(&m, 0);
             match r.u8()? {
                 b'C' => {
+                    asks += 1;
                     let reply = self.serve(&mut r, cx)?;
                     self.send(&reply)?;
                 }
@@ -330,6 +339,14 @@ impl PmHost for Host {
                         let k = r.u32()?;
                         let spans = (0..k).map(|_| r.span()).collect::<Result<Vec<_>, _>>()?;
                         diags.push((level, msg, spans));
+                    }
+                    if log {
+                        let n = tokens.as_ref().map_or(0, |t| t.len());
+                        eprintln!(
+                            "[pm] {name}: {:.3} ms, {asks} requests to the compiler, {} tokens in, {n} out",
+                            t0.elapsed().as_secs_f64() * 1e3,
+                            input.len()
+                        );
                     }
                     return Ok(PmOut { tokens, diags });
                 }

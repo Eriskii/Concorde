@@ -82,8 +82,12 @@ impl Expander {
             for (kind, name, helpers, path) in &fns {
                 let attrs: Vec<String> = helpers.iter().map(|h| format!("{h:?}")).collect();
                 let expand = if *kind == ATTR { "expand2" } else { "expand1" };
+                // The helper list as a `static` (a promoted `&[..]` is a stack temporary in the lowering for now, and
+                // the host keeps the list).
                 text.push_str(&format!(
-                    "    f({kind}u8, {name:?}, &[{}], {c}::bridge::client::Client::{expand}(crate::{path}));\n",
+                    "    {{ static A: [&str; {}] = [{}]; let a: &'static [&'static str] = &A; f({kind}u8, {name:?}, a, \
+                     {c}::bridge::client::Client::{expand}(crate::{path})); }}\n",
+                    attrs.len(),
                     attrs.join(", ")
                 ));
             }

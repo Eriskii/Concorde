@@ -171,6 +171,29 @@ pub struct ProcMacros {
     pub(crate) attr_pending: Vec<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
+    /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and the source position of their span,
+    /// in order.
+    pub ext_pos: Vec<(u32, u32, u32)>,
+}
+
+impl ProcMacros {
+    /// The source position of the token text at `lo` in `Source::ext`, if a macro's output put it there.
+    pub fn ext_site(&self, lo: u32) -> Option<u32> {
+        let i = self.ext_pos.partition_point(|e| e.0 <= lo).checked_sub(1)?;
+        let (a, b, at) = self.ext_pos[i];
+        (a <= lo && lo < b.max(a + 1)).then_some(at)
+    }
+}
+
+impl crate::driver::Expander {
+    /// The source position a token's text at `lo` stands for: `lo`, or for text a proc macro's output added, its
+    /// span's position.
+    pub fn site_of(&self, lo: u32) -> u32 {
+        if lo < crate::tok::EXT_BASE {
+            return lo;
+        }
+        self.pm.as_ref().and_then(|p| p.ext_site(lo)).unwrap_or(lo)
+    }
 }
 
 impl crate::driver::Expander {
@@ -190,8 +213,15 @@ impl crate::driver::Expander {
                 _ => true,
             };
         }
-        self.pm =
-            Some(Box::new(ProcMacros { host, crates, attr_names, derive_names, attr_pending: vec![], invocations: 0 }));
+        self.pm = Some(Box::new(ProcMacros {
+            host,
+            crates,
+            attr_names,
+            derive_names,
+            attr_pending: vec![],
+            invocations: 0,
+            ext_pos: vec![],
+        }));
     }
 
     /// The effective attributes of the attribute node `attr` (a `cfg_attr` gives what it holds when its predicate

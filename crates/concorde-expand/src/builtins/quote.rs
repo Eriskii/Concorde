@@ -2,7 +2,7 @@
 //! that function ported to the expander's tokens: the quoted tokens become code that builds a `TokenStream` tree by
 //! tree, `$x` interpolates `x` (`ToTokens`), `$$` is a `$`, and `$( .. ) sep *` repeats over the iterators named
 //! inside (`proc_macro::ext`). Paths are `$crate::..` of `proc_macro` (the macro's crate). Quoted tokens get the
-//! call site's span (rustc saves each token's own span with the proc-macro crate; there are no such spans here).
+//! def site's span, which is rustc's context for them (rustc also keeps each token's place in the proc-macro crate).
 
 use super::*;
 use crate::driver::Expander;
@@ -26,8 +26,10 @@ fn to_tokens(e: &mut Emit, what: &mut dyn FnMut(&mut Emit) -> Result<(), String>
     Ok(())
 }
 
-fn call_site(e: &mut Emit) {
-    e.crate_path(&["Span", "call_site"]);
+/// The span of a quoted token: rustc's `quote_span` recovers the token's span in the proc-macro crate with the
+/// def-site context (`span_recover_proc_macro_span`); here the expansion's def site itself.
+fn quoted_span(e: &mut Emit) {
+    e.crate_path(&["Span", "def_site"]);
     e.open('(');
     e.close(')');
 }
@@ -62,8 +64,43 @@ fn ident_tree(e: &mut Emit, name: &str, raw: bool) {
     e.open('(');
     e.str_lit(name);
     e.punct(',', false);
-    call_site(e);
+    quoted_span(e);
     e.close(')');
+    e.close(')');
+}
+
+/// `$crate::TokenTree::Literal({ let mut lit = "<text>".parse::<$crate::Literal>().unwrap(); lit.set_span(..); lit })`
+fn lit_tree(e: &mut Emit, text: &str) {
+    e.crate_path(&["TokenTree", "Literal"]);
+    e.open('(');
+    e.open('{');
+    e.ident("let");
+    e.ident("mut");
+    e.ident("lit");
+    e.punct('=', false);
+    e.str_lit(text);
+    e.punct('.', false);
+    e.ident("parse");
+    e.colons();
+    e.punct('<', false);
+    e.crate_path(&["Literal"]);
+    e.punct('>', false);
+    e.open('(');
+    e.close(')');
+    e.punct('.', false);
+    e.ident("unwrap");
+    e.open('(');
+    e.close(')');
+    e.punct(';', false);
+    e.ident("lit");
+    e.punct('.', false);
+    e.ident("set_span");
+    e.open('(');
+    quoted_span(e);
+    e.close(')');
+    e.punct(';', false);
+    e.ident("lit");
+    e.close('}');
     e.close(')');
 }
 
@@ -197,43 +234,65 @@ fn trees(e: &mut Emit, lo: usize, hi: usize) -> Result<(), String> {
                 i += 1;
             }
             kind::DOC => {
-                return Err("doc comments in `quote!` are not supported".into());
-            }
-            _ => {
-                // `{ let mut lit = "<text>".parse::<$crate::Literal>().unwrap(); lit.set_span(..); lit }`
-                let text = String::from_utf8_lossy(ex.src.text(t.lo[i], t.hi[i])).into_owned();
+                // `#[doc = ".."]` (`#![..]` for an inner one), as rustc hands a doc comment to a proc macro.
+                let s = String::from_utf8_lossy(ex.src.text(t.lo[i], t.hi[i])).into_owned();
+                let block = fl & concorde_lex::TokenFlags::DOC_BLOCK != 0;
+                let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) }.unwrap_or("");
+                let mut lit = String::from("\"");
+                for ch in body.chars() {
+                    lit.extend(ch.escape_debug());
+                }
+                lit.push('"');
                 to_tokens(e, &mut |e| {
-                    e.crate_path(&["TokenTree", "Literal"]);
+                    punct_tree(e, '#', false);
+                    Ok(())
+                })?;
+                if fl & concorde_lex::TokenFlags::DOC_INNER != 0 {
+                    to_tokens(e, &mut |e| {
+                        punct_tree(e, '!', false);
+                        Ok(())
+                    })?;
+                }
+                to_tokens(e, &mut |e| {
+                    e.crate_path(&["TokenTree", "Group"]);
                     e.open('(');
+                    e.crate_path(&["Group", "new"]);
+                    e.open('(');
+                    e.crate_path(&["Delimiter", "Bracket"]);
+                    e.punct(',', false);
                     e.open('{');
                     e.ident("let");
                     e.ident("mut");
-                    e.ident("lit");
+                    e.ident("ts");
                     e.punct('=', false);
-                    e.str_lit(&text);
-                    e.punct('.', false);
-                    e.ident("parse");
-                    e.colons();
-                    e.punct('<', false);
-                    e.crate_path(&["Literal"]);
-                    e.punct('>', false);
-                    e.open('(');
-                    e.close(')');
-                    e.punct('.', false);
-                    e.ident("unwrap");
+                    e.crate_path(&["TokenStream", "new"]);
                     e.open('(');
                     e.close(')');
                     e.punct(';', false);
-                    e.ident("lit");
-                    e.punct('.', false);
-                    e.ident("set_span");
-                    e.open('(');
-                    call_site(e);
-                    e.close(')');
-                    e.punct(';', false);
-                    e.ident("lit");
+                    to_tokens(e, &mut |e| {
+                        ident_tree(e, "doc", false);
+                        Ok(())
+                    })?;
+                    to_tokens(e, &mut |e| {
+                        punct_tree(e, '=', false);
+                        Ok(())
+                    })?;
+                    to_tokens(e, &mut |e| {
+                        lit_tree(e, &lit);
+                        Ok(())
+                    })?;
+                    e.ident("ts");
                     e.close('}');
                     e.close(')');
+                    e.close(')');
+                    Ok(())
+                })?;
+                i += 1;
+            }
+            _ => {
+                let text = String::from_utf8_lossy(ex.src.text(t.lo[i], t.hi[i])).into_owned();
+                to_tokens(e, &mut |e| {
+                    lit_tree(e, &text);
                     Ok(())
                 })?;
                 i += 1;

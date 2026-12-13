@@ -49,9 +49,14 @@ fn host_root(names: &[String]) -> String {
     for n in names {
         s.push_str(&format!("extern crate {n};\n"));
     }
+    // `CONCORDE_PM_DEBUG=1`: the host says how far it got (a dev aid).
+    let debug = std::env::var_os("CONCORDE_PM_DEBUG").is_some();
     s.push_str("fn main() {\n    let mut decls = Vec::new();\n");
     for (i, n) in names.iter().enumerate() {
         s.push_str(&format!("    {n}::__concorde_proc_macros(&mut server::add(&mut decls, {i}));\n"));
+        if debug {
+            s.push_str(&format!("    eprintln!(\"[host] {n}: {{}} macros\", decls.len());\n"));
+        }
     }
     s.push_str("    server::serve(decls);\n}\n");
     s

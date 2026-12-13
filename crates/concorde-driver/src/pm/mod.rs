@@ -8,9 +8,9 @@
 //! proc-macro crate that derives with another, or uses a library that does): those get a host of their own.
 //!
 //! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), and as dev aids
-//! `CONCORDE_PM_LOG` (each invocation, its input, time and requests), `CONCORDE_PM_TIMINGS` (the host build's
-//! scoreboard), `CONCORDE_PM_KEEP` (keep the scratch directory: host sources and executable, stub roots),
-//! `CONCORDE_PM_DEBUG` (the host says how far its start got).
+//! `CONCORDE_PM_LOG` (each invocation, its input, time and requests; the host says how far its start got),
+//! `CONCORDE_PM_TIMINGS` (the host build's scoreboard), `CONCORDE_PM_KEEP` (keep the scratch directory: host sources
+//! and executable, stub roots).
 
 pub mod host;
 pub mod share;
@@ -63,8 +63,8 @@ fn host_root(n: usize) -> String {
     for i in 0..n {
         s.push_str(&format!("extern crate {};\n", alias(i)));
     }
-    // `CONCORDE_PM_DEBUG=1`: the host says how far it got (a dev aid).
-    let debug = std::env::var_os("CONCORDE_PM_DEBUG").is_some();
+    // `CONCORDE_PM_LOG=1`: the host says how far it got (a dev aid).
+    let debug = std::env::var_os("CONCORDE_PM_LOG").is_some();
     s.push_str("fn main() {\n    let mut decls = Vec::new();\n");
     for i in 0..n {
         s.push_str(&format!("    {}::__concorde_proc_macros(&mut server::add(&mut decls, {i}));\n", alias(i)));

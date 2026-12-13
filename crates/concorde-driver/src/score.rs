@@ -97,8 +97,8 @@ pub fn reason_key(s: &str) -> String {
 }
 
 /// The cause a normalized reason belongs to: without the leading def path, the trailing `[in NODE at byte ..]`, the
-/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_SCORE_ALL=1`
-/// prints every reason).
+/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_FAIL_LIST`
+/// lists every failure).
 pub fn cause_key(r: &str) -> String {
     let mut s = r.trim_start_matches("<path> ").to_string();
     if let Some(i) = s.find(" [in ") {
@@ -236,7 +236,7 @@ impl Score {
             }
             if s.reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
+                if self.reach_examples.len() < 8 {
                     self.reach_examples.push(format!("{}: {}", s.name, s.reason));
                 }
             }
@@ -262,7 +262,7 @@ impl Score {
             let reachable = ls.reachable.get(r.func) == Some(&true);
             if reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
+                if self.reach_examples.len() < 8 {
                     self.reach_examples.push(format!("{}: {}", ls.name(r.func, paths), r.reason));
                 }
             }
@@ -344,20 +344,21 @@ impl Score {
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
             e(format!("  failures: {st} ({n})"));
-            let all = std::env::var_os("CONCORDE_SCORE_ALL").is_some();
             let mut by: HashMap<String, usize> = HashMap::new();
             for (r, c) in &self.fails[i] {
-                *by.entry(if all { r.clone() } else { cause_key(r) }).or_insert(0) += c;
+                *by.entry(cause_key(r)).or_insert(0) += c;
             }
             let mut v: Vec<(String, usize)> = by.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let top = if all { v.len() } else { TOP };
-            for (r, c) in v.iter().take(top) {
+            for (r, c) in v.iter().take(TOP) {
                 e(format!("    {c:>7}  {r}"));
             }
-            if v.len() > top {
-                let rest: usize = v[top..].iter().map(|x| x.1).sum();
-                e(format!("    {rest:>7}  ({} other causes; CONCORDE_SCORE_ALL=1 lists every reason)", v.len() - top));
+            if v.len() > TOP {
+                let rest: usize = v[TOP..].iter().map(|x| x.1).sum();
+                e(format!(
+                    "    {rest:>7}  ({} other causes; CONCORDE_FAIL_LIST=<file> lists every failure)",
+                    v.len() - TOP
+                ));
             }
         }
         for x in &self.reach_examples {

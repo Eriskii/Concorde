@@ -1546,6 +1546,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     the top, the arms' variable is unified with their least upper bound even if it is the first arm's type (`if c {
     "lit" } else { &owned }` with both arms known in the first round: each was unified with the variable and they
     conflicted); arms that agree still unify one by one (rustc records no adjustment on the first).
+335. **Unsizing to a `dyn` with bindings, source still open** (`unsize.rs`, `unsize_hint`): the projections of the
+    object's bindings on the source are registered when the source has inference variables too, not only when the
+    binding has (`Box::new(vec![1, 2].into_iter())` as `Box<dyn DoubleEndedIterator<Item = isize>>` makes the literals
+    `isize`; they fell back to `i32` and the iterator read 4-byte elements as 8-byte ones).
 
 ## T5: const eval
 

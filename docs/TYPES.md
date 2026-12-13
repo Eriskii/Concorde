@@ -194,7 +194,8 @@ chunk order). `Chk::run` (`round.rs`):
 
 **Waits stand for rustc's order.** rustc checks expressions in order, each against the expectation it has then; an item
 here returns `Wait` in phase 0 (some also in the first half of phase 1) while what rustc would know is open. A
-coercion's code `c` (`fire_basic.rs`, `fire_coerce`) says which wait applies:
+coercion's code `c` (`fire_basic.rs`, `fire_coerce`; named in `cx::cm`, the GPU rules use the same values) says which
+wait applies:
 
 - `0` plain site;
 - `1` waits in phase 0 for its target when the source could coerce: a closure body's tail, a constructor's closure,
@@ -234,38 +235,54 @@ nodes, 878 chunks), measured 2026-12-10 to 2026-12-13 under load from other agen
 
 ### The CPU check's machinery, measured
 
-What a GPU check has to beat: about 30-33 ms on 16 threads (450-510 ms of CPU summed), 356 ms on one thread (the solver
-about 80, drains 24, generation 37-45, typed results 40, export 13, setup 16, import and finishing 20). Re-attempting
-waiting items is cheap (576k waits, about 10 ms), so rounds driven by variable bindings would not pay. By span on 16
-threads (`CONCORDE_CHECK_PROF=1`, 498 ms summed, about 10% profile overhead):
+What a GPU check has to beat: about 31-34 ms on 16 threads (about 490 ms of CPU summed; `CONCORDE_CHECK_REPEAT` with
+the env table first, load 19-25), 460-500 ms on one thread. Re-attempting waiting items is cheap (576k waits, about 10
+ms), so rounds driven by variable bindings would not pay. The cost per body node by span on 16 threads
+(`CONCORDE_CHECK_PROF=1`'s last table, `Prof::per_node`: 335 ns per node over 1.56M nodes in 884 chunks, about 10%
+profile overhead; the import and finishing of the chunks, about 60 ms summed, come on top):
 
-| span (excl ms) | | span (excl ms) | |
-| --- | ---: | --- | ---: |
-| typed results | 71.5 | fire coerce | 20.1 |
-| solver `drive` | 70.4 | method probe (incl. 39.9) | 18.6 |
-| `gen_all` | 61.2 | export delta | 18.4 |
-| round loop (own: scanning items) | 33.6 | solver key + root cache | 17.8 |
-| unify drain | 26.1 | `register_preds` | 12.1 |
-| `inst_sig` | 22.3 | the rest (fires, solver entry points, setup) | ~120 |
+| span | ns / node | calls / node | ns / call | | span | ns / node | calls / node | ns / call |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| `gen_all` | 46.8 | (per chunk) | 82.7k | | export delta | 10.9 | (per chunk) | 19.2k |
+| solver `drive` | 44.4 | 0.046 | 971 | | fire method | 10.0 | 0.064 | 156 |
+| typed results | 38.3 | (per chunk) | 67.6k | | solver key + root cache | 9.8 | 0.147 | 66 |
+| fire coerce | 24.8 | 0.258 | 96 | | unify drain | 9.5 | 0.012 | 800 |
+| round loop (own) | 21.4 | (per round) | 9.5k | | fire oblig | 8.4 | 0.087 | 97 |
+| method probe | 15.5 | 0.028 | 560 | | fire pat | 7.6 | 0.097 | 78 |
+| `inst_sig` | 13.2 | 0.062 | 213 | | `register_preds` | 6.5 | 0.066 | 99 |
+| fire call | 12.8 | 0.055 | 233 | | the rest (27 spans) | 55.1 | | |
 
-The solver's spans are about 121 ms (24%); interning 899k `mk` (429k new) and 842k lists. 223,747 root goals over 824
-(entry point, def) pairs, `project Deref::Target` 33.4%, `select Clone` 2.4%; 69% hit a worker's root cache. No category
-dominates. The wall is the work over the threads; summed CPU grows with threads (360 ms on 1, 492 on 16). Chunks of
-4,000 nodes / 64 bodies are best (one body per chunk: 253 ms against 45); the QoS class changes nothing.
+Interning is 1.05 types (0.29 new) and 0.55 lists (0.13 new) per node; 0.72 item attempts per node, 10.5 rounds per
+chunk. 229,674 root goals (0.147 per node), 69% hit a worker's root cache; the solver's spans are about 23%. No
+category dominates: generation, the typed results and the export are about a third, the solver a quarter, the item
+rules and the round loop the rest. Sampled by site, the chunks make about 6M allocations per check (most in the solver's candidate
+and env work, typed results and the fires); the unifier's and `any_node`'s were the largest share and are gone. The
+wall is the work over the threads; summed CPU grows with threads (460-500 ms on 1, about 490 on 16). Chunks of 4,000
+nodes / 64 bodies are best (one body per chunk: 253 ms against 45); the QoS class changes nothing. In a build the
+first chunks run beside the env table's 16 workers (at the utility class until the tables end): ten of the 16 check
+workers start about 5 ms late, and those before the table build their own envs (one per contributor list).
 
 **How to measure.** `CONCORDE_CHECK_REPEAT` checks copies of the prepared bodies N times before the real check and
 prints wall, process CPU and a hash of every typed result, verdict and the interner (`docs/SPEED.md`, "How to measure");
 `CONCORDE_BODY_HASH` hashes the real build's. `CONCORDE_CHECK_PROF=1` prints `concorde_check::gpu::prof`'s spans (on
-`concorde_ty::solve_cpu::span`'s stack; "excl" is own time summed over workers); a span costs about 40 ns, so only
-per-chunk spans are reliable. `=2` also times every `Tcx::mk` / `intern_list`.
+`concorde_ty::solve_cpu::span`'s stack; "excl" is own time summed over workers), ending with the table above; a span
+costs about 40 ns, so only per-chunk spans are reliable. `=2` also times every `Tcx::mk` / `intern_list`.
 
 **What keeps it cheap:** `Body::kid_list`; `Tcx::fold` with reusable buffers, `Tcx::resolve` skipping the fold for a
-variable bound to a closed type, `Tcx::infer` by index; the probe reusing `fire_method`'s autoderef chain; env clauses
-of other traits skipped before their types are read; typed results resolving each variable once (`VarRes`), completing
-closures only where needed (`Completer`), moving bodies (`finish_typed`); a dense export memo (`merge`). Without gain: a
-per-worker memo of method probes, root-cache answers by value; `inst_sig` is not cacheable (fresh variables). Not built:
-env clauses indexed by trait (about 6 ms of one thread), the export fused into typed results (changes interner ids), the
-base interner's maps shared read-only instead of copied per worker.
+variable bound to a closed type, `Tcx::infer` by index; interner copies that share the base's hash maps (frozen layers,
+`Tcx::freeze`: a worker's copy is its type and list tables, about 2 MB); the unifier's stack and kid buffers, `any_node`'s
+walk and `drive`'s goal stack kept per thread, header coverage memoized per solver, predicate rows read in place; envs
+built once per contributor list (`env_of_def`, as the table built ahead), so a worker that starts before the table
+builds an env per distinct list, not per def; the ADTs with a `CoerceUnsized` impl found once per chunk; the probe
+reusing `fire_method`'s autoderef chain; env clauses of other traits skipped before their types are read; typed
+results resolving each variable once (`VarRes`), completing closures only where needed (`Completer`), moving bodies
+(`finish_typed`); a dense export memo (`merge`). Without gain: a per-worker memo of method probes, root-cache answers
+by value; `inst_sig` is not cacheable (fresh variables; within one body a callee's arguments are fresh at every call),
+a goal cache shared by the workers (on one thread the solver drives 63.5k roots, on 16 threads 71.3k: 11% more), the
+tables' facts split over threads (under load the threads beside them started later; no change). Not built: env
+clauses indexed by trait (about 6 ms of one thread), the export fused into typed results (changes interner ids),
+generation fused with the first round (the snapshot order of a round would change), a non-blocking commit of the
+finished chunks (`typed_run.rs`: threads waited for its lock about 20 ms summed per check).
 
 ### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
 
@@ -328,7 +345,7 @@ nodes with impl, env or builtin candidates, no cycle, at most 32 steps / 32 goal
 of solved roots, the most work of one 655 units, almost all env clause scans (the starting fuel budgets). **Not built:**
 all solved roots' `drive` time is about 147 ms of 889 ms of worker time and the `Deref::Target` roots' about 8 ms, so v1
 could save about 1 ms of wall. The work log that measured it (`CONCORDE_T3_PROBE`, `gpu::t3probe`, over
-`concorde_ty::solve_cpu::probe`) was removed in 5c62d7b7; 3492d4bf has it.
+`concorde_ty::solve_cpu::probe`) was removed in 5c62d7b7, the solver's hooks for it later; 3492d4bf has it.
 
 **The lead's conditions** for any GPU solver: (1) v1 scope (`Deref::Target` projections and their TRAIT/EVAL subgoals,
 impl/env/builtin candidates) until it is merged, measured and pays; (2) one total fuel counter per thread taken by every

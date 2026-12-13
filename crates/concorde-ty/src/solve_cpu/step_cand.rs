@@ -46,7 +46,7 @@ impl Solver<'_> {
     /// The where-clauses of impl `def` (its `pred` rows) as obligations, its parameters replaced by `fresh`.
     fn impl_obls(&mut self, def: u32, fresh: &[u32]) -> Vec<Obl> {
         let mut obls = Vec::new();
-        for pr in self.w.preds_of(def).to_vec() {
+        for &pr in self.preds(def) {
             if pr.tags & pk::TAG_PRED == 0 || pr.neg {
                 continue;
             }

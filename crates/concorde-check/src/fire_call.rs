@@ -1,7 +1,7 @@
 //! Calls: fn items, constructors, fn pointers, closures, and overloaded calls through `Fn*` bounds.
 
 use crate::ast::{NONE, k};
-use crate::cx::{Adj, Callee, Chk, pk};
+use crate::cx::{Adj, Callee, Chk, cm, pk};
 use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
@@ -53,27 +53,27 @@ impl Chk<'_> {
                     self.expect_at.insert(ga, (e, true));
                 }
                 self.coerce_site(bi, ga, at, inp);
-                // `c` (`fire_coerce`): 2 the pointee `?T` is in another input too, 5 it is the output, 6 both; 3 an
-                // earlier input decides `?T`; 8 an argument that could unsize waits for the expected output (rule 782).
+                // `c` (`fire_coerce`, `cm`): the pointee `?T` is in another input too, is the output, or both; an earlier
+                // input decides `?T`; an argument that could unsize waits for the expected output (rule 782).
                 // A call in an expected position whose `&?T` input's `?T` is the output, and in no other input, waits
                 // for its expected output to decide `?T` (rule 782, as an expected type known now does: rule 720).
                 // Not with `?T` in another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut
                 // self.0, Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.
                 let to_out = self.pointee_is_output(inp, out);
                 let c = if self.shared_pointee(ins, j) {
-                    if to_out { 6 } else { 2 }
+                    if to_out { cm::POINTEE_SHARED_OUT } else { cm::SHARED_POINTEE }
                 } else if to_out {
                     if expected {
                         self.ref_expect.insert(g, ());
                     }
-                    5
+                    cm::POINTEE_OUT
                 } else if self.decided_earlier(ins, j) {
-                    3
+                    cm::DECIDED_EARLIER
                 } else if expected && self.input_in_output(inp, out) {
                     self.ref_expect.insert(g, ());
-                    8
+                    cm::ARG_EXPECTED
                 } else {
-                    0
+                    cm::PLAIN
                 };
                 self.pend.last_mut().unwrap().c = c;
             }
@@ -278,7 +278,7 @@ impl Chk<'_> {
                             self.kind(a) == tk::FN_DEF
                         };
                         if closure || fn_item || self.is_array_ref(q.a) {
-                            self.pend[j].c = 1;
+                            self.pend[j].c = cm::EXPECT;
                         }
                     }
                 }

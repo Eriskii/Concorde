@@ -11,6 +11,7 @@ use super::locals;
 use super::{PrepStats, Prepared, WorldRefs, dump_with_items, ms, prepare_world};
 use crate::ast::{Body, k};
 use crate::facts::Facts;
+use concorde_cpu::{FxMap, FxSet};
 use concorde_expand::driver::Expander;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
@@ -18,7 +19,6 @@ use concorde_resolve::consts::{NS_VALUE, dk, res};
 use concorde_resolve::query::{Query, QueryResult};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
-use std::collections::HashMap;
 use std::time::Instant;
 
 /// Queries per command buffer: the query kernel takes well under a microsecond per path, so this stays far below the
@@ -27,7 +27,7 @@ pub const QUERY_CHUNK: usize = 1 << 18;
 
 /// Everything `prepare_batch` needs to find a fn's arena nodes again and parse more bodies (built once).
 pub struct BodySrc {
-    pub fn_by_tok: HashMap<u32, u32>,
+    pub fn_by_tok: FxMap<u32, u32>,
     /// The CPU parser: macro outputs, and the bodies themselves when there is no GPU parser.
     pub syn: Syn,
     /// The GPU parser for the batch of body leaves (`GpuSyn`); `CONCORDE_BODY_PARSE=cpu` leaves it out.
@@ -46,7 +46,7 @@ impl BodySrc {
     }
 
     /// `new`, with the item nodes by first token (`items_by_tok`) made already (beside the front, `preflat`).
-    pub fn with_items(w: &World, fn_by_tok: Option<HashMap<u32, u32>>) -> Result<BodySrc, String> {
+    pub fn with_items(w: &World, fn_by_tok: Option<FxMap<u32, u32>>) -> Result<BodySrc, String> {
         let ex = &w.ex;
         let fn_by_tok = fn_by_tok.unwrap_or_else(|| items_by_tok(ex));
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
@@ -70,8 +70,8 @@ impl BodySrc {
 
 /// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the last such node
 /// for a token): how a def's header node finds its arena node. 4 ms over the std graph's 5M nodes.
-pub fn items_by_tok(ex: &Expander) -> HashMap<u32, u32> {
-    let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
+pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
+    let mut fn_by_tok: FxMap<u32, u32> = FxMap::default();
     for i in 0..ex.arena.len() {
         // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`).
         if matches!(
@@ -384,8 +384,8 @@ fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
     if holders.iter().all(|h| h.is_empty()) {
         return;
     }
-    let wanted: std::collections::HashSet<u32> = holders.iter().flatten().copied().collect();
-    let mut by_name: HashMap<(u32, &str), u32> = HashMap::new();
+    let wanted: FxSet<u32> = holders.iter().flatten().copied().collect();
+    let mut by_name: FxMap<(u32, &str), u32> = FxMap::default();
     for d in 0..sworld.defs.len() as u32 {
         let p = sworld.parent(d);
         if matches!(sworld.kind(d), dk::CONST | dk::STATIC) && wanted.contains(&p) {
@@ -606,7 +606,7 @@ fn resolve_bodies(
     let r1 = query_chunked(w, &q1)?;
     tm.push(("resolve: query set 1 [gpu]", ms(t)));
     let t = Instant::now();
-    let mut is_path: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::new(); bodies.len()];
+    let mut is_path: Vec<FxMap<u32, (u32, u32)>> = vec![FxMap::default(); bodies.len()];
     for (i, &(bi, n)) in q1_at.iter().enumerate() {
         let r = r1[i];
         if r.res != 0 && r.rest == 0 && res::class(r.res) == res::DEF {
@@ -620,7 +620,7 @@ fn resolve_bodies(
         }
     }
     // The locals walk is per body: run it on worker threads, then gather the queries in body order.
-    type Work<'a> = (&'a mut Body, &'a HashMap<u32, (u32, u32)>);
+    type Work<'a> = (&'a mut Body, &'a FxMap<u32, (u32, u32)>);
     let mut work: Vec<Work<'_>> = bodies.iter_mut().zip(is_path.iter()).collect();
     let walked: Vec<Vec<locals::PathQ>> = par_map_mut(&mut work, threads, |(b, ip)| {
         let pi = |n: u32| ip.contains_key(&n);
@@ -678,7 +678,7 @@ pub fn prepare(
     // so span-keyed comparison is unreliable. (`prepare_batch` itself prepares them; the driver needs them.)
     let ast = &w.corpus.parsed.ast;
     let mut defs = vec![];
-    let mut paths: HashMap<u32, String> = HashMap::new();
+    let mut paths: FxMap<u32, String> = FxMap::default();
     for pth in want {
         match p.facts.paths.find(pth).find(|&d| matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN)) {
             Some(d) => {

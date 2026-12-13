@@ -11,6 +11,9 @@ use concorde_resolve::consts::dk;
 /// The deepest self type (in projections) whose item bounds `add_item_bounds_seen` elaborates.
 const MAX_BOUND_DEPTH: u32 = 4;
 
+/// `env_clauses` walks at most this many defs up the `generics_parent` chain.
+const CHAIN: usize = 8;
+
 impl Solver<'_> {
     /// The param env of `def`: its own and its generics parents' where-clauses and bounds, elaborated.
     pub fn env_of_def(&mut self, def: u32) -> u32 {
@@ -20,9 +23,56 @@ impl Solver<'_> {
         if let Some(&e) = self.def_envs.get(&def) {
             return e;
         }
-        let e = self.build_env_of_def(def);
+        // The env is a function of the defs on the chain that add clauses (`contributes`): defs with the same ones
+        // (the methods of an impl without where-clauses of their own) share it, as in the table built ahead
+        // (`concorde_check::gpu::env`).
+        let key = self.contributors(def);
+        let e = match self.contrib_envs.get(&key) {
+            Some(&e) => e,
+            None => {
+                let e = self.build_env_of_def(def);
+                self.contrib_envs.insert(key, e);
+                e
+            }
+        };
         self.def_envs.insert(def, e);
         e
+    }
+
+    /// The defs on `def`'s chain (`env_clauses`') that add clauses to its env, innermost first.
+    fn contributors(&self, def: u32) -> [u32; CHAIN] {
+        let (mut k, mut n) = ([crate::consts::NONE; CHAIN], 0);
+        let mut d = def;
+        for _ in 0..CHAIN {
+            if d == crate::consts::NONE {
+                break;
+            }
+            if self.contributes(d) {
+                k[n] = d;
+                n += 1;
+            }
+            d = self.w.generics_parent(d);
+        }
+        k
+    }
+
+    /// Whether `env_clauses` adds clauses for `d` on a chain: a trait, or a def with a where-clause or bound.
+    fn contributes(&self, d: u32) -> bool {
+        if self.w.kind(d) == dk::TRAIT {
+            return true;
+        }
+        if d as usize >= self.w.pred_first.len() {
+            return false;
+        }
+        self.w.preds_of(d).iter().any(|pr| {
+            pr.tags & (pk::TAG_PRED | pk::TAG_BOUND) != 0
+                && !pr.neg
+                && match pr.kind {
+                    pk::TRAIT => pr.a != 0,
+                    pk::PROJ => self.tcx.ent(pr.a)[0] == crate::consts::tk::ALIAS_PROJ,
+                    _ => false,
+                }
+        })
     }
 
     fn build_env_of_def(&mut self, def: u32) -> u32 {
@@ -34,7 +84,7 @@ impl Solver<'_> {
     pub fn env_clauses(&mut self, def: u32) -> Vec<Clause> {
         let mut chain = Vec::new();
         let mut d = def;
-        while d != crate::consts::NONE && chain.len() < 8 {
+        while d != crate::consts::NONE && chain.len() < CHAIN {
             chain.push(d);
             d = self.w.generics_parent(d);
         }
@@ -74,7 +124,7 @@ impl Solver<'_> {
                     }
                 }
             }
-            for pr in self.w.preds_of(d).to_vec() {
+            for &pr in self.preds(d) {
                 if pr.tags & (pk::TAG_PRED | pk::TAG_BOUND) == 0 || pr.neg {
                     continue;
                 }
@@ -151,7 +201,7 @@ impl Solver<'_> {
     /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
     pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {
         let mut v = vec![];
-        for pr in self.w.preds_of(t).to_vec() {
+        for &pr in self.preds(t) {
             if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
                 continue;
             }
@@ -199,8 +249,9 @@ impl Solver<'_> {
             if self.proj_depth(targs.first().copied().unwrap_or(0)) >= MAX_BOUND_DEPTH {
                 continue;
             }
-            for a in self.w.trait_tys.get(&trait_def).cloned().unwrap_or_default() {
-                for pr in self.w.preds_of(a).to_vec() {
+            let w = self.w;
+            for &a in w.trait_tys.get(&trait_def).map_or(&[][..], |v| &v[..]) {
+                for &pr in self.preds(a) {
                     if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
                         continue;
                     }

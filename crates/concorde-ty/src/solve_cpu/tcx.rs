@@ -88,21 +88,75 @@ pub fn dyn_parts(l: &[u32]) -> DynParts {
     DynParts { principal: l[0], autos, args, binds: q + 1..q + 1 + 2 * nb }
 }
 
-#[derive(Clone)]
+/// The hash maps of an interner's types and lists: a type by `(kind, a, b)`, a list by the hash of its elements
+/// (`list_hash`): the first list with each hash, and in `lmore` the others with an equal hash (rare). The keys own no
+/// memory.
+#[derive(Clone, Default)]
+struct Maps {
+    tmap: FxMap<(u32, u32, u32), u32>,
+    lmap: FxMap<u64, u32>,
+    lmore: FxMap<u64, Vec<u32>>,
+}
+
+impl Maps {
+    /// Records list `id` (not interned before) under its hash `h`.
+    fn add_list(&mut self, h: u64, id: u32) {
+        match self.lmap.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tmap.is_empty() && self.lmap.is_empty()
+    }
+}
+
+/// The maps of one stretch of an interner (its types and lists from the previous layer's lengths up to `n_types` and
+/// `pool_len`), frozen and shared read-only by every copy made since: a check worker, an env worker or a lowering shard
+/// reads the shared tables (one copy, sized for a cluster's L2) instead of copying them, and adds what it interns to
+/// maps of its own.
+struct Layer {
+    maps: Maps,
+    n_types: usize,
+    pool_len: usize,
+}
+
 pub struct Tcx {
     pub ents: Vec<[u32; 4]>,
     pub pool: Vec<u32>,
-    tmap: FxMap<(u32, u32, u32), u32>,
-    /// Lists by the hash of their elements (`list_hash`): the first list with each hash, and in `lmore` the others with
-    /// an equal hash (rare). The keys own no memory, so copying the interner (every check worker, env worker and
-    /// lowering shard does) copies a few flat tables instead of allocating every list again.
-    lmap: FxMap<u64, u32>,
-    lmore: FxMap<u64, Vec<u32>>,
+    /// The frozen maps of the prefix this interner was copied from, oldest first, and those of what it added since
+    /// (`own`). Each layer holds only keys the ones before it lack, and they are looked up in order, so ids are those
+    /// one map over everything would give.
+    layers: Vec<std::sync::Arc<Layer>>,
+    own: Maps,
+    /// `own` frozen for this interner's copies, made by the first `clone` (and again after it grew).
+    snap: std::sync::Mutex<Option<std::sync::Arc<Layer>>>,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
     /// found without hashing.
     infer_ids: Vec<[u32; 3]>,
+}
+
+impl Clone for Tcx {
+    /// A copy that shares this interner's frozen maps (its own frozen once per length of `self`) and starts with empty
+    /// maps of its own: copying an interner copies its tables, not its hash maps.
+    fn clone(&self) -> Tcx {
+        let mut layers = self.layers.clone();
+        layers.extend(self.own_frozen());
+        Tcx {
+            ents: self.ents.clone(),
+            pool: self.pool.clone(),
+            layers,
+            own: Maps::default(),
+            snap: std::sync::Mutex::new(None),
+            scratch: Default::default(),
+            infer_ids: self.infer_ids.clone(),
+        }
+    }
 }
 
 impl Tcx {
@@ -112,16 +166,16 @@ impl Tcx {
         let mut t = Tcx {
             ents: v.ents[..n].to_vec(),
             pool: v.pool[..pool_words.max(1)].to_vec(),
-            tmap: FxMap::default(),
-            lmap: FxMap::default(),
-            lmore: FxMap::default(),
+            layers: Vec::new(),
+            own: Maps::default(),
+            snap: std::sync::Mutex::new(None),
             scratch: Default::default(),
             infer_ids: Vec::new(),
         };
-        t.tmap.reserve(n);
+        t.own.tmap.reserve(n);
         for id in 1..n {
             let e = t.ents[id];
-            t.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+            t.own.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
         }
         let mut p = 0usize;
         while p < t.pool.len() {
@@ -194,24 +248,72 @@ impl Tcx {
         self.find_list(list_hash(elems), elems)
     }
 
-    /// The list equal to `elems` (whose `list_hash` is `h`), if interned.
+    /// The list equal to `elems` (whose `list_hash` is `h`), if interned: in the frozen layers' maps, then in this
+    /// interner's own.
     #[inline]
     fn find_list(&self, h: u64, elems: &[u32]) -> Option<u32> {
-        let &id = self.lmap.get(&h)?;
+        for l in &self.layers {
+            if let Some(id) = self.find_list_in(&l.maps, h, elems) {
+                return Some(id);
+            }
+        }
+        self.find_list_in(&self.own, h, elems)
+    }
+
+    #[inline]
+    fn find_list_in(&self, m: &Maps, h: u64, elems: &[u32]) -> Option<u32> {
+        let &id = m.lmap.get(&h)?;
         if self.list(id) == elems {
             return Some(id);
         }
-        self.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
+        m.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
     }
 
     /// Records list `id` (not interned before) under its hash `h`.
     fn add_list(&mut self, h: u64, id: u32) {
-        match self.lmap.entry(h) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(id);
+        self.own.add_list(h, id);
+    }
+
+    /// The type `(kind, a, b)`, if interned.
+    #[inline]
+    fn find_ty(&self, key: (u32, u32, u32)) -> Option<u32> {
+        for l in &self.layers {
+            if let Some(&id) = l.maps.tmap.get(&key) {
+                return Some(id);
             }
-            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
         }
+        self.own.tmap.get(&key).copied()
+    }
+
+    /// This interner's own maps, frozen for its copies (`Clone`; `None` when it added nothing to its layers): made once
+    /// per length and kept for the next copy.
+    fn own_frozen(&self) -> Option<std::sync::Arc<Layer>> {
+        if self.own.is_empty() {
+            return None;
+        }
+        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_ref()
+            && s.n_types == self.ents.len()
+            && s.pool_len == self.pool.len()
+        {
+            return Some(s.clone());
+        }
+        let l =
+            std::sync::Arc::new(Layer { maps: self.own.clone(), n_types: self.ents.len(), pool_len: self.pool.len() });
+        *g = Some(l.clone());
+        Some(l)
+    }
+
+    /// Freezes this interner's own maps into a layer (no copy): its copies share them from then on, and what it
+    /// interns later goes into new maps of its own. For an interner many threads copy (the tables' interner before the
+    /// check, whose workers each copy it).
+    pub fn freeze(&mut self) {
+        if self.own.is_empty() {
+            return;
+        }
+        let maps = std::mem::take(&mut self.own);
+        self.layers.push(std::sync::Arc::new(Layer { maps, n_types: self.ents.len(), pool_len: self.pool.len() }));
+        *self.snap.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is
@@ -294,7 +396,7 @@ impl Tcx {
     /// Finds or creates the type `(kind, a, b)`.
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
         let _s = super::span::span2(super::span::k::INTERN);
-        if let Some(&id) = self.tmap.get(&(kind, a, b)) {
+        if let Some(id) = self.find_ty((kind, a, b)) {
             super::span::count_intern(false, false);
             return id;
         }
@@ -302,7 +404,7 @@ impl Tcx {
         let f = self.flags_for(kind, a, b);
         let id = self.ents.len() as u32;
         self.ents.push([kind, a, b, f]);
-        self.tmap.insert((kind, a, b), id);
+        self.own.tmap.insert((kind, a, b), id);
         id
     }
 

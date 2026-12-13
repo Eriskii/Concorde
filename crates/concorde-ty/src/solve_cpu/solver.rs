@@ -105,7 +105,6 @@ pub struct Owned(
         Vec<u32>,
         FxMap<u32, u32>,
         FxMap<(u32, u32), u32>,
-        Option<Box<super::probe::Probe>>,
     )>,
 );
 
@@ -126,21 +125,32 @@ pub struct Solver<'w> {
     /// (read in place: copying ~8k envs per solver cost ~3.6 ms), then these.
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
-    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first).
+    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first), and by the defs on the
+    /// chain that add clauses (`contributors`).
     pub(crate) def_envs: FxMap<u32, u32>,
+    pub(crate) contrib_envs: FxMap<[u32; 8], u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
     /// Opaque envs whose opaque types hold (canonical) variables, to the env they extend: their clauses are in the
     /// variable numbering of the goal they were made for, so a child goal canonicalized anew gets its own
     /// (`child_env`).
     pub(crate) open_envs: FxMap<u32, u32>,
     cur_root: u32,
+    /// `drive`'s stack of goals, kept between roots.
+    dstack: Vec<u32>,
+    /// `header_covers(general, specific)` by the pair (a function of the two impl headers).
+    pub(crate) covers: FxMap<(u32, u32), bool>,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
-    /// Per-root work log (`probe`), off unless set.
-    pub probe: Option<Box<super::probe::Probe>>,
 }
 
 impl<'w> Solver<'w> {
+    /// The predicate rows of `d`, read in place (the world outlives the solver, so they borrow nothing of it).
+    #[inline]
+    pub(crate) fn preds(&self, d: u32) -> &'w [super::world::Pred] {
+        let w: &'w World = self.w;
+        w.preds_of(d)
+    }
+
     /// The clauses of param env `id`.
     pub fn env_list(&self, id: u32) -> &[Clause] {
         env_clauses(self.table.envs, &self.envs, id)
@@ -165,25 +175,27 @@ impl<'w> Solver<'w> {
             envs: Vec::new(),
             want: Vec::new(),
             def_envs: FxMap::default(),
+            contrib_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
             open_envs: FxMap::default(),
             cur_root: 0,
+            dstack: Vec::new(),
+            covers: FxMap::default(),
             last_taint: crate::consts::NONE,
-            probe: None,
         }
     }
 
     /// What the solver owns (its interner and caches), apart from the world and tables it borrows: to be freed on
     /// another thread (a check worker's solvers, which the check would otherwise wait for at its end).
     pub fn into_owned(self) -> Owned {
-        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe, .. } = self;
-        Owned(Box::new((Some(tcx), nodes, cache, raw, envs, want, def_envs, opaque_envs, probe)))
+        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, .. } = self;
+        Owned(Box::new((Some(tcx), nodes, cache, raw, envs, want, def_envs, opaque_envs)))
     }
 
     /// The interner, and the rest of what the solver owns (`into_owned`).
     pub fn split_tcx(self) -> (Tcx, Owned) {
-        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe, .. } = self;
-        (tcx, Owned(Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe))))
+        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, .. } = self;
+        (tcx, Owned(Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs))))
     }
 
     /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into
@@ -230,7 +242,6 @@ impl<'w> Solver<'w> {
     pub(crate) fn child(&mut self, me: u32, key: Key, asked: &mut Option<Key>) -> Option<(u32, Answer)> {
         let first = *asked != Some(key);
         *asked = Some(key);
-        self.tick(super::probe::unit::PROBE, 1);
         let (id, created) = self.node_for(key);
         if first {
             self.stats.lookups += 1;
@@ -256,7 +267,6 @@ impl<'w> Solver<'w> {
             St::Active => {
                 self.nodes[me as usize].cyc = true;
                 self.stats.cycles += 1;
-                self.mark(super::probe::rf::CYCLE);
                 Some((id, self.cycle_answer(key)))
             }
             St::New => {
@@ -298,16 +308,13 @@ impl<'w> Solver<'w> {
         let (root, _) = self.node_for(key);
         if self.nodes[root as usize].st == St::Done {
             self.stats.root_hits += 1;
-            self.probe_hit(key);
             return root;
         }
         let _s = span::span(span::k::DRIVE);
-        self.probe_begin();
-        self.tick(super::probe::unit::PROBE, 1);
-        self.tick(super::probe::unit::PUSH, 1);
-        let root_trait = if key.op() == op::PROJ { self.w.parent(key.def()) } else { key.def() };
         let (mut steps, mut qmax) = (0u32, 1usize);
-        let mut stack = vec![root];
+        let mut stack = std::mem::take(&mut self.dstack);
+        stack.clear();
+        stack.push(root);
         while let Some(&g) = stack.last() {
             if self.nodes[g as usize].st == St::Done {
                 stack.pop();
@@ -315,7 +322,6 @@ impl<'w> Solver<'w> {
             }
             if steps >= self.cfg.step_budget {
                 self.stats.note_overflow(false);
-                self.mark(super::probe::rf::OVER);
                 for &s in &stack {
                     if self.nodes[s as usize].st != St::Done {
                         self.finish(s, Answer::err(Why::Overflow));
@@ -327,10 +333,6 @@ impl<'w> Solver<'w> {
             steps += 1;
             self.nodes[g as usize].st = St::Active;
             self.want.clear();
-            if self.probe.is_some() {
-                let gk = self.nodes[g as usize].key;
-                self.mark_op(gk, key, root_trait);
-            }
             match self.step(g) {
                 Step::Done(a) => {
                     self.finish(g, a);
@@ -344,12 +346,10 @@ impl<'w> Solver<'w> {
                         }
                         if stack.len() >= self.cfg.max_depth {
                             self.stats.note_overflow(true);
-                            self.mark(super::probe::rf::OVER);
                             self.finish(c, Answer::err(Why::Depth));
                             self.nodes[c as usize].cyc = true;
                         } else {
                             stack.push(c);
-                            self.tick(super::probe::unit::PUSH, 1);
                         }
                     }
                     self.want = want;
@@ -357,6 +357,7 @@ impl<'w> Solver<'w> {
             }
             qmax = qmax.max(stack.len());
         }
+        self.dstack = stack;
         // Results that rest on a provisional cycle are valid for this root only.
         for i in before..self.nodes.len() {
             if self.nodes[i].cyc && i as u32 != root {
@@ -366,7 +367,6 @@ impl<'w> Solver<'w> {
         }
         let n = &self.nodes[root as usize];
         self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before);
-        self.probe_end(key, root);
         root
     }
 
@@ -400,8 +400,7 @@ impl<'w> Solver<'w> {
         self.cur_root += 1;
         self.stats.root_hits += 1;
         let n = &self.nodes[g as usize];
-        let (key, ans, taint) = (n.key, n.ans, n.taint);
-        self.probe_hit(key);
+        let (ans, taint) = (n.ans, n.taint);
         self.last_taint = taint;
         Some(Solution { ans, vars, taint })
     }
@@ -411,7 +410,6 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let env0 = env;
         let (canon, vars) = {
             let _s = span::span(span::k::CANON);
             self.tcx.canonicalize(elems)
@@ -422,9 +420,6 @@ impl<'w> Solver<'w> {
             let _s = span::span(span::k::OPAQUE_ENV);
             self.env_with_opaques(env, &canon)
         };
-        if env != env0 {
-            self.mark_next_root(super::probe::rf::OPAQUE);
-        }
         let _s = span::span(span::k::KEY);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));

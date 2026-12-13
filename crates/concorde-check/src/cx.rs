@@ -175,6 +175,36 @@ pub mod pk {
     ];
 }
 
+/// Coercion site codes (`Pending::c` of a `pk::COERCE` item, `fire_coerce`): which wait the site takes for rustc's
+/// order (docs/TYPES.md, "Waits stand for rustc's order"). The GPU item rules use the same values (`gpu::rules`,
+/// `check_rules.metal`: `EXPECT` is their `1`).
+pub mod cm {
+    /// A plain site.
+    pub const PLAIN: u32 = 0;
+    /// Waits in phase 0 for its target when the source could coerce: a closure body's tail, a constructor's closure,
+    /// a `&[T; N]` or fn item argument, an array or borrowed tuple element with an expectation, an `async` block's
+    /// value (rules 16, 50, 79, 517).
+    pub const EXPECT: u32 = 1;
+    /// An argument `&?T` whose `?T` is in another input too (rules 17, 600).
+    pub const SHARED_POINTEE: u32 = 2;
+    /// An argument whose target an earlier argument or a method obligation decides: waits through the first half of
+    /// phase 1 too (rules 34, 568).
+    pub const DECIDED_EARLIER: u32 = 3;
+    /// An `if` / `match` arm, a `break` value, an array element without an expectation: `CoerceMany` (rules 49, 259,
+    /// 460).
+    pub const ARM: u32 = 4;
+    /// An input `&?T` whose `?T` is the output (rule 602).
+    pub const POINTEE_OUT: u32 = 5;
+    /// An input `&?T` whose `?T` is the output and in another input (rules 602, 782).
+    pub const POINTEE_SHARED_OUT: u32 = 6;
+    /// A block's tail in an expected position (rule 781).
+    pub const TAIL: u32 = 7;
+    /// An argument of a call in an expected position whose input is in the output (rule 782).
+    pub const ARG_EXPECTED: u32 = 8;
+    /// An assignment's value (rule 783).
+    pub const ASSIGN: u32 = 9;
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pending {
     pub kind: u8,
@@ -322,6 +352,8 @@ pub struct Chk<'w> {
     pub ents0: u32,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
+    /// The ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), found once per chunk.
+    pub coerce_adts: Option<Vec<u32>>,
 }
 
 impl<'w> Chk<'w> {

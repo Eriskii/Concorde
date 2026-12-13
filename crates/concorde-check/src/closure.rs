@@ -113,7 +113,7 @@ impl Chk<'_> {
             // signature first: `|buf| slot.insert(..)` against `-> &mut dyn Write` unsizes); in the first phase the
             // coercion waits for it instead of making the return type the body's.
             let gb = self.g(bi, body);
-            self.push(pk::COERCE, bi, gb, bt, ret, 1);
+            self.push(pk::COERCE, bi, gb, bt, ret, crate::cx::cm::EXPECT);
         }
         let ct = self.closure_ty(bi, n, ins, ret, marker);
         self.unify(t, ct);

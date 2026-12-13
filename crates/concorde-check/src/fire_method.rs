@@ -109,7 +109,7 @@ impl Chk<'_> {
     fn args_wait_for_selection(&mut self, n0: usize, n1: usize) {
         for j in n1..self.pend.len() {
             let q = self.pend[j];
-            if q.kind != pk::COERCE || q.c != 0 {
+            if q.kind != pk::COERCE || q.c != crate::cx::cm::PLAIN {
                 continue;
             }
             let to = self.shallow(q.b);
@@ -121,7 +121,7 @@ impl Chk<'_> {
                 o.kind == pk::OBLIG && self.list(o.b).into_iter().skip(1).any(|x| self.shallow(x) == to)
             });
             if named {
-                self.pend[j].c = 3;
+                self.pend[j].c = crate::cx::cm::DECIDED_EARLIER;
             }
         }
     }

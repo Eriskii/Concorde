@@ -267,6 +267,15 @@ results only as data (`World::build(&Dump)`: per-def facts, predicate rows, impl
 assoc items, lang items) and a mutable CPU copy of the interner (`Tcx::from_view`, ids of GPU-made types unchanged).
 No GPU work, no recursion: root goals run on an explicit stack of goal ids with a hard step budget and a depth limit.
 
+* **Copies of the interner** (`tcx.rs`): a copy (`Tcx::clone`: a check worker's, an env worker's, a lowering shard's)
+  copies the type and list tables (about 2 MB on std hello) and shares the hash maps: they are frozen in layers
+  (`Tcx::freeze`; a copy freezes its source's own maps once per length), each holding only keys the ones before it
+  lack and looked up in order, so ids are those one map over everything would give; what a copy interns goes into
+  maps of its own. The tables' interner is frozen before the check, so its 16 workers share one map of it.
+* **Envs** (`env.rs`): a def's env is a function of the defs on its `generics_parent` chain that add clauses
+  (`contributors`: traits, defs with where-clauses or bounds), so `env_of_def` builds one env per contributor list
+  and defs with the same list share it (as the table built ahead does, `concorde_check::gpu::env`).
+
 * **Goals** (`goal.rs`): `TRAIT` (selection), `EVAL` (selection plus the nested obligations of the choice),
   `CANDEVAL` (nested obligations of one candidate, with an inference table: goal variables `0..ng` and impl parameters),
   `PROJ`, `NORM`, `SPEC` (impl `a` specializes impl `b`: header covers, `b`'s predicates follow from `a`'s). Keys are

@@ -33,7 +33,6 @@ use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::dk;
 use concorde_ty::dump::{DefPaths, Dump, OracleItems};
 use concorde_ty::solve_cpu::{Tcx, World as SWorld};
-use std::collections::HashMap;
 
 pub struct Prepared {
     pub facts: Facts,
@@ -89,7 +88,7 @@ pub fn dump_with_items<'a>(
 ) -> Dump<'a> {
     let mut dump = Dump::new(corpus, resolved, lowered, Default::default());
     // The span join reads defs and spans only (no paths), so the overrides go into the same dump.
-    let mut overrides = HashMap::new();
+    let mut overrides = std::collections::HashMap::new();
     for (krate, text, strip) in items {
         let oi = OracleItems::parse(text);
         if let Some(c) = corpus.specs.iter().position(|c| c.name == *krate) {
@@ -126,55 +125,22 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usi
     tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>, NO_EARLY, None, false).0.with(None)
 }
 
-/// Where `prepare_world_early` puts the solver world and the interner as soon as they are final (with what its `pick`
-/// made of them and the facts), for threads of the caller that need nothing else, while the body paths are still being
-/// made: the param env table (`gpu::env::build_beside`).
+/// Where `prepare_world_tables_beside` puts the solver world and the interner as soon as they are final (with what its
+/// `pick` made of them and the facts), for threads of the caller that need nothing else, while the body paths are still
+/// being made: the param env table (`gpu::env::build_beside`).
 pub type Early<T> = std::sync::OnceLock<(SWorld, Tcx, T)>;
 
 /// What `tables` gets for `early` when the caller keeps the solver world and the interner in the result.
 type Keep = Option<(&'static Early<()>, fn(&Facts, &SWorld))>;
 const NO_EARLY: Keep = None;
 
-/// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
-/// thread, the one that owns the Metal context (`concorde_front::World::body_paths`), while other threads build all of
-/// the tables, none of which needs the body records except the traits that block `use`s bring into scope
-/// (`Facts::body_traits`): those this thread adds from the records `bodies` returns (if it returns none, from those in
-/// `World::bodies`), and returns them. The solver world and the interner go into `early` (by the thread that built
-/// them, the moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared`
-/// once the caller takes them back.
-pub fn prepare_world_early<E, T: Send + Sync + Clone>(
-    w: &World,
-    dump: &Dump<'_>,
-    strips: &[String],
-    threads: usize,
-    bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
-    early: &Early<T>,
-    pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
-) -> (Tables, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), None, false);
-    (p, r.expect("the body records were made"))
-}
-
-/// `prepare_world_early` without the body records: the traits that block `use`s bring into scope (`Facts::body_traits`,
-/// `Facts::block_traits`) are left for `Tables::add_body_records`, once the caller has the records. So the tables do
-/// not wait for every body's paths (`concorde_front::World::body_paths`, on the GPU), and neither does body preparation
-/// until it puts the records onto the flat bodies (`prepare_flat`, then `resolve_flat`).
-pub fn prepare_world_tables<T: Send + Sync + Clone>(
-    w: &World,
-    dump: &Dump<'_>,
-    strips: &[String],
-    threads: usize,
-    early: &Early<T>,
-    pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
-) -> Tables {
-    type NoRecords = fn() -> Result<Option<BodyRes>, ()>;
-    tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), None, true).0
-}
-
-/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_early`
-/// runs it: the tables leave the traits of block `use`s to `Tables::add_body_records` all the same, so the caller can
-/// add them beside the body preparation. For a caller whose body records are made (or mostly made) by the time the
-/// tables are built: their wait and their fetch then take none of the tables' time.
+/// The tables beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` (every body's paths)
+/// runs on this thread, the one that owns the Metal context (`concorde_front::World::body_paths`), while other threads
+/// build the tables, none of which needs the body records. The traits that block `use`s bring into scope
+/// (`Facts::body_traits`, `Facts::block_traits`) are left for `Tables::add_body_records`, so the caller can add them
+/// beside the body preparation. The solver world and the interner go into `early` (by the thread that built them, the
+/// moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared` once the
+/// caller takes them back.
 ///
 /// With `picked`, the defs and what `pick` made of them go there before the tables' serial tail (`Picked`), so that
 /// `bodies` can do more beside the tail than fetch the records.
@@ -193,19 +159,19 @@ pub fn prepare_world_tables_beside<E, T: Send + Sync + Clone>(
     (p, r.expect("the body records were made"))
 }
 
-/// What `prepare_world_early` returns: `Prepared` without the solver world and the interner.
+/// What `prepare_world_tables_beside` returns: `Prepared` without the solver world and the interner.
 pub struct Tables {
     pub facts: Facts,
     pub file_of: FileMap,
     pub stats: PrepStats,
     own: Option<(SWorld, Tcx)>,
-    /// `prepare_world_tables`: the scope index the traits of block `use`s are found with (`add_body_records`).
+    /// `prepare_world_tables_beside`: the scope index the traits of block `use`s are found with (`add_body_records`).
     ix: Option<facts_build::ScopeIndex>,
 }
 
 impl Tables {
-    /// After `prepare_world_tables`: the traits in scope beyond the module's (`Facts::body_traits`) and those of block
-    /// `use`s (`Facts::block_traits`) from the body records `br`, as `prepare_world_early` makes them.
+    /// After `prepare_world_tables_beside`: the traits in scope beyond the module's (`Facts::body_traits`) and those of
+    /// block `use`s (`Facts::block_traits`) from the body records `br`.
     pub fn add_body_records(&mut self, dump: &Dump<'_>, sworld: &SWorld, br: Option<&BodyRes>) {
         let sp = concorde_cpu::trace::span("tables: block uses from the body records");
         let uses = facts_build::block_uses(br, dump);
@@ -217,7 +183,7 @@ impl Tables {
     /// the tables nor the solver world: a caller makes them while the tables are built).
     pub fn add_block_uses(&mut self, dump: &Dump<'_>, sworld: &SWorld, uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
-        let ix = self.ix.take().expect("prepare_world_tables made the scope index");
+        let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
         let globbed: Vec<u32> = uses.globs.iter().map(|g| g.2).collect();
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
@@ -290,8 +256,8 @@ fn tables<
     let (wr, dr) = (Ro(w), Ro(dump));
     let il = &w.lowered.interner;
     let (view, pool_words) = (il.view(), il.pool_words());
-    // The body records are in `World::bodies` already (else `later` makes them, or the caller adds them).
-    let ready = later.is_none() && !records_later;
+    // The body records are in `World::bodies` already (else the caller adds them: `records_later`).
+    let ready = !records_later;
     let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.2).collect::<Vec<u32>>();
     let cell = early.as_ref().map(|e| e.0);
     let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
@@ -427,6 +393,8 @@ fn tables<
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
             drop(sp);
+            // The interner every check worker, env worker and lowering shard copies: its maps are shared from here on.
+            tcx.freeze();
             match picks {
                 Some((cell, t)) => {
                     let _ = cell.set((sworld, tcx, t));
@@ -463,17 +431,7 @@ fn tables<
             let fm = fm.join().unwrap();
             return (facts, own, fm, made, Some(ix));
         }
-        let (uses, exported) = match (uses, exported) {
-            (Some(u), Some(e)) => (u, e),
-            _ => {
-                // The records `later` made, else those the world has (the front made them).
-                let made_br = made.as_ref().and_then(|m| m.as_ref().ok()).and_then(|b| b.as_ref());
-                let br = made_br.or(w.bodies.as_ref());
-                let u = facts_build::block_uses(br, dump);
-                let e = ix.exported(&globbed(&u));
-                (u, e)
-            }
-        };
+        let (uses, exported) = uses.zip(exported).expect("the block uses of the world's records");
         (facts.body_traits, facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
         facts.scope_traits = scopes;
         let fm = fm.join().unwrap();

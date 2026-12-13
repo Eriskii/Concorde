@@ -86,7 +86,7 @@ impl Solver<'_> {
         let (da, db) = (self.w.impls[a as usize].def, self.w.impls[b as usize].def);
         let mut have: Vec<(u32, Vec<u32>)> = vec![];
         let mut projs: Vec<(u32, u32)> = vec![];
-        for pr in self.w.preds_of(da).to_vec() {
+        for &pr in self.preds(da) {
             if pr.tags & pk::TAG_PRED == 0 || pr.neg {
                 continue;
             }
@@ -99,7 +99,7 @@ impl Solver<'_> {
                 _ => {}
             }
         }
-        self.w.preds_of(db).to_vec().into_iter().filter(|pr| pr.tags & pk::TAG_PRED != 0 && !pr.neg).all(|pr| match pr
+        self.preds(db).iter().copied().filter(|pr| pr.tags & pk::TAG_PRED != 0 && !pr.neg).all(|pr| match pr
             .kind
         {
             pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
@@ -151,16 +151,12 @@ impl Solver<'_> {
                     let own = args[ntr..].to_vec();
                     match self.leaf_impl(sel.rec, sel.args, item) {
                         Some((r, mut a)) => {
-                            if r != sel.rec {
-                                self.mark(super::probe::rf::SPEC_CHAIN);
-                            }
                             let leaf = self.w.assoc_like(self.w.impls[r as usize].def, item).unwrap();
                             a.extend_from_slice(&own);
                             let t = self.w.ty_of[leaf as usize];
                             if t == 0 { None } else { Some(self.tcx.subst(t, &a)) }
                         }
                         None => {
-                            self.mark(super::probe::rf::SPEC_CHAIN);
                             let t = self.w.ty_of[item as usize];
                             if self.w.flags(item) & dyf::HAS_VALUE == 0 || t == 0 {
                                 None
@@ -171,9 +167,6 @@ impl Solver<'_> {
                     }
                 }
                 CandKind::Env => {
-                    self.mark(super::probe::rf::ENV_CAND);
-                    let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
-                    self.tick(super::probe::unit::ENV, n_env);
                     // A clause that fits exactly wins over one that fits only by taking an unnormalized projection
                     // for the goal's (`clause_matches` assumes such pairs equal): the item bounds of `&'a I1:
                     // IntoIterator` and `&'b I2: IntoIterator` both fit `<<&I1 as IntoIterator>::IntoIter as
@@ -285,7 +278,7 @@ impl Solver<'_> {
                     return Some(term);
                 }
             }
-            for pr in self.w.preds_of(t).to_vec() {
+            for &pr in self.preds(t) {
                 if pr.kind != crate::consts::pk::TRAIT
                     || pr.neg
                     || pr.tags & crate::consts::pk::TAG_SUPER == 0

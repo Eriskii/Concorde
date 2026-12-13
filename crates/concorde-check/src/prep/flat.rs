@@ -13,7 +13,6 @@ use concorde_resolve::consts::dk;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::world::DefInfo;
-use std::collections::HashMap;
 use std::time::Instant;
 
 /// Where `prepare_world_tables_beside` puts, before the tables' serial tail, the solver world's defs as they are then
@@ -126,7 +125,7 @@ fn pick(
     own: bool,
     ex: &Expander,
     w: &WorldRefs<'_>,
-    fn_by_tok: &HashMap<u32, u32>,
+    fn_by_tok: &concorde_cpu::FxMap<u32, u32>,
     defs_info: &[DefInfo],
     defs: &[u32],
     threads: usize,
@@ -229,10 +228,10 @@ fn stage(ex: &mut Expander, w: &WorldRefs<'_>, src: &mut BodySrc, p: &mut Picks)
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let span = concorde_cpu::trace::span("prep: attribute diagnostics");
     // (No new diagnostics, as in a build where the front parsed and expanded every body: no index of the leaves.)
-    let leaf_ix: HashMap<u32, usize> = if ex.diags.len() > n_diags {
+    let leaf_ix: concorde_cpu::FxMap<u32, usize> = if ex.diags.len() > n_diags {
         picked.iter().enumerate().map(|(i, p)| (p.2, i)).collect()
     } else {
-        HashMap::new()
+        concorde_cpu::FxMap::default()
     };
     let mut bad = vec![false; picked.len()];
     let mut exp_failed = vec![false; picked.len()];

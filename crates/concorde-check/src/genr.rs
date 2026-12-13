@@ -2,7 +2,7 @@
 //! processed independently). Output: equalities on `inf.eqs`, pending items, per-node facts.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, is_pat_kind, pk};
+use crate::cx::{Chk, cm, is_pat_kind, pk};
 use concorde_ty::consts::{ck, tk, ty};
 
 impl Chk<'_> {
@@ -162,17 +162,17 @@ impl Chk<'_> {
     }
 
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
-        self.push(pk::COERCE, bi, node, from, to, 0);
+        self.push(pk::COERCE, bi, node, from, to, cm::PLAIN);
         self.expect_at.entry(node).or_insert((to, false));
     }
 
-    /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`c = 4`): the arms' least upper bound
+    /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`cm::ARM`): the arms' least upper bound
     /// (`fire_basic.rs`, `arm_lub`). The arms' type is no expectation of the arm (it may be another arm's type): an arm
     /// has the `if` / `match`'s own (`expectation_of`).
     pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         let had = self.expect_at.contains_key(&node);
         self.coerce_site(bi, node, from, to);
-        self.pend.last_mut().unwrap().c = 4;
+        self.pend.last_mut().unwrap().c = cm::ARM;
         if !had {
             self.expect_at.remove(&node);
         }
@@ -228,7 +228,7 @@ impl Chk<'_> {
                     let ct = tk_(self, c);
                     if expected && b.kind[c as usize] != k::E_LIT {
                         let e = self.fresh();
-                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, 1);
+                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
                         es.push(e);
                     } else {
                         es.push(ct);
@@ -243,7 +243,7 @@ impl Chk<'_> {
                 // fixes the element type by unification. Without an expectation (`let a = ["ab", "c"];`) nothing will
                 // come: they meet as `if` arms do, in rustc's `CoerceMany` order (rule 460), so a method call on an
                 // element sees the type in the first phase (`a[0].len()` was `ExactSizeIterator::len` of `&_`).
-                let c_mode = if self.surely_unexpected(bi, n) { 4 } else { 1 };
+                let c_mode = if self.surely_unexpected(bi, n) { cm::ARM } else { cm::EXPECT };
                 for &c in &kids {
                     let ct = tk_(self, c);
                     self.push(pk::COERCE, bi, self.g(bi, c), ct, e, c_mode);
@@ -258,7 +258,7 @@ impl Chk<'_> {
                 // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
                 let ct = tk_(self, kids[0]);
                 let e = self.fresh();
-                self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, 1);
+                self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, cm::EXPECT);
                 let mut len = self.len_const(bi, kids[1]);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {
@@ -312,8 +312,8 @@ impl Chk<'_> {
                         self.coerce_site(bi, self.g(bi, kids[1]), r, l);
                         // rustc checks the place first: a value that may coerce waits for the place's type
                         // (`s.c = &[5, 6]` into a `*const [u32]` field), also through the first half of phase 1
-                        // (`c = 9`, rule 783), where what waited before it decides first.
-                        self.pend.last_mut().unwrap().c = 9;
+                        // (`cm::ASSIGN`, rule 783), where what waited before it decides first.
+                        self.pend.last_mut().unwrap().c = cm::ASSIGN;
                     }
                     _ => self.item(pk::ASSIGN_OP, bi, g),
                 }

@@ -295,7 +295,7 @@ impl Chk<'_> {
                 // Raw pointers of different mutability: the right operand coerces to the left's type (rustc checks
                 // it coercible to the `PartialEq` impl's `Rhs`, the left type): `c_p == m_p` with `*const i32` and
                 // `*mut i32`.
-                self.push(pk::COERCE, bi, base + kids[1], r, l, 0);
+                self.push(pk::COERCE, bi, base + kids[1], r, l, crate::cx::cm::PLAIN);
             } else if !shift {
                 self.unify(l, r);
             }
@@ -370,7 +370,7 @@ impl Chk<'_> {
             self.unify(t, out);
         }
         if st == Status::Ok {
-            self.push(pk::COERCE, bi, base + kids[1], r, rv, 0);
+            self.push(pk::COERCE, bi, base + kids[1], r, rv, crate::cx::cm::PLAIN);
         }
         Fire::Done
     }

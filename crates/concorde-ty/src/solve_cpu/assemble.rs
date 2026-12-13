@@ -8,7 +8,6 @@ use super::tcx::{Tcx, dyn_parts};
 use super::unify::{UState, clause_matches, header_cycle, unify_args};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
-use std::collections::HashSet;
 
 pub(crate) struct Assembled {
     pub cands: Vec<Cand>,
@@ -75,19 +74,22 @@ impl Solver<'_> {
     /// The trait ref `args[0]: tr<..>` and all its supertraits (a worklist, no recursion).
     pub fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
         let mut out: Vec<(u32, Vec<u32>)> = vec![(tr, args.to_vec())];
-        let mut seen: HashSet<(u32, Vec<u32>)> = HashSet::new();
-        seen.insert(out[0].clone());
+        // (Hierarchies are short: a trait ref already listed is found by a scan, no set is built.)
+        let (mut a, mut elems) = (Vec::new(), Vec::new());
         let mut i = 0;
         while i < out.len() && out.len() < 256 {
-            let (t, a) = out[i].clone();
+            let t = out[i].0;
+            a.clear();
+            a.extend_from_slice(&out[i].1);
             i += 1;
-            for pr in self.w.preds_of(t).to_vec() {
+            for &pr in self.preds(t) {
                 if pr.kind != pk::TRAIT || pr.neg || pr.tags & pk::TAG_SUPER == 0 {
                     continue;
                 }
-                let elems = self.tcx.list(pr.a).to_vec();
+                elems.clear();
+                elems.extend_from_slice(self.tcx.list(pr.a));
                 let sub = self.tcx.subst_all(&elems, &a);
-                if seen.insert((pr.b, sub.clone())) {
+                if !out.iter().any(|(t2, a2)| *t2 == pr.b && *a2 == sub) {
                     out.push((pr.b, sub));
                 }
             }
@@ -122,7 +124,7 @@ impl Solver<'_> {
         }
         let e = self.tcx.ent(g0);
         let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
-        for pr in self.w.preds_of(item).iter().take(64).copied().collect::<Vec<_>>() {
+        for &pr in self.preds(item).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
                 continue;
             }
@@ -147,7 +149,7 @@ impl Solver<'_> {
         let e = self.tcx.ent(g0);
         let (aitem, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
         let mut clauses = vec![];
-        for pr in self.w.preds_of(aitem).iter().take(64).copied().collect::<Vec<_>>() {
+        for &pr in self.preds(aitem).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
                 continue;
             }
@@ -175,9 +177,6 @@ impl Solver<'_> {
 
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
-        let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
-        self.tick(super::probe::unit::ENV, n_env);
-        let mut n_checks = 0u32;
         // where-clauses
         for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
             // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
@@ -203,7 +202,6 @@ impl Solver<'_> {
                 {
                     continue;
                 }
-                n_checks += 1;
                 if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
@@ -259,20 +257,16 @@ impl Solver<'_> {
         }
         // builtin
         let lkind = self.w.lk(tr);
-        if lkind != 0 {
-            n_checks += 1;
-            if let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty()) {
-                a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
-                self.mark(super::probe::rf::BUILTIN);
-            }
+        if lkind != 0
+            && let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty())
+        {
+            a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
         }
         // object
         if self.tcx.kind(goal[0]) == tk::DYN {
             for (t, args) in self.object_traits(goal[0]) {
-                n_checks += 1;
                 if t == tr && unify_args(&self.tcx, &args, goal, &mut UState::new(0), true) {
                     a.cands.push(Cand { kind: CandKind::Object, id: 0 });
-                    self.mark(super::probe::rf::OBJECT);
                     break;
                 }
             }
@@ -299,7 +293,6 @@ impl Solver<'_> {
             if im.flags & iflag::ERROR != 0 {
                 continue;
             }
-            n_checks += 1;
             if self.match_impl(rec, goal).is_some() {
                 if im.reservation {
                     a.reserved = true;
@@ -353,7 +346,6 @@ impl Solver<'_> {
             });
         }
         self.winnow_static(&mut a.cands);
-        self.tick(super::probe::unit::CAND, n_checks);
         a
     }
 

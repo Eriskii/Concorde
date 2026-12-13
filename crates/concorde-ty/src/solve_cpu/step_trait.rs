@@ -107,7 +107,6 @@ impl Solver<'_> {
                 // An auto trait is assumed to hold, except for a type parameter: it holds for one only through a
                 // where-clause (specialization asks whether `T: FreezeMarker` follows from an impl's bounds).
                 if self.is_auto(tr) && self.tcx.kind(me) != tk::PARAM {
-                    self.mark(super::probe::rf::AUTO);
                     return Step::Done(Answer {
                         status: Status::Ok,
                         cand: CandKind::Auto,
@@ -119,13 +118,11 @@ impl Solver<'_> {
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
-                if asm.cands.len() == 1 {
-                    self.tick(super::probe::unit::CAND, 1);
-                    if let Some(a) = self.lone(tr, &goal, asm.cands[0], env) {
-                        return Step::Done(a);
-                    }
+                if asm.cands.len() == 1
+                    && let Some(a) = self.lone(tr, &goal, asm.cands[0], env)
+                {
+                    return Step::Done(a);
                 }
-                self.mark(super::probe::rf::MULTI);
                 Box::new(TraitWork {
                     last: vec![None; asm.cands.len()],
                     cands: asm.cands,
@@ -238,10 +235,15 @@ impl Solver<'_> {
     }
 
     /// Whether `general`'s header covers `specific`'s (specific is an instance of general).
-    fn header_covers(&self, general: u32, specific: u32) -> bool {
+    fn header_covers(&mut self, general: u32, specific: u32) -> bool {
+        if let Some(&c) = self.covers.get(&(general, specific)) {
+            return c;
+        }
         let (g, s) = (self.w.impls[general as usize], self.w.impls[specific as usize]);
         let mut st = UState::new(self.w.gen_total[g.def as usize] as usize);
-        unify_args(&self.tcx, self.tcx.list(g.tref), self.tcx.list(s.tref), &mut st, false)
+        let c = unify_args(&self.tcx, self.tcx.list(g.tref), self.tcx.list(s.tref), &mut st, false);
+        self.covers.insert((general, specific), c);
+        c
     }
 
     /// Drops impl candidates that another alive impl specializes. Impls with equal headers are ordered by their
@@ -284,7 +286,7 @@ impl Solver<'_> {
         if waiting {
             return false;
         }
-        let spec = |s: &Self, a: u32, b: u32| -> bool {
+        let spec = |s: &mut Self, a: u32, b: u32| -> bool {
             if a == b || !s.header_covers(b, a) {
                 return false;
             }

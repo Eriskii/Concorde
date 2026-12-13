@@ -27,11 +27,8 @@ pub struct ClosureInfo {
 impl<'w> Chk<'w> {
     /// Kinds demanded by `Fn*` obligations whose self type is a closure: the most restrictive wins (`Fn` over `FnOnce`).
     fn expected_kinds(&mut self) {
-        let by_def: Vec<(u32, u32)> = self
-            .closures
-            .iter()
-            .filter_map(|(d, p)| Some((*d, *self.closure_path.iter().find(|(_, q)| *q == p)?.0)))
-            .collect();
+        let by_def: Vec<(u32, u32)> =
+            self.closures.iter().filter_map(|(d, _)| Some((*d, *self.closure_node.get(d)?))).collect();
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
         let traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, afn, afn_mut, afn_once];
         for i in 0..self.pend.len() {
@@ -320,8 +317,7 @@ impl<'w> Chk<'w> {
     /// Kind of the closure type `t` if its body has been analyzed.
     pub fn closure_kind_of(&self, t: u32) -> Option<u8> {
         let def = self.ent(t)[1];
-        let path = &self.closures.iter().find(|c| c.0 == def)?.1;
-        let g = self.closure_path.iter().find(|(_, p)| *p == path)?.0;
+        let g = self.closure_node.get(&def)?;
         self.cl_info.get(g).map(|i| i.kind)
     }
 

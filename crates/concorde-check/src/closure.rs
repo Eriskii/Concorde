@@ -146,6 +146,7 @@ impl Chk<'_> {
         let path = format!("{prefix}::{{closure#{idx}}}");
         self.closure_path.insert(g, path.clone());
         self.closures.push((def, path));
+        self.closure_node.insert(def, g);
         let upvars = self.mentions_upvars(bi, n);
         self.cl_upvars.insert(def, upvars);
         let mut args = self.identity_args(owner);

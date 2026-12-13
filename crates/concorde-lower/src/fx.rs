@@ -140,6 +140,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub guard_bind: bool,
     pub guard_ptrs: FxMap<u32, Slot>,
     pub guard_aliased: Vec<u32>,
+    /// The by-reference bindings (roots) the guard bound: the arm keeps their locals (rustc binds them once, before
+    /// the guard: `&z` of a `ref mut z` is one address in both).
+    pub guard_refs: Vec<u32>,
     /// In a `FnOnce` closure body, its by-value captures of parts of variables: (variable, path, drop flag).
     pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
     /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
@@ -270,6 +273,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             guard_bind: false,
             guard_ptrs: FxMap::default(),
             guard_aliased: vec![],
+            guard_refs: vec![],
             cap_ents: vec![],
             super_ext: false,
             hold_temps: false,

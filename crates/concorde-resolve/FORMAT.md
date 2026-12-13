@@ -142,13 +142,16 @@ root-relative `use` paths and `::a::b`); `core`/`std` preludes per crate and edi
 (shadowed by items); enum variants and constructors per namespace (constructor visibility = least visible field,
 `#[non_exhaustive]` lowers it to the crate); trait items; `macro_rules` re-exported by `use name;`; cfg-dead items; `file`
 modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closure params, match arms, `for`, `if let`,
-`while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once, `self`,
+`while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once (the same
+name with the same syntax context: one pattern may bind two `x`s of different expansions), `self`,
 block-level items and `use`s (also for nested fns; every statement of a block is looked at), glob `use`s of blocks
 (after the block's explicit names, before the blocks around: `use E::*;` makes `A` in a pattern the variant), the items of `extern`
 blocks in blocks (`panic_impl` in `core::panicking::panic_fmt`, core_arch's LLVM intrinsics), def-site hygiene of
 `macro` (2.0) as a fallback (a path such a macro wrote that the call site leaves unresolved resolves in the module of
 the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_panic!`), hygiene of locals (a use sees a binding only if their names carry the same syntax context, after the marks of
-`macro_rules!` declared inside a body come off the use's: such a macro sees the locals around its declaration),
+`macro_rules!` declared inside a body come off the use's, each only for a binding visible where that macro is declared,
+`Hygiene`'s fourth table: such a macro sees the locals around its declaration, not one declared after it, as rustc's
+`MacroDefinition` rib),
 paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
 a leading `::`.

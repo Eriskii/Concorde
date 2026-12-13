@@ -140,6 +140,34 @@ pub struct Merged {
     pub head_cap: usize,
     /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
     pub opaque_defs: HashMap<u32, u32>,
+    /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
+    /// `inputs::ctx_tables`: where such a macro's body sees the locals).
+    pub local_rules_defs: HashMap<u32, u32>,
+}
+
+/// The definitions (expander nodes) of the `macro_rules!` declared inside a body (`FN_BODY`, `CONST_INIT`): their
+/// expansions see the locals in scope where they are declared (`inputs::ctx_tables`). Each walk up is bounded by the
+/// arena size.
+pub fn local_rules(ex: &Expander) -> Vec<u32> {
+    let a = &ex.arena;
+    let in_body = |node: u32| {
+        let mut p = a.parent[node as usize];
+        for _ in 0..a.len() {
+            if p == NONE {
+                return false;
+            }
+            if matches!(a.kind(p as usize), k::FN_BODY | concorde_syntax::ast::CONST_INIT) {
+                return true;
+            }
+            p = a.parent[p as usize];
+        }
+        false
+    };
+    ex.macros
+        .iter()
+        .filter(|mi| mi.def_node != NONE && a.kind(mi.def_node as usize) == k::MACRO_RULES && in_body(mi.def_node))
+        .map(|mi| mi.def_node)
+        .collect()
 }
 
 impl Merged {
@@ -392,7 +420,8 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
     // The `mod name;` nodes that module files hang under, and the definitions of opaque macros.
     let mut want = vec![0u64; n_old.div_ceil(64)];
     let opaque: Vec<u32> = ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
-    for &d in &opaque {
+    let local = local_rules(ex);
+    for &d in opaque.iter().chain(&local) {
         let d = d as usize;
         if d < n_old {
             want[d >> 6] |= 1 << (d & 63);
@@ -524,6 +553,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
     }
     let decl_new: HashMap<u32, u32> = decls.into_iter().flatten().collect();
     let opaque_defs: HashMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
+    let local_rules_defs: HashMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
     let bodies = n_bodies > 0;
     // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
@@ -541,6 +571,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
         body_leaves,
         head_cap: head_cap.into_inner(),
         opaque_defs,
+        local_rules_defs,
     };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);

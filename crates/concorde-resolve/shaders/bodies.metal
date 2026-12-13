@@ -22,22 +22,33 @@
 // Marks of body-local `macro_rules!` a use's context may lose to see a local (twin: `twin::bodies::LOCAL_MARKS`).
 #define LOCAL_MARKS 8u
 
-// Hygiene of locals: a use (node `u`) sees the binding at node `bind` only if their names carry the same syntax
-// context, after the marks of `macro_rules!` declared inside a body come off the use's (`ctx_crate[2 n_ctx + c]`, the
-// parent context, or NONE). The binding's name token follows `ref` and `mut`. Twin: `twin::bodies::same_local_ctx`.
-inline bool same_local_ctx(
-    thread const Arena& a, uint bind, uint u, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
-    uint n_ctx
-) {
-    if (hy == 0u) return true;
+// Hygiene of locals: a use (node `u`) sees the binding at node `bind` (visible from node `vis`) only if their names
+// carry the same syntax context, after the marks of `macro_rules!` declared inside a body come off the use's
+// (`ctx_crate[2 n_ctx + c]`, the parent context, or NONE), each only for a binding visible where its macro is declared
+// (`ctx_crate[3 n_ctx + c]`, that node, or NONE). The binding's name token follows `ref` and `mut`. Twin:
+// `twin::locals::same_local_ctx`.
+// The syntax context of binding `bind`'s name (its token follows `ref` and `mut`); 0 without hygiene. Twin:
+// `twin::locals::name_ctx`.
+inline uint name_ctx(thread const Arena& a, uint bind, device const uint* tok_ctx, uint hy) {
+    if (hy == 0u) return 0u;
     uint fl = flags_of(a.head[bind]);
     uint nt = a.tok_lo[bind] + ((fl & A_F_PAT_REF) != 0u ? 1u : 0u) + ((fl & A_F_PAT_MUT) != 0u ? 1u : 0u);
-    uint b = tok_ctx[nt];
+    return tok_ctx[nt];
+}
+
+inline bool same_local_ctx(
+    thread const Arena& a, uint bind, uint vis, uint u, device const uint* tok_ctx, device const uint* ctx_crate,
+    uint hy, uint n_ctx
+) {
+    if (hy == 0u) return true;
+    uint b = name_ctx(a, bind, tok_ctx, hy);
     uint c = tok_ctx[a.tok_lo[u]];
     for (uint s = 0u; s < LOCAL_MARKS; s++) {  // fuel: bounded
         if (c == b) return true;
         uint p = (n_ctx != 0u) ? ctx_crate[2u * n_ctx + c] : NONE;
         if (p == NONE) return false;
+        uint def = ctx_crate[3u * n_ctx + c];
+        if (def != NONE && vis > def) return false;
         c = p;
     }
     return c == b;
@@ -461,7 +472,7 @@ kernel void res_body_paths(
                     for (uint r = sc.nl; r > 0u && first == 0u; r--) {
                         if (!rtake(ovf, ++fl_ > FUEL_LOCALS)) break;
                         uint4 l = lcl[r - 1u];
-                        if (l.x == w0 && l.z <= i && i < l.w && same_local_ctx(a, l.y, i, tok_ctx, ctx_crate, hy, P.n_ctx))
+                        if (l.x == w0 && l.z <= i && i < l.w && same_local_ctx(a, l.y, l.z, i, tok_ctx, ctx_crate, hy, P.n_ctx))
                             first = res_make(RC_LOCAL, l.y);
                     }
                 }
@@ -488,13 +499,19 @@ kernel void res_body_paths(
                 o.res = res_make(RC_LOCAL, i); o.rest = 0u; o.flags = 0u;
                 uint vf, se;
                 binding_scope(a, b, i, end, vf, se, ovf);
-                // Alternatives of an or-pattern bind the same name once.
+                // Alternatives of an or-pattern bind the same name once (with its syntax context: two `x`s of
+                // different macros in one pattern are two bindings).
                 bool dup = false;
                 uint fd = 0u;
+                uint nc = name_ctx(a, i, tok_ctx, hy);
                 for (uint r = sc.nl; r > 0u; r--) {
                     if (!rtake(ovf, ++fd > FUEL_LOCALS)) break;
                     uint4 l = lcl[r - 1u];
-                    if (l.x == name && l.z == vf && l.w == se) { dup = true; o.res = res_make(RC_LOCAL, l.y); break; }
+                    if (l.x == name && l.z == vf && l.w == se && name_ctx(a, l.y, tok_ctx, hy) == nc) {
+                        dup = true;
+                        o.res = res_make(RC_LOCAL, l.y);
+                        break;
+                    }
                 }
                 if (!dup && !add_local(lcl, lcap, sc, name, i, vf, se, i, ovf)) st |= BST_LOCALS;
             }

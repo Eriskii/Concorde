@@ -1,6 +1,7 @@
 //! Hygiene of locals in the body resolver: a local a `macro_rules!` body introduces is invisible to the call site's
 //! names and the other way round, while a `macro_rules!` declared inside a body sees the locals around its
-//! declaration (`run_unchecked_loop!` in `from_str_radix`). Run with `--test-threads=1`.
+//! declaration (`run_unchecked_loop!` in `from_str_radix`), not one declared after it with the same name (tests/ui
+//! `hygiene/hygiene.rs`). Run with `--test-threads=1`.
 
 mod common;
 
@@ -13,7 +14,8 @@ const SRC: &str = "
 macro_rules! shadow { ($e:expr) => {{ let b = 10u16; $e + b }} }
 fn f(b: u16) -> u16 { shadow!(b) }
 fn g() -> u32 { let x = 1; macro_rules! get { () => { x } } get!() }
-fn main() { let _ = (f(1), g()); }
+fn h() -> u32 { let y = 0u32; macro_rules! gy { () => { y } } let y = 1u32; gy!() + y }
+fn main() { let _ = (f(1), g(), h()); }
 ";
 
 #[test]
@@ -52,9 +54,10 @@ fn macro_locals_are_hygienic() {
     let user_lo = f.merged.range.last().unwrap().0;
     let br = f.body_paths.as_ref().unwrap();
     let (mut call_site, mut in_macro, mut outer) = (0, 0, 0);
+    let (mut y_macro, mut y_call) = (vec![], vec![]);
     for r in br.recs.iter().filter(|r| r[0] >= user_lo && k::kind_of(head[r[0] as usize]) == k::E_PATH) {
         let name = text(r[0]);
-        if name != "b" && name != "x" {
+        if name != "b" && name != "x" && name != "y" {
             continue;
         }
         assert_eq!(res::class(r[1]), res::LOCAL, "`{name}` at node {} is a local", r[0]);
@@ -75,9 +78,15 @@ fn macro_locals_are_hygienic() {
                 assert!(under(bind, k::STMT_LET));
                 outer += 1;
             }
+            // `y` in `gy!`: the `let y` before the macro's declaration, not the one after it, which the caller's
+            // `y` names.
+            ("y", true) => y_macro.push(bind),
+            ("y", false) => y_call.push(bind),
             _ => {}
         }
     }
     assert_eq!((call_site, in_macro, outer), (1, 1, 1));
+    assert_eq!((y_macro.len(), y_call.len()), (1, 1));
+    assert!(y_macro[0] < y_call[0], "`gy!`'s `y` is the first `let y` ({} vs {})", y_macro[0], y_call[0]);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -591,7 +591,9 @@ impl Fb<'_, '_, '_> {
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
             k::E_REPEAT => self.promotable_expr(kids[0], nested),
             k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => {
+                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
+            }
             k::E_CALL => {
                 let r = self.tb.body.res[kids[0] as usize];
                 let def = match self.tb.callee.get(&kids[0]) {

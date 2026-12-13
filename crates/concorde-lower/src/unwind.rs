@@ -45,24 +45,22 @@ impl<'m> Fx<'_, '_, 'm> {
         for (i, s) in self.scopes.iter().enumerate().skip(depth) {
             live.extend(s.iter().map(|e| (i as u32 * 2, *e)));
         }
+        if !self.dropping.is_empty() {
+            live.retain(|(_, e)| !self.dropping.contains(&e.seq));
+        }
         live.sort_unstable_by_key(|(d, e)| std::cmp::Reverse((*d, e.seq)));
         live.into_iter().map(|x| x.1).collect()
     }
 
     /// Drops what a jump out of a loop or labeled block leaves (`ents_from`), without removing anything.
     pub fn drop_exit(&mut self, depth: usize, marks: (usize, usize)) -> R<()> {
-        for e in self.ents_from(depth, marks) {
-            self.drop_ent(e)?;
-        }
-        Ok(())
+        let ents = self.ents_from(depth, marks);
+        self.drop_in_order(ents)
     }
 
     /// Drops `ents` (newest first) on the current path, without removing them from anywhere.
     pub fn drop_ents(&mut self, ents: &[DropEnt]) -> R<()> {
-        for e in ents.iter().rev() {
-            self.drop_ent(*e)?;
-        }
-        Ok(())
+        self.drop_in_order(ents.iter().rev().copied())
     }
 
     /// Whether condition `c` binds a pattern (`if let`, `while let`, a let chain).
@@ -78,10 +76,8 @@ impl<'m> Fx<'_, '_, 'm> {
 
     /// Drops every live entry (`live_ents` order) without removing any: a `return`.
     pub fn drop_live(&mut self) -> R<()> {
-        for e in self.live_ents() {
-            self.drop_ent(e)?;
-        }
-        Ok(())
+        let ents = self.live_ents();
+        self.drop_in_order(ents)
     }
 
     /// The landing pad of a call emitted now, in the form of `Op::b` (0: none).
@@ -176,6 +172,8 @@ impl<'m> Fx<'_, '_, 'm> {
         for (abi, lang) in [(false, "panic_in_cleanup"), (true, "panic_cannot_unwind")] {
             if let Some(t) = self.terminate[abi as usize] {
                 self.b.place(t);
+                // (It aborts: nothing's storage is needed, as rustc's `UnwindAction::Terminate` has no block.)
+                self.coro_dead_all_but(&[]);
                 let path = format!("core::panicking::{lang}");
                 let def = self.cx.f.def(&path).ok_or_else(|| format!("no {path}"))?;
                 let f = self.cx.func_id(self.b.m, Key::item(def, vec![]));
@@ -206,6 +204,7 @@ impl<'m> Fx<'_, '_, 'm> {
             self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
             if self.coro.is_some() {
                 self.coro_set_state(crate::coro::POISONED);
+                self.coro_dead_all_but(&live);
             }
             self.b.br(next);
         }
@@ -215,6 +214,7 @@ impl<'m> Fx<'_, '_, 'm> {
         for (c, e, next) in drops {
             self.b.place(c);
             self.drop_ent(e)?;
+            self.coro_temp_end(&e);
             self.b.br(next);
         }
         self.unwind_override = saved;

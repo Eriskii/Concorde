@@ -19,6 +19,9 @@ pub struct FuncBuilder<'m> {
     /// function's first block.
     far: Option<(u32, bool)>,
     first_block: usize,
+    /// When set (`track_blocks`), every block placed and the op it starts at, in placement order (a coroutine body's
+    /// analysis rebuilds its control flow from them).
+    pub placed: Option<Vec<(Block, usize)>>,
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -42,6 +45,7 @@ impl<'m> FuncBuilder<'m> {
             unwind: 0,
             far: None,
             first_block: m_blocks,
+            placed: None,
         }
     }
 
@@ -139,13 +143,21 @@ impl<'m> FuncBuilder<'m> {
 
     pub fn place(&mut self, b: Block) {
         self.m.place_block(b);
+        if let Some(p) = self.placed.as_mut() {
+            p.push((b, self.m.n_ops));
+        }
     }
 
     /// Start a fresh block right here.
     pub fn block(&mut self) -> Block {
         let b = self.m.new_block();
-        self.m.place_block(b);
+        self.place(b);
         b
+    }
+
+    /// The op index of the function's `Prologue`.
+    pub fn first_op(&self) -> usize {
+        self.prologue
     }
 
     pub fn konst(&mut self, ty: u8, d: Slot, v: u64) {

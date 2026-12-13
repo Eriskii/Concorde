@@ -133,6 +133,10 @@ fn free_world() -> bool {
     std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
 }
 
+/// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
+/// process held it (the macro host's build reports it).
+pub static FRONT_CTX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -197,7 +201,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let span = trace::span("proc-macro host (build and start)");
         let p = crate::pm::prepare(cfg, &mut graph, t0)?;
         drop(span);
+        let wait = FRONT_CTX_US.load(Relaxed) as f64 / 1e3;
         sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start", p.host_ms);
+        sc.stage_sub("of which the host build's Metal context (the GPU lock's wait)", wait);
         Some(p)
     } else {
         None
@@ -289,6 +295,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
+    FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;

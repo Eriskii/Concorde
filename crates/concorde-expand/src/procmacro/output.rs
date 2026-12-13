@@ -64,9 +64,9 @@ impl Expander {
             self.src.add(b" ");
         }
         if let Some(pm) = self.pm.as_mut() {
-            let at = if s.lo >= EXT_BASE { pm.ext_site(s.lo) } else { (s.file != NO_FILE).then_some(s.lo) };
-            if let Some(at) = at {
-                pm.ext_pos.push((lo, hi, at));
+            let sp = if s.lo >= EXT_BASE { pm.ext_span(s.lo).map(|x| PmSpan { ctx: s.ctx, ..x }) } else { Some(s) };
+            if let Some(sp) = sp.filter(|x| x.file != NO_FILE) {
+                pm.ext_pos.push((lo, hi, sp));
             }
         }
         (lo, hi)

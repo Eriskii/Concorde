@@ -129,7 +129,11 @@ def build_aux(pset, src, out_dir, concorde):
             cmd = ["rustc", "--crate-type", ty, "--edition", edition, rel, "--out-dir", out_dir, "-L", out_dir]
             cmd += ["--extern", "proc_macro"] if proc else []
             env = dict(os.environ, RUSTC_BOOTSTRAP="1", **cenv)
-        rc, _, err = run(cmd + externs + flags, 120, env, cwd=HERE)
+        # A build killed by a signal with nothing on stderr died at launch (see `run`): retried.
+        for _ in range(3):
+            rc, _, err = run(cmd + externs + flags, 120, env, cwd=HERE)
+            if not (isinstance(rc, int) and rc < 0 and not err.strip()):
+                break
         if rc != 0:
             done[f] = "aux %s failed (%s): %s" % (f, rc, err.decode(errors="replace")[-300:])
         return done[f]

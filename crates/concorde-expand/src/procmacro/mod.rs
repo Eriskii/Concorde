@@ -171,17 +171,22 @@ pub struct ProcMacros {
     pub(crate) attr_pending: Vec<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
-    /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and the source position of their span,
-    /// in order.
-    pub ext_pos: Vec<(u32, u32, u32)>,
+    /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
+    /// keeps its span when it goes to another macro, and its place is its span's (`site_of`).
+    pub ext_pos: Vec<(u32, u32, PmSpan)>,
 }
 
 impl ProcMacros {
+    /// The span of the token text at `lo` in `Source::ext`, if a macro's output put it there.
+    pub fn ext_span(&self, lo: u32) -> Option<PmSpan> {
+        let i = self.ext_pos.partition_point(|e| e.0 <= lo).checked_sub(1)?;
+        let (a, b, sp) = self.ext_pos[i];
+        (a <= lo && lo < b.max(a + 1)).then_some(sp)
+    }
+
     /// The source position of the token text at `lo` in `Source::ext`, if a macro's output put it there.
     pub fn ext_site(&self, lo: u32) -> Option<u32> {
-        let i = self.ext_pos.partition_point(|e| e.0 <= lo).checked_sub(1)?;
-        let (a, b, at) = self.ext_pos[i];
-        (a <= lo && lo < b.max(a + 1)).then_some(at)
+        self.ext_span(lo).map(|s| s.lo)
     }
 }
 

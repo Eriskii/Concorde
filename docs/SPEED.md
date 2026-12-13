@@ -1589,6 +1589,27 @@ process ends before it is used; a later change could skip the boot for library b
 The std hello is unchanged: 222.3 ms on main (3d787a7) against 221.5 ms here (total - ctx, medians of 15 interleaved
 builds, load 20), and the two executables are byte-identical.
 
+## Proc macros (2026-12-13, agent "procmacro")
+
+A program with proc macros builds the macro host first (the std graph, `proc_macro`, the macro crates: a whole
+pipeline) and then itself (docs/ARCHITECTURE.md, "Proc macros"). Measured with a generated program
+(`speed/derived.rs`: ten structs of 3-6 fields, each `#[derive(Describe, Default)]`, `Describe` the m12 derive that
+reads its item token by token and writes its impl as text) against the same program with the ten impls written by
+hand, medians of 9 interleaved fresh builds, load average 12-16, the GPU lock's waits (other agents' builds) taken
+out of both:
+
+| build | wall | of which the host (build and start) |
+| --- | --- | --- |
+| hand-written impls | 224.5 ms | - |
+| `#[derive(Describe)]` | 447.2 ms | 229.7 ms |
+
+The host's build costs what a program's does: the same stages over the std graph plus `proc_macro`. The ten
+expansions take 0.6-1.4 ms each (`CONCORDE_PM_LOG=1`: one request to the compiler each, the output's `parse()`), and
+a function-like macro without requests 0.20-0.22 ms (40 calls of `count_trees!`, median): two pipe round trips
+through a reader thread, and the host's own work. Not yet done, by expected payoff: sharing the std front between
+the two builds (most of the 230 ms), the program's load beside the host build (about 20 ms), a round's invocations
+sent together (round trips overlapped).
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

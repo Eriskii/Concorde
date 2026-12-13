@@ -244,7 +244,68 @@ invocation writes its manifest under every name cargo expects (`libfoo-H.rlib`, 
 file listing its sources (the loader knows them: `Loaded::files`), capturing `CARGO_*` and `OUT_DIR`; the binary's
 invocation compiles the whole graph from source in one process. `-C metadata` becomes the crate disambiguator in
 symbols (two versions of one crate). Build scripts are binaries, built and run like any program. Proc-macro crates
-need a host library the compiler loads (the proc-macro work).
+are compiled into the build's macro host (below).
+
+## Proc macros
+
+A proc-macro crate is host code: its macros run while the program's crates expand. Its own build (`concorde build
+pm.rs --crate-type proc-macro`) writes a manifest like any library's (`type proc-macro`). A program whose library graph
+holds proc-macro crates is built in two steps in one `concorde` process (`concorde-driver` `pm/`), everything from
+source:
+
+1. **The macro host.** The std graph, `proc_macro` and `rustc_literal_escaper` (rustc's library sources), the
+   proc-macro crates with their own libraries, and a generated root (`host.rs`) go through the whole pipeline into an
+   executable in a scratch directory. The expander gives each proc-macro crate `__concorde_proc_macros`, listing its
+   `#[proc_macro]`, `#[proc_macro_attribute]` and `#[proc_macro_derive(Name, attributes(..))]` fns after `cfg` and
+   `cfg_attr` (rustc's proc-macro harness; `concorde-expand` `procmacro/decls.rs`) with their `Client`s
+   (`proc_macro::bridge::client::Client::expand1/2`). The root's `main` is the *server* of rustc's bridge
+   (`concorde-driver/pm/server.rs`, Rust compiled into the host): it owns token streams (rustc's internal shape:
+   glued operators, `Alone`/`Joint`/`JointHidden` spacing, doc comments, lifetimes), spans and diagnostics, answers
+   the 32 methods of 1.99.1's `with_api!` in its byte encoding, and calls each macro through its `Client`'s
+   `extern "C" fn(BridgeConfig) -> Buffer` on the host's main thread (rustc's same-thread strategy). `quote!` is a
+   compiler builtin in rustc (`proc_macro::quote::quote` run as a proc macro); here it is an expander builtin
+   (`builtins/quote.rs`, a port), so the host build needs no host.
+2. **The program.** The driver starts the host (a child process; requests on its stdin, answers on a pipe of their
+   own, so a macro's printing reaches the compiler's stdout and stderr) and reads its macros. Each proc-macro crate is
+   a *stub crate* of the program's graph whose root holds one `#[macro_export] macro_rules!` per macro, so `extern
+   crate`, `use pm::Derive`, `#[macro_use]` and paths find them as other macros; the libraries only the macro crates
+   need are left out. The expander (`concorde-expand` `procmacro/`) sends an invocation of a stub's macro to the host:
+   function-like calls in item rounds and in bodies, attributes on items (the item is replaced by the output), derives
+   (their outputs follow the builtin derives' output, one expansion per item). The input is rustc's token trees: a
+   derive's item configured as `cfg_eval` does (`cfg`-false parts gone, `cfg_attr` applied, `#[derive]` removed), a
+   token's spacing from the text after it where it was lexed, its span its bytes, syntax context and file. Output
+   tokens get their span's syntax context; text the output adds keeps its span (another macro sees it, and a panic's
+   `Location` names its place). While a macro runs the host asks the compiler only what needs it: lexing text
+   (`TokenStream::from_str`, `Literal::from_str`, with the expander's lexer), where a span is (line, column, file,
+   source text), whether a non-ASCII string is an identifier.
+
+**Spans and hygiene.** Each expansion takes two contexts: mixed site (a semi-transparent mark on the call's context,
+as `macro_rules!`'s) and def site (an opaque mark); call-site spans keep the call's own context. `quote!`'s tokens
+get the def site's span (rustc's context for them). `Span::start`, `end`, `join`, `resolved_at`, `subspan`, `byte_range`
+are computed in the host; `parent` is `None`, `source` the span itself.
+
+**Why a host process, not the alternatives (measured).** (a) The server in the compiler, the macro in the host,
+every bridge call a pipe round trip: a function-like macro of a few tokens costs 0.2 ms per invocation with two round
+trips (a reader thread and a channel on the compiler's side); a derive makes tens to thousands of bridge calls
+(`to_string`, iteration, building trees), so its time would be round trips. With the server in the host a call is a
+function call, and only the invocation and the rare compiler requests cross the pipe (0.6-1.4 ms per derive of the
+measured program, one request each). (b) `dlopen`ing a Concorde-built dylib into the compiler: no dylib writer yet, a
+macro that crashes takes the compiler down, and one that loops forever cannot be stopped without ending it. (c) The
+IR interpreter (`concorde-lower` `interp.rs`): built for constants (no allocator, thread-locals, unwinding or libc
+calls, which the bridge's client side uses: `thread_local!` bridge state, `catch_unwind`, `Vec`, `String`), and an
+interpreter's speed per step on code that runs per token. The host is a plain program: it never touches the GPU.
+A request without an answer within `CONCORDE_PROC_MACRO_TIMEOUT` seconds (default 120) stops the host and fails the
+build naming the macro; a host that dies fails it with its signal.
+
+**Cost.** Every stage runs twice: the std graph is compiled for the host and again for the program, as rustc builds
+proc macros for the host. Measured (`docs/SPEED.md`, "Proc macros"): a program of ten structs with a small derive
+447 ms against 225 ms with the same impls written by hand (medians of 9 interleaved builds, load 16, GPU-lock waits
+taken out); the host build and start is 230 ms of it. What would make it cheaper, in order: running the program's load
+beside the host build (the program's stub roots made by the expander instead of files, so the load does not wait for
+the host; about 20 ms); sending a round's invocations to the host together (each costs its round trips now);
+sharing the std graph's front between the two builds (the resident-mode design below: "more bodies against
+existing state"), which would remove most of the second std compile. A proc-macro crate that uses proc macros itself
+(a second host level) is not supported.
 
 ## Future: resident mode and what fast compiles enable
 

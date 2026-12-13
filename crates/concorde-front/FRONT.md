@@ -478,6 +478,12 @@ grows, built only on a failed lookup, which the std graph never has).
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 
+**Status (2026-12-13, agent "procmacro").** Proc macros (`docs/ARCHITECTURE.md`, "Proc macros"): `Options::proc_macro`
+loads `proc_macro` and `rustc_literal_escaper`, `Options::pm` hands the expander the running macro host and the stub
+crates' macros (`Expander::pm_setup`, after adapt), `Options::pm_host_crates` (a host build) gives the proc-macro crates
+their macro lists after the item rounds (`Expander::expand_proc_macro_decls`). The splice emits the output of an
+attribute macro in place of its item (an item-kind node whose expansion has a macro id; a derive's has none).
+
 `cargo run --release -p concorde-front --example front_timing [-- --lazy] [--bodies] [--digest]` prints the per-stage
 breakdown (the whole std graph; `--lazy` leaves `core_arch` and `core_simd` out, for comparisons only).
 `--example body_twin [-- --gpu N]` runs the body resolver's twin over every body and prints the loop maxima the fuel

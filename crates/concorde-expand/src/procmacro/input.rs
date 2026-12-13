@@ -35,8 +35,15 @@ fn lit_kind(k: u8) -> u8 {
 impl Expander {
     /// The span of token `i`.
     pub(crate) fn pm_span(&self, i: usize) -> PmSpan {
+        let (lo, ctx) = (self.toks.lo[i], self.toks.ctx[i]);
+        // A token a proc macro made keeps the span it was given.
+        if lo >= EXT_BASE
+            && let Some(sp) = self.pm.as_ref().and_then(|p| p.ext_span(lo))
+        {
+            return PmSpan { ctx, ..sp };
+        }
         let file = self.file_of_tok(i).map_or(NO_FILE, |f| f as u32);
-        PmSpan { lo: self.toks.lo[i], hi: self.toks.hi[i], ctx: self.toks.ctx[i], file }
+        PmSpan { lo, hi: self.toks.hi[i], ctx, file }
     }
 
     /// Token `i` for the host (spacing filled in by the caller).

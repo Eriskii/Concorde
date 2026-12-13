@@ -31,11 +31,17 @@ impl Expander {
 
     /// The hygiene contexts of one expansion of `m` called at token `call_tok` (`CTXS` of them: mixed site, def
     /// site) and the expansion's def-site, call-site and mixed-site spans.
-    fn pm_begin(&mut self, m: u32, call_tok: u32) -> [PmSpan; 3] {
+    /// The call site's span runs from `call_tok` to `end_tok` (a call's closing delimiter), as rustc's covers the
+    /// whole invocation.
+    fn pm_begin(&mut self, m: u32, call_tok: u32, end_tok: u32) -> [PmSpan; 3] {
         let call_ctx = self.toks.ctx[call_tok as usize];
         let (_, mixed) = self.hyg.begin(m, TRANSP_SEMI, &[call_ctx], call_tok, call_ctx);
         let (_, def) = self.hyg.begin(m, TRANSP_OPAQUE, &[0], call_tok, call_ctx);
-        let s = self.pm_span(call_tok as usize);
+        let mut s = self.pm_span(call_tok as usize);
+        let e = self.pm_span(end_tok as usize);
+        if e.file == s.file && e.hi > s.hi {
+            s.hi = e.hi;
+        }
         [PmSpan { ctx: def, ..s }, PmSpan { ctx: call_ctx, ..s }, PmSpan { ctx: mixed, ..s }]
     }
 
@@ -58,7 +64,8 @@ impl Expander {
         };
         let fail = |ex: &mut Expander, msg: String| {
             let token = ex.arena.tok_lo.get(node as usize).copied().unwrap_or(0);
-            ex.syntax_errors.push(SyntaxError { token, call: NO_NODE, message: msg.clone() });
+            // `error: `: the front reports it as it is, not as a parse error.
+            ex.syntax_errors.push(SyntaxError { token, call: NO_NODE, message: format!("error: {msg}") });
             msg
         };
         let out = match out {
@@ -103,7 +110,7 @@ impl Expander {
     /// buffer, its range returned.
     pub(crate) fn pm_bang(&mut self, node: u32, m: u32, call: &Call) -> Result<(usize, usize), String> {
         let d = self.pm_decl(m).ok_or("not a proc macro")?;
-        let g = self.pm_begin(m, call.path_tok);
+        let g = self.pm_begin(m, call.path_tok, call.args.1 as u32);
         if d.kind != BANG {
             return Err(format!("`{}` is not a function-like proc macro", d.name));
         }
@@ -213,7 +220,7 @@ impl Expander {
             } else {
                 vec![]
             };
-            let g = self.pm_begin(m, lo as u32);
+            let g = self.pm_begin(m, lo as u32, hi as u32);
             let attr_toks = self.pm_tokens(&args);
             let pieces = self.pm_configured(n, false, attr);
             let input = self.pm_tokens(&pieces);
@@ -288,7 +295,7 @@ impl Expander {
             let input = self.pm_derive_input(item as usize);
             for (_, m, path_tok) in self.pm_derives_of(item as usize) {
                 let Some(d) = self.pm_decl(m) else { continue };
-                let g = self.pm_begin(m, path_tok);
+                let g = self.pm_begin(m, path_tok, path_tok);
                 match self
                     .pm_run(item, &d, g, None, input.clone())
                     .and_then(|t| self.pm_append(&t, self.crate_of(item)))

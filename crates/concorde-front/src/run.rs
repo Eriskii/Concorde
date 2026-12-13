@@ -614,6 +614,8 @@ fn syntax_errors(ex: &Expander) -> Result<(), String> {
         c if c != concorde_expand::arena::NONE => {
             format!("parse error in a macro's output: {}{}", e.message, at(ex.arena.tok_lo[c as usize] as usize))
         }
+        // A proc macro's error (its panic, an error it emitted, the host's failure): not a parse error.
+        _ if e.message.starts_with("error: ") => format!("{}{}", &e.message[7..], at(e.token as usize)),
         _ => format!("parse error: {}{}", e.message, at(e.token as usize)),
     };
     Err(more(first, ex.syntax_errors.len()))

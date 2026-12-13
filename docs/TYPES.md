@@ -1488,6 +1488,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
 323. **`derive(Default)` of an enum bounds no type parameter** (`concorde-expand` `derive/impls.rs`, `header_with`):
     rustc's `skip_path_as_bound` for an enum with a `#[default]` variant: neither `T: Default` nor the field types
     that mention a parameter, so `MyOption::<NotDefault>::default()` holds. Structs keep the bounds.
+324. **A trait alias in scope brings the traits it names** (`prep/facts_build.rs`, `ScopeIndex::new`; `round.rs`,
+    `Chk::new`): the traits in scope of a module keep trait aliases (`use inner::Bar` with `trait Bar = Foo;`, a
+    `trait Two = two::A;` declared there), and each body's list adds their supertrait bounds (through aliases of
+    aliases), so `q.foo()` is `Foo::foo` and `u8::foo()` is `A::foo`.
 
 ## T5: const eval
 

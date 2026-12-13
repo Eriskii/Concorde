@@ -576,7 +576,8 @@ impl ScopeIndex {
         for (c, ns, _name, rs, _vis) in r.entries() {
             if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
                 let dd = res::payload(rs);
-                if d.defs.get(dd as usize).is_some_and(|x| x.kind == dk::TRAIT) {
+                // A trait alias brings the traits it names (`Chk::new` puts them in scope).
+                if d.defs.get(dd as usize).is_some_and(|x| matches!(x.kind, dk::TRAIT | dk::TRAIT_ALIAS)) {
                     explicit.entry(c).or_default().push(dd);
                 }
             }

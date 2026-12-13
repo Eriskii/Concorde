@@ -79,6 +79,20 @@ impl<'w> Chk<'w> {
                 }
                 o = w.parent(o);
             }
+            // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes `q.foo()`
+            // `Foo::foo`), through aliases of aliases.
+            let mut i = 0;
+            while i < scope_traits.len() && scope_traits.len() < 4096 {
+                let t = scope_traits[i];
+                if w.kind(t) == dk::TRAIT_ALIAS {
+                    for pr in w.preds_of(t) {
+                        if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !scope_traits.contains(&pr.b) {
+                            scope_traits.push(pr.b);
+                        }
+                    }
+                }
+                i += 1;
+            }
             // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
             // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
             let imp = w.generics_parent(def);

@@ -242,6 +242,14 @@ impl Pool {
         });
     }
 
+    /// Like `set_qos`, but the calling thread keeps its class.
+    pub fn set_qos_others(&self, qos: Qos) {
+        let _ = self.broadcast(&|id| {
+            if id != 0 {
+                qos.set_current();
+            }
+        });
+    }
 }
 
 impl Shared {

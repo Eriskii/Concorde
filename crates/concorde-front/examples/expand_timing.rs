@@ -42,6 +42,11 @@ fn once(lib: std::path::PathBuf) {
     let adapt = ms(t);
     drop(sp);
     let mut syn = syn_thread.join().unwrap().expect("parser");
+    // As `run` does once the device is up (`CONCORDE_POOL_QOS=utility` leaves them).
+    if std::env::var_os("CONCORDE_POOL_QOS").is_none_or(|v| v != "utility") {
+        concorde_cpu::shared_pool().set_qos_others(concorde_cpu::Qos::UserInitiated);
+        syn.set_qos(concorde_cpu::Qos::UserInitiated);
+    }
     // As `run` does (`CONCORDE_FRONT_ROOM=0` leaves it out).
     let room = std::env::var_os("CONCORDE_FRONT_ROOM")
         .is_none_or(|v| v != "0")

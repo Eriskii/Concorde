@@ -257,6 +257,16 @@ pub fn run_with<R: Send>(
     let w = Instant::now();
     let span = trace::span("front: wait for the parser grammar");
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
+    // The Metal device is up: the expander's pool (the shared one, also codegen's) and the item parser's go from the
+    // utility class, which kept them from delaying the device's creation, to the driver's level. At utility they lose
+    // the cores to other processes' threads and run on the slower ones: item expansion 32.9 -> 29.3 ms, the bodies
+    // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18).
+    // `CONCORDE_POOL_QOS=utility` leaves them.
+    if std::env::var_os("CONCORDE_POOL_QOS").is_none_or(|v| v != "utility") {
+        let q = concorde_cpu::Qos::UserInitiated;
+        concorde_cpu::shared_pool().set_qos_others(q);
+        syn.set_qos(q);
+    }
     drop(span);
     let span = trace::span("front: expander start, early body batch");
     tm.wait_helpers += ms(w);

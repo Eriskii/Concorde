@@ -64,6 +64,11 @@ impl Syn {
         }
     }
 
+    /// Puts the workers of this parser's pool in `qos` (the calling thread keeps its class).
+    pub fn set_qos(&self, qos: concorde_cpu::Qos) {
+        self.pool.get().set_qos_others(qos);
+    }
+
     fn iota(&mut self, n: usize) {
         if self.iota.len() < n + 1 {
             let from = self.iota.len() as u32;

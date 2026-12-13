@@ -389,13 +389,7 @@ fn tables<
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");
             let methods = methods.join().unwrap();
-            if std::env::var_os("CONCORDE_METHODS_CHECK").is_some() {
-                let mut f2 = Facts { has_self: facts.has_self.clone(), ..Default::default() };
-                facts_build::facts_world(&mut f2, &sworld, None);
-                assert!(f2.methods_by_name == methods.0 && f2.inherent_methods == methods.1, "method indices differ");
-                eprintln!("method indices: same ({} names, {} inherent keys)", methods.0.len(), methods.1.len());
-            }
-            facts_build::facts_world(&mut facts, &sworld, Some(methods));
+            facts_build::facts_world(&mut facts, &sworld, methods);
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();

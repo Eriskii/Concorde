@@ -284,8 +284,6 @@ pub struct Chk<'w> {
     /// (`tuple_expected`, rule 781). Their tail or arms wait in phase 0 for that type when they could unsize
     /// (`fire_coerce`), and the site gives it to them first.
     pub ref_expect: FxMap<u32, ()>,
-    /// Rule 782 on (`CONCORDE_EXPECT_CALLS=0` turns it off, to compare).
-    pub ref_expect_calls: bool,
     /// Per node: pattern adjustments (references peeled by default binding modes).
     pub padj: FxMap<u32, u32>,
     /// Pattern nodes with deref-pattern derefs (`deref_patterns`): bit `i` set when peel step `i` is a smart pointer's

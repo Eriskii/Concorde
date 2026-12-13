@@ -32,7 +32,6 @@ use crate::cx::{Chk, Lang};
 use crate::exec::{ChunkOut, TypedRun, check_chunk_cpu, chunks, finish_typed, part_of};
 use crate::facts::Facts;
 use crate::merge::Base;
-use concorde_gpu::MAX_IN_FLIGHT;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,8 +46,6 @@ pub struct Opts {
     pub window: usize,
     /// Every record is also computed by the twin and compared (`Record::verify`).
     pub verify: bool,
-    /// Command buffers in flight at most, 1 or 2 (`CONCORDE_CHECK_GPU_DEPTH`, default 2).
-    pub depth: usize,
     /// A finished chunk's node types are resolved on the GPU (`gpu::resolve`) in its group's next command buffer
     /// before it retires (`CONCORDE_CHECK_GPU_RESOLVE`): 0 never, 1 while chunks keep coming (at the end of the work
     /// the round trip would only add latency), 2 always.
@@ -60,9 +57,8 @@ impl Opts {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
         let window = num("CONCORDE_CHECK_GPU_WINDOW").unwrap_or(WINDOW);
         let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_some_and(|v| v == "1");
-        let depth = num("CONCORDE_CHECK_GPU_DEPTH").unwrap_or(MAX_IN_FLIGHT);
         let resolve = num("CONCORDE_CHECK_GPU_RESOLVE").unwrap_or(0).min(2) as u8;
-        Opts { window: window.max(1), verify, depth: depth.clamp(1, MAX_IN_FLIGHT), resolve }
+        Opts { window: window.max(1), verify, resolve }
     }
 }
 
@@ -230,9 +226,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         let mut redo: Vec<usize> =
             self.runs.iter_mut().chain(self.parked.iter_mut()).flat_map(|v| v.drain(..)).map(|r| r.c).collect();
         redo.extend(extra);
-        super::t3probe::collect(&mut self.solver);
         self.solver = Solver::new(sh.w, sh.base_tcx.clone());
-        super::t3probe::attach(&mut self.solver);
         let mut s = None;
         for c in redo {
             let o = check_chunk_cpu(sh.f, sh.w, sh.base_tcx, None, sh.lang, sh.bodies, &mut s, &sh.cs[c], sh.panics);
@@ -555,20 +549,18 @@ pub fn run_typed_gpu(
                             cpu_chunks: 0,
                             dry: false,
                         };
-                        super::t3probe::attach(&mut wk.solver);
                         let t = Instant::now();
                         {
                             let _p = prof::span(sp::WORKER);
                             wk.run();
                         }
                         let busy = t.elapsed().as_secs_f64() * 1e3 - wk.wait_ms;
-                        super::t3probe::collect(&mut wk.solver);
                         prof::flush();
                         recs.lock().unwrap().push((std::mem::take(&mut wk.rec), wk.wait_ms, busy, wk.cpu_chunks));
                     })
                     .expect("checker thread");
             }
-            slots::serve(&mut gpu, &req_rx, &req_tx, &rep_tx, threads, opts.depth, &mut gs, &mut err);
+            slots::serve(&mut gpu, &req_rx, &req_tx, &rep_tx, threads, &mut gs, &mut err);
         });
     }
     gs.error = err;
@@ -588,9 +580,6 @@ pub fn run_typed_gpu(
     }
     let all: Vec<ChunkOut> = out.into_inner().unwrap().into_iter().map(|s| s.expect("chunk not checked")).collect();
     let tr = finish_typed(w, tcx, bodies, all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
-    if super::t3probe::enabled() {
-        eprint!("{}", super::t3probe::report(&super::t3probe::take(), lang.deref_target));
-    }
     if prof::enabled() {
         eprint!("[check] lockstep {}", prof::take().report());
     }

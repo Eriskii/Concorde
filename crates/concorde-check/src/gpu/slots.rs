@@ -1,12 +1,12 @@
 //! The GPU side of `gpu::lockstep`: the buffers workers fill (node tables, one slot per worker and group), the
 //! requests workers send, and the GPU thread that turns ready submissions into command buffers, up to
-//! `Opts::depth` of them in flight.
+//! `concorde_gpu::MAX_IN_FLIGHT` of them in flight.
 
 use super::flat::Statics;
 use super::metal::{ChunkD, FIRE_KERNELS, Glob};
 use super::out::OUT_WORDS;
 use super::resolve;
-use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, PendingBatch};
+use concorde_gpu::{CommandBatch, GpuBuffer, MAX_IN_FLIGHT, MetalContext, PendingBatch};
 use concorde_ty::solve_cpu::Tcx;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
@@ -339,25 +339,23 @@ impl Gpu {
 
 /// The GPU thread: serves the workers' requests until every worker said `Bye` and no buffer is in flight. A GPU error
 /// is kept in `err` (the first one) and every later submission is answered `Failed`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
     gpu: &mut Gpu,
     req_rx: &Receiver<Req>,
     req_tx: &Sender<Req>,
     rep_tx: &[Sender<Rep>],
     threads: usize,
-    depth: usize,
     gs: &mut GpuStats,
     err: &mut Option<String>,
 ) {
     // The GPU thread: every submission that is ready goes into the next command buffer (several if they
-    // hold more than `MAX_CMD_ITEMS` items) as soon as fewer than `depth` buffers are in flight; buffers retire
+    // hold more than `MAX_CMD_ITEMS` items) as soon as fewer than `MAX_IN_FLIGHT` buffers are in flight; buffers retire
     // in commit order. After a GPU error nothing more is committed and the workers decide on the CPU.
     let mut queued: Vec<Sub> = vec![];
     let mut flights: VecDeque<Flight> = VecDeque::new();
     let mut byes = 0;
     while byes < threads || !flights.is_empty() || !queued.is_empty() {
-        let room = !queued.is_empty() && flights.len() < depth;
+        let room = !queued.is_empty() && flights.len() < MAX_IN_FLIGHT;
         let first = if room { req_rx.try_recv().ok() } else { req_rx.recv().ok() };
         for r in first.into_iter().chain(std::iter::from_fn(|| req_rx.try_recv().ok())) {
             match r {
@@ -393,7 +391,7 @@ pub(super) fn serve(
                 let _ = rep_tx[slot].send(if ok { Rep::Done } else { Rep::Failed(String::new()) });
             }
         }
-        while !queued.is_empty() && (err.is_some() || flights.len() < depth) {
+        while !queued.is_empty() && (err.is_some() || flights.len() < MAX_IN_FLIGHT) {
             let (mut j, mut items) = (0, 0usize);
             while j < queued.len() && (j == 0 || items + queued[j].1 <= MAX_CMD_ITEMS) {
                 items += queued[j].1;

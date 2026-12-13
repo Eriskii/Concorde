@@ -41,7 +41,7 @@ impl Chk<'_> {
         // rustc coerces the argument to the input its expected output gives (`gid(Some(gbox(d)))` against
         // `Option<Box<dyn Tr>>`: `Some`'s argument to `Box<dyn Tr>`). Where the expected type is known already, rule
         // 720 gives the targets; rule 782 makes the arguments wait for an expected type that comes later.
-        let expected = self.ref_expect_calls && self.tuple_expected(bi, g - base);
+        let expected = self.tuple_expected(bi, g - base);
         // Each argument coerces to its expected input where the call has an expectation (rule 720).
         let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
         let ins = &targets[..];

@@ -476,7 +476,6 @@ impl Infer {
             let mut seq = Infer::new(0);
             seq.ivar = snap;
             seq.eqs = self.eqs.clone();
-            let seq_pairs = self.eqs.clone();
             seq.drain_seq(tcx);
             let mut bad = 0;
             for v in 0..self.ivar.len() as u32 {
@@ -487,32 +486,6 @@ impl Infer {
                     if bad <= 3 {
                         let pr = |x: u32| format!("{x} {:?}", tcx.ent(x));
                         eprintln!("par drain differs at variable {v}: parallel {} sequential {}", pr(a), pr(b));
-                        if bad == 1 && std::env::var_os("ECHK_PAR_TRACE").is_some() {
-                            let desc = |tcx: &Tcx, x: u32| -> String {
-                                let e = tcx.ent(x);
-                                let mut s = format!("{x}{e:?}");
-                                if matches!(e[0], tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF) && e[2] != 0 {
-                                    let l = tcx.list(e[2]).to_vec();
-                                    s += &format!(" args {:?}", l.iter().map(|&k| (k, tcx.ent(k))).collect::<Vec<_>>());
-                                }
-                                if e[0] == tk::TUPLE {
-                                    s += &format!(" elems {:?}", tcx.list(e[1]).to_vec());
-                                }
-                                s
-                            };
-                            for (i, &(p, t)) in seq_pairs.iter().enumerate() {
-                                eprintln!("  pair {i}: {} = {}", desc(tcx, p), desc(tcx, t));
-                            }
-                            for w in 0..self.ivar.len() {
-                                if self.ivar[w] != seq.ivar[w] {
-                                    eprintln!(
-                                        "  var {w}: par {} seq {}",
-                                        desc(tcx, self.ivar[w]),
-                                        desc(tcx, seq.ivar[w])
-                                    );
-                                }
-                            }
-                        }
                     }
                 }
             }

@@ -417,31 +417,24 @@ pub struct Stability {
 }
 
 /// The tables that need the solver world: generics counts and inherent impls; and the method indices, made from the
-/// dump beside the solver world (`method_indices`), or here when `methods` is `None`.
-pub fn facts_world(f: &mut Facts, w: &SWorld, methods: Option<MethodIndices>) {
+/// dump beside the solver world (`method_indices`).
+pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
     f.gen_total = w.gen_total.clone();
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
         }
     }
-    (f.methods_by_name, f.inherent_methods) = match methods {
-        Some(m) => m,
-        None => {
-            let impls = w.impls.iter().map(|im| (im.def, im.trait_def, im.simp));
-            let kind = |x: u32| w.kind(x);
-            method_indices_of(impls, w.assoc.iter().map(|(&k, &v)| (k, v)), kind, |x| f.has_self[x as usize])
-        }
-    };
+    (f.methods_by_name, f.inherent_methods) = methods;
 }
 
 /// `Facts::methods_by_name` and `Facts::inherent_methods`.
 pub type MethodIndices = (FxMap<u32, Vec<(u32, u32)>>, FxMap<(u32, u32), Vec<(u32, u32)>>);
 
-/// The method indices from the dump alone, as `facts_world` makes them from the solver world, whose impl records and
-/// associated items (`World::build`) come from the same rows: the index's impl records, and the associated items of
-/// traits and impls by (parent, namespace and name), the last def of a key winning. So they are made on a thread of
-/// their own beside the solver world (1 ms of the tables' serial tail before).
+/// The method indices from the dump alone: the rows the solver world's impl records and associated items
+/// (`World::build`) come from, the index's impl records and the associated items of traits and impls by (parent,
+/// namespace and name), the last def of a key winning. So they are made on a thread of their own beside the solver
+/// world.
 pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     use concorde_ty::solve_cpu::world::{NS_TYPE as W_NS_TYPE, NS_VALUE};
     let ix = &d.l.index;

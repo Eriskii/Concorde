@@ -11,7 +11,6 @@
 //! | `unify` | `Infer::drain` in kernel shape (mirrored in `shaders/check_unify.metal`) |
 //! | `driver`, `run` | the hybrid round loop (`Stepper`) and `exec::run` over it, generic in the backend (twin or Metal) |
 //! | `census` | what a GPU-resident round must reproduce, measured on the CPU path (`ECHK_CENSUS=1`) |
-//! | `t3probe` | the CPU solver's per-root work log, summarized for T3 on the GPU (`CONCORDE_T3_PROBE=1`) |
 //! | `lockstep` | `exec::run_typed` with the item rules on the GPU for the whole build (the driver's default) |
 //! | `slots` | lockstep's GPU side: node tables, per-worker slots, requests, the GPU thread (up to 2 buffers in flight) |
 //! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
@@ -39,6 +38,5 @@ pub mod rules;
 pub mod rules_pat;
 pub mod run;
 mod slots;
-pub mod t3probe;
 pub mod tys;
 pub mod unify;

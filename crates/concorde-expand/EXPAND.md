@@ -254,9 +254,9 @@ calls `Expander::expand_test_harness` (`driver/harness.rs`) after the item round
 
 `tests/m11` (`run_m1.py --set m11`, in `gates.sh`) builds test programs with both compilers and runs them with
 `--test-threads=1` and their `//@ run-flags`, comparing stdout (the `finished in` time and the thread ids of captured
-panics masked) and the exit status; the tests/ui sweep runs its 36 `--test` cases the same way. Not done: a crate whose
-root file has no tokens (the loader makes no `FILE` node, so there is no crate to hang the harness on:
-`issue-16597-empty.rs`); a `should_panic` test that does not panic crashes the program (libtest's
+panics masked) and the exit status; the tests/ui sweep runs its 36 `--test` cases the same way. A user crate whose root
+file has no tokens gets a `FILE` node over none from the front (`concorde-front` `adapt::empty_user_root`; the loader
+makes none), so its harness runs zero tests (`issue-16597-empty.rs`). Not done: a `should_panic` test that does not panic crashes the program (libtest's
 `if .. { &format!(..) } else { "" }` is mistyped by the checker: the first arm's call is typed `str` when the second
 arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> String` shows it); libtest prints the
 `TypeId` of a non-string panic payload, which is the compiler's own value.

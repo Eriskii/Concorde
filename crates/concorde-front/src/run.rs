@@ -253,6 +253,7 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    adapt::link_empty_roots(&mut ld, &map, &ex);
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
     // A library's `env!` reads the environment of its own build (its manifest), not this process's.
@@ -379,10 +380,10 @@ pub fn run_with<R: Send>(
     if let Some(abort) = opts.harness {
         let _span = trace::span("front: test harness");
         // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
-        // an empty root file has no nodes, so no crate: rustc's harness would still run its zero tests).
+        // an empty root file has a `FILE` node of its own, `adapt::empty_user_root`).
         let user =
             ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
-        let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
+        let krate = user.ok_or("--test: no crate under test")? as u16;
         ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
         harness_crate = Some(krate);
     }

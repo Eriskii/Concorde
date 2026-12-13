@@ -52,6 +52,27 @@ enum Mode {
     Tgt,
 }
 
+/// The pair stack and kid buffers of `run`, kept per thread: a unification is a few steps, and allocating them for
+/// each one (every candidate's header match, every where-clause tried) was most of the solver's allocations.
+#[derive(Default)]
+struct Scratch {
+    stack: Vec<(u32, u32, Mode)>,
+    kp: Vec<u32>,
+    kt: Vec<u32>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+}
+
+/// Runs `f` on this thread's scratch (a fresh one if it is in use: a unification inside another's).
+fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    SCRATCH.with(|c| match c.try_borrow_mut() {
+        Ok(mut s) => f(&mut s),
+        Err(_) => f(&mut Scratch::default()),
+    })
+}
+
 /// Follows variable bindings at the head of `t`.
 fn shallow(tcx: &Tcx, st: &UState, mut t: u32) -> u32 {
     for _ in 0..64 {
@@ -108,11 +129,12 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
     if pat.len() != tgt.len() {
         return false;
     }
-    let mut stack: Vec<(u32, u32, Mode)> = Vec::with_capacity(16);
-    for i in (0..pat.len()).rev() {
-        stack.push((pat[i], tgt[i], if rigid { Mode::Tgt } else { Mode::Pat }));
-    }
-    run(tcx, &mut stack, st)
+    let mode = if rigid { Mode::Tgt } else { Mode::Pat };
+    with_scratch(|sc| {
+        sc.stack.clear();
+        sc.stack.extend(pat.iter().zip(tgt).rev().map(|(&p, &t)| (p, t, mode)));
+        run(tcx, sc, st)
+    })
 }
 
 /// Whether the bindings a header match made (`unify_args` in `Pat` mode) are cyclic through the impl's parameters:
@@ -251,18 +273,28 @@ fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, d
 
 /// Unifies two goal types (inference variables bind, parameters are rigid).
 pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
-    let mut stack = vec![(a, b, Mode::Tgt)];
-    run(tcx, &mut stack, st)
+    with_scratch(|sc| {
+        sc.stack.clear();
+        sc.stack.push((a, b, Mode::Tgt));
+        run(tcx, sc, st)
+    })
 }
 
-fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
+/// Unifies the pairs on `sc.stack` (it is left empty unless a pair fails).
+fn run(tcx: &Tcx, sc: &mut Scratch, st: &mut UState) -> bool {
     let mut fuel = 200_000u32;
-    run_fuel(tcx, stack, st, &mut fuel)
+    let Scratch { stack, kp, kt } = sc;
+    run_fuel(tcx, stack, kp, kt, st, &mut fuel)
 }
 
-fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel: &mut u32) -> bool {
-    let mut kp = Vec::new();
-    let mut kt = Vec::new();
+fn run_fuel(
+    tcx: &Tcx,
+    stack: &mut Vec<(u32, u32, Mode)>,
+    kp: &mut Vec<u32>,
+    kt: &mut Vec<u32>,
+    st: &mut UState,
+    fuel: &mut u32,
+) -> bool {
     while let Some((p, t, mode)) = stack.pop() {
         *fuel -= 1;
         if *fuel == 0 {
@@ -407,8 +439,8 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
         }
         kp.clear();
         kt.clear();
-        tcx.kids(p, &mut kp);
-        tcx.kids(t, &mut kt);
+        tcx.kids(p, kp);
+        tcx.kids(t, kt);
         if kp.len() != kt.len() {
             return false;
         }

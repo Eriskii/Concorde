@@ -495,9 +495,34 @@ impl Tcx {
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).
     pub fn any_node(&self, t: u32, mask: u32, pred: &dyn Fn(&Tcx, u32) -> bool) -> bool {
-        let mut stack = vec![t];
-        let mut kids = Vec::new();
-        let mut seen: FxMap<u32, ()> = FxMap::default();
+        thread_local! {
+            /// The walk's stack and visited set (reused: the checker asks this for most obligations it fires).
+            static WALK: std::cell::RefCell<(Vec<u32>, FxMap<u32, ()>)> = std::cell::RefCell::default();
+        }
+        WALK.with(|w| match w.try_borrow_mut() {
+            Ok(mut w) => {
+                let (stack, seen) = &mut *w;
+                stack.clear();
+                // A large set is not kept (clearing costs its capacity).
+                if seen.capacity() > 4096 {
+                    *seen = FxMap::default();
+                }
+                seen.clear();
+                self.any_node_with(t, mask, pred, stack, seen)
+            }
+            Err(_) => self.any_node_with(t, mask, pred, &mut Vec::new(), &mut FxMap::default()),
+        })
+    }
+
+    fn any_node_with(
+        &self,
+        t: u32,
+        mask: u32,
+        pred: &dyn Fn(&Tcx, u32) -> bool,
+        stack: &mut Vec<u32>,
+        seen: &mut FxMap<u32, ()>,
+    ) -> bool {
+        stack.push(t);
         while let Some(x) = stack.pop() {
             if x == UNSET
                 || x == 0
@@ -510,9 +535,7 @@ impl Tcx {
             if pred(self, x) {
                 return true;
             }
-            kids.clear();
-            self.kids(x, &mut kids);
-            stack.extend_from_slice(&kids);
+            self.kids(x, stack);
         }
         false
     }

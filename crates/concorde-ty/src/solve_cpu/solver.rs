@@ -133,6 +133,10 @@ pub struct Solver<'w> {
     /// (`child_env`).
     pub(crate) open_envs: FxMap<u32, u32>,
     cur_root: u32,
+    /// `drive`'s stack of goals, kept between roots.
+    dstack: Vec<u32>,
+    /// `header_covers(general, specific)` by the pair (a function of the two impl headers).
+    pub(crate) covers: FxMap<(u32, u32), bool>,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
 }
@@ -165,6 +169,8 @@ impl<'w> Solver<'w> {
             opaque_envs: FxMap::default(),
             open_envs: FxMap::default(),
             cur_root: 0,
+            dstack: Vec::new(),
+            covers: FxMap::default(),
             last_taint: crate::consts::NONE,
         }
     }
@@ -296,7 +302,9 @@ impl<'w> Solver<'w> {
         }
         let _s = span::span(span::k::DRIVE);
         let (mut steps, mut qmax) = (0u32, 1usize);
-        let mut stack = vec![root];
+        let mut stack = std::mem::take(&mut self.dstack);
+        stack.clear();
+        stack.push(root);
         while let Some(&g) = stack.last() {
             if self.nodes[g as usize].st == St::Done {
                 stack.pop();
@@ -339,6 +347,7 @@ impl<'w> Solver<'w> {
             }
             qmax = qmax.max(stack.len());
         }
+        self.dstack = stack;
         // Results that rest on a provisional cycle are valid for this root only.
         for i in before..self.nodes.len() {
             if self.nodes[i].cyc && i as u32 != root {

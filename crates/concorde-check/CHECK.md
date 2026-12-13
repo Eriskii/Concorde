@@ -138,7 +138,8 @@ CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=7,1,16 target/release/concorde bu
 ```
 `ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
-`ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category).
+`ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category). Driver: `CONCORDE_TYPE_ERRORS=<file>` lists every type
+error of every crate; `CONCORDE_STRICT_ALL=1` reports the groups that are off by default (`docs/TYPES.md`, rules 253-254).
 
 ## Batch API for the driver (`prep::prepare_batch`, `exec::run_typed`, `merge`, `session`)
 

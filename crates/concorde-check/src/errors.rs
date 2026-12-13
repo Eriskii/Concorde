@@ -129,9 +129,9 @@ impl Chk<'_> {
     }
 
     /// Whether the errors at global node `g` of body `bi` belong to a group whose strict check is off by default
-    /// (`CONCORDE_STRICT_ALL=1` turns it on): a destructuring assignment with a rest (`(a, .., b) = t`, `[c, ..] = a`),
-    /// whose left side the checker types as an expression (the `..` a `RangeFull`), so its mismatches are its own; the
-    /// lowering destructures by the right side's type (docs/TYPES.md, rule 247).
+    /// (`CONCORDE_STRICT_ALL=1` turns it on): a destructuring assignment (`(a, .., b) = t`, `[c, ..] = a`, `(..) = t`),
+    /// whose left side the checker types as an expression (a `..` is a `RangeFull`, `_` has no type), so its mismatches
+    /// are its own; the lowering destructures by the right side's type (docs/TYPES.md, rule 253).
     fn lenient(&self, bi: usize, g: u32) -> bool {
         if g == UNSET || strict_all() {
             return false;
@@ -144,14 +144,11 @@ impl Chk<'_> {
                 return false;
             }
             if b.kind[p as usize] == k::E_ASSIGN {
-                let lhs = p + 1;
-                let end = lhs + b.size[lhs as usize];
-                return (lhs..end).any(|x| {
-                    let par = b.parent[x as usize];
-                    b.kind[x as usize] == k::E_RANGE
-                        && b.size[x as usize] == 1
-                        && matches!(b.kind[par as usize], k::E_TUPLE | k::E_ARRAY | k::E_CALL)
-                });
+                // Any destructuring left side (`(a, b)`, `[c, ..]`, `S { x, .. }`, `(..)`, `(a, _)`), not a place.
+                return matches!(
+                    b.kind[(p + 1) as usize],
+                    k::E_TUPLE | k::E_ARRAY | k::E_CALL | k::E_STRUCT | k::E_PAREN
+                );
             }
             n = p;
         }

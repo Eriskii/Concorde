@@ -336,8 +336,6 @@ pub const POOL_MAX: u64 = (1 << 30) - 1;
 /// =1`, 2026-12-12): with chunks of 16 the preparation buffer took 33.6M of its pool, almost all of it prepaid and not
 /// taken (millions of threads take a step or two); with 4, 12.1M; with runs doubling up to 4, 9.6M.
 pub const CHUNK: u32 = 4;
-/// The looping kernels of one lowering round (`rounds.rs`).
-pub const ROUND: &[&str] = &["ty_step_a", "ls_insert", "ls_assign", "ty_insert"];
 
 /// The index of looping kernel `name` in `KERNELS` (panics if it is not one).
 pub fn kernel(name: &str) -> usize {

@@ -67,26 +67,11 @@ pub fn expand_rules_caps(
     scr: &mut MatchScratch,
     caps: ExpandCaps,
 ) -> Result<Expansion, ExpandError> {
-    expand_rules_host(prog, mac, t, src, args, ctx_base, scr, caps, None)
+    expand_rules_full(prog, mac, t, src, args, ctx_base, scr, caps, None, false)
 }
 
-/// With `host`, `${concat(..)}` is evaluated (the GPU interpreters defer such invocations to this).
-#[allow(clippy::too_many_arguments)]
-pub fn expand_rules_host(
-    prog: &Program,
-    mac: u32,
-    t: &mut Toks,
-    src: &Source,
-    args: (usize, usize),
-    ctx_base: u32,
-    scr: &mut MatchScratch,
-    caps: ExpandCaps,
-    host: Option<crate::plan::Intern>,
-) -> Result<Expansion, ExpandError> {
-    expand_rules_full(prog, mac, t, src, args, ctx_base, scr, caps, host, false)
-}
-
-/// The general form. With `defer`, function bodies of item-position templates (`T_BODY`) are left out of the output.
+/// The general form. With `host`, `${concat(..)}` is evaluated (the GPU interpreters defer such invocations to the
+/// CPU); with `defer`, function bodies of item-position templates (`T_BODY`) are left out of the output.
 #[allow(clippy::too_many_arguments)]
 pub fn expand_rules_full(
     prog: &Program,

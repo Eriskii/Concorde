@@ -2,7 +2,8 @@
 
 `crates/concorde-driver/tools/cargo_corpus.py --runs 3` on 2026-12-13 (agent "corpus"): passed 30 / 44 (16 / 32 before;
 12 programs added: log, itertools, bytes, rand, serde_json, num-bigint/num-integer, chrono, clap's builder, uuid + sha2
-+ md5, slab + lru, thiserror, serde with `derive`).
++ md5, slab + lru, thiserror, serde with `derive`). Later the same day, on work/corpus ec5bd83 (`--runs 1`): passed
+31 / 45 (c36_syn added: syn 3 parsing and printing as a library, which passes; the table below is the earlier run).
 
 Wall ms of `cargo build` (a clean build; a no-op rebuild), medians, measured while other agents shared the machine
 (several Concorde builds waited for the GPU lock: c12's 8.2 s). Concorde compiles the whole std graph in every program
@@ -56,21 +57,22 @@ the GPU was held by other agents and passed when run again; their rows are from 
 | p01_thiserror | BUILD failed:    Compiling thiserror v2.0.21 | | | | |
 | p02_serde_derive | BUILD failed: error: unexpected token, expected `}` (and 7 more) | | | | |
 
-## What the failures are (2026-12-13)
+## What the failures are (2026-12-13, ec5bd83)
 
 Each is a compiler bug the crate exposes (the Cargo side works for all of them):
 
-- b06_libc, c29_rand, c34_uuid_sha2: libc's build script panics in `values.join(..)`: a promoted `&[..]` of tuples
-  holding a slice reference gets the inner slices wrong (`static E: &[(u64, &[u8])] = &[(1, &[7, 8, 9]), (2, &[5])]`
-  gives inner lengths `[1, 1]`; libc's `CHECK_CFG_EXTRA: &[(&str, &[&str])]`). Handed to agent lower5 (promoted
-  constants).
-- p01_thiserror, p02_serde_derive: the proc-macro crates build under Cargo now (the macro host compiles syn after the
-  doc-comment fix); the program's build stops at a parse error in an expansion ("unexpected token, expected `}`").
-- b05_anyhow: "unexpanded macro" in the program's `parse` (`ensure!`, a `#[macro_export]` macro that anyhow defines
-  through another macro, `__ensure![..]`, and its `__parse_ensure!` tt-muncher).
+- b06_libc: libc's build script runs now (lower5's promoted-array fix); the crate stops at
+  `libc::new::apple::xnu::sys::ttycom::TIOCDSIMICROCODE` ("unresolved path", a macro-made constant).
+- c29_rand: a parse error "in `ty`: expected one of gt" in rand 0.8's `distributions/float.rs`.
+- c34_uuid_sha2: "array lengths of field sha2::core_api::Sha512VarCore::state do not match its type".
+- p01_thiserror, p02_serde_derive: syn now parses and prints right (c36_syn), and the macro host builds; it stops at
+  run time (SIGTRAP) in functions it could not compile: `<[T]>::last_chunk::<N>()` whose `N` only a slice pattern
+  `[a, b]` decides, and `quote!`'s repetition probe (`RepToTokensExt` vs `RepAsIteratorExt`, `InferLeft` in
+  thiserror-impl's `to_tokens`, `impl_enum`, `fields_pat`).
+- b05_anyhow: "unexpanded macro" in the program's `parse` (`ensure!`'s `__parse_ensure!` tt-muncher).
 - c30_serde_json: `value.serialize(&mut ser)` on `value: &T` with `T: ?Sized + Serialize` ("method not found";
   serde's root items come from a `crate_root!()` macro that re-exports `serde_core`).
-- c31_num_bigint: "associated item not found" in the program's `main`.
+- c31_num_bigint: `.unwrap()` on a generic `T` in `biguint_shl` ("method not found: .unwrap on T").
 - c33_clap: nested argument-position `impl Trait` (clap_lex's `insert(.., items: impl IntoIterator<Item = impl
   Into<OsString>>)`): the inner one stays an error type (`CHECK.md`, "Not done").
 - c25_nom: "lowering tables still overflow after 4 retries" (the header type lowering's tables).
@@ -83,5 +85,7 @@ naming a const of its fn (crossbeam-utils), undecided projections in the solver'
 build), path compression of inference variables (unicode-ident's 8064-element `LEAF`), doc comments as `#[doc]`
 attributes to `macro_rules!` (syn's `define_delimiters!`), the method probe that made every `BTreeMap` with an
 internal split crash (`Command`'s environment under Cargo: the build scripts of anyhow, thiserror, proc-macro2), a
-`let` without an initializer binding a struct pattern (memoffset), and the `.dylib` name of a proc-macro crate's
-output under Cargo. b02_crc32fast passes since main's promoted-array fixes; b03/b04 since hrfn's bare trait objects.
+`let` without an initializer binding a struct pattern (memoffset), the `.dylib` name of a proc-macro crate's
+output under Cargo; and for syn: `_ = place` moving nothing, one crate for a dependency's `.rlib` and `.rmeta`, an
+object's supertrait bindings (rule 466), builtin paths among `concat!`'s arguments, proc_macro's `quote` no longer
+hiding `quote::quote!`. b02_crc32fast passes since main's promoted-array fixes; b03/b04 since hrfn's bare trait objects.

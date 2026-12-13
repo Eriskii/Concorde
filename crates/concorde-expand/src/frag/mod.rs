@@ -78,8 +78,11 @@ pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
         FK_TT => i < r.end && !kind::is_close(k),
         FK_BLOCK => k == kind::OPEN_BRACE,
         FK_LITERAL => {
+            let boolean =
+                |j: usize| j < r.end && r.k(j) == kind::IDENT && (r.v.aux[j] == KW_TRUE || r.v.aux[j] == KW_FALSE);
+            // rustc's literal fragment: a literal or `true`/`false`, with an optional `-` (`-true` included).
             r.lit(i)
-                || r.p(i, b'-') && r.lit(i + 1)
+                || r.p(i, b'-') && (r.lit(i + 1) || boolean(i + 1))
                 || k == kind::IDENT && (a == KW_TRUE || a == KW_FALSE)
                 || k == kind::OPEN_PAREN && r.v.flags[i] & F_INVIS != 0
         }

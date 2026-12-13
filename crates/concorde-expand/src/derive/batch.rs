@@ -28,7 +28,12 @@ pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Optio
     let has_copy = list.iter().any(|(n, _)| n == "Copy");
     let mut text = String::new();
     let mut bodies = vec![];
+    // Proc-macro derives are not builtins: their outputs follow (`crate::procmacro`).
+    let pm: Vec<u32> = ex.pm_derives_of(item as usize).iter().map(|x| x.0).collect();
     for (k, (name, is_const)) in list.iter().enumerate() {
+        if pm.contains(&(k as u32)) {
+            continue;
+        }
         let mut bd = Bd::new(mode);
         match impls::derive(&info, name, *is_const, has_copy, &mut bd) {
             Some(s) => text.push_str(&s),

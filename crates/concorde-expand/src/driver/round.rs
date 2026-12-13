@@ -274,6 +274,11 @@ impl Expander {
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
+        // Proc macros (`crate::procmacro`): attribute macros first (the items they consume expand nothing else).
+        let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
+        if self.pm.is_some() {
+            self.pm_attrs(&mut outs, &mut st);
+        }
         let span = trace::span("expand: resolve calls");
         for node in calls {
             if self.dead[node as usize] != 0 {
@@ -284,7 +289,9 @@ impl Expander {
                 continue;
             };
             let Some(call) = self.call_of(node) else { continue };
-            if self.macros[m as usize].builtin == 0 {
+            if self.pm_is(m) {
+                pm_jobs.push((node, m, call));
+            } else if self.macros[m as usize].builtin == 0 {
                 rules.push((node, m, call));
             } else {
                 cpu_jobs.push((node, m, call));
@@ -332,15 +339,25 @@ impl Expander {
         drop(span);
         let span = trace::span("expand: builtins");
         self.builtins_planned(&cpu_jobs, &mut outs, &mut st);
+        if !pm_jobs.is_empty() {
+            self.pm_calls(&pm_jobs, &mut outs, &mut st);
+        }
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
         drop(span);
         let span = trace::span("expand: derives");
-        let derives: Vec<u32> = derives.into_iter().filter(|&n| self.dead[n as usize] == 0).collect();
+        let derives: Vec<u32> = derives
+            .into_iter()
+            .filter(|&n| self.dead[n as usize] == 0 && (self.pm.is_none() || !self.exp_of.contains_key(&n)))
+            .collect();
+        let (pm_derives, derives) = self.pm_split_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
             st.failed += self.derives_on_cpu(&derives, &mut outs);
             st.derives += outs.len() - before;
+        }
+        if !pm_derives.is_empty() {
+            self.pm_derives(&pm_derives, &mut outs, &mut st);
         }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         drop(span);

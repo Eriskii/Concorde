@@ -160,14 +160,14 @@ impl Fx<'_, '_, '_> {
             }
             let def = self.cx.ent(t)[1];
             let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
-            let given: Vec<u32> = kids[1..]
+            let given: Vec<usize> = kids[1..]
                 .iter()
                 .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
-                .map(|&c| self.tb.body.payload[c as usize])
+                .filter_map(|&c| self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name))
                 .collect();
-            for (fi, &fd) in fields.iter().enumerate() {
+            for fi in 0..fields.len() {
                 let ft = a.variants[0].get(fi).copied().unwrap_or(0);
-                if given.contains(&self.cx.w.defs[fd as usize].name) || ft == 0 || !self.cx.needs_drop(ft) {
+                if given.contains(&fi) || ft == 0 || !self.cx.needs_drop(ft) {
                     continue;
                 }
                 let mut p = prefix.clone();

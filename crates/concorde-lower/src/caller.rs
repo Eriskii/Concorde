@@ -91,7 +91,8 @@ impl Cx<'_> {
             tok = x.call_tok;
             c = x.call_ctx;
         }
-        ex.toks.lo.get(tok as usize).copied().unwrap_or(NONE)
+        // A proc macro's output token whose text was made has its span's place (`Expander::site_of`).
+        ex.toks.lo.get(tok as usize).map_or(NONE, |&lo| ex.site_of(lo))
     }
 
     /// `(file as rustc prints it, line, column)` of a byte offset: 1-based line, column in chars plus one.

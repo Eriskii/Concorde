@@ -29,7 +29,11 @@ pub fn facts(d: &Dump<'_>) -> Facts {
     f.names = d.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
     let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
-    for x in d.defs.iter().filter(|x| x.kind == dk::FIELD && x.vis != PUBLIC) {
+    let in_impl = |x: &concorde_resolve::output::Def| {
+        matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
+            && d.defs.get(x.parent as usize).is_some_and(|p| p.kind == dk::IMPL)
+    };
+    for x in d.defs.iter().filter(|x| (x.kind == dk::FIELD || in_impl(x)) && x.vis != PUBLIC) {
         if let Some(&m) = cont_def.get(&x.vis) {
             f.field_vis.insert(x.id, m);
         }
@@ -58,6 +62,26 @@ pub fn facts(d: &Dump<'_>) -> Facts {
         }
         if def.kind == dk::VARIANT && def.parent != NONE {
             f.variants.entry(def.parent).or_default().push(id);
+        }
+        // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
+        if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE {
+            let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+            while ch < end {
+                if concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS {
+                    let (mut g, gend) = (ch + 1, ch + size[ch as usize]);
+                    let mut n = 0u8;
+                    while g < gend {
+                        n += (concorde_syntax::ast::kind_of(head[g as usize]) == concorde_syntax::ast::LIFETIME_PARAM)
+                            as u8;
+                        g += size[g as usize].max(1);
+                    }
+                    if n > 0 {
+                        f.lifetimes.insert(id, n);
+                    }
+                    break;
+                }
+                ch += size[ch as usize].max(1);
+            }
         }
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
             let p = def.parent;
@@ -261,16 +285,21 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     let n_nodes = tok_lo.len();
     let mut toks = vec![];
     for def in &d.defs {
-        if def.kind != dk::ASSOC_FN || def.node == NONE || def.parent == NONE || def.node as usize >= n_nodes {
+        if !matches!(def.kind, dk::ASSOC_FN | dk::TRAIT)
+            || def.node == NONE
+            || def.parent == NONE
+            || def.node as usize >= n_nodes
+        {
             continue;
         }
-        if d.defs[def.parent as usize].kind != dk::IMPL {
+        if def.kind == dk::ASSOC_FN && !matches!(d.defs[def.parent as usize].kind, dk::IMPL | dk::TRAIT) {
             continue;
         }
         let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
-        // Forward from the item's first token over its attribute groups and doc comments.
+        // Forward from the item's first token over its attribute groups and doc comments (a long doc comment is one
+        // token per line: `Iterator::intersperse` has 50 before its `#[unstable]`).
         let mut t = t0;
-        for _ in 0..32 {
+        for _ in 0..512 {
             if t < n_tok && is_comment(p.get(t)) {
                 t += 1;
                 continue;
@@ -283,7 +312,7 @@ pub fn stability(d: &Dump<'_>) -> Stability {
         }
         // Backward from it, in case the item starts after its attributes.
         let mut end = t0;
-        for _ in 0..32 {
+        for _ in 0..512 {
             if end == 0 {
                 break;
             }
@@ -302,6 +331,17 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                 f.unstable.insert(def.id, ft);
             }
             end = hash;
+        }
+    }
+    // The methods of an unstable trait are unstable under its feature (unless marked themselves).
+    for def in &d.defs {
+        if def.kind == dk::ASSOC_FN
+            && def.parent != NONE
+            && !f.unstable.contains_key(&def.id)
+            && let Some(ft) = f.unstable.get(&def.parent).cloned()
+            && d.defs[def.parent as usize].kind == dk::TRAIT
+        {
+            f.unstable.insert(def.id, ft);
         }
     }
     // Crate roots: the top modules (no parent); their node starts at the root file's first token.
@@ -576,7 +616,8 @@ impl ScopeIndex {
         for (c, ns, _name, rs, _vis) in r.entries() {
             if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
                 let dd = res::payload(rs);
-                if d.defs.get(dd as usize).is_some_and(|x| x.kind == dk::TRAIT) {
+                // A trait alias brings the traits it names (`Chk::new` puts them in scope).
+                if d.defs.get(dd as usize).is_some_and(|x| matches!(x.kind, dk::TRAIT | dk::TRAIT_ALIAS)) {
                     explicit.entry(c).or_default().push(dd);
                 }
             }

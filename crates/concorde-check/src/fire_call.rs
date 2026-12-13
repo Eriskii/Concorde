@@ -1,7 +1,7 @@
 //! Calls: fn items, constructors, fn pointers, closures, and overloaded calls through `Fn*` bounds.
 
 use crate::ast::{NONE, k};
-use crate::cx::{Callee, Chk, pk};
+use crate::cx::{Adj, Callee, Chk, pk};
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
@@ -247,6 +247,12 @@ impl Chk<'_> {
         }
     }
 
+    /// Whether the ADT `t` has an `Fn*` impl of its own (it is called, not dereferenced).
+    fn own_fn_impl(&mut self, bi: usize, t: u32) -> bool {
+        let v = self.fresh();
+        !matches!(self.solve_trait(bi, self.lang.fn_once, &[t, v], false), Status::No | Status::Err)
+    }
+
     fn callable_through_ref(&mut self, _t: u32) -> bool {
         false
     }
@@ -314,13 +320,23 @@ impl Chk<'_> {
         // A box is too: rustc calls `<Box<F> as Fn*>` there, which forwards to `F`, but whether the impl applies and
         // what the inputs are is decided by its nested `F: Fn*<Args>`, which a selection does not look at.
         let mut callee_ty = callee_ty;
-        loop {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let base = self.bi[bi].base;
+        // Each step: whether it went through an overloaded `Deref` (an `Arc<Box<F>>` callee is called through
+        // `Arc::deref`: rustc's callee autoderef; the lowering peels references and boxes itself, not those).
+        let mut steps: Vec<bool> = vec![];
+        for _ in 0..16 {
             let e = self.ent(callee_ty);
-            let inner = match e[0] {
-                tk::REF | tk::REF_MUT => e[1],
+            let (inner, ov) = match e[0] {
+                tk::REF | tk::REF_MUT => (e[1], false),
                 tk::ADT if e[1] == self.lang.boxed => match self.list(e[2]).first() {
-                    Some(&x) => x,
+                    Some(&x) => (x, false),
                     None => break,
+                },
+                tk::ADT if !self.own_fn_impl(bi, callee_ty) => match self.deref_step(bi, callee_ty) {
+                    Some((x, true)) => (x, true),
+                    _ => break,
                 },
                 _ => break,
             };
@@ -328,10 +344,8 @@ impl Chk<'_> {
                 Some(h) => callee_ty = h,
                 None => break,
             }
+            steps.push(ov);
         }
-        let p = self.pend[i];
-        let bi = p.body as usize;
-        let base = self.bi[bi].base;
         let ats: Vec<u32> = args.iter().map(|&a| self.ty[(base + a) as usize]).collect();
         // The formal inputs come from the bound (`F: Fn(&T, &T) -> bool`), the arguments are coercion sites to them.
         // A fn pointer, fn item or closure reached through references or boxes (`(&f)(&s)` with `f: fn(&str)`) has
@@ -401,6 +415,14 @@ impl Chk<'_> {
         let d = self.f.lookup(&tr_name);
         if d != NONE {
             self.callee.insert(p.node, Callee { def: d, args: vec![callee_ty, tup] });
+        }
+        // The callee's derefs up to its last overloaded one are its adjustments (the lowering applies them, then
+        // peels the rest).
+        if let Some(last) = steps.iter().rposition(|&ov| ov) {
+            let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+            for &ov in &steps[..=last] {
+                self.record_adj(callee, Adj::Deref { overloaded: ov });
+            }
         }
         let _ = k::E_CALL;
         Fire::Done

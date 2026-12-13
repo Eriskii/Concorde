@@ -474,6 +474,13 @@ impl Cx<'_> {
             .flatten();
         let Some((self_ty, trait_def, tref)) = imp else {
             let own = arg_names(self, args);
+            // A fn declared inside an impl's fn (a closure's owner): named through the impl (`krate::S<_>::m::f`).
+            let k = if parent == concorde_ty::consts::UNSET { u32::MAX } else { self.w.kind(parent) };
+            if !matches!(k, concorde_resolve::consts::dk::IMPL | concorde_resolve::consts::dk::TRAIT)
+                && let Some(name) = self.impl_item_name(def, args, depth)
+            {
+                return name;
+            }
             return format!("{}{own}", self.path(def));
         };
         let np = (self.w.gen_total[parent as usize] as usize).min(args.len());

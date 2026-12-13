@@ -225,6 +225,23 @@ root file has no tokens (the loader makes no `FILE` node, so there is no crate t
 arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> String` shows it); libtest prints the
 `TypeId` of a non-string panic payload, which is the compiler's own value.
 
+## Proc macros (`procmacro/`)
+
+`docs/ARCHITECTURE.md`, "Proc macros", has the model. The expander's part: `Expander::pm_setup` (before `start`) takes
+the host (`PmHost`) and the macros of each stub crate; the scan queues items carrying an attribute that names an
+attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path); a round expands
+those first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro id, which the splice
+reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then derives: items with a
+proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names out) followed by each
+proc-macro derive's output, one `Out` per item. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
+call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
+invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
+Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the
+span's text is the token's, else added (with a space after an `Alone` token) and recorded with its span (`ext_span`,
+`site_of` for panic locations). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
+`expand_proc_macro_decls` (`decls.rs`) is the host build's side. `quote!` is `builtins/quote.rs`. Without a host
+(`pm: None`, every build without proc macros) every hook is skipped.
+
 ## Tests and numbers
 
 `cargo test --release -p concorde-expand` (needs `target/release/concorde-oracle` for the oracle tests, created on first run

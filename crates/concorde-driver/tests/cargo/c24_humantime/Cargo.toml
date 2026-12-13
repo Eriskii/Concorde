@@ -1,0 +1,11 @@
+[package]
+name = "c24_humantime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+humantime = "=2.4.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

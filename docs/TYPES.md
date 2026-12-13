@@ -927,7 +927,8 @@ From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
 263. **Auto traits of a `dyn` are a set** (`solve_cpu/unify.rs`): two object types whose auto traits differ only by
    duplicates unify (`impl dyn Trait + Send + Send`, whose self type keeps the duplicate from the header kernel, is an
    impl of `dyn Trait + Send`: tests/ui `traits/object/auto-dedup`).
-264. **`type_name` spellings** (`print.rs` in rust mode, `Names::arg_default`; lowering `ty.rs`, `impl_item_name`):
+264. **`type_name` spellings** (`print.rs` in rust mode, `rust_args`, `rust_fn_sugar`; lowering `ty.rs`, `own_args`,
+   `impl_item_name`):
    trailing generic arguments equal to their declared defaults are left out (`alloc::vec::Vec<i32>`), the `Fn` traits
    of a `dyn` print with their sugar (`dyn core::ops::function::Fn(u32) -> u32`), a fn item under an impl is named by
    the impl's self type (`krate::S<u8>::m`; a fn declared in a method, which has no arguments for the impl,
@@ -1532,6 +1533,163 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
 165. **The occurs checks look into an `UNEVAL`'s arguments** (`unify.rs`, `infer.rs`, `Tcx::uneval_args`), since rule
     162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
     `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
+
+### Checker and solver items of the sweep (agent "check7", 2026-12-12; rules 320-339 are check7's)
+
+320. **Never-type fallback by edition** (`round.rs`, `fallback`; `Chk::diverging` holds `(variable, body)`): a
+    diverging type variable (the unknown target of a never-to-any coercion, the output of a `?` nothing else decides)
+    still unknown at the fallback becomes `()` in a body of edition 2015-2021 and `!` in a body of edition 2024
+    (rustc's `diverging_fallback_behavior`): `print_return_type_of(|| panic!())` prints `!` in 2024. The std graph
+    is edition 2024; the oracle is unchanged (no std body leaves such a variable to the fallback).
+321. **Overloaded indexing selects `Index<?I>` with a fresh `?I`** (`fire_ops.rs`, `fire_index`): when the base (an
+    ADT) does not implement `Index` for the index's own type (or `usize` for an integer literal), the selection with a
+    fresh variable decides it from the one impl and the index is coerced to it, as rustc's `try_index_step`: `f[1]`
+    with only `impl Index<isize> for Foo`, `S[bar]` (a fn item reified) with `impl Index<fn()> for S`.
+322. **A tuple argument or field value has an expectation** (`genr.rs`, `tuple_expected`): the elements of a tuple
+    that is an argument of a call or method call, or the value of a field in a struct literal, are coercion sites to
+    the expected element types, as for `return` and annotated `let`s (rustc's `check_argument_types` and
+    `check_expr_struct_fields` check them against the formal type): `call((Box::new(|_| ()),))` against
+    `(Box<dyn Fn(i32)>,)` unsizes the box instead of making `Box::new` take the object type.
+323. **`derive(Default)` of an enum bounds no type parameter** (`concorde-expand` `derive/impls.rs`, `header_with`):
+    rustc's `skip_path_as_bound` for an enum with a `#[default]` variant: neither `T: Default` nor the field types
+    that mention a parameter, so `MyOption::<NotDefault>::default()` holds. Structs keep the bounds.
+324. **A trait alias in scope brings the traits it names** (`prep/facts_build.rs`, `ScopeIndex::new`; `round.rs`,
+    `Chk::new`): the traits in scope of a module keep trait aliases (`use inner::Bar` with `trait Bar = Foo;`, a
+    `trait Two = two::A;` declared there), and each body's list adds their supertrait bounds (through aliases of
+    aliases), so `q.foo()` is `Foo::foo` and `u8::foo()` is `A::foo`.
+325. **Numeric field names** (`prep/flatten.rs`; `Body::field_pos`): a field init `S { 1: x }` and a pattern field
+    `S { 0: a, .. }` name a field by position (flattening sets `litval` to the number plus one), in the checker
+    (`gen_struct`, struct patterns, captures) and the lowering (literals, patterns, destructuring assignments, the
+    fields a literal leaves to its base).
+326. **Struct literals and struct patterns through type-relative paths and aliases** (`fire_path.rs`, `rel_prefix`
+    taken out of `pathrel`, `rel_struct`; `gen_misc.rs`, `gen_struct`; `fire_pat.rs`): `Self::Variant { .. }`,
+    `Alias::Variant { .. }` and `T::Assoc { .. }` (an associated type that normalizes to a struct) name the variant or
+    struct, recorded (`callee`) on the path node, where the lowering's `struct_expr` and `pat_def` read it; a pattern
+    `Bar { x }` with `type Bar = Foo<u32>` (or `S4::<u8> { .. }` with `type S4<U> = S3<U, char>`) matches the aliased
+    struct with the alias's arguments, which decide the matched type; a qualified path as a pattern
+    (`<i32 as Foo>::NUM`) is an associated const, typed like the expression (`gen_qself_path`) and not peeling
+    references. `Self { .. }` takes the impl's struct only without type-relative segments (`Self::Baz { i }` took the
+    enum).
+327. **Reference arms meet in `CoerceMany` order** (`fire_basic.rs`, `ref_arm_lub`, `ref_coerces`): an arm of an `if`
+    / `match` whose type is still unknown (no expected type, rule 200) and whose source is a reference waits in phase
+    0 until every arm and every reference arm's pointee is known; then the arms' type is the first arm's, replaced by
+    a later arm's when that one does not coerce to it but the type so far coerces to it (same head, array to slice,
+    sized to `dyn`, deref steps), and every arm coerces to that. `if c { &s() } else { "" }` with `s() -> String` is
+    `&str` with the first arm deref-coerced; the arm that fired first decided before, `&?X` met `""` and `s()` was typed
+    `str` (a crash at run time; libtest's `#[should_panic]` reporting has `if .. { &format!(..) } else { "" }`).
+    Oracle: semantic 138 -> 135 with rules 328-331.
+328. **`do yeet [value]`** (`prep/for_await.rs`, `yeet`): flattened as rustc lowers it outside a `try` block, `return
+    core::ops::try_trait::from_yeet(value)` (`()` without a value), its path a placeholder resolved like `for await`'s
+    (`WK_FROM_YEET`). (`do yeet` inside a `try` block, which rustc makes a `break` out of the block, is not handled.)
+329. **A method not visible at the call is no candidate** (`probe.rs`; `Facts::field_vis` also holds the associated
+    fns and consts of inherent impls that are not `pub`): rustc's private candidates are skipped, so `bar.f()` outside
+    `Bar`'s module goes on through `Deref` to `Bar2::f` (tests/ui `autoderef-privacy`).
+330. **Supertrait item shadowing** (`probe.rs`, `shadow_supertraits`, `is_supertrait`; `fire_path.rs`, `pathrel_on`;
+    `qpath.rs`, `find_bound_trait`): of several trait candidates for a method, a type-relative path or an associated
+    type of a bound, those whose trait is a supertrait of another candidate's trait are dropped (rustc's
+    `supertrait_item_shadowing`; without the feature rustc rejects such programs as ambiguous). An associated const
+    binding in a bound (`T: C<CONST = 2>`, `min_generic_const_args`) registers no projection (`sig.rs`, `push_proj`:
+    reading it as a type alias panicked the solver).
+331. **`#[cfg]` on an element of a tuple, array or argument list strips the element** (`concorde-expand`
+    `driver/merge.rs`, `cfg_chunk`): such an attribute is a sibling `ATTR` before the element (AST.md), and stripping
+    its parent removed the whole list (`let t = (#[cfg(false)] 1, 2);` lost its initializer, `&(#[cfg(false)] 1, 2)`
+    had no operand). Now the element and the attributes before it are stripped: `(2,)`, `f(a, #[cfg(false)] b)` is
+    `f(a)`.
+332. **Coercions between instances of one ADT** (`fire_basic.rs`, `fire_cast`, `coerce_unsized_holds`): a cast with
+    an ADT target is a coercion cast (rustc allows no other), so `ptr as SmartPtr<_>` unifies (a `CoerceUnsized` ADT:
+    a slice argument takes the array argument's element type); a coercion `PtrWrapper<T>` to `PtrWrapper<Trait>` that
+    a where-clause (or impl) proves `CoerceUnsized` records an unsizing, which the instance performs (it unified the
+    two parameters, and the instance copied a thin pointer into a fat one); an unsizing to `dyn` whose source pointee
+    is still unknown after phase 0 unifies it with the target's (rustc's `coerce_unsized` fails on an unresolved
+    `?T: Unsize<dyn ..>` unless `?T` must be sized: `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>` against
+    `PtrWrapper<dyn Fn(u32) -> u32>`).
+333. **A method's overloaded autoderef steps are obligations** (`fire_method.rs`): after the pick, each overloaded step
+    up to it whose type has unknowns selects `T: Deref` with its bindings applied (rustc registers the autoderef's
+    obligations): `Bar<_>` with only `impl Deref for Bar<u8>` becomes `Bar<u8>` when the method is found on the
+    target.
+334. **Rule 327 with every arm known at once** (`fire_basic.rs`, `ref_arm_lub`): when the reference arms disagree at
+    the top, the arms' variable is unified with their least upper bound even if it is the first arm's type (`if c {
+    "lit" } else { &owned }` with both arms known in the first round: each was unified with the variable and they
+    conflicted); arms that agree still unify one by one (rustc records no adjustment on the first).
+335. **Unsizing to a `dyn` with bindings, source still open** (`unsize.rs`, `unsize_hint`): the projections of the
+    object's bindings on the source are registered when the source has inference variables too, not only when the
+    binding has (`Box::new(vec![1, 2].into_iter())` as `Box<dyn DoubleEndedIterator<Item = isize>>` makes the literals
+    `isize`; they fell back to `i32` and the iterator read 4-byte elements as 8-byte ones).
+336. **Specialization: translating arguments through where-clause projections** (`solve_cpu/resolve.rs`,
+    `leaf_impl_projected`, after `leaf_impl` fails): when the selected impl does not define the item, the defining
+    ancestor's header leaves parameters unbound, and its projection where-clauses bind them (each alias whose
+    parameters are bound is normalized with the caller's env and its term matched: `impl<T, U> Trait for T where T:
+    WithAssoc<Item = U>` above `impl Trait for u8 {}` gives `U = <u8 as WithAssoc>::Item`; `Item = &'a T` binds `T`),
+    as rustc's `translate_args`. Where the index recorded no specialization parent (an impl without `default` items
+    specialized by an empty one), the one other impl of the trait whose header matches, that defines the item and
+    whose trait where-clauses hold is the ancestor. (The index's parents are by header only: `impl<F> Pattern for F
+    where F: FnMut(char) -> bool` is recorded above `impl Pattern for MultiCharEqPattern<C>`, whose missing items are
+    the trait's defaults; a recorded parent whose header binds everything is left to `leaf_impl`, as before.)
+337. **`derive(From)`** (`concorde-expand` `derive/impls.rs`; `FieldInfo::ty`, the field type's tokens): a struct
+    with one field gets `impl<..> From<field type> for S<..> { fn from(value) -> Self { S(value) } }` with its own
+    generics and no added bounds (rustc's `derive_from`); it expanded to nothing, and `a.into()` reached the blanket
+    `Into` impl's unresolved `from`.
+338. **Unstable trait methods yield to stable ones** (`probe.rs`; `prep/facts_build.rs`, `stability`): the
+    `#[unstable(feature = ..)]` methods of traits (and the methods of an unstable trait) of another crate whose feature
+    the calling crate does not enable are dropped from a step's trait candidates; when a step has only such ones, the
+    first is kept as the pick of last resort and the probe goes on (rustc's unstable candidates). `vec.into_iter()
+    .intersperse(0)` with a program's own trait was `Iterator::intersperse` and read its `Intersperse` as the trait's
+    `Vec`. The attribute scan steps over up to 512 doc comment lines and attributes (32 stopped inside
+    `Iterator::intersperse`'s doc comment, so inherent methods with long docs were missed too).
+339. **A closure cast to a fn pointer coerces** (`fire_basic.rs`, `fire_cast`): `(|x| x * 2) as fn(u32) -> u32` makes
+    the operand a coercion site to the pointer type (its adjustment reifies the closure, and the closure's inputs come
+    from the pointer's); the lowering's cast then has equal types (it failed with "cast source": tests/ui
+    `issue-51185`).
+
+`std::any::type_name`, additions to rule 264 (agent "check7", not a typing rule): a `'_` per lifetime parameter of an
+ADT or trait (`Cow<'_, str>`, `dyn Tr<'_>`; `Names::lifetimes`, `Facts::lifetimes` from the generics), `&'_`
+references inside the `dyn Fn(A) -> R` sugar (the object's bound lifetimes; the sugar only when the one binding is
+`Output`), and a closure in a fn declared inside an impl's fn named through the impl (`owner_name` goes through
+`impl_item_name`: `Bar<_>::foo::f::{{closure}}`). One implementation after the merge with complete6 and crates: the
+lowering's `own_args` counts the printed arguments of each ADT (a default that mentions parameters is compared after
+substitution), the printer's `rust_args` prints them after the lifetimes. Not done: `for<'a> fn(&'a u32)` prints
+`fn(&u32)` (higher-ranked fn pointers are not types of their own here).
+
+Further items of check7's (rule numbers 320-339 being used up):
+
+- **`derive(PartialEq)` of a `#[repr(packed)]` struct** (`concorde-expand` `derive/impls.rs`; `ItemInfo::packed`
+  from the `repr` attribute) matches `(*self, *other)` and compares the fields by value, rustc's `{ self.0 } == {
+  other.0 }` (it compared references into the packed struct, which can be misaligned: tests/ui
+  `deriving-with-repr-packed-3`).
+- **Specialization needs implied where-clauses** (`solve_cpu/step_trait.rs`, `spec_winnow`): an impl with a strictly
+  more specific header drops a more general one only when the `SPEC` goal holds (it implies the general impl's
+  where-clauses), as equal headers already required; rustc's specialization graph holds overlapping impls only.
+  `impl Foo for Vec<Box<i32>>` beside `impl<T: MyCopy> Foo for Vec<T>` without `Box<i32>: MyCopy` leaves `Vec<?T>:
+  Foo` ambiguous until `?T` is known (it took the `Box<i32>` impl, and `x.push(0_i32)` pushed an `i32` into a
+  `Vec<Box<i32>>`: tests/ui `method-two-trait-defer-resolution-2`). The oracle and std hello's function list are
+  unchanged.
+- **Type parameters with `Deref` bounds are autoderef steps** (`fire_basic.rs`, `deref_step`): a parameter or rigid
+  projection that its where-clauses make `Deref` steps to `<P as Deref>::Target`, for deref coercions, method probes
+  and fields (`p.0`, `p.len()` on `P: Deref<Target = ..>`, "field not found" before). std's `PinHelper::deref_mut`
+  (`&mut self.pointer` as `&mut Ptr::Target`) unified `&mut Ptr` with the target instead, so `Pin::deref_mut`
+  returned the address of the pointer: `&mut *pin` and `*pin = ..` on a `Pin<&mut T>` wrote into the `Pin` (silently).
+- **`DerefMut` in mutable place contexts** (lowering `expr.rs`, the overloaded `Adj::Deref`; `place_expr.rs`,
+  `is_mut_context`): an implicit overloaded deref with no borrow after it takes `deref_mut` when its node is a place
+  used mutably (`&mut p.y`, `p.x += 3`), and an explicit `*b` is used mutably also as a `match` scrutinee or a
+  `let` / `if let` initializer that a `ref mut` binding borrows (both called `Deref::deref`: tests/ui
+  `overloaded-autoderef-count`, `overloaded_deref_with_ref_pattern`). Std hello now also instantiates the
+  `deref_mut` of `ManuallyDrop` and `DropGuard` where its code borrows their fields mutably.
+- **A call's callee autoderefs through overloaded `Deref`** (`fire_call.rs`, `overloaded_call`, `own_fn_impl`): an
+  ADT without an `Fn*` impl of its own is dereferenced (`Arc<Box<closure>>`, `Rc<closure>`, `Arc<dyn Fn>`), and the
+  steps up to the last overloaded one are the callee's adjustments, which the lowering applies before peeling the
+  rest (tests/ui `autoderef-arc-boxed-closure-call`).
+
+### Higher-ranked types and bare trait objects (agent "hrfn", 2026-12-13; rules 440-459 are hrfn's)
+
+440. **Bare trait objects** (editions 2015 and 2018; rustc's `TraitObjectSyntax::None`): a type path that names a
+    trait is the object type `dyn Trait` with the path's arguments and bindings, in headers (concorde-ty
+    `kids.metal`, `bare_trait_kids`: an `OP_PATH` with `info.z = 8`, whose kids are the trait's arguments, explicit
+    then defaults, or the tuple of a `Fn(A) -> R` sugar, then the binding terms; `lower.metal` builds the `DYN` list
+    of `OP_DYN` from them, an auto trait alone as an object without principal) and in bodies (`lower_dyn.rs`,
+    `lower_bare_dyn`). Later editions reject such a path, so no edition check is needed. autocfg's `fn cause(&self)
+    -> Option<&error::Error>` lowered to `Option<&{error}>` (num-traits' build script failed). Not done: `Tr + Send`
+    and `&(Tr + 'a)` without `dyn` are parse errors (the parser makes `+` after a path type a bound list only after
+    `dyn`, `impl` and `for<..>`).
 
 ## T5: const eval
 

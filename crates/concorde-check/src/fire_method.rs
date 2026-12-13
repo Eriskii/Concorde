@@ -71,6 +71,15 @@ impl Chk<'_> {
         self.unify(ins[0], pick.adjusted);
         let recv_g = base + recv;
         self.record_receiver_adjust(recv_g, &pick);
+        // Each overloaded step of the autoderef up to the pick is an obligation (rustc registers `T: Deref` for it):
+        // one on a type with unknowns is selected now and decides them (`Bar<_>` derefs only through `impl Deref
+        // for Bar<u8>`, so `bar.my_fn2()` found on its `dyn` target makes the `_` `u8`).
+        for si in 1..=pick.step.min(pick.steps.len().saturating_sub(1)) {
+            let (prev, ov) = (pick.steps[si - 1].0, pick.steps[si].1);
+            if ov && self.s.tcx.arg_flags(prev) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                self.solve_trait(bi, self.lang.deref, &[prev], true);
+            }
+        }
         // The method's obligations go first, so they are selected before the arguments coerce (rustc's
         // `resolve_vars_with_obligations` at each argument): `T: Borrow<?Q>` decides `?Q = T` before `&small_next`
         // (`&&T`) meets `&?Q` in `large_set.contains(&small_next)`, which would make `?Q` the reference.

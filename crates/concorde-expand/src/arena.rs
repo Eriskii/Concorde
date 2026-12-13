@@ -44,9 +44,12 @@ pub mod k {
     pub const STMT_MACRO: u16 = 103;
     pub const E_LIT: u16 = 110;
     pub const E_BINARY: u16 = 113;
+    pub const E_CALL: u16 = 116;
+    pub const E_METHOD: u16 = 117;
     pub const E_TUPLE_FIELD: u16 = 119;
     pub const E_BLOCK: u16 = 126;
     pub const E_CLOSURE: u16 = 134;
+    pub const E_TUPLE: u16 = 143;
     pub const E_MACRO: u16 = 147;
     pub const E_ARRAY: u16 = 144;
     pub const E_PAREN: u16 = 146;
@@ -54,6 +57,8 @@ pub mod k {
     /// `Expander::formats`). Not produced by the parser.
     pub const E_FORMAT_ARGS: u16 = 150;
     pub const E_FIELD_INIT: u16 = 142;
+    pub const ARM: u16 = 133;
+    pub const E_USE: u16 = 151;
 }
 
 pub const NONE: u32 = u32::MAX;

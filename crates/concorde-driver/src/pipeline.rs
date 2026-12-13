@@ -235,13 +235,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
     let mut graph = crate::libs::graph(&abs, cfg)?;
     // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host and
-    // this build share one world (`pm/share.rs`), compiled in this process; or (`CONCORDE_PM_SHARE=0`, and what the
-    // shared world does not support) the host is built on a thread of its own and started, each proc-macro crate
-    // becomes a stub crate here as soon as the host's build has listed the macros, and this build runs beside the
-    // host's (`pm/mod.rs`).
+    // this build share one world (`pm/share.rs`), compiled in this process; or (what the shared world does not
+    // support) the host is built on a thread of its own and started, each proc-macro crate becomes a stub crate here as
+    // soon as the host's build has listed the macros, and this build runs beside the host's (`pm/mod.rs`).
     let used = crate::pm::used(&graph, cfg.pm_host)?;
     let shown = cfg.shown_path(&cfg.file);
-    if !used.is_empty() && !cfg.pm_host && crate::pm::share::enabled() {
+    if !used.is_empty() && !cfg.pm_host {
         let cr =
             Crates { abs: abs.clone(), shown: shown.clone(), name: name.clone(), strip: strip.clone(), libs: vec![] };
         if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, &user_src, &graph, &used)? {

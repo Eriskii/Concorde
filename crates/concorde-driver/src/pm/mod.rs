@@ -170,8 +170,8 @@ impl PmHost for Pending {
         let waited = t.elapsed();
         self.0.waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         // The GPU idled while the host's back end ran: its clocks climb again before the front's GPU stages (resolve
-        // measured 17-21 ms instead of 7-9 without this), unless that is turned off as in the front.
-        if waited.as_millis() > 0 && std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
+        // measured 17-21 ms instead of 7-9 without this).
+        if waited.as_millis() > 0 {
             concorde_gpu::boot::pump_start();
         }
         match &mut *st {

@@ -31,19 +31,17 @@ pub(crate) struct BackOut {
 /// Where the macro host of a shared world (`pm/share.rs`) hands the program's front what it goes on with, once the
 /// host's executable is written: the Metal context, the loader's output and the expander, with the host's typed
 /// bodies for the program's check (`Handed`).
+/// The host lowers in two parts: what its `main` reaches first, its executable made from that and handed over; then,
+/// when the program's lowering starts from the host's (`lowering`), everything beside the program's front.
 pub(crate) struct Handoff {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<Handed, String>>>>,
-    /// Lower in two parts (`CONCORDE_PM_SPLIT` is not `0`): what the host's `main` reaches first, its executable made
-    /// from that and handed over; then everything (for the program to start from) beside the program's front.
-    pub split: bool,
     /// The program's lowering starts from the host's (else the second part is left out).
     pub lowering: bool,
 }
 
 impl Handoff {
     pub(crate) fn new(tx: std::sync::mpsc::Sender<Result<Handed, String>>, lowering: bool) -> Handoff {
-        let split = std::env::var_os("CONCORDE_PM_SPLIT").is_none_or(|v| v != "0");
-        Handoff { tx: std::sync::Mutex::new(Some(tx)), split, lowering }
+        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering }
     }
 
     /// Hands `h` over, once (false: it was handed over already).
@@ -193,13 +191,12 @@ pub(crate) fn back(
     };
     let specs = &world.corpus.specs;
     // In a world shared with the macro host, the bodies the host's check typed are taken from it: only the others are
-    // prepared and checked here, and get param envs (`CONCORDE_PM_SHARE_ENVS=all`: every body's).
+    // prepared and checked here, and get param envs.
     let host_typed = from_host.as_ref().map(|h| &*h.typed);
-    let all_envs = std::env::var_os("CONCORDE_PM_SHARE_ENVS").is_some_and(|v| v == "all");
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
         let mut defs = body_defs(f, sw, &linked);
-        if let Some(h) = host_typed.filter(|_| !all_envs) {
+        if let Some(h) = host_typed {
             defs.retain(|d| !h.contains_key(d));
         }
         (linked, defs)
@@ -319,7 +316,7 @@ pub(crate) fn back(
     let beside = SigBeside::default();
     let mut ahead = Ahead::default();
     let mut pre_roots = None;
-    let split_copy = host.is_some_and(|h| h.split && h.lowering);
+    let split_copy = host.is_some_and(|h| h.lowering);
     let mut ex_copy: Option<concorde_expand::driver::Expander> = None;
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
@@ -640,17 +637,15 @@ pub(crate) fn back(
     // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
     // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
-        // (Also when the program does not start from the host's lowering: the split leaves it out, `Handoff::lowering`.)
+        // (Also when the program does not start from the host's lowering, `Handoff::lowering`.)
         let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
         HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
     });
-    // (`CONCORDE_PM_SHARE_CHECK=1`: whether the host's lowering's interner extends its check's.)
-    let check_copy = (keep && std::env::var_os("CONCORDE_PM_SHARE_CHECK").is_some()).then(|| p.tcx.clone());
-    // The macro host of a shared world, its lowering in two parts (`Handoff::split`): what its `main` reaches, which
-    // its executable is made from and started with (the program's front then goes on); then, beside the program's
-    // front, everything else on top of it, for the program's lowering to start from.
+    // The macro host of a shared world, its lowering in two parts (`Handoff`): what its `main` reaches, which its
+    // executable is made from and started with (the program's front then goes on); then, beside the program's front,
+    // everything else on top of it, for the program's lowering to start from.
     let flat_off = concorde_lower::flat::Mode::from_env() == concorde_lower::flat::Mode::Off;
-    if let Some(ho) = host.filter(|ho| ho.split && shards > 1 && flat_off) {
+    if let Some(ho) = host.filter(|_| shards > 1 && flat_off) {
         let mut typed = typed_out;
         let (pending_tx, pending_rx) = std::sync::mpsc::channel();
         if let Some(t) = typed.as_mut().filter(|_| ho.lowering) {
@@ -701,9 +696,6 @@ pub(crate) fn back(
         sc.blocks = ma.n_blocks;
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
-        if let (Some(c), Some(pr)) = (&check_copy, &prior_a) {
-            prior_extends(c, &pr.tcx);
-        }
         // What code generation changes in the module is undone after it: the second part starts from it.
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
         let paths = &p.facts.paths;
@@ -722,10 +714,8 @@ pub(crate) fn back(
         if let (Some(ex), Some(prior_a)) = (ex_copy, prior_a) {
             let t = Instant::now();
             // Half the shards: the program's front runs beside (its proc macros, the host's process and the splice
-            // need cores; with as many shards as the first part the front lost more than this part gained:
-            // docs/SPEED.md, "The macro host's lowering in two parts"). `CONCORDE_PM_REST_SHARDS` sets them.
-            let shards =
-                std::env::var("CONCORDE_PM_REST_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(shards / 2).max(2);
+            // need cores; with as many shards as the first part the front lost more than this part gained).
+            let shards = (shards / 2).max(2);
             let span = trace::span("lower (the macro host's, the rest: for the program's)");
             let r = (|| {
                 let ctx = concorde_gpu::MetalContext::empty()?;
@@ -814,9 +804,6 @@ pub(crate) fn back(
             ls.prior_funcs,
             m.n_funcs - ls.prior_funcs
         ));
-    }
-    if let (Some(c), Some(pr)) = (&check_copy, &ls.prior) {
-        prior_extends(c, &pr.tcx);
     }
     if shards > 1 {
         let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);

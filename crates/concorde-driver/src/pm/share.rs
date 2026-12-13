@@ -11,9 +11,7 @@
 //! use is one crate of the host's part.
 //!
 //! What it does not take (the caller builds the two worlds of `mod.rs` instead): a host whose crates use proc macros
-//! of their own (a host of the host), and `--test` builds. `CONCORDE_PM_SHARE=0` turns it off; `=front` shares the front
-//! only, `=check` the front and the check (the program's lowering then lowers the std graph again instead of starting
-//! from the host's, `concorde_lower::prior`).
+//! of their own (a host of the host), and `--test` builds.
 
 use super::*;
 use crate::back::{Handed, Handoff, back};
@@ -28,11 +26,6 @@ use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Whether proc-macro programs share their world with their host (`CONCORDE_PM_SHARE` is not `0`).
-pub fn enabled() -> bool {
-    std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "0")
-}
 
 /// The macro host's root file as the host's `Location`s and scoreboard name it (`build`).
 const HOST_SHOWN: &str = "concorde_pm_host/host.rs";
@@ -191,13 +184,8 @@ pub fn build(
     let (tx, rx) = std::sync::mpsc::channel();
     opts.pm_decls = Some(tx);
 
-    // `CONCORDE_PM_SHARE=front`: the program's check checks the std graph's bodies again (only the front is shared).
-    let take_typed = std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "front");
-    opts.share = Some(concorde_front::run::ShareOpts {
-        host_root: w.host_root,
-        stubs: w.stubs.clone(),
-        own_bodies_only: take_typed,
-    });
+    opts.share =
+        Some(concorde_front::run::ShareOpts { host_root: w.host_root, stubs: w.stubs.clone(), own_bodies_only: true });
     let host_cr = Crates {
         abs: root.clone(),
         shown: host_cfg.file.clone(),
@@ -211,8 +199,6 @@ pub fn build(
     // Time of the front until the host's world was handed over, and the host's build and start.
     let mut host_at = (0.0, 0.0);
     let mut host_typed = None;
-    let check = std::env::var_os("CONCORDE_PM_SHARE_CHECK").is_some();
-    let mut prefix = None;
     let (host_cfg, host_cr) = (&host_cfg, &host_cr);
     // The host's back end runs on a thread of its own: it hands the program's front what it goes on with once the
     // host's executable is written (`back::Handoff`), and may lower on for the program's build meanwhile.
@@ -220,16 +206,13 @@ pub fn build(
         let mut host_thread = None;
         let hook = |front: concorde_front::Front, side: Side| -> Result<concorde_front::run::HostBack, String> {
             host_at.0 = ms(t);
-            if check {
-                prefix = Some(Prefix::of(&front));
-            }
             let th = Instant::now();
             let _span = trace::span("proc-macro host (build and start, in the shared world)");
             let (tx, handed) = std::sync::mpsc::channel();
             // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
             // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches.
             let same = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
-            let ho = Handoff::new(tx, take_typed && take_lowering() && same);
+            let ho = Handoff::new(tx, same);
             let job = HostJob(front, side);
             let threads = cfg.threads;
             let h = std::thread::Builder::new()
@@ -278,9 +261,7 @@ pub fn build(
                 }
             };
             host_thread = Some(h);
-            if take_typed {
-                host_typed = typed;
-            }
+            host_typed = typed;
             // The front listed the macros (`Options::pm_decls`) before it handed the host's world over.
             let listed: Vec<(u32, u8, String)> = rx
                 .try_recv()
@@ -289,11 +270,8 @@ pub fn build(
                 .map(|(k, d)| (k, d.kind, d.name))
                 .collect();
             // The GPU idled through the host's back end: its clocks climb again while the host starts and the
-            // program's proc macros run, before the program's world goes to the GPU (unless turned off, as in the
-            // front).
-            if std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
-                concorde_gpu::boot::pump_start();
-            }
+            // program's proc macros run, before the program's world goes to the GPU.
+            concorde_gpu::boot::pump_start();
             let h = host::Host::start(&exe, &cfg.env_set)?;
             let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
             if has != listed {
@@ -307,9 +285,6 @@ pub fn build(
         let r = concorde_front::run::run_shared(&opts, t0, side_job(cfg.threads), hook);
         drop(span);
         let out = r.and_then(|(front, side)| {
-            if let Some(p) = &prefix {
-                eprintln!("[pm share] {}", p.compare(&front));
-            }
             let total = ms(t);
             sc.stage(
                 "front, the host's world (load..collect, one world: std graph, host, program) [cpu+gpu]",
@@ -349,54 +324,6 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// A dev aid (`CONCORDE_PM_SHARE_CHECK=1`): the host's world, to compare with the start of the whole world, which ends
-/// with the program's crates: whether they are an append-only extension of it (the same nodes, defs, collect's types).
-struct Prefix {
-    nodes: Vec<[u32; 6]>,
-    defs: Vec<concorde_resolve::output::Def>,
-    ents: Vec<[u32; 4]>,
-    pool: Vec<u32>,
-}
-
-impl Prefix {
-    fn cols(f: &concorde_front::Front) -> Vec<[u32; 6]> {
-        let s = &f.staged;
-        let c = [&s.head, &s.parent, &s.size, &s.tok_lo, &s.tok_hi, &s.payload].map(|b| b.as_slice());
-        (0..s.n_nodes).map(|i| c.map(|x| x[i])).collect()
-    }
-
-    fn of(f: &concorde_front::Front) -> Prefix {
-        let v = f.lowered.interner.view();
-        let pool = v.pool[..f.lowered.interner.pool_words().min(v.pool.len())].to_vec();
-        Prefix { nodes: Prefix::cols(f), defs: f.resolved.defs(), ents: v.ents[..v.n_types].to_vec(), pool }
-    }
-
-    /// The first index where `a` and the start of `b` differ, of `a.len()`.
-    fn first_diff<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> String {
-        match (0..a.len()).find(|&i| b.get(i).is_none_or(|y| !eq(&a[i], y))) {
-            None => format!("all {} equal", a.len()),
-            Some(i) => format!("first difference at {i} of {} ({} in the whole world)", a.len(), b.len()),
-        }
-    }
-
-    fn compare(&self, f: &concorde_front::Front) -> String {
-        let whole = Prefix::of(f);
-        let def_eq = |a: &concorde_resolve::output::Def, b: &concorde_resolve::output::Def| {
-            (a.node, a.kind, a.attrs, a.name, a.parent, a.module, a.cidx, a.krate, a.vis)
-                == (b.node, b.kind, b.attrs, b.name, b.parent, b.module, b.cidx, b.krate, b.vis)
-        };
-        // The flags word of a type is recomputed later (`Tcx::from_view`): only its content.
-        let ty_eq = |a: &[u32; 4], b: &[u32; 4]| a[..3] == b[..3];
-        format!(
-            "host's world against the whole world's start: nodes {}; defs {}; collect's types {}; list pool {}",
-            Prefix::first_diff(&self.nodes, &whole.nodes, |a, b| a == b),
-            Prefix::first_diff(&self.defs, &whole.defs, def_eq),
-            Prefix::first_diff(&self.ents, &whole.ents, ty_eq),
-            Prefix::first_diff(&self.pool, &whole.pool, |a, b| a == b),
-        )
-    }
-}
-
 /// What the program's back end takes of the macro host's check (`take_typed`), in the program's interner, and of its
 /// lowering: the module the program's lowering starts from, with what finds the host's functions in it.
 #[derive(Default)]
@@ -409,11 +336,6 @@ pub(crate) struct Taken {
     pub sig_consts: Vec<((u32, u32), Arc<TypedBody>)>,
     pub note: String,
     pub lowered: Option<(OnPrior, ModuleBuf)>,
-}
-
-/// Whether the program's lowering starts from the macro host's (`CONCORDE_PM_SHARE=check` lowers everything again).
-fn take_lowering() -> bool {
-    std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "check")
 }
 
 /// The host's typed bodies of `defs` and its signature consts, moved into the program's interner `tcx`
@@ -518,7 +440,7 @@ pub(crate) fn take_typed(
     let tys = frozen.types().to_vec();
     let lazy = Arc::new(LazyBodies::new(h_typed.clone(), frozen, h.n_real as usize));
     let dm = lazy.map().defs.clone();
-    let lowered = h.lowered.filter(|_| take_lowering()).map(|(p, m)| (OnPrior::new(*p, tys, dm), m));
+    let lowered = h.lowered.map(|(p, m)| (OnPrior::new(*p, tys, dm), m));
     Ok(Taken {
         verdicts,
         typed,

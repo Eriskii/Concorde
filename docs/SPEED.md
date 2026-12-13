@@ -1428,6 +1428,121 @@ set and +0.2 in the other (the twin's time is inside `header paths` now, collect
   check 32-34 and lowering 35 (both CPU-bound on 16 threads, 450 and 360 ms of work), codegen 6-7, exit 13.
 - Under this load every parallel stage gets 10-15 cores; on a quiet machine the same build is about 25 ms faster.
 
+## Speed round three (2026-12-12, agent "speed3")
+
+Measured as in round two (`total - ctx`, interleaved medians, every run kept; `.worktrees/speed3-scratch/bench.py`),
+under load all session (12-20 from a tests/ui sweep and other agents' builds, other processes' GPU use 20-80%, and in
+the earlier sets another process holding the GPU lock for 0.6-0.9 s of every run).
+
+**The pool's threads ran at the utility class all build long.** `concorde_cpu::Pool` starts its workers at `Utility`
+so that busy workers do not delay the Metal device's creation (`qos.rs`); `Pool::set_qos` was there to raise them once
+the device is up, but nothing called it. So the expander's pool (the shared one, also codegen's), the item parser's,
+the derive and staging lexers' and the loader's workers ran at `Utility` while the driver and the check and lowering
+threads ran at `Default`: under load the scheduler gives their cores to other processes' threads first. Traces showed
+it as pool jobs whose workers sat in their share with a tenth of its wall in CPU time.
+
+- **Raised once the device is up** (3f620ce): the front puts the shared pool and the item parser's pool at
+  `UserInitiated` after its context (`Pool::set_qos_others`; the calling thread keeps its class). Default, initiated and
+  interactive measured alike (11 runs each, load 14-18: total - ctx 217.2, 217.0, 214.9 against 228.8 at utility).
+- **The boot noted done** (a719df0): `concorde_gpu::boot` notes it when the libraries registered at start are built
+  (`concorde_cpu::note_boot_done`); pools made from then on start at `UserInitiated` (`concorde_cpu::after_boot`, the
+  default of `PoolConfig::qos`), and the loader's workers go up at their next file. `CONCORDE_POOL_QOS=utility` keeps
+  everything at utility. Against everything at utility (11 runs, load 18-20): the load 23.7 -> 21.9 ms, item expansion
+  30.5 -> 26.4, the body step 37.0 -> 29.3, codegen 6.6 -> 5.3, total - ctx 227.2 -> 203.5.
+
+**Claimed pool jobs** (7ef05da, 46892ea, ce86ff7). A broadcast returns when every worker has run its share, and the last
+workers start 60-70 us after it on a quiet machine, much later under load: with a span around the broadcaster's wait,
+the front's callers waited 7.3 ms after their own share, 4.4 ms of it for workers that started only after the others
+were done (load 13). `Pool::run_claimed` is for jobs whose threads take their work from a shared queue (every job of the
+expander and of the front but the parser's, which use barriers): the job is closed when the calling thread's share
+returns, workers that start later skip it, and the call waits only for the workers inside it (a counter in the job's
+entry word, tagged with its generation, so a worker that wakes after the next job started never enters the old one).
+Body preparation's and the tables' parallel helpers (`prep::par_map`, `par_blocks`, `par_map_mut`, the move of the taken
+bodies) spawned 16 scoped threads per call (15-30 us each to start); they run on the shared pool now. With the take on
+the pool (2.2 ms of 17 threads' real work), the one thread that faults in the batch's vector (22 MB) became the end of
+the take's scope; it is four threads now: the take 4.5 -> 2.4-2.7 ms (traces, load 15).
+
+**Tables** (8759fb4, 9be0a0f). The solver world's per-def facts and its lang-item scan in six pieces on threads (one
+thread took 3-5 ms, much of it the page faults of the fresh columns); the method indices made from the dump on threads
+of their own beside the solver world (`facts_build::method_indices`, in four shards by parent: the same impl records and
+associated items `World::build` reads; `CONCORDE_METHODS_CHECK=1` compares them with the old path's), 1 ms off the
+serial tail; the facts' `has_self` walks in pieces and the three site scans on threads of their own (one after the other
+they ended after the facts); the body sources (`BodySrc`: the parsers and the item nodes by token) made on the driver
+thread before it fetches every body's paths (the GPU's share still runs then) and without the records' leaf index, which
+body preparation made again beside itself. Each side thread has a span now (`prepare_world: .. (beside)`). In the last
+traces the tables' thread and the driver's fetch of every body's paths end within 0.1 ms of each other: the tables are
+bound by that GPU pass (5.4-6.4 ms of fetch) and the facts thread (4.2 ms, contended: about 35 threads run in this
+window). Tables 9.9 -> 8.4 ms (11 runs, load 12-16) with the first commit.
+
+**Item rounds** (3bd6969, 4f336f6). Builtins are planned in blocks of 8 instead of 64 (round 0's few hundred builtins
+were on four threads, 0.5 ms each); `include!`d files and other texts under 64 KiB are lexed on the calling thread
+(`Expander::lexer_for`): the four-thread derive lexer's pool job took 0.1-1 ms each under load for microseconds of
+lexing, seven of them 2.8 ms of item round 0's builtins.
+
+**Tried and dropped:**
+
+- The driver thread (and so the check's and lowering's threads, which inherit its class) at user-initiated too: no
+  change (total - ctx 205.0 either way, 11 runs, load 11-14); they run at `Default`, which other processes' threads do
+  not preempt the way they preempt `Utility`.
+- The loader raised when the device exists instead of when the boot's libraries are built: the load 20.8 against
+  21.9 ms (11 runs, load 18-20), within the noise, and the libraries' pipelines are made by threads at `Default`
+  that user-initiated workers would delay; left at the builds.
+- The `macro_rules!` waves fused (the write and the scan for chained calls in one pool job): with claimed jobs a
+  broadcast costs the caller little more than its unparks; not built.
+- The body roots looked up beside the take: speed2 measured no change (the collect pass is the moves).
+
+**The item rounds alone** (`examples/expand_timing`, the CPU only; the harness's loader stays at utility, so its load
+is 60-70 ms under this load). Main against this round, 21 interleaved runs, load 15-16: the expander's start 2.9 ->
+1.9 ms, round 0 23.3 -> 15.1 (rules 6.5 -> 4.3, derives 2.7 -> 2.2, the parse of the outputs 8.1 -> 2.9, cfg and scan
+2.8 -> 2.0), rounds 1.. 9.1 -> 6.5. Before and after the small texts' lexer (21 runs, load 14-16): rounds 1.. 6.8 ->
+5.5. The same expansions, tokens, nodes and digest.
+
+**Altogether**, main (8d83753) against this round (ce86ff7), interleaved medians (ms; minimums in brackets). How
+much the round gains depends on what else runs: with another agent's GPU job holding the lock (and its CPU threads
+busy at `Default`) the pools at utility lost most of their cores; in the later sets nothing held the lock and the
+other load let them run.
+
+| | main, lock held (11 runs, load 11-14) | this round | main, no lock (21, load 14-16) | this round | main, no lock (21, load 13-14) | this round |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| total - ctx | 237.8 (219.8) | 205.0 (198.6) | 208.0 (202.2) | 202.0 (194.4) | 195.3 (192.4) | 191.5 (188.7) |
+| wall - ctx | 248.5 (233.4) | 217.5 (211.0) | 222.0 (213.9) | 215.3 (208.9) | 207.6 (204.5) | 203.8 (200.7) |
+| front: load | 29.9 | 22.2 | 19.2 | 19.4 | 18.3 | 18.7 |
+| front: expand | 34.9 | 26.1 | 22.5 | 20.8 | 20.1 | 19.7 |
+| front: bodies | 39.2 | 29.5 | 30.8 | 29.6 | 29.2 | 28.6 |
+| front: splice | 8.0 | 7.0 | 7.4 | 7.2 | 7.0 | 7.1 |
+| front: resolve + header paths + collect | 20.6 | 21.2 | 22.2 | 21.8 | 21.6 | 21.8 |
+| tables | 9.9 | 8.2 | 10.5 | 7.8 | 10.0 | 7.4 |
+| bodies prep | 8.3 | 8.1 | 8.9 | 8.8 | 8.3 | 7.8 |
+| type check | 31.4 | 31.8 | 34.1 | 33.9 | 32.1 | 32.2 |
+| lower | 35.1 | 35.2 | 37.2 | 37.5 | 36.3 | 35.7 |
+| codegen + link + sign | 13.1 | 5.4 | 6.2 | 5.8 | 5.5 | 5.2 |
+| exit (wall - total) | 12.2 | 13.1 | 12.9 | 13.7 | 12.1 | 12.3 |
+
+The first set is from before the small texts' lexer, the tables' follow-up and the take's faults on four threads.
+
+Behavior: gates green after each step (M1-M8,
+hello identical also on 4 threads, flat 0 different, oracle 10,724 / 99.44% / 139, kernels), the same executable and
+front digest (0f9c5385230c4ca0) throughout. One M8 run crashed in the boot helper's `dlopen` of the AGX driver bundle
+at process start (`boot::helpers`, before any of this round's code runs) and passed on the rerun.
+
+**What bounds the build now** (the last set, load 13-14): the front about 99 ms (load 19, item expansion 20, the body
+step 29, the splice 7, the chain 22), then tables 7.4, bodies prep 8, the check 32 and lowering 36 (both CPU-bound at
+`Default` on 16 threads; raising them changed nothing), codegen 5.2 and the exit 12: std hello at 192 ms of build and
+204 ms of wall. Under competition at `Default` the QoS fix is most of the round; without it the claimed jobs, the
+tables and the lexer give 4-6 ms. Not measured on a quiet machine (there was none this session).
+
+**Next, by what the traces show:**
+
+- Pools whose jobs use barriers (the CPU parser's, the four- and sixteen-thread lexers') still wait for every worker
+  at every barrier; under load one descheduled worker stalls the others (a lexer job of 1 ms with 30 us of CPU per
+  thread in item round 0). Claimed phases, or one thread for small inputs, as done here for the small texts.
+- The loader runs at utility until the boot's libraries are built: under load that was 41 ms into the process, so
+  most of the load. Whether raising it when the device exists delays the libraries needs a quiet machine.
+- The tables are bound by the GPU's share of every body's paths (5.4-6.4 ms of fetch) and the facts thread (4 ms of
+  serial map inserts).
+- Item rounds: seven rounds of fixed costs (derives, a parser call, cfg and scan; 0.9 ms each), and round 0's first
+  waves at 0.5-1 ms each with the parser buffers' prefault thread faulting beside them.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

@@ -345,6 +345,12 @@ parser's results are read in place, the bodies flattened ahead are taken on thre
 `World::into_ctx` lets the driver free the front's world beside codegen (exit 27 -> 20 ms). Measured and dropped: more
 loader workers, the big files' walk split across workers, the body counting pass committed after collect.
 
+**Status (2026-12-12, agent "speed3").** The front's pool jobs are claimed jobs (`concorde_cpu::Pool::run_claimed`:
+workers that start after the caller's share skip the job, so no caller waits for late workers), and once the front has
+its Metal context the shared pool and the item parser's pool leave the utility class for user-initiated (`run.rs`;
+`CONCORDE_POOL_QOS=utility` keeps them), as do pools made later and the loader's workers once the boot's libraries are
+built (`concorde_cpu::after_boot`). Measurements in `docs/SPEED.md` ("Speed round three").
+
 **Status (2026-12-12, agent "front3").** The splice's heap corruption (tests/ui `binding/pat-ranges.rs`: 4.29M rows
 written into columns of 2.95M) came from a parse error the front never reported. `::NUM1 ... ::m::NUM2` is a range
 pattern whose lower bound is a global path; the parser's `Look::Range` (CPU twin and `parse_look.metal`) did not

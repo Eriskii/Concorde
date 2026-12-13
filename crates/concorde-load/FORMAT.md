@@ -155,7 +155,9 @@ their latency. Neither shrinks with more threads, which is why 12 and 17 threads
 With the Metal device created on another thread (`MTLCopyAllDevices`, `bench_load device`): the device is ready at
 about 8.5 ms with the load running against 7.6 ms alone, and the load finishes after it, so the device boot is hidden
 behind the load rather than added to it. The pool threads run at utility QoS, which keeps the device's own threads
-from waiting for cores.
+from waiting for cores, until the boot is done (`concorde_cpu::boot_done`: the libraries registered at start are
+built); each worker then goes up to user-initiated at its next file, since at utility other processes' threads take
+its core first (the load 23.7 -> 21.9 ms at load 18-20).
 
 ## The source buffer and file table
 

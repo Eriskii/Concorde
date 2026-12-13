@@ -38,6 +38,9 @@ concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if rustc::wanted(&args) {
+        // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
+        // wait for another process's GPU lock is not worth a line there.
+        concorde_gpu::quiet_lock_wait();
         return rustc::builds_program(&rustc::args_of(&args));
     }
     let library = args.get(1).is_some_and(|a| a == "build")

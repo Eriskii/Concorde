@@ -69,14 +69,18 @@ restricts borrows), `pattern_type!(T is P)` (its output is
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs), `field_of!(T, f)`
 (core's `macro field_of`, whose body is builtin syntax, is this builtin by its name and crate: its output is the
 container type `T`; the `TY_MACRO` stays over it in bodies, the field path in the call's tokens, `field_of_path`, and
-the checker makes the field representing type, `docs/TYPES.md` rules 520-521). `matches!` and `cfg_if!` are ordinary
+the checker makes the field representing type, `docs/TYPES.md` rules 520-521), `type_ascribe!(e, T)` (core's `macro
+type_ascribe` by its name and crate, as `field_of`: its output is `(e) as T`, which `concorde-check`'s flattener makes
+a parenthesized `e` of type `T`, `docs/TYPES.md` rule 642). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
 position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
 `tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
 two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
-gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg(version("1.50"))` compares with
+gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). A literal's value reads a `\r\n` line ending as `\n`, raw or not, and `\` before one continues the line (rustc
+normalizes the line endings of source files: `emit::unquote` here, `concorde-check` `prep/flatten.rs` for the literals of
+bodies); `include_str!` and `include_bytes!` keep the file's bytes. `cfg(version("1.50"))` compares with
 1.99.1 (or `RUSTC_OVERRIDE_VERSION_STRING`, as rustc). A raw identifier (`r#struct`) can begin an `expr`, `ty`,
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
 raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every

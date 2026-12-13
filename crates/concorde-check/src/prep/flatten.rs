@@ -2,7 +2,7 @@
 
 use crate::ast::{Body, NONE, k, lit};
 use concorde_expand::arena::k as xk;
-use concorde_expand::builtins::BI_FIELD_OF;
+use concorde_expand::builtins::{BI_FIELD_OF, BI_TYPE_ASCRIBE};
 use concorde_expand::driver::Expander;
 
 pub struct Flattener<'a> {
@@ -215,6 +215,21 @@ impl<'a> Flattener<'a> {
             self.b.litval[me as usize] = path.and_then(|p| p.0).map_or(u64::MAX, |v| code(v) as u64);
             for r in self.exp_roots(i).unwrap_or_default() {
                 self.emit(r, me);
+            }
+            self.b.size[me as usize] = self.b.len() as u32 - me;
+            return;
+        }
+        // `type_ascribe!(e, T)` expanded to `(e) as T`: an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`.
+        if kd == xk::E_MACRO
+            && let Some(&e) = ex.exp_of.get(&(i as u32))
+            && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_TYPE_ASCRIBE)
+            && let Some(&[cast]) = self.exp_roots(i).as_deref()
+            && a.kind(cast) == k::E_CAST
+        {
+            let me = self.b.push(k::E_PAREN, k::F_ASCRIBE, NONE, parent, self.span(i));
+            self.b.old[me as usize] = cast as u32;
+            for c in a.children(cast) {
+                self.emit(c, me);
             }
             self.b.size[me as usize] = self.b.len() as u32 - me;
             return;

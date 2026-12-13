@@ -2,7 +2,8 @@
 """Determinism stress: many builds of the same programs by the same compiler must be byte-identical.
 
 usage: determinism.py [--runs N] [--jobs P] [--threads 1,2,4,16,0] [--qos default,utility,background] [--load K]
-                      [--exec R] [--out DIR] [--keep] [--crash-trace] [--set m4 [--pick N] [--only a,b]] [PROGRAM.rs ...]
+                      [--exec R] [--out DIR] [--keep] [--crash-trace] [--set m4 [--pick N] [--only a,b]] [--launches N]
+                      [PROGRAM.rs ...]
 
 Each program is built `--runs` times (default 8), `--jobs` builds at a time (default 4), build i on
 `CONCORDE_THREADS=threads[i % len]` (0: the default, unset), every build with `CONCORDE_BODY_HASH=1` so that it prints
@@ -16,6 +17,8 @@ behaves differently from one run to the next). `--set m4 [--pick N]` takes the p
 their `//@ edition` and `//@ compile-flags`, m11's with `--test`, and their auxiliary crates' manifests made once by
 `run_m1.py`'s `build_aux`). `--crash-trace` builds with
 `CONCORDE_CRASH_TRACE=1`, so that a compiler crash, even one before `main`, leaves a report in the kept stderr.
+`--launches N` first launches the build path N times, `--jobs` at a time, each ending at `main` (a missing file), and
+counts the processes that died of a signal (a race of the boot constructor's threads with dyld showed as 1 in 9,000).
 
 Every build is a fresh `concorde` process, and every one takes the GPU lock for its whole life
 (`concorde_gpu::guard`), so builds of one machine run their GPU parts one at a time: `--jobs` overlaps their CPU parts
@@ -64,6 +67,7 @@ def aux_args(pset, src, out_dir):
     code = open(path).read().rsplit("\nmain()", 1)[0]
     m1 = {"__file__": path, "__name__": "run_m1"}
     exec(compile(code, path, "exec"), m1)
+    m1["CONCORDE"] = CONCORDE
     return m1["build_aux"](pset, src, out_dir, True)
 
 
@@ -122,6 +126,29 @@ def build(prog, i, threads, qos, out_dir, keep):
     return key, stage_hashes(err), err, exe, "%s/%s" % (threads, qos), wall, launch_fails
 
 
+def launch_stress(n, jobs):
+    """`n` launches of the build path that end at `main` (a missing source file: the boot constructor's threads are
+    made, and dyld finishes starting the process), `jobs` at a time: how many died of a signal. A crash before `main`
+    (the boot threads racing dyld's initializers, `concorde-gpu/src/boot/threads.rs`) shows here in a few seconds as a
+    rare signal instead of a build lost now and then."""
+    def one(_):
+        rc, _, err = run([CONCORDE, "build", "/nonexistent/concorde-launch.rs", "-o", "/nonexistent/out"], 60)
+        return rc, err
+    t = time.time()
+    counts, example = collections.Counter(), {}
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        for rc, err in pool.map(one, range(n)):
+            counts[rc] += 1
+            example.setdefault(rc, err)
+    signals = sum(c for rc, c in counts.items() if isinstance(rc, int) and rc < 0)
+    print("launches: %d in %.1f s, exit statuses %s, %d died of a signal" % (n, time.time() - t, dict(counts), signals),
+          flush=True)
+    for rc, err in example.items():
+        if isinstance(rc, int) and rc < 0:
+            print("  signal %d: stderr %r" % (-rc, err[-300:]))
+    return signals
+
+
 def first_difference(a, b):
     """The first stage whose hash differs between two builds' stage lists, or None."""
     db = dict(b)
@@ -155,6 +182,7 @@ def main():
     pset = opt("--set", None)
     pick = int(opt("--pick", "1"))
     only = opt("--only", None)
+    n_launch = int(opt("--launches", "0"))
     keep = "--keep" in args
     global CRASH_TRACE
     CRASH_TRACE = "--crash-trace" in args
@@ -183,6 +211,10 @@ def main():
             print("skipped %s: it needs auxiliary crates (use --set)" % a)
             continue
         progs.append((os.path.dirname(p), os.path.basename(p), edition, flags, os.path.basename(p)[:-3]))
+    if n_launch:
+        bad_launches = launch_stress(n_launch, jobs)
+        if not progs:
+            return 1 if bad_launches else 0
     if not progs:
         print(__doc__)
         return 2

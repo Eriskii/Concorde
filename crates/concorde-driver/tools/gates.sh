@@ -81,7 +81,7 @@ rep=$(CONCORDE_CHAOS=200 CONCORDE_CHECK_REPEAT=3,16,3 CONCORDE_LOWER_REPEAT=2,16
     "$hello" -o "$OUT/rep/hello" 2>&1 | grep -E 'distinct hashes' | sed -E 's/^\[lower repeat\] .*runs, /lower: /; s/^\[repeat beside\] /check: /' |
     tr '\n' ' ')
 frep=$(target/release/examples/front_timing --bodies --defer --repeat 6 2>&1 | grep -E '^repeat:')
-echo "determinism: builds: ${dt:-no summary line (see $OUT/det)} | repeats: ${rep:-none} | ${frep:-front: none}"
+echo "determinism: builds: ${dt:-no summary line (see $OUT/det)} | repeats: ${rep:-none} | front ${frep:-none}"
 case "$dt" in "0 of "*) ;; *) fail=1 ;; esac
 case "$rep" in *"check: 1 distinct"*"lower: 1 distinct"*) ;; *) fail=1 ;; esac
 case "$frep" in *" 1 distinct"*) ;; *) fail=1 ;; esac

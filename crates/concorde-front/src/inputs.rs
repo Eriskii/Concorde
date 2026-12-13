@@ -100,7 +100,8 @@ pub fn intern_names(ex: &mut Expander) -> Names {
 
 /// Crates of the resolver's input: arena ranges, editions, `#![no_core]`/`#![no_std]`, extern preludes.
 pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<CrateInfo> {
-    let n = ex.crates.len();
+    // The spliced crates (all, or the first ones: the host's world of a shared build).
+    let n = m.range.len().min(ex.crates.len());
     let (names, dep_syms, core, std, core_sym, std_sym) =
         (&nm.names, &nm.dep_syms, nm.core, nm.std, nm.core_sym, nm.std_sym);
     let mut out = vec![];
@@ -159,6 +160,12 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
 pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
     let n = ex.hyg.ctx.len();
     let mut out = ctx_crates(ex);
+    // A context of a crate that is not spliced (the program's, in the host's world of a shared build) has no tokens in
+    // the arena; it names no crate here.
+    let n_crates = m.range.len() as u32;
+    for c in out.iter_mut().filter(|c| **c != NONE && **c >= n_crates) {
+        *c = NONE;
+    }
     out.reserve(3 * n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];

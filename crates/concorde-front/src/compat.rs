@@ -58,9 +58,11 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
     let mut file_tok = ld.file_tok.clone();
     file_tok.push(n_tokens as u32);
     let parsed = Parsed { paths, bytes: st.src, file_start, lex, ast, file_tok };
+    // The crates of the staged world (all, or the host's of a shared build: the first ones).
     let specs = ex
         .crates
         .iter()
+        .take(st.crates.len())
         .enumerate()
         .map(|(c, ci)| CrateSpec {
             name: ci.name.clone(),

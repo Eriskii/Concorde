@@ -60,7 +60,27 @@ pub struct Options {
     /// process-wide pool the expander uses).
     pub threads: usize,
     pub max_rounds: usize,
+    /// A program's world shared with its macro host (`run_shared`; docs/ARCHITECTURE.md, "Proc macros").
+    pub share: Option<ShareOpts>,
 }
+
+/// The crates of a world shared by a program and its macro host (`run_shared`), by their index in `Options::libs`.
+/// The libraries are ordered so that the host's crates come first: the host's own libraries, its proc-macro crates
+/// (`Options::pm_host_crates`) and its root, then the program's libraries and the stub crates; the user crate is the
+/// program's. The host's world is every crate up to and including its root.
+#[derive(Clone, Debug)]
+pub struct ShareOpts {
+    pub host_root: usize,
+    /// Per stub crate: its library index and the position of the proc-macro crate it stands for in `pm_host_crates`.
+    pub stubs: Vec<(usize, usize)>,
+    /// The program's world needs the paths and flat bodies of its own crates' bodies only (its check takes the host's
+    /// typed bodies of the others): `World::body_paths` and the side job's second argument say so.
+    pub own_bodies_only: bool,
+}
+
+/// What a shared world's host build gives back to the front (`run_shared`): the Metal context, the loader's output and
+/// the expander, which the program's crates go on with.
+pub type HostBack = (MetalContext, Loaded, Expander);
 
 impl Options {
     pub fn new(library: impl Into<PathBuf>) -> Options {
@@ -82,6 +102,7 @@ impl Options {
             defer_body_paths: false,
             threads: 0,
             max_rounds: 200,
+            share: None,
         }
     }
 }
@@ -112,6 +133,8 @@ pub struct Timings {
     pub collect: f64,
     /// Waiting for `run_with`'s side job after collect.
     pub side_wait: f64,
+    /// A world shared with the macro host (`run_shared`): the host's build and start, between the two worlds.
+    pub host: f64,
     pub total: f64,
 }
 
@@ -119,7 +142,8 @@ impl Timings {
     pub fn report(&self) -> String {
         format!(
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             header paths {:.1} | body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+             header paths {:.1} | body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | \
+             host {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
@@ -134,6 +158,7 @@ impl Timings {
             self.side_wait,
             self.ctx,
             self.wait_helpers,
+            self.host,
             self.total
         )
     }
@@ -161,6 +186,9 @@ pub struct Front {
     pub body_paths_deferred: bool,
     /// With the deferral, every body's paths queued behind collect (`chain.rs`): `World::body_paths` waits for them.
     pub body_paths_pending: Option<concorde_resolve::chained::BodiesBegun>,
+    /// The body leaves whose paths `World::body_paths` makes when not all of `Merged::body_leaves`
+    /// (`ShareOpts::own_bodies_only`).
+    pub path_leaves: Option<Vec<u32>>,
     /// Calls the expander could not resolve (nothing found for their macro name).
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
@@ -206,7 +234,37 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
 pub fn run_with<R: Send>(
     opts: &Options,
     t0: Instant,
-    side: impl FnOnce(&Expander) -> R + Send,
+    side: impl Fn(&Expander) -> R + Sync,
+) -> Result<(Front, R), String> {
+    run_impl(opts, t0, &|ex: &Expander, _| side(ex), None::<fn(Front, R) -> Result<HostBack, String>>)
+}
+
+/// A program and its macro host in one world (`Options::share`, docs/ARCHITECTURE.md, "Proc macros"): one load and one
+/// expander for the std graph, the host's crates and the program's. The host's crates expand first while the program's
+/// wait; their macro lists fill the stub crates (`Expander::pm_fill`); the program's crates expand but their proc macros;
+/// the bodies of every crate that cannot see a proc macro's output are parsed and expanded. Then `host` gets the host's
+/// world (every crate up to the host's root: the same nodes and defs as in the whole world, which ends with the
+/// program's crates) with `side`'s result over it, builds and starts the host, and gives back the context, the loader's
+/// output and the expander. The program's proc macros then expand on the host, the remaining bodies are parsed, and
+/// the whole world is returned as `run_with` returns it. `side`'s second argument is the first crate whose bodies the
+/// world needs flat (`ShareOpts::own_bodies_only`), `None` for all.
+pub fn run_shared<R: Send>(
+    opts: &Options,
+    t0: Instant,
+    side: impl Fn(&Expander, Option<u16>) -> R + Sync,
+    host: impl FnOnce(Front, R) -> Result<HostBack, String>,
+) -> Result<(Front, R), String> {
+    if opts.share.is_none() || opts.pm.is_none() {
+        return Err("run_shared: no shared world in the options".into());
+    }
+    run_impl(opts, t0, &side, Some(host))
+}
+
+fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front, R) -> Result<HostBack, String>>(
+    opts: &Options,
+    t0: Instant,
+    side: &S,
+    mut host: Option<H>,
 ) -> Result<(Front, R), String> {
     let mut tm = Timings::default();
     // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
@@ -219,8 +277,9 @@ pub fn run_with<R: Send>(
     let threads = opts.threads;
     let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
     // A program with proc macros runs its front beside its macro host's build, which it waits for: until its proc
-    // macros' turn its threads take the cores the host's build leaves (`Utility`, pools of its own).
-    let beside = opts.pm.is_some();
+    // macros' turn its threads take the cores the host's build leaves (`Utility`, pools of its own). In a world shared
+    // with the host there is no other build: the host's is this front's first part.
+    let beside = opts.pm.is_some() && opts.share.is_none();
     if beside {
         concorde_cpu::set_beside(true);
     }
@@ -261,7 +320,7 @@ pub fn run_with<R: Send>(
 
     let t = Instant::now();
     let span = trace::span("front: adapt");
-    let map = CrateMap::new(&ld);
+    let mut map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
     if beside {
         // Not the shared pool, which the host's build uses (one job at a time).
@@ -286,6 +345,14 @@ pub fn run_with<R: Send>(
             .collect();
         ex.pm_setup(pm.host.clone(), crates);
     }
+    // A world shared with the host: the program's crates start after the host's root (expander ids).
+    let program_lo: Option<u16> = match &opts.share {
+        Some(s) => match map.to_ex.get(n_std + s.host_root) {
+            Some(&c) if c != u32::MAX => Some(c as u16 + 1),
+            _ => return Err("shared world: the proc-macro host's root was not loaded".into()),
+        },
+        None => None,
+    };
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
@@ -366,16 +433,22 @@ pub fn run_with<R: Send>(
     // program's front runs while its macro host is still being built.
     let pm_split = opts.pm.is_some();
     ex.pm_hold(pm_split);
+    // A shared world: the program's crates wait until the host's crates have listed their macros (below).
+    ex.pm_hold_crates(program_lo);
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
     // From here to the end of the bodies, the CPU parser's dropped buffers are zeroed and kept for the next parse
     // (`concorde_cpu::recycle_start`): each round of macro outputs maps its buffers fresh otherwise, and faults them in
     // on every parser thread at once. `CONCORDE_FRONT_RECYCLE=0` turns it off.
-    let recycling = std::env::var_os("CONCORDE_FRONT_RECYCLE").is_none_or(|v| v != "0").then(Recycling::start);
+    let mut recycling = std::env::var_os("CONCORDE_FRONT_RECYCLE").is_none_or(|v| v != "0").then(Recycling::start);
     let (cols, tb) = (prefault.join(), prefault_toks.join());
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
     let warm = upload::make_resident(&ctx, &words, &tbytes, &[])?;
+    drop(words);
+    // What the splice and the GPU stages of the (first) world take: the columns, the token buffers, the type stage's
+    // tables, and the batches that make them resident.
+    let mut tail = Some(Tail { cols, tb, reserve: reserve.take(), warm: Some((warm, warm_tables)), est });
     // While the early body batch runs, the GPU is busy anyway.
     if pump && early.is_none() {
         concorde_gpu::boot::pump_start();
@@ -383,8 +456,42 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: item expansion rounds 1..");
     let mut rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     drop(span);
+    let mut decls_made = false;
+    if let (Some(sh), Some(lo)) = (&opts.share, program_lo) {
+        // The host's crates are expanded: their macro lists (as a host build's front makes them) fill the stub crates,
+        // and the program's crates expand but their proc macros.
+        let _span = trace::span("front: proc-macro declarations, stub crates, the program's item rounds");
+        let krates = ex_ids(&map, n_std, &opts.pm_host_crates);
+        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
+        let fills: Vec<(u16, Vec<concorde_expand::procmacro::PmDecl>)> = sh
+            .stubs
+            .iter()
+            .filter_map(|&(lib, j)| {
+                let c = *map.to_ex.get(n_std + lib).filter(|&&c| c != u32::MAX)?;
+                Some((c as u16, decls.iter().filter(|d| d.0 == j as u32).map(|d| d.1.clone()).collect()))
+            })
+            .collect();
+        // The program's files, scanned again for attribute macros (their names are known now).
+        let scan: Vec<(usize, usize)> = ld
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| map.to_ex.get(f.crate_id as usize).is_some_and(|&c| c != u32::MAX && c >= lo as u32))
+            .map(|(i, _)| ld.file_node[i])
+            .filter(|&r| r != u32::MAX && (r as usize) < ex.arena.len())
+            .map(|r| (r as usize, ex.arena.end(r as usize)))
+            .collect();
+        ex.pm_fill(&mut syn, fills, &scan)?;
+        if let Some(tx) = &opts.pm_decls {
+            let _ = tx.send(decls);
+        }
+        decls_made = true;
+        ex.pm_hold_crates(None);
+        rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
+    }
     let mut body_stats = None;
     let mut early = early;
+    let mut header_types = concorde_expand::driver::BodyStats::default();
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
@@ -400,6 +507,34 @@ pub fn run_with<R: Send>(
             body_stats = Some(crate::bodies::expand_all_but(&mut ex, &mut syn, gpu, early.take(), room, &skip)?);
             tm.bodies = ms(tb);
         }
+        if let (Some(host), Some(lo)) = (host.take(), program_lo) {
+            // A shared world: the host's crates are done. Their world (every crate up to the host's root) goes to the
+            // host's build, which starts the host and gives back what the program's crates go on with.
+            let span = trace::span("front: header type macros (the host's world)");
+            header_types = ex.expand_header_types(&mut syn, 8)?;
+            drop(span);
+            syntax_errors(&ex)?;
+            missing_modules(&ld, &ex, Some(lo))?;
+            tm.expand = ms(t) - tm.bodies;
+            // The parser's dropped buffers are not kept past the host's world.
+            drop(recycling.take());
+            let stats = Made { rounds, body_stats: body_stats.clone(), header_types: header_types.clone() };
+            let first = tail.take().expect("the first world's buffers");
+            let w = (Some(lo as usize), None);
+            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, stats, w, side)?;
+            let tw = Instant::now();
+            let (c, l, e) = {
+                let _span = trace::span("front: the proc-macro host's build and start");
+                host(front, r)?
+            };
+            (ctx, ld, ex) = (c, l, e);
+            map = CrateMap::new(&ld);
+            tm.host = ms(tw);
+            // The GPU idled while the host's back end ran on the CPU: its clocks climb again before the program's world.
+            if pump {
+                concorde_gpu::boot::pump_start();
+            }
+        }
         let _span = trace::span("front: proc macros and the rounds after them");
         // From here on the program's build is the one that matters.
         concorde_cpu::set_beside(false);
@@ -411,9 +546,10 @@ pub fn run_with<R: Send>(
     }
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
-    let header_types = ex.expand_header_types(&mut syn, 8)?;
+    let more = ex.expand_header_types(&mut syn, 8)?;
+    header_types.add(&more);
     drop(span);
-    if !opts.pm_host_crates.is_empty() {
+    if !opts.pm_host_crates.is_empty() && !decls_made {
         let _span = trace::span("front: proc-macro declarations");
         let krates: Vec<u16> = opts
             .pm_host_crates
@@ -437,8 +573,7 @@ pub fn run_with<R: Send>(
         harness_crate = Some(krate);
     }
     syntax_errors(&ex)?;
-    let unresolved_calls = ex.pending_calls();
-    tm.expand = ms(t) - tm.bodies;
+    tm.expand = ms(t) - tm.bodies - tm.host;
     if opts.bodies {
         let t = Instant::now();
         let _span = trace::span("front: bodies");
@@ -455,19 +590,90 @@ pub fn run_with<R: Send>(
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }
-    missing_modules(&ld, &ex)?;
+    missing_modules(&ld, &ex, None)?;
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }
     drop(recycling);
+    let tail = match tail.take() {
+        Some(t) => t,
+        None => Tail::fresh(&ctx, &ex)?,
+    };
+    let stats = Made { rounds, body_stats, header_types };
+    // The program's world of a shared build may need only its own bodies' paths.
+    let own = program_lo.filter(|_| opts.share.as_ref().is_some_and(|s| s.own_bodies_only));
+    world_of(opts, t0, ctx, ld, map, ex, tm, tail, stats, (None, own), side)
+}
 
+/// The buffers the splice and the GPU stages of a world take: the splice's columns, the token buffers, the type
+/// stage's tables (made early and made resident during the expansion, for the first world) and the batches that make
+/// them resident.
+struct Tail {
+    cols: splice::Cols,
+    tb: upload::TokBufs,
+    reserve: Option<concorde_ty::Reserve>,
+    warm: Option<(concorde_gpu::PendingBatch, concorde_gpu::PendingBatch)>,
+    /// The splice's room: an upper bound of the arena it makes.
+    est: usize,
+}
+
+impl Tail {
+    /// Buffers for the expander's arena and tokens as they are now (the second world of a shared build).
+    fn fresh(ctx: &MetalContext, ex: &Expander) -> Result<Tail, String> {
+        let n = ex.arena.len();
+        Ok(Tail {
+            cols: splice::Cols::alloc(ctx, n)?,
+            tb: upload::TokBufs::alloc(ctx, ex)?,
+            reserve: Some(concorde_ty::Reserve::new(ctx, n)?),
+            warm: None,
+            est: n,
+        })
+    }
+}
+
+/// What the expansion made, for `Front`.
+struct Made {
+    rounds: usize,
+    body_stats: Option<concorde_expand::driver::BodyStats>,
+    header_types: concorde_expand::driver::BodyStats,
+}
+
+/// Expander ids of the libraries `libs` (indices in `Options::libs`) that were loaded.
+fn ex_ids(map: &CrateMap, n_std: usize, libs: &[usize]) -> Vec<u16> {
+    libs.iter().filter_map(|&i| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| c as u16)).collect()
+}
+
+/// The rest of the front once the crates `..limit` (all with `None`) are expanded: the splice of those crates, the
+/// inputs of the GPU stages, resolve, the header pass (or every body's paths) and collect, with `side` over the
+/// expander beside them.
+#[allow(clippy::too_many_arguments)]
+fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
+    opts: &Options,
+    t0: Instant,
+    ctx: MetalContext,
+    ld: Loaded,
+    map: CrateMap,
+    mut ex: Expander,
+    mut tm: Timings,
+    tail: Tail,
+    made: Made,
+    crates: (Option<usize>, Option<u16>),
+    side: &S,
+) -> Result<(Front, R), String> {
+    // The crates spliced (`..limit`, all with `None`), and the first crate whose bodies get their paths (all with `None`).
+    let (limit, own) = crates;
+    let Tail { cols, tb, reserve, warm, est } = tail;
+    let mut reserve = reserve;
+    let unresolved_calls = ex.pending_calls();
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
     // splices.
     let t = Instant::now();
     let span = trace::span("front: names, upload prep");
     let nm = inputs::intern_names(&mut ex);
-    warm.wait()?;
-    warm_tables.wait()?;
+    if let Some((warm, warm_tables)) = warm {
+        warm.wait()?;
+        warm_tables.wait()?;
+    }
     // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
     // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
     // them. `CONCORDE_FRONT_RESOLVE_RESERVE=0` leaves them to the resolver.
@@ -491,7 +697,7 @@ pub fn run_with<R: Send>(
     let (merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
         let _span = trace::span("front: splice");
-        let r = splice::splice(&ex, &ld, &map, cols);
+        let r = splice::splice(&ex, &ld, &map, cols, limit);
         tm.splice = ms(t);
         r
     })?;
@@ -513,7 +719,12 @@ pub fn run_with<R: Send>(
     // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
     // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down
     // from about 11 to 17-21 ms: both allocate and fault in memory.)
-    let side = crate::side::Side::start(&ex, side);
+    let side = crate::side::Side::start(&ex, move |e: &Expander| side(e, own));
+    // The bodies whose paths are made (`World::body_paths`): with `own`, those of its crates on (the last ones).
+    let path_leaves: Option<Vec<u32>> = own.and_then(|c| merged.range.get(c as usize)).map(|r| {
+        let lo = r.0;
+        merged.body_leaves.iter().copied().filter(|&l| l >= lo).collect()
+    });
     tm.stage += ms(t);
 
     if std::env::var_os("CONCORDE_FRONT_CPU_RESOLVE").is_some() {
@@ -535,7 +746,7 @@ pub fn run_with<R: Send>(
     let (mut chained, mut body_paths_pending) = (None, None);
     let resolved = if body_paths_deferred && !twice && crate::chain::enabled() {
         let reserves = (resolve_reserve, reserve.take().unwrap());
-        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, reserves, &mut tm)?;
+        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, &mut tm)?;
         chained = Some(c.lowered);
         body_paths_pending = c.bodies;
         c.resolved
@@ -624,12 +835,13 @@ pub fn run_with<R: Send>(
         resolved,
         lowered,
         cfg_attr,
-        rounds,
-        body_stats,
-        header_types,
+        rounds: made.rounds,
+        body_stats: made.body_stats,
+        header_types: made.header_types,
         body_paths,
         body_paths_deferred,
         body_paths_pending,
+        path_leaves,
         unresolved_calls,
         diags,
         timings: tm,
@@ -640,7 +852,8 @@ pub fn run_with<R: Send>(
 /// A `mod name;` whose file is not there (`Loaded::missing_mods`) fails the build if its declaration is still there after
 /// expansion: rustc loads the file when expansion reaches the declaration, which an attribute macro consuming the module
 /// around it (`#[attr] mod m { mod gone; }`) never lets happen.
-fn missing_modules(ld: &Loaded, ex: &Expander) -> Result<(), String> {
+/// With `limit`, only the crates before that expander id (the host's world of a shared build).
+fn missing_modules(ld: &Loaded, ex: &Expander, limit: Option<u16>) -> Result<(), String> {
     let live = |node: u32| {
         let (mut n, mut steps) = (node, 0);
         // Up the parents (a forest: bounded by the arena's size).
@@ -657,6 +870,11 @@ fn missing_modules(ld: &Loaded, ex: &Expander) -> Result<(), String> {
         .missing_mods
         .iter()
         .filter(|(m, _)| ld.modules.get(*m as usize).is_none_or(|r| r.decl_node == u32::MAX || live(r.decl_node)))
+        .filter(|(m, _)| {
+            let Some(lim) = limit else { return true };
+            let node = ld.modules.get(*m as usize).map_or(u32::MAX, |r| r.decl_node);
+            node == u32::MAX || (node as usize) >= ex.arena.len() || ex.crate_of(node) < lim
+        })
         .map(|(_, msg)| msg.as_str())
         .collect();
     match kept.is_empty() {
@@ -725,7 +943,8 @@ fn more(first: String, n: usize) -> String {
     if n > 1 { format!("{first} (and {} more)", n - 1) } else { first }
 }
 
-/// The world but its Metal context (`World::into_parts`): held only to be freed.
+/// The world but its Metal context (`World::into_parts`): held to be freed, or (the host's world of a shared build,
+/// `run_shared`) to give the expander and the loader's output back to the front.
 pub struct WorldRest(Box<RestParts>);
 
 type RestParts = (
@@ -763,6 +982,22 @@ impl WorldRest {
             drop(rest);
         });
     }
+
+    /// The expander and the loader's output, which the front of a shared build goes on with (`run_shared`); the rest
+    /// is freed on a thread of its own.
+    pub fn into_front(self) -> (Expander, Loaded) {
+        /// The rest on its way to the thread that frees it.
+        struct Part<T>(T);
+        // SAFETY: as in `free`: each part is dropped by one thread and touched by no other.
+        unsafe impl<T> Send for Part<T> {}
+        let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
+        let rest = Part((corpus, resolved, lowered, bodies, merged_old, deferred));
+        std::thread::spawn(move || {
+            let rest = rest;
+            drop(rest);
+        });
+        (ex, ld)
+    }
 }
 
 pub struct World {
@@ -789,7 +1024,8 @@ impl Front {
     pub fn into_world(self) -> Result<World, String> {
         let t = Instant::now();
         let (corpus, hyg) = crate::compat::corpus(&self.ctx, &self.ex, &self.ld, self.staged)?;
-        let deferred = self.body_paths_deferred.then_some((self.merged.body_leaves, hyg));
+        let leaves = self.path_leaves.unwrap_or(self.merged.body_leaves);
+        let deferred = self.body_paths_deferred.then_some((leaves, hyg));
         Ok(World {
             ctx: self.ctx,
             corpus,

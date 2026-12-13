@@ -71,12 +71,17 @@ impl Expander {
     /// before it does, as in rustc, where the outer attribute goes first.
     pub(crate) fn pm_held_items(&self) -> std::collections::HashSet<u32> {
         let Some(pm) = self.pm.as_ref() else { return Default::default() };
-        pm.attr_pending
+        let mut held: std::collections::HashSet<u32> = pm
+            .attr_pending
             .iter()
             .chain(&pm.body_targets)
             .copied()
             .filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i))
-            .collect()
+            .collect();
+        // The roots of the held crates (`pm_hold_crates`): everything in them is below one.
+        let from = pm.held_from as usize;
+        held.extend(self.crates.iter().skip(from).map(|c| c.root).filter(|&r| r != NO_NODE));
+        held
     }
 
     /// Whether `node` is one of `held` or inside one.

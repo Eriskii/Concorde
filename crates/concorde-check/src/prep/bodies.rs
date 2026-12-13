@@ -497,7 +497,8 @@ fn fingerprint(ex: &Expander, at: &str) {
 }
 
 /// The anonymous consts of item types (`Facts::sig_consts`, `anon.rs`), each parsed, expanded, flattened and resolved
-/// as `fn() -> usize { expr }` with its item's scope and generics (`Body::sig_len` names the header node).
+/// as `fn() -> usize { expr }` with its item's scope and generics (`Body::sig_len` names the header node). Those of the
+/// items `skip` names are left out (another world checked them: a shared world's macro host, concorde-driver).
 pub fn prepare_sig_consts(
     ex: &mut Expander,
     w: &WorldRefs<'_>,
@@ -505,10 +506,11 @@ pub fn prepare_sig_consts(
     src: &mut BodySrc,
     facts: &Facts,
     sworld: &SWorld,
+    skip: &(dyn Fn(u32) -> bool + Sync),
 ) -> Result<Vec<Body>, String> {
     let ast = &w.corpus.parsed.ast;
     let mut picked = vec![];
-    for &(owner, len) in &facts.sig_consts {
+    for &(owner, len) in facts.sig_consts.iter().filter(|s| !skip(s.0)) {
         // A field's length is found in its struct, union or enum (through the variant).
         let mut item = owner;
         for _ in 0..2 {

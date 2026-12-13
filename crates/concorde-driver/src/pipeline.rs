@@ -191,33 +191,27 @@ fn check_on_gpu() -> bool {
     std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
 }
 
-fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
-    if check_on_gpu() {
-        // The type checker's kernels compile on the boot threads while the front half runs.
-        concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
-    }
+/// What the stages of a build need of its crates besides `Cfg`: the user crate's root as found and as named, its
+/// crate name, and the library crates the build links (by their index in the front's `Options::libs`).
+pub(crate) struct Crates<'a> {
+    pub abs: std::path::PathBuf,
+    pub shown: String,
+    pub name: String,
+    /// `<sysroot>/lib/rustlib/src/rust/`, stripped from std's paths.
+    pub strip: String,
+    pub libs: Vec<(usize, &'a crate::libs::Manifest)>,
+}
+
+/// The front's options for the user crate `cr` and the libraries `libs` (with their dependencies, by index in
+/// `libs`), and `user_externs` (the user crate's dependencies among them).
+pub(crate) fn front_options(
+    cfg: &Cfg,
+    cr: &Crates<'_>,
+    user_src: &str,
+    libs: &[(&crate::libs::Manifest, Vec<(String, usize)>)],
+    user_externs: Vec<(String, usize)>,
+) -> Options {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
-    let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
-    let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
-    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
-    // `--crate-name` or `#![crate_name]` says otherwise.
-    let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
-    let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
-    // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
-    let mut graph = crate::libs::graph(&abs, cfg)?;
-    // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host is
-    // built on a thread of its own and started; each becomes a stub crate here as soon as the host's build has listed
-    // the macros, and this build runs beside the host's (`pm.rs`).
-    let used = crate::pm::used(&graph, cfg.pm_host)?;
-    let pm = if !used.is_empty() {
-        let span = trace::span("proc-macro host: wait for its macro list");
-        let p = crate::pm::prepare(cfg, &mut graph, &used, t0)?;
-        drop(span);
-        sc.stage("proc-macro host: its build's macro list (then this build starts beside it)", p.list_ms);
-        Some(p)
-    } else {
-        None
-    };
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -228,8 +222,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     // still resolves what collect needs (its header pass). `CONCORDE_DEFER_BODY_PATHS=0` makes them in the front.
     opts.defer_body_paths = std::env::var_os("CONCORDE_DEFER_BODY_PATHS").is_none_or(|v| v != "0");
     opts.user = Some(UserCrate {
-        name,
-        root: abs.clone(),
+        name: cr.name.clone(),
+        root: cr.abs.clone(),
         edition: cfg.edition,
         // rustc's `debug_assertions`, `overflow_checks` and `ub_checks`, one by one.
         debug: false,
@@ -238,12 +232,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         cfgs: cfg.user_cfgs().into_iter().chain(cfg.test.is_some().then(|| "test".to_string())).collect(),
     });
     // The root as `file!` and `Location`s show it: as named here, after `--remap-path-prefix`.
-    let shown = cfg.shown_path(&cfg.file);
-    opts.user_given = Some(shown.clone());
-    opts.libs = graph
-        .libs
+    opts.user_given = Some(cr.shown.clone());
+    opts.libs = libs
         .iter()
-        .zip(&graph.deps)
         .map(|(m, deps)| LibCrate {
             krate: UserCrate {
                 name: m.name.clone(),
@@ -257,19 +248,60 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
             env: m.env.clone(),
         })
         .collect();
-    opts.libs_given = graph.libs.iter().map(|m| m.given.clone()).collect();
-    opts.user_externs = graph.user.clone();
+    opts.libs_given = libs.iter().map(|(m, _)| m.given.clone()).collect();
+    opts.user_externs = user_externs;
     // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
     // it through libtest's harness) compiles it too.
-    opts.test = cfg.test.is_some()
-        || names_extern_crate(&user_src, "test")
-        || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
+    let lib_names = |name: &str| {
+        libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, name)))
+    };
+    opts.test = cfg.test.is_some() || names_extern_crate(user_src, "test") || lib_names("test");
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
-    opts.proc_macro = names_extern_crate(&user_src, "proc_macro")
-        || graph
-            .libs
-            .iter()
-            .any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "proc_macro")));
+    opts.proc_macro = names_extern_crate(user_src, "proc_macro") || lib_names("proc_macro");
+    opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
+    opts
+}
+
+fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
+    if check_on_gpu() {
+        // The type checker's kernels compile on the boot threads while the front half runs.
+        concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
+    }
+    let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
+    let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
+    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
+    // `--crate-name` or `#![crate_name]` says otherwise.
+    let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
+    let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
+    // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
+    let mut graph = crate::libs::graph(&abs, cfg)?;
+    // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host and
+    // this build share one world (`pm/share.rs`), compiled in this process; or (`CONCORDE_PM_SHARE=0`, and what the
+    // shared world does not support) the host is built on a thread of its own and started, each proc-macro crate
+    // becomes a stub crate here as soon as the host's build has listed the macros, and this build runs beside the
+    // host's (`pm/mod.rs`).
+    let used = crate::pm::used(&graph, cfg.pm_host)?;
+    let shown = cfg.shown_path(&cfg.file);
+    if !used.is_empty() && !cfg.pm_host && crate::pm::share::enabled() {
+        let cr =
+            Crates { abs: abs.clone(), shown: shown.clone(), name: name.clone(), strip: strip.clone(), libs: vec![] };
+        if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, &user_src, &graph, &used)? {
+            return Ok(files);
+        }
+    }
+    let pm = if !used.is_empty() {
+        let span = trace::span("proc-macro host: wait for its macro list");
+        let p = crate::pm::prepare(cfg, &mut graph, &used, t0)?;
+        drop(span);
+        sc.stage("proc-macro host: its build's macro list (then this build starts beside it)", p.list_ms);
+        Some(p)
+    } else {
+        None
+    };
+    let libs: Vec<(&crate::libs::Manifest, Vec<(String, usize)>)> =
+        graph.libs.iter().zip(&graph.deps).map(|(m, d)| (m, d.clone())).collect();
+    let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect() };
+    let mut opts = front_options(cfg, &cr, &user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
     if cfg.pm_host {
         opts.proc_macro = true;
@@ -277,34 +309,11 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         opts.pm_host_crates = graph.user.iter().map(|d| d.1).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
         opts.pm_decls = cfg.pm_decls.clone();
     }
-    opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
     let span = trace::span("front");
-    // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
-    let threads = cfg.threads;
-    // The item nodes by token on a thread of their own beside the flattening (the side job must end before collect:
-    // the two one after the other ended 3-7 ms before it).
-    let (front, (pre, items)) = run_with(&opts, t0, |ex| {
-        std::thread::scope(|s| {
-            let items = s.spawn(|| {
-                let _s = trace::span("item nodes by token (beside the front)");
-                concorde_check::prep::items_by_tok(ex)
-            });
-            let s = trace::span("flatten ahead (beside the front)");
-            let pre = concorde_check::prep::preflat::enabled()
-                .then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads));
-            drop(s);
-            (pre, items.join().expect("item nodes thread"))
-        })
-    })?;
+    let sj = side_job(cfg.threads);
+    let (front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
     drop(span);
-    // `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
-    if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
-        for d in &front.diags {
-            let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
-            eprintln!("expand: crate {cr}: {}", d.msg);
-        }
-    }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     // The program's back end runs once the host is up (its build's error fails this one).
     if let Some(p) = &pm {
@@ -313,6 +322,75 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         sc.stage_sub("of which the front's invocations waited for it", p.front_wait_ms());
         sc.stage_sub("of which this build waited for it after its front", waited);
         sc.stage_sub("the GPU lock's wait (another process held it), in both", concorde_gpu::lock_wait_ms());
+    }
+    back(cfg, sc, &cr, front, side, false, None).map(|b| b.user_files)
+}
+
+/// What the front's side job makes (`side_job`): the bodies flattened ahead, and the item nodes by token.
+pub(crate) type Side = (Option<concorde_check::prep::preflat::PreFlat>, std::collections::HashMap<u32, u32>);
+
+/// The front's side job: every body flattened while the front's last stages run (`concorde_check::prep::preflat`; with
+/// `from`, those of the crates from that expander id on), and the item nodes by token on a thread of its own beside the
+/// flattening (the side job must end before collect: the two one after the other ended 3-7 ms before it).
+pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expander, Option<u16>) -> Side + Sync {
+    move |ex, from| {
+        std::thread::scope(|s| {
+            let items = s.spawn(|| {
+                let _s = trace::span("item nodes by token (beside the front)");
+                concorde_check::prep::items_by_tok(ex)
+            });
+            let s = trace::span("flatten ahead (beside the front)");
+            let pre = concorde_check::prep::preflat::enabled()
+                .then(|| concorde_check::prep::preflat::PreFlat::build_from(ex, threads, from));
+            drop(s);
+            (pre, items.join().expect("item nodes thread"))
+        })
+    }
+}
+
+/// What `back` gives back: the user crate's source files (its dep-info) and, when asked (the macro host of a shared
+/// world), the Metal context, the loader's output and the expander, which the program's front goes on with, and the
+/// host's typed bodies, which the program's check takes.
+pub(crate) struct BackOut {
+    pub user_files: Vec<std::path::PathBuf>,
+    pub keep: Option<concorde_front::run::HostBack>,
+    pub typed: Option<HostTyped>,
+}
+
+/// What the macro host's back end of a shared world leaves for the program's (`pm/share.rs`): its final interner of the
+/// check and its typed bodies, which the program's check takes instead of checking the std graph again
+/// (`concorde_check::remap`), and what maps the defs its check made up (opaque types, closures) to the program's.
+pub(crate) struct HostTyped {
+    pub tcx: concorde_ty::solve_cpu::Tcx,
+    pub typed: Arc<concorde_ty::solve_cpu::tcx::FxMap<u32, Arc<concorde_check::typed::TypedBody>>>,
+    pub sig_consts: Arc<concorde_ty::solve_cpu::tcx::FxMap<(u32, u32), Arc<concorde_check::typed::TypedBody>>>,
+    pub verdicts: concorde_ty::solve_cpu::tcx::FxMap<u32, Verdict>,
+    /// The resolver's defs (the same in the program's world), and all its solver world's defs (closures follow).
+    pub n_real: u32,
+    pub n_defs: u32,
+    /// Per opaque type its preparation made (`n_real..n_defs`): its parent and node.
+    pub synth: Vec<(u32, u32)>,
+}
+
+/// Everything after the front: tables, bodies, the type check, lowering, code generation, for the crates `cr`.
+pub(crate) fn back(
+    cfg: &Cfg,
+    sc: &mut Score,
+    cr: &Crates<'_>,
+    front: concorde_front::Front,
+    side: Side,
+    keep: bool,
+    from_host: Option<HostTyped>,
+) -> Result<BackOut, String> {
+    let (pre, items) = side;
+    let Crates { abs, shown, strip, .. } = cr;
+    let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
+    // `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
+    if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
+        for d in &front.diags {
+            let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
+            eprintln!("expand: crate {cr}: {}", d.msg);
+        }
     }
     sc.notes.push(format!("front: {}", front.timings.report()));
     FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
@@ -343,7 +421,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let env_table = env_mode != "0";
     let user = user_crate(&dump)?;
     // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
-    let lib_ids = lib_crates(&world.ld, graph.libs.len());
+    let lib_ids = lib_crates(&world.ld, &cr.libs);
     // The files of the user crate (the loader's last crate): what its dep-info lists.
     let user_files = {
         let last = world.ld.crates.len().saturating_sub(1);
@@ -356,7 +434,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         files.chain(data.map(|d| d.path.clone())).collect()
     };
     // The user crate's entry first (its `Location` paths), then the libraries'.
-    let name = opts.user.as_ref().map_or("", |u| u.name.as_str());
+    let name = cr.name.as_str();
     let user_entry = concorde_lower::inst::LibKrate {
         krate: user,
         file: shown.clone(),
@@ -365,7 +443,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         disambiguator: crate::libs::disambiguator(name, &cfg.metadata),
     };
     let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
-        .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
+        .chain(cr.libs.iter().zip(&lib_ids).filter_map(|((_, m), id)| {
             let krate = (*id)?;
             let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
             let disambiguator = crate::libs::disambiguator(&m.name, &m.metadata);
@@ -389,9 +467,16 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         })
     });
     let specs = &world.corpus.specs;
+    // In a world shared with the macro host, the bodies the host's check typed are taken from it: only the others are
+    // prepared and checked here, and get param envs (`CONCORDE_PM_SHARE_ENVS=all`: every body's).
+    let host_typed = from_host.as_ref().map(|h| &*h.typed);
+    let all_envs = std::env::var_os("CONCORDE_PM_SHARE_ENVS").is_some_and(|v| v == "all");
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
-        let defs = body_defs(f, sw, &linked);
+        let mut defs = body_defs(f, sw, &linked);
+        if let Some(h) = host_typed.filter(|_| !all_envs) {
+            defs.retain(|d| !h.contains_key(d));
+        }
         (linked, defs)
     };
     // Every body's paths are still being made (`World::body_paths`: the GPU's share queued behind collect in the front,
@@ -453,6 +538,20 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
 
     // Which crates, which bodies (picked by the tables' thread).
     let (sw, tcx, (linked, defs)) = early.get().expect("the tables put the solver world");
+    // In a world shared with the macro host, the bodies the host's check typed are taken from it: only the others are
+    // prepared and checked here.
+    let (own, hosts): (Vec<u32>, Vec<u32>);
+    let (defs, host_defs): (&[u32], &[u32]) = match &from_host {
+        Some(h) => {
+            own = defs.iter().copied().filter(|d| !h.typed.contains_key(d)).collect();
+            hosts = body_defs(&tables.facts, sw, linked).into_iter().filter(|d| h.typed.contains_key(d)).collect();
+            (&own, &hosts)
+        }
+        None => (defs, &[]),
+    };
+    // The signature consts of the host's world (its defs) are the host's too.
+    let host_n_real = from_host.as_ref().map_or(0, |h| h.n_real);
+    let from_host_def = |d: u32| d < host_n_real;
     sc.crates = world.corpus.specs.iter().zip(linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
 
     // Parse, expand, flatten, resolve: one batch.
@@ -541,7 +640,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
                 // (The import thread waits for the bodies: they are handed over however the preparation ends.)
                 let give = SigGive(&beside);
                 let span = trace::span("signature consts: prepare (beside the check)");
-                let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw);
+                let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw, &from_host_def);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
                 ahead = Ahead::make(&world.ctx);
@@ -599,11 +698,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     sc.inner_items = batch.inner_items;
     sc.bodies_with_items = batch.bodies_with_items;
     sc.unexpanded = batch.unexpanded;
-    let body_defs: Vec<u32> = match &checked {
+    let mut body_defs: Vec<u32> = match &checked {
         Some((_, _, defs)) => defs.clone(),
         None => batch.bodies.iter().map(|b| b.def).collect(),
     };
     sc.prepared = body_defs.len();
+    // The bodies the macro host's check typed are lowered here too (all of them are this build's roots).
+    body_defs.extend_from_slice(host_defs);
     let mut body_kind: Vec<(u32, bool)> = body_defs.iter().map(|&d| (d, is_const(&p.sworld, d))).collect();
     body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
@@ -700,7 +801,51 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
             .collect();
         crate::score::fail_list(&v, true);
     }
-    let Shared { ordered, by_def, closures } = shared;
+    // The macro host's world (`keep`): its verdicts, for the program's scoreboard.
+    let verdicts: concorde_ty::solve_cpu::tcx::FxMap<u32, Verdict> = match keep {
+        true => shared.ordered.iter().zip(&tr.verdicts).map(|(tb, v)| (tb.def, v.clone())).collect(),
+        false => Default::default(),
+    };
+    let Shared { ordered, mut by_def, mut closures } = shared;
+    // The program of a shared world: the host's typed bodies of the crates it links, into this world's interner.
+    let mut host_sig = vec![];
+    let mut taken = vec![];
+    if let Some(h) = from_host {
+        let t = Instant::now();
+        let span = trace::span("the macro host's typed bodies");
+        let st = crate::pm::share::take_typed(h, &mut p.tcx, &p.sworld, dump.defs.len() as u32, host_defs)?;
+        by_def.reserve(st.typed.len());
+        for (d, tb) in st.typed {
+            for c in &tb.closures {
+                closures.insert(c.def, (d, c.node));
+            }
+            taken.push(d);
+            by_def.insert(d, tb);
+        }
+        for v in st.verdicts {
+            match v {
+                Verdict::Clean => sc.clean += 1,
+                Verdict::Unsupported(u) => sc.fail(2, format!("unsupported: {u}")),
+                Verdict::ErrorType(k) => sc.fail(2, format!("error type at {k}")),
+                Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
+            }
+        }
+        host_sig = st.sig_consts;
+        let st_note = st.note;
+        // The bodies the host typed are this build's too (its front parsed them).
+        sc.checked += taken.len();
+        sc.with_body += taken.len();
+        sc.parsed += taken.len();
+        sc.prepared += taken.len();
+        sc.stage("the macro host's typed bodies, into this world's interner [cpu]", ms(t));
+        sc.notes.push(format!(
+            "from the macro host: {} typed bodies, {} signature consts ({})",
+            taken.len(),
+            host_sig.len(),
+            st_note
+        ));
+        drop(span);
+    }
     let sig_done = beside.take();
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
@@ -712,11 +857,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let t = Instant::now();
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
+    sess.put_sig_consts(host_sig);
     let sig = match sig {
         Some(s) => s,
         None => {
             let _span = trace::span("signature consts: prepare");
-            prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)
+            prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &from_host_def)
         }
     }?;
     let span = trace::span("signature consts: check");
@@ -756,6 +902,20 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
+    // The macro host of a shared world: what the program's check takes (before lowering takes the interner).
+    let typed_out = keep.then(|| {
+        let n_real = dump.defs.len();
+        let synth = (n_real..p.sworld.defs.len()).map(|d| (p.sworld.defs[d].parent, p.sworld.defs[d].node)).collect();
+        HostTyped {
+            tcx: p.tcx.clone(),
+            typed: sess.typed.clone(),
+            sig_consts: sess.sig_consts.clone(),
+            verdicts,
+            n_real: n_real as u32,
+            n_defs: p.sworld.defs.len() as u32,
+            synth,
+        }
+    });
     let env = concorde_lower::Env {
         facts: &p.facts,
         sworld: &p.sworld,
@@ -817,7 +977,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     std::mem::forget(dump);
     // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
     let (mut gpu, rest) = world.into_parts();
-    let world = if free_world() {
+    // The macro host of a shared world gives the expander and the loader's output back to the front (the rest of its
+    // world is freed on a thread of its own).
+    let mut kept = None;
+    let world = if keep {
+        kept = Some(rest.into_front());
+        None
+    } else if free_world() {
         Some(SendWorld(rest))
     } else {
         std::mem::forget(rest);
@@ -826,7 +992,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
     // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
     // `CONCORDE_TRIM=0` leaves them.
-    let trim = std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
+    let trim = !keep && std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
     if trim {
         std::thread::spawn(|| {
             // At the pool workers' class (`Utility`): codegen is short (about 6 ms for std hello since dead-stripping),
@@ -864,9 +1030,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         let cg = || {
             // The `-l`s and `-L`s of the library crates' manifests too.
             let names: Vec<String> =
-                cfg.libs.iter().chain(graph.libs.iter().flat_map(|m| &m.link)).chain(&ls.link_libs).cloned().collect();
+                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect();
             let dirs: Vec<String> =
-                cfg.lib_dirs.iter().chain(graph.libs.iter().flat_map(|m| &m.search)).cloned().collect();
+                cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect();
             let libs = crate::native::NativeLibs::find(&names, &dirs)?;
             let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs)?;
             let t_imports = ms(t);
@@ -895,8 +1061,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     }
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
-    std::mem::forget((m, p.facts, p.sworld, gpu));
-    Ok(user_files)
+    std::mem::forget((m, p.facts, p.sworld));
+    let keep = match kept {
+        Some((ex, ld)) => Some((gpu, ld, ex)),
+        None => {
+            std::mem::forget(gpu);
+            None
+        }
+    };
+    Ok(BackOut { user_files, keep, typed: typed_out })
 }
 
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
@@ -1144,14 +1317,14 @@ impl AdtInputs<'_> {
     }
 }
 
-/// The crate index of each of the `n` library crates (`LoadOptions::libs`, after the std graph) among the crates the
-/// front kept (those with a loaded root; an empty root file has none).
-fn lib_crates(ld: &concorde_load::Loaded, n: usize) -> Vec<Option<u32>> {
+/// The crate index of each of the library crates `libs` (by their index in `LoadOptions::libs`, after the std graph)
+/// among the crates the front kept (those with a loaded root; an empty root file has none).
+fn lib_crates(ld: &concorde_load::Loaded, libs: &[(usize, &crate::libs::Manifest)]) -> Vec<Option<u32>> {
     let loaded =
         |c: &concorde_load::output::CrateRow| c.root_file != u32::MAX && ld.file_node[c.root_file as usize] != u32::MAX;
     let n_std = concorde_load::graph::STD_GRAPH.len();
-    (0..n)
-        .map(|i| {
+    libs.iter()
+        .map(|&(i, _)| {
             let id = n_std + i;
             ld.crates.get(id).filter(|c| loaded(c)).map(|_| ld.crates[..id].iter().filter(|c| loaded(c)).count() as u32)
         })

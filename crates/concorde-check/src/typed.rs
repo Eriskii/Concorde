@@ -36,7 +36,7 @@ pub struct ClosT {
     pub ret: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TypedBody {
     pub body: Body,
     pub def: u32,

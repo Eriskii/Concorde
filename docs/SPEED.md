@@ -1792,6 +1792,60 @@ A smaller step the user would have to allow: the host lowers and generates only 
 still compiled in full, for the program); it would take most of the host's lowering (47 ms) off the critical path, but
 it is "compiling less" for the host.
 
+### One world for a program and its macro host (2026-12-13, agent "pmshare")
+
+pm2's design above, its first two steps (docs/ARCHITECTURE.md, "One world for the program and its host"; driver
+`pm/share.rs`, front `run_shared`, check `remap.rs`):
+
+- **Front.** One load, one expander: the std graph (with `proc_macro`), the host's crates, the program's. The host's
+  world (every crate up to the host's root) is spliced, resolved and collected from it and goes to the host's back end
+  on the driver thread; the front then goes on with the program's proc macros and makes the whole world. What breaks
+  the "append-only" property (`CONCORDE_PM_SHARE_CHECK=1` compares): nothing for the nodes (the program's crates are
+  spliced last: 2,579,363 of 2,579,363 equal on the derive program) and the defs (numbered in node order: 121,579 of
+  121,579), but collect's types diverge from id 2,032 of 42,001 (the program adds 40 types, interned between the host's,
+  since collect interns round by round) and the list pool from word 28,410; and the check's made-up defs (opaque types
+  after the resolver's defs, closures after those) collide with the program's own defs. Neither is made append-only:
+  the program's world keeps its own ids, and the host's results are mapped into them (next point).
+- **Check.** The program's check takes the host's typed bodies of the crates it links: every type of the host's final
+  interner spelled again in the program's (84k types, in id order, 3-4 ms on one thread), the host's opaque types found
+  by parent and node, its closures moved to reserved numbers, the 54,510 bodies and 455 signature consts copied and
+  rewritten on 16 threads (5 ms); only the program's own bodies (21 here) are prepared, get param envs and are
+  checked. Lowering's output is the same (40,220 of 40,252 non-generic lowered, 34 stubs, as in two worlds), and the
+  program's executable is byte-identical over runs and thread counts.
+
+Measured with pm2's derive program against the same program written by hand (`speed/derived.rs`, `by_hand.rs`),
+interleaved fresh builds, medians, the GPU lock's waits (other agents' builds, 0.6-19 s a run) taken out:
+
+| build | main (two worlds) | front shared (`CONCORDE_PM_SHARE=front`) | front and check shared (default) |
+| --- | ---: | ---: | ---: |
+| `#[derive(Describe)]` | 446.1 ms | 425.2 | 398.7 |
+| hand-written impls | 233.6 | 232.4 | 236.1 |
+| std hello | 236.3 | 236.9 | 236.1 |
+
+(medians of 9 interleaved runs, load 12-17, GPU-lock waits about 460 ms a build taken out; the hand-written program and
+std hello do not take this path and are unchanged within the noise). The derive program is 1.91x the hand-written one
+on main and 1.69x here; the front alone (an earlier run, medians of 7, load 13-16) was 448.0 -> 434.6 ms. The
+executable is byte-identical over runs and on 4 threads, and prints what main's does.
+
+Where the derive program's time goes now (one traced build): exec to the host's world handed over about 128 ms (the GPU lock's wait taken out: load 21,
+the item rounds 28, the bodies before the proc macros 37, the host's world's splice 8 and resolve, header paths and
+collect 17); the host's back end and start 118 ms (tables 12, bodies 9, check 35, lowering 44, code generation 6, start
+8); the program's world 54 ms (its proc macros 10, splice of the whole world 11.5, resolve 10.7, header paths 5.5,
+collect 11.6: the GPU stages run slower than the host world's 6.1, 3.5 and 7.5 ms, their clocks having dropped during the
+host's back end, and the pump's buffers queued behind other processes' GPU work); the program's back end 84 ms (tables
+14, bodies 0.8, check 5.5, the host's typed bodies 14: types 3, rewrite 5 on threads, the rest the session's maps,
+lowering 41, code generation 6). The pump now starts before the host process is launched.
+
+**Next: lowering.** The program's back end still lowers the std graph again (39 ms of the remaining ~75 after the
+program's front). The design: the host's lowering keeps its merged module, the key of every function it lowered, its
+statics, thread-locals and vtables, the shards' logs of what each function references and its namers; the program's
+lowering starts from that module as its base (shards that do not copy its ops), with the host's keys mapped into the
+program's interner (the remap above already holds every host type), lowers only the program's roots and the instances
+the host does not have, and the merge, the replay of what `main` reaches and the strip plan run over both. The import of
+the host's typed bodies then needs only those lowering reads (generic bodies, consts), not the 40k non-generic ones.
+Beyond that, the program's world is spliced, resolved and collected whole (the GPU stages are not incremental) and its
+tables (facts, solver world) are built whole: about 55 + 12 ms after the host is up.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

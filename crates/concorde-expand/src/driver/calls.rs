@@ -99,7 +99,12 @@ impl Expander {
             return Found::Skip;
         }
         // Proc macros: an attribute macro on a statement or expression goes first, and nothing inside it before it.
+        // While the invocations are held (`pm_hold`: the host is not up yet) they wait in the queue.
+        let held = self.pm.as_ref().is_some_and(|p| p.hold);
         if let Some(pm) = self.pm.as_ref().filter(|p| !p.body_targets.is_empty()) {
+            if pm.body_targets.contains(&node) && held {
+                return Found::Later;
+            }
             if pm.body_targets.contains(&node)
                 && let Some((attr, m, args, entry)) = self.pm_body_attr(node as usize)
             {
@@ -112,6 +117,9 @@ impl Expander {
             }
         }
         let Some(m) = self.resolve_call(node) else { return Found::Later };
+        if held && self.pm_is(m) {
+            return Found::Later;
+        }
         let Some(call) = self.call_of_node(node) else { return Found::Skip };
         let entry = match self.arena.kind(node as usize) {
             k::TY_MACRO => crate::parse::ENTRY_TYPE,

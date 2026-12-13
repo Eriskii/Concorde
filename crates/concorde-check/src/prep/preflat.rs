@@ -37,9 +37,18 @@ impl PreFlat {
     /// Flattens every parsed body leaf of a fn, const or static of `ex` on `threads` threads: a leaf that is its owner's
     /// first child of its kind, as `prepare_batch` picks them.
     pub fn build(ex: &Expander, threads: usize) -> PreFlat {
+        PreFlat::build_from(ex, threads, None)
+    }
+
+    /// `build`, with `from` only the bodies of the crates from that expander id on (a program whose world it shares with
+    /// its macro host prepares only its own crates' bodies: the host's check typed the others).
+    pub fn build_from(ex: &Expander, threads: usize, from: Option<u16>) -> PreFlat {
         let t = std::time::Instant::now();
         let a = &ex.arena;
-        let mut leaves: Vec<u32> = ex.body_root.keys().copied().collect();
+        let mut leaves: Vec<u32> = match from {
+            Some(c) => ex.body_root.keys().copied().filter(|&l| ex.crate_of(l) >= c).collect(),
+            None => ex.body_root.keys().copied().collect(),
+        };
         leaves.sort_unstable();
         let pairs: Vec<(u32, u32)> = leaves
             .into_iter()

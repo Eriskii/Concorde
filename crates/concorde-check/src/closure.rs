@@ -12,6 +12,12 @@ use concorde_ty::consts::{tk, ty};
 /// Stand-in defs of closures are unique over the process (solver caches are keyed by them).
 static NEXT_CLOSURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Takes `n` closure numbers no checker will give out (a closure's stand-in def is the world's def count plus one of
+/// them): where closures from another world's typed bodies go (`remap::DefMap`). Returns the first.
+pub fn reserve_closures(n: u32) -> u32 {
+    NEXT_CLOSURE.fetch_add(n, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Chk<'_> {
     /// `PARAM` types for all generics of `def` (parents first), the arguments a closure inherits.
     pub fn identity_args(&mut self, def: u32) -> Vec<u32> {

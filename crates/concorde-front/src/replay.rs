@@ -84,7 +84,7 @@ pub fn run(root: &Path) -> Result<Replay, String> {
     let cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
     let mut tb = upload::TokBufs::alloc(&ctx, &ex)?;
     upload::par(tb.tasks(&ex));
-    let (merged, cols) = splice::splice(&ex, &ld, &map, cols)?;
+    let (merged, cols) = splice::splice(&ex, &ld, &map, cols, None)?;
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
     let n = staged.n_nodes;
     out.n_nodes = n;

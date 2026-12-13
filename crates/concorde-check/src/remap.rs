@@ -1,0 +1,219 @@
+//! Typed bodies from another world's interner: the macro host's world, which the program's world extends when the two
+//! share one front (concorde-driver `pm/share.rs`). The two worlds have the same nodes and defs up to the host's last
+//! crate, but not the same type ids: collect interns round by round, so the program's types fall between the host's.
+//! `Remap` spells the host's types again in the program's interner (memoized, interning what is not there yet), with
+//! the defs the checker made up (`DefMap`: synthetic opaque types, closures) mapped to the program's, and `body`
+//! rewrites a host's typed body with it, as `merge::Map::body` rewrites a chunk's.
+
+use crate::typed::TypedBody;
+use concorde_ty::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck, tk};
+use concorde_ty::solve_cpu::Tcx;
+use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
+
+/// The source world's defs in the destination's: its real defs (`< n_real`, the resolver's, in both worlds' common
+/// prefix) are the same; its synthetic opaque types (`n_real..n_defs`, made after the real defs by body preparation)
+/// are `synth`'s; its closures (from `n_defs` on, numbered in order by the check's import) move to `closure_base` on.
+pub struct DefMap {
+    pub n_real: u32,
+    pub n_defs: u32,
+    /// Per source opaque type (`d - n_real`): the destination's, `UNSET` if it has none.
+    pub synth: Vec<u32>,
+    pub closure_base: u32,
+}
+
+impl DefMap {
+    pub fn def(&self, d: u32) -> u32 {
+        if d < self.n_real || d == UNSET {
+            d
+        } else if d < self.n_defs {
+            self.synth[(d - self.n_real) as usize]
+        } else {
+            d - self.n_defs + self.closure_base
+        }
+    }
+}
+
+/// How the elements of a list are read (as `merge::Lk`; a list is memoized per reading: two lists of different
+/// meanings with the same words are one list of the interner).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lk {
+    Args = 0,
+    FnPtr = 1,
+    Dyn = 2,
+    Const = 3,
+    Words = 4,
+}
+
+pub struct Remap<'a> {
+    src: &'a Tcx,
+    pub dst: &'a mut Tcx,
+    defs: &'a DefMap,
+    tys: Vec<u32>,
+    lists: FxMap<u64, u32>,
+    stack: Vec<u32>,
+    /// Opaque types of the source with no counterpart (the destination's preparation did not make them).
+    pub missing: usize,
+}
+
+impl<'a> Remap<'a> {
+    pub fn new(src: &'a Tcx, dst: &'a mut Tcx, defs: &'a DefMap) -> Remap<'a> {
+        Remap { src, dst, defs, tys: vec![UNSET; src.ents.len()], lists: FxMap::default(), stack: vec![], missing: 0 }
+    }
+
+    fn def(&mut self, d: u32) -> u32 {
+        let r = self.defs.def(d);
+        if r == UNSET && d != UNSET {
+            self.missing += 1;
+        }
+        r
+    }
+
+    /// A type or tagged const of the source, in the destination.
+    pub fn ty(&mut self, t: u32) -> u32 {
+        if t == 0 || t == UNSET {
+            return t;
+        }
+        if t & CONST_TAG != 0 {
+            return CONST_TAG | self.list(t & !CONST_TAG, Lk::Const);
+        }
+        let i = t as usize;
+        match self.tys.get(i) {
+            Some(&r) if r != UNSET => return r,
+            Some(_) => {}
+            None => return t,
+        }
+        let [k, a, b, _] = self.src.ent(t);
+        let (a, b) = match k {
+            tk::TUPLE => (self.list(a, Lk::Args), b),
+            tk::ARRAY => (self.ty(a), self.list(b, Lk::Const)),
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.ty(a), b),
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => (self.def(a), self.list(b, Lk::Args)),
+            tk::FN_PTR => (self.list(a, Lk::FnPtr), self.list(b, Lk::Words)),
+            tk::DYN => (self.list(a, Lk::Dyn), self.list(b, Lk::Words)),
+            _ => (a, b),
+        };
+        let r = self.dst.mk(k, a, b);
+        self.tys[i] = r;
+        r
+    }
+
+    fn list(&mut self, l: u32, lk: Lk) -> u32 {
+        if l == 0 || l == UNSET || l == EMPTY_LIST {
+            return l;
+        }
+        let key = (l as u64) << 3 | lk as u64;
+        if let Some(&r) = self.lists.get(&key) {
+            return r;
+        }
+        let src: &'a Tcx = self.src;
+        let words = src.list(l);
+        // The elements go on the stack (lists nested in them push above and pop again).
+        let at = self.stack.len();
+        match lk {
+            Lk::Args => {
+                for &e in words {
+                    let v = self.ty(e);
+                    self.stack.push(v);
+                }
+            }
+            Lk::FnPtr => {
+                self.stack.push(words[0]);
+                for &e in &words[1..] {
+                    let v = self.ty(e);
+                    self.stack.push(v);
+                }
+            }
+            Lk::Dyn => {
+                let p = dyn_parts(words);
+                self.stack.extend_from_slice(words);
+                for j in p.args.clone() {
+                    let v = self.ty(words[j]);
+                    self.stack[at + j] = v;
+                }
+                for j in p.binds.clone().step_by(2) {
+                    let v = self.ty(words[j + 1]);
+                    self.stack[at + j + 1] = v;
+                }
+            }
+            Lk::Words => self.stack.extend_from_slice(words),
+            Lk::Const => {
+                self.stack.extend_from_slice(words);
+                match words.first().copied() {
+                    Some(ck::VALUE) if words.len() > 1 => {
+                        let v = self.ty(words[1]);
+                        self.stack[at + 1] = v;
+                    }
+                    Some(ck::UNEVAL) if words.len() > 2 => {
+                        let v = self.list(words[2], Lk::Args);
+                        self.stack[at + 2] = v;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let r = self.dst.intern_list(&self.stack[at..]);
+        self.stack.truncate(at);
+        self.lists.insert(key, r);
+        r
+    }
+
+    /// Rewrites a source typed body into the destination: every type id, the callees' defs, the closures' defs.
+    pub fn body(&mut self, tb: &mut TypedBody) {
+        crate::merge::rewrite(tb, &mut |t| self.ty(t));
+        Remap::defs_of(self.defs, tb);
+    }
+
+    fn defs_of(defs: &DefMap, tb: &mut TypedBody) {
+        for (d, _) in tb.callee.values_mut() {
+            *d = defs.def(*d);
+        }
+        for c in tb.closures.iter_mut() {
+            c.def = defs.def(c.def);
+        }
+    }
+
+    /// Maps every type of the source (in id order: a type's parts are older than it) and the lists they hold.
+    pub fn all_types(&mut self) {
+        for t in 1..self.src.ents.len() as u32 {
+            self.ty(t);
+        }
+    }
+
+    /// The tagged consts among `tb`'s type ids that no type holds (`all_types` did not map them).
+    pub fn unmapped_consts(&self, tb: &TypedBody, out: &mut Vec<u32>) {
+        crate::merge::visit(tb, &mut |t| {
+            let l = t & !CONST_TAG;
+            if t & CONST_TAG != 0 && t != UNSET && l != 0 && l != EMPTY_LIST {
+                let key = (l as u64) << 3 | Lk::Const as u64;
+                if !self.lists.contains_key(&key) {
+                    out.push(t);
+                }
+            }
+        });
+    }
+
+    /// `body` after `all_types` and `ty` of every tagged const `unmapped_consts` found: only lookups, so bodies can be
+    /// rewritten on several threads at once.
+    pub fn body_mapped(&self, tb: &mut TypedBody) {
+        crate::merge::rewrite(tb, &mut |t| {
+            if t == 0 || t == UNSET {
+                t
+            } else if t & CONST_TAG != 0 {
+                let l = t & !CONST_TAG;
+                if l == 0 || l == EMPTY_LIST {
+                    return t;
+                }
+                CONST_TAG | self.lists[&((l as u64) << 3 | Lk::Const as u64)]
+            } else {
+                self.tys.get(t as usize).copied().unwrap_or(t)
+            }
+        });
+        Remap::defs_of(self.defs, tb);
+    }
+}

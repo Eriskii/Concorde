@@ -281,8 +281,10 @@ are compiled into the build's macro host (below).
 
 A proc-macro crate is host code: its macros run while the program's crates expand. Its own build (`concorde build
 pm.rs --crate-type proc-macro`) writes a manifest like any library's (`type proc-macro`). A program whose library graph
-holds proc-macro crates is built in two builds in one `concorde` process (`concorde-driver` `pm/`), everything from
-source, the program's beside the host's:
+holds proc-macro crates is built in one `concorde` process with its *macro host* (`concorde-driver` `pm/`), everything
+from source. By default the two share one world (`pm/share.rs`, below); the two builds described next are what the
+shared world is made of, and what runs when it cannot be shared (`CONCORDE_PM_SHARE=0`, a host whose crates use proc
+macros of their own, `--test`):
 
 1. **The macro host.** The std graph, `proc_macro` and `rustc_literal_escaper` (rustc's library sources), the
    proc-macro crates with their own libraries, and a generated root (`host.rs`, which links the `i`th proc-macro crate
@@ -348,15 +350,36 @@ that uses `darling_macro`) get a host of their own, built beside it the same way
 it serves are real (`pm::used` walks from the root and does not go into a proc-macro crate's dependencies). A crate a
 host both serves and uses is reported as not supported.
 
-**Cost.** Every stage runs twice: the std graph is compiled for the host and again for the program, as rustc builds
-proc macros for the host; the program's front (load, item rounds, the std graph's bodies) runs beside the host's build
-instead of after it. Measured (`docs/SPEED.md`, "Proc macros"): a program of ten structs with a small derive 383 ms
-against 205 ms with the same impls written by hand (424 ms before the overlap; medians of 5 interleaved builds, load 10-19,
-GPU-lock waits taken out). Under load the two builds' CPU work is the limit (each about 2 s of CPU), so overlapping them
-gains little more: what remains is the std graph compiled twice. Removing that needs one std graph for both: the host's
-crates as extra crates on it, and the program's crates added after the host's macros are available, with the type
-check and lowering taking "more bodies against existing state" (the resident-mode design below; `SPEED.md` has what it
-would take).
+**One world for the program and its host** (`pm/share.rs`, `concorde_front::run_shared`). The world's crates are the
+std graph (with `proc_macro`), the host's (its libraries, the proc-macro crates, its generated root), then the
+program's (its libraries, a stub crate per proc-macro crate, the user crate), loaded and expanded by one front:
+
+- *Front.* The program's crates wait (`Expander::pm_hold_crates`) while the host's crates expand; the macro lists
+  (`expand_proc_macro_decls`) then fill the stub crates (`Expander::pm_fill`: their `macro_rules!` as an expansion of
+  each stub's root, the program's files scanned again for attribute macros), the program's crates expand but their
+  proc macros, and every body that cannot see a proc macro's output is parsed. The host's world, every crate up to its
+  root, is spliced, resolved and collected (`splice`'s crate limit) and goes to the host's back end (the build of
+  `pm/mod.rs`'s first step, on the same thread), which writes the host; it is started, and the front goes on with the
+  program's proc macros and the remaining bodies, then splices, resolves and collects the whole world. The host's
+  world is a prefix of it: the same nodes (the program's crates are spliced last) and the same defs (numbered in node
+  order); collect's types are not (it interns round by round, so the program's types fall between the host's).
+- *Check.* The program's check takes the host's typed bodies of the crates it links (the std graph) instead of checking
+  them again: `concorde_check::remap` spells the host's types again in the program's interner (in id order, on one
+  thread), maps the defs the host's check made up (its opaque types by parent and node, its closures to numbers no
+  checker gives out), and rewrites the bodies and signature consts on threads; only the program's own bodies are
+  prepared and checked, with param envs of their own. `CONCORDE_PM_SHARE=front` checks everything again.
+- *Lowering, code generation.* As for any program: every non-generic body of the linked crates is a root (the std
+  graph is lowered for the host and again for the program). Not shared yet (docs/SPEED.md, "One world").
+
+`CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).
+
+**Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved and type-checked once; it is still
+lowered and generated twice, and the program's world is spliced, resolved and collected whole (docs/SPEED.md, "One
+world for a program and its macro host"). Measured: a program of ten structs with a small derive 399 ms against 236 ms
+with the same impls written by hand (in two worlds 446 ms; medians of 9 interleaved builds, load 12-17, GPU-lock waits
+taken out). What remains: the host's build is on the critical path (a std build's back end), then the program's world: its
+proc macros, splice, resolve and collect over the whole world, the tables, the remap of the host's typed bodies,
+lowering (the whole std graph again) and code generation.
 
 ## Future: resident mode and what fast compiles enable
 

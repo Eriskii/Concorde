@@ -86,22 +86,17 @@ impl Fx<'_, '_, '_> {
                 self.copy(p.at(i * etl.size), p, etl.size);
             }
         } else {
+            // Doubling copies of what is filled so far (elements `[0, k)` to `[k, 2k)`, then `[0, 2k)` to `[2k, 4k)`,
+            // ..): about log2(len) copies of sizes known here, where a loop copied one element per iteration (200M
+            // steps of const evaluation for `[42u8; 32 << 20]`, tests/ui `mir/mir_heavy_promoted.rs`).
             let base = self.addr(p);
-            let i = self.b.slot(TY_I64);
-            let one = self.konst(TY_I64, 1);
-            self.b.copy(TY_I64, i, one);
-            let n_ = self.konst(TY_I64, len);
-            let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-            self.enter(head);
-            self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, n_, body);
-            self.goto(done);
-            self.b.place(body);
-            let dst = self.scaled_ptr(base, i, etl.size);
-            let dpl = crate::fx::Pl { b: crate::fx::Base::Ptr(dst), off: 0, meta: None };
-            self.copy(dpl, p, etl.size);
-            self.b.bin(OP_ADD, TY_I64, i, i, one);
-            self.goto(head);
-            self.b.place(done);
+            let from = crate::fx::Pl { b: crate::fx::Base::Ptr(base), off: 0, meta: None };
+            let mut filled = 1u64;
+            while filled < len {
+                let k = filled.min(len - filled);
+                self.copy(from.at((filled * etl.size as u64) as u32), from, (k * etl.size as u64) as u32);
+                filled += k;
+            }
         }
         Ok(self.load_v(p, &tl))
     }

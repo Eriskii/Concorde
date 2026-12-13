@@ -50,6 +50,14 @@ impl Fb<'_, '_, '_> {
 
     fn adjusted_at(&mut self, n: u32) -> B<Sv> {
         let tb = self.tb;
+        // (A const borrowed by an adjustment is promoted, `Fx::promoted_borrowed_const`: not covered.)
+        if !self.promote
+            && self.nk(n) == k::E_PATH
+            && tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { mutable: false })))
+            && self.const_path(n)
+        {
+            return Err(bail!());
+        }
         let mut st = self.raw_state(n)?;
         self.site = n;
         if let Some(adjs) = tb.adj.get(&n) {
@@ -98,6 +106,21 @@ impl Fb<'_, '_, '_> {
             }
             _ => Err(bail!()),
         }
+    }
+
+    /// Whether the path `n` names a const.
+    fn const_path(&self, n: u32) -> bool {
+        let def = match self.tb.callee.get(&n) {
+            Some(&(d, _)) => d,
+            None => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) != res::DEF {
+                    return false;
+                }
+                res::payload(r)
+            }
+        };
+        matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST)
     }
 
     /// The type of `n` after its adjustments (`Fx::ety`).
@@ -591,7 +614,9 @@ impl Fb<'_, '_, '_> {
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
             k::E_REPEAT => self.promotable_expr(kids[0], nested),
             k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => {
+                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
+            }
             k::E_CALL => {
                 let r = self.tb.body.res[kids[0] as usize];
                 let def = match self.tb.callee.get(&kids[0]) {

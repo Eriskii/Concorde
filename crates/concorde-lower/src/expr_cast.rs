@@ -4,7 +4,9 @@ use crate::R;
 use crate::expr::{St, V};
 use crate::expr_ops::bits;
 use crate::fx::{Fx, Pl};
+use crate::inst::Key;
 use concorde_check::ast::k;
+use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 use concorde_layout::data::Variants;
@@ -113,6 +115,59 @@ impl Fx<'_, '_, '_> {
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
+    }
+
+    /// A const borrowed by its adjustments (`TEST_DATA.len()`, `CONST == x`: an autoref), as rustc promotes the borrow
+    /// of a constant: the place of its value in the data image (`Cx::install`, once per content), not a copy in the
+    /// frame (a 32 MiB array made the frame too big for the back end, tests/ui `mir/mir_heavy_promoted.rs`). `None`
+    /// where `promoted_const` places nothing, for a value that needs drop or has interior mutability (rustc promotes
+    /// neither), and when the evaluation fails.
+    pub(crate) fn promoted_borrowed_const(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
+        if self.promote || self.cx.ceval.mode || self.nk(n) != k::E_PATH {
+            return Ok(None);
+        }
+        let def = match self.tb.callee.get(&n) {
+            Some(&(d, _)) => d,
+            None => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) != res::DEF {
+                    return Ok(None);
+                }
+                res::payload(r)
+            }
+        };
+        if !matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST) {
+            return Ok(None);
+        }
+        let t = self.nty(n)?;
+        // (A `Deref` before the borrow is an array's step to its slice: of anything else, it leaves the value.)
+        let derefs = self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Deref { .. })));
+        if (derefs && self.cx.tkind(t) != tk::ARRAY)
+            || self.cx.needs_drop(t)
+            || !self.freeze(t)
+            || self.tl(t)?.size == 0
+        {
+            return Ok(None);
+        }
+        let args = match self.tb.callee.get(&n).cloned() {
+            Some((_, a)) => a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?,
+            None => vec![],
+        };
+        if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == dk::TRAIT {
+            return Ok(None);
+        }
+        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+            concorde_ty::solve_cpu::Instance::Item { def, args } => (def, args),
+            _ => return Ok(None),
+        };
+        let Ok(cv) = self.cx.eval_key(Key::item(d, a), t) else { return Ok(None) };
+        if cv.bytes.len() != self.tl(t)?.size as usize {
+            return Ok(None);
+        }
+        let off = self.cx.install(self.b.m, &cv)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok(Some((Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, t)))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
@@ -259,7 +314,9 @@ impl Fx<'_, '_, '_> {
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
             k::E_REPEAT => self.promotable_expr(kids[0], nested),
             k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => {
+                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
+            }
             // Constructors, and `#[rustc_promotable]` const fns (`&RawWakerVTable::new(clone::<W>, ..)` in
             // `Waker::from`), of constant arguments.
             k::E_CALL => {

@@ -300,14 +300,10 @@ pub mod attr {
     pub const SYM_ANON: usize = 34;
     pub const N_SYMS: usize = 35;
     pub const LANG: u32 = 0;
-    pub const INTRINSIC: u32 = 1;
-    pub const ALLOW_INCOHERENT_IMPL: u32 = 2;
     pub const RESERVATION_IMPL: u32 = 7;
     pub const COMPTIME: u32 = 8;
     pub const NON_CONST_TRAIT_METHOD: u32 = 31;
     pub const TARGET_FEATURE: u32 = 9;
-    pub const HAS_INCOHERENT_INHERENT_IMPLS: u32 = 10;
-    pub const SPECIALIZATION_TRAIT: u32 = 15;
 }
 
 /// Lang items the predicate stage needs by DefId: `lang[k]` is the def of `LANG_FIND[k]`.

@@ -120,12 +120,6 @@ impl Interner {
         (m.wide, m.nodes) = (wide, nodes as u64);
     }
 
-    /// Whether the run's caps are the wide ones, and its arena size.
-    pub fn run_mode(&self) -> (bool, u64) {
-        let m = self.meter();
-        (m.wide, m.nodes)
-    }
-
     /// Starts the fuel of command buffer `b` in the next region of the fuel buffer: the run's caps written into the
     /// region, one dispatch that fills its pool on the GPU (`ty_fuel_init`, with the value `end_buffer` writes; it stays
     /// empty when the buffer before it ran out). Every command buffer that runs a kernel of this crate that loops, the

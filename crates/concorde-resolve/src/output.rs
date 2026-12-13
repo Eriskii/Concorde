@@ -1,7 +1,7 @@
 //! Host-side views of a `Resolved`: decoded defs, def paths, name table entries and imports. Used by tests, the
 //! oracle comparison and debugging; nothing here is on the critical path. Valid after the producing batch completed.
 
-use crate::consts::{ABSENT, NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, da, dk, res, slot};
+use crate::consts::{ABSENT, NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, dk, res, slot};
 use crate::tables::Resolved;
 
 /// One def, decoded.
@@ -17,15 +17,6 @@ pub struct Def {
     pub cidx: u32,
     pub krate: u32,
     pub vis: u32,
-}
-
-impl Def {
-    pub fn is_container(&self) -> bool {
-        self.cidx != NONE
-    }
-    pub fn has_ctor(&self) -> bool {
-        self.attrs & da::HAS_CTOR != 0
-    }
 }
 
 fn decode_def(d: u32, i0: [u32; 4], i1: [u32; 4], vis: u32) -> Def {

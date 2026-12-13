@@ -55,12 +55,6 @@ pub fn canon_res(s: &str) -> String {
     s.to_string()
 }
 
-/// The same for our `res_text` output (`kind def::path`), whose paths use `{impl#N}` with arena nodes: only the
-/// kinds and named paths are compared.
-pub fn canon_ours(s: &str) -> String {
-    s.to_string()
-}
-
 pub struct NameRec {
     pub module: String,
     pub ident: String,

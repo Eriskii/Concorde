@@ -98,10 +98,4 @@ impl<'a> Dump<'a> {
         }
         m
     }
-
-    /// Whether the oracle has an item at our def's span (i.e. it is not something only we have).
-    pub fn has_oracle_item(&self, d: u32, items: &OracleItems, strip: &str) -> bool {
-        let def = self.defs[d as usize];
-        items.by_span.contains_key(&self.span_key(def.node, strip))
-    }
 }

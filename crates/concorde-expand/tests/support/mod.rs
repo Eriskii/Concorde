@@ -11,6 +11,7 @@ use concorde_lex::cpu::CpuLexer;
 use std::collections::HashMap;
 
 pub mod corpus;
+pub mod oracle;
 pub mod walk;
 
 pub struct Lab {

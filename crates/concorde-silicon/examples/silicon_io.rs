@@ -18,6 +18,8 @@ use concorde_load::{LoadOptions, Loader};
 use concorde_mk::clock::Stats;
 use concorde_silicon::{gpu, stddata};
 
+type Handle = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLIOFileHandle>>;
+
 fn main() -> Result<(), String> {
     let loader = Loader::new(12)?;
     let mut opts = LoadOptions::new(stddata::library()?);
@@ -81,14 +83,29 @@ fn main() -> Result<(), String> {
     let buf = r.buffer(concorde_mk::rig::Mem::Shared, total / 4)?;
     let (mut opens, mut loads) = (Stats::default(), Stats::default());
     for run in 0..7 {
+        // The handles opened on 12 threads (files dealt by a shared counter), as the loader reads.
         let t = Instant::now();
-        let handles: Vec<_> = files
-            .iter()
-            .map(|(p, _)| {
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
-                dev.newIOFileHandleWithURL_error(&url).map_err(|e| e.localizedDescription().to_string())
-            })
-            .collect::<Result<_, _>>()?;
+        let slots: Vec<std::sync::Mutex<Option<Result<Handle, String>>>> =
+            files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= files.len() {
+                            break;
+                        }
+                        let url = NSURL::fileURLWithPath(&NSString::from_str(&files[i].0.to_string_lossy()));
+                        let h =
+                            dev.newIOFileHandleWithURL_error(&url).map_err(|e| e.localizedDescription().to_string());
+                        *slots[i].lock().unwrap() = Some(h);
+                    }
+                });
+            }
+        });
+        let handles: Vec<Handle> =
+            slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect::<Result<_, _>>()?;
         opens.push(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
         let cb = q.commandBuffer();
@@ -116,7 +133,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    println!("MTLIO: open {} handles (ms): {}", files.len(), opens.line(2));
+    println!("MTLIO: open {} handles on 12 threads (ms): {}", files.len(), opens.line(2));
     println!("MTLIO: one command buffer of {} loads, commit to done (ms): {}", files.len(), loads.line(2));
     println!("every byte equal to read's");
     gpu::check_tripwire()?;

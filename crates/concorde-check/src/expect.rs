@@ -605,32 +605,6 @@ impl Chk<'_> {
         p != NONE && matches!(b.kind[p as usize], k::E_IF | k::E_MATCH) && self.ref_expect.contains_key(&(base + p))
     }
 
-    /// The type a `let` annotation gives the call whose argument is node `arg` (`let b: Big = take(&mut x)`), through
-    /// parentheses; `None` for any other call.
-    pub(crate) fn let_expectation(&mut self, arg: u32) -> Option<u32> {
-        let bi = self.body_of(arg);
-        let base = self.bi[bi].base;
-        let b = &self.bodies[bi];
-        let call = b.parent[(arg - base) as usize];
-        if call == NONE || b.kind[call as usize] != k::E_CALL {
-            return None;
-        }
-        let mut c = call;
-        let mut p = b.parent[c as usize];
-        while p != NONE && b.kind[p as usize] == k::E_PAREN {
-            c = p;
-            p = b.parent[c as usize];
-        }
-        if p == NONE || b.kind[p as usize] != k::STMT_LET || b.fl(p) & k::F_HAS_TY == 0 {
-            return None;
-        }
-        let kids = b.kid_list(p);
-        if kids.get(2) != Some(&c) {
-            return None;
-        }
-        Some(self.ty[(base + kids[0]) as usize])
-    }
-
     /// rustc's expected inputs from the expected output, for pointer inputs: an input `*mut ?U` (`&?U`) whose `?U`
     /// is an argument of the ADT output, when the call's value coerces to a known instance of that ADT, gets the
     /// instance's argument (`Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>` tail: `?U = [T]`, and the
@@ -685,7 +659,8 @@ impl Chk<'_> {
     }
 
     /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` the call's output `out` (`mem::take(dest: &mut T) -> T`,
-    /// `Clone::clone(&self) -> Self`): a `let` annotation of the call's value may decide `?T` (`fire_coerce`).
+    /// `Clone::clone(&self) -> Self`): an expected type of the call's value that comes later may decide `?T`
+    /// (`fire_coerce`, rule 782).
     pub(crate) fn pointee_is_output(&mut self, inp: u32, out: u32) -> bool {
         let t = self.shallow(inp);
         if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {

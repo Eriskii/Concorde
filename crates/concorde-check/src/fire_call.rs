@@ -53,26 +53,29 @@ impl Chk<'_> {
                     self.expect_at.insert(ga, (e, true));
                 }
                 self.coerce_site(bi, ga, at, inp);
-                // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
+                // `c` (`fire_coerce`): 2 the pointee `?T` is in another input too, 5 it is the output, 6 both; 3 an
+                // earlier input decides `?T`; 8 an argument that could unsize waits for the expected output (rule 782).
+                // A call in an expected position whose `&?T` input's `?T` is the output, and in no other input, waits
+                // for its expected output to decide `?T` (rule 782, as an expected type known now does: rule 720).
+                // Not with `?T` in another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut
+                // self.0, Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.
                 let to_out = self.pointee_is_output(inp, out);
-                // (A call in an expected position whose `&?T` input's `?T` is the output, and in no other input: the
-                // expected output decides `?T` first, rule 782, as a `let` annotation does, rule 602. Not with `?T` in
-                // another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut self.0,
-                // Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.)
-                if to_out && expected && !self.shared_pointee(ins, j) {
-                    self.ref_expect.insert(g, ());
-                }
-                if self.shared_pointee(ins, j) {
-                    self.pend.last_mut().unwrap().c = if to_out { 6 } else { 2 };
+                let c = if self.shared_pointee(ins, j) {
+                    if to_out { 6 } else { 2 }
                 } else if to_out {
-                    self.pend.last_mut().unwrap().c = 5;
+                    if expected {
+                        self.ref_expect.insert(g, ());
+                    }
+                    5
                 } else if self.decided_earlier(ins, j) {
-                    self.pend.last_mut().unwrap().c = 3;
+                    3
                 } else if expected && self.input_in_output(inp, out) {
-                    // (`c = 8`: an argument that could unsize waits for the expected output, `fire_coerce`.)
-                    self.pend.last_mut().unwrap().c = 8;
                     self.ref_expect.insert(g, ());
-                }
+                    8
+                } else {
+                    0
+                };
+                self.pend.last_mut().unwrap().c = c;
             }
         }
         let t = self.ty[g as usize];

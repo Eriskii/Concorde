@@ -180,25 +180,6 @@ impl Chk<'_> {
         }
     }
 
-    /// Whether some deref steps of `t` (builtin or overloaded) reach a type of `target`'s head (a literal's
-    /// variable fits a number); `None` while a step is a type variable.
-    fn derefs_to_head(&mut self, bi: usize, t: u32, target: u32) -> Option<bool> {
-        let mut cur = self.resolve(t);
-        for _ in 0..8 {
-            let Some((n, _)) = self.deref_step(bi, cur) else { return Some(false) };
-            let n = self.resolve(n);
-            let sn = self.shallow(n);
-            if self.is_unresolved_var(sn) {
-                return None;
-            }
-            if self.heads_compatible(sn, target) {
-                return Some(true);
-            }
-            cur = sn;
-        }
-        Some(false)
-    }
-
     /// One builtin or overloaded deref step of a resolved type (`&T`, `Box<T>`, `Deref::Target`).
     pub fn deref_step(&mut self, bi: usize, t: u32) -> Option<(u32, bool)> {
         let e = self.ent(t);
@@ -611,14 +592,13 @@ impl Chk<'_> {
         if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
             return Fire::Wait;
         }
-        // rustc's expected inputs for the expected output: a call whose output is this input's pointee `?T`,
-        // its value typed by a `let` annotation, has `?T` from the annotation when the source only derefs to
-        // it (`let b: Big = mem::take(&mut n.left)` with `left: Box<Big>`, `let v: Big = Clone::clone(&boxed)`).
-        // Unifying with the source made `?T` the box, and the call's box was read as a `Big`.
-        // The same for a call in an expected position (rule 782): its output meets the expected type first
-        // (`Err(Clone::clone(&*b))` with `b: Box<Box<String>>` against a `String` clones the `String`).
-        // (Not when the pointee is a pointer to something unsized: `mem::replace(&mut self.0, Box::new(()))`
-        // with `self.0: Box<dyn Any + Send>` in std's `RewrapBox::take_box`; its `?T` is the box.)
+        // A call whose output is this input's pointee `?T`, in an expected position whose type comes later (rule
+        // 782): its output meets the expected type first (`Err(Clone::clone(&*b))` with `b: Box<Box<String>>`
+        // against a `String` clones the `String`), so the argument waits while its source only derefs to it. (An
+        // expected type known when the call fires decided `?T` there, rule 720: `let b: Big = mem::take(&mut
+        // n.left)` with `left: Box<Big>`.) Not when the pointee is a pointer to something unsized:
+        // `mem::replace(&mut self.0, Box::new(()))` with `self.0: Box<dyn Any + Send>` in std's
+        // `RewrapBox::take_box`; its `?T` is the box.
         if matches!(p.c, 5 | 6)
             && self.is_infer(sb)
             && self.phase == 0
@@ -626,27 +606,6 @@ impl Chk<'_> {
             && (self.is_unresolved_var(sa) || (self.deref_step(bi, sa).is_some() && !self.points_to_unsized(sa)))
         {
             return Fire::Wait;
-        }
-        if matches!(p.c, 5 | 6)
-            && self.is_infer(sb)
-            && let Some(e) = self.let_expectation(p.node)
-        {
-            let se = self.shallow(e);
-            if !self.is_infer(se) {
-                if self.is_unresolved_var(sa) && self.phase == 0 {
-                    return Fire::Wait;
-                }
-                if !self.is_infer(sa) && !self.heads_compatible(sa, se) {
-                    match self.derefs_to_head(bi, sa, se) {
-                        Some(true) => {
-                            self.unify_now(b, e);
-                            return self.fire_coerce(i);
-                        }
-                        None if self.phase == 0 => return Fire::Wait,
-                        _ => {}
-                    }
-                }
-            }
         }
         // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
         // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then

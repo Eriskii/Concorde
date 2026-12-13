@@ -385,13 +385,14 @@ program's (its libraries, a stub crate per proc-macro crate, the user crate), lo
 
 `CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).
 
-**Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved and type-checked once; it is still
-lowered and generated twice, and the program's world is spliced, resolved and collected whole (docs/SPEED.md, "One
-world for a program and its macro host"). Measured: a program of ten structs with a small derive 399 ms against 236 ms
-with the same impls written by hand (in two worlds 446 ms; medians of 9 interleaved builds, load 12-17, GPU-lock waits
-taken out). What remains: the host's build is on the critical path (a std build's back end), then the program's world: its
-proc macros, splice, resolve and collect over the whole world, the tables, the remap of the host's typed bodies,
-lowering (the whole std graph again) and code generation.
+**Cost.** With the shared world the std graph is loaded, expanded, parsed, resolved, type-checked and lowered once
+(each executable gets its own code generation), and the program's world is spliced, resolved and collected whole
+(docs/SPEED.md, "One world for a program and its macro host", "Lowering on the macro host's"). Measured: a program of
+ten structs with a small derive 345 ms against 224 ms with the same impls written by hand (front and check shared, the
+lowering not: 386 ms; in two worlds 446 ms; medians of 9 interleaved builds, load 10-19, GPU-lock waits taken out).
+What remains: the host's build is on the critical path (a std build's back end), then the program's world: its proc
+macros, splice, resolve and collect over the whole world, the tables, the remap of the host's types, the program's own
+lowering and code generation.
 
 ## Future: resident mode and what fast compiles enable
 

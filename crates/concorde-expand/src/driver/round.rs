@@ -148,6 +148,41 @@ impl Expander {
             }
             r => r,
         };
+        // No arm matches with the doc comments skipped: match again with them written as `#[doc = ".."]` attributes.
+        let r = match r {
+            Err(ExpandError::NoMatch(s)) => match self.desugar_docs(call.args.0, call.args.1) {
+                Some(args) => {
+                    let out = self.toks.len();
+                    let caps = crate::expand::ExpandCaps::default();
+                    let prog = &self.prog;
+                    let r2 = expand_rules_full(
+                        prog,
+                        m,
+                        &mut self.toks,
+                        &self.src,
+                        args,
+                        ctx_base,
+                        &mut self.scr,
+                        caps,
+                        None,
+                        false,
+                    );
+                    match r2 {
+                        Ok(e) => {
+                            // The output follows the call directly (it copied what it took from the attributes).
+                            self.toks.move_down(out, args.0);
+                            Ok(crate::expand::Expansion { lo: args.0, hi: self.toks.len(), ..e })
+                        }
+                        Err(_) => {
+                            self.toks.move_down(self.toks.len(), args.0);
+                            Err(ExpandError::NoMatch(s))
+                        }
+                    }
+                }
+                None => Err(ExpandError::NoMatch(s)),
+            },
+            r => r,
+        };
         match r {
             Ok(e) => {
                 self.last.defers = e.defers;
@@ -159,6 +194,54 @@ impl Expander {
             }
             Err(e) => Err(format!("{e:?}")),
         }
+    }
+
+    /// The tokens `lo..hi` with each doc comment written as the attribute it stands for (`/// x` as `#[doc = r" x"]`,
+    /// `//! x` as `#![doc = r" x"]`, the raw string with as many `#` as its text needs), appended to the token buffer;
+    /// `None` when there is no doc comment. rustc's macro matcher sees doc comments so (`desugar_doc_comments`); the
+    /// matcher here skips them, which matches the same everywhere but where an arm needs the attribute
+    /// (`($x:expr, #[$y:meta])`): `expand_call` matches again on this copy when no arm matched.
+    fn desugar_docs(&mut self, lo: usize, hi: usize) -> Option<(usize, usize)> {
+        if !(lo..hi).any(|i| self.toks.kind[i] == kind::DOC) {
+            return None;
+        }
+        let start = self.toks.len();
+        for i in lo..hi {
+            if self.toks.kind[i] != kind::DOC {
+                self.toks.copy_range(i, i + 1);
+                continue;
+            }
+            let (tlo, thi, ctx) = (self.toks.lo[i], self.toks.hi[i], self.toks.ctx[i]);
+            let text = self.src.text(tlo, thi).to_vec();
+            let inner = text.get(2).is_some_and(|&c| c == b'!');
+            let block = text.get(1) == Some(&b'*');
+            let data = if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
+            let (mut hashes, mut run) = (0usize, 0usize);
+            for &c in data {
+                run = match c {
+                    b'"' => 1,
+                    b'#' if run > 0 => run + 1,
+                    _ => 0,
+                };
+                hashes = hashes.max(run);
+            }
+            let h = "#".repeat(hashes);
+            let mut lit = format!("r{h}\"").into_bytes();
+            lit.extend_from_slice(data);
+            lit.extend_from_slice(format!("\"{h}").as_bytes());
+            let (llo, lhi) = self.src.add(&lit);
+            let t = &mut self.toks;
+            t.push(kind::PUNCT, if inner { F_JOINT } else { 0 }, tlo, thi, b'#' as u32, ctx);
+            if inner {
+                t.push(kind::PUNCT, 0, tlo, thi, b'!' as u32, ctx);
+            }
+            t.push(kind::OPEN_BRACKET, 0, tlo, thi, b'[' as u32, ctx);
+            t.push(kind::IDENT, 0, tlo, thi, concorde_lex::sym::S_DOC, ctx);
+            t.push(kind::PUNCT, 0, tlo, thi, b'=' as u32, ctx);
+            t.push(kind::LIT_RAW_STR, 0, llo, lhi, NO_SYM, ctx);
+            t.push(kind::CLOSE_BRACKET, 0, tlo, thi, b']' as u32, ctx);
+        }
+        Some((start, self.toks.len()))
     }
 
     /// Allocates the hygiene contexts of an expansion of the `macro_rules!`/`macro` macro `m`.

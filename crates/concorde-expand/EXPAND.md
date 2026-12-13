@@ -75,6 +75,17 @@ expansion it begins (one context, at the base the plan was made for) and its `fo
 applies those in call order and `write_raw` writes the tokens; `expand_builtin` is plan + apply, so the serial path
 and the planned one are the same code. A round plans its builtins on the pool and applies them in node order
 (`driver/calls.rs`, `Expander::builtins_planned`).
+Eager arguments (agent complete6): `concat!`, `concat_bytes!`, `env!`, `option_env!`, `include_str!` and
+`include_bytes!` expand the calls of `macro_rules!` / `macro` macros among their arguments first, as rustc does
+(`concat!(foo!(), "bar")` with `foo!()` expanding to `foo2!()`, then `"foo"`): the plan of such a call fails with an
+error starting `builtins::EAGER`, the callers expand it in place instead, and `expand_builtin` replaces each such
+argument by its expansion (`eager_args`, again while it is a call; the scratch tokens are dropped after the output is
+written, `Toks::move_down`). `concat_bytes!` takes byte and byte string literals, arrays of byte and integer literals
+(`[68, b'E']`, `[73u8; 3]`) and nested `concat_bytes!` calls, and makes a byte string literal. `trace_macros!` and
+`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments: the matcher skips them; when no arm of
+a `macro_rules!` matches an invocation that has some, it is matched again on a copy with each written as rustc's
+matcher sees it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text
+needs; `driver/round.rs`, `desugar_docs`), so `($x:expr, #[$y:meta])` matches `1, /// text`.
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may

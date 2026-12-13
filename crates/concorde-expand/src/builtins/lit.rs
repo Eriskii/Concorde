@@ -71,10 +71,88 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
             "line" | "column" | "file" => position(ex, call, &name),
             "module_path" => Ok(ex.module_path(call.node)),
             "env" => env_value(ex, call, a, b),
-            _ => Err(format!("expected a literal, found a call to `{name}!`")),
+            _ => Err(format!("{EAGER}expected a literal, found a call to `{name}!`")),
         };
     }
     Err("expected a literal".into())
+}
+
+/// The bytes `concat_bytes!` makes of one argument: a byte or byte string literal, an array of byte and integer
+/// literals (`[68, b'E', 70]`, `[73u8; 3]`), or a nested `concat_bytes!` call.
+fn arg_bytes(ex: &Expander, call: &Call, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let (lo, hi) = strip_invis(ex, lo, hi);
+    if lo >= hi {
+        return Err("expected a byte literal".into());
+    }
+    let t = &ex.toks;
+    let text = |i: usize| ex.src.text(t.lo[i], t.hi[i]).to_vec();
+    let byte = |i: usize| -> Result<u8, String> {
+        let k = t.kind[i];
+        match k {
+            kind::LIT_BYTE => unquote(&text(i), kind::LIT_STR)
+                .and_then(|s| s.chars().next())
+                .map(|c| c as u32 as u8)
+                .ok_or_else(|| "bad byte literal".into()),
+            kind::LIT_INT => {
+                let s = int_text(&text(i));
+                s.parse::<u8>().map_err(|_| format!("numeric literal `{s}` is out of bounds of a byte"))
+            }
+            _ => Err("expected a byte literal or an integer literal".into()),
+        }
+    };
+    if hi == lo + 1 {
+        let k = t.kind[lo];
+        return match k {
+            kind::LIT_BYTE => {
+                out.push(byte(lo)?);
+                Ok(())
+            }
+            kind::LIT_BYTE_STR | kind::LIT_RAW_BYTE_STR => {
+                let s = unquote(&text(lo), k).ok_or("bad byte string literal")?;
+                out.extend(s.chars().map(|c| c as u32 as u8));
+                Ok(())
+            }
+            _ => Err("cannot concatenate this literal with `concat_bytes!`".into()),
+        };
+    }
+    if t.kind[lo] == kind::OPEN_BRACKET && group_end(&t.view(), lo, hi) == hi - 1 {
+        let parts = split_commas(t, lo + 1, hi - 1);
+        // `[x; n]`
+        if let Some(semi) = (lo + 1..hi - 1).find(|&i| t.kind[i] == kind::PUNCT && t.aux[i] == b';' as u32) {
+            let (a, b) = strip_invis(ex, lo + 1, semi);
+            let (c, d) = strip_invis(ex, semi + 1, hi - 1);
+            if b != a + 1 || d != c + 1 || t.kind[c] != kind::LIT_INT {
+                return Err("expected `[byte; count]`".into());
+            }
+            let v = byte(a)?;
+            let n: usize = int_text(&text(c)).parse().map_err(|_| "bad repeat count")?;
+            out.extend(std::iter::repeat_n(v, n));
+            return Ok(());
+        }
+        for (a, b) in parts {
+            let (a, b) = strip_invis(ex, a, b);
+            if b != a + 1 {
+                return Err("expected a byte literal or an integer literal".into());
+            }
+            out.push(byte(a)?);
+        }
+        return Ok(());
+    }
+    if t.kind[lo] == kind::IDENT
+        && t.kind[lo + 1] == kind::PUNCT
+        && t.aux[lo + 1] == b'!' as u32
+        && kind::is_open(t.kind[lo + 2])
+    {
+        let name = ex.sym_text(t.aux[lo]);
+        if name == "concat_bytes" {
+            for (a, b) in split_commas(t, lo + 3, hi - 1) {
+                arg_bytes(ex, call, a, b, out)?;
+            }
+            return Ok(());
+        }
+        return Err(format!("{EAGER}expected a byte literal, found a call to `{name}!`"));
+    }
+    Err("expected a byte literal".into())
 }
 
 fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
@@ -185,6 +263,13 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
                 e.punct('&', false);
                 e.byte_str_lit(&bytes);
             }
+        }
+        BI_CONCAT_BYTES => {
+            let mut bytes = vec![];
+            for (a, b) in split_commas(&ex.toks, lo, hi) {
+                arg_bytes(ex, call, a, b, &mut bytes)?;
+            }
+            Emit::new(ex, p, call, m).byte_str_lit(&bytes);
         }
         BI_CONCAT_IDENTS => {
             let mut name = String::new();

@@ -87,3 +87,29 @@ fn small_crates() {
         )],
     ));
 }
+
+/// A crate root with 40 `extern crate` items, each named from a module (through the extern prelude, which the root's
+/// items join): more than the 32 rows the table of them held, which the kernels filled in their own order and cut
+/// silently (the world of a program and its macro host has more than 32, cargo corpus p02). Past its rows the run is
+/// repeated with a larger table; every alias resolves, as on the CPU.
+#[test]
+fn many_root_extern_crates() {
+    let mut root = String::new();
+    let mut uses = String::new();
+    for i in 0..40 {
+        root.push_str(&format!("extern crate dep as a{i:02};\n"));
+        uses.push_str(&format!("    pub use a{i:02}::m::S as S{i:02};\n"));
+    }
+    root.push_str(&format!("pub mod inner {{\n{uses}}}\n"));
+    let w = common::crates(&[
+        ("dep", &[("lib.rs", "pub mod m { pub struct S; }")], 2021, &[]),
+        ("top", &[("lib.rs", &root)], 2021, &[("dep", 0)]),
+    ]);
+    compare(&w);
+    assert_eq!(w.r.status.as_slice()[st::UNRESOLVED], 0, "unresolved imports");
+    assert!(w.r.stats.retries > 0, "the table of 32 rows overflowed and the run was repeated");
+    assert_eq!(
+        w.show("top", "inner::S39", concorde_resolve::consts::NS_TYPE),
+        w.show("top", "a00::m::S", concorde_resolve::consts::NS_TYPE)
+    );
+}

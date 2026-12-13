@@ -84,6 +84,8 @@ struct Job<'a> {
     base: &'a ModuleBuf,
     ctx: &'a concorde_gpu::MetalContext,
     caps: Caps,
+    /// The prior lowering this one starts from (`prior.rs`), shared.
+    prior: Option<&'a crate::prior::OnPrior>,
 }
 
 // SAFETY: a job moves to one shard thread and is used only there. What it shares with the other shards (facts, solver
@@ -129,6 +131,7 @@ const SHARD_STACK: usize = 512 << 20;
 
 /// A lowering context started from the state `ph`: copies of the instance table, worklist, statics, vtables, strings and
 /// interner, the ADT table shared, with fresh caches.
+#[allow(clippy::too_many_arguments)]
 fn start_cx<'a>(
     f: &'a Facts,
     w: &'a World,
@@ -137,6 +140,7 @@ fn start_cx<'a>(
     dump: &'a Dump<'a>,
     ph: &Phase<'_>,
     owners: Option<(&'a RootIndex, u32)>,
+    prior: Option<&'a crate::prior::OnPrior>,
 ) -> Cx<'a> {
     let tcx = {
         let _s = trace::span("lower: shard setup: interner");
@@ -194,6 +198,7 @@ fn start_cx<'a>(
         cur_fn: u32::MAX,
         static_refs: vec![],
         static_vals: ph.static_vals.clone(),
+        prior,
     }
 }
 
@@ -208,7 +213,7 @@ impl<'a> Shard<'a> {
         let base = Base::of(&m);
         let ph = j.phase;
         let sp = trace::span("lower: shard setup: context");
-        let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)));
+        let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)), j.prior);
         drop(sp);
         cx.deferred = Some(vec![]);
         cx.refs = Some(Box::default());
@@ -268,6 +273,8 @@ pub(crate) struct Lowered {
     pub names: Names,
     pub inits: Vec<(FuncId, u32, u32)>,
     pub namer: done::Namer,
+    /// `Opts::keep`: what a later lowering of the same world takes (`prior.rs`).
+    pub kept: Option<crate::prior::Kept>,
 }
 
 /// The flat output once emitted, with its batches, GPU and thread time and `gpucheck` differences.
@@ -299,7 +306,26 @@ pub(crate) fn run<'a>(
     let owners = RootIndex::of(&opts.roots);
     // Each shard's module: the base's functions plus room for its share (the whole program is far below these).
     let caps = Caps { ops: 1 << 23, funcs: base.funcs + (1 << 18), blocks: 1 << 21 };
-    let start: Vec<u32> = cx.queue.iter().map(|k| cx.fids[k].0).collect();
+    // What the entry's start reached (phase A's starting worklist). On a prior lowering the start's references to the
+    // prior's functions are not queued: its log has them all, in order (`lower_all`).
+    let start: Vec<u32> = match cx.refs.as_deref() {
+        Some(r) => {
+            let mut seen = std::collections::HashSet::new();
+            r.log
+                .iter()
+                .filter_map(|e| if let crate::refs::Ev::Func(f) = *e { Some(f) } else { None })
+                .filter(|f| seen.insert(*f))
+                .collect()
+        }
+        None => cx.queue.iter().map(|k| cx.fids[k].0).collect(),
+    };
+    // What a later lowering of the same world needs of the start (`Opts::keep`): the shards' shared prefix, and the
+    // functions the start declared.
+    let keep_start = opts.keep.then(|| {
+        let mut base: Vec<(Key, u32)> = cx.fids.iter().map(|(k, f)| (k.clone(), f.0)).collect();
+        base.sort_unstable_by_key(|x| x.1);
+        (Prefix::of(&cx.lc.tcx.solver.tcx), base)
+    });
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),
@@ -322,8 +348,8 @@ pub(crate) fn run<'a>(
     let (base_copy, owners) = (&bm, &owners);
     for i in 0..n {
         let sess = cx.sess.share();
-        let (f, w, prov, phase, index) = (cx.f, cx.w, cx.prov, &phase, i as u32);
-        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, base: base_copy, ctx, caps }));
+        let (f, w, prov, phase, index, prior) = (cx.f, cx.w, cx.prov, &phase, i as u32, cx.prior);
+        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, base: base_copy, ctx, caps, prior }));
     }
     let jobs = Mutex::new(jobs);
     let pool = Pool::new(n, opts.roots.len());
@@ -462,7 +488,7 @@ pub(crate) fn run<'a>(
     if crate::prof::enabled() {
         eprint!("{}", crate::prof::report());
     }
-    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, flat_done, &start, t0, t_work)
+    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, flat_done, &start, keep_start, t0, t_work)
 }
 
 /// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base the shards hold so far,

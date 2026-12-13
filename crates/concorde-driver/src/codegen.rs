@@ -47,9 +47,36 @@ fn func_of(m: &ModuleBuf, n: u32) -> (usize, usize) {
     (f.unwrap_or(0), end)
 }
 
-fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
+/// What code generation changed in a module that a later build of the same world takes as its lowering's base (the
+/// macro host's, `pm/share.rs`): the ops of the functions it stubbed and the imports before some were bound to `abort`.
+/// The later build decides those again for itself (its own native libraries, its own stubs and counts).
+#[derive(Default)]
+pub struct Undo {
+    ops: Vec<(usize, Vec<Op>)>,
+    imports: Option<Vec<String>>,
+}
+
+impl Undo {
+    /// Gives `m` back as lowering left it (but what its merge measured of the stubbed functions: measured again).
+    pub fn apply(self, m: &mut ModuleBuf) {
+        for (first, ops) in self.ops.into_iter().rev() {
+            m.ops.as_mut_slice()[first + 1..first + 1 + ops.len()].copy_from_slice(&ops);
+        }
+        if let Some(i) = self.imports {
+            m.imports = i;
+        }
+        m.dylibs.clear();
+        m.import_lib.clear();
+        m.strip_plan = None;
+    }
+}
+
+fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize, undo: &mut Option<&mut Undo>) {
     // Keep the prologue; every other op becomes a trap (each one a block of its own, so block ids stay valid).
     let first = m.func_first_op.as_slice()[f] as usize;
+    if let Some(u) = undo.as_deref_mut() {
+        u.ops.push((first, m.ops()[first + 1..end].to_vec()));
+    }
     let trap = Op { code: OP_TRAP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
     for op in &mut m.ops.as_mut_slice()[first + 1..end] {
         *op = trap;
@@ -93,6 +120,7 @@ pub fn check_imports(
     keep_going: bool,
     asked: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
     libs: &crate::native::NativeLibs,
+    mut undo: Option<&mut Undo>,
 ) -> Result<Vec<Rejected>, String> {
     let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
     // The answer lowering asked for beside its merge (with where the module's `CallExt` ops are), if the imports have
@@ -113,6 +141,9 @@ pub fn check_imports(
     }
     if !miss.iter().any(|&x| x) {
         return Ok(vec![]);
+    }
+    if let Some(u) = undo.as_deref_mut() {
+        u.imports.get_or_insert_with(|| m.imports.clone());
     }
     let ops = m.ops();
     // (A `GlobalAddr` of an import, `sub` 2: an extern static.)
@@ -144,7 +175,7 @@ pub fn check_imports(
                 let also = if libs.is_empty() { String::new() } else { format!(" (nor {})", libs.paths.join(", ")) };
                 return Err(format!("{} calls `{name}`, which libSystem does not define{also}", ls.name(f, paths)));
             }
-            stub_in_place(m, f, end);
+            stub_in_place(m, f, end, &mut undo);
             out.push(Rejected { func: f, reason: format!("calls `{name}`, which libSystem does not define") });
         }
     }
@@ -169,6 +200,7 @@ pub fn join_unlinks() {
 
 /// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`). Pushes the wall ms of
 /// each back-end run to `runs`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     m: &mut ModuleBuf,
     out: &str,
@@ -177,6 +209,7 @@ pub fn compile(
     keep_going: bool,
     runs: &mut Vec<f64>,
     gpu: &mut concorde_gpu::MetalContext,
+    mut undo: Option<&mut Undo>,
 ) -> Result<Vec<Rejected>, String> {
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
     // and unlinked on a thread of its own (removing std hello's 24 MB took about 2 ms), joined before the end
@@ -277,7 +310,7 @@ pub fn compile(
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }
             let op = m.ops()[n as usize];
-            stub_in_place(m, f, end);
+            stub_in_place(m, f, end, &mut undo);
             let at = format!("op code {} type {} variant {}", op.code, op.ty, op.flags & 7);
             if std::env::var_os("CONCORDE_REJECT_OPS").is_some() {
                 eprintln!("rejected {name}{}: {op:?}", if written { " (not in the executable)" } else { "" });

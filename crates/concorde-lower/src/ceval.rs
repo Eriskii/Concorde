@@ -321,6 +321,7 @@ impl Cx<'_> {
         let mut st = ModState::default();
         self.swap_state(&mut st);
         let owners = self.owners.take();
+        let prior = self.prior.take();
         let refs = self.refs.take();
         let deferred = self.deferred.take();
         let cur_fn = self.cur_fn;
@@ -334,6 +335,7 @@ impl Cx<'_> {
         self.cur_fn = cur_fn;
         self.deferred = deferred;
         self.owners = owners;
+        self.prior = prior;
         self.refs = refs;
         self.swap_state(&mut st);
         m.personality = None;
@@ -448,6 +450,7 @@ impl Cx<'_> {
         // The scratch module lowers everything the run calls itself: no other shard's copy exists in it, and its
         // references are not the program's (`refs.rs`).
         let owners = self.owners.take();
+        let prior = self.prior.take();
         let refs = self.refs.take();
         self.const_active.push(ckey.clone());
         let mode = std::mem::replace(&mut self.ceval.mode, true);
@@ -459,6 +462,7 @@ impl Cx<'_> {
         self.static_refs.truncate(static_refs);
         self.const_active.pop();
         self.owners = owners;
+        self.prior = prior;
         self.refs = refs;
         self.swap_state(&mut st);
         self.ceval.modules.push(recycle(m));

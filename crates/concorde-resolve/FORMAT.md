@@ -29,7 +29,7 @@ concorde_resolve::twin::resolve_item_path(&Resolved, ..)         a value path in
 | input | meaning | who produces it |
 | --- | --- | --- |
 | `ArenaView` | `head, parent, size, tok_lo, tok_hi, payload` of the AST arena + node count (`Len::Host` or a GPU count) | concorde-syntax / concorde-expand |
-| `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does; concorde-front adds the crate root's `extern crate` items, which the resolver's `dyn_ext` table of 32 rows also collects), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
+| `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does; concorde-front adds the crate root's `extern crate` items, which the resolver's `dyn_ext` table also collects: a row per extern prelude entry, at least 32 (`Limits::dyn_ext`); past it, `OVERFLOW` bit 32 and the run is repeated with a larger table), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
 | `ModFile[]` | `(decl MOD node without body, FILE node of its file)`, sorted by `file_node` | concorde-load |
 | `dead` | per arena node, nonzero = stripped by cfg (subtree is dead) | concorde-load |
 | `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional; with `n_ctx > 0`, `ctx_crate[n_ctx + ctx]` is the arena node of the definition of the innermost `macro` (2.0) the context went through | concorde-expand (the front) |

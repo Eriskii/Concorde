@@ -181,8 +181,9 @@ field's own `Clone` does not run; a 64-variant enum no longer matches every vari
 chunks of nodes evaluate `#[cfg]` (stripped subtrees are collected), then classify (macro definitions, invocations,
 derives, `mod` declarations); the events are applied in node order, and macro definitions compile in parallel into
 programs of their own that `Program::append` relocates. `round` resolves each queued call (textual `macro_rules!`
-scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a module path by its last segment in the
-crate and then among the dependencies' exported macros (`io::const_error!`); `resolve_path` is the one function
+scope, a block's own macros in that block only, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a module path by its last segment in the
+crate and then among the dependencies' exported macros (`io::const_error!`), and a name a `use .. as ..` renames, in
+the crate a path names (`icu_locale_core::subtags::script!`) or else the caller's; `resolve_path` is the one function
 `concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
 (`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
 rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there). No build path does: the

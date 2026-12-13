@@ -53,8 +53,9 @@ impl Expander {
         }
     }
 
-    /// The node whose subtree a `macro_rules!` defined at `d` is visible in: the enclosing module, or further out
-    /// through `#[macro_use]` modules.
+    /// The node whose subtree a `macro_rules!` defined at `d` is visible in: the enclosing block (a macro defined in
+    /// a fn body is that body's: url's `check_invariants` defines an `assert!` that its other methods must not see),
+    /// else the enclosing module, or further out through `#[macro_use]` modules.
     fn scope_boundary(&self, d: u32) -> u32 {
         let climb = |mut n: u32| -> u32 {
             loop {
@@ -62,7 +63,7 @@ impl Expander {
                 if n == NONE {
                     return NONE;
                 }
-                if self.arena.kind(n as usize) == k::MOD || self.arena.parent[n as usize] == NONE {
+                if matches!(self.arena.kind(n as usize), k::MOD | k::E_BLOCK) || self.arena.parent[n as usize] == NONE {
                     return n;
                 }
             }
@@ -141,7 +142,10 @@ impl Expander {
             return None;
         }
         let last = segs.last()?.0;
-        let (renamed, plain, globs) = self.renamed(self.crate_of(at), last);
+        // The renames of the crate the path names (`icu_locale_core::subtags::script!` is that crate's
+        // `pub use subtags_script as script;`), else of the calling crate.
+        let rc = if segs.len() > 1 { self.path_crate(at, segs) } else { None };
+        let (renamed, plain, globs) = self.renamed(rc.unwrap_or(self.crate_of(at)), last);
         // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
         // a dependency: `exported`), after the renames.
         let bare = segs.len() == 1 && !global;
@@ -219,6 +223,27 @@ impl Expander {
         (segs, global)
     }
 
+    /// The crate a path of several segments starts in: `$crate`'s (by hygiene), this crate for `crate`, `self`,
+    /// `super`, a dependency or a crate of that name; `None` for a module path.
+    fn path_crate(&self, at: u32, segs: &[(u32, u32)]) -> Option<u16> {
+        let first = segs[0].0;
+        if first == DOLLAR_CRATE {
+            let ctx = self.toks.ctx[segs[0].1 as usize];
+            let m = self.hyg.dollar_crate_macro(ctx)?;
+            return Some(self.macros[m as usize].crate_id);
+        }
+        let own = self.crate_of(at);
+        match self.sym_text(first).as_str() {
+            "crate" | "self" | "super" => Some(own),
+            name => self.crates[own as usize]
+                .deps
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|&(_, c)| c)
+                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16)),
+        }
+    }
+
     fn resolve_direct(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
         let call = at;
         let last = segs.last()?.0;
@@ -265,22 +290,10 @@ impl Expander {
             return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));
         }
         if first == DOLLAR_CRATE {
-            let ctx = self.toks.ctx[segs[0].1 as usize];
-            let m = self.hyg.dollar_crate_macro(ctx)?;
-            let c = self.macros[m as usize].crate_id;
+            let c = self.path_crate(call, segs)?;
             return self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last));
         }
-        let first_text = self.sym_text(first);
-        let target = match first_text.as_str() {
-            "crate" | "self" | "super" => Some(own),
-            name => self.crates[own as usize]
-                .deps
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|&(_, c)| c)
-                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16)),
-        };
-        match target {
+        match self.path_crate(call, segs) {
             Some(c) => self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last)),
             // A module path: the macro is this crate's, or one of its dependencies' that a `use` brought in
             // (`io::const_error!` in std is core's `macro const_error`, re-exported through alloc's and std's `io`).

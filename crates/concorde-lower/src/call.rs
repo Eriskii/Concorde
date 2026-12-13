@@ -824,10 +824,14 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+        use crate::cabi::CClass;
         let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
-        let mut args: Vec<(u8, Slot)> = vec![];
-        let (mut ni, mut nf) = (0u16, 0u16);
+        // Every argument is made ready (loads, conversions, copies of aggregates) before the first register is set:
+        // the ops that move them into registers touch only their own register (`IR.md`, "Machine instructions").
+        // `(op, type, register or stack offset, slot, byte offset)`.
+        let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
+        let (mut ni, mut nf) = (0u32, 0u32);
         // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
         // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`).
         let fixed = self.variadic_fixed(def);
@@ -856,36 +860,88 @@ impl Fx<'_, '_, '_> {
                 if stk + size > crate::fx::OUT_ARGS {
                     return Err("C-variadic call with more stack arguments than reserved".into());
                 }
-                self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
+                moves.push((OP_ARGSTK, ty, stk, s, 0));
                 stk += size;
                 continue;
             }
             let Some(ty) = tl.sc else {
-                if tl.size == 0 {
-                    continue;
+                // An aggregate (`cabi.rs`).
+                match self.c_class(t)? {
+                    CClass::Ignore => {}
+                    CClass::Words(n) => {
+                        let p = self.c_copy(v, t)?;
+                        for k in 0..n {
+                            let w = self.tmp(TY_I64);
+                            self.b.load(TY_I64, w, p, 8 * k);
+                            moves.push((OP_ARG, TY_I64, ni, w, 0));
+                            ni += 1;
+                        }
+                    }
+                    CClass::Hfa(fty, n) => {
+                        let p = self.c_copy(v, t)?;
+                        let w = if fty == TY_F32 { 4 } else { 8 };
+                        for k in 0..n {
+                            moves.push((OP_VLD, fty, nf, p, w * k));
+                            nf += 1;
+                        }
+                    }
+                    CClass::Indirect => {
+                        let p = self.c_copy(v, t)?;
+                        moves.push((OP_ARG, TY_PTR, ni, p, 0));
+                        ni += 1;
+                    }
                 }
-                return Err(format!("C call with an aggregate argument ({})", self.cx.show(t)));
+                continue;
             };
             let s = self.sc(v, ty)?;
             match ty {
                 TY_F32 | TY_F64 => {
-                    self.b.op(OP_ARGF, ty, nf, 0, s, 0);
+                    moves.push((OP_ARGF, ty, nf, s, 0));
                     nf += 1;
                 }
                 TY_I8 | TY_I16 | TY_I32 => {
                     let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
-                    self.b.op(if signed { OP_ARGS } else { OP_ARG }, ty, ni, 0, s, 0);
+                    moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
                     ni += 1;
                 }
                 _ => {
-                    self.b.op(OP_ARG, ty, ni, 0, s, 0);
+                    moves.push((OP_ARG, ty, ni, s, 0));
                     ni += 1;
                     if ty == TY_I128 {
                         ni += 1;
                     }
                 }
             }
-            let _ = &mut args;
+        }
+        // An aggregate result: in registers, stored to a temporary after the call, or in memory the callee writes
+        // through `x8` (moved there from a free argument register).
+        let rtl = self.tl(ret)?;
+        let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.c_class(ret)?) } else { None };
+        // (Its address is taken before the call: nothing may run between the call and the moves out of its registers.)
+        let rmem = match rclass {
+            Some(CClass::Ignore) | None => None,
+            Some(_) => {
+                let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
+                Some((m, self.addr(m)))
+            }
+        };
+        if let (Some(CClass::Indirect), Some((_, p))) = (rclass, rmem) {
+            moves.push((OP_ARG, TY_PTR, ni, p, 0));
+            ni += 1;
+        }
+        if ni > 8 || nf > 8 {
+            return Err("C call with more register arguments than registers".into());
+        }
+        for (op, ty, at, s, off) in moves {
+            match op {
+                OP_ARGSTK => self.b.op(OP_ARGSTK, ty, 0, 0, s, at),
+                OP_VLD => self.b.vld(ty, at as u8, s, off),
+                _ => self.b.op(op, ty, at as u16, 0, s, 0),
+            }
+        }
+        if rclass == Some(CClass::Indirect) {
+            // `mov x8, x<ni-1>` (`orr x8, xzr, xN`).
+            self.b.insn(0xAA00_03E8 | ((ni - 1) << 16));
         }
         // A `C-unwind` callee may unwind into this frame (a foreign exception, `_Unwind_RaiseException`): it gets a pad.
         let pad = match self.cx.abi_name(def) {
@@ -893,11 +949,28 @@ impl Fx<'_, '_, '_> {
             _ => 0,
         };
         self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, pad);
-        let rtl = self.tl(ret)?;
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
             self.b.block();
             return Ok(V::Zst);
+        }
+        if let (Some(class), Some((mem, p))) = (rclass, rmem) {
+            match class {
+                CClass::Words(n) => {
+                    let ty = if n == 1 { TY_I64 } else { TY_I128 };
+                    let d = self.tmp(ty);
+                    self.b.op(OP_RETVAL, ty, 0, d, 0, 0);
+                    self.b.store(ty, p, d, 0);
+                }
+                CClass::Hfa(fty, n) => {
+                    let w = if fty == TY_F32 { 4 } else { 8 };
+                    for k in 0..n {
+                        self.b.vst(fty, k as u8, p, w * k);
+                    }
+                }
+                CClass::Indirect | CClass::Ignore => {}
+            }
+            return self.c_result(mem, ret);
         }
         let Some(ty) = rtl.sc else { return Ok(V::Zst) };
         let d = self.tmp(ty);

@@ -27,6 +27,7 @@ pub(crate) fn lower_repeat(
             tcx: env.tcx.clone(),
             user_krate: env.user_krate,
             user_file: env.user_file.clone(),
+            libs: env.libs.clone(),
             panic_abort: env.panic_abort,
             overflow_checks: env.overflow_checks,
             ctx: env.ctx,

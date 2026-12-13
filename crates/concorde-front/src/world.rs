@@ -8,7 +8,7 @@ use crate::splice;
 use crate::upload;
 use concorde_cpu::trace;
 use concorde_expand::driver::Expander;
-use concorde_gpu::MetalContext;
+use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_load::Loaded;
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
@@ -55,6 +55,59 @@ impl Tail {
             warm: None,
             est: n,
         })
+    }
+}
+
+/// The buffers of the whole world of a shared build (`run_shared`), made while the host's back end runs: the splice's
+/// columns, the token buffers and the type stage's tables, allocated for the host's world's size and a margin (the
+/// program's crates and its proc macros' outputs come on top; a world that outgrows them allocates again, as
+/// `Tail::fresh` does), their pages faulted in on threads of their own, and made resident once the context is back.
+/// Made after the host's world instead (`Tail::fresh`, `CONCORDE_PM_NEXT_TAIL=0`), the splice faulted the columns in
+/// and the type stage's first command buffer waited for the driver to make its tables resident (about 4-7 ms each).
+pub(crate) struct NextTail(Option<std::thread::JoinHandle<Result<SendTail, String>>>);
+
+/// The parts of a `Tail` on their way from the thread that made them.
+struct SendTail(splice::Cols, upload::TokBufs, concorde_ty::Reserve, usize);
+
+// SAFETY: Metal buffers (atomic reference counts, usable from any thread), moved whole; the context they were allocated
+// with stays on the thread that made them.
+unsafe impl Send for SendTail {}
+
+impl NextTail {
+    /// Nodes, tokens and source bytes to make room for after the host's world `ex`: an eighth more.
+    pub(crate) fn size_after(ex: &Expander) -> (usize, usize, usize) {
+        let more = |n: usize| n + n / 8 + (1 << 16);
+        (more(ex.arena.len()), more(ex.toks.len()), more(ex.src.base.len() + ex.src.ext.len()))
+    }
+
+    /// Starts making the buffers for `size` (`size_after`).
+    pub(crate) fn start(size: (usize, usize, usize)) -> NextTail {
+        if std::env::var_os("CONCORDE_PM_NEXT_TAIL").is_some_and(|v| v == "0") {
+            return NextTail(None);
+        }
+        let (n, nt, ns) = size;
+        NextTail(Some(std::thread::spawn(move || {
+            let _span = trace::span("front: the whole world's buffers (beside the host's back end)");
+            // A context of this thread's own (the device's, from the boot) to allocate with.
+            let ctx = MetalContext::empty()?;
+            let cols = splice::Cols::alloc(&ctx, n)?.prefault_async(n);
+            let tb = upload::TokBufs::alloc_cap(&ctx, nt, ns)?.prefault_async(nt, ns);
+            let reserve = concorde_ty::Reserve::new(&ctx, n)?;
+            let t = SendTail(cols.join(), tb.join(), reserve, n);
+            std::mem::forget(ctx);
+            Ok(t)
+        })))
+    }
+
+    /// The buffers (their residency started on `ctx`), or `None` (`Tail::fresh` then).
+    pub(crate) fn finish(self, ctx: &MetalContext) -> Option<Tail> {
+        let SendTail(cols, tb, reserve, est) = self.0?.join().ok()?.ok()?;
+        let (tw, tbytes) = tb.columns();
+        let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
+        let warm = upload::make_resident(ctx, &words, &tbytes, &[]).ok()?;
+        let warm_tables = upload::make_resident(ctx, &[], &[], reserve.buffers()).ok()?;
+        drop(words);
+        Some(Tail { cols, tb, reserve: Some(reserve), warm: Some((warm, warm_tables)), est })
     }
 }
 

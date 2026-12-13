@@ -138,7 +138,7 @@ item lists, encoding, committing and the blocked wait):
 | 0-1,024 together | 68,862 | 1.64 ms | 1.20 ms | 6.9 ms |
 
 The GPU's time is its longest threads: a function of thousands of blocks is a chain of dependent steps on one lane.
-Up to 256 blocks the GPU is 10-40x one core; above it, one CPU thread is faster than the GPU's longest lane. The feeding
+Up to 256 blocks the GPU is 4-23x one core; above it, one CPU thread is faster than the GPU's longest lane. The feeding
 thread's CPU here is mostly allocating and filling the item lists for each run (a producer writes them once).
 
 **The simdgroup matrices lose 18x to bit words on the same GPU**, on the very functions they were given. Metal 4's
@@ -248,9 +248,8 @@ above, by 18x (simdgroup matrices) and by more CPU spent feeding than solving (t
 - **Fallback** (no GPU, or a status of `FUEL`): the CPU round-robin on bit words, 7.3 ms on one core and 1.0 ms on
   16 for every std function.
 - **What it saves**: about 5.5 ms of CPU-core time per analysis of this size (the 7.3 ms solve less the long tail kept
-  on the CPU; about 0.35 ms of wall on 16 cores). The borrow
-  checker has three or four such analyses (borrows in scope, maybe-initialized, ever-initialized, liveness): about
-  25-30 ms of CPU-core time off the cores that lower (estimate).
+  on the CPU; about 0.35 ms of wall on 16 cores). The borrow checker has three or four such analyses (borrows in scope,
+  maybe-initialized, ever-initialized, liveness): about 20-25 ms of CPU-core time off the cores that lower (estimate).
 
 ## 2. Ray tracing as closest-hit name resolution
 

@@ -1228,6 +1228,13 @@ read, not any id order in lowering.)
    places, so the future owns what it would have borrowed from the closure (rustc's captures of a `FnOnce`
    coroutine-closure's coroutine).
 
+144. **`impl Trait` in an `async fn`'s output** (`synth.rs`, `synth_async`): the output type (read off the return
+   type node) gets the opaque types `synth_params` made for its `impl` nodes, so the future is `impl Future<Output =
+   impl Display>`; in the defining body the opaques of a bound's term are opened too (`opaque_body.rs`). The lowering
+   reveals such an opaque at its place in the body coroutine's return type (`Cx::async_output_opaque`), and an
+   `impl Trait` of a trait method's output (an `async fn` in a trait) by the method the arguments select (an impl's
+   overriding one returns its own type there).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

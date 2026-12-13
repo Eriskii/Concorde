@@ -432,6 +432,21 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
             *l.last().unwrap()
         };
         let ident = identity(f, w, tcx, d, impl_sym);
+        // `impl Trait` in the output (`async fn f() -> impl Display`): the opaque types `synth_params` made for the
+        // return type's `impl` nodes (defs whose parent is the fn and whose node is in the return type), in order.
+        let t = if tr == fut && tcx.any_node(t, u32::MAX, &|_, x| x == ty::ERR0 + err::IMPL_TRAIT) {
+            let (c, end) = (def.node + 1, def.node + size[def.node as usize]);
+            let mut ods: Vec<(u32, u32)> = (dump.defs.len() as u32..w.defs.len() as u32)
+                .filter(|&o| w.defs[o as usize].parent == d && (c..end).contains(&w.defs[o as usize].node))
+                .map(|o| (w.defs[o as usize].node, o))
+                .collect();
+            ods.sort_unstable();
+            let repl: Vec<u32> = ods.iter().map(|&(_, o)| tcx.mk_list_ty(tk::ALIAS_OPAQUE, o, &ident)).collect();
+            let mut next = 0;
+            replace_in_order(tcx, t, ty::ERR0 + err::IMPL_TRAIT, &repl, &mut next)
+        } else {
+            t
+        };
         let od = new_opaque_def(f, w, d, 0, def.node, vec![]);
         let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
         let la = tcx.intern_list(&[o]);

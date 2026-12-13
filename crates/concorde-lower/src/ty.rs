@@ -87,17 +87,41 @@ impl Cx<'_> {
         let e = self.ent(t);
         if e[0] == tk::ALIAS_OPAQUE {
             let f = self.w.parent(e[1]);
-            let tb = self.body_of(f)?;
+            let args = self.list(e[2]);
             let decl = self.w.ty_of[f as usize];
-            let mut hidden = tb.ret;
-            if decl != 0 && self.tkind(decl) == tk::FN_PTR {
+            let decl_out = (decl != 0 && self.tkind(decl) == tk::FN_PTR).then(|| {
                 let dl = self.ent(decl)[1];
-                let l = self.list(dl);
-                if let Some(h) = self.opaque_at(l[l.len() - 1], tb.ret, e[1]) {
+                *self.list(dl).last().unwrap()
+            });
+            // An `impl Trait` in a trait method's output (an `async fn` in a trait): the method the arguments select
+            // (an impl's) returns its own type at that place.
+            let fp = self.w.parent(f);
+            if fp != concorde_ty::consts::UNSET
+                && self.w.kind(fp) == concorde_resolve::consts::dk::TRAIT
+                && let Some(dout) = decl_out
+                && let concorde_ty::solve_cpu::Instance::Item { def: g, args: ga } =
+                    self.lc.tcx.solver.resolve_instance(f, &args, 0)
+                && g != f
+            {
+                let gdecl = self.w.ty_of[g as usize];
+                if gdecl != 0 && self.tkind(gdecl) == tk::FN_PTR {
+                    let gl = self.ent(gdecl)[1];
+                    let gout = *self.list(gl).last().unwrap();
+                    if let Some(h) = self.opaque_at(dout, gout, e[1]) {
+                        let h = self.tcx().subst(h, &ga);
+                        return self.reveal(h);
+                    }
+                }
+            }
+            let tb = self.body_of(f)?;
+            let mut hidden = tb.ret;
+            if let Some(dout) = decl_out {
+                if let Some(h) = self.opaque_at(dout, tb.ret, e[1]) {
+                    hidden = h;
+                } else if let Some(h) = self.async_output_opaque(dout, tb.ret, e[1]) {
                     hidden = h;
                 }
             }
-            let args = self.list(e[2]);
             let h = self.tcx().subst(hidden, &args);
             return self.reveal(h);
         }
@@ -144,6 +168,25 @@ impl Cx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// An `impl Trait` in an `async fn`'s output (`async fn f() -> impl Display`): `decl` is the fn's future (an opaque
+    /// type bound by `Future<Output = T>`), `body` the body's coroutine; the part of the coroutine's return type at the
+    /// position of `op` in `T`.
+    fn async_output_opaque(&mut self, decl: u32, body: u32, op: u32) -> Option<u32> {
+        if decl == 0 || decl & CONST_TAG != 0 || self.tkind(decl) != tk::ALIAS_OPAQUE {
+            return None;
+        }
+        let ret = self.tcx().coro_of(body)?.ret;
+        let od = self.ent(decl)[1];
+        let terms: Vec<u32> = self
+            .w
+            .preds_of(od)
+            .iter()
+            .filter(|p| p.kind == concorde_ty::consts::pk::PROJ && !p.neg)
+            .map(|p| p.b)
+            .collect();
+        terms.into_iter().find_map(|t| self.opaque_at(t, ret, op))
     }
 
     /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).

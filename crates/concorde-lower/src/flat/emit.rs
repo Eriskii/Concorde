@@ -133,7 +133,7 @@ impl<'g> Emitter<'g> {
         self.out.ops.extend_from_slice(&ops);
         self.out.blocks.extend_from_slice(&blocks);
         self.batches += 1;
-        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+        if crate::worklist::trace_on() {
             eprintln!(
                 "flat batch {}: {} functions, {} words, {} ops, {:.2} ms",
                 self.batches,

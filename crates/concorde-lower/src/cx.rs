@@ -33,7 +33,7 @@ pub struct Cx<'a> {
     /// whose value is data.
     pub static_list: Vec<(u32, u32, u32)>,
     /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
-    /// module, whose statics get their values from the const evaluator (`ceval.rs`), and with `CONCORDE_STATIC_DATA=0`.
+    /// module, whose statics get their values from the const evaluator (`ceval.rs`).
     pub static_vals: Option<FxMap<u32, ()>>,
     pub user_krate: u32,
     /// The library crates compiled with it (`Env::libs`).

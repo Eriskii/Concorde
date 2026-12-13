@@ -21,12 +21,6 @@ pub fn same_pl(a: Pl, b: Pl) -> bool {
     }
 }
 
-/// Destination passing (`Fx::expr_dest`); `CONCORDE_DEST=0` turns it off.
-pub fn dest_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_DEST").is_none_or(|v| v != "0"))
-}
-
 /// The value of an expression.
 #[derive(Clone, Copy, Debug)]
 pub enum V {
@@ -458,7 +452,6 @@ impl Fx<'_, '_, '_> {
         let saved = self.dest.take();
         if let Some(d) = dst
             && !self.in_coro()
-            && dest_on()
             && self.tb.adj.get(&n).is_none_or(|a| a.is_empty())
         {
             let t = self.nty(n)?;

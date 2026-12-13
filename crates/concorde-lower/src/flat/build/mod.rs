@@ -32,7 +32,7 @@ use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason). The site
-/// (file and line of the walk) is kept for the counts of `CONCORDE_FLAT_TIME`.
+/// (file and line of the walk) is kept for the counts of `CONCORDE_LOWER_TRACE`.
 #[derive(Debug, Clone, Copy)]
 pub struct Bail(pub &'static str, pub u32);
 
@@ -220,12 +220,12 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     fn ins(&mut self, opc: u32, w: &[u32], bytes: u32) -> B<u32> {
         self.budget(bytes)?;
-        // `Fx::obj`'s far area: past `colour_min` the lowerer lowers the function again for colouring; an object of
+        // `Fx::obj`'s far area: past `COLOUR_MIN` the lowerer lowers the function again for colouring; an object of
         // `HUGE` bytes goes to its huge area.
         if opc == op::OBJ && w[0] > 16 {
             let a = w[1].max(8);
             self.far = self.far.next_multiple_of(a) + w[0];
-            if w[0] >= crate::place::HUGE || crate::colour::colour_min().is_some_and(|min| self.far >= min) {
+            if w[0] >= crate::place::HUGE || self.far >= crate::colour::COLOUR_MIN {
                 return Err(bail!());
             }
         }

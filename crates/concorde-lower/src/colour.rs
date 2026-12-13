@@ -18,17 +18,8 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 /// `CoroFx::flavor` of a function lowered for colouring (no coroutine).
 pub const COLOUR: u32 = u32::MAX;
 
-/// The far area (bytes of frame objects of more than 16 bytes) from which a function is lowered again for colouring
-/// (`CONCORDE_COLOUR_MIN`; `CONCORDE_COLOUR=0` turns colouring off).
-pub fn colour_min() -> Option<u32> {
-    static MIN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        if std::env::var_os("CONCORDE_COLOUR").is_some_and(|v| v == "0") {
-            return None;
-        }
-        Some(std::env::var("CONCORDE_COLOUR_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32 << 10))
-    })
-}
+/// The far area (bytes of frame objects of more than 16 bytes) from which a function is lowered again for colouring.
+pub const COLOUR_MIN: u32 = 32 << 10;
 
 /// Visits of a block before the liveness gives up (the lattice is finite; this only bounds a bug).
 const MAX_VISITS: usize = 2048;
@@ -146,7 +137,7 @@ impl Fx<'_, '_, '_> {
             area = area.max(shared_base + off + size);
             placed.push(o);
         }
-        if std::env::var_os("CONCORDE_COLOUR_DEBUG").is_some() {
+        if crate::coro_live::debug_level() > 0 {
             let first = flow.base;
             eprintln!("colour: {} objects, area {area}", n);
             for o in 0..n {

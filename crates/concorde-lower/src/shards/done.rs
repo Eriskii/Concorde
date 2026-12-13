@@ -102,7 +102,7 @@ impl Shard<'_> {
                 ident: if (sp.fid as usize) < base.funcs { Ident::Base } else { ident[sp.fid as usize - base.funcs] },
             })
             .collect();
-        if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
+        if crate::worklist::trace_on() {
             eprintln!(
                 "[shard {}] lowered {} functions ({} ops, {} stubs, {} panics, {} without a canonical form) in {:.1} ms; \
                  claimed {}, took {} claims from other shards and {} runs of roots",
@@ -309,7 +309,7 @@ pub(super) fn merged(
     let flat_fns = rest.iter().map(|r| r.0.spans.iter().filter(|sp| sp.flat).count()).sum();
     st.flat = (flat_fns, flat_done.as_ref().map_or(0, |d| d.0.ops.len()), flat_mode.name());
     if let Some((_, batches, gpu_ms, ms, mism)) = &flat_done {
-        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+        if crate::worklist::trace_on() {
             eprintln!("flat emission: {batches} batches, {ms:.1} ms on its thread, GPU {gpu_ms:.2} ms");
         }
         if flat_mode == crate::flat::Mode::GpuCheck {
@@ -349,7 +349,7 @@ pub(super) fn merged(
         ("  of which: merge", t_merge - t_work),
         ("  of which: what main reaches (replayed)", t_reach - t_merge),
     ];
-    if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
+    if crate::worklist::trace_on() {
         eprintln!(
             "[shards] {} shards: work done {t_work:.1} ms, merged {t_merge:.1} ms, replayed {t_reach:.1} ms; {} claims, \
              {} taken from other shards, {} runs of roots",
@@ -359,8 +359,7 @@ pub(super) fn merged(
             st.claims[2]
         );
     }
-    // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own
-    // (`CONCORDE_LOWER_FREE_DEAD=0` leaves it to the exit).
+    // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own.
     // The entry wrapper is built next on this context, whose const evaluator has not run yet: it takes a shard's
     // scratch (modules and stacks already faulted in) instead of making its own (about 0.5 ms of page faults).
 
@@ -393,18 +392,14 @@ pub(super) fn merged(
         None => None,
     };
     let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
-    if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
-        std::thread::spawn(move || {
-            // At the pool workers' class (`Utility`): at `Background` it often had not run when the process ended
-            // (code generation takes about 6 ms), and what it had not freed went to the kernel's teardown at exit
-            // (docs/SPEED.md, "Exit").
-            concorde_cpu::Qos::Utility.set_current();
-            let _s = trace::span("lower: free the shards' graves and modules");
-            drop(dead)
-        });
-    } else {
-        std::mem::forget(dead);
-    }
+    std::thread::spawn(move || {
+        // At the pool workers' class (`Utility`): at `Background` it often had not run when the process ended (code
+        // generation takes about 6 ms), and what it had not freed went to the kernel's teardown at exit (docs/SPEED.md,
+        // "Exit").
+        concorde_cpu::Qos::Utility.set_current();
+        let _s = trace::span("lower: free the shards' graves and modules");
+        drop(dead)
+    });
     Ok(Lowered { names, inits, namer, kept })
 }
 
@@ -413,7 +408,6 @@ pub(super) fn merged(
 /// (all but a few of what the executable keeps) are made beside the merge, as soon as the replay has found them
 /// (`Namer::start`); the rest when what the executable keeps is known (`name`).
 pub(crate) struct Namer {
-    shards: Vec<NamerShard>,
     /// The thread naming what `main` reaches, and what it reaches (by merged id).
     early: Option<std::thread::JoinHandle<Vec<(NamerShard, Symbols)>>>,
     reached: Arc<OnceLock<Vec<bool>>>,
@@ -504,7 +498,7 @@ fn on_threads<T: Send>(jobs: Vec<T>, run: impl Fn(&mut T) + Sync) -> Vec<T> {
 impl Namer {
     /// Starts naming the instances in `shards` (their shard function ids mapped to merged ones by `shifts`) that `main`
     /// reaches, on threads of their own that wait for what it reaches (`reached`) and run on past this call: `name` (or
-    /// dropping the namer) waits for them. `CONCORDE_NAMES_EARLY=0` names everything in `name`.
+    /// dropping the namer) waits for them.
     pub(super) fn start(shards: Vec<NamerShard>, shifts: &[Shift], shared: SymShared<'_>) -> Namer {
         let shards: Vec<NamerShard> = shards
             .into_iter()
@@ -512,9 +506,6 @@ impl Namer {
             .map(|((tcx, mangle, keys), sh)| (tcx, mangle, keys.into_iter().map(|(f, k)| (sh.func(f), k)).collect()))
             .collect();
         let reached: Arc<OnceLock<Vec<bool>>> = Arc::default();
-        if std::env::var_os("CONCORDE_NAMES_EARLY").is_some_and(|v| v == "0") {
-            return Namer { shards, early: None, reached };
-        }
         // SAFETY: the threads only read the tables `shared` borrows, which outlive every `Namer` (made and used up
         // within `lower_all`, whose caller owns them), and they are joined before the namer is gone (`name`, `Drop`).
         let shared: SymShared<'static> = unsafe { std::mem::transmute::<SymShared<'_>, SymShared<'static>>(shared) };
@@ -532,7 +523,7 @@ impl Namer {
                 })
             })
             .ok();
-        Namer { shards: vec![], early, reached }
+        Namer { early, reached }
     }
 
     /// What `main` reaches, by merged id (`start`'s threads wait for it); none if it is never given (the replay
@@ -549,7 +540,7 @@ impl Namer {
         let early = match self.early.take().map(|h| h.join()) {
             Some(Ok(done)) => done,
             Some(Err(p)) => std::panic::resume_unwind(p),
-            None => std::mem::take(&mut self.shards).into_iter().map(|x| (x, vec![])).collect(),
+            None => vec![],
         };
         let mut shards = Vec::with_capacity(early.len());
         for (sh, out) in early {

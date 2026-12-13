@@ -159,7 +159,7 @@ impl<'m> Fx<'_, '_, 'm> {
     /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
     fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
         use crate::expr::V;
-        if self.in_coro() || !crate::expr::dest_on() || !self.takes_dest(a) {
+        if self.in_coro() || !self.takes_dest(a) {
             return self.expr_t(a);
         }
         let t = self.nty(a)?;

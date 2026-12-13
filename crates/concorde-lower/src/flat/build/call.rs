@@ -94,7 +94,7 @@ impl Fb<'_, '_, '_> {
     /// `Fx::arg_value` makes an argument passed by pointer that is no place in the callee's copy: the call instruction
     /// copies every such argument, so the walk stops there.
     fn not_built(&mut self, a: u32) -> B<()> {
-        if !crate::expr::dest_on() || !self.takes_dest(a) {
+        if !self.takes_dest(a) {
             return Ok(());
         }
         let t = self.nty(a)?;
@@ -184,7 +184,7 @@ impl Fb<'_, '_, '_> {
             _ => return Err(bail!()),
         };
         // (`Fx::special_item`: `mem::zeroed` lowered in place.)
-        if vals.is_empty() && a.len() == 1 && crate::expr::dest_on() {
+        if vals.is_empty() && a.len() == 1 {
             let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
                 let z = self.cx.f.def("core::mem::zeroed");
                 z.filter(|&z| self.cx.w.kind(z) == dk::FN)

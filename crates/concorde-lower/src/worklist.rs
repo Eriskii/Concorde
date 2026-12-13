@@ -47,6 +47,13 @@ pub struct Opts {
     pub keep: bool,
 }
 
+/// Debugging aid (`CONCORDE_LOWER_TRACE=1`): each shard's counts and time, the slowest function, the merge and replay
+/// times; with `CONCORDE_FLAT`, the flat path's times, maxima, batches and where its walks stopped.
+pub(crate) fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_LOWER_TRACE").is_some())
+}
+
 /// Which of the named imports the system lacks (`Opts::import_check`).
 pub type ImportCheck = fn(&[String]) -> Vec<bool>;
 
@@ -258,7 +265,7 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
-        static_vals: std::env::var_os("CONCORDE_STATIC_DATA").is_none_or(|v| v != "0").then(FxMap::default),
+        static_vals: Some(FxMap::default()),
         prior: None,
     };
     let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
@@ -391,11 +398,6 @@ pub fn lower_all<'a>(
         Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_entry(cx, m, wrapper, entry, &inits))?;
         m.entry_func = wrapper.0;
     }
-    if let Some(byte) = crate::item::poison_byte() {
-        let (entry, w) = (FuncId(m.entry_func), m.declare_func());
-        crate::item::build_poison(&mut m, w, entry, byte);
-        m.entry_func = w.0;
-    }
     st.bodies = cx.sess.typed.len();
     let mut is_root = vec![false; m.n_funcs];
     for &f in &st.root_fids {
@@ -426,26 +428,12 @@ pub fn lower_all<'a>(
     drop(span);
     symbols(&mut cx, &mut m, namer, entry, taken.map(|t| t.names));
     let paths = &cx.f.paths;
-    // Development aid: what `main` reaches and the statics initialized before it, by name (to compare phase A with the
-    // replay of sharded lowering, `refs.rs`).
-    if let Ok(path) = std::env::var("CONCORDE_LOWER_REACH") {
-        let mut out = String::new();
-        for (f, _, _) in &inits {
-            out.push_str(&format!("static init {}\n", st.name(f.0 as usize, paths)));
-        }
-        let mut reached: Vec<String> =
-            (0..st.what.len()).filter(|&f| st.reachable.get(f) == Some(&true)).map(|f| st.name(f, paths)).collect();
-        reached.sort_unstable();
-        for r in reached {
-            out.push_str(&format!("reached {r}\n"));
-        }
-        let _ = std::fs::write(path, out);
-    }
     // Development aid: every function of the module in id order (name, ops, hashes of its ops' shape and of the ops
-    // themselves) and the images, to find what differs between two builds that should give the same bytes.
+    // themselves, whether `main` reaches it), the statics initialized before `main` and the images, to find what
+    // differs between two builds that should give the same bytes, or between serial and sharded lowering (`refs.rs`).
     // (A lowering kept for a later one, the macro host's, writes `<path>.host`.)
     if let Ok(path) = std::env::var("CONCORDE_LOWER_FUNCS").map(|p| if opts.keep { format!("{p}.host") } else { p }) {
-        let _ = std::fs::write(path, funcs_listing(&m, &st, paths));
+        let _ = std::fs::write(path, funcs_listing(&m, &st, paths, &inits));
     }
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.

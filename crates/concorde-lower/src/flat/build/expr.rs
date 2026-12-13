@@ -187,7 +187,7 @@ impl Fb<'_, '_, '_> {
     pub(super) fn expr_dest(&mut self, n: u32, dst: u32) -> B<(Sv, bool)> {
         let saved = self.dest.take();
         let mut set = false;
-        if dst != NONE && crate::expr::dest_on() && self.tb.adj.get(&n).is_none_or(|a| a.is_empty()) {
+        if dst != NONE && self.tb.adj.get(&n).is_none_or(|a| a.is_empty()) {
             let t = self.nty(n)?;
             let l = self.tl(t)?;
             if l.sc == NO_SC && l.size > 0 {

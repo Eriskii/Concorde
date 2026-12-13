@@ -223,7 +223,10 @@ library named by `.rlib` and by `.rmeta` (Cargo gives libraries the `.rmeta` of 
   crates of one name in one build (two versions, or a dependency named like a std graph crate: `memchr`, `libc`,
   `hashbrown`) never share a symbol; the std graph's crates have none.
 - **`extern crate`, the extern prelude, `$crate`.** `extern crate name [as alias];` resolves through the crate's
-  extern prelude, and an `extern crate` at the root adds to it, as in rustc; one in a block (serde_derive's `const _: ()
+  extern prelude, and an `extern crate` at the root adds to it, as in rustc (the front puts the root's items into the
+  extern prelude it gives the resolver, `inputs.rs`: the resolver's own table of them, `dyn_ext`, holds 32 rows, filled
+  in the GPU's order, and the world of a program and its macro host has more, which left serde_json's `extern crate
+  serde_core as serde;` out now and then); one in a block (serde_derive's `const _: ()
   = { extern crate serde as _serde; .. }`) binds its name in that block only. A crate found through `-L` is in the
   extern prelude of the crate that names it (rustc adds it only through the `extern crate` item: a difference only
   for programs rustc rejects). `$crate` names the crate of the macro's definition through hygiene (the expander's

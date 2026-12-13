@@ -1995,7 +1995,7 @@ binary) are either checker gaps, fixed here, or a construct the checker cannot j
     inputs, `fire_call.rs`, `expected_pointee_inputs`; num-traits' `T::from(n)` with `T: NumCast`, fixed by taking a
     type parameter's where-clause traits first in a type-relative path, `pathrel_on`; strsim's `for x in
     a.into_iter()` with `&'a I: IntoIterator<Item = E>`, whose `IntoIter: Iterator` item bound the solver does not
-    elaborate for a reference self type, open).
+    elaborate for a reference self type: rule 664).
 515. **One `CoerceMany`** (the merge with check7): rules 327/334 (reference arms) are `lub.rs`'s, with rule 259: arms
     of an `if` / `match` that all agree at the top with the merged reference type still unify one by one (no
     adjustment on the first); array elements and `break` values take the merged type at once (an element's type must
@@ -2074,6 +2074,14 @@ Not every failure the sweep showed printed its `error:` lines in strict's list: 
 
 Three valid programs the strict checker rejected once features of other agents (lower6, constgen) met it.
 
+Measured on the merge with rules 660-663 (2026-12-13, sweep `strict3`): tests/ui run-pass, 3,817 cases, 3,689 pass;
+against main's last full results (`expand3full` + `expand3rest`, 3,606 of the same ids pass) 83 pass that failed there
+and 6 fail that passed there, each of which fails the same way with main adbeec2's binary (`strict3-regs-main`: async
+drop without the feature, an extern type's pointer cast, three proc-macro hosts that reach a stub; one was a launch
+flake that passes on both); none of the 100 others that fail here passes with main adbeec2's binary
+(`strict3-fails-main`). So no case that passes on main fails here, and nothing went into the lenient group. The cargo
+corpus (all 46 programs, `cargo_corpus.py`): 32 pass with main adbeec2's binary and the same 32 here.
+
 660. **A `!` scrutinee is a diverging variable the patterns decide** (`fire_pat.rs`, `never_scrutinee`;
     `Chk::never_scrut`): rustc coerces a `match` scrutinee and a `let` / `let` condition initializer to a fresh
     variable (`demand_scrutinee_type`, `check_decl_initializer`), and a `!` coerces to anything, so `for _ in match
@@ -2105,6 +2113,20 @@ Three valid programs the strict checker rejected once features of other agents (
     32.2-40.0 ms, at main's or below it (cpu +1-2%). What the merge still adds: rule 257's `Src: Tr` check (5,200 more
     root goals, mostly `field(.., &x)`'s `&dyn Debug`: about 5 ms of cpu), and more attempts of coercions and patterns
     that wait for rustc's order (rules 507, 660).
+664. Solver: **a rigid projection through a reference** (strsim's `generic_jaro`: `&'a I1: IntoIterator<Item = E1>`,
+    `&'b I2: IntoIterator<Item = E2>`). (a) `for y in b.into_iter()` asked `<&I2 as IntoIterator>::IntoIter:
+    IntoIterator`, which both where-clauses fitted (`clause_matches` takes a projection for possibly equal to any type,
+    as it might normalize to it): ambiguous, the loop's `IntoIter` undecided. A clause whose self type has another head
+    (not a projection, a parameter or a variable) no longer fits a goal whose self type is a projection rooted at a
+    type parameter through references and projections (`assemble.rs`, `rooted_at_param_ref`; rustc takes the blanket
+    impl through the item bound `IntoIter: Iterator`). (b) The item-bound clauses `<<&I1 as IntoIterator>::IntoIter as
+    Iterator>::Item == <&I1 as IntoIterator>::Item` and the `I2` one both fitted the `I1` projection, and the first in
+    the environment won (`Elem2` for `Elem1`): a projection clause that fits exactly now wins over one that fits only
+    through such an assumed equality (`step_proj.rs`, as `assemble` does for trait clauses). Not done the general way
+    (rustc normalizes the param env; `clause_matches` treating `<&P as Tr>::A` as rigid broke `<&mut I as
+    Iterator>::Item` in core's `spec_fold`, which an impl normalizes). The std graph's results are unchanged
+    (`CONCORDE_CHECK_REPEAT` hash); strsim's own bodies are clean (`CONCORDE_TYPE_ERRORS` of the cargo corpus's
+    `c14_strsim_heck`). m4 `f80_never_scrutinee_and_ref_item_bounds`.
 
 ## T5: const eval
 

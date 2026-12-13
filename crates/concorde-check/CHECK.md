@@ -115,7 +115,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 * Paths a `macro` (2.0) wrote resolve at its definition when the body's scope does not have them (def-site hygiene:
   `const_eval_select(..)` inside `const_eval_select!`). Statements stripped by `#[cfg]` are not flattened.
 * Item bounds: the solver's environment is elaborated with the item bounds of the associated types of every trait clause
-  (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds.
+  (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds. A
+  goal on a projection rooted at a parameter, also through references (`<&'a I as IntoIterator>::IntoIter`), is not
+  fitted by a clause about another type head, and an exactly fitting projection clause wins (`docs/TYPES.md` rule
+  664).
 
 ## Not done / known gaps
 

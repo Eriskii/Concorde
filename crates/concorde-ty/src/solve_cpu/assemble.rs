@@ -216,6 +216,20 @@ impl Solver<'_> {
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
+                // Nor does a clause about another type head say anything about a rigid projection (rooted at a type
+                // parameter, through references too): the where-clause `&'a I: IntoIterator` does not fit the goal
+                // `<&'a I as IntoIterator>::IntoIter: IntoIterator` (rustc takes the blanket impl through the item bound
+                // `IntoIter: Iterator`); with two such clauses the goal was ambiguous (docs/TYPES.md rule 664).
+                if g0 == tk::ALIAS_PROJ
+                    && !matches!(
+                        self.tcx.kind(c0),
+                        tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::INFER | tk::ERROR | tk::PARAM
+                    )
+                    && self.tcx.flags(goal[0]) & crate::consts::tf::HAS_INFER == 0
+                    && self.rooted_at_param_ref(goal[0])
+                {
+                    continue;
+                }
                 n_checks += 1;
                 if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });

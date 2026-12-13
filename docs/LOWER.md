@@ -1365,9 +1365,10 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
 ### Memory-corrupting miscompiles of real crates ("mc1", 2026-12-13)
 
 The cargo corpus's c20_regex_syntax (SIGSEGV), c21_aho_corasick (a double free, SIGTRAP from libmalloc), c22_regex
-(both), b05_anyhow (SIGSEGV) and corpus3's c38_crossbeam_channel (SIGSEGV) now run like rustc's builds. Found by building each crate's source as one program (its `src/` with a `main`
-appended to `lib.rs`, `concorde build lib.rs --cfg 'feature="std"' ..` beside `rustc` of the same file) with a signal
-handler that prints `std::backtrace::Backtrace::force_capture()` for SIGSEGV, SIGBUS, SIGTRAP, SIGABRT and SIGILL
+(both), b05_anyhow and c50_anyhow_thiserror (SIGSEGV) and c38_crossbeam_channel (SIGSEGV) now run like rustc's builds.
+Found by building each crate's source as one program (its `src/` with a `main` appended to `lib.rs`, `concorde build
+lib.rs --cfg 'feature="std"' ..` beside `rustc` of the same file; or a `[patch.crates-io]` copy of the crate) with a
+signal handler that prints `std::backtrace::Backtrace::force_capture()` for SIGSEGV, SIGBUS, SIGTRAP, SIGABRT and SIGILL
 (Concorde's builds symbolize their frames); `MallocScribble=1` makes a use after free fail where it happens.
 
 - **A by-value method receiver that is a part of a local moves that part** (`moves.rs`, `scan_moves`,

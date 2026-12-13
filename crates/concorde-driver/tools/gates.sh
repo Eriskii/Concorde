@@ -77,8 +77,11 @@ gpu_tests=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p
     grep -E '^test result' | tr '\n' ' ')
 det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-resolve --test determinism -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
-echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN}"
-case "$gpu_tests$det" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
+# The codegen kernels against their CPU twin (rule 0), random IR and the unwind tables included.
+cg=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-codegen --test cpu_twin --test unwind -- --test-threads=1 2>&1 |
+    grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN}"
+case "$gpu_tests$det$cg" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1

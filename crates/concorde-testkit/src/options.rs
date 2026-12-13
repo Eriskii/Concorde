@@ -147,7 +147,7 @@ impl Options {
     }
 
     /// compiletest placeholders in flags: `{{src-base}}`, `{{build-base}}`, `{{cwd}}`, `{{target}}`.
-    fn substitute(&self, flag: &str) -> String {
+    pub fn substitute(&self, flag: &str) -> String {
         if !flag.contains("{{") {
             return flag.to_string();
         }

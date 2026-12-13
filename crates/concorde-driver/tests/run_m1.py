@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9|m11] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9|m10|m11] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
@@ -11,7 +11,13 @@ panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace 
 drop-order programs (stderr compared as for m6). m8 (std) holds the coroutine and async programs (stderr compared as
 for m6). m9 (std) holds programs that print backtraces: they run with `RUST_BACKTRACE=1` and stderr is compared with the
 frames' names (thread ids taken out, as for m6), but not their `at file:line` lines (std's line tables come from
-DWARF, which our executables do not have). m11 (std) holds test programs: both compilers build them with `--test` (the
+DWARF, which our executables do not have). m10 (std) holds programs of several crates: a program names its library
+crates as tests/ui does, `//@ aux-build: f.rs` (found by `extern crate f;` in the `-L` directory) and `//@ aux-crate:
+name=f.rs` (`--extern name=..`), files of `m10/auxiliary/` with headers of their own (`//@ edition`, default 2015 as
+compiletest's; `//@ compile-flags`; `//@ aux-build`; `//@ rustc-env: K=V`, the environment it is built in, which a
+program may name too). rustc builds each as an rlib (`--crate-type lib`), concorde as
+its library manifest (`concorde build f.rs --crate-type lib`, which compiles nothing; the program's build compiles every
+crate from source); stderr is compared as for m6. m11 (std) holds test programs: both compilers build them with `--test` (the
 libtest harness) and they run with `--test-threads=1` and their `//@ run-flags: ..`; stdout is compared with libtest's
 `finished in` time and the thread ids of captured panic messages taken out. A program names its edition with
 `//@ edition: N` (default 2021), or
@@ -23,7 +29,7 @@ locations show the path as given.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
 execute. A reference that times out fails the program instead of comparing two timeouts.
 """
-import os, re, subprocess, sys, tempfile, time
+import os, re, shlex, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -58,6 +64,58 @@ def norm_test(b):
     s = re.sub(rb"finished in \d+\.\d+s", b"finished in $TIME", b)
     return re.sub(rb"(thread '[^']*') \(\d+\)", rb"\1", s)
 
+AUX_DIR = "auxiliary"
+
+def aux_headers(path):
+    """(edition, compile-flags, aux-builds, rustc-env) of a library crate's own header (compiletest's defaults)."""
+    text = open(path).read()
+    m = re.search(r"^//@ edition: (\d+)", text, re.M)
+    flags = []
+    for f in re.findall(r"^//@ compile-flags: (.*)$", text, re.M):
+        flags += shlex.split(f)
+    return (m.group(1) if m else "2015"), flags, re.findall(r"^//@ aux-build: (\S+)", text, re.M), rustc_env(text)
+
+def rustc_env(text):
+    """`//@ rustc-env: K=V`: the environment the crate is compiled in (what its `env!` reads)."""
+    return dict(x.split("=", 1) for x in re.findall(r"^//@ rustc-env: (\S+=.*)$", text, re.M))
+
+def crate_name(path):
+    m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"\]', open(path).read())
+    return m.group(1) if m else os.path.splitext(os.path.basename(path))[0].replace("-", "_")
+
+def build_aux(pset, src, out_dir, concorde):
+    """The library crates of `src` (its `aux-build`s and `aux-crate`s, and theirs), each built once into `out_dir` by
+    rustc (an rlib) or concorde (its manifest); returns the program's extra arguments, or an error string."""
+    text = open(os.path.join(HERE, src)).read()
+    builds = re.findall(r"^//@ aux-build: (\S+)", text, re.M)
+    crates = [tuple(x.split("=", 1)) for x in re.findall(r"^//@ aux-crate: (\S+)", text, re.M)]
+    if not builds and not crates:
+        return []
+    os.makedirs(out_dir, exist_ok=True)
+    todo, done = builds + [f for _, f in crates], set()
+    while todo:
+        f = todo.pop()
+        if f in done:
+            continue
+        done.add(f)
+        rel = os.path.join(pset, AUX_DIR, f)
+        edition, flags, nested, cenv = aux_headers(os.path.join(HERE, rel))
+        todo += nested
+        if concorde:
+            cmd = [CONCORDE, "build", rel, "--crate-type", "lib", "--edition", edition, "--out-dir", out_dir, "-L", out_dir]
+            env = dict(os.environ, CONCORDE_BOOT="0", **cenv)
+        else:
+            cmd = ["rustc", "--crate-type", "lib", "--edition", edition, rel, "--out-dir", out_dir, "-L", out_dir]
+            env = dict(os.environ, RUSTC_BOOTSTRAP="1", **cenv)
+        rc, _, err = run(cmd + flags, 120, env, cwd=HERE)
+        if rc != 0:
+            return "aux %s failed (%s): %s" % (f, rc, err.decode(errors="replace")[-300:])
+    args = ["-L", out_dir]
+    for name, f in crates:
+        lib = os.path.join(out_dir, "lib%s.rlib" % crate_name(os.path.join(HERE, pset, AUX_DIR, f)))
+        args += ["--extern", "%s=%s" % (name, lib)]
+    return args
+
 def main():
     args = sys.argv[1:]
     out = None
@@ -89,22 +147,31 @@ def main():
         name = p[:-3] + ("@" + edition if several else "")
         src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        std_sets = ("m3", "m4", "m5", "m6", "m7", "m8", "m9", "m11")
+        std_sets = ("m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11")
         flags = [] if pset in std_sets else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `//@ compile-flags: -C panic=abort`: flags both compilers get.
         m = re.search(r"^//@ compile-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
-        extra = m.group(1).split() if m else []
+        extra = shlex.split(m.group(1)) if m else []
         # m11: test programs, built with `--test` and run single-threaded with their `//@ run-flags`.
         run_args = []
         if pset == "m11":
             extra = ["--test"] + extra
             m = re.search(r"^//@ run-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
             run_args = ["--test-threads=1"] + (m.group(1).split() if m else [])
+        # `//@ rustc-env: K=V`: both compilers build the program in that environment.
+        penv_build = rustc_env(open(os.path.join(HERE, src)).read())
+        # m10: the library crates, built by each compiler into a directory of its own.
+        raux = build_aux(pset, src, os.path.join(out, name + ".raux"), False)
+        if isinstance(raux, str):
+            fails.append((name, "rustc: " + raux)); continue
+        caux = build_aux(pset, src, os.path.join(out, name + ".caux"), True)
+        if isinstance(caux, str):
+            fails.append((name, "BUILD: " + caux)); continue
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
-            rc, _, err = run(["rustc", "--edition", edition] + flags + extra + [src, "-o", ref], 120,
-                             dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=HERE)
+            rc, _, err = run(["rustc", "--edition", edition] + flags + extra + raux + [src, "-o", ref], 120,
+                             dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
@@ -122,8 +189,8 @@ def main():
         # own crashes print a report. Retried, and said so, so a real crash is never hidden.
         for attempt in range(3):
             t = time.time()
-            crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra, 120,
-                               cwd=HERE)
+            crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux, 120,
+                               dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
             wall = (time.time() - t) * 1e3
             cerr = cerr.decode(errors="replace")
             if not (isinstance(crc, int) and crc < 0 and not cerr.strip()):
@@ -141,7 +208,7 @@ def main():
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
         ne = norm_bt if pset == "m9" else norm_err
-        same_err = pset not in ("m6", "m7", "m8", "m9") or ne(merr) == ne(rerr)
+        same_err = pset not in ("m6", "m7", "m8", "m9", "m10") or ne(merr) == ne(rerr)
         ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))

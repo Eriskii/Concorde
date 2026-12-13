@@ -303,6 +303,24 @@ impl Cx<'_> {
         }
     }
 
+    /// How many of the arguments `args` of `def` rustc's printers show: without the trailing ones equal to their
+    /// defaults (`own_args_no_defaults`; the mangler's `own_args`).
+    fn own_args(&mut self, def: u32, args: &[u32]) -> usize {
+        let f = self.f;
+        let mut end = args.len();
+        let Some(pds) = f.param_defs.get(&def) else { return end };
+        while end > 0 {
+            let i = (end - 1) as u32;
+            let Some(&pd) = pds.iter().find(|&&d| f.param_index.get(&d) == Some(&i)) else { break };
+            let Some(&dt) = f.param_default.get(&pd) else { break };
+            if self.lc.tcx.solver.tcx.subst(dt, args) != args[end - 1] {
+                break;
+            }
+            end -= 1;
+        }
+        end
+    }
+
     /// `std::any::type_name::<t>()`: `show` with fn items as their paths and closures, coroutines and `async` blocks
     /// as rustc names them (`krate::f<u8>::{{closure}}`, one level per enclosing closure-like expression; the by-move
     /// future of an `async` closure that is not `FnOnce` adds `::{{call_once}}`).
@@ -313,6 +331,8 @@ impl Cx<'_> {
     /// `type_name` within `depth` owners' names (a closure's owner names its arguments).
     fn type_name_at(&mut self, t: u32, depth: u32) -> String {
         let mut info: FxMap<u32, (String, u32, bool)> = FxMap::default();
+        // ADT types whose trailing arguments equal their defaults: how many to print.
+        let mut own: FxMap<u32, usize> = FxMap::default();
         let mut stack = vec![t];
         let mut kids = vec![];
         let mut seen = 0;
@@ -346,6 +366,14 @@ impl Cx<'_> {
                     info.insert(x, (name, levels, once));
                 }
             }
+            if self.tkind(x) == tk::ADT {
+                let e = self.ent(x);
+                let args = self.list(e[2]).to_vec();
+                let n = self.own_args(e[1], &args);
+                if n < args.len() {
+                    own.insert(x, n);
+                }
+            }
             kids.clear();
             self.tcx().kids(x, &mut kids);
             stack.extend(kids.iter().copied());
@@ -353,8 +381,9 @@ impl Cx<'_> {
         let f = self.f;
         let view = self.lc.tcx.solver.tcx.view();
         let names = |id: u32| info.get(&id).cloned();
+        let own_args = |id: u32| own.get(&id).copied();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            concorde_ty::print::Printer::new(view, f).rust_names(&names).ty(t)
+            concorde_ty::print::Printer::new(view, f).rust_names(&names).own_args(&own_args).ty(t)
         }))
         .unwrap_or_else(|_| format!("type#{t}"))
     }

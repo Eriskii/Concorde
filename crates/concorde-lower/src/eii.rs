@@ -1,5 +1,5 @@
 //! Externally implementable items (`extern_item_impls`). `#[eii]` or `#[eii(name)]` on a fn or static of the user
-//! crate declares one (its name: the attribute's argument, else the item's own); `#[name]`, or a path to it
+//! crate or one of its libraries declares one (its name: the attribute's argument, else the item's own); `#[name]`, or a path to it
 //! (`#[a::foo]`), on another fn or static implements it. Every use of the declaration is a use of the implementation:
 //! calls and fn pointers (`Cx::func_id`), the static's place (`static_data`: one address for both, as rustc's alias),
 //! and the hidden caller location of a `#[track_caller]` declaration, which its implementation takes. A declaration
@@ -37,9 +37,7 @@ impl Cx<'_> {
     fn eii_build(&self) -> Eii {
         let mut t = Eii::default();
         let items: Vec<u32> = (0..self.w.defs.len() as u32)
-            .filter(|&d| {
-                matches!(self.w.kind(d), dk::FN | dk::STATIC) && self.f.krate.get(d as usize) == Some(&self.user_krate)
-            })
+            .filter(|&d| matches!(self.w.kind(d), dk::FN | dk::STATIC) && self.in_user_crates(d))
             .collect();
         // `(name, module path, decl)`.
         let mut decls: Vec<(String, Vec<String>, u32)> = vec![];
@@ -61,6 +59,19 @@ impl Cx<'_> {
         if decls.is_empty() {
             return t;
         }
+        // A declaration's attribute re-exported under another name (`pub use private::eii2 as eii3;`) implements it
+        // under that name too.
+        let renames = self.use_renames();
+        let extra: Vec<(String, Vec<String>, u32)> = renames
+            .iter()
+            .flat_map(|(alias, path)| {
+                decls
+                    .iter()
+                    .filter(move |(n, _, _)| path.last() == Some(n))
+                    .map(move |(_, m, d)| (alias.clone(), m.clone(), *d))
+            })
+            .collect();
+        decls.extend(extra);
         for &i in &items {
             for words in self.attr_words(i) {
                 // The attribute's path: words alternating with `::`.
@@ -82,6 +93,18 @@ impl Cx<'_> {
                     })
                     .collect();
                 let pick = match cands.len() {
+                    // A path through an `extern crate` alias (`extern crate other as o; #[o::name]`) names the crate
+                    // by the alias, not by the crate name the declaration's def path spells: the one declaration of
+                    // that name in another crate.
+                    0 if !prefix.is_empty() => {
+                        let own = self.f.krate.get(i as usize);
+                        let other: Vec<u32> = decls
+                            .iter()
+                            .filter(|(n, _, d)| *n == last && self.f.krate.get(*d as usize) != own)
+                            .map(|c| c.2)
+                            .collect();
+                        (other.len() == 1).then(|| other[0])
+                    }
                     0 => None,
                     1 => Some(cands[0].2),
                     _ => cands.iter().find(|c| prefix.is_empty() && c.1 == here).map(|c| c.2),
@@ -128,6 +151,45 @@ impl Cx<'_> {
                 out.push(words[lo.min(hi)..hi].to_vec());
             }
             c += size[c].max(1) as usize;
+        }
+        out
+    }
+}
+
+impl Cx<'_> {
+    /// `(alias, path)` of every renaming `use` leaf of the header AST (`use a::b as c;`, in groups too).
+    fn use_renames(&self) -> Vec<(String, Vec<String>)> {
+        use concorde_syntax::ast as k;
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (head, parent, payload) = (ast.head.as_slice(), ast.parent.as_slice(), ast.payload.as_slice());
+        let (size, n) = (ast.size.as_slice(), ast.n_nodes.min(head.len()));
+        let sym = |s: u32| self.f.syms.get(s as usize).cloned().unwrap_or_default();
+        let segs = |t: usize, out: &mut Vec<String>| {
+            let mut c = t + 1;
+            while c < t + size[t] as usize && c < n {
+                if k::kind_of(head[c]) == k::PATH_SEG {
+                    out.push(sym(payload[c]));
+                }
+                c += size[c].max(1) as usize;
+            }
+        };
+        let mut out = vec![];
+        for t in 0..n {
+            let f = head[t] >> 16;
+            if k::kind_of(head[t]) != k::USE_TREE || payload[t] == u32::MAX || f & (k::F_GLOB | k::F_GROUP) != 0 {
+                continue;
+            }
+            let mut trees = vec![t];
+            let mut p = parent[t];
+            while (p as usize) < n && k::kind_of(head[p as usize]) == k::USE_TREE && trees.len() < 64 {
+                trees.push(p as usize);
+                p = parent[p as usize];
+            }
+            let mut path = vec![];
+            for &tr in trees.iter().rev() {
+                segs(tr, &mut path);
+            }
+            out.push((sym(payload[t]), path));
         }
         out
     }

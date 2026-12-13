@@ -23,6 +23,10 @@ pub trait Names {
 /// the by-move future of an `async` closure (`::{{call_once}}`).
 pub type ClosureName<'a> = &'a dyn Fn(u32) -> Option<(String, u32, bool)>;
 
+/// How many generic arguments of the ADT type `id` `std::any::type_name` prints (`Printer::own_args`): its trailing
+/// arguments equal to their defaults are left out (`Vec<u8>`, not `Vec<u8, Global>`); `None` prints them all.
+pub type OwnArgs<'a> = &'a dyn Fn(u32) -> Option<usize>;
+
 pub struct Printer<'a> {
     pub view: TyView<'a>,
     pub names: &'a dyn Names,
@@ -30,6 +34,8 @@ pub struct Printer<'a> {
     depth: std::cell::Cell<u32>,
     /// `std::any::type_name`'s spelling of fn items and closures (rustc's `type_name` printer).
     rust: Option<ClosureName<'a>>,
+    /// `std::any::type_name`'s ADT arguments without trailing defaults.
+    own: Option<OwnArgs<'a>>,
 }
 
 /// Bounds of one printed type: its text and its nesting. A type that shares subterms (a DAG) prints in exponential
@@ -39,12 +45,18 @@ const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names, depth: std::cell::Cell::new(0), rust: None }
+        Printer { view, names, depth: std::cell::Cell::new(0), rust: None, own: None }
     }
 
     /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.
     pub fn rust_names(mut self, closures: ClosureName<'a>) -> Self {
         self.rust = Some(closures);
+        self
+    }
+
+    /// ADT arguments as `std::any::type_name` prints them: without the trailing ones equal to their defaults.
+    pub fn own_args(mut self, own: OwnArgs<'a>) -> Self {
+        self.own = Some(own);
         self
     }
 
@@ -177,7 +189,14 @@ impl<'a> Printer<'a> {
                 self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
             }
-            tk::ADT => self.def_args(e.a, e.b, out),
+            tk::ADT => match self.own.and_then(|f| f(id)) {
+                Some(n) => {
+                    let l = v.list(e.b);
+                    out.push_str(&self.names.def_path(e.a));
+                    self.arg_list(&l[..n.min(l.len())], "<", ">", out);
+                }
+                None => self.def_args(e.a, e.b, out),
+            },
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
             tk::DYN => self.dyn_ty(e.a, out),
             tk::PARAM => out.push_str(&self.names.sym(e.b)),

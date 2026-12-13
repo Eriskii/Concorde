@@ -228,10 +228,18 @@ fn imported_main(cx: &Cx) -> Option<u32> {
             leaves.push((prefix, name));
         }
     }
+    // A path may also start at one of the crate's libraries (`pub use lib::f as main;`): by its extern name.
+    let specs = &cx.prov.refs.corpus.specs;
+    let deps = specs.get(cx.user_krate as usize).map_or(&[][..], |s| &s.deps[..]);
     leaves.into_iter().filter(|l| l.1 == "main").find_map(|(path, _)| {
         let segs: Vec<&str> = path.iter().map(String::as_str).skip_while(|s| matches!(*s, "crate" | "self")).collect();
-        let full = format!("{krate}::{}", segs.join("::"));
-        cx.f.paths.find(&full).find(|&d| cx.w.kind(d) == dk::FN && user(d))
+        let mut fulls = vec![format!("{krate}::{}", segs.join("::"))];
+        if let Some((_, lib)) = deps.iter().find(|d| Some(&d.0.as_str()) == segs.first())
+            && let Some(s) = specs.get(*lib)
+        {
+            fulls.push(format!("{}::{}", s.name, segs[1..].join("::")));
+        }
+        fulls.iter().find_map(|full| cx.f.paths.find(full).find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d)))
     })
 }
 
@@ -246,7 +254,8 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     }
 }
 
-/// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
+/// Whether the instance's source is in the user crate or a library compiled with it (drop glue and shims are
+/// compiler-made: never).
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
@@ -256,7 +265,7 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
         },
         _ => return false,
     };
-    cx.f.krate.get(def as usize) == Some(&cx.user_krate)
+    cx.in_user_crates(def)
 }
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
@@ -423,6 +432,7 @@ pub fn lower_all<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
+        libs: env.libs,
         small_reserve: 0,
         coro: Default::default(),
         mangle: Default::default(),
@@ -463,13 +473,10 @@ pub fn lower_all<'a>(
         .or_else(|| user_fn(&cx, "main"))
         .or_else(|| imported_main(&cx))
         .ok_or("no `main` function in the user crate")?;
-    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
+    // when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
-        .find(|&d| {
-            cx.w.kind(d) == dk::FN
-                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-                && cx.has_attr(d, "panic_handler")
-        })
+        .find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d) && cx.has_attr(d, "panic_handler"))
         .or_else(|| {
             cx.f.paths
                 .find("std::panicking::panic_handler")

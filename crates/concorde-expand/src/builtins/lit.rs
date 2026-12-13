@@ -99,13 +99,18 @@ fn env_value(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String,
     let parts = split_commas(&ex.toks, lo, hi);
     let name = arg_string(ex, call, parts[0].0, parts[0].1)?;
     let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+    compile_env(ex, cr, &name).ok_or_else(|| format!("environment variable `{name}` not defined at compile time"))
+}
+
+/// The value of `name` in crate `cr`'s compile-time environment: its own (`CrateInfo::env`), then this process's
+/// unless the crate's is sealed (`Expander::env_sealed`, a library built before).
+fn compile_env(ex: &Expander, cr: usize, name: &str) -> Option<String> {
     ex.crates[cr]
         .env
         .iter()
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var(&name).ok())
-        .ok_or_else(|| format!("environment variable `{name}` not defined at compile time"))
+        .or_else(|| if ex.env_sealed.contains(&(cr as u16)) { None } else { std::env::var(name).ok() })
 }
 
 pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
@@ -146,12 +151,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             let parts = split_commas(&ex.toks, lo, hi);
             let name = arg_string(ex, call, parts[0].0, parts[0].1)?;
             let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
-            let v = ex.crates[cr]
-                .env
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var(&name).ok());
+            let v = compile_env(ex, cr, &name);
             let mut e = Emit::new(ex, p, call, m);
             e.crate_path(&["option", "Option"]);
             e.colons();

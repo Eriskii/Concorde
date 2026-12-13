@@ -150,27 +150,22 @@ impl<S: Syntax> Walk<'_, S> {
 
     /// The last child of `p` of a type kind (NONE if none).
     fn last_type_child(&mut self, p: u32) -> u32 {
-        let (mut x, end, mut last, mut f) = (p + 1, p + self.sx.size(p), NONE, 0);
-        while x < end {
-            if !self.m.step(&mut f) {
-                return NONE;
-            }
-            if is_ty(self.sx.kind(x)) {
-                last = x;
-            }
-            x += self.sx.size(x);
-        }
-        last
+        self.last_child_where(p, is_ty)
     }
 
     /// The last child of kind `kind` (NONE if none).
     fn last_child_of(&mut self, p: u32, kind: u16) -> u32 {
+        self.last_child_where(p, |k| k == kind)
+    }
+
+    /// The last child of `p` whose kind satisfies `pred` (NONE if none, or if the walk runs out of fuel).
+    fn last_child_where(&mut self, p: u32, pred: impl Fn(u16) -> bool) -> u32 {
         let (mut x, end, mut last, mut f) = (p + 1, p + self.sx.size(p), NONE, 0);
         while x < end {
             if !self.m.step(&mut f) {
                 return NONE;
             }
-            if self.sx.kind(x) == kind {
+            if pred(self.sx.kind(x)) {
                 last = x;
             }
             x += self.sx.size(x);

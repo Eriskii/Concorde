@@ -1240,6 +1240,14 @@ read, not any id order in lowering.)
    gen fn f() -> T` returns `impl AsyncIterator<Item = T>`. Postfix `x.yield` parses as `yield x` (`concorde-syntax`,
    `define_postfix`: an `E_YIELD` wrapped around the receiver, `F_HAS_VALUE`).
 
+146. **Block divergence** (`fire.rs`, `fire_block`, `operand_diverges`): a block without a tail is `!` when a
+   statement's expression or a `let`'s initializer has type `!` or evaluates an operand of type `!` unconditionally
+   (a tuple, array, repeat, call, method call, struct literal, operator other than `&&` / `||`, field, index, cast,
+   reference or unary operand): `let _x: (String, !) = (String::new(), return v);` (issue 93161). A `let`'s
+   initializer whose type is still open does not hold the block back. A coroutine block without a tail coerces its
+   `()` / `!` at its last statement, a `let`'s initializer too (`genr_ctl.rs`): with only `let`s its return type was
+   unified with the block's `!`, and the `return`'s value was lost.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

@@ -266,6 +266,31 @@ impl Chk<'_> {
         }
     }
 
+    /// Whether expression `e` evaluates an operand of type `!` unconditionally (a tuple, array, call, struct literal
+    /// or operator with a `return` among its operands): rustc's divergence of the expression.
+    fn operand_diverges(&mut self, bi: usize, e: u32, depth: u32) -> bool {
+        use crate::ast::k;
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let strict = match b.kind[e as usize] {
+            k::E_TUPLE | k::E_ARRAY | k::E_CALL | k::E_METHOD | k::E_PAREN | k::E_STRUCT | k::E_FIELD_INIT => true,
+            k::E_UNARY | k::E_REF | k::E_CAST | k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_REPEAT => true,
+            k::E_BINARY => !matches!(b.fl(e) & k::F_OP_MASK, k::B_AND | k::B_OR),
+            _ => false,
+        };
+        if !strict || depth > 8 {
+            return false;
+        }
+        b.kid_list(e).into_iter().any(|c| {
+            let t = self.ty[(base + c) as usize];
+            if t == concorde_ty::consts::UNSET || t == 0 {
+                return false;
+            }
+            let sh = self.shallow(t);
+            self.kind(sh) == tk::NEVER || self.operand_diverges(bi, c, depth + 1)
+        })
+    }
+
     pub fn fire_block(&mut self, i: usize) -> Fire {
         // A block without tail: `()`, or `!` when one of its statements diverges.
         let p = self.pend[i];
@@ -276,15 +301,25 @@ impl Chk<'_> {
         let mut unknown = false;
         let mut diverges = false;
         for s in b.kid_list(n) {
-            if matches!(b.kind[s as usize], crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR) {
-                let e = b.kid_list(s)[0];
-                let et = self.ty[(base + e) as usize];
-                let sh = self.shallow(et);
-                if self.kind(sh) == tk::NEVER {
-                    diverges = true;
-                } else if self.is_infer(sh) {
-                    unknown = true;
+            // An expression statement, or a `let` whose initializer diverges (`let _x: (String, !) = (.., return
+            // v);`: rustc's divergence of the block).
+            let e = match b.kind[s as usize] {
+                crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR => Some(b.kid_list(s)[0]),
+                crate::ast::k::STMT_LET if b.fl(s) & crate::ast::k::F_LET_INIT != 0 => {
+                    let kids = b.kid_list(s);
+                    let pi = kids.iter().position(|&c| crate::cx::is_pat_kind(b.kind[c as usize]));
+                    pi.map(|i| i + 1 + (b.fl(s) & crate::ast::k::F_HAS_TY != 0) as usize)
+                        .and_then(|i| kids.get(i).copied())
                 }
+                _ => None,
+            };
+            let Some(e) = e else { continue };
+            let et = self.ty[(base + e) as usize];
+            let sh = self.shallow(et);
+            if self.kind(sh) == tk::NEVER || self.operand_diverges(bi, e, 0) {
+                diverges = true;
+            } else if self.is_infer(sh) && b.kind[s as usize] != crate::ast::k::STMT_LET {
+                unknown = true;
             }
         }
         if unknown && !diverges && self.phase == 0 {

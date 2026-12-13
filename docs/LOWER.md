@@ -354,6 +354,18 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   `panic_const_async_gen_fn_resumed_panic`.
 - **Not done**: async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
   `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future).
+- **Sizes as rustc's (not built; agent "async2")**: rustc's layout is the upvars, a tag (`u8` up to 256 states:
+  `fit_unsigned(3 + suspend points - 1)`), the saved locals live in more than one variant ("promoted", in the
+  prefix), then per suspend point a variant of the locals live only there, overlapping; no niche
+  (`largest_niche: None`, #63818). The saved locals are MIR locals that are storage-live and live (or borrowed) across
+  a suspension, so moved-out locals (`let b = a; yield;` saves only `b`) and drop flags count as rustc's MIR has them
+  (`async-fn-size-*`, `size-moved-locals`: 1025 vs 1026 for an extra `noop()` call). Here every object of the body
+  has its own place in the body area and a suspension saves the whole frame (`coro_snapshot`), so even a coroutine
+  with nothing live is tens of bytes. Matching needs (1) the frame slots live at each resume point (a liveness pass
+  over the body's IR, per suspend point), saved per variant instead of the whole frame, and (2) objects placed by the
+  suspend points their live ranges span (frame when none, a variant's region when one, the prefix when several):
+  `measure_coros` already lowers the body once before the layout, so the measuring lowering can record the ranges
+  and the real one place the objects; moves would have to end a local's range for rustc's numbers.
 - **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
 
 ### What is implemented (2026-12-10)

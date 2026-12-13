@@ -21,7 +21,11 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   of ancestor chains**; macro scoping is computed from it.
 * **Hygiene** (`hygiene.rs`): a context is a chain of marks. An expansion allocates one context per context class
   of its macro's definition tokens (almost always one), `ctx_base + class`, so transcription needs no table lookup and
-  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque. A
+  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque, except a
+  `macro` with `#[rustc_macro_transparency = "semiopaque"]` (or `"transparent"`: std's `pin!`, `panic_2015!`,
+  `thread_local_inner!`, `ready!`, `addr_of!`), whose marks are semi-transparent like a `macro_rules!`'s (rustc's
+  mixed site; `driver/defs.rs`, `semiopaque`; the resolver's def-site fallback of opaque contexts then does not apply
+  to them). A
   metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
   `MacroRulesNormalizedIdent`): a macro a macro makes may declare `$arg` twice from two expansions; a `$x` with no
   binding of its context takes the one of its name (rustc removes transparent marks first, which are not modelled).

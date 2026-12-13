@@ -289,6 +289,15 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   capture whole variables, `array.into_iter()` iterates references before 2021 and a boxed slice's before 2024):
   m7's `d04` and `d18` run only the editions that match. Drop-flag decisions that rustc makes statically (open drops)
   are made at run time from flags. A guard on an or-pattern runs once.
+- **Panics in drops** (agent "async2", from `drop/dynamic-drop*.rs`): the open drop of a partially moved value
+  (`drop_parts`: fields, an array's elements and runs) is a drop ladder (`moves.rs`, `drop_ladder`): while one part is
+  dropped, the parts after it are temporaries (flag: not moved; their own moved parts as part flags), so a panic in
+  one drop still drops the rest. An assignment whose old value's drop panics still assigns the new value (rustc's
+  drop-and-replace): to a local, the old value is dropped in place with the new one a temporary of the statement
+  meanwhile; to a field or a place behind a pointer, the old value moves to a temporary, the new one is stored, then
+  the old one is dropped (`expr_ops.rs`, `assign`). A by-value `rest @ ..` of an array moves the elements it covers,
+  each its own move path, not the whole array (`moves.rs` `scan_pat`, `pat_bind.rs`): `let [_, rest @ ..] = arr;`
+  leaves `arr[0]` to the array's drop.
 
 ### Coroutines and async (2026-12-12, agent "async")
 

@@ -176,8 +176,26 @@ impl Fx<'_, '_, '_> {
                         _ => None,
                     };
                     let start = Pl { b: Base::Ptr(base), off: i as u32 * etl.size, meta };
-                    // A by-value `rest @ ..` of an array moves the elements it names: the array counts as moved.
-                    self.bind_var_at(p, start, sub, origin, path)?;
+                    // A by-value `rest @ ..` of an array moves the elements it names (the others stay the array's:
+                    // `let [_, rest @ ..] = arr;` leaves `arr[0]` to the array's drop).
+                    let by_value = len.is_none()
+                        && !self.guard_bind
+                        && self.cx.tkind(sub) == tk::ARRAY
+                        && self.binding_mode(p, sub)? == 0;
+                    if by_value && self.cx.needs_drop(sub) {
+                        let m = n.saturating_sub(pats.len() as u64 - 1);
+                        let tl = self.tl(sub)?;
+                        let lp = self.binding_local(p, sub)?;
+                        self.copy(lp, start, tl.size);
+                        for j in i as u64..i as u64 + m {
+                            path.push(j as u32);
+                            self.note_pat_move(origin, path);
+                            path.pop();
+                        }
+                        self.set_local_flag(self.binding_root(p));
+                    } else {
+                        self.bind_var_at(p, start, sub, origin, path)?;
+                    }
                 }
                 continue;
             }

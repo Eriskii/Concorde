@@ -373,8 +373,43 @@ impl Fx<'_, '_, '_> {
         let (v, t) = self.expr_t(kids[1])?;
         let tl = self.tl(t)?;
         let (pl, pt) = self.place_adj(kids[0])?;
+        let mut v = v;
+        let local =
+            self.nk(kids[0]) == k::E_PATH && self.root_local(kids[0]).is_some_and(|r| self.lflag.contains_key(&r));
+        if self.cx.needs_drop(pt) && self.unwinds && !local {
+            // rustc's drop-and-replace: when the old value's drop panics, the new value is in the place all the same
+            // (the unwinding drops it with what holds the place). A field or a place behind a pointer: the old value
+            // moves to a temporary, the new one is stored, then the old one is dropped.
+            let ptl = self.tl(pt)?;
+            let old = self.obj(ptl.size, ptl.align);
+            self.copy(old, pl, ptl.size);
+            self.store_v(pl, v, &tl);
+            self.set_flag_for(kids[0]);
+            self.drop_assigned(kids[0], old, pt)?;
+            return Ok(V::Zst);
+        }
         if self.cx.needs_drop(pt) {
+            // A local: its old value is dropped in place (its flag cleared first), the new one a temporary of the
+            // statement meanwhile, so a landing pad drops it.
+            let pending = if self.unwinds && self.cx.needs_drop(t) {
+                let np = self.obj(tl.size, tl.align);
+                self.store_v(np, v, &tl);
+                let flag = self.flag_slot();
+                let one = self.konst(TY_I8, 1);
+                self.b.copy(TY_I8, flag, one);
+                let e = self.new_ent(np, t, flag);
+                self.temps.push(e);
+                Some((np, e))
+            } else {
+                None
+            };
             self.drop_assigned(kids[0], pl, pt)?;
+            if let Some((np, e)) = pending {
+                let z = self.konst(TY_I8, 0);
+                self.b.copy(TY_I8, e.flag, z);
+                self.temps.retain(|x| x.seq != e.seq);
+                v = self.load_v(np, &tl);
+            }
         }
         self.store_v(pl, v, &tl);
         self.set_flag_for(kids[0]);

@@ -146,6 +146,9 @@ impl Fx<'_, '_, '_> {
                     let l = self.whole_len(*t, path);
                     // (A temporary box's contents moved: the box is still freed, `box_temp_origin`.)
                     if l > pre.len() || (l > 0 && path[0] == crate::moves::BOX_STEP) {
+                        if !self.open_temps.contains(whole) {
+                            self.open_temps.push(*whole);
+                        }
                         (self.temp_part_flag(*whole, &path[..l]), 1)
                     } else {
                         (*whole, 0)

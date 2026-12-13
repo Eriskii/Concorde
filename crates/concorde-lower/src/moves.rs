@@ -652,15 +652,22 @@ impl Fx<'_, '_, '_> {
                     // moves out of and the elements with paths, in index order, are dropped last first (a run's
                     // elements in order). When none is (rustc decides that statically, here it is the flags), the
                     // array's own glue drops them in order.
+                    // (A temporary a pattern may move a part of is an open drop whatever moved: `open_drop`. A
+                    // `match [a, b] { [V2(x), ..] => .., _ => .. }` drops `b` first even when the first arm did not
+                    // run, as rustc does.)
                     let size = self.tl(e)?.size;
                     let d = prefix.len();
                     let open = self.b.new_block();
                     let end = self.b.new_block();
-                    for (_, f) in parts.iter().filter(|(p, _)| p.len() > d && p.starts_with(prefix)) {
-                        self.b.jmp_nz(*f, open);
+                    if self.open_drop {
+                        self.goto(open);
+                    } else {
+                        for (_, f) in parts.iter().filter(|(p, _)| p.len() > d && p.starts_with(prefix)) {
+                            self.b.jmp_nz(*f, open);
+                        }
+                        self.drop_value(pl, t)?;
+                        self.goto(end);
                     }
-                    self.drop_value(pl, t)?;
-                    self.goto(end);
                     self.b.place(open);
                     let has = |i: u32| parts.iter().any(|(p, _)| p.len() > d && p.starts_with(prefix) && p[d] == i);
                     let mut items: Vec<(u32, u32, bool)> = vec![];

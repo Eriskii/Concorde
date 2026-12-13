@@ -253,7 +253,10 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I8, e.flag, z);
         self.dropping.push(e.seq);
         let r = if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
-            self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]))
+            let open = std::mem::replace(&mut self.open_drop, self.open_temps.contains(&e.flag));
+            let r = self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]));
+            self.open_drop = open;
+            r
         } else if self.fields_only.contains(&e.flag) {
             self.drop_field_values(e.pl, e.ty)
         } else {

@@ -1432,6 +1432,15 @@ Found and fixed:
   each of the base's fields and failed to build ("a struct update's base field that is not captured"). The fields
   are taken through the capture of the longest prefix, as `capture_exact` does for other places. M4
   `f91_struct_update_capture_prefix`.
+- **A `for` loop's head temporaries** (`stmt.rs`, `for_loop`): dropped when the loop ends, as rustc's desugaring `{
+  let result = match into_iter(head) { .. }; result }` does, also when the loop is a block's tail before edition 2024
+  (they were dropped after the block's locals, as a tail's temporaries are).
+- **A temporary a pattern may move a part of is an open drop** (`moves.rs`, `drop_parts`; `Fx::open_temps`,
+  `open_drop`): rustc decides the drop of a place by the moves that reach it (dataflow), and the end of a statement is
+  reached from every arm, so `match [a, b] { [V2(x), ..] => .., _ => .. }` drops the array as a ladder (`b` first)
+  even when the first arm did not run. Concorde decided by the run-time part flags, and dropped `a` first. (A local's
+  drop still decides by its flags: a `return` before the move reaches its drop without it.)
+  M7 `d37_for_head_and_open_array_drops` (both: editions 2021 and 2024).
 
 ## Intrinsics, shims and runtime pieces
 

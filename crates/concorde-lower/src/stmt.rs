@@ -453,8 +453,31 @@ impl Fx<'_, '_, '_> {
     }
 
     /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.
+    /// rustc's desugaring is `{ let result = match into_iter(head) { mut iter => loop { .. } }; result }`: the head's
+    /// temporaries are dropped when the loop ends, by that `let`, also when the loop is a block's tail before edition
+    /// 2024 (they were dropped after the block's locals, as a tail's are).
     #[allow(clippy::too_many_arguments)]
     pub fn for_loop(
+        &mut self,
+        n: u32,
+        label: u32,
+        kids: &[u32],
+        done: Block,
+        head: Block,
+        dst: Option<crate::fx::Pl>,
+        tl: std::rc::Rc<crate::ty::TL>,
+    ) -> R<V> {
+        let mark = self.temps.len();
+        let ext = std::mem::replace(&mut self.extending, false);
+        let r = self.for_loop_in(n, label, kids, done, head, dst, tl);
+        self.extending = ext;
+        let v = r?;
+        self.flush_temps(mark)?;
+        Ok(v)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_loop_in(
         &mut self,
         n: u32,
         label: u32,

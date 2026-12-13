@@ -110,8 +110,11 @@ impl Fx<'_, '_, '_> {
         let tl = self.tl(t)?;
         // A zero-sized constant has no allocation: its address is its alignment (rustc's dangling well-aligned
         // pointer: `&() as *const () as usize` is 1, `&[] as &[u32]` points at 4).
+        // In const evaluation it is an allocation of its own (`interp::ZST_BASE`), which its value turns back into the
+        // alignment.
         if tl.size == 0 {
-            let p = self.konst(TY_I64, tl.align.max(1) as u64);
+            let base = if self.cx.ceval.mode { crate::interp::ZST_BASE } else { 0 };
+            let p = self.konst(TY_I64, base + tl.align.max(1) as u64);
             return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
         }
         let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(1) as usize);

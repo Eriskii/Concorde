@@ -301,7 +301,7 @@ pub(super) fn merged(
     // scratch (modules and stacks already faulted in) instead of making its own (about 0.5 ms of page faults).
 
     if let Some(g) = graves.iter_mut().find(|g| !g.ceval.is_empty()) {
-        cx.ceval = std::mem::take(&mut g.ceval);
+        cx.ceval = g.ceval.reuse();
     }
     let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
     if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {

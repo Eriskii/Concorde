@@ -48,7 +48,7 @@ pub struct Cx<'a> {
     /// Line start offsets per file of the corpus.
     pub line_starts: FxMap<u32, Rc<Vec<u32>>>,
     /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
-    pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<Vec<u8>>>,
+    pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
     /// Consts being evaluated (a cycle is an error, not a stack overflow).
     pub const_active: Vec<(u32, u32, Vec<u32>)>,
     pub evald: FxMap<(u32, u32), u32>,

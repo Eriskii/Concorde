@@ -58,11 +58,26 @@ impl<'w> Chk<'w> {
 
     /// rustc takes a closure's kind from the type expected at the closure expression. An `async` closure's is taken
     /// only from a call it is an argument of: `let c = async || ..; once(c)` keeps the kind its body gives (its
-    /// `FnOnce` call then returns the by-move future, `{{call_once}}`).
+    /// `FnOnce` call then returns the by-move future, `{{call_once}}`). A closure that initializes a `let` without a
+    /// type has nothing expected: `let mut c = |x| x + k; apply(&mut c)` (`F: FnMut`) keeps the kind its body gives
+    /// (`Fn`, so it can become a `Box<dyn Fn>` afterwards; the bound's obligation on `c` only had to hold).
     fn expected_kind_applies(&self, g: u32) -> bool {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
+        let mut c = n;
+        let mut p = b.parent[n as usize];
+        while p != NONE && b.kind[p as usize] == k::E_PAREN {
+            c = p;
+            p = b.parent[p as usize];
+        }
+        if p != NONE
+            && b.kind[p as usize] == k::STMT_LET
+            && b.fl(p) & k::F_HAS_TY == 0
+            && b.kid_list(p).last() == Some(&c)
+        {
+            return false;
+        }
         if b.kind[n as usize] != k::E_CLOSURE || b.fl(n) & k::F_ASYNC == 0 {
             return true;
         }

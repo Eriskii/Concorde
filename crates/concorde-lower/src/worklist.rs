@@ -430,6 +430,7 @@ pub fn lower_all<'a>(
         static_refs: vec![],
     };
     cx.reveal_field_opaques()?;
+    cx.fix_discriminants()?;
     let mut st = Stats::default();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;

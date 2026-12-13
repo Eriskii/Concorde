@@ -173,12 +173,30 @@ impl Fb<'_, '_, '_> {
         self.ins(opc, &w, 64 + 64 * vals.len() as u32)
     }
 
+    /// `Fx::const_inst`: the value evaluated at compile time (`Fx::const_evaluated`; a constant, else not covered),
+    /// or a call of the initializer when the evaluation fails.
     pub(super) fn const_inst(&mut self, def: u32, args: Vec<u32>, t: u32) -> B<u32> {
         let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
             Instance::Item { def, args } => (def, args),
             _ => return Err(bail!()),
         };
-        let f = self.cx.func_id(self.m, Key::item(d, a));
+        let key = Key::item(d, a);
+        if let Ok(cv) = self.cx.eval_key(key.clone(), t) {
+            let l = self.tl(t)?;
+            if l.size == 0 {
+                return self.ins(op::ZST, &[], 0);
+            }
+            if cv.bytes.len() != l.size as usize {
+                // (The lowerer calls the initializer.)
+            } else if l.sc != super::NO_SC && l.sc != TY_I128 as u32 && cv.ptrs.is_empty() {
+                let mut b = [0u8; 8];
+                b[..cv.bytes.len().min(8)].copy_from_slice(&cv.bytes[..cv.bytes.len().min(8)]);
+                return self.konst(l.sc as u8, u64::from_le_bytes(b));
+            } else {
+                return Err(bail!());
+            }
+        }
+        let f = self.cx.func_id(self.m, key);
         self.emit_call(f.0, &[], t)
     }
 

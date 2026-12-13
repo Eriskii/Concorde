@@ -347,13 +347,20 @@ impl Fx<'_, '_, '_> {
                 }
                 None => return Err("range pattern bound path".into()),
             };
-            let bytes = self.cx.eval_const(def, &args)?;
+            let v = self.cx.eval_const(def, &args)?;
+            let bytes = &v.bytes;
             let mut b = [0u8; 8];
             b[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
             return Ok(self.konst(sty, u64::from_le_bytes(b)));
         }
         let v = self.tb.body.litval[pat as usize];
-        let v = if sty == TY_F32 { (f64::from_bits(v) as f32).to_bits() as u64 } else { v };
+        let float = self.tb.body.lit[pat as usize] == concorde_check::ast::lit::FLOAT;
+        let v = match sty {
+            TY_F32 => (f64::from_bits(v) as f32).to_bits() as u64,
+            // An `f16` literal: its bits (the flat body keeps it as an `f64`).
+            TY_I16 if float => crate::half::f16_bits(f64::from_bits(v)) as u64,
+            _ => v,
+        };
         Ok(self.konst(sty, v))
     }
 
@@ -382,6 +389,9 @@ impl Fx<'_, '_, '_> {
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
         let c = self.lit_slot(pat, sty)?;
         let a = self.ld(pl, sty);
+        // `f16` compares as the `f32` it widens to exactly (`-0.0` matches `0.0`).
+        let (sty, a, c) =
+            if self.is_f16(ty) { (TY_F32, self.half_to(a, TY_F32), self.half_to(c, TY_F32)) } else { (sty, a, c) };
         if sty == TY_F32 || sty == TY_F64 {
             let eq = self.tmp(TY_I8);
             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
@@ -453,10 +463,14 @@ impl Fx<'_, '_, '_> {
         let a = self.ld(pl, sty);
         let my_lo = self.tb.body.span[pat as usize][0];
         let incl = self.fl(pat) & k::F_RANGE_INCL != 0;
+        let half = self.is_f16(ty);
+        let (a, fty) = if half { (self.half_to(a, TY_F32), TY_F32) } else { (a, sty) };
         for c in self.kids(pat) {
             let is_lo = self.tb.body.span[c as usize][0] == my_lo;
             let cv = self.lit_slot(c, sty)?;
-            // Floats: `lo <= a`, `a <= hi`, `a < hi` must hold (false for NaN), as float compares.
+            let (cv, sty) = if half { (self.half_to(cv, TY_F32), fty) } else { (cv, sty) };
+            // Floats: `lo <= a`, `a <= hi`, `a < hi` must hold (false for NaN), as float compares (`f16` as the `f32`
+            // it widens to exactly).
             if sty == TY_F32 || sty == TY_F64 {
                 let ok = match (is_lo, incl) {
                     (true, _) => self.b.cmp_new(OP_FCMP_LE, sty, cv, a),

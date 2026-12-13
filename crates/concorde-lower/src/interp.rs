@@ -12,12 +12,72 @@ use crate::R;
 use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget};
 use concorde_codegen::opcodes::*;
 
-const RO_BASE: u64 = 0x1_0000_0000;
-const DATA_BASE: u64 = 0x2_0000_0000;
-const STACK_BASE: u64 = 0x3_0000_0000;
-const FUNC_BASE: u64 = 0x5_0000_0000;
+// The fake addresses of each kind of memory: distinct, aligned to 2^36 and odd-looking, so that a value a const
+// evaluates to tells its pointers from its integers by their region (`Word`; an integer that equals one is implausible,
+// and rustc's const evaluation rejects pointer-to-integer conversions).
+const RO_BASE: u64 = 0x0000_6F10_0000_0000;
+const DATA_BASE: u64 = 0x0000_6F20_0000_0000;
+const STACK_BASE: u64 = 0x0000_6F30_0000_0000;
+/// Allocation `i` of the const heap (`const_allocate`) is at `HEAP_BASE + (i << HEAP_SHIFT)`.
+const HEAP_BASE: u64 = 0x0000_6F40_0000_0000;
+const HEAP_SHIFT: u32 = 24;
+const FUNC_BASE: u64 = 0x0000_6F50_0000_0000;
+/// A promoted zero-sized value's address in const evaluation is `ZST_BASE + align`: an allocation of its own for
+/// `ptr_guaranteed_cmp`, and the integer `align` (as at run time) in an evaluated value.
+pub const ZST_BASE: u64 = 0x0000_6F60_0000_0000;
+const REGION: u64 = 1 << 36;
 const STACK_SIZE: usize = 8 << 20;
 const STEP_BUDGET: u64 = 50_000_000;
+
+/// The fake address of rodata offset `o`.
+pub fn ro_addr(o: u32) -> u64 {
+    RO_BASE + o as u64
+}
+
+/// The fake address of data offset `o`.
+pub fn data_addr(o: u32) -> u64 {
+    DATA_BASE + o as u64
+}
+
+/// The fake address of const heap allocation `i`.
+pub fn heap_addr(i: u32) -> u64 {
+    HEAP_BASE + ((i as u64) << HEAP_SHIFT)
+}
+
+/// What a pointer-sized word of memory is, by its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    Int(u64),
+    /// Rodata offset.
+    Ro(u32),
+    /// Data image offset.
+    Data(u32),
+    /// Const heap allocation and offset in it.
+    Heap(u32, u32),
+    /// Function id and offset.
+    Func(u32, u32),
+    /// The address of a promoted zero-sized value (its alignment at run time).
+    Zst(u64),
+    Stack,
+}
+
+impl Word {
+    pub fn of(w: u64) -> Word {
+        if !(RO_BASE..ZST_BASE + REGION).contains(&w) {
+            return Word::Int(w);
+        }
+        let o = w % REGION;
+        match w - o {
+            RO_BASE if o < 1 << 32 => Word::Ro(o as u32),
+            DATA_BASE if o < 1 << 32 => Word::Data(o as u32),
+            STACK_BASE => Word::Stack,
+            HEAP_BASE => Word::Heap((o >> HEAP_SHIFT) as u32, (o & ((1 << HEAP_SHIFT) - 1)) as u32),
+            FUNC_BASE if o / 16 < 1 << 32 => Word::Func((o / 16) as u32, (o % 16) as u32),
+            ZST_BASE => Word::Zst(o),
+            _ => Word::Int(w),
+        }
+    }
+}
 
 struct Frame {
     ret_pc: usize,
@@ -47,6 +107,10 @@ pub struct State {
     enter: Option<u32>,
     /// The lowest stack address accessed (`take_stack` zeroes from here up).
     low: u64,
+    /// The const heap's allocations (`const_allocate`) and their alignments.
+    heap: Vec<(Vec<u8>, u32)>,
+    /// The data image's statics, `(offset, length)` (`ptr_guaranteed_cmp`: distinct statics never overlap).
+    pub statics: Vec<(u32, u32)>,
 }
 
 impl State {
@@ -75,6 +139,8 @@ impl State {
             pc: 0,
             enter: Some(f),
             low: top,
+            heap: vec![],
+            statics: vec![],
         }
     }
 
@@ -136,6 +202,11 @@ impl<'m> Interp<'m> {
         Interp { m, ops: m.ops(), s, ready }
     }
 
+    /// The size and alignment of const heap allocation `i`.
+    pub fn heap_info(&self, i: u32) -> Option<(usize, u32)> {
+        self.s.heap.get(i as usize).map(|(b, a)| (b.len(), *a))
+    }
+
     /// Reads `n` bytes at a fake address (the result of a const that returns by pointer).
     pub fn bytes(&mut self, addr: u64, n: usize) -> R<Vec<u8>> {
         (0..n).map(|i| self.read(addr + i as u64, 1).map(|b| b as u8)).collect()
@@ -147,6 +218,10 @@ impl<'m> Interp<'m> {
             (&mut self.s.mem, addr - STACK_BASE)
         } else if (DATA_BASE..DATA_BASE + self.s.data.len() as u64).contains(&addr) {
             (&mut self.s.data, addr - DATA_BASE)
+        } else if let Word::Heap(i, o) = Word::of(addr)
+            && let Some((h, _)) = self.s.heap.get_mut(i as usize)
+        {
+            (h, o as u64)
         } else {
             return Err(format!("const eval: write to or read of a bad address {addr:#x}"));
         };
@@ -442,6 +517,7 @@ impl<'m> Interp<'m> {
                     self.wr(ty, d, old)?;
                     self.wr(TY_I8, d + size(ty) as u32, (old == exp) as u128)?;
                 }
+                OP_INSN => self.insn(a)?,
                 c => return Err(format!("const eval: opcode {c} is not supported")),
             }
         }
@@ -608,9 +684,56 @@ impl<'m> Interp<'m> {
                 self.s.x[0] = r as u64;
                 self.s.x[1] = (r >> 64) as u64;
             }
+            // Const evaluation's own intrinsics (lowered so only in a scratch module: `Fx::ceval_intrinsic`).
+            "#const_allocate" => {
+                let (size, align) = (a0, a1);
+                if size >= 1 << HEAP_SHIFT || align >= 1 << HEAP_SHIFT || self.s.heap.len() >= 1 << 12 {
+                    return Err("const eval: const heap allocation too large".into());
+                }
+                self.s.x[0] = HEAP_BASE + ((self.s.heap.len() as u64) << HEAP_SHIFT);
+                self.s.heap.push((vec![0; size as usize], align.max(1) as u32));
+            }
+            "#guaranteed_cmp" => self.s.x[0] = self.guaranteed_cmp(a0, a1) as u64,
             _ => return Err(format!("const eval: call of `{name}`")),
         }
         Ok(())
+    }
+
+    /// The machine instructions lowering emits outside core_arch: `f16` conversions (`half.rs`).
+    fn insn(&mut self, word: u32) -> R<()> {
+        let (x, f) = (&mut self.s.x, &mut self.s.f);
+        match word {
+            // fmov s0, w0 / fmov w0, s0
+            0x1E27_0000 => f[0] = x[0] & 0xFFFF_FFFF,
+            0x1E26_0000 => x[0] = f[0] & 0xFFFF_FFFF,
+            // fcvt s0, h0 / fcvt d0, h0
+            0x1EE2_4000 => f[0] = (f16_to_f64(f[0] as u16) as f32).to_bits() as u64,
+            0x1EE2_C000 => f[0] = f16_to_f64(f[0] as u16).to_bits(),
+            // fcvt h0, s0 / fcvt h0, d0 (an `f32` widens exactly, so this rounds once)
+            0x1E23_C000 => f[0] = crate::half::f16_bits(f32::from_bits(f[0] as u32) as f64) as u64,
+            0x1E63_C000 => f[0] = crate::half::f16_bits(f64::from_bits(f[0])) as u64,
+            w => return Err(format!("const eval: machine instruction {w:#010x}")),
+        }
+        Ok(())
+    }
+
+    /// rustc's `ptr_guaranteed_cmp` in const evaluation: 1 if the pointers are equal at run time, 0 if they are not, 2
+    /// if that is not known before. Integers compare; a pointer into memory is not null; two pointers are known equal
+    /// or unequal only into statics (the same one: by their offsets; distinct ones: unequal when both are strictly in
+    /// bounds); everything else (functions, vtables, promoted constants, which may be merged) is unknown.
+    fn guaranteed_cmp(&self, a: u64, b: u64) -> u8 {
+        let in_static = |o: u32| self.s.statics.iter().position(|&(s, n)| o >= s && o - s < n.max(1));
+        match (Word::of(a), Word::of(b)) {
+            (Word::Int(x), Word::Int(y)) => (x == y) as u8,
+            (Word::Int(0), _) | (_, Word::Int(0)) => 0,
+            (Word::Int(_), _) | (_, Word::Int(_)) => 2,
+            (Word::Data(x), Word::Data(y)) => match (in_static(x), in_static(y)) {
+                (Some(i), Some(j)) if i == j => (x == y) as u8,
+                (Some(_), Some(_)) => 0,
+                _ => 2,
+            },
+            _ => 2,
+        }
     }
 }
 
@@ -654,5 +777,18 @@ fn icmp(k: u8, ty: u8, x: u128, y: u128) -> bool {
         3 => x & m <= y & m,
         4 => sext(x, ty) < sext(y, ty),
         _ => sext(x, ty) <= sext(y, ty),
+    }
+}
+
+/// The value of the `f16` with bits `h` (exact).
+fn f16_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = ((h >> 10) & 0x1F, (h & 0x3FF) as f64);
+    match e {
+        0 => sign * m * 2f64.powi(-24),
+        0x1F if m == 0.0 => sign * f64::INFINITY,
+        // A NaN keeps its payload, quieted (as `fcvt` does).
+        0x1F => f64::from_bits(((h as u64 & 0x8000) << 48) | 0x7FF8_0000_0000_0000 | ((h as u64 & 0x3FF) << 42)),
+        _ => sign * (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15),
     }
 }

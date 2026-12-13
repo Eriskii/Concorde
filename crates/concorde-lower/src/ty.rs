@@ -189,6 +189,79 @@ impl Cx<'_> {
         terms.into_iter().find_map(|t| self.opaque_at(t, ret, op))
     }
 
+    /// Enum discriminants the ADT table could not take from their tokens (`Bar = { let x = 1; 3 }`, `Boo = *[&FOO;
+    /// 4][3]`) are evaluated as the anonymous consts the checker made of them (`prep::anon`, keyed by variant and
+    /// `DISCR` node), a variant without one being the previous plus one. Before the lowering shards share the table;
+    /// an enum whose discriminants do not all evaluate keeps its error (its layout fails as before).
+    pub fn fix_discriminants(&mut self) -> R<()> {
+        let mut todo: Vec<u32> = self
+            .lc
+            .tcx
+            .table()
+            .adts
+            .iter()
+            .filter(|(_, a)| a.kind == concorde_layout::AdtKind::Enum && a.discrs.is_err())
+            .map(|(&d, _)| d)
+            .collect();
+        todo.sort_unstable();
+        let mut done = vec![];
+        for def in todo {
+            if let Ok(v) = self.discriminants(def) {
+                done.push((def, v));
+            }
+        }
+        let Some(table) = self.lc.tcx.table_mut() else { return Err("the ADT table is shared already".into()) };
+        for (def, v) in done {
+            if let Some(a) = table.adts.get_mut(&def) {
+                a.discrs = Ok(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The discriminant bits of each variant of enum `def` (`fix_discriminants`).
+    fn discriminants(&mut self, def: u32) -> R<Vec<u128>> {
+        let it = self.lc.tcx.table().adts.get(&def).ok_or("no ADT")?.repr.discr_type();
+        let bits = it.integer().size() * 8;
+        let t = match (it.integer(), it.is_signed()) {
+            (Integer::I8, s) => [ty::UINT0, ty::INT0][s as usize],
+            (Integer::I16, s) => [ty::UINT0, ty::INT0][s as usize] + 1,
+            (Integer::I32, s) => [ty::UINT0, ty::INT0][s as usize] + 2,
+            (Integer::I64, s) => {
+                [ty::UINT0, ty::INT0][s as usize]
+                    + if matches!(it, concorde_layout::abi::IntegerType::Pointer(_)) { 5 } else { 3 }
+            }
+            (Integer::I128, s) => [ty::UINT0, ty::INT0][s as usize] + 4,
+        };
+        let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        let vars = self.f.variants.get(&def).cloned().ok_or("enum without variants")?;
+        let dump = self.prov.dump;
+        let mut out = Vec::with_capacity(vars.len());
+        let mut next: u128 = 0;
+        for v in vars {
+            let node = self.w.defs[v as usize].node;
+            let discr = dump.children(node).into_iter().find(|&c| dump.kind(c) == concorde_syntax::ast::DISCR);
+            if let Some(dn) = discr {
+                next = if self.sess.sig_consts.contains_key(&(v, dn)) {
+                    let c = self.eval_anon(v, crate::ceval::SIG_BIT | dn, &[], t)?;
+                    let mut b = [0u8; 16];
+                    b[..c.bytes.len().min(16)].copy_from_slice(&c.bytes[..c.bytes.len().min(16)]);
+                    u128::from_le_bytes(b)
+                } else {
+                    // A literal one (the checker made no const of it).
+                    let p = &self.prov.refs.corpus.parsed;
+                    let (t0, t1) =
+                        (p.ast.tok_lo.as_slice()[dn as usize] as usize, p.ast.tok_hi.as_slice()[dn as usize] as usize);
+                    let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+                    concorde_ty::const_expr::eval(&toks).ok_or("a discriminant that does not evaluate")? as u128
+                };
+            }
+            out.push(next & mask);
+            next = next.wrapping_add(1);
+        }
+        Ok(out)
+    }
+
     /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).
     fn opaque_at(&mut self, decl: u32, body: u32, op: u32) -> Option<u32> {
         if decl == 0 || decl & CONST_TAG != 0 || self.tcx().arg_flags(decl) & tf::HAS_OPAQUE == 0 {

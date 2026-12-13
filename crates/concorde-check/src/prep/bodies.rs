@@ -453,18 +453,21 @@ pub fn prepare_sig_consts(
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;
         let Some(leaf) = (fnode as usize..a.end(fnode as usize))
-            .find(|&i| matches!(a.kind(i), k::ARRAY_LEN | k::CONST_ARG) && a.tok_lo[i] == ltl)
+            .find(|&i| matches!(a.kind(i), k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl)
         else {
             continue;
         };
-        picked.push((owner, len, fnode, leaf as u32));
+        // A discriminant has the enum's discriminant type (`repr(int)`, else `isize`); an array length or const
+        // argument is typed `usize`.
+        let ret = if a.kind(leaf) == k::DISCR { discr_ty(dump, node) } else { concorde_ty::consts::ty::UINT0 + 5 };
+        picked.push((owner, len, fnode, leaf as u32, ret));
     }
     let leaves: Vec<u32> = picked.iter().map(|p| p.3).collect();
     ex.expand_bodies(&mut src.syn, &leaves)?;
     let mut bodies = vec![];
-    for &(owner, len, fnode, leaf) in &picked {
+    for &(owner, len, fnode, leaf, ret) in &picked {
         if let Some(mut b) = flatten::flatten_const(ex, fnode, leaf, owner) {
-            b.ret_override = concorde_ty::consts::ty::UINT0 + 5;
+            b.ret_override = ret;
             b.sig_len = len;
             bodies.push(b);
         }
@@ -478,6 +481,19 @@ pub fn prepare_sig_consts(
     let mut tm = vec![];
     resolve_bodies(w, dump, facts, sworld, &mut bodies, 1, &mut tm)?;
     Ok(bodies)
+}
+
+/// The discriminant type of the enum at node `n`: its `repr(int)`, else `isize`.
+fn discr_ty(dump: &Dump<'_>, n: u32) -> u32 {
+    use concorde_ty::consts::ty;
+    let names = ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"];
+    let lists = concorde_ty::dump::repr::repr_lists(dump, n, |_, _| {});
+    let found = lists.iter().flatten().find_map(|t| names.iter().position(|x| x == t));
+    match found {
+        Some(i) if i < 6 => ty::INT0 + i as u32,
+        Some(i) => ty::UINT0 + i as u32 - 6,
+        None => ty::INT0 + 5,
+    }
 }
 
 fn progress(msg: &str) {

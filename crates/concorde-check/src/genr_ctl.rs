@@ -57,7 +57,7 @@ impl Chk<'_> {
         // 781) coerces its tail to its type, which the position's coercion site decides first.
         let gn = self.g(bi, n);
         if !self.tail_coerce[gn as usize]
-            && b.fl(n) & (k::F_TRY | k::F_CONST | k::F_BLOCK_LABEL) == 0
+            && b.fl(n) & (k::F_TRY | k::F_CONST) == 0
             && Self::coro_block_flavor(b, n).is_none()
             && b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
             && self.tuple_expected(bi, n)

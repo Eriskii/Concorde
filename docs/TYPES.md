@@ -1299,7 +1299,8 @@ needs the GPU interner (the next step).
 Beside the check (`build_beside_then`, speed6, 2026-12-13) the workers take their envs in blocks of 8 in env order
 (so that `fresh_clauses` still holds), the last worker to finish imports, the others wait for it and then rewrite the
 parts with it (the importer too), and whoever rewrites the last part assembles the table and hands it to the check:
-with the check on every core, each hand-over between threads waited for one. A def's contributor list is named by its
+with the check on every core, each hand-over between threads waited for one. Until the driver's tables are done the
+workers run at the utility class (`low`), on the cores the tables leave idle. A def's contributor list is named by its
 innermost contributor when its whole chain is within the 8 steps (always in std), so the lists are not hashed.
 
 In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built

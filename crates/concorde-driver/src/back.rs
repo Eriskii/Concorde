@@ -105,15 +105,21 @@ pub(crate) fn back(
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
+    // The env workers (16 threads, 55-65 ms of CPU) start at the tables' serial tail's end, while the tables' last,
+    // narrow part still runs, which the check waits for: until the tables are done they run at the utility class, on
+    // the cores the tables leave idle. (At the default class the tables took 1.5-2.3 ms longer, 21 runs at load 22-27;
+    // held back until the tables' end, the table came later and the check took as much longer.)
+    let tables_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let env_thread = env_table.then(|| {
-        let (early, later, threads) = (early.clone(), later.clone(), cfg.threads);
+        let (early, later, threads, tables_done) = (early.clone(), later.clone(), cfg.threads, tables_done.clone());
         std::thread::spawn(move || {
             let (sw, tcx, (_, defs)) = early.wait();
             let t = Instant::now();
             let _s = trace::span("param envs");
             // The table goes to the check as soon as it is made, from the thread that makes it; none if that fails.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &|t, e| {
+                let low = || !tables_done.load(Relaxed);
+                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, e| {
                     let _ = later.set(Some((t, e)));
                 })
             }));
@@ -134,8 +140,9 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) =
-        tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
+    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none());
+    tables_done.store(true, Relaxed);
+    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) = tables_r?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }

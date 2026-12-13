@@ -98,14 +98,15 @@ pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable
 /// themselves. The copy is the interner `build` would have left.
 pub fn build_beside(w: &World, base: &Tcx, defs: &[u32], threads: usize) -> (Tcx, EnvTable) {
     let out = Mutex::new(None);
-    build_beside_then(w, base, defs, threads, &|tcx, t| {
+    build_beside_then(w, base, defs, threads, &|| false, &|tcx, t| {
         *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((tcx, t))
     });
     out.into_inner().unwrap_or_else(|e| e.into_inner()).expect("the env table")
 }
 
 /// `build_beside`, the interner and table handed to `publish` on the thread that finishes them, as soon as they are
-/// made (the call returns once the other threads are gone too).
+/// made (the call returns once the other threads are gone too). While `low` says so, the workers run at the utility
+/// class (they look between their blocks of envs), so that they take only cores the caller's threads leave idle.
 ///
 /// With the check running beside on every core, each hand-over between threads here waited for a core (2-3 ms each
 /// at load 15): so the workers take their envs in blocks (in env order, so that `fresh_clauses` still holds) rather
@@ -117,6 +118,7 @@ pub fn build_beside_then(
     base: &Tcx,
     defs: &[u32],
     threads: usize,
+    low: &(dyn Fn() -> bool + Sync),
     publish: &(dyn Fn(Tcx, EnvTable) + Sync),
 ) {
     let t0 = Instant::now();
@@ -196,9 +198,15 @@ pub fn build_beside_then(
             sc.spawn(move || {
                 let _open = Open(gate);
                 let span = concorde_cpu::trace::span("param envs: worker");
+                let mut class = low().then(|| concorde_cpu::Qos::Utility.set_current());
                 let mut s = Solver::new(w, base.clone());
                 let (mut envs, mut idx) = (vec![], vec![]);
                 loop {
+                    if let Some(c) = class.filter(|_| !low()) {
+                        // (The class it had.)
+                        c.unwrap_or(concorde_cpu::Qos::Default).set_current();
+                        class = None;
+                    }
                     let b = next.fetch_add(BLOCK, Ordering::Relaxed);
                     if b >= n {
                         break;
@@ -207,6 +215,9 @@ pub fn build_beside_then(
                         envs.push(s.env_clauses(d));
                         idx.push(i as u32);
                     }
+                }
+                if let Some(c) = class {
+                    c.unwrap_or(concorde_cpu::Qos::Default).set_current();
                 }
                 let fresh = fresh_clauses(&envs, n0 as u32, p0 as u32);
                 // (The solver's caches are freed now, before the table is published: the check's workers then copy its

@@ -266,6 +266,10 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let dump = dr;
             facts_build::facts(dump.0)
         });
+        let stability = sc.spawn(move || {
+            let dump = dr;
+            facts_build::stability(dump.0)
+        });
         // The solver world and the serial tail, on this thread, or beside `later`.
         let world = move || {
             // The whole wrappers move in (a closure would capture only the fields it names).
@@ -276,6 +280,9 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             drop(span_b);
             let span_f = span("prepare_world: wait for facts");
             let mut facts = facts.join().unwrap();
+            let st = stability.join().unwrap();
+            (facts.unstable, facts.crate_features, facts.crate_edition) =
+                (st.unstable, st.crate_features, st.crate_edition);
             drop(span_f);
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");

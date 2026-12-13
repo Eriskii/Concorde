@@ -439,6 +439,21 @@ Event-gated chains (`chain.rs`, `mtl4.rs`) commit buffers that wait for events t
 signals past every step, and at most 8 command buffers of one are in flight. Waits on raw and Metal 4 command buffers
 are watched (`concorde_gpu::WaitWatch`, public since 2026-12-13 for these probes).
 
+### concorde-hw (the chip's units measured, docs/TRANSISTORS.md: off the build path)
+
+Every loop has a count the host sets and a cap in the shader (`HW_MAX_ROUNDS`, 16,384); the tensor-op matmuls have no
+loop of their own; each command buffer's worst case is its arithmetic at 0.5 TFLOP/s (`gpumx::WORST_FLOPS_PER_MS`,
+10-60x below the measured rates), checked against the 50 ms target before the commit, and the tripwire is checked
+before and after every command buffer:
+
+| kernel | loops and bounds | worst case |
+| --- | --- | --- |
+| `hw_alu_f32`, `hw_alu_f16` | `rounds` (at most 16,384) steps of 8 fma (16 on `half2`) | checked; the probe's 81,920 x 2,048: 5.4 ms (measured 0.9-1.6) |
+| `hw_sg_f16` | `rounds` (at most 16,384) steps of four 8x8x8 products | checked; the probe's 2,560 groups x 256: 21 ms (measured 1.3) |
+| `hw_tmm_f16`, `hw_tmm_i8` (Metal 4 tensor ops) | none in the kernel (matmul2d loops over K) | checked; at most 2048^3 in the probes: 34 ms (measured 0.7-1.2) |
+| `hw_bool_i32`, `hw_bool_f32` | none | about 0 |
+| closures (`closure_i8`), repeats (`repeat_i8`) | as many dependent dispatches per buffer as fit 50 ms in the model | at most 50 ms |
+
 ## Status (2026-12-12, agent "caps2")
 
 **Every default-path command buffer, its worst case by construction in the conservative class, and what the std graph

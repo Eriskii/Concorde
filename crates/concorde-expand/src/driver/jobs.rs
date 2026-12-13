@@ -56,6 +56,16 @@ impl Expander {
         }
     }
 
+    /// Runs `f(i)` for every `i` in `0..n`, claimed in order by the pool's threads, or on this thread alone if `weight`
+    /// jobs of work are not worth waking the pool (as `par`).
+    pub(crate) fn par_each(&self, n: usize, weight: usize, f: impl Fn(usize) + Sync) {
+        if weight >= PAR_MIN {
+            self.pool.for_each_claimed(n, 0, f);
+        } else {
+            (0..n).for_each(f);
+        }
+    }
+
     /// Matches and transcribes every job (no token is written); `defer` leaves template bodies out (`ExpandOptions`).
     pub(crate) fn plan_jobs(&self, jobs: &[RuleJob], defer: bool) -> Vec<Planned> {
         self.plan_jobs_and(jobs, defer, 0, &|| ())
@@ -135,23 +145,15 @@ impl Expander {
                 ctx: RawSlice::new(t.ctx.as_mut_ptr().add(base), total),
             }
         };
-        let next = AtomicUsize::new(0);
         let n = planned.len();
         let src = &self.toks;
         let starts_ref = &starts;
-        let work = |_id: usize| {
-            loop {
-                let j = next.fetch_add(1, Ordering::Relaxed);
-                if j >= n {
-                    break;
-                }
-                if let Planned::Done { plan, .. } = &planned[j] {
-                    // SAFETY: job `j` owns `starts[j]..starts[j] + plan.n_tok`.
-                    unsafe { write_plan_raw(&plan.ops, src, &cols, starts_ref[j] as usize - base) };
-                }
+        self.par_each(n, n, |j| {
+            if let Planned::Done { plan, .. } = &planned[j] {
+                // SAFETY: job `j` owns `starts[j]..starts[j] + plan.n_tok`.
+                unsafe { write_plan_raw(&plan.ops, src, &cols, starts_ref[j] as usize - base) };
             }
-        };
-        self.par(n, &work);
+        });
         let t = &mut self.toks;
         // SAFETY: every token of `base..base + total` was written by exactly one job.
         unsafe {

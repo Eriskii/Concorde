@@ -51,9 +51,6 @@ pub struct FormatArgs {
     pub pieces: Vec<Piece>,
     /// Number of argument expressions (the children of the node).
     pub n_args: u32,
-    /// `format_args_nl!`: a `\n` was appended to the last literal piece.
-    pub newline: bool,
-    pub is_const: bool,
 }
 
 fn parse_template(
@@ -270,8 +267,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         n += 1;
     }
     e.close(']');
-    e.plan.format =
-        Some(FormatArgs { pieces, n_args: n, newline: id == BI_FORMAT_ARGS_NL, is_const: id == BI_CONST_FORMAT_ARGS });
+    e.plan.format = Some(FormatArgs { pieces, n_args: n });
     Ok(())
 }
 

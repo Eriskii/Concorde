@@ -25,26 +25,23 @@ impl Vis<'_, '_> {
                         .filter(|&c| !is_pat(c) && (k::E_LIT..=k::E_USE).contains(&b.kind[c as usize]));
                     let init = (b.fl(s) & k::F_LET_INIT != 0).then(|| exprs.next()).flatten();
                     let els = (b.fl(s) & k::F_LET_ELSE != 0).then(|| sk.last().copied()).flatten();
-                    match init {
-                        Some(init) => {
-                            let pl = self.cat(init);
-                            // A `let` statement reads nothing of its initializer's place beyond what its bindings
-                            // take (rustc's `walk_local` without a read of the scrutinee): `let (_, b) = v;` in a
-                            // closure captures `v.1` alone (rule 784). It took a shared borrow of all of `v`, which,
-                            // with `v.1` moved, captured all of `v` by value: the closure dropped `v.0`, still in use.
-                            // A `let`-`else` tests its pattern, as a `match` does.
-                            let pl = if els.is_none() {
-                                self.walk(init, false);
-                                pl
-                            } else {
-                                self.scrutinee(pl, init, &[pat])
-                            };
-                            if let Some(e) = els {
-                                self.consume(e);
-                            }
-                            self.walk_pat(pl, pat);
+                    if let Some(init) = init {
+                        let pl = self.cat(init);
+                        // A `let` statement reads nothing of its initializer's place beyond what its bindings
+                        // take (rustc's `walk_local` without a read of the scrutinee): `let (_, b) = v;` in a
+                        // closure captures `v.1` alone (rule 784). It took a shared borrow of all of `v`, which,
+                        // with `v.1` moved, captured all of `v` by value: the closure dropped `v.0`, still in use.
+                        // A `let`-`else` tests its pattern, as a `match` does.
+                        let pl = if els.is_none() {
+                            self.walk(init, false);
+                            pl
+                        } else {
+                            self.scrutinee(pl, init, &[pat])
+                        };
+                        if let Some(e) = els {
+                            self.consume(e);
                         }
-                        None => {}
+                        self.walk_pat(pl, pat);
                     }
                 }
                 _ => {}

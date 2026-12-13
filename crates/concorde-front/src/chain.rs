@@ -11,21 +11,19 @@
 //! rounds). If it needed more rounds, the lenient pass or a retry with larger work lists, its header path table was
 //! written again after the chain read it (`res_paths` rewrites every header path, so a stale merge does not survive):
 //! the header pass and collect are then run again on the final tables, as without the chain.
-//! `CONCORDE_FRONT_CHAIN=0` runs the three one after the other.
 //!
 //! Every body's paths, which the caller waits for after the front (`World::body_paths`), are started here too, so the
 //! GPU goes on to them right after collect: their counting pass reads the arena only and is committed first, where it
 //! runs beside the resolver (Metal runs two command buffers of a queue at once when neither may
 //! write a buffer the other binds, `concorde-gpu/examples/queues.rs`); their paths pass is committed once the
 //! resolver's tables are final and reads collect's status words first, so it starts when collect is done
-//! (`Resolved::body_paths_begin`: beside collect it made collect as slow as itself). The largest bodies (70% of the
-//! body nodes, `CONCORDE_BODY_PATHS_CPU`) are resolved by the CPU twin instead, on this thread while the GPU runs
-//! collect (the CPU is idle then; 70% of the body nodes by default): the GPU pass is one thread per body and takes as long as its longest walks, so
-//! without them it ends sooner (`concorde_resolve::chained::BodySplit`). `CONCORDE_FRONT_EARLY_BODY_PATHS=0` leaves
-//! them to `World::body_paths` after the front; `=beside` runs them all on the GPU beside collect.
+//! (`Resolved::body_paths_begin`: beside collect it made collect as slow as itself). The largest bodies (`CPU_SHARE`
+//! of the body nodes) are resolved by the CPU twin instead, on this thread while the GPU runs collect (the CPU is idle
+//! then): the GPU pass is one thread per body and takes as long as its longest walks, so without them it ends sooner
+//! (`concorde_resolve::chained::BodySplit`).
 
 use crate::inputs::Staged;
-use crate::run::Timings;
+use crate::run::{Timings, ms};
 use crate::splice::Merged;
 use concorde_cpu::trace;
 use concorde_gpu::MetalContext;
@@ -35,27 +33,15 @@ use concorde_resolve::{ResolveBegun, Resolved};
 use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
 
-fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}
-
 /// The share of every body's paths (percent of the body nodes, the largest bodies) that the CPU twin resolves while
-/// the GPU runs collect (`concorde_resolve::chained::BodySplit`): `CONCORDE_BODY_PATHS_CPU`, default 70 (the GPU's
-/// share is waited for right after the front, where the bodies' preparation starts beside the tables: at 50 that wait
-/// was 5.5 ms; the twin's 70% took 3.3 ms of collect's 6.5-7, docs/SPEED.md "Speed round five"); 0 leaves all of them
-/// to the GPU.
-fn cpu_share() -> u32 {
-    std::env::var("CONCORDE_BODY_PATHS_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(70)
-}
+/// the GPU runs collect (`concorde_resolve::chained::BodySplit`). The GPU's share is waited for right after the front,
+/// where the bodies' preparation starts beside the tables: at 50 that wait was 5.5 ms; the twin's 70% took 3.3 ms of
+/// collect's 6.5-7 (docs/SPEED.md, "Speed round five").
+const CPU_SHARE: u32 = 70;
 
 /// The twin's threads: the machine's cores but two, at most 16 (the driver's default).
 fn twin_threads() -> usize {
     std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).clamp(1, 16)
-}
-
-/// Whether the chain is on (`CONCORDE_FRONT_CHAIN=0` turns it off).
-pub fn enabled() -> bool {
-    std::env::var_os("CONCORDE_FRONT_CHAIN").is_none_or(|v| v != "0")
 }
 
 /// What the chain made: the resolver's tables, collect's, and every body's paths in flight (if started).
@@ -114,15 +100,11 @@ pub fn resolve_and_collect(
     let (rin, arena, flags, leaves) = (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves);
     let paths = path_leaves.unwrap_or(leaves);
     let mut f = InFlight::default();
-    let early = std::env::var("CONCORDE_FRONT_EARLY_BODY_PATHS").unwrap_or_default();
     // The largest bodies' paths on the CPU twin while the GPU runs collect, the rest on the GPU behind it.
-    let mut split =
-        (early != "0" && early != "beside").then(|| BodySplit::by_size(&arena, paths, cpu_share())).flatten();
-    if early != "0" {
-        let _span = trace::span("front: chain: commit body count");
-        let gpu_leaves = split.as_ref().map_or(paths, |s| &s.gpu[..]);
-        f.count = Resolved::body_count_begin(ctx, &arena, gpu_leaves)?;
-    }
+    let mut split = BodySplit::by_size(&arena, paths, CPU_SHARE);
+    let span = trace::span("front: chain: commit body count");
+    f.count = Resolved::body_count_begin(ctx, &arena, split.as_ref().map_or(paths, |s| &s.gpu[..]))?;
+    drop(span);
     let span = trace::span("front: chain: commit resolve");
     let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
     f.resolve = Some(begun);
@@ -156,7 +138,7 @@ pub fn resolve_and_collect(
     // Every body's paths, on the final tables, queued behind collect.
     if let Some(c) = f.count.take() {
         let _span = trace::span("front: chain: commit body paths");
-        let after = f.lowering.as_ref().filter(|_| early != "beside").map(|l| l.status());
+        let after = f.lowering.as_ref().map(|l| l.status());
         let begun = resolved.body_paths_begin(ctx, &arena, rin.hygiene, c, after)?;
         f.bodies = Some(match split.take() {
             Some(s) => begun.with_split(s),

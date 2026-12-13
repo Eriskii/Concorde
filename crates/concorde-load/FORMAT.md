@@ -58,7 +58,7 @@ barrier between levels:
    file and the pieces are stitched under the first one's `FILE` root (nodes and token indices shifted, token
    payloads too); a piece with a parse error makes the owner parse the whole file. The pieces are queued before the
    walk on tokens, so they are parsed while the owner walks. The dead pass of such a file is split by node ranges.
-   On the std graph (eager, 12 threads) the NEON file's own time went from about 11.8 to about 6 ms and the load
+   On the std graph (eager, 12 threads) this takes the NEON file's own time from about 11.8 to about 6 ms and the load
    from 23.4 to 18.8 ms (medians of 25 interleaved fresh processes, load average 2-7). `tests/stream.rs`
    (`big_files_split_into_pieces_load_the_same`) covers the fallbacks.
 6. **place** (`place.rs`): a file's first token and first node are sums over all earlier files, resolved by two
@@ -72,11 +72,11 @@ barrier between levels:
 
 A background thread pair faults in the columns and the source buffer ahead of the workers (`prefault.rs`; about 8000
 page faults of 1 to 2 us each otherwise), and the workers' memory is released on a detached thread after the run.
-`CONCORDE_LOAD_TRACE=1` reports a dropped streaming run; `CONCORDE_LOAD_IO`, `CONCORDE_LOAD_PREFAULT`, `CONCORDE_LOAD_SYMS`,
-`CONCORDE_LOAD_WINDOW` and `CONCORDE_LOAD_SPLIT` tune the read permits, the prefault threads, the symbol table size, how
-many queued files the reader looks at to take the biggest and the size from which a file is split, for measuring.
-`CONCORDE_LOAD_FILES=1` prints one line per file after the load: its level, worker, tokens, nodes and when each of its
-phases ended (ms from the start of the job), which shows the discovery chain (`bench_load run --library DIR`).
+The constants: three reads at once, a reader that takes the biggest of the next 8 queued files, 20,000 reserved
+symbols per worker for the std graph (1,000 otherwise), files split from 512 KiB (`LoadOptions::split_bytes`).
+`CONCORDE_FRONT_TRACE` (any value) reports a dropped streaming run; with the word `files` it also prints one line per
+file after the load: its level, worker, tokens, nodes and when each of its phases ended (ms from the start of the
+job), which shows the discovery chain (`bench_load run --library DIR`).
 
 ## Level-by-level loader (reference)
 
@@ -92,10 +92,10 @@ Module discovery is level by level (`level.rs`) in this loader. One level is:
    of the arena, walk the items of every file for `mod` declarations (and, on tokens, into `cfg_if!` /
    `cfg_select!` branches), find `include!`-family sites; the result is the next level's files;
 5. **place** the batch into the global columns (`merge.rs`) on a background thread that runs on the *parser's* pool,
-   while the next level is resolved, read and lexed on the lexer's pool (`LoadOptions::overlap_placement`, on by
-   default: 4 ms of 24 at 8 threads). The next level's placement waits for this one (symbol numbering is ordered), the
-   module names that depend on the symbol map are filled in when it finishes (`Loaded::finish_merge`), and the
-   lexer's and parser's buffers of the level are freed on that thread too.
+   while the next level is resolved, read and lexed on the lexer's pool (4 ms of 24 at 8 threads). The next level's
+   placement waits for this one (symbol numbering is ordered), the module names that depend on the symbol map are
+   filled in when it finishes (`Loaded::finish_merge`), and the lexer's and parser's buffers of the level are freed
+   on that thread too.
 
 **Decision: concatenate per-level outputs, do not re-lex/re-parse.** Each level is lexed and parsed once; its
 tokens, trees and arena are copied into the global columns with indices relocated. Re-lexing everything per level
@@ -121,36 +121,20 @@ set: one lex of everything 5.4 ms against 9.7 ms summed over the six levels (whi
 
 ## Timings (M5 Pro, warm page cache, shared with other agents)
 
-The metric is wall time of a fresh process, process start to the loaded std graph (`bench_load`, `envab`-style runs
-interleaved so that every variant sees the same load). The machine was never quiet: load average 5-10 for the first
-set, 25-50 for the second, so read ratios, not absolute values.
-
-Load average 5-10 (median ms, lazy = 988 files / 17 MB), before this loader (levels, two spinning pools) and after:
-
-| threads | level-by-level | streaming |
-| --- | --- | --- |
-| 8 | 21.6 | 13.8-16 |
-| 12 | 21.4 | 11.2 (min 10.4) |
-
-Load average 25-50 (median / p90 ms, 25 interleaved runs per row; `v1` is the original loader, `level` the same code
-with `--level`, `stream` the default):
-
-| threads | lazy v1 | lazy level | lazy stream | eager v1 | eager level | eager stream |
-| --- | --- | --- | --- | --- | --- | --- |
-| 8 | 45.5 / 54.4 | 37.8 / 41.2 | 29.1 / 34.4 | 59.0 / 66.1 | 55.8 / 59.4 | 51.1 / 58.7 |
-| 12 | 45.7 / 62.9 | 40.7 / 46.8 | 32.8 / 36.6 | 59.4 / 68.6 | | 55.1 / 66.3 |
-| 17 | 65.8 / 76.7 | | 30.4 / 38.7 | | | 56.0 / 67.0 |
-
-Streaming does not degrade with more threads (v1 did: its pools spin and every barrier waits for the slowest
-thread). Eager mode is limited by the seven stdarch files of 1-3 MB, each parsed serially by one worker.
+The metric is wall time of a fresh process, process start to the loaded std graph (`bench_load`, runs interleaved so
+that every variant sees the same load). In a std hello build (the front's `load`, 16 threads, eager) it is about 20 ms
+at load 8-11. The streaming loader replaced the level-by-level one as the default because the levels' barriers wait
+for the slowest thread and their pools spin: lazy, 12 threads, load 5-10, 21.4 ms by levels against 11.2 streaming;
+eager, load 25-50, 55-59 against 51-55 ms. Eager mode is limited by the discovery chain to core_arch's big files and
+then by throughput.
 
 What is left (lazy, 12 threads, one 13.2 ms run at load average 22; `bench_load run` prints it): process setup
 0.2 ms, all 988 files done at 11.7 ms, symbol merge and tables 1.2 ms. The CPU time summed over the workers is
 about 100 ms user and 60 ms system (11,400 page faults and the file reads): read 23, lex 33, trees and walk 18,
 parse 24, analyze 7, place 16, graph lock 5, idle 12. Two floors: the work itself, about 160 ms over 12 cores, and
 the dependency chain of six levels (a child cannot start before its parent is read, lexed and walked; each level
-starts 2 to 3 ms after the one before it, `span0` to `span5`), of which the last two levels are small and only add
-their latency. Neither shrinks with more threads, which is why 12 and 17 threads are not faster than 12.
+starts 2 to 3 ms after the one before it), of which the last two levels are small and only add their latency.
+Neither shrinks with more threads.
 
 With the Metal device created on another thread (`MTLCopyAllDevices`, `bench_load device`): the device is ready at
 about 8.5 ms with the load running against 7.6 ms alone, and the load finishes after it, so the device boot is hidden

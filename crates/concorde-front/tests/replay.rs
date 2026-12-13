@@ -1,14 +1,13 @@
 //! Inputs that once tripped the GPU watchdog, replayed on the CPU twins of every GPU stage they reach
 //! (`concorde_front::replay`): they must parse, give a well-nested arena and keep every twin's loop counts small.
 //!
-//! `tests/ui/pattern/match-struct-var-having-boxed-field.rs` (2026-12-10 23:26): `E::StructVar { box boxed }`, a box
-//! pattern in struct-field shorthand, was a parse error (the grammar wanted a name after the optional `ref`/`mut`).
-//! No twin came near its fuel on it before the fix either; the grammar now reads it as `boxed: box boxed`.
+//! - `tests/ui/pattern/match-struct-var-having-boxed-field.rs`: `E::StructVar { box boxed }`, a box pattern in
+//!   struct-field shorthand, which the grammar reads as `boxed: box boxed`.
+//! - `tests/ui/binding/pat-ranges.rs`: `::NUM1 ... ::m::NUM2`, a range pattern with a global lower bound. Read as a
+//!   lone path with `...` a parse error, the body's arena had subtree sizes of 0 and -1 and the splice wrote 4.29M
+//!   rows into columns of 2.95M: the front stops at any parse error (`tests/syntax_errors.rs`) and the splice checks
+//!   that what it placed nests.
 //!
-//! `tests/ui/binding/pat-ranges.rs` (2026-12-12, a 5 s GPU wait, then a crash in the splice): `::NUM1 ... ::m::NUM2`,
-//! a range pattern with a global lower bound, was read as a lone path and the `...` was a parse error; the body's
-//! arena, with subtree sizes of 0 and -1, made the splice write 4.29M rows into columns of 2.95M. The front now stops
-//! at any parse error (`tests/syntax_errors.rs`) and the splice checks that what it placed nests.
 //! CPU only (no command buffer is submitted); it loads the whole std graph.
 
 use concorde_front::replay;

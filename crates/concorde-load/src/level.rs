@@ -263,14 +263,6 @@ impl Loaded {
             })
             .map_err(|e| format!("spawn: {e}"))?;
         self.st.inflight = Some(Inflight { handle, level: level_idx, fixes });
-        if !self.st.opts.overlap_placement {
-            // Placed before the level is counted as done: its time is part of this level's.
-            st.total_ms = ms(t_level);
-            self.stats.levels.push(st);
-            self.finish_merge()?;
-            self.stats.levels[level_idx].total_ms += self.stats.levels[level_idx].merge_ms;
-            return Ok(next);
-        }
         st.total_ms = ms(t_level);
         self.stats.levels.push(st);
         Ok(next)

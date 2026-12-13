@@ -1,10 +1,10 @@
 //! The lowering rounds: `ty_step_a`, the list and type interning rounds, `ty_step_b`, `ty_finish` (see
-//! `shaders/lower.metal`), repeated, and a final count of the W nodes still without a result. A command buffer holds
-//! at most `fuel::rounds_per_buffer()` rounds (`pipeline.rs`).
+//! `shaders/lower.metal`), repeated, and a final count of the W nodes still without a result. `pipeline.rs` encodes
+//! them `fuel::ROUNDS_PER_GROUP` at a time.
 
 use crate::gpu::Launch;
+use crate::gpu::thr;
 use crate::input::TyInput;
-use crate::pipeline::thr;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, Len, MetalContext};
 

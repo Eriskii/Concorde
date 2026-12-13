@@ -248,17 +248,6 @@ fn defaults_range(
 }
 
 /// The template of W node `w`, or None if it is no use site (`inst_template` in `inst.metal`).
-pub fn template(
-    s: &Static,
-    wrec: &[[u32; 4]],
-    winfo: &[[u32; 4]],
-    wleaf: &[[u32; 4]],
-    w: u32,
-    st: &mut Steps,
-) -> Option<Template> {
-    template_in(s, wrec, winfo, wleaf, w, st, &Sites::get())
-}
-
 fn template_in(
     s: &Static,
     wrec: &[[u32; 4]],

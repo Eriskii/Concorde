@@ -2,20 +2,11 @@
 //! its own, from the impl headers alone; coherence is not checked.
 
 use crate::consts::NONE;
-use crate::gpu::{Launch, TG};
+use crate::gpu::{Launch, PrepParams, thr};
 use crate::input::TyInput;
 use crate::reserve::TyAlloc;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, radix};
-
-/// Mirrors `struct PrepParams` in `shaders/common.metal`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PrepParams {
-    has_dead: u32,
-    n_nodes: u32,
-    pad: [u32; 2],
-}
 
 /// Impl flags (`irec0.w`), mirrors `IF_*` in the shader.
 pub mod iflag {
@@ -93,12 +84,6 @@ impl ImplIndex {
     }
 }
 
-fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl FnOnce(&CommandBatch)) {
-    b.bind_pipeline(ctx.pipeline(kernel));
-    bind(b);
-    b.dispatch_threads(n, TG);
-}
-
 pub(crate) fn encode_impl_flags(
     ctx: &MetalContext,
     b: &CommandBatch,
@@ -111,7 +96,7 @@ pub(crate) fn encode_impl_flags(
     let ndefs = r.limits.defs;
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
-    let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
+    let pp = PrepParams::new(input, n);
     for buf in [&ix.trait_lo, &ix.trait_bl, &ix.trait_hi] {
         ops::encode_fill_u32(ctx, b, buf, ndefs + 1, NONE)?;
     }

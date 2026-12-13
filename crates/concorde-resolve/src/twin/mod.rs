@@ -91,47 +91,41 @@ pub struct TwinOut {
 /// Runs the twin over `bodies` (arena nodes of body leaves) on `threads` threads, each body with the locals slice
 /// the counting pass bounds.
 pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    let tab = Tab::of(r);
-    let n_defs = r.n(crate::consts::slot::DEFS) as u32;
-    let d0 = &r.d0.as_slice()[..n_defs as usize];
-    let crates = r.crates.as_slice();
-    let one = |&b: &u32| {
-        let mut m = Meter::default();
-        let mut o = 0u32;
-        let (cnt, nloc) = body_count(arena, b, &mut m, &mut o);
+    run(r, bodies, threads, |tab, d0, crates, b, m, o| {
+        let (cnt, nloc) = body_count(arena, b, m, o);
         let mut recs = Vec::with_capacity(cnt as usize);
-        let st = body_paths(&tab, arena, d0, crates, b, cnt, nloc as usize, &mut recs, &mut m);
-        (recs, st, o, m)
-    };
-    let parts: Vec<(Vec<[u32; 3]>, u32, u32, Meter)> = par_map(bodies, threads, one);
-    let mut out = TwinOut { off: Vec::with_capacity(bodies.len() + 1), ..Default::default() };
-    for (recs, st, o, m) in parts {
-        out.off.push(out.recs.len() as u32);
-        out.recs.extend(recs);
-        out.status.push(st);
-        out.count_status |= if o & crate::consts::ovf::FUEL != 0 { crate::consts::bst::FUEL } else { 0 };
-        out.meters.push(m);
-    }
-    out.off.push(out.recs.len() as u32);
-    out
+        let st = body_paths(tab, arena, d0, crates, b, cnt, nloc as usize, &mut recs, m);
+        (recs, st)
+    })
 }
 
 /// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
 /// flags (`NOT_HEADER`). The layout of the output is `resolve_bodies`'s.
 pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
-    let tab = Tab::of(r);
-    let n_defs = r.n(crate::consts::slot::DEFS) as u32;
-    let d0 = &r.d0.as_slice()[..n_defs as usize];
-    let crates = r.crates.as_slice();
-    let one = |&b: &u32| {
-        let mut m = Meter::default();
-        let mut o = 0u32;
-        let cnt = head_count(arena, flags, b, &mut m, &mut o);
+    run(r, bodies, threads, |tab, d0, crates, b, m, o| {
+        let cnt = head_count(arena, flags, b, m, o);
         let mut recs = Vec::with_capacity(cnt as usize);
-        let st = head_paths(&tab, arena, flags, d0, crates, b, cnt, &mut recs, &mut m);
+        let st = head_paths(tab, arena, flags, d0, crates, b, cnt, &mut recs, m);
+        (recs, st)
+    })
+}
+
+/// `pass` (a body's counting and paths passes: its records and status, given its meter and the counting pass's
+/// overflow word) over `bodies` on `threads` threads, laid out as the kernels' output.
+fn run(
+    r: &Resolved,
+    bodies: &[u32],
+    threads: usize,
+    pass: impl Fn(&Tab, &[[u32; 4]], &[[u32; 4]], u32, &mut Meter, &mut u32) -> (Vec<[u32; 3]>, u32) + Sync,
+) -> TwinOut {
+    let tab = Tab::of(r);
+    let n_defs = r.n(crate::consts::slot::DEFS);
+    let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
+    let parts = par_map(bodies, threads, |&b| {
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let (recs, st) = pass(&tab, d0, crates, b, &mut m, &mut o);
         (recs, st, o, m)
-    };
-    let parts: Vec<(Vec<[u32; 3]>, u32, u32, Meter)> = par_map(bodies, threads, one);
+    });
     let mut out = TwinOut { off: Vec::with_capacity(bodies.len() + 1), ..Default::default() };
     for (recs, st, o, m) in parts {
         out.off.push(out.recs.len() as u32);
@@ -171,19 +165,18 @@ pub fn arena<'a>(a: &'a ArenaView<'a>, hyg: Option<crate::input::Hygiene<'a>>) -
         payload: a.payload.as_slice(),
         tok_ctx: hyg.map_or(&[][..], |h| h.tok_ctx.as_slice()),
         ctx_crate: hyg.map_or(&[][..], |h| h.ctx_crate.as_slice()),
-        ctx_site: hyg.map_or(&[][..], |h| {
-            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
-            if n > 0 && s.len() >= 2 * n { &s[n..2 * n] } else { &[][..] }
-        }),
-        ctx_strip: hyg.map_or(&[][..], |h| {
-            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
-            if n > 0 && s.len() >= 3 * n { &s[2 * n..3 * n] } else { &[][..] }
-        }),
-        ctx_def: hyg.map_or(&[][..], |h| {
-            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
-            if n > 0 && s.len() >= 4 * n { &s[3 * n..4 * n] } else { &[][..] }
-        }),
+        ctx_site: ctx_table(hyg, 1),
+        ctx_strip: ctx_table(hyg, 2),
+        ctx_def: ctx_table(hyg, 3),
     }
+}
+
+/// Table `k` of `ctx_crate` after the crates of the contexts (`Hygiene`), if it is there.
+fn ctx_table<'a>(hyg: Option<crate::input::Hygiene<'a>>, k: usize) -> &'a [u32] {
+    hyg.map_or(&[][..], |h| {
+        let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
+        if n > 0 && s.len() >= (k + 1) * n { &s[k * n..(k + 1) * n] } else { &[][..] }
+    })
 }
 
 /// `f` over `items` on up to `threads` scoped threads (blocks of 64 taken as workers go), results in order.

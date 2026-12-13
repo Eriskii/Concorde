@@ -8,7 +8,7 @@
 //! Only calls that are certain are taken: at the top level of the output, at the start of an item (after `;` or
 //! `}`), with a plain path and no attribute in front (an attribute could strip it), in an output that defines no
 //! macros itself (the call would resolve against definitions that are not registered yet). A call that is not
-//! taken is expanded by a later round as before. The call resolves at the node that was expanded: its text sits
+//! taken is expanded by a later round. The call resolves at the node that was expanded: its text sits
 //! at that position in document order.
 
 use super::*;

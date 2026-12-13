@@ -102,10 +102,6 @@ impl Chk<'_> {
         }
     }
 
-    pub fn is_mut_ref(&self, t: u32) -> bool {
-        self.kind(t) == tk::REF_MUT
-    }
-
     pub fn is_raw(&self, t: u32) -> bool {
         matches!(self.kind(t), tk::PTR_CONST | tk::PTR_MUT)
     }

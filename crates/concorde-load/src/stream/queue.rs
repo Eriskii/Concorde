@@ -29,7 +29,7 @@ impl JobQueue {
             reading: AtomicUsize::new(0),
             permits,
             lookahead,
-            window: std::env::var("CONCORDE_LOAD_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            window: 8,
         }
     }
 

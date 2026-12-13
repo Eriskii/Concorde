@@ -17,7 +17,6 @@ pub struct LayoutCx<C: TyCx> {
     pub tcx: C,
     cache: FxMap<C::Ty, Result<L, LayoutError>>,
     depth: u32,
-    pub computed: usize,
 }
 
 /// The unsized tail of a type: what a pointer to it carries as metadata.
@@ -30,7 +29,7 @@ enum Tail {
 
 impl<C: TyCx> LayoutCx<C> {
     pub fn new(tcx: C) -> Self {
-        LayoutCx { tcx, cache: FxMap::default(), depth: 0, computed: 0 }
+        LayoutCx { tcx, cache: FxMap::default(), depth: 0 }
     }
 
     pub fn cache_len(&self) -> usize {
@@ -52,7 +51,6 @@ impl<C: TyCx> LayoutCx<C> {
         self.depth += 1;
         let r = self.uncached(t).map(Rc::new);
         self.depth -= 1;
-        self.computed += 1;
         self.cache.insert(t, r.clone());
         r
     }

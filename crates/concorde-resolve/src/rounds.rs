@@ -31,11 +31,10 @@ pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
     b.set_buffer(16, &r.status);
 }
 
-/// Encodes `ROUNDS` rounds numbered from `first` (`CONCORDE_RESOLVE_ROUNDS` for benchmarks, never past
-/// `st::ROUNDS_MAX`: each round has its status words); returns how many.
+/// Encodes `ROUNDS` rounds numbered from `first`, never past `st::ROUNDS_MAX` (each round has its status words);
+/// returns how many.
 pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize, String> {
-    let n = std::env::var("CONCORDE_RESOLVE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS);
-    let n = n.max(1).min(st::ROUNDS_MAX.saturating_sub(first));
+    let n = ROUNDS.min(st::ROUNDS_MAX.saturating_sub(first));
     let share = pool::round(r.n_nodes_cap as u64);
     for round in first..first + n {
         g.dispatch_parts("res_import_round", slot::IMPORTS, cap::of("ROUND", g.wide), share, |b, part, parts| {
@@ -80,10 +79,7 @@ const _: () = assert!(slot::DEFS == slot::PATHS + 1, "res_paths reads the path a
 /// its share needs.
 pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput) -> Result<(), String> {
     let a = input.arena;
-    let (tok_ctx, ctx_crate) = match input.hygiene {
-        Some(h) => (h.tok_ctx, h.ctx_crate),
-        None => (&r.dummy, &r.dummy2),
-    };
+    let (tok_ctx, ctx_crate) = r.hygiene_bufs(input.hygiene);
     g.dispatch_parts("res_paths", slot::PATHS, cap::of("PATHS", g.wide), g.share(pool::PATHS), |b, part, parts| {
         let mut params = r.params;
         (params.pool, params.part, params.parts) = (g.pool_word() as u32, part, parts);

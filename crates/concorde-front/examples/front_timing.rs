@@ -1,10 +1,20 @@
 //! Runs the whole front half on the std graph in a fresh process and prints the per-stage wall time since process
-//! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
-//! [--lazy] [--library DIR] [--bodies [--defer]] [--digest] [--repeat N]` (`--lazy` leaves `core_arch` and `core_simd` out, for
-//! comparisons only; `--defer` makes every body's paths after the front, `Options::defer_body_paths`;
-//! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
-//! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels, the most steps one
-//! thread of each kernel took, and the steps each command buffer took from its pool (`concorde_ty::fuel::report`).
+//! start, ending with the CPU solver's world. The Metal device is created by the boot constructor while the loader
+//! runs.
+//!
+//! `cargo run --release -p concorde-front --example front_timing -- [--lazy] [--library DIR] [--bodies [--defer]]
+//! [--digest] [--repeat N] [--unresolved N] [--diags]`
+//!
+//! - `--lazy` leaves `core_arch` and `core_simd` out (for comparisons only);
+//! - `--defer` makes every body's paths after the front (`Options::defer_body_paths`);
+//! - `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical;
+//! - `--repeat N` runs the front N times and counts the distinct digests (gates.sh's determinism line);
+//! - `--unresolved N` lists the N most common texts of the header paths left unresolved;
+//! - `--diags` prints every diagnostic of the expander (else the first five).
+//!
+//! With `CONCORDE_FRONT_TRACE` it also prints every item round's stats, with `CONCORDE_TY_FUEL_STATS=1` the loop
+//! maxima of the type stage's kernels, the most steps one thread of each kernel took, and the steps each command
+//! buffer took from its pool (`concorde_ty::fuel::report`).
 
 use concorde_front::{Options, run};
 use concorde_resolve::consts::{slot, st};
@@ -14,15 +24,14 @@ use std::time::Instant;
 
 concorde_gpu::boot_at_start!(concorde_front::specs);
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 fn main() {
     concorde_gpu::boot::main_entered();
     let args: Vec<String> = std::env::args().collect();
-    let lib = args.iter().position(|a| a == "--library").map(|i| args[i + 1].clone().into()).unwrap_or_else(library);
+    let lib = args
+        .iter()
+        .position(|a| a == "--library")
+        .map(|i| args[i + 1].clone().into())
+        .unwrap_or_else(concorde_load::library_dir);
     // The sysroot lookup above is not part of the measurement (a driver knows its library path).
     let t0 = Instant::now();
     let mut o = Options::new(lib);
@@ -85,7 +94,7 @@ fn main() {
     );
     {
         // Header paths left unresolved (not counting type-relative remainders), and those of bodies no record replaced;
-        // `CONCORDE_FRONT_UNRESOLVED=N` lists the N most common texts.
+        // `--unresolved N` lists the N most common texts.
         use concorde_resolve::consts::pf;
         let st = &f.staged;
         let text = |nd: u32| {
@@ -98,7 +107,7 @@ fn main() {
             r.paths().into_iter().filter(|p| p.2 & (pf::UNRESOLVED | pf::IN_BODY) != 0).map(|p| (p.0, p.2)).collect();
         let in_body = bad.iter().filter(|p| p.1 & pf::IN_BODY != 0).count();
         println!("header paths unresolved: {} ({in_body} in bodies without a record)", bad.len());
-        if let Some(top) = std::env::var("CONCORDE_FRONT_UNRESOLVED").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(top) = args.iter().position(|a| a == "--unresolved").and_then(|i| args.get(i + 1)?.parse().ok()) {
             let mut hist: std::collections::HashMap<String, usize> = Default::default();
             for &(nd, _) in &bad {
                 *hist.entry(text(nd)).or_default() += 1;
@@ -110,7 +119,7 @@ fn main() {
             }
         }
     }
-    if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+    if concorde_cpu::trace::front("") {
         for r in &f.ex.stats {
             println!("round {r:?}");
         }
@@ -188,8 +197,8 @@ fn main() {
         t0.elapsed().as_secs_f64() * 1e3,
         front_ms
     );
-    // `CONCORDE_FRONT_DIAGS=1`: every diagnostic with the source position of its node.
-    let all = std::env::var_os("CONCORDE_FRONT_DIAGS").is_some();
+    // `--diags`: every diagnostic with the source position of its node.
+    let all = args.iter().any(|a| a == "--diags");
     for dg in w.ex.diags.iter().take(if all { usize::MAX } else { 5 }) {
         let at = w.ex.arena.tok_lo.get(dg.node as usize).and_then(|&t| w.ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));

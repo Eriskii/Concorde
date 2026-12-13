@@ -7,7 +7,6 @@ use super::impls::{self, Bd, BodyMode};
 use super::*;
 use crate::driver::{Diag, Out};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The text generated for one item.
 pub(crate) struct Gen {
@@ -54,20 +53,7 @@ impl Expander {
         let mode = if self.opts.defer_bodies { BodyMode::Marker } else { BodyMode::Eager };
         let n = items.len();
         let slots: Vec<GenSlot> = (0..n).map(|_| Mutex::new(None)).collect();
-        let next = AtomicUsize::new(0);
-        {
-            let ex = &*self;
-            let work = |_id: usize| {
-                loop {
-                    let j = next.fetch_add(1, Ordering::Relaxed);
-                    if j >= n {
-                        break;
-                    }
-                    *slots[j].lock().unwrap() = Some(generate(ex, items[j], mode));
-                }
-            };
-            self.par(n, &work);
-        }
+        self.par_each(n, n, |j| *slots[j].lock().unwrap() = Some(generate(self, items[j], mode)));
         let mut failed = 0;
         let mut texts: Vec<String> = vec![];
         let mut who: Vec<(u32, Vec<u32>)> = vec![];

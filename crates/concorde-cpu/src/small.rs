@@ -100,7 +100,7 @@ impl Drop for Hook {
             let (lo, hi) = (l.bump.get().div_ceil(page) * page, l.end.get());
             l.bump.set(0);
             l.end.set(0);
-            if hi > lo && trim_on() {
+            if hi > lo {
                 // The record shrinks first: once the tail is unmapped, another mapping may take its addresses.
                 if let Some(c) = CHUNKS.get(l.slot.get()) {
                     c.1.store(lo, Ordering::Release);
@@ -153,21 +153,6 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 /// Counters for the trace: chunks mapped, lists taken from the depot.
 pub static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub const STAT_NAMES: [&str; 2] = ["chunks", "depot-lists"];
-
-/// Whether a thread that ends unmaps the rest of its chunk (`CONCORDE_SMALL_TRIM` is not `0`; for measurements).
-fn trim_on() -> bool {
-    static TRIM: AtomicU8 = AtomicU8::new(0);
-    match TRIM.load(Ordering::Relaxed) {
-        0 => {
-            // `getenv` does not allocate.
-            let v = unsafe { libc::getenv(c"CONCORDE_SMALL_TRIM".as_ptr()) };
-            let off = !v.is_null() && unsafe { std::ffi::CStr::from_ptr(v) }.to_bytes() == b"0";
-            TRIM.store(if off { 1 } else { 2 }, Ordering::Relaxed);
-            !off
-        }
-        t => t == 2,
-    }
-}
 
 /// Whether the layer is on (`CONCORDE_SMALL_ALLOC` is not `0`).
 #[inline(always)]

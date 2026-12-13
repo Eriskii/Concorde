@@ -106,7 +106,6 @@ pub struct TagStats {
     pub wrong: usize,
     /// Mismatches whose record has a real `{error}` (a path whose target is macro-made, so unresolved).
     pub unresolved: usize,
-    pub missing_in_oracle: usize,
     pub oracle_total: usize,
     pub oracle_only: usize,
 }
@@ -187,10 +186,7 @@ pub fn compare(
     for ((tag, key), recs) in &groups {
         let st = ag.by_tag.entry(tag.to_string()).or_default();
         st.ours += recs.len();
-        let Some(cands) = want.get(&(*tag, *key)) else {
-            st.missing_in_oracle += recs.len();
-            continue;
-        };
+        let Some(cands) = want.get(&(*tag, *key)) else { continue };
         st.joined += recs.len();
         let mut free: Vec<Option<&Vec<(String, String)>>> = cands.iter().map(Some).collect();
         let mut left: Vec<(&Rec, Vec<(String, String)>)> = Vec::new();

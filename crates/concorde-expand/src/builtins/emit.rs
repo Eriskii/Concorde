@@ -7,8 +7,8 @@ use crate::tok::*;
 /// What one builtin call does, recorded from a shared `&Expander` so that calls can be planned on any thread and
 /// applied later in call order (`Expander::apply_builtin`): the expansion it begins (one context, at the base the
 /// plan was made for), the texts it interns or adds to the source (in the order it asked for them), its output
-/// tokens and its `format_args` record. Applying a plan made right before is what expanding the call in place did:
-/// the same contexts, symbols, source text and tokens.
+/// tokens and its `format_args` record. Applying a plan made right before gives what expanding the call in place
+/// gives: the same contexts, symbols, source text and tokens.
 #[derive(Default)]
 pub struct BuiltinPlan {
     /// Context base the tokens use (the expansion's context, `Emit::new`).
@@ -181,10 +181,6 @@ impl<'a> Emit<'a> {
             }
             _ => self.ident_in(name, ctx),
         }
-    }
-    /// An identifier in the call site's context (what the user wrote).
-    pub fn user_ident(&mut self, sym: u32) {
-        self.raw(kind::IDENT, 0, self.span.0, self.span.1, sym, self.call_ctx);
     }
     pub fn dollar_crate(&mut self) {
         self.raw(kind::IDENT, 0, self.span.0, self.span.1, DOLLAR_CRATE, self.ctx);

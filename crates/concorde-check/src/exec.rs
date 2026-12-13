@@ -97,9 +97,6 @@ pub fn run(
     pool.run(&|id| {
         let ts = Instant::now();
         let mut solver = Some(Solver::new(w, tcx.clone()));
-        if let Some(s) = solver.as_mut() {
-            crate::gpu::t3probe::attach(s);
-        }
         *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
         // Static assignment (worker `id` takes chunks `id, id + nw, ..`), as in `run_typed`: results must not depend
         // on which worker happened to take a chunk.
@@ -134,7 +131,6 @@ pub fn run(
         }
         if let Some(s) = &mut solver {
             prof::roots(&s.stats.log);
-            crate::gpu::t3probe::collect(s);
         }
         prof::flush();
         crate::gpu::census::flush();

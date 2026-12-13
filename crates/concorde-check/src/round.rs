@@ -143,7 +143,6 @@ impl<'w> Chk<'w> {
                 unsupported_node: UNSET,
                 scope_traits,
                 bound_traits,
-                next_closure: 0,
             });
             n += b.len() as u32;
         }
@@ -187,12 +186,10 @@ impl<'w> Chk<'w> {
             has_break: vec![false; nn],
             phase: 0,
             pat_hold: false,
-            const_seen: false,
             const_vars: vec![],
             closure_count: FxMap::default(),
             closure_path: FxMap::default(),
             closure_g: FxMap::default(),
-            probe_ambiguous: false,
             use_eval: false,
             register_nested: false,
             closure_next: None,
@@ -201,7 +198,6 @@ impl<'w> Chk<'w> {
             closures: vec![],
             tail_coerce: vec![false; nn],
             ref_expect: FxMap::default(),
-            ref_expect_calls: crate::dbg::expect_calls(),
             padj: FxMap::default(),
             pover: FxMap::default(),
             pmut: Default::default(),

@@ -4,7 +4,7 @@
 use super::consts::dyf;
 use super::goal::*;
 use super::solver::Solver;
-use super::tcx::dyn_parts;
+use super::tcx::{Tcx, dyn_parts};
 use super::unify::{UState, clause_matches, header_cycle, unify_args};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
@@ -102,16 +102,21 @@ impl Solver<'_> {
             .then_some(st)
     }
 
-    /// Whether a declared bound of the associated type that `goal[0]` projects (elaborated with its supertraits) is
-    /// `goal[0]: tr<goal[1..]>`. At most 64 bounds of one item are read.
-    fn alias_bound_holds(&mut self, tr: u32, goal: &[u32]) -> bool {
-        self.alias_bound_args(tr, goal).is_some()
+    /// The arguments of the declared bound of the associated type `goal[0]` projects that matches `goal[0]: tr<..>`.
+    pub(crate) fn alias_bound_args(&mut self, tr: u32, goal: &[u32]) -> Option<Vec<u32>> {
+        self.find_alias_bound(tr, goal[0], |tcx, a2| clause_matches(tcx, a2, goal, &mut UState::new(0)))
     }
 
-    /// The arguments of the declared bound of the associated type `goal[0]` projects that matches `goal[0]: tr<..>`
-    /// (`alias_bound_holds`).
-    pub(crate) fn alias_bound_args(&mut self, tr: u32, goal: &[u32]) -> Option<Vec<u32>> {
-        let g0 = goal[0];
+    /// Whether the clause `args[0]: tr<args[1..]>` (`args` a list id) is one of the declared bounds of the associated
+    /// type `args[0]` projects, elaborated, exactly as `env.rs` adds them (not a where-clause).
+    fn is_alias_bound(&mut self, tr: u32, args: u32) -> bool {
+        let want = self.tcx.list(args).to_vec();
+        self.find_alias_bound(tr, want.first().copied().unwrap_or(0), |_, a2| a2 == want.as_slice()).is_some()
+    }
+
+    /// The first declared bound of the associated type that `g0` projects, elaborated with its supertraits, whose trait
+    /// is `tr` and whose arguments `hit` accepts. At most 64 bounds of one item are read.
+    fn find_alias_bound(&mut self, tr: u32, g0: u32, hit: impl Fn(&Tcx, &[u32]) -> bool) -> Option<Vec<u32>> {
         if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
             return None;
         }
@@ -124,36 +129,12 @@ impl Solver<'_> {
             let elems = self.tcx.list(pr.a).to_vec();
             let sub = self.tcx.subst_all(&elems, &pargs);
             for (t, a2) in self.elaborate(pr.b, &sub) {
-                if t == tr && clause_matches(&self.tcx, &a2, goal, &mut UState::new(0)) {
+                if t == tr && hit(&self.tcx, &a2) {
                     return Some(a2);
                 }
             }
         }
         None
-    }
-
-    /// Whether the clause `args[0]: tr<args[1..]>` (`args` a list id) is one of the declared bounds of the associated
-    /// type `args[0]` projects, elaborated, exactly as `env.rs` adds them (not a where-clause). At most 64 bounds read.
-    fn is_alias_bound(&mut self, tr: u32, args: u32) -> bool {
-        let g0 = self.tcx.list(args).first().copied().unwrap_or(0);
-        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
-            return false;
-        }
-        let e = self.tcx.ent(g0);
-        let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
-        for pr in self.w.preds_of(item).iter().take(64).copied().collect::<Vec<_>>() {
-            if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
-                continue;
-            }
-            let elems = self.tcx.list(pr.a).to_vec();
-            let sub = self.tcx.subst_all(&elems, &pargs);
-            for (t, a2) in self.elaborate(pr.b, &sub) {
-                if t == tr && self.tcx.list(args) == a2.as_slice() {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// The term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects: a binding in
@@ -178,16 +159,7 @@ impl Solver<'_> {
                         clauses.extend(self.super_projs(t, &a2));
                     }
                 }
-                pk::PROJ => {
-                    let pe = self.tcx.ent(pr.a);
-                    if pe[0] == tk::ALIAS_PROJ {
-                        let al = self.tcx.list(pe[2]).to_vec();
-                        let sub = self.tcx.subst_all(&al, &pargs);
-                        let l = self.tcx.intern_list(&sub);
-                        let term = self.tcx.subst(pr.b, &pargs);
-                        clauses.push(Clause::Proj { item: pe[1], args: l, term });
-                    }
-                }
+                pk::PROJ => clauses.extend(self.proj_clause(pr, &pargs)),
                 _ => {}
             }
         }
@@ -282,7 +254,7 @@ impl Solver<'_> {
         // Alias bounds: a goal on a projection `<X as Tr>::A` holds by the bounds `A` is declared with (`type
         // Discriminant: Hash + ..` makes `<T as DiscriminantKind>::Discriminant: Hash`), as rustc's alias-bound
         // candidates; taken when no where-clause applies, as a candidate without nested obligations.
-        if !a.cands.iter().any(|c| c.kind == CandKind::Env) && self.alias_bound_holds(tr, goal) {
+        if !a.cands.iter().any(|c| c.kind == CandKind::Env) && self.alias_bound_args(tr, goal).is_some() {
             a.cands.push(Cand { kind: CandKind::Builtin, id: 0 });
         }
         // builtin

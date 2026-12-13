@@ -93,34 +93,10 @@ pub fn msl_header_with(opts: &FuelOpts) -> String {
             def(&format!("A_{n}"), v as u64);
         }
     }
-    {
-        // ABI strings: `ABI_TEXT` holds them back to back, `ABI_OFF[i]..ABI_OFF[i + 1]` is code i.
-        let mut text = Vec::new();
-        let mut off = vec![0usize];
-        for n in ABI_NAMES.iter().take(ABI_NAMES.len() - 1) {
-            text.extend_from_slice(n.as_bytes());
-            off.push(text.len());
-        }
-        s.push_str(&format!(
-            "constant uchar ABI_TEXT[] = {{{}}};\nconstant uint ABI_OFF[] = {{{}}};\n#define N_ABI {}u\n",
-            text.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
-            off.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
-            ABI_NAMES.len() - 1
-        ));
-    }
-    {
-        let (mut text, mut off) = (Vec::new(), vec![0usize]);
-        for n in LANG_FIND {
-            text.extend_from_slice(n.as_bytes());
-            off.push(text.len());
-        }
-        s.push_str(&format!(
-            "constant uchar LANG_TEXT[] = {{{}}};\nconstant uint LANG_OFF[] = {{{}}};\n#define N_LANG_FIND {}u\n",
-            text.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
-            off.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
-            LANG_FIND.len()
-        ));
-    }
+    // ABI strings (code i is `ABI_TEXT[ABI_OFF[i]..ABI_OFF[i + 1]]`) and the lang items found by name.
+    let abis = &ABI_NAMES[..ABI_NAMES.len() - 1];
+    s.push_str(&format!("{}#define N_ABI {}u\n", text_table("ABI", abis), abis.len()));
+    s.push_str(&format!("{}#define N_LANG_FIND {}u\n", text_table("LANG", &LANG_FIND), LANG_FIND.len()));
     let mut def = |name: &str, v: u64| s.push_str(&format!("#define {name} {v}u\n"));
     for (n, v) in [
         ("NEVER", op::NEVER),
@@ -147,6 +123,22 @@ pub fn msl_header_with(opts: &FuelOpts) -> String {
         def(&format!("OP_{n}"), v as u64);
     }
     s
+}
+
+/// `constant uchar {name}_TEXT[]` with the strings back to back and `constant uint {name}_OFF[]` with their starts
+/// and the end.
+fn text_table(name: &str, strs: &[&str]) -> String {
+    let (mut text, mut off) = (Vec::new(), vec![0usize]);
+    for n in strs {
+        text.extend_from_slice(n.as_bytes());
+        off.push(text.len());
+    }
+    let join = |v: Vec<String>| v.join(",");
+    format!(
+        "constant uchar {name}_TEXT[] = {{{}}};\nconstant uint {name}_OFF[] = {{{}}};\n",
+        join(text.iter().map(|b| b.to_string()).collect()),
+        join(off.iter().map(|b| b.to_string()).collect())
+    )
 }
 
 /// The preseeded type entries `(kind, a, b, flags)` in id order (ids 1..N_PRESEEDED).

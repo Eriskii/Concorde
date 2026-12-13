@@ -113,9 +113,6 @@ pub const P_COPY_ARG: u32 = 2;
 /// context in the next word of the plan record (see `plan`).
 pub const P_EMIT: u32 = 3;
 
-// Where the invocation's fragment wrapper tokens go.
-pub const WRAP_NONE: u32 = 0;
-
 pub const NO_PC: u32 = u32::MAX;
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_REPS: usize = 64;

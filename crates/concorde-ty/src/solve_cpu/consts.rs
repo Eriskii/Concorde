@@ -94,8 +94,6 @@ pub mod lk {
 pub mod dyf {
     pub const AUTO: u32 = 1;
     pub const COINDUCTIVE: u32 = 2;
-    pub const IN_TRAIT: u32 = 4;
-    pub const IN_IMPL: u32 = 8;
     pub const HAS_VALUE: u32 = 16;
 }
 

@@ -75,7 +75,7 @@ impl Solver<'_> {
                 }
             }
             CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,
-            // An alias bound (`assemble`, `alias_bound_holds`) binds the goal's variables as a where-clause does:
+            // An alias bound (`assemble`, `alias_bound_args`) binds the goal's variables as a where-clause does:
             // `<F as Family>::Member<u8>: Collection<?T>` by `type Member<T>: Collection<T>` gives `?T = u8`.
             CandKind::Builtin if self.w.lk(tr) == 0 => {
                 if let Some(args) = self.alias_bound_args(tr, goal) {
@@ -175,7 +175,6 @@ impl Solver<'_> {
             return Step::Done(Answer::of(Status::Ambig));
         }
         let (c, e) = alive[0];
-        let env = key.0[2];
         if let Some(a) = e {
             // Parameters nothing determined (T1 does not lower associated bounds like `I: Iterator<Item: Tr<X = U>>`).
             // With inference variables in the goal that is only ambiguous, as rustc's evaluation is, and the

@@ -11,9 +11,7 @@ static ALLOC: concorde_cpu::mem::Counting = concorde_cpu::mem::Counting;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).expect("usage: parse_cache FILE [--lazy]");
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    let lib =
-        std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library");
+    let lib = concorde_load::library_dir();
     let loader = concorde_load::Loader::new(0).expect("loader");
     let mut opts = concorde_load::LoadOptions::new(&lib);
     opts.lazy = args.iter().any(|a| a == "--lazy");

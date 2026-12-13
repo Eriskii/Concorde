@@ -222,3 +222,17 @@ fn a_panic_in_a_claimed_job_is_reported() {
     });
     assert_eq!(sum.load(Ordering::Relaxed), 21);
 }
+
+#[test]
+fn for_each_claimed_runs_every_index_once() {
+    for threads in [1, 4] {
+        let pool = Pool::new(threads);
+        for (n, par_min) in [(0, 0), (1, 2), (5, 2), (1000, 64), (1000, 2000)] {
+            let done: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            pool.for_each_claimed(n, par_min, |i| {
+                done[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(done.iter().all(|d| d.load(Ordering::Relaxed) == 1), "threads={threads} n={n}");
+        }
+    }
+}

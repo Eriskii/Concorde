@@ -1,7 +1,7 @@
 //! Generation for paths, struct literals, `for` loops.
 
 use crate::ast::{NONE, k};
-use crate::cx::{Callee, Chk, Pending, pk};
+use crate::cx::{Callee, Chk, pk};
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
@@ -166,17 +166,7 @@ impl Chk<'_> {
                 }
             }
             res::DEF | res::PRIM | res::SELF_TY_ALIAS | res::SELF_TY_PARAM | res::SELF_CTOR => {
-                self.push(Pending {
-                    kind: pk::PATHREL,
-                    body: bi as u32,
-                    node: g,
-                    a: NONE,
-                    b: NONE,
-                    c: NONE,
-                    seen: 0,
-                    alive: true,
-                });
-                self.stats.created[pk::PATHREL as usize] += 1;
+                self.push(pk::PATHREL, bi, g, NONE, NONE, NONE);
             }
             _ => {
                 let w: Vec<String> = b

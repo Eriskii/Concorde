@@ -49,15 +49,10 @@ pub struct Replay {
     pub header_paths: usize,
 }
 
-fn library() -> std::path::PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
-
 /// Replays the front on the user crate `root` (edition 2021) and the whole std graph.
 pub fn run(root: &Path) -> Result<Replay, String> {
     let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let mut lo = LoadOptions::new(library());
+    let mut lo = LoadOptions::new(concorde_load::library_dir());
     lo.user = Some(UserCrate {
         name: root.file_stem().unwrap().to_string_lossy().into(),
         root: root.clone(),

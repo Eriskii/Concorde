@@ -71,12 +71,6 @@ impl Expander {
         Ok((first, self.toks.len()))
     }
 
-    /// Lexes `bytes` as synthesized text (in the source extension) and appends its tokens. Returns the token range.
-    pub fn add_synth_source(&mut self, bytes: &[u8]) -> Result<(usize, usize), String> {
-        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        Ok(self.add_synth_batch(&[text], &[0])?[0])
-    }
-
     /// Lexes several texts in one call and appends their tokens; token `i` of text `j` gets context `ctxs[j]`.
     /// Returns the token range of each text.
     pub fn add_synth_batch(&mut self, texts: &[&str], ctxs: &[u32]) -> Result<Vec<(usize, usize)>, String> {

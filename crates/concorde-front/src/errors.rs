@@ -61,7 +61,7 @@ pub(crate) fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
             _ => path,
         }
     };
-    if std::env::var_os("CONCORDE_SYNTAX_ERRORS").is_some() {
+    if concorde_cpu::trace::front("errors") {
         for d in &errs {
             eprintln!("syntax error: {} at {}", d.message, at(d));
         }
@@ -89,7 +89,7 @@ pub(crate) fn syntax_errors(ex: &Expander) -> Result<(), String> {
         None => String::new(),
     };
     // Every error, with where its own token came from (a macro output's token has its span's place).
-    if std::env::var_os("CONCORDE_SYNTAX_ERRORS").is_some() {
+    if concorde_cpu::trace::front("errors") {
         for e in &ex.syntax_errors {
             let call = if e.call != concorde_expand::arena::NONE {
                 at(ex.arena.tok_lo[e.call as usize] as usize)

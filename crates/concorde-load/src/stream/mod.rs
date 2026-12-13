@@ -45,7 +45,7 @@ use std::time::Instant;
 use types::{Child, Roots};
 use worker::FileResult;
 
-/// `CONCORDE_LOAD_FILES=1`: one line per file with the end of each of its phases, printed after the load.
+/// `CONCORDE_FRONT_TRACE=files`: one line per file with the end of each of its phases, printed after the load.
 static FILE_LOG: AtomicBool = AtomicBool::new(false);
 static FILE_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -168,9 +168,9 @@ pub struct StreamStats {
     pub level_spans: Vec<(f64, f64)>,
 }
 
-/// Reads allowed at once (`CONCORDE_LOAD_IO` overrides, for measuring).
+/// Reads allowed at once.
 fn io_permits(threads: usize) -> usize {
-    std::env::var("CONCORDE_LOAD_IO").ok().and_then(|v| v.parse().ok()).unwrap_or(threads.min(3))
+    threads.min(3)
 }
 
 fn resolve_roots(pending: Vec<Pending>) -> Result<Roots, String> {
@@ -202,11 +202,10 @@ fn resolve_roots(pending: Vec<Pending>) -> Result<Roots, String> {
 }
 
 impl Loaded {
-    /// Starts faulting in what a load of the std graph touches (`LoadOptions::lazy` or not), unless the load is
-    /// small or `CONCORDE_LOAD_PREFAULT=0`.
+    /// Starts faulting in what a load of the std graph touches (`LoadOptions::lazy` or not), on two threads, unless
+    /// the load is small.
     fn start_prefault(&self) -> Option<prefault::Prefault> {
-        let threads: usize = std::env::var("CONCORDE_LOAD_PREFAULT").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-        if threads == 0 || !self.st.opts.std {
+        if !self.st.opts.std {
             return None;
         }
         // What the std graph of core, alloc and std needs: tokens, nodes and source bytes (3% to spare).
@@ -237,7 +236,7 @@ impl Loaded {
         ];
         // SAFETY: the columns and the source buffer live in `self` until the run is over, and `finish` is called
         // before `load_stream` returns.
-        Some(unsafe { prefault::Prefault::start(streams, threads) })
+        Some(unsafe { prefault::Prefault::start(streams, 2) })
     }
 
     /// Loads the std graph and the user crate (`roots`, the files of level 0) with the streaming loader.
@@ -270,10 +269,7 @@ impl Loaded {
             ranked: Owned::new(Vec::new()),
             known: Known::reserved(),
             reserved: known::reserved_names(),
-            symbols_per_worker: std::env::var("CONCORDE_LOAD_SYMS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(if self.st.opts.std { 20_000 } else { 1_000 }),
+            symbols_per_worker: if self.st.opts.std { 20_000 } else { 1_000 },
             ptable: crate::payload::table(),
             abort: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -295,7 +291,7 @@ impl Loaded {
             sh.finished.store(g.done, Ordering::Release);
             sh.queue.push_all(jobs);
         }
-        FILE_LOG.store(std::env::var_os("CONCORDE_LOAD_FILES").is_some(), Ordering::Relaxed);
+        FILE_LOG.store(concorde_cpu::trace::front("files"), Ordering::Relaxed);
         let stats = Mutex::new(StreamStats { threads, ..Default::default() });
         let pre = self.start_prefault();
         let qos_before = concorde_cpu::Qos::Utility.set_current();

@@ -170,6 +170,17 @@ impl Tables {
         self.dyn_ext.iter().find(|e| e.0 == krate && e.1 == name).map_or(NONE, |e| e.2)
     }
 
+    /// The root of the crate `name` names in `krate`'s extern prelude, as a lookup's answer.
+    pub(super) fn ext_root(&self, krate: u32, name: u32) -> Option<Look> {
+        let c2 = self.ext_find(krate, name);
+        (c2 != NONE).then(|| Look {
+            st: St::Found,
+            res: res::def(self.croot_def[c2 as usize]),
+            vis: PUBLIC,
+            ambig: false,
+        })
+    }
+
     pub fn conts_krate(&self, c: u32) -> u32 {
         self.cont_crate[c as usize]
     }

@@ -69,10 +69,4 @@ impl Hygiene {
     pub fn dollar_crate_macro(&self, c: u32) -> Option<u32> {
         (c != 0).then(|| self.expn[self.ctx[c as usize].expn as usize].macro_id)
     }
-
-    /// Two identifiers with the same name refer to the same local binding iff their contexts are equal (the
-    /// transparency only matters for items, which the resolver compares after removing semi-transparent marks).
-    pub fn same_binding(&self, a: u32, b: u32) -> bool {
-        a == b
-    }
 }

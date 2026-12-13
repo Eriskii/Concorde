@@ -1,6 +1,6 @@
 //! `concorde-resolve` on the integrated arena against `concorde-oracle --resolve` (the comparison of concorde-resolve's own
 //! `tests/oracle.rs`, but the corpus is what `concorde-front` made: load, expansion, splice). Needs `CONCORDE_ORACLE_DUMPS`.
-//! Items macros make are in the arena now, so records that were "excused (macro-made)" must match or miss.
+//! Items macros make are in the arena, so their records must match or miss like any other.
 //! Run with `--test-threads=1`.
 
 mod common;

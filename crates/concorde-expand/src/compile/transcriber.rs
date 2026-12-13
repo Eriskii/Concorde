@@ -157,13 +157,6 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> 
                 continue;
             }
         }
-        if cx.strip_inert && items && i >= skip_until && is_inert_attr(cx, i, hi) {
-            // The variables inside still count for the repetition they are in; their code is dropped.
-            let close = group_end(&cx.v(), i + 1, hi);
-            body(cx, i, close + 1, vars, false)?;
-            i = close + 1;
-            continue;
-        }
         if items && i >= skip_until {
             match classify(cx, i, lo, hi, &mut kw) {
                 Item::Plain => {}
@@ -197,19 +190,6 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> 
     }
     flush(&mut out, &mut run);
     Ok(out)
-}
-
-/// Is token `i` the `#` of an outer attribute `#[name ..]` with an inert name?
-fn is_inert_attr(cx: &Cx, i: usize, hi: usize) -> bool {
-    let t = cx.env.toks;
-    if i + 3 >= hi || !cx.is_punct(i, b'#') || t.kind[i + 1] != kind::OPEN_BRACKET || t.kind[i + 2] != kind::IDENT {
-        return false;
-    }
-    let name = cx.env.syms.text(cx.env.src, t.aux[i + 2]);
-    if !matches!(name, b"doc" | b"stable" | b"unstable" | b"rustc_const_stable" | b"rustc_const_unstable") {
-        return false;
-    }
-    group_end(&cx.v(), i + 1, hi) < hi
 }
 
 enum Item {

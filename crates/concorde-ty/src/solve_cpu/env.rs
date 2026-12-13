@@ -4,6 +4,7 @@
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::FxMap;
+use super::world::Pred;
 use crate::consts::{pk, ty};
 use concorde_resolve::consts::dk;
 
@@ -154,17 +155,23 @@ impl Solver<'_> {
             if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
                 continue;
             }
-            let e = self.tcx.ent(pr.a);
-            if e[0] != crate::consts::tk::ALIAS_PROJ {
-                continue;
-            }
-            let al = self.tcx.list(e[2]).to_vec();
-            let sub = self.tcx.subst_all(&al, args);
-            let l = self.tcx.intern_list(&sub);
-            let term = self.tcx.subst(pr.b, args);
-            v.push(Clause::Proj { item: e[1], args: l, term });
+            v.extend(self.proj_clause(pr, args));
         }
         v
+    }
+
+    /// The clause of the projection predicate `pr` (`<P as Tr<..>>::item == term`) with the parameters it speaks of
+    /// replaced by `args`; `None` if its left side is no projection.
+    pub(crate) fn proj_clause(&mut self, pr: Pred, args: &[u32]) -> Option<Clause> {
+        let e = self.tcx.ent(pr.a);
+        if e[0] != crate::consts::tk::ALIAS_PROJ {
+            return None;
+        }
+        let al = self.tcx.list(e[2]).to_vec();
+        let sub = self.tcx.subst_all(&al, args);
+        let l = self.tcx.intern_list(&sub);
+        let term = self.tcx.subst(pr.b, args);
+        Some(Clause::Proj { item: e[1], args: l, term })
     }
 
     /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`):
@@ -219,16 +226,10 @@ impl Solver<'_> {
                             }
                         }
                         pk::PROJ => {
-                            let e = self.tcx.ent(pr.a);
-                            if e[0] == crate::consts::tk::ALIAS_PROJ {
-                                let al = self.tcx.list(e[2]).to_vec();
-                                let sub = self.tcx.subst_all(&al, &targs);
-                                let l = self.tcx.intern_list(&sub);
-                                let term = self.tcx.subst(pr.b, &targs);
-                                let c = Clause::Proj { item: e[1], args: l, term };
-                                if seen.insert(c, ()).is_none() {
-                                    clauses.push(c);
-                                }
+                            if let Some(c) = self.proj_clause(pr, &targs)
+                                && seen.insert(c, ()).is_none()
+                            {
+                                clauses.push(c);
                             }
                         }
                         _ => {}

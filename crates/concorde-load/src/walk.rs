@@ -5,7 +5,7 @@
 use crate::arena::ArenaView;
 use crate::attrs::{self, Attr};
 use crate::cfgset::CfgSet;
-use crate::found::{Branch, Found, Parent, RawMod, mflag};
+use crate::found::{Found, Parent, RawMod, mflag};
 use crate::graph::{CrateId, LAZY_MODULES, MACRO_MODULES};
 use crate::known::{K, Known};
 use crate::modpath::DirCtx;
@@ -228,9 +228,4 @@ impl FileCx<'_> {
         let (lo, hi) = (a.tok_lo[delim] as usize, a.tok_hi[delim] as usize);
         self.macro_branches(select, node as u32, lo + 1, hi - 1, cur, found);
     }
-}
-
-/// Convenience for callers: a `Branch` covering nothing.
-pub fn no_branch(call_node: u32) -> Branch {
-    Branch { call_node, lo: 0, hi: 0 }
 }

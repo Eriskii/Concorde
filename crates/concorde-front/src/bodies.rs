@@ -3,14 +3,11 @@
 //! so the splice can put them into the resolver's arena and items inside bodies get DefIds.
 
 use crate::early::Early;
+use crate::run::ms;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
 use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
-
-fn ms(t: std::time::Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}
 
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
 const MAX_NESTING: usize = 32;
@@ -36,22 +33,10 @@ fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);
     let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = |_id: usize| {
-        loop {
-            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if c >= chunks {
-                break;
-            }
-            let lo = from + c * LEAF_CHUNK;
-            *found[c].lock().unwrap() = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
-        }
-    };
-    if chunks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run_claimed(&work);
-    } else {
-        work(0);
-    }
+    ex.pool.for_each_claimed(chunks, 2, |c| {
+        let lo = from + c * LEAF_CHUNK;
+        *found[c].lock().unwrap() = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
+    });
     found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
 }
 
@@ -169,7 +154,7 @@ fn expand_round(
         let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room, deferred)?;
         drop(span);
         bs.parse_ms = ms(t);
-        if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+        if concorde_cpu::trace::front("") {
             eprintln!("[front] early batch: {es:?}");
         }
         let t = std::time::Instant::now();
@@ -202,7 +187,7 @@ fn expand_round(
         };
         bs.parse_ms = ms(t);
         if let Some(g) = g.as_ref()
-            && std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some()
+            && concorde_cpu::trace::front("")
         {
             eprintln!("[front] gpu parse {:?}, {} tokens", g.stats, st.hi - st.lo);
         }
@@ -259,7 +244,7 @@ pub fn expand_all_but(
         from = ex.arena.len();
         let t = std::time::Instant::now();
         let st = expand_round(ex, syn, gpu, &leaves, early.take(), room.take())?;
-        if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+        if concorde_cpu::trace::front("") {
             eprintln!(
                 "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms ({})",
                 leaves.len(),

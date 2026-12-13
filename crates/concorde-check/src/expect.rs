@@ -1,17 +1,28 @@
-//! A call's expected type and the argument types it expects (rustc's `expected_inputs_for_expected_output`,
-//! `docs/TYPES.md` rule 720).
+//! Expectations: the type an expression is checked against (rustc's `Expectation`), and how a call's expected type
+//! reaches its arguments (rustc's `expected_inputs_for_expected_output`, `docs/TYPES.md` rules 720, 780-782).
 //!
-//! rustc checks a call against the type its context expects. It relates the callee's formal output to that type in a
-//! snapshot it rolls back (`fudge_inference_if_ok`), reads the formal inputs off it, and checks and coerces each argument
-//! to such an expected input (unless that type is unsized: `Expectation::rvalue_hint`); the formal input is then equated
-//! with the coerced type. So the expectation decides the target of the argument's coercion before the argument's
-//! expression is checked, and binds the callee's parameters only through that coercion: `Ref::from_raw(NonNull::from(x))`
-//! against `Ref<dyn Display>` coerces `NonNull<u32>` (the source, whose `From` impl decided it) to `NonNull<dyn Display>`.
-//! Here the expected type is a coercion site's target (`expect_at`), found through the parentheses, block tails and `if` /
-//! `match` arms around the call that pass theirs on.
+//! - **Where an expected type comes from.** A coercion site's target is its node's expected type (`expect_at`, recorded
+//!   by `coerce_site`); `expectation_of` finds a node's through the parentheses, block tails, `if` / `match` arms and
+//!   array, tuple and borrow operands around it, which pass theirs on. `in_expected_position` tells from the syntax
+//!   whether a node has one (an argument, a field's value, a `return` operand, an annotated `let`'s initializer, ..),
+//!   `surely_unexpected` whether it surely has none.
+//! - **A call whose expected type is known when it fires** (rule 720, `arg_targets`). rustc relates the callee's formal
+//!   output to that type in a snapshot it rolls back (`fudge_inference_if_ok`), reads the formal inputs off it, and
+//!   coerces each argument to such an expected input (unless that type is unsized: `Expectation::rvalue_hint`); the
+//!   formal input is then equated with the coerced type. So the expectation decides the target of the argument's
+//!   coercion, and binds the callee's parameters only through that coercion: `Ref::from_raw(NonNull::from(x))` against
+//!   `Ref<dyn Display>` coerces `NonNull<u32>` to `NonNull<dyn Display>`. `expected_inputs` is that relation, binding
+//!   nothing. `expected_pointee_inputs` does it for a pointer input whose pointee is an argument of the output, with the
+//!   target of a coercion of the call's value as the expected type.
+//! - **An expected type that comes later** (rules 780-782, `Chk::ref_expect`). The rounds may fire an expression before
+//!   the site that gives its expected type: a borrow's operand, a block / `if` / `match` in an expected position and a
+//!   call in one whose inputs are in its output are marked, and their tails, arms and arguments wait in phase 0 for the
+//!   type when they could unsize (`fire_coerce` asks `expected_node`, `arm_of_ref_operand`, `arg_of_expected_call` and
+//!   `borrow_of_ref_operand`); an unsizing site that decides nothing of them lets them decide
+//!   (`release_expected_call`).
 
-use crate::ast::{NONE, k};
-use crate::cx::Chk;
+use crate::ast::{Body, NONE, k};
+use crate::cx::{Chk, pk};
 use concorde_ty::consts::{CONST_TAG, UNSET, tf, tk};
 use concorde_ty::solve_cpu::tcx::dyn_parts;
 
@@ -336,5 +347,339 @@ impl Chk<'_> {
             self.inf.ivar[v as usize] = UNSET;
         }
         Some(r)
+    }
+
+    /// Whether the expression `n` is surely checked without an expected type (rustc's `NoExpectation`): the
+    /// initializer of a `let` without a type, a method receiver, the base of a field access or of indexing, a `for`
+    /// loop's iterator, a `match` scrutinee, an expression statement; through parentheses and borrows (`&[..]` has the
+    /// borrow's expectation).
+    pub(crate) fn surely_unexpected(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let mut c = n;
+        for _ in 0..64 {
+            let p = b.parent[c as usize];
+            if p == NONE {
+                return false;
+            }
+            let kids = b.kid_list(p);
+            match b.kind[p as usize] {
+                k::E_PAREN | k::E_REF => c = p,
+                k::STMT_LET => {
+                    let init = b.fl(p) & k::F_LET_INIT != 0 && kids.get(1) == Some(&c);
+                    return b.fl(p) & k::F_HAS_TY == 0 && init;
+                }
+                k::E_METHOD | k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_MATCH => {
+                    return kids.first() == Some(&c);
+                }
+                k::E_FOR => return kids.len() >= 2 && kids[kids.len() - 2] == c,
+                k::STMT_SEMI => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether expression `n` is checked against an expected type: the operand of `return`, the initializer of an
+    /// annotated `let`, an argument, a field's value, an assigned value, or (through parentheses, block tails, `if` /
+    /// `match` arms, `break` values, array and tuple elements and borrows) a part of one of those.
+    pub(crate) fn in_expected_position(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let mut c = n;
+        for _ in 0..64 {
+            let mut p = b.parent[c as usize];
+            while p != NONE && b.kind[p as usize] == k::E_PAREN {
+                c = p;
+                p = b.parent[p as usize];
+            }
+            if p == NONE {
+                return false;
+            }
+            match b.kind[p as usize] {
+                k::E_RETURN | k::E_BECOME => return true,
+                // An argument of a call or method call (checked against its formal input type: `call((Box::new(|_|
+                // ()),))` against `(Box<dyn Fn(i32)>,)`) or a field's value in a struct literal (rustc's
+                // `check_argument_types`, `check_expr_struct_fields`).
+                k::E_CALL | k::E_METHOD if b.kid_list(p).first() != Some(&c) => return true,
+                k::E_FIELD_INIT => return true,
+                // The value of an assignment, checked against the place's type (rustc's `check_expr_assign`):
+                // crossbeam's `select!` writes `sel[i] = (r, i, ptr)` with `r: &Receiver<T>` into a
+                // `(&dyn SelectHandle, usize, *const u8)`; without the expectation the tuple stayed `(&Receiver<T>,
+                // ..)`, 24 bytes stored over the 32-byte element, and the handle's vtable was its index. Not a
+                // destructuring assignment (rustc's desugaring binds the value without an expected type).
+                k::E_ASSIGN => {
+                    let kids = b.kid_list(p);
+                    let destructures = kids.first().is_some_and(|&l| {
+                        matches!(b.kind[l as usize], k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER)
+                    });
+                    return kids.get(1) == Some(&c) && !destructures;
+                }
+                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
+                k::STMT_EXPR => {
+                    let blk = b.parent[p as usize];
+                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kid_list(blk).last() != Some(&p) {
+                        return false;
+                    }
+                    if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
+                        return true;
+                    }
+                    // The body of a closure with a return type (`|| -> (&dyn H, u8) { (&x, 1) }`): checked against it.
+                    let cl = b.parent[blk as usize];
+                    if cl != NONE
+                        && b.kind[cl as usize] == k::E_CLOSURE
+                        && b.fl(cl) & k::F_CL_RET != 0
+                        && b.kid_list(cl).last() == Some(&blk)
+                    {
+                        return true;
+                    }
+                    c = blk;
+                }
+                // A `break` value has the expectation of the loop or labeled block it leaves (rustc's
+                // `check_expr_break`: `let v: (&dyn H, u8) = loop { break (&x, 1); }`).
+                k::E_BREAK => {
+                    let base = self.bi[bi].base;
+                    let tg = self.target[(base + p) as usize];
+                    if tg == NONE || tg < base || !matches!(b.kind[(tg - base) as usize], k::E_LOOP | k::E_BLOCK) {
+                        return false;
+                    }
+                    c = tg - base;
+                }
+                // An element of an array literal after the first is checked against the element type the ones
+                // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
+                // has the array's expectation.
+                k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
+                k::E_ARRAY => c = p,
+                // The operand of a borrow has the expected referent (rustc's `check_expr_addr_of`: `&[(1, &[7, 8])]`
+                // against `&[(u64, &[u8])]` checks the array, then the tuples, against it).
+                k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => c = p,
+                // An element of a tuple that has an expected type (rustc's `check_expr_tup`), a repeat's element.
+                k::E_TUPLE => c = p,
+                k::E_REPEAT if b.kids(p).first() == Some(&c) => c = p,
+                // The initializer of a const or static has the declared type.
+                _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
+                // An arm of an `if` (not its condition) or the body of a `match` arm.
+                k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
+                k::ARM if b.kid_list(p).last() == Some(&c) => {
+                    let m = b.parent[p as usize];
+                    if m == NONE {
+                        return false;
+                    }
+                    c = m;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The operand `o` of a borrow (rule 780): a plain block with a tail, an `if` with `else` or a `match` (through
+    /// parentheses) is checked against the referent the borrow is expected to have (rustc's `check_expr_addr_of`
+    /// gives a sized referent as the operand's expectation): its tail is a coercion site to its type (the parent is
+    /// generated first) and its tail or arms wait in phase 0 for that type when they could coerce (`fire_coerce`, which
+    /// unifies the operand's type with the target's referent when the borrow coerces). `h(&mut { Box::new(D(1)) })`
+    /// against `&mut Box<dyn Tr>`: the block's type was `Box::new`'s `Box<?T>`, the borrow's coercion has no unsizing
+    /// through `&mut`, so `?T` became `dyn Tr` (a `Box::<dyn Tr>::new` instance that traps); `&mut if c { Box::new(a) }
+    /// else { Box::new(b) }` likewise.
+    pub(crate) fn ref_operand_expects(&mut self, bi: usize, o: u32) {
+        let b = self.bodies[bi];
+        let o = b.unparen(o);
+        let go = self.g(bi, o);
+        let ok = match b.kind[o as usize] {
+            k::E_BLOCK => {
+                b.fl(o) & (k::F_TRY | k::F_CONST) == 0
+                    && Self::coro_block_flavor(b, o).is_none()
+                    && b.kid_list(o).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+            }
+            k::E_IF => b.fl(o) & k::F_HAS_ELSE != 0,
+            k::E_MATCH => b.kid_list(o).len() > 1,
+            _ => false,
+        };
+        if ok {
+            self.ref_expect.insert(go, ());
+            if b.kind[o as usize] == k::E_BLOCK {
+                self.tail_coerce[go as usize] = true;
+            }
+        }
+    }
+
+    /// Expression `e` is checked against the known type `t` (rustc's `ExpectHasType`: an annotated `let`'s initializer,
+    /// a `return` operand; rule 200). An `if` with `else`, a `match`, a `loop` with a `break` or a block there has that
+    /// type: the arms of an `if` / `match` and the `break` values coerce to it (its `CoerceMany` target), not to the
+    /// first one's type (`let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }` unsizes both arms), and a block's
+    /// tail coerces to it, as for a fn body's tail.
+    pub(crate) fn expect_has_type(&mut self, bi: usize, e: u32, t: u32) {
+        let b = self.bodies[bi];
+        let e = b.unparen(e);
+        let ge = self.g(bi, e);
+        let has_arms = match b.kind[e as usize] {
+            k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
+            k::E_MATCH => b.kid_list(e).len() > 1,
+            // Without a `break` a `loop` is `!`, which coerces to anything.
+            k::E_LOOP => self.has_break[ge as usize],
+            // A plain or labeled block (not a coroutine, `try` or `const` one): a labeled one coerces its tail anyway.
+            k::E_BLOCK => {
+                if b.fl(e) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b, e).is_some() {
+                    return;
+                }
+                self.tail_coerce[ge as usize] = true;
+                true
+            }
+            _ => false,
+        };
+        if has_arms {
+            let et = self.ty[ge as usize];
+            self.unify(et, t);
+        }
+    }
+
+    /// Global node `g`'s body, the body's base and `g`'s local node with the parentheses around it peeled.
+    fn unparen_at(&self, g: u32) -> (&Body, u32, u32) {
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        (b, base, b.unparen(g - base))
+    }
+
+    /// Whether node `g` is a borrow (through parentheses) whose operand waits for the borrow's expected referent
+    /// (`Chk::ref_expect`, rule 780).
+    pub(crate) fn borrow_of_ref_operand(&self, g: u32) -> bool {
+        if g == NONE {
+            return false;
+        }
+        let (b, base, n) = self.unparen_at(g);
+        b.kind[n as usize] == k::E_REF
+            && b.fl(n) & k::F_REF_RAW == 0
+            && self.ref_expect.contains_key(&(base + b.unparen(b.kid_list(n)[0])))
+    }
+
+    /// A call (through parentheses) whose arguments waited for its expected output (rule 782) meets an unsizing site
+    /// that decides nothing of them: they decide.
+    pub(crate) fn release_expected_call(&mut self, g: u32) {
+        if g == NONE || self.ref_expect.is_empty() {
+            return;
+        }
+        let (b, base, n) = self.unparen_at(g);
+        if matches!(b.kind[n as usize], k::E_CALL | k::E_METHOD) {
+            self.ref_expect.remove(&(base + n));
+        }
+    }
+
+    /// Whether node `g` is an argument of a call whose arguments wait for its expected output (rule 782).
+    pub(crate) fn arg_of_expected_call(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let p = b.parent[(g - base) as usize];
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && self.ref_expect.contains_key(&(base + p))
+    }
+
+    /// Whether node `g` (through parentheses) is a block, `if` or `match` in an expected position (rule 781), or a
+    /// call whose arguments wait for its expected output (rule 782).
+    pub(crate) fn expected_node(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let (_, base, n) = self.unparen_at(g);
+        self.ref_expect.contains_key(&(base + n))
+    }
+
+    /// Whether node `g` is an arm of an `if` / `match` that waits for its expected type (rules 780, 781).
+    pub(crate) fn arm_of_ref_operand(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut p = b.parent[(g - base) as usize];
+        if p != NONE && b.kind[p as usize] == k::ARM {
+            p = b.parent[p as usize];
+        }
+        // (A `break` value of a labeled block in an expected position: its arms are the `break`s and the tail.)
+        if p != NONE && b.kind[p as usize] == k::E_BREAK {
+            let tg = self.target[(base + p) as usize];
+            return tg != NONE && self.ref_expect.contains_key(&tg);
+        }
+        p != NONE && matches!(b.kind[p as usize], k::E_IF | k::E_MATCH) && self.ref_expect.contains_key(&(base + p))
+    }
+
+    /// rustc's expected inputs from the expected output, for pointer inputs: an input `*mut ?U` (`&?U`) whose `?U`
+    /// is an argument of the ADT output, when the call's value coerces to a known instance of that ADT, gets the
+    /// instance's argument (`Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>` tail: `?U = [T]`, and the
+    /// argument unsizes; unifying with the argument first made the box `Box<[T; 1]>`).
+    pub(crate) fn expected_pointee_inputs(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) {
+        let so = self.shallow(out);
+        if self.kind(so) != tk::ADT {
+            return;
+        }
+        let oargs = self.list(self.ent(so)[2]);
+        let mut wanted = vec![];
+        for &i in ins {
+            let si = self.shallow(i);
+            if !matches!(self.kind(si), tk::PTR_MUT | tk::PTR_CONST | tk::REF | tk::REF_MUT) {
+                continue;
+            }
+            let pv = self.shallow(self.ent(si)[1]);
+            if !self.is_unresolved_var(pv) {
+                continue;
+            }
+            if let Some(k) =
+                oargs.iter().position(|&x| x & concorde_ty::consts::CONST_TAG == 0 && self.shallow(x) == pv)
+            {
+                wanted.push((pv, k));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let t = self.shallow(self.ty[g as usize]);
+        let mut expected = None;
+        let mut k = 0;
+        while let Some(j) = self.body_item(bi as u32, k) {
+            k += 1;
+            let q = self.pend[j];
+            if !q.alive || q.kind != pk::COERCE || self.shallow(q.a) != t {
+                continue;
+            }
+            let e = self.shallow(q.b);
+            if self.kind(e) == tk::ADT && self.ent(e)[1] == self.ent(so)[1] {
+                expected = Some(e);
+                break;
+            }
+        }
+        let Some(e) = expected else { return };
+        let eargs = self.list(self.ent(e)[2]);
+        for (pv, k) in wanted {
+            if let Some(&ea) = eargs.get(k) {
+                self.unify(pv, ea);
+            }
+        }
+    }
+
+    /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` the call's output `out` (`mem::take(dest: &mut T) -> T`,
+    /// `Clone::clone(&self) -> Self`): an expected type of the call's value that comes later may decide `?T`
+    /// (`fire_coerce`, rule 782).
+    pub(crate) fn pointee_is_output(&mut self, inp: u32, out: u32) -> bool {
+        let t = self.shallow(inp);
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(t)[1]);
+        self.is_unresolved_var(pt) && self.shallow(out) == pt
+    }
+
+    /// Whether input `inp` is an unresolved variable `?T` that the output `out` holds (`Some(x)`, `gid(x)`,
+    /// `Box::new(x)`): the call's expected output decides it (rule 782).
+    pub(crate) fn input_in_output(&mut self, inp: u32, out: u32) -> bool {
+        let t = self.shallow(inp);
+        let Some((v, _)) = self.s.tcx.as_infer(t) else { return false };
+        self.is_unresolved_var(t) && self.mentions_var(out, v)
+    }
+
+    /// Whether `t` holds the inference variable `v` (bindings not followed).
+    pub(crate) fn mentions_var(&self, t: u32, v: u32) -> bool {
+        self.s.tcx.any_node(t, tf::HAS_INFER, &|tcx, y| tcx.as_infer(y).is_some_and(|(w, _)| w == v))
     }
 }

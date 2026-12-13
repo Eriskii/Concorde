@@ -14,9 +14,9 @@
 //!
 //! `ECHK_PUNIFY_GPU=k` (with `ECHK_PAR_DRAIN=1`): the k-th drain of every chunk (`all`: every drain, in batches of
 //! 256 per worker) also runs on the GPU, all of a worker's in one batch at its end, and every drain is compared with
-//! the sequential drain variable by variable (`Infer::drain`, resolved types). `ECHK_PUNIFY_REPS=n` runs each batch
-//! n times (warm) and reports the median time; `ECHK_PUNIFY_STATS=1` prints each batch's sizes and lanes.
+//! the sequential drain variable by variable (`Infer::drain`, resolved types).
 
+use super::metal::grow;
 use super::resident_metal::{LANE_STEP_NS, THROUGHPUT_DERATE};
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, safety};
 use concorde_ty::consts::{UNSET, ck};
@@ -165,13 +165,6 @@ pub struct PunifyGpu {
     lpool: GpuBuffer<u32>,
     dummy4: GpuBuffer<[u32; 4]>,
     dummy: GpuBuffer<u32>,
-}
-
-fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
-    if b.len() < need {
-        *b = ctx.alloc_buffer::<T>(need.next_power_of_two().max(1024))?;
-    }
-    Ok(())
 }
 
 /// The lanes' limits (`resident_metal::Limits::FAST`).
@@ -413,14 +406,6 @@ impl PunifyGpu {
         }
         let n_lanes = (self.nl.as_slice()[0] as usize).min(n_slots);
         let (lanes, lout) = (self.lanes.as_slice(), self.lout.as_slice());
-        if std::env::var_os("ECHK_PUNIFY_STATS").is_some() {
-            let lo = super::resident_metal::LANE_OUT;
-            let mx_n = (0..n_lanes).map(|l| lanes[l][2]).max().unwrap_or(0);
-            let mx_f = (0..n_lanes).map(|l| lout[l * lo + 3]).max().unwrap_or(0);
-            eprintln!(
-                "punify batch: {n_vars} variables, {n_pairs} pairs, {n_slots} bodies, {n_lanes} lanes (longest {mx_n} pairs, most fuel {mx_f}), {ms:.3} ms"
-            );
-        }
         let mut redone = vec![0u32; drains.len()];
         for l in 0..n_lanes {
             let d = lanes[l][0] as usize;
@@ -452,32 +437,10 @@ pub fn run_drains(ents: Vec<[u32; 4]>, pool: Vec<u32>, drains: Vec<PIn>) -> Repl
             .name("check-punify-gpu".into())
             .spawn(move || {
                 let mut gpu: Option<Result<PunifyGpu, String>> = None;
-                // `ECHK_PUNIFY_REPS=n`: each batch n times (warm buffers, as a resident check would have them); the
-                // results are the last run's, the times the median run's.
-                let reps: usize = std::env::var("ECHK_PUNIFY_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
                 for (ents, pool, drains, reply) in rx {
                     let g = gpu.get_or_insert_with(PunifyGpu::new);
                     let r = match g {
-                        Ok(g) => g.set_types(&ents, &pool).and_then(|_| {
-                            let mut runs = vec![];
-                            for _ in 0..reps.max(1) {
-                                runs.push(g.run(&drains)?);
-                            }
-                            let mut times: Vec<(f64, f64)> = runs.iter().map(|r| (r.1, r.2)).collect();
-                            times.sort_by(|a, b| a.0.total_cmp(&b.0));
-                            let (ms, max_ms) = times[times.len() / 2];
-                            if reps > 1 {
-                                eprintln!(
-                                    "punify reps: {} runs, ms min {:.3} median {:.3} max {:.3}",
-                                    times.len(),
-                                    times[0].0,
-                                    ms,
-                                    times[times.len() - 1].0
-                                );
-                            }
-                            let last = runs.pop().unwrap();
-                            Ok((last.0, ms, max_ms, last.3))
-                        }),
+                        Ok(g) => g.set_types(&ents, &pool).and_then(|_| g.run(&drains)),
                         Err(e) => Err(e.clone()),
                     };
                     let _ = reply.send(r);

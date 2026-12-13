@@ -64,7 +64,7 @@ impl<'a> Gpu<'a> {
     /// A new chain over the tables of `r`, its first command buffer begun, its pools in `r.status`.
     pub fn begin(ctx: &'a MetalContext, r: &'a Resolved) -> Result<Gpu<'a>, String> {
         let g = Gpu::over(ctx, r, r.status.reinterpret::<u32>(), r.n_nodes_cap as u64)?;
-        g.arm_word(st::ONE);
+        g.arm_from(&g.status, st::ONE);
         Ok(g)
     }
 
@@ -128,9 +128,16 @@ impl<'a> Gpu<'a> {
     }
 
     /// Makes room for a looping dispatch of `kernel` with at most `cap` steps per thread, a share of `share` steps of
-    /// the command buffer's pool and maybe a pool of its own (`extra`): ends the command buffer first if its worst case
-    /// with them would be over the target.
-    fn need(&self, kernel: &'static str, cap: u32, share: u64, extra: Option<(At, u32)>) -> Result<(), String> {
+    /// the command buffer's pool and maybe a pool of its own (`extra`: where it lives and its steps, written by the
+    /// caller): ends the command buffer first if its worst case with them would be over the target. The caller encodes
+    /// the dispatch next.
+    pub(crate) fn need(
+        &self,
+        kernel: &'static str,
+        cap: u32,
+        share: u64,
+        extra: Option<(At, u32)>,
+    ) -> Result<(), String> {
         if cap == 0 && share == 0 && extra.is_none() {
             return Ok(());
         }
@@ -177,7 +184,7 @@ impl<'a> Gpu<'a> {
         s.bound = Bound::new(UNNAMED);
         (s.loops, s.shares) = (0, 0);
         drop(s);
-        self.arm_word(from);
+        self.arm_from(&self.status, from);
         Ok(())
     }
 
@@ -205,11 +212,6 @@ impl<'a> Gpu<'a> {
         Ok(st::POOL0 + w)
     }
 
-    /// The first dispatch of a command buffer: arms its pool word with its value if the word `from` is alive.
-    fn arm_word(&self, from: usize) {
-        self.arm_from(&self.status, from);
-    }
-
     /// Arms the pool word of the command buffer being encoded with its value if word `from` of `buf` is alive (the
     /// body resolver's header pass: from its counting pass's pool, so the paths do not run on a count that ran out).
     pub fn arm_from(&self, buf: &GpuBuffer<u32>, from: usize) {
@@ -220,12 +222,6 @@ impl<'a> Gpu<'a> {
         b.set_buffer_offset(1, &self.status, (st::POOL0 + w) * 4);
         b.set_buffer_offset(2, &self.values, w * 4);
         b.dispatch_threads(1, 1);
-    }
-
-    /// Makes room for a looping dispatch of `kernel` whose pool is its own (`value` steps where `at` says, written by
-    /// the caller), not the command buffer's word; the caller encodes it next.
-    pub fn need_own(&self, kernel: &'static str, cap: u32, at: At, value: u32) -> Result<(), String> {
-        self.need(kernel, cap, 0, Some((at, value)))
     }
 
     /// Ends the chain: commits the command buffer being encoded and returns every committed one, in order.

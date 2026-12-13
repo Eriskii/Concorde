@@ -64,7 +64,6 @@ pub(crate) fn tables(al: &mut TyAlloc<'_>, n: usize, ndefs: usize, lim: Limits, 
 /// Untouched tables for a lowering run of at most `n_nodes` nodes.
 pub struct Reserve {
     bufs: Vec<GpuBuffer<u8>>,
-    n_nodes: usize,
 }
 
 impl Reserve {
@@ -76,17 +75,12 @@ impl Reserve {
         tables(&mut plan, n_nodes, ndefs, Limits::for_nodes(n_nodes), Caps::for_nodes(n_nodes))?;
         let TyAlloc::Plan { sizes, .. } = plan else { unreachable!() };
         let bufs = sizes.iter().map(|&b| ctx.alloc_buffer::<u8>(b.max(16))).collect::<Result<_, _>>()?;
-        Ok(Reserve { bufs, n_nodes })
+        Ok(Reserve { bufs })
     }
 
     /// The reserved buffers (to make them resident).
     pub fn buffers(&self) -> &[GpuBuffer<u8>] {
         &self.bufs
-    }
-
-    /// Node count the reserve was made for.
-    pub fn n_nodes(&self) -> usize {
-        self.n_nodes
     }
 
     pub(crate) fn into_alloc(self, ctx: &MetalContext) -> TyAlloc<'_> {

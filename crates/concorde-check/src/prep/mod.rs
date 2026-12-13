@@ -20,7 +20,7 @@ mod tait;
 
 pub use bodies::{
     BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
-    prepare_defs, prepare_sig_consts, resolve_flat, why,
+    prepare_sig_consts, resolve_flat, why,
 };
 pub use facts_build::BlockUses;
 use flat::PickedGuard;
@@ -126,22 +126,6 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usi
     tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>, NO_EARLY, None, false).0.with(None)
 }
 
-/// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
-/// thread, the one that owns the Metal context (`concorde_front::World::body_paths`), while other threads build all of
-/// the tables, none of which needs the body records except the traits that block `use`s bring into scope
-/// (`Facts::body_traits`): those this thread adds from the records `bodies` returns (if it returns none, from those
-/// in `World::bodies`). Returns them, for `World::bodies`.
-pub fn prepare_world_beside<E>(
-    w: &World,
-    dump: &Dump<'_>,
-    strips: &[String],
-    threads: usize,
-    bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
-) -> (Prepared, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies), NO_EARLY, None, false);
-    (p.with(None), r.expect("the body records were made"))
-}
-
 /// Where `prepare_world_early` puts the solver world and the interner as soon as they are final (with what its `pick`
 /// made of them and the facts), for threads of the caller that need nothing else, while the body paths are still being
 /// made: the param env table (`gpu::env::build_beside`).
@@ -151,9 +135,13 @@ pub type Early<T> = std::sync::OnceLock<(SWorld, Tcx, T)>;
 type Keep = Option<(&'static Early<()>, fn(&Facts, &SWorld))>;
 const NO_EARLY: Keep = None;
 
-/// `prepare_world_beside`, with the solver world and the interner put into `early` (by the thread that built them, the
-/// moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared` once the
-/// caller takes them back.
+/// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
+/// thread, the one that owns the Metal context (`concorde_front::World::body_paths`), while other threads build all of
+/// the tables, none of which needs the body records except the traits that block `use`s bring into scope
+/// (`Facts::body_traits`): those this thread adds from the records `bodies` returns (if it returns none, from those in
+/// `World::bodies`), and returns them. The solver world and the interner go into `early` (by the thread that built
+/// them, the moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared`
+/// once the caller takes them back.
 pub fn prepare_world_early<E, T: Send + Sync + Clone>(
     w: &World,
     dump: &Dump<'_>,
@@ -183,7 +171,7 @@ pub fn prepare_world_tables<T: Send + Sync + Clone>(
     tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), None, true).0
 }
 
-/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_beside`
+/// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_early`
 /// runs it: the tables leave the traits of block `use`s to `Tables::add_body_records` all the same, so the caller can
 /// add them beside the body preparation. For a caller whose body records are made (or mostly made) by the time the
 /// tables are built: their wait and their fetch then take none of the tables' time.
@@ -277,7 +265,7 @@ impl Tables {
     }
 }
 
-/// `prepare_world`, or with `later`, `prepare_world_beside`; with `early`, the solver world and the interner go there
+/// `prepare_world`, or with `later` beside the body path pass; with `early`, the solver world and the interner go there
 /// (and with `picked`, the defs and `pick`'s result before the serial tail); with `records_later`, the traits of block
 /// `use`s are left for `Tables::add_body_records`.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -389,13 +377,7 @@ fn tables<
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");
             let methods = methods.join().unwrap();
-            if std::env::var_os("CONCORDE_METHODS_CHECK").is_some() {
-                let mut f2 = Facts { has_self: facts.has_self.clone(), ..Default::default() };
-                facts_build::facts_world(&mut f2, &sworld, None);
-                assert!(f2.methods_by_name == methods.0 && f2.inherent_methods == methods.1, "method indices differ");
-                eprintln!("method indices: same ({} names, {} inherent keys)", methods.0.len(), methods.1.len());
-            }
-            facts_build::facts_world(&mut facts, &sworld, Some(methods));
+            facts_build::facts_world(&mut facts, &sworld, methods);
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();

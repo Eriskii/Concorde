@@ -1668,6 +1668,19 @@ Further items of check7's (rule numbers 320-339 being used up):
   steps up to the last overloaded one are the callee's adjustments, which the lowering applies before peeling the
   rest (tests/ui `autoderef-arc-boxed-closure-call`).
 
+### Real crates (agent "corpus", 2026-12-13; rules 460-479 are corpus's)
+
+460. **An array literal without an expectation coerces its elements in order** (`genr.rs`, `surely_unexpected`; the
+    elements' coercion sites take `c = 4`, the `if` arms' mode): the initializer of a `let` without a type, a method
+    receiver, the base of a field access or of indexing, a `for` iterator, a `match` scrutinee and an expression
+    statement (through parentheses and borrows) are checked by rustc with no expected type, so `check_expr_array`'s
+    `CoerceMany` meets the elements with a fresh variable in order: the first decides, a later `&String` deref-coerces
+    to a first `&str`, a first `&String` meets a later `&str` as `&str` (rule 327), fn items meet as a fn pointer.
+    The elements waited (phase 0) for an expected element type that never came, so a method call on an element
+    (`let s = &a[0]; s.len()`, `for s in a.iter() { s.len() }`) was probed in phase 1 on `&_` and took
+    `ExactSizeIterator::len` (cargo corpus c06_either, c09_semver; c17_indexmap's keys were garbage). Other array
+    literals keep waiting for their expectation (`let a: [&dyn T; 2] = [&x, &y]`, arguments, fields, returns).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

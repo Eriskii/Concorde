@@ -167,8 +167,6 @@ pub struct PhaseTimes {
     pub finish: f64,
     /// Waking the pool and classifying (a header pass).
     pub classify: f64,
-    /// Not used any more (the seeds are planned in `setup`).
-    pub seed: f64,
     /// Delimiter matching and the interpreter, fused per file.
     pub parse: f64,
     pub fixup: f64,

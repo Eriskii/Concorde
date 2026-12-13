@@ -10,8 +10,11 @@ use concorde_syntax::grammar;
 use concorde_syntax::isa::*;
 use concorde_syntax::parse::Parser;
 
+/// `kind`, `flags`, `aux`, the unit starts and their entries.
+type Columns = (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>);
+
 /// Lexes the fragments back to back (one pseudo-file each) and returns token columns plus unit starts.
-fn lex(frags: &[(&str, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>) {
+fn lex(frags: &[(&str, u32)]) -> Columns {
     let mut bytes = vec![];
     let mut fs = vec![0u32];
     for (t, _) in frags {

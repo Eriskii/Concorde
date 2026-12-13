@@ -74,6 +74,9 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    parameter's copy. In a copy made for a trait ref, `Self` is the ref's self type and the trait's parameter `k` its
    argument `k`. Templates with a const argument or array length are not copied (they read the owner's const
    parameters through `find_const_param`); such a use keeps `{unsupported:default-params}`.
+   A type path that names a trait is a bare trait object (editions 2015 and 2018): its kids are the trait's
+   arguments (explicit, then defaults; the inputs' tuple of `Fn(A) -> R`) and the binding terms (`bare_trait_kids`,
+   `winfo.z = 8`), and the round makes the `DYN` list of `dyn Trait` from them (`docs/TYPES.md` rule 440).
 4. **Rounds** (16 per batch, 8 per command buffer): every W node whose kids are done computes its result: type requests, list
    requests (rows of `lsc`, `kids + 8` elements per node), results applied in a separate dispatch. `out[w]` is a type
    id, a tagged const, or (trait refs) a list `[Self, args..]` (0 = error). Defaults of missing generic arguments are the

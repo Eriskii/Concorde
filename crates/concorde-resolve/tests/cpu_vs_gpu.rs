@@ -113,3 +113,41 @@ fn many_root_extern_crates() {
         w.show("top", "a00::m::S", concorde_resolve::consts::NS_TYPE)
     );
 }
+
+/// Imports whose whole path names a module: `use crate as name;`, `use super as name;`, `use $crate as ..` (icu's
+/// baked data: `pub mod icu { pub use crate as properties; }`, then `icu::properties::provider::..`). The last
+/// segment was looked up as a name and never found; now the walk takes it too, and the binding is the module.
+#[test]
+fn imports_naming_modules() {
+    let w = common::crates(&[
+        (
+            "dep",
+            &[("lib.rs", "pub mod m { pub struct S; pub mod n { pub use super as up; pub use crate as top; } }")],
+            2021,
+            &[],
+        ),
+        (
+            "top",
+            &[(
+                "lib.rs",
+                "pub mod provider { pub struct Marker; pub enum E { A } }
+                 pub mod icu { pub use crate as properties; pub use super as sup; pub use crate::{self as again}; }
+                 use crate as root;
+                 pub use dep::m::n::top as deptop;
+                 pub fn f(_: icu::properties::provider::Marker, _: root::provider::E) {}",
+            )],
+            2021,
+            &[("dep", 0)],
+        ),
+    ]);
+    compare(&w);
+    assert_eq!(w.r.status.as_slice()[st::UNRESOLVED], 0, "unresolved imports");
+    let ty = concorde_resolve::consts::NS_TYPE;
+    let marker = w.show("top", "provider::Marker", ty);
+    assert_eq!(w.show("top", "icu::properties::provider::Marker", ty), marker);
+    assert_eq!(w.show("top", "icu::sup::provider::Marker", ty), marker);
+    assert_eq!(w.show("top", "icu::again::provider::Marker", ty), marker);
+    assert_eq!(w.show("top", "root::provider::E", ty), w.show("top", "provider::E", ty));
+    assert_eq!(w.show("top", "deptop::m::S", ty), w.show("dep", "m::S", ty));
+    assert_eq!(w.show("dep", "m::n::up::S", ty), w.show("dep", "m::S", ty));
+}

@@ -190,9 +190,7 @@ fn mentions(src: &str, word: &str) -> bool {
 }
 
 /// Cases whose `concorde build` set off the GPU watchdog (`docs/LOWER.md`, M4): never built again by a sweep until the
-/// cause is found and fixed, since retrying stacks runaway kernels (`docs/ARCHITECTURE.md`, "GPU safety"). Empty
-/// since 2026-12-12: the two cases that tripped the 5 s wait-abort (`pattern/match-struct-var-having-boxed-field.rs`,
-/// `binding/pat-ranges.rs`) built alone without a trip (0.39 s and 0.09 s), once every command buffer was bounded.
+/// cause is found and fixed, since retrying stacks runaway kernels (`docs/ARCHITECTURE.md`, "GPU safety").
 const GPU_TRIPPED: &[&str] = &[];
 
 /// C libraries every Concorde executable links anyway (libSystem holds them).

@@ -229,9 +229,10 @@ Not built yet, in the order they are needed:
 - **The type stage's lowering rounds** (concorde-ty `pipeline.rs`, `rounds.rs`): one program instead of up to four
   host-checked batches. Ops: the preparation, instances, binders and generics as run ops over `Items::Word` of the W,
   parameter and owner counts (`cw`, `cp`, `co`, today's `Len::device`); then `Loop { word: unset, max: 64 }` (16 x
-  `MAX_BATCHES`, today's limit; the tables are expected to stay the same, since a round past convergence changes nothing, but that is unverified) over a block per round: zero the unset word, `ty_step_a`, the list
-  interning round, `ty_step_b`, the type interning round, `ty_finish`, `ty_unset_count` (written into the counts
-  buffer instead of `status[1]`); then the predicates, the impl index, and the final unset count. Needs blocks (the
+  `MAX_BATCHES`, today's limit; the tables should stay the same, since a round past convergence changes nothing, but
+  that is unverified) over a block per round: zero the unset word, `ty_step_a`, the list interning round,
+  `ty_step_b`, the type interning round, `ty_finish`, `ty_unset_count` (written into the counts buffer instead of
+  `status[1]`); then the predicates, the impl index, and the final unset count. Needs blocks (the
   interning rounds have their own scans and `IParams` constants) and the lease prologue (fuel regions per command
   buffer). The rounds after convergence then cost an empty slot each instead of a full round, and an input that needs
   more than 16 rounds no longer waits for the host or repeats the predicates and the index.

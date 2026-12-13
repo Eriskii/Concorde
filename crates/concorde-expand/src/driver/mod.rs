@@ -186,8 +186,9 @@ pub struct Expander {
     pub mod_resolver: Option<ModResolver>,
     scanned: usize,
     linked: Vec<u32>,
-    /// For derive text and `include!`: created on first use.
+    /// For derive text and `include!`: created on first use; `lexer1` (one thread, no pool job) for small texts.
     pub(crate) lexer: Option<concorde_lex::cpu::CpuLexer>,
+    pub(crate) lexer1: Option<concorde_lex::cpu::CpuLexer>,
 }
 
 pub struct ExpandInput {
@@ -254,6 +255,7 @@ impl Expander {
             scanned: 0,
             linked: vec![],
             lexer: None,
+            lexer1: None,
         }
     }
 

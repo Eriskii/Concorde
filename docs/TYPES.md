@@ -1328,6 +1328,15 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    its name, a cycle, a wrong glob guess, or an output mapping without a field fails the build with its reason
    (`resolve_flat`), not as a stub.
 
+### `for await` (agent "deleg", 2026-12-12)
+
+189. **`for await pat in head body`** (`prep/for_await.rs`, async_for_loop): flattened as rustc lowers it, `match
+   IntoAsyncIterator::into_async_iter(head) { mut iter => ['l:] loop { match poll_fn(|cx|
+   AsyncIterator::poll_next(Pin::new_unchecked(&mut iter), cx)).await { None => break, Some(pat) => body } } }`: the
+   iterator stays in place in the coroutine and each step awaits its `poll_next` (rustc awaits `poll_next` itself;
+   `poll_fn` polls it the same way, so the existing `.await`, closures and coroutines carry it). Flattening has no
+   defs: its paths hold placeholders that `resolve_flat` replaces (`Body::wk`).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

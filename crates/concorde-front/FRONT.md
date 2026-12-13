@@ -442,7 +442,8 @@ impl`) gets an `FN` child per fn of its trait, which the splice finds by its nam
 after resolve). `REUSE_ITEM`'s payload is a symbol (`concorde-load` `payload.rs` left it a worker-local id). tests/ui
 delegation run-pass: 25 of 25 (0 before; 5 "passed" before front4 by ignoring the `reuse`); of the check-pass ones,
 `impl-reuse-pass.rs` does not parse (`reuse unsafe impl`, `reuse const impl`) and `fn-header.rs` needs its aux
-crate.
+crate. `for await` compiles (`concorde-check` `prep/for_await.rs`, TYPES.md rule 189; tests/ui `async-await/for-await*`
+2/2).
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

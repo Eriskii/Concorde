@@ -409,6 +409,13 @@ pub fn resolve_flat(
         q += q2;
         unresolved += u2;
     }
+    // The well-known defs of `for await` loops (`prep/for_await.rs`).
+    if out.bodies.iter().any(|b| b.wk) {
+        let wk = super::for_await::defs(facts, sworld);
+        for b in out.bodies.iter_mut().filter(|b| b.wk) {
+            super::for_await::resolve(b, &wk);
+        }
+    }
     out.queries = q;
     out.unresolved = unresolved;
     if let Ok(pat) = std::env::var("CONCORDE_DUMP_BODY") {

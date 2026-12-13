@@ -76,12 +76,6 @@ fn parsed_but_unsupported_syntax_fails_the_front() {
         "unsupported: pin ergonomics",
         "3:13",
     );
-    fails_at(
-        "for_await",
-        "async fn f(s: S) {\n    for await x in s {}\n}\nfn main() {}\n",
-        "unsupported: `for await`",
-        "2:5",
-    );
 }
 
 /// A macro's statement-position output of any size keeps every statement (480 steps of four statements: the unit ran

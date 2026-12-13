@@ -180,6 +180,10 @@ impl<'a> Flattener<'a> {
         if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
             return;
         }
+        if kd == k::E_FOR && a.flags(i) & k::F_FOR_AWAIT != 0 {
+            self.for_await(i, parent);
+            return;
+        }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {

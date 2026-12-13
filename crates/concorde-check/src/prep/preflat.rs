@@ -114,4 +114,5 @@ pub fn same(x: &Body, y: &Body) -> bool {
         && x.n_items == y.n_items
         && x.n_unexpanded == y.n_unexpanded
         && x.lits == y.lits
+        && x.wk == y.wk
 }

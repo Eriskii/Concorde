@@ -8,6 +8,7 @@ pub mod deleg;
 pub mod deleg_body;
 mod facts_build;
 pub mod flatten;
+pub mod for_await;
 pub mod locals;
 pub mod preflat;
 pub mod records;

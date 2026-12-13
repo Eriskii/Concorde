@@ -595,7 +595,6 @@ fn unsupported(head: u32) -> Option<&'static str> {
         k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
         k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
         k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),
-        k::E_FOR if flags & k::F_FOR_AWAIT != 0 => Some("`for await` (async iteration)"),
         _ => None,
     }
 }

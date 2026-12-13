@@ -59,6 +59,8 @@ pub struct Body {
     pub lits: Vec<u8>,
     /// Traits in scope in part of the body only (block `use`s): `[first node, end node, trait]`.
     pub block_traits: Vec<[u32; 3]>,
+    /// Paths flattening made hold placeholders for well-known defs (`prep/for_await.rs`).
+    pub wk: bool,
 }
 
 impl Body {

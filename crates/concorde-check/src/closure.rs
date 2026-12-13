@@ -18,6 +18,13 @@ pub fn reserve_closures(n: u32) -> u32 {
     NEXT_CLOSURE.fetch_add(n, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Makes the process-wide counter give out numbers from `n` on at least: the closure defs of a world with `n_defs`
+/// defs below `n_defs + n` are taken (an import renumbered its chunks' closures there, `merge::Import`, and the
+/// signature consts' check took the numbers after them, `Chk::closure_next`).
+pub fn note_closures_used(n: u32) {
+    NEXT_CLOSURE.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Chk<'_> {
     /// `PARAM` types for all generics of `def` (parents first), the arguments a closure inherits.
     pub fn identity_args(&mut self, def: u32) -> Vec<u32> {
@@ -148,7 +155,13 @@ impl Chk<'_> {
             Some(p) if enclosing != NONE => p.clone(),
             _ => self.f.paths[owner as usize].clone(),
         };
-        let def = self.w.defs.len() as u32 + NEXT_CLOSURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let def = match self.closure_next.as_mut() {
+            Some(next) => {
+                *next += 1;
+                *next - 1
+            }
+            None => self.w.defs.len() as u32 + NEXT_CLOSURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
         let path = format!("{prefix}::{{closure#{idx}}}");
         self.closure_path.insert(g, path.clone());
         self.closure_g.insert(def, g);

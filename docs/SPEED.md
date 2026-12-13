@@ -36,13 +36,64 @@ agents, so every number says what the load was.
   checks copies of the prepared bodies N times per thread count before the real check and prints each run's wall and
   process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
   the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
-  whole builds.
-- Lowering alone: `CONCORDE_LOWER_REPEAT=N concorde build hello.rs` lowers everything N times from copies of its
-  inputs before the real lowering and prints each run's wall, the shards' part, process CPU time and a hash of the
-  merged module. `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
+  whole builds. Without `CONCORDE_ENV_TABLE=first` (the default path, the check started before the param env table
+  is built) the repeats hand the table over at a different moment each run (before the start, then after 1, 4, 9, ..
+  ms) and must all print one hash ("[repeat beside] 1 distinct hashes").
+- Lowering alone: `CONCORDE_LOWER_REPEAT=N[,shards..] concorde build hello.rs` lowers everything N times (per shard
+  count given) from copies of its inputs before the real lowering and prints each run's wall, the shards' part, process
+  CPU time and a hash of the merged module (one hash for every shard count above 1: one shard lowers on the driver's
+  thread, another layout). `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
   inclusive time, calls; about 40 ns per span, so the small kinds are inflated: confirm with the repeat runs).
 - The profile-guided compiler: `crates/concorde-driver/tools/pgo.sh` (about 3 minutes) builds `target/pgo/concorde`
   (round four: 4-10% less CPU in the check and lowering, the same executables).
+- Determinism ("Determinism" below): `python3 crates/concorde-driver/tools/determinism.py [--set m4 [--only ..]]
+  [prog.rs ..]` builds each program N times, some at a time, on several thread counts and QoS clamps, and compares the
+  executables and every stage's hash (`CONCORDE_BODY_HASH=1`: the front's digest, the bodies' preparation, the check,
+  the signature consts, lowering); `CONCORDE_CHAOS=<us>` puts random pauses where check workers and lowering shards
+  take work (and makes shards take each other's claims), for the repeat aids above; `front_timing --bodies --defer
+  --repeat N` runs the front N times in one process and counts distinct digests.
+
+## Determinism (2026-12-13, agent "race")
+
+Two builds of one input by one compiler must be byte-identical, at any thread count and under any load. What was
+measured, and what broke it:
+
+- **Stress and repeats, current main (f4b5db8 + fixes).** `tools/determinism.py` over the M4 set (158 programs, 4
+  builds each on 1, 4, 16 and the default threads, crash reports on): every executable identical, every stage hash
+  identical but one program's (below); M6, M8, M10, M11, M12 (3-4 builds each): identical but m12 p13's hosts (below);
+  f12 and hello 60-160 builds each on all thread counts and QoS clamps, identical;
+  the front 250 times in one process (`front_timing --repeat`), one digest; the check 84 times in one process (table
+  first, and the table handed over at 0-63 ms), one hash; lowering at 1, 2, 3, 5, 7 and 16 shards, also under
+  `CONCORDE_CHAOS` (a shard takes another's claim one time in four, pauses of up to 300 us), one hash per count above 1.
+  No solver root overflows its step budget or depth in a std build (deepest goal stack 115 of 256), so no answer depends
+  on what a solver's cache held.
+- **The signature consts' closures (fixed).** The signature consts are checked on the check's import thread after the
+  middle chunk's import, into the interner the chunks go into, while the workers still check: their closures took
+  stand-in defs from the process-wide counter (how far the workers were) in the very range the import renumbers the
+  chunks' closures to. m4 f34 (`Bar = (|x: i32| {}, 42).1`) had a different interner in every build, and such a
+  closure could share its def with a std closure. They are now numbered from the import's next def (`Chk::closure_next`).
+- **Builds dying before `main` (fixed).** About one build in 300 under load died with SIGSEGV or SIGBUS and nothing on
+  stderr (even with `CONCORDE_CRASH_TRACE`); `run_m1.py` retried them as the machine's launch failures. macOS's crash
+  reports (`~/Library/Logs/DiagnosticReports/concorde-*.ips`) show the cause: the boot constructor's threads ran
+  `dlopen` of the GPU driver bundle and Open Directory's first use while dyld still ran image initializers on the main
+  thread (a pointer-authentication trap in `runInitializersBottomUp`; a fault in dyld's allocator on a helper thread).
+  The threads now wait for `main` (`concorde-gpu/src/boot/threads.rs`). Launches that end at `main`: 6 crashes in 54,000
+  before, 0 in 50,000 after. The tests/ui sweep's compiler crash "on a worker thread" (sweep2, 2026-12-12 21:17, report
+  `concorde-2026-12-12-211734.ips`, parent `concorde-testkit`) is this race: the main thread in dyld's initializers, the
+  four helpers and the device thread at work, the confstr helper faulting in dyld's allocator.
+- **A two-world macro host's scratch path (fixed).** m12 p13 (a host whose crates use proc macros of their own) built
+  its hosts from a root in `$TMPDIR/concorde-pm-<pid>-<n>` and their panic locations named it: the hosts' modules
+  differed in every build (the program's did not). The host's build now remaps that directory to `concorde_pm_host/`.
+- **A thread-local count a caught panic left raised (fixed).** `fold_uneval_args` limits nested folds with a count per
+  thread; a panic the checker caught left it raised on that worker.
+- **Not reproduced.** tail1's f12 that built differently (its saved executable: `IndexRange::try_fold` with
+  `NeverShortCircuit<()>` a trap stub, the `<NeverShortCircuit<T> as Try>::Residual` of three instances left a
+  projection), and corpus2's f24 that trapped at run time (also a `brk` stub, per its crash report): 160 builds of f12
+  with tail1's compiler (d37724c) and 300 runs of both f24 programs, all identical. Both are lowering failures of std
+  instances (an instance lowered to a stub); what made them is not found. In the f12 executable the impl path of
+  `<NeverShortCircuit<i8> as FromResidual>::from_residual` carries a trait argument that is not equal to the parameter's
+  default (`FromResidual<_>` where the good build trims it), which points at the impl's trait ref or the default as the
+  front (collect) and the facts give them, not at lowering, whose repeats under chaos never differed.
 
 ## Headline numbers
 
@@ -1845,6 +1896,47 @@ the host does not have, and the merge, the replay of what `main` reaches and the
 the host's typed bodies then needs only those lowering reads (generic bodies, consts), not the 40k non-generic ones.
 Beyond that, the program's world is spliced, resolved and collected whole (the GPU stages are not incremental) and its
 tables (facts, solver world) are built whole: about 55 + 12 ms after the host is up.
+
+### Lowering on the macro host's (2026-12-13, agent "pmshare2")
+
+pmshare's "Next: lowering" above (docs/LOWER.md, "On the macro host's lowering"; `concorde_lower::prior`): the host's
+lowering keeps its merged module and what finds its functions by key; the program's lowering starts from that module,
+and lowers only its own roots and the instances the host does not have (33 functions of the derive program, 66,220 from
+the host); the host's typed bodies are rewritten into the program's interner only when lowering reads one. One traced
+build (load 15-20): the program's lowering 41 -> 5.9 ms, the host's typed bodies 14 -> 6.3 ms (types 3.8, tagged
+consts 1.0, closures and signature consts 1.0).
+
+Interleaved fresh builds of `speed/derived.rs`, `by_hand.rs` and std hello, medians of 9, load 10-19, the GPU lock's
+waits (other agents' builds, about 4 s a build) taken out; main = adbeec2 (front and check shared), "check" = this
+branch with `CONCORDE_PM_SHARE=check` (the same, with main's commits since), "new" = this branch:
+
+| build | main | check | new |
+| --- | ---: | ---: | ---: |
+| `#[derive(Describe)]` | 382.8 ms | 385.9 | 345.3 |
+| hand-written impls | 231.0 | 235.9 | 223.5 |
+| std hello | 224.0 | 223.2 | 224.4 |
+
+So about 40 ms off the derive program (1.65x -> 1.55x the hand-written one); the hand-written program and std hello do
+not take this path (the same within the noise). The executable is byte-identical over runs and on 4 threads (the host's
+panic locations used to name its scratch directory, whose name changes from run to run: its rodata is the program's
+too now) and prints what the build without the host's lowering does; the m12 programs (but p13, two worlds) take the
+host's lowering and print what they print without it.
+
+**What is left between 1.55x and 1.2-1.3x** (the traced build, after the host's world is handed over): the host's back
+end and start 117 ms (tables 12.8, the check 35, lowering 44.5, code generation 6.4, the start about 6), the program's
+world 50 ms (its proc macros 8.6, splice 10.6, resolve 9.1, header paths 6.4, collect 11.1), the program's back end
+about 40 ms (tables 12.8, the check 5, the host's typed bodies 6.3, lowering 5.9, code generation 5.1). Proposals, by
+payoff:
+
+- *The host's lowering off the path to its start* (about 35-40 ms): lower first what the host's `main` reaches (phase
+  A, a small part: the server, the macro crates, the std they call), generate and start the host from that, and lower
+  the rest of the std graph beside the program's proc macros and front (a 50 ms window with idle cores) into the module
+  the program's lowering starts from. Every body is still lowered once per run; the host's executable has what it
+  reaches, as now. Needs a merge in two steps (phase A's functions keep their ids) and the prior made after the second.
+- *Tables once* (about 10 ms): the program's facts and solver world are the host's plus its own crates' (its defs come
+  after the host's); built as an extension of the host's instead of whole.
+- *The program's world* (about 37 ms of GPU stages): splice, resolve and collect are not incremental; the program's
+  crates' items and imports into the host's tables would be.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

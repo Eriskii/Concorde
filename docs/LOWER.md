@@ -39,7 +39,9 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    the driver, at most one per thread): every non-generic fn, assoc fn, const and static initializer of every crate the
    program links is a root, and the generic instances, closures, drop glue and shims they need are lowered too, each
    function exactly once. Each shard copies the starting state (`main` and the `#[panic_handler]` declared, nothing
-   lowered: instance table, interner; the ADT table is shared) and the module, and runs on a thread of its own until
+   lowered: instance table, interner; the ADT table is shared) and the module's function ids, images, imports and
+   thread-locals but none of its ops or blocks (`merge::fork`: a shard's ops and blocks start at 0, no function names
+   another's block, and the merge places them after the base's), and runs on a thread of its own until
    no work is left anywhere (the threads are started in a tree, four from the driver's thread). The roots are one
    queue in root order that all shards take runs of consecutive roots from: each run a 32nd of what is left (at least
    16 roots), so the first runs are long (related roots together) and the last short (the shards end together); shard 0
@@ -80,6 +82,38 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    before `main`, in order, are phase A's (std hello: 3,084 functions, the same 31 of 78 statics in the same order).
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
+4. **On the macro host's lowering** (`prior.rs`, 2026-12-13, agent "pmshare2"). A program and its macro host share one
+   world (docs/ARCHITECTURE.md, "Proc macros"), whose host part is a prefix of the program's: the same defs, but the
+   program's interner spells the host's types again (`concorde_check::remap`). The host's lowering keeps what a later
+   lowering starts from (`Opts::keep`, `Stats::prior`): its main context's interner, the shards' shared prefix of it,
+   every claimed instance's canonical form with its merged id (the claims of `shards/claim.rs`) and the start's
+   instances, the roots by def, its statics and thread-locals, the shards' reference logs, its stubs and counts. Its
+   module goes through code generation and comes back as lowering left it (the driver's `codegen::Undo`: the stubs and
+   the imports bound to `abort` undone, the program decides them again). The program's lowering (`Env::prior`) takes
+   that module as its base when it lowers std as the host did (`prior::Settings`: the same `#[panic_handler]` and
+   `#[global_allocator]`, no exported fns, the same `-C panic` and overflow checks; else, and on one thread or with
+   `CONCORDE_FLAT`, a fresh module and everything lowered again):
+   - a key is the host's function when its canonical form, written in the host's terms (`prior::HostOlds`: a type of
+     the program that is one of the host's prefix types by the host's id, the remap's inverse; a list by the host's id
+     when the host's prefix holds the same words; the rest spelled out; defs in the host's numbering), is one of the
+     host's (`OnPrior::find`, in `Cx::func_id` before anything is declared): exactly when the instance is the same. A
+     key with no form (an anonymous const) is lowered again. Const evaluation sets the prior aside (a scratch module
+     holds none of its functions);
+   - the host's statics and thread-locals are this lowering's from the start (one room per static, one variable per
+     thread-local); only the program's crates' thread-locals are added;
+   - only the roots the host did not lower are queued; the shards fork the base without its ops (`merge::fork`), and
+     the merge places their functions after it; the replay of what `main` reaches walks the host's logs for the host's
+     functions (`refs::replay`; the start's references, hits included, are logged as its start), the statics' values
+     and initializers of the host's count; the merge's measured functions cover the host's, those between (the host's
+     entry, the program's start: measured here) and the program's (`prior::measured`), so the strip plan and the back
+     end read no op of theirs; a kept function of the host's is named as the host's executable named it, else from its
+     key read back into this interner (`OnPrior::key_of`).
+
+   The derive program of docs/SPEED.md ("One world"): 33 functions lowered for the program, 66,220 from the host;
+   lowering 39 -> 5.5 ms. Its typed bodies are taken lazily (`concorde_check::remap::LazyBodies`, `Session::body`):
+   the host's types are mapped up front, each body when lowering first reads it. The host's panic locations name its
+   root `concorde_pm_host/host.rs`, not its scratch directory (whose name changes from run to run: its rodata is the
+   program's too). `CONCORDE_PM_SHARE=check` lowers everything again.
 
 **Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
 without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason

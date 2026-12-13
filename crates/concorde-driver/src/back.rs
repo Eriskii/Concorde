@@ -43,24 +43,9 @@ pub(crate) fn back(
     let (pre, items) = side;
     let Crates { abs, shown, strip, .. } = cr;
     let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
-    // `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
-    if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
-        for d in &front.diags {
-            let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
-            // The node's tokens (the first 24).
-            let ex = &front.ex;
-            let text = (d.node != u32::MAX)
-                .then(|| (ex.arena.tok_lo[d.node as usize] as usize, ex.arena.tok_hi[d.node as usize] as usize))
-                .filter(|&(lo, hi)| lo < hi && hi <= ex.toks.len())
-                .map(|(lo, hi)| {
-                    let toks: Vec<String> = (lo..hi.min(lo + 24))
-                        .map(|i| String::from_utf8_lossy(ex.src.text(ex.toks.lo[i], ex.toks.hi[i])).into_owned())
-                        .collect();
-                    format!(" at `{}`", toks.join(" "))
-                })
-                .unwrap_or_default();
-            eprintln!("expand: crate {cr}: {}{text}", d.msg);
-        }
+    expand_diags(&front);
+    if body_hash() {
+        front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
     }
     sc.notes.push(format!("front: {}", front.timings.report()));
     FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
@@ -267,6 +252,11 @@ pub(crate) fn back(
             }
         });
     }
+    if body_hash()
+        && let Some(b) = &world.bodies
+    {
+        eprintln!("[hash] front: {}", concorde_front::digest::body_paths_line(b));
+    }
     let refs = WorldRefs {
         corpus: &world.corpus,
         resolved: &world.resolved,
@@ -299,11 +289,15 @@ pub(crate) fn back(
             let tc = Instant::now();
             let span = trace::span("type check");
             let bodies = std::mem::take(&mut b.bodies);
+            if overlap {
+                check_repeat_beside(facts, sw, tcx, &bodies, cfg.threads, &later);
+            }
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
             let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
-            let after = |tcx: &mut concorde_ty::solve_cpu::Tcx, envs| beside.check(facts, sw, envs, tcx);
+            let after =
+                |tcx: &mut concorde_ty::solve_cpu::Tcx, envs, next: &mut u32| beside.check(facts, sw, envs, tcx, next);
             let after: &AfterImport<'_> = &after;
             let (tr, adts) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later, Some(after)));
@@ -456,14 +450,14 @@ pub(crate) fn back(
         true => shared.ordered.iter().zip(&tr.verdicts).map(|(tb, v)| (tb.def, v.clone())).collect(),
         false => Default::default(),
     };
-    let Shared { ordered, mut by_def, mut closures } = shared;
+    let Shared { ordered, by_def, mut closures } = shared;
     // The program of a shared world: the host's typed bodies of the crates it links, into this world's interner.
-    let host_sig = match from_host {
+    let (host_sig, host_lowered, host_bodies) = match from_host {
         Some(h) => {
-            let lists = (&mut by_def, &mut closures);
-            crate::pm::share::take_into(h, &mut p.tcx, &p.sworld, dump.defs.len() as u32, host_defs, lists, sc)?
+            let n_real = dump.defs.len() as u32;
+            crate::pm::share::take_into(h, &mut p.tcx, &p.sworld, n_real, host_defs, &mut closures, sc)?
         }
-        None => vec![],
+        None => (vec![], None, None),
     };
     let sig_done = beside.take();
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
@@ -476,6 +470,7 @@ pub(crate) fn back(
     let t = Instant::now();
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
+    sess.lazy = host_bodies;
     sess.put_sig_consts(host_sig);
     let sig = match sig {
         Some(s) => s,
@@ -514,15 +509,26 @@ pub(crate) fn back(
         });
     }
     let t = Instant::now();
-    let m = match ahead.module.take() {
-        Some(m) => m,
-        None => ModuleBuf::new(&world.ctx, LOWER_CAPS)?,
+    // The program of a shared world starts from the macro host's lowering: its module (`concorde_lower::prior`).
+    let (m, prior) = match host_lowered {
+        Some((prior, m)) => (m, Some(prior)),
+        None => match ahead.module.take() {
+            Some(m) => (m, None),
+            None => (ModuleBuf::new(&world.ctx, LOWER_CAPS)?, None),
+        },
     };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    // The macro host of a shared world: what the program's check takes (before lowering takes the interner).
-    let typed_out = keep.then(|| HostTyped::of(&p.tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32));
+    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
+    // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
+    // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
+    let typed_out = keep.then(|| {
+        let tcx = (shards <= 1).then_some(&p.tcx);
+        HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
+    });
+    // (`CONCORDE_PM_SHARE_CHECK=1`: whether the host's lowering's interner extends its check's.)
+    let check_copy = (keep && std::env::var_os("CONCORDE_PM_SHARE_CHECK").is_some()).then(|| p.tcx.clone());
     let env = concorde_lower::Env {
         facts: &p.facts,
         sworld: &p.sworld,
@@ -535,22 +541,34 @@ pub(crate) fn back(
         overflow_checks: cfg.overflow_checks,
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
+        prior,
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
-    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
     let lo = concorde_lower::Opts {
         roots,
         keep_going: cfg.keep_going,
         shards,
         threads: cfg.threads,
         import_check: Some(crate::codegen::missing_of),
+        keep,
     };
     crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();
     drop(span);
+    module_fingerprint("lower", &m);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
+    if ls.prior_funcs > 0 {
+        sc.notes.push(format!(
+            "lowering: on the macro host's ({} of its functions in this module), {} lowered here",
+            ls.prior_funcs,
+            m.n_funcs - ls.prior_funcs
+        ));
+    }
+    if let (Some(c), Some(pr)) = (&check_copy, &ls.prior) {
+        prior_extends(c, &pr.tcx);
+    }
     if shards > 1 {
         let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);
         let mean = ls.shard_ms.iter().sum::<f64>() / ls.shard_ms.len().max(1) as f64;

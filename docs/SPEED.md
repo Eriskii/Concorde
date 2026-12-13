@@ -2142,7 +2142,25 @@ back end and start 95-110 ms (tables 14-17, check 45-53, part A 21-28, code gene
 50-56 ms (its proc macros 10-12, splice 10-11, resolve 5-11, header paths 4, collect 10), the program's back end 35-38 ms (tables 10, check 5.5, the host's typed bodies 7.5, lowering 6,
 code generation 6). Part B ends with the program's collect or before.
 
-**What is left between 1.3x and 1.2-1.3x**, by payoff:
+Real crates (the final `concorde` build of the cargo corpus's `p01_thiserror` and `p02_serde_derive`, syn-based
+derives, run again from their kept target directories; medians of 7 interleaved builds, load 17-19, GPU-lock waits
+taken out): thiserror 480.4 -> 432.3 ms, serde 714.5 -> 676.7.
+
+**What is left between 1.3x and 1.2-1.3x**, by payoff (for real crates the derives themselves come first: agent
+"floor", docs/FLOOR.md, measured serde's 8 derives at 143 ms and zerocopy's 68 at 1.2 s, one at a time, each at least
+7.5x rustc's build of the same macro):
+
+- *Derives on several hosts at once.* A round's invocations are independent of each other's outputs (derives of
+  different items): the expander could prepare all of a round's inputs (`pm_begin`, the input tokens), send them to N
+  host processes started from the one executable (each start about 5 ms, in parallel), and take the outputs in
+  invocation order. A host's requests to the compiler (lexing, spans, `expand_expr`) change the expander (lexed text
+  is appended), so they must be answered in invocation order to keep the token buffers the same on every run: the
+  compiler serves invocation i's host until its output, then i+1's (a host that asks early waits; one that asks
+  nothing runs ahead). A macro that keeps state between invocations (a counter in a `static`) would see fewer of them
+  per host than in rustc's one process; rustc does not promise the order or the process, but some crates assume it:
+  worth an opt-out and a check of the corpus.
+- *The host's own code* (agent floor: Concorde's code runs 10-40x slower than rustc's debug builds): whatever makes the
+  generated code faster makes every derive faster.
 
 - *The host's check in two parts* (30-40 ms): part A of the host's lowering reaches 12k functions, whose bodies (and the
   generic ones they instantiate) are a fraction of the 54k the check checks before it starts. Checking on demand what

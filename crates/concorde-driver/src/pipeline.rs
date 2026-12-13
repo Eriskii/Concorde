@@ -14,7 +14,7 @@ use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
-use concorde_load::UserCrate;
+use concorde_load::{LibCrate, UserCrate};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
@@ -38,10 +38,33 @@ pub struct Cfg {
     /// The user crate's edition and extra `--cfg`s.
     pub edition: u16,
     pub cfgs: Vec<String>,
-    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s).
+    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s). The
+    /// directories are also where `extern crate name;` finds a library's manifest (`libs.rs`).
     pub lib_dirs: Vec<String>,
     pub libs: Vec<String>,
+    /// `--extern name[=path]`: library crates compiled from source with this one (`libs.rs`).
+    pub externs: Vec<(String, Option<String>)>,
+    /// `--crate-name`, `--crate-type`, `--out-dir` (where a library's manifest goes) and `--env-set` (`env!`).
+    pub crate_name: Option<String>,
+    pub crate_type: Option<String>,
+    pub out_dir: Option<String>,
+    pub env_set: Vec<(String, String)>,
     pub threads: usize,
+}
+
+impl Cfg {
+    /// The crate's `--cfg`s plus the cfgs its codegen options imply (`panic="abort"`, `debug_assertions`,
+    /// `overflow_checks`, `ub_checks`).
+    pub fn user_cfgs(&self) -> Vec<String> {
+        self.cfgs
+            .iter()
+            .cloned()
+            .chain(self.panic_abort.then(|| "panic=abort".to_string()))
+            .chain(self.debug_assertions.then(|| "debug_assertions".to_string()))
+            .chain(self.overflow_checks.then(|| "overflow_checks".to_string()))
+            .chain(self.ub_checks.then(|| "ub_checks".to_string()))
+            .collect()
+    }
 }
 
 fn ms(t: Instant) -> f64 {
@@ -125,8 +148,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
-    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it).
-    let name = abs.file_stem().unwrap().to_string_lossy().replace('-', "_");
+    // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
+    // `--crate-name` or `#![crate_name]` says otherwise.
+    let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
+    let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
+    // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
+    let graph = crate::libs::graph(&abs, cfg)?;
     let mut opts = Options::new(&library);
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
@@ -143,19 +170,31 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         // rustc's `debug_assertions`, `overflow_checks` and `ub_checks`, one by one.
         debug: false,
         features: vec![],
-        cfgs: cfg
-            .cfgs
-            .iter()
-            .cloned()
-            .chain(cfg.panic_abort.then(|| "panic=abort".to_string()))
-            .chain(cfg.debug_assertions.then(|| "debug_assertions".to_string()))
-            .chain(cfg.overflow_checks.then(|| "overflow_checks".to_string()))
-            .chain(cfg.ub_checks.then(|| "ub_checks".to_string()))
-            .collect(),
+        cfgs: cfg.user_cfgs(),
     });
     opts.user_given = Some(cfg.file.clone());
+    opts.libs = graph
+        .libs
+        .iter()
+        .zip(&graph.deps)
+        .map(|(m, deps)| LibCrate {
+            krate: UserCrate {
+                name: m.name.clone(),
+                root: m.root.clone(),
+                edition: m.edition,
+                debug: false,
+                features: vec![],
+                cfgs: m.cfgs.clone(),
+            },
+            externs: deps.clone(),
+            env: m.env.clone(),
+        })
+        .collect();
+    opts.libs_given = graph.libs.iter().map(|m| m.given.clone()).collect();
+    opts.user_externs = graph.user.clone();
     // A program that links libtest (`extern crate test;`, for `test::black_box`) compiles it too.
-    opts.test = std::fs::read_to_string(&abs).is_ok_and(|s| names_extern_crate(&s, "test"));
+    opts.test = names_extern_crate(&user_src, "test")
+        || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
@@ -211,6 +250,18 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
     let env_table = env_mode != "0";
     let user = user_crate(&dump)?;
+    // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
+    let lib_ids = lib_crates(&world.ld, graph.libs.len());
+    let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = graph
+        .libs
+        .iter()
+        .zip(&lib_ids)
+        .filter_map(|(m, id)| {
+            let krate = (*id)?;
+            Some(concorde_lower::inst::LibKrate { krate, file: m.given.clone(), overflow_checks: m.overflow_checks })
+        })
+        .collect();
+    let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
     let env_thread = env_table.then(|| {
@@ -228,7 +279,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     });
     let specs = &world.corpus.specs;
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
-        let linked = linked_crates(specs, f, sw, user);
+        let linked = linked_crates(specs, f, sw, user, &lib_ids);
         let defs = body_defs(f, sw, &linked);
         (linked, defs)
     };
@@ -595,6 +646,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         dump: &dump,
         tcx: p.tcx,
         user_krate: user,
+        libs: lib_krates.clone(),
         user_file: cfg.file.clone(),
         panic_abort: cfg.panic_abort,
         overflow_checks: cfg.overflow_checks,
@@ -693,8 +745,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Score::of_lowering(&ls, root_const)
         });
         let cg = || {
-            let names: Vec<String> = cfg.libs.iter().chain(&ls.link_libs).cloned().collect();
-            let libs = crate::native::NativeLibs::find(&names, &cfg.lib_dirs)?;
+            // The `-l`s and `-L`s of the library crates' manifests too.
+            let names: Vec<String> =
+                cfg.libs.iter().chain(graph.libs.iter().flat_map(|m| &m.link)).chain(&ls.link_libs).cloned().collect();
+            let dirs: Vec<String> =
+                cfg.lib_dirs.iter().chain(graph.libs.iter().flat_map(|m| &m.search)).cloned().collect();
+            let libs = crate::native::NativeLibs::find(&names, &dirs)?;
             let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs)?;
             let t_imports = ms(t);
             let mut runs = vec![];
@@ -949,6 +1005,20 @@ impl AdtInputs<'_> {
     fn build(self) -> concorde_layout::AdtTable {
         concorde_layout::AdtTable::build(self.0, self.1)
     }
+}
+
+/// The crate index of each of the `n` library crates (`LoadOptions::libs`, after the std graph) among the crates the
+/// front kept (those with a loaded root; an empty root file has none).
+fn lib_crates(ld: &concorde_load::Loaded, n: usize) -> Vec<Option<u32>> {
+    let loaded =
+        |c: &concorde_load::output::CrateRow| c.root_file != u32::MAX && ld.file_node[c.root_file as usize] != u32::MAX;
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    (0..n)
+        .map(|i| {
+            let id = n_std + i;
+            ld.crates.get(id).filter(|c| loaded(c)).map(|_| ld.crates[..id].iter().filter(|c| loaded(c)).count() as u32)
+        })
+        .collect()
 }
 
 /// The crate index of the user crate: the last one the loader added.

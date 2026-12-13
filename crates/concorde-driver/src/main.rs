@@ -1,10 +1,15 @@
-//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [-O] [-C OPT[=VALUE]]...`: the
-//! whole crate graph the program links, compiled on every run (front half over the full std graph, every body parsed,
+//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [-O] [-C OPT[=VALUE]]...
+//! [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T]`: the whole crate graph the program links,
+//! compiled on every run (front half over the full std graph, every body parsed,
 //! resolved and type-checked, every non-generic function and every generic instance they need lowered, CPU code
 //! generator), ending in a signed Mach-O executable. Of rustc's codegen options, `panic=abort`, `opt-level` (`-O`),
 //! `debug-assertions` and `overflow-checks` change what is built (the last three: the user crate's
 //! `debug_assertions`, `overflow_checks` and `ub_checks` cfgs and its arithmetic's overflow checks); the others are
 //! accepted and ignored.
+//!
+//! A library (`--crate-type lib`, `rlib`, `dylib`, ..., or `#![crate_type = ".."]`) is not compiled on its own: its
+//! build writes a manifest naming its sources and settings (`libs.rs`), and every program that links it compiles it
+//! from source with the rest (`--extern name=manifest`, `--extern name=lib.rs`, or `-L dir` for `extern crate name;`).
 //!
 //! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
@@ -12,6 +17,7 @@
 
 mod bodies;
 mod codegen;
+mod libs;
 mod native;
 mod pipeline;
 mod rss;
@@ -82,6 +88,32 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     v
 }
 
+/// The values of a long option given as `--name value` or `--name=value`, in order.
+fn long_values(args: &[String], name: &str) -> Vec<String> {
+    let mut v = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            i += 1;
+            v.extend(args.get(i).cloned());
+        } else if let Some(x) = args[i].strip_prefix(name).and_then(|x| x.strip_prefix('=')) {
+            v.push(x.to_string());
+        }
+        i += 1;
+    }
+    v
+}
+
+/// `--extern [modifiers:]name[=path]` as `(name, path)` (the modifiers, `priv`, `noprelude`, ..., change nothing here).
+fn extern_arg(e: &str) -> (String, Option<String>) {
+    let (spec, path) = match e.split_once('=') {
+        Some((s, p)) => (s, Some(p.to_string())),
+        None => (e, None),
+    };
+    let name = spec.rsplit(':').next().unwrap_or(spec);
+    (name.to_string(), path)
+}
+
 /// rustc's codegen options as given (`-C name[=value]`, `-Cname[=value]`, `-O` as `opt-level=3`), in order, names with
 /// `_` as `-`.
 struct CodegenOpts(Vec<(String, Option<String>)>);
@@ -138,7 +170,9 @@ impl CodegenOpts {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [-O] [-C OPT[=VALUE]]... | concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [-O] [-C OPT[=VALUE]]... \
+         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] | \
+         concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
@@ -259,7 +293,7 @@ fn main() {
     let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
     let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
     // The user crate's edition (rustc's `--edition`, default 2021 here) and extra `--cfg`s (`name` or `name="value"`).
-    let edition = match args.iter().position(|a| a == "--edition").and_then(|i| args.get(i + 1)) {
+    let edition = match long_values(&args, "--edition").last() {
         Some(e) => e.parse().unwrap_or_else(|_| usage()),
         None => 2021,
     };
@@ -296,6 +330,15 @@ fn main() {
         cfgs,
         lib_dirs: flag_values(&args, "-L"),
         libs: flag_values(&args, "-l"),
+        externs: long_values(&args, "--extern").iter().map(|e| extern_arg(e)).collect(),
+        crate_name: long_values(&args, "--crate-name").pop(),
+        crate_type: long_values(&args, "--crate-type").pop(),
+        out_dir: long_values(&args, "--out-dir").pop(),
+        env_set: long_values(&args, "--env-set")
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
     };
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
@@ -303,6 +346,17 @@ fn main() {
     match mode {
         "build" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
+            // A library: its manifest, nothing compiled (`libs.rs`); no GPU work, so `CONCORDE_BOOT=0` spares the boot.
+            let src = std::fs::read_to_string(&cfg.file).unwrap_or_default();
+            let ty = libs::crate_type(&src, cfg.crate_type.as_deref());
+            if ty != "bin" {
+                cfg.out = out_arg.unwrap_or_default();
+                if let Err(e) = libs::write_manifest(&cfg, &ty) {
+                    eprintln!("concorde: error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
         }
         "scoreboard" => {

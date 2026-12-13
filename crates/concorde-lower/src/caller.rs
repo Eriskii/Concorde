@@ -121,25 +121,31 @@ impl Cx<'_> {
         Some((self.display_path(f), li as u32 + 1, col as u32 + 1))
     }
 
-    /// The path rustc puts in a `Location`: std's sources remapped to `/rustc/<commit>/`, the user's root file as it
-    /// was named on the command line (its directory for the other files of the crate).
+    /// The path rustc puts in a `Location`: std's sources remapped to `/rustc/<commit>/`, the root file of the user
+    /// crate or of a library compiled with it as it was named on its command line (that name's directory for the other
+    /// files of the crate: the crate whose root's directory is the longest prefix of the path names it, as the
+    /// expander's `display_path` for `file!`).
     fn display_path(&self, f: usize) -> String {
         let p = self.prov.refs.corpus.parsed.paths[f].to_string_lossy().to_string();
         if let Some(rest) = p.strip_prefix(RUST_SRC) {
             return format!("/rustc/{RUSTC_COMMIT}/{rest}");
         }
-        let given = std::path::Path::new(&self.user_file);
-        if let Ok(root) = std::fs::canonicalize(given) {
+        let files = std::iter::once(self.user_file.as_str()).chain(self.libs.iter().map(|l| l.file.as_str()));
+        let mut best: Option<(usize, String)> = None;
+        for file in files {
+            let given = std::path::Path::new(file);
+            let Ok(root) = std::fs::canonicalize(given) else { continue };
             if root.to_string_lossy() == p {
-                return self.user_file.clone();
+                return file.to_string();
             }
             if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
                 && let Ok(rel) = std::path::Path::new(&p).strip_prefix(dir)
+                && best.as_ref().is_none_or(|b| dir.as_os_str().len() > b.0)
             {
-                return gdir.join(rel).to_string_lossy().to_string();
+                best = Some((dir.as_os_str().len(), gdir.join(rel).to_string_lossy().to_string()));
             }
         }
-        p
+        best.map_or(p, |b| b.1)
     }
 
     /// The data offset of a `Location` constant (deduplicated); its `filename` is NUL-terminated in rodata.

@@ -311,8 +311,12 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
     if GPU_TRIPPED.contains(&case.path.as_str()) {
         return Err("tripped the GPU watchdog (not built again until fixed)".into());
     }
-    if case.has_aux() {
-        return Err(if case.proc_macro.is_empty() { "aux crate" } else { "proc macro" }.into());
+    // Library aux crates are built (`aux::plan`, `sweep_one`); proc macros and aux binaries are not yet.
+    if !case.proc_macro.is_empty() {
+        return Err("proc macro".into());
+    }
+    if !case.aux_bin.is_empty() {
+        return Err("aux-bin".into());
     }
     let mut args = vec![];
     // As compiletest, every case gets the directory of `rust_test_helpers` as a native search path (`test_helpers_dir`;
@@ -331,7 +335,14 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
         args.push("--cfg".to_string());
         args.push(r);
     }
-    let flags: Vec<String> = case.compile_flags.clone();
+    translate_flags(&case.compile_flags, &mut args, false)?;
+    Ok(args)
+}
+
+/// rustc's `flags` (a test's or an aux crate's `compile-flags`) as `concorde build` arguments appended to `args`, whose
+/// second entry is the edition; `Err` names the first flag the driver has no equivalent for.
+pub fn translate_flags(flags: &[String], args: &mut Vec<String>, lib: bool) -> Result<(), String> {
+    let flags: Vec<String> = flags.to_vec();
     let mut i = 0;
     while i < flags.len() {
         let f = flags[i].as_str();
@@ -399,9 +410,15 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
         } else if value("-D").is_some() || value("-A").is_some() || value("-W").is_some() || value("-F").is_some() {
             // Lint levels.
         } else if let Some(v) = value("--crate-type") {
-            if v != "bin" {
+            // An aux crate is always built as a library (`aux::plan`); the test itself only as a program.
+            if v != "bin" && !lib {
                 return Err(format!("flag: --crate-type {v}"));
             }
+        } else if let Some(v) = value("--crate-name") {
+            args.extend(["--crate-name".to_string(), v]);
+        } else if let Some(v) = value("--extern") {
+            // `--extern name` (found in the aux directory, `-L`) or `--extern name=path`.
+            args.extend(["--extern".to_string(), v]);
         } else if let Some(v) = value("-l") {
             if v.rsplit('=').next() != Some(HELPERS) || !args.iter().any(|a| a == "-L") {
                 return Err("links a C library (-l)".into());
@@ -413,7 +430,7 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
         }
         i += 1;
     }
-    Ok(args)
+    Ok(())
 }
 
 /// Why a `concorde build` failed, as a short group name (no instance names or numbers).
@@ -620,12 +637,35 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
     let out_dir = paths::work_dir().join(format!("sweep-{}-{}", &expected.key[..24], std::process::id()));
     let o = Options::from_case(case, &root, &out_dir);
     let helpers = test_helpers_dir();
-    let args = match plan(case, &o, &src, helpers.as_deref().map_err(String::as_str)) {
+    let mut args = match plan(case, &o, &src, helpers.as_deref().map_err(String::as_str)) {
         Ok(a) => a,
+        Err(why) => return Outcome::new(case, "skip", why, ""),
+    };
+    // Library aux crates: a manifest each (no GPU, no lock), then `-L` / `--extern` for the test's build.
+    let aux_dir = out_dir.join("aux");
+    let aux = match crate::aux::plan(&o, &aux_dir, helpers.as_deref().ok()) {
+        Ok(p) => p,
         Err(why) => return Outcome::new(case, "skip", why, ""),
     };
     let _ = fs::remove_dir_all(&out_dir);
     let _ = fs::create_dir_all(&out_dir);
+    let mut aux_ms = 0;
+    if !aux.steps.is_empty() {
+        let _ = fs::create_dir_all(&aux_dir);
+        for st in &aux.steps {
+            let mut c = Command::new(&cfg.concorde);
+            c.current_dir(&root).arg("build").arg(&st.source).args(&st.args).env("CONCORDE_BOOT", "0");
+            let b = proc::run(&mut c, cfg.build_timeout);
+            aux_ms += b.millis;
+            if !b.success() {
+                let mut x = Outcome::new(case, "build-error", "aux crate", short(b.stderr.trim(), 400));
+                x.build_ms = aux_ms;
+                let _ = fs::remove_dir_all(&out_dir);
+                return x;
+            }
+        }
+        args.extend(aux.main_args);
+    }
     let stem = Path::new(&case.path).file_stem().map_or("test".into(), |s| s.to_string_lossy().into_owned());
     let exe = out_dir.join(stem);
     let build = {
@@ -674,7 +714,7 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
         x.run_ms = run_ms;
         x
     };
-    out.build_ms = build.millis;
+    out.build_ms = build.millis + aux_ms;
     out.reach_stubs = reach_stubs(&build.stderr);
     let _ = fs::remove_dir_all(&out_dir);
     out

@@ -462,6 +462,15 @@ the edition of the item's crate (`mark_derive_edition`: a 2015 field `try` or `d
 (`&pin` stays an `unsupported:` error at the splice; see the agent's report). A re-sweep of 233 tests/ui cases
 (macros, parser, hygiene, async-await, delegation, editions, ..) against front4's: 44 more pass, none fewer.
 
+**Status (2026-12-12, agent "crates").** Several crates (`docs/ARCHITECTURE.md`, "Several crates"): `Options::libs`
+(`concorde_load::LibCrate`: a library compiled from source with the user crate, its `(extern name, lib index)`
+dependencies and compile-time environment), `Options::libs_given` (each library's root as named on its command line)
+and `Options::user_externs` go to the loader (`LoadOptions::libs`, `user_externs`: crate ids after the std graph,
+the user crate last). The expander's `lib_roots` name the libraries' files for `file!` (`display_path`: an exact root,
+else the crate whose root's directory is the longest prefix). Nothing else in the front changed: every stage was
+already generic over crates (`CrateMap`, `crate_infos`: a library's extern prelude is its dependencies, its edition,
+cfgs and `#![no_std]` its own).
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

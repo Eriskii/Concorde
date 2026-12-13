@@ -227,7 +227,8 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     }
 }
 
-/// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
+/// Whether the instance's source is in the user crate or a library compiled with it (drop glue and shims are
+/// compiler-made: never).
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
@@ -237,7 +238,7 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
         },
         _ => return false,
     };
-    cx.f.krate.get(def as usize) == Some(&cx.user_krate)
+    cx.in_user_crates(def)
 }
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
@@ -404,6 +405,7 @@ pub fn lower_all<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
+        libs: env.libs,
         small_reserve: 0,
         coro: Default::default(),
         mangle: Default::default(),
@@ -441,13 +443,10 @@ pub fn lower_all<'a>(
     st.link_libs = cx.link_libs();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
-    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
+    // when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
-        .find(|&d| {
-            cx.w.kind(d) == dk::FN
-                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-                && cx.has_attr(d, "panic_handler")
-        })
+        .find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d) && cx.has_attr(d, "panic_handler"))
         .or_else(|| {
             cx.f.paths
                 .find("std::panicking::panic_handler")

@@ -9,7 +9,7 @@ use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
 use concorde_gpu::{GpuBuffer, MetalContext};
-use concorde_load::{LoadOptions, Loaded, Loader, UserCrate};
+use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
 use std::path::PathBuf;
@@ -22,6 +22,11 @@ pub struct Options {
     pub user: Option<UserCrate>,
     /// The user crate's root file as named on the command line (`file!`), when it differs from `user`'s `root`.
     pub user_given: Option<String>,
+    /// Library crates compiled from source with the user crate (`LoadOptions::libs`), the root file of each as named
+    /// on its command line (`file!`), and the libraries the user crate names (`LoadOptions::user_externs`).
+    pub libs: Vec<LibCrate>,
+    pub libs_given: Vec<String>,
+    pub user_externs: Vec<(String, usize)>,
     /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`.
     pub test: bool,
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
@@ -49,6 +54,9 @@ impl Options {
             library: library.into(),
             user: None,
             user_given: None,
+            libs: vec![],
+            libs_given: vec![],
+            user_externs: vec![],
             test: false,
             lazy: false,
             bodies: false,
@@ -197,6 +205,8 @@ pub fn run_with<R: Send>(
     let loader = Loader::new(opts.threads)?;
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
+    lo.libs = opts.libs.clone();
+    lo.user_externs = opts.user_externs.clone();
     lo.lazy = opts.lazy;
     lo.test = opts.test;
     let mut ld = loader.load(lo)?;
@@ -228,6 +238,7 @@ pub fn run_with<R: Send>(
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
+    ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.

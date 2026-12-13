@@ -1,0 +1,350 @@
+//! Library crates compiled from source in the final build (docs/ARCHITECTURE.md, "Several crates").
+//!
+//! `concorde build lib.rs --crate-type lib` compiles nothing: it writes a small manifest (`lib<name>.rlib` in
+//! `--out-dir`, or the `-o` path) that names the crate's root source, its name, edition, cfgs, overflow checks,
+//! `--extern`s, search directories, compile-time environment and native libraries. A later `concorde build main.rs`
+//! given `--extern name=PATH` (a manifest, or a `.rs` source taken with the main crate's settings) or `-L DIR` (where
+//! `extern crate name;` finds `libname.rlib`) reads the manifests, follows their own externs, and compiles every crate
+//! from source in its one process, as it compiles the std graph. Nothing compiled is kept between runs.
+
+use crate::pipeline::Cfg;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The first line of a manifest.
+pub const MAGIC: &str = "concorde-lib 1";
+
+/// The crates of the sysroot an `extern crate` may name: never looked up in `-L` directories.
+const SYSROOT: &[&str] =
+    &["alloc", "compiler_builtins", "core", "libc", "panic_abort", "panic_unwind", "proc_macro", "std", "test"];
+
+/// One library crate as its manifest describes it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Manifest {
+    pub name: String,
+    /// `--crate-type` (`lib`, `rlib`, `dylib`, ...): every library type is compiled into the program the same way.
+    pub crate_type: String,
+    pub edition: u16,
+    /// The root source file (absolute), and as it was named on the library's command line (`file!`, panic locations).
+    pub root: PathBuf,
+    pub given: String,
+    /// The crate's cfgs beyond the target's: `--cfg`s, `debug_assertions`, `overflow_checks`, `ub_checks`.
+    pub cfgs: Vec<String>,
+    /// `-C overflow-checks` of the library: its arithmetic checks for overflow.
+    pub overflow_checks: bool,
+    /// `--extern name[=path]` (path absolute) and `-L` directories (absolute), for its own dependencies.
+    pub externs: Vec<(String, Option<String>)>,
+    pub search: Vec<String>,
+    /// What `env!` reads in this crate before the process environment: `--env-set`, and the `CARGO_*` and `OUT_DIR`
+    /// variables of its build (Cargo sets them per crate).
+    pub env: Vec<(String, String)>,
+    /// `-l` native libraries the program links because of this crate.
+    pub link: Vec<String>,
+}
+
+fn abs(p: &str) -> String {
+    std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned())
+}
+
+impl Manifest {
+    pub fn to_text(&self) -> String {
+        let mut s = format!("{MAGIC}\n");
+        let mut line = |k: &str, v: &str| {
+            s.push_str(k);
+            s.push('\t');
+            s.push_str(v);
+            s.push('\n');
+        };
+        line("name", &self.name);
+        line("type", &self.crate_type);
+        line("edition", &self.edition.to_string());
+        line("root", &self.root.to_string_lossy());
+        line("given", &self.given);
+        line("overflow-checks", if self.overflow_checks { "1" } else { "0" });
+        for c in &self.cfgs {
+            line("cfg", c);
+        }
+        for (n, p) in &self.externs {
+            line(
+                "extern",
+                &match p {
+                    Some(p) => format!("{n}={p}"),
+                    None => n.clone(),
+                },
+            );
+        }
+        for d in &self.search {
+            line("search", d);
+        }
+        for (k, v) in &self.env {
+            line("env", &format!("{k}={v}"));
+        }
+        for l in &self.link {
+            line("link", l);
+        }
+        s
+    }
+
+    pub fn parse(text: &str) -> Result<Manifest, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some(MAGIC) {
+            return Err("not a concorde library manifest".into());
+        }
+        let mut m = Manifest::default();
+        for l in lines {
+            let Some((k, v)) = l.split_once('\t') else { continue };
+            let pair = |v: &str| v.split_once('=').map(|(a, b)| (a.to_string(), b.to_string()));
+            match k {
+                "name" => m.name = v.into(),
+                "type" => m.crate_type = v.into(),
+                "edition" => m.edition = v.parse().map_err(|_| format!("bad edition `{v}`"))?,
+                "root" => m.root = v.into(),
+                "given" => m.given = v.into(),
+                "overflow-checks" => m.overflow_checks = v == "1",
+                "cfg" => m.cfgs.push(v.into()),
+                "extern" => m.externs.push(match pair(v) {
+                    Some((n, p)) => (n, Some(p)),
+                    None => (v.into(), None),
+                }),
+                "search" => m.search.push(v.into()),
+                "env" => m.env.extend(pair(v)),
+                "link" => m.link.push(v.into()),
+                _ => {}
+            }
+        }
+        if m.name.is_empty() || m.root.as_os_str().is_empty() {
+            return Err("manifest without a name or root".into());
+        }
+        Ok(m)
+    }
+}
+
+/// The value of `#![name = "value"]` in `src` (an inner attribute; any whitespace).
+fn inner_attr(src: &str, name: &str) -> Option<String> {
+    let mut rest = src;
+    while let Some(i) = rest.find("#!") {
+        let after = rest[i + 2..].trim_start();
+        rest = &rest[i + 2..];
+        let Some(a) = after.strip_prefix('[') else { continue };
+        let Some(a) = a.trim_start().strip_prefix(name) else { continue };
+        let Some(a) = a.trim_start().strip_prefix('=') else { continue };
+        let Some(a) = a.trim_start().strip_prefix('"') else { continue };
+        return a.split('"').next().map(str::to_string);
+    }
+    None
+}
+
+/// The crate name rustc gives `file`: `--crate-name`, else `#![crate_name = ".."]`, else the file stem with `-` as `_`.
+pub fn crate_name(file: &Path, src: &str, given: Option<&str>) -> String {
+    given
+        .map(str::to_string)
+        .or_else(|| inner_attr(src, "crate_name"))
+        .unwrap_or_else(|| file.file_stem().map_or("main".into(), |s| s.to_string_lossy().replace('-', "_")))
+}
+
+/// The crate type: `--crate-type`, else `#![crate_type = ".."]`, else `bin`.
+pub fn crate_type(src: &str, given: Option<&str>) -> String {
+    given.map(str::to_string).or_else(|| inner_attr(src, "crate_type")).unwrap_or_else(|| "bin".into())
+}
+
+/// The names of `extern crate NAME` items in `src` (by words: comments and dead code included, which only loads a
+/// crate the program does not use).
+pub fn extern_crates(src: &str) -> Vec<String> {
+    let words: Vec<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let mut v: Vec<String> = vec![];
+    for w in words.windows(3) {
+        if w[0] == "extern" && w[1] == "crate" && w[2] != "self" && !v.iter().any(|x| x == w[2]) {
+            v.push(w[2].to_string());
+        }
+    }
+    v
+}
+
+/// The library step: the manifest of `cfg.file` as a crate of type `ty`, written to `cfg.out`.
+pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
+    let root = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
+    let src = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", cfg.file))?;
+    let name = crate_name(&root, &src, cfg.crate_name.as_deref());
+    let mut env: Vec<(String, String)> = cfg.env_set.clone();
+    for (k, v) in std::env::vars() {
+        if (k.starts_with("CARGO_") || k == "OUT_DIR") && !env.iter().any(|e| e.0 == k) {
+            env.push((k, v));
+        }
+    }
+    env.sort();
+    let m = Manifest {
+        name: name.clone(),
+        crate_type: ty.to_string(),
+        edition: cfg.edition,
+        root,
+        given: cfg.file.clone(),
+        cfgs: cfg.user_cfgs(),
+        overflow_checks: cfg.overflow_checks,
+        externs: cfg.externs.iter().map(|(n, p)| (n.clone(), p.as_deref().map(abs))).collect(),
+        search: cfg.lib_dirs.iter().map(|d| abs(d)).collect(),
+        env,
+        link: cfg.libs.clone(),
+    };
+    let out = if cfg.out.is_empty() {
+        Path::new(cfg.out_dir.as_deref().unwrap_or(".")).join(format!("lib{name}.rlib"))
+    } else {
+        PathBuf::from(&cfg.out)
+    };
+    std::fs::write(&out, m.to_text()).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// The libraries of a build: every crate the user crate names, transitively, each once.
+#[derive(Debug, Default)]
+pub struct Graph {
+    pub libs: Vec<Manifest>,
+    /// Per library: `(extern name, index in libs)` of its dependencies.
+    pub deps: Vec<Vec<(String, usize)>>,
+    /// The user crate's dependencies among the libraries.
+    pub user: Vec<(String, usize)>,
+}
+
+struct Walk<'a> {
+    cfg: &'a Cfg,
+    g: Graph,
+    /// A manifest's (or source's) canonical path -> its index.
+    seen: HashMap<PathBuf, usize>,
+}
+
+impl Walk<'_> {
+    /// The manifest at `path`: a manifest file, or a `.rs` source taken as a library with the main crate's settings.
+    fn manifest(&self, path: &Path) -> Result<Manifest, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("--extern {}: {e}", path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if text.starts_with(MAGIC) {
+            return Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        if path.extension().is_some_and(|e| e == "rs") {
+            let root = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let c = self.cfg;
+            return Ok(Manifest {
+                name: crate_name(&root, &text, None),
+                crate_type: "lib".into(),
+                edition: c.edition,
+                root,
+                given: path.to_string_lossy().into_owned(),
+                cfgs: c.user_cfgs(),
+                overflow_checks: c.overflow_checks,
+                externs: vec![],
+                search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
+                env: c.env_set.clone(),
+                link: vec![],
+            });
+        }
+        Err(format!(
+            "{}: not a library crate (a `.rs` source or a manifest of `concorde build --crate-type lib`)",
+            path.display()
+        ))
+    }
+
+    /// `lib<name>.rlib` (or `.rmeta`, `.dylib`) holding a manifest in one of `search`.
+    fn find(search: &[String], name: &str) -> Option<PathBuf> {
+        for d in search {
+            for ext in ["rlib", "rmeta", "dylib"] {
+                let p = Path::new(d).join(format!("lib{name}.{ext}"));
+                if std::fs::read(&p).is_ok_and(|b| b.starts_with(MAGIC.as_bytes())) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// The dependencies of a crate with root `root`, `--extern`s `externs` and search directories `search`: its
+    /// `--extern`s, then each `extern crate NAME` of its root file that a search directory holds.
+    fn deps(
+        &mut self,
+        root: &Path,
+        externs: &[(String, Option<String>)],
+        search: &[String],
+        depth: u32,
+    ) -> Result<Vec<(String, usize)>, String> {
+        if depth > 64 {
+            return Err("library crates nested more than 64 deep (a cycle?)".into());
+        }
+        let mut wanted: Vec<(String, PathBuf)> = vec![];
+        for (n, p) in externs {
+            let path = match p {
+                Some(p) => PathBuf::from(p),
+                None if SYSROOT.contains(&n.as_str()) => continue,
+                None => Self::find(search, n).ok_or_else(|| format!("--extern {n}: no library `{n}` found"))?,
+            };
+            wanted.push((n.clone(), path));
+        }
+        let src = std::fs::read_to_string(root).unwrap_or_default();
+        for n in extern_crates(&src) {
+            if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
+                continue;
+            }
+            if let Some(p) = Self::find(search, &n) {
+                wanted.push((n, p));
+            }
+        }
+        let mut out = vec![];
+        for (n, path) in wanted {
+            let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            let i = match self.seen.get(&key) {
+                Some(&i) => i,
+                None => {
+                    let m = self.manifest(&path)?;
+                    let i = self.g.libs.len();
+                    self.seen.insert(key, i);
+                    self.g.libs.push(m.clone());
+                    self.g.deps.push(vec![]);
+                    let d = self.deps(&m.root, &m.externs, &m.search, depth + 1)?;
+                    self.g.deps[i] = d;
+                    i
+                }
+            };
+            out.push((n, i));
+        }
+        Ok(out)
+    }
+}
+
+/// The library graph of a build of `root` (the user crate's root file) with `cfg`'s `--extern`s and `-L`s.
+pub fn graph(root: &Path, cfg: &Cfg) -> Result<Graph, String> {
+    let mut w = Walk { cfg, g: Graph::default(), seen: HashMap::new() };
+    let search: Vec<String> = cfg.lib_dirs.iter().map(|d| abs(d)).collect();
+    w.g.user = w.deps(root, &cfg.externs, &search, 0)?;
+    Ok(w.g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_round_trips() {
+        let m = Manifest {
+            name: "foo".into(),
+            crate_type: "lib".into(),
+            edition: 2018,
+            root: "/a/b/foo.rs".into(),
+            given: "b/foo.rs".into(),
+            cfgs: vec!["debug_assertions".into(), "feature=a b".into()],
+            overflow_checks: true,
+            externs: vec![("bar".into(), Some("/x/libbar.rlib".into())), ("baz".into(), None)],
+            search: vec!["/x".into()],
+            env: vec![("CARGO_PKG_NAME".into(), "foo".into())],
+            link: vec!["m".into()],
+        };
+        assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);
+        assert!(Manifest::parse("fn main() {}").is_err());
+    }
+
+    #[test]
+    fn scans_sources() {
+        let src = "#![crate_name = \"bar\"]\n#![crate_type=\"rlib\"]\nextern crate a;\n#[macro_use] extern crate b as c;\nextern crate self as me;\n";
+        assert_eq!(crate_name(Path::new("x/foo-bar.rs"), src, None), "bar");
+        assert_eq!(crate_name(Path::new("x/foo-bar.rs"), "", None), "foo_bar");
+        assert_eq!(crate_name(Path::new("x/foo-bar.rs"), src, Some("q")), "q");
+        assert_eq!(crate_type(src, None), "rlib");
+        assert_eq!(crate_type("", None), "bin");
+        assert_eq!(extern_crates(src), ["a", "b"]);
+    }
+}

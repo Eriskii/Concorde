@@ -154,20 +154,27 @@ impl Expander {
         }
     }
 
-    /// A path as `file!` shows it: relative to the library root when under it; the user crate's root file as it was
-    /// named on the command line, and its other files under that name's directory (`user_root`; the lowerer's
-    /// `Location`s name them the same way).
+    /// A path as `file!` shows it: relative to the library root when under it; a user or library crate's root file as
+    /// it was named on the command line, and its other files under that name's directory (`user_root`, `lib_roots`;
+    /// the crate whose root's directory is the longest prefix of the path names it; the lowerer's `Location`s name
+    /// them the same way).
     pub fn display_path(&self, p: &std::path::Path) -> String {
-        if let Some((root, given)) = &self.user_root {
-            if p == root {
-                return given.clone();
-            }
+        let roots = || self.user_root.iter().chain(self.lib_roots.iter());
+        if let Some((_, given)) = roots().find(|(root, _)| p == root) {
+            return given.clone();
+        }
+        let mut best: Option<(usize, String)> = None;
+        for (root, given) in roots() {
             let given = std::path::Path::new(given);
             if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
                 && let Ok(rel) = p.strip_prefix(dir)
+                && best.as_ref().is_none_or(|b| dir.as_os_str().len() > b.0)
             {
-                return gdir.join(rel).to_string_lossy().to_string();
+                best = Some((dir.as_os_str().len(), gdir.join(rel).to_string_lossy().to_string()));
             }
+        }
+        if let Some((_, s)) = best {
+            return s;
         }
         let s = p.to_string_lossy().to_string();
         match s.find("/library/") {

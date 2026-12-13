@@ -176,6 +176,8 @@ pub struct Expander {
     /// The user crate's root file as loaded (canonical) and as named on the command line: `file!` shows the user's
     /// files the way rustc does, by the name given (`display_path`).
     pub user_root: Option<(std::path::PathBuf, String)>,
+    /// The same for the library crates compiled from source with the user crate (`--extern`, aux crates).
+    pub lib_roots: Vec<(std::path::PathBuf, String)>,
     root_crate: HashMap<u32, u16>,
     by_name: HashMap<u32, Vec<u32>>,
     exports: HashMap<(u16, u32), u32>,
@@ -245,6 +247,7 @@ impl Expander {
             body_pending: vec![],
             files: vec![],
             user_root: None,
+            lib_roots: vec![],
             root_crate,
             by_name: HashMap::new(),
             exports: HashMap::new(),

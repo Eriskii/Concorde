@@ -13,6 +13,7 @@
 //! Setup, once per machine: `concorde-testkit fetch && concorde-testkit index`. Concorde itself is swept with
 //! `concorde-testkit sweep` ([`concorde`]).
 
+pub mod aux;
 pub mod case;
 pub mod concorde;
 pub mod cond;

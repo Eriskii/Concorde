@@ -3,7 +3,7 @@
 #
 #   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
 #
-# Builds the driver, check and front examples, then runs M1-M7, the std hello (two builds byte-identical, the
+# Builds the driver, check and front examples, then runs M1-M8 and M10 (several crates), the std hello (two builds byte-identical, the
 # program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
 # set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
@@ -33,7 +33,7 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-d
     { echo "gates: build failed" >&2; exit 1; }
 
 fail=0
-for set in m1 m2 m3 m4 m5 m6 m7 m8; do
+for set in m1 m2 m3 m4 m5 m6 m7 m8 m10; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)

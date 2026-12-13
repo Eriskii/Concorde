@@ -1,5 +1,5 @@
 //! Externally implementable items (`extern_item_impls`). `#[eii]` or `#[eii(name)]` on a fn or static of the user
-//! crate declares one (its name: the attribute's argument, else the item's own); `#[name]`, or a path to it
+//! crate or one of its libraries declares one (its name: the attribute's argument, else the item's own); `#[name]`, or a path to it
 //! (`#[a::foo]`), on another fn or static implements it. Every use of the declaration is a use of the implementation:
 //! calls and fn pointers (`Cx::func_id`), the static's place (`static_data`: one address for both, as rustc's alias),
 //! and the hidden caller location of a `#[track_caller]` declaration, which its implementation takes. A declaration
@@ -37,9 +37,7 @@ impl Cx<'_> {
     fn eii_build(&self) -> Eii {
         let mut t = Eii::default();
         let items: Vec<u32> = (0..self.w.defs.len() as u32)
-            .filter(|&d| {
-                matches!(self.w.kind(d), dk::FN | dk::STATIC) && self.f.krate.get(d as usize) == Some(&self.user_krate)
-            })
+            .filter(|&d| matches!(self.w.kind(d), dk::FN | dk::STATIC) && self.in_user_crates(d))
             .collect();
         // `(name, module path, decl)`.
         let mut decls: Vec<(String, Vec<String>, u32)> = vec![];

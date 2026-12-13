@@ -386,6 +386,7 @@ probes measured 36-175 ns), and the worst case checked before each commit (`budg
 | `mk_tiny`, `mk_vm_one` | none | about 0 |
 | `mk_resident_N` (thread 0 of each group) | `spin` steps of two loads; the groups in waves of one per core | checked: waves x 2 x spin x 1 us |
 | `mk_vm`, `mk_hy` (thread 0 of each core polls; groups of at most 256) | one step per claim, poll and instruction, `fuel` per core | checked: cores x fuel x 1 us (as if the cores ran one after another) |
+| `vm_gate` (stage interpreter, one thread) and the test kernels `vm_t_*` | none | a lease's slots summed (a gate 1 us, a run op its kernel's steps at its cap, branchy class), checked against 50 ms before each commit |
 | `mk_burn` (`mk_clock`) | at most 400 FMA pairs per thread, 1M threads, 4 dispatches | 2.1 ms measured at full clocks |
 
 Event-gated chains (`chain.rs`, `mtl4.rs`) commit buffers that wait for events the CPU signals; dropping a chain signals

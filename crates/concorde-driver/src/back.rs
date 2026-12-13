@@ -303,7 +303,8 @@ pub(crate) fn back(
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
             let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
-            let after = |tcx: &mut concorde_ty::solve_cpu::Tcx, envs| beside.check(facts, sw, envs, tcx);
+            let after =
+                |tcx: &mut concorde_ty::solve_cpu::Tcx, envs, next: &mut u32| beside.check(facts, sw, envs, tcx, next);
             let after: &AfterImport<'_> = &after;
             let (tr, adts) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later, Some(after)));

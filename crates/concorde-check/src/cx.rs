@@ -267,8 +267,10 @@ pub struct Chk<'w> {
     /// `solve_trait` registers the where-clauses of the impl it selected that still hold inference variables as
     /// obligations of the body (`nested_obligations`; registered obligations set it).
     pub register_nested: bool,
-    /// Distinguishes closure def ids of different chunks run by one worker.
-    pub closure_salt: u32,
+    /// Closure stand-in defs are given out in order from this one (`Some`) by a check whose results no import renumbers
+    /// (the signature consts', checked into the interner the chunks are imported into: its closures take the numbers
+    /// the import would give next), else from the process-wide counter (`closure.rs`).
+    pub closure_next: Option<u32>,
     /// Closure node -> its return type variable; fake closure defs and their printed paths.
     pub closure_ret: FxMap<u32, u32>,
     /// The body block of an `async` closure with a return type (`async |x| -> T { .. }`) -> `T`, its value's type.

@@ -7,8 +7,8 @@ use crate::tok::*;
 /// What one builtin call does, recorded from a shared `&Expander` so that calls can be planned on any thread and
 /// applied later in call order (`Expander::apply_builtin`): the expansion it begins (one context, at the base the
 /// plan was made for), the texts it interns or adds to the source (in the order it asked for them), its output
-/// tokens and its `format_args` record. Applying a plan made right before is what expanding the call in place did:
-/// the same contexts, symbols, source text and tokens.
+/// tokens and its `format_args` record. Applying a plan made right before gives what expanding the call in place
+/// gives: the same contexts, symbols, source text and tokens.
 #[derive(Default)]
 pub struct BuiltinPlan {
     /// Context base the tokens use (the expansion's context, `Emit::new`).

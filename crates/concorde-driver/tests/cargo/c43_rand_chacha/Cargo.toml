@@ -1,0 +1,11 @@
+[package]
+name = "c43_rand_chacha"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rand_chacha = "=0.3.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

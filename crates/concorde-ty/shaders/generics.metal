@@ -43,7 +43,7 @@ kernel void ty_param_fin(
 }
 
 inline uint push_params(
-    device const uint* head, device const uint* size, device const uint* pout, device uint* row,
+    device const uint* head, device const uint* size, device const uint* pout, device uint* row, uint room,
     uint owner, uint count, thread TyFuel* fu
 ) {
     uint g = find_child(head, size, owner, K_GENERICS, fu);
@@ -53,7 +53,7 @@ inline uint push_params(
         FUEL_STEP(fu, f, PUSH_PARAMS);
         uint ck = kind_of(head[c]);
         if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) {
-            if (count < LK) row[count] = pout[c];
+            if (count < room) row[count] = pout[c];
             count++;
         }
         c += size[c];
@@ -61,8 +61,22 @@ inline uint push_params(
     return count;
 }
 
+// The length of every owner's identity argument list (`olist`, compact): its total parameter count (`ginfo.z`), which
+// `ty_ident_req` pads to. Their scan places the lists in the scratch (measure, scan, emit: a list has no fixed width).
+kernel void ty_ident_len(
+    device const uint* olist [[buffer(0)]],
+    device const uint4* ginfo [[buffer(1)]],
+    device uint* len         [[buffer(2)]],
+    constant uint& n         [[buffer(3)]],
+    uint o [[thread_position_in_grid]]
+) {
+    if (o >= n) return;
+    len[o] = ginfo[olist[o]].z;
+}
+
 // Identity argument list of every owner (`olist`, compact): the parent's parameters, then own: `Self`, explicit
-// parameters, synthetic parameters (not lowered yet: errors).
+// parameters, synthetic parameters (not lowered yet: errors). The list goes to `lsc` at `off[o]` (the scan of
+// `ty_ident_len`); one that would end past `cap` sets status bit 1 (a retry with doubled limits).
 kernel void ty_ident_req(
     device const uint* olist [[buffer(0)]],
     device const uint* head  [[buffer(1)]],
@@ -74,6 +88,8 @@ kernel void ty_ident_req(
     device uint* lsc         [[buffer(7)]],
     device atomic_uint* status [[buffer(8)]],
     constant uint& n         [[buffer(9)]],
+    device const uint* off   [[buffer(10)]],
+    constant uint& cap       [[buffer(11)]],
     device atomic_uint* fu_buf [[buffer(30)]],
     uint o [[thread_position_in_grid]]
 ) {
@@ -81,22 +97,24 @@ kernel void ty_ident_req(
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_ident_req, TY_CAP_ty_ident_req);
     thread TyFuel* fu = &tf;
     uint node = olist[o];
-    device uint* row = lsc + o * LK;
+    uint at = off[o];
     uint4 gi = ginfo[node];
+    uint room = (at < cap) ? min(gi.z, cap - at) : 0u;
+    device uint* row = lsc + at;
     uint count = 0u;
     if (gi.y != NONE) {
-        if (kind_of(head[gi.y]) == K_TRAIT) { row[count] = TY_SELF_PARAM; count++; }
-        count = push_params(head, size, pout, row, gi.y, count, fu);
+        if (kind_of(head[gi.y]) == K_TRAIT) { if (count < room) row[count] = TY_SELF_PARAM; count++; }
+        count = push_params(head, size, pout, row, room, gi.y, count, fu);
     }
-    if (kind_of(head[node]) == K_TRAIT) { if (count < LK) row[count] = TY_SELF_PARAM; count++; }
-    count = push_params(head, size, pout, row, node, count, fu);
+    if (kind_of(head[node]) == K_TRAIT) { if (count < room) row[count] = TY_SELF_PARAM; count++; }
+    count = push_params(head, size, pout, row, room, node, count, fu);
     for (uint f = 0u; count < gi.z;) {
         FUEL_STEP(fu, f, IDENT_PAD);
-        if (count < LK) row[count] = TY_ERROR;
+        if (count < room) row[count] = TY_ERROR;
         count++;
     }
-    if (count > LK) { atomic_fetch_or_explicit(&status[0], 1u, memory_order_relaxed); count = LK; }
-    lreq[o] = uint2(o * LK, count);
+    if (count > room) { atomic_fetch_or_explicit(&status[0], 1u, memory_order_relaxed); count = room; }
+    lreq[o] = uint2(room == 0u ? 0u : at, count);
 }
 
 kernel void ty_ident_fin(

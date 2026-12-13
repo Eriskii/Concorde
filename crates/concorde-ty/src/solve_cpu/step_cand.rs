@@ -221,6 +221,10 @@ impl Solver<'_> {
             let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, &vt) };
             args.push(if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r });
         }
+        // Impl parameters left open (a projection of the goal's variables, `<?I as Stream>::Token`, normalized to a
+        // variable of the candidate): with variables in the goal that is ambiguous, as in rustc, which decides them
+        // once the goal's variables are known (rule 700); without, T1 lowered something short (step_trait).
+        let status = if status == Status::Ok && args.contains(&UNSET) && w.ng > 0 { Status::Ambig } else { status };
         if status == Status::Ok && args.contains(&UNSET) {
             return Answer::err(Why::Unbound);
         }

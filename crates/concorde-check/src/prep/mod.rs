@@ -542,9 +542,9 @@ impl<'a> WorldRefs<'a> {
 }
 
 /// Traits in scope beyond the module's, by def (the checker adds those of a body's def and of its parents): the traits
-/// declared inside fn bodies, by the fn whose body (directly) holds them; the trait of a trait impl, by the impl, which
-/// is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display for WrappedIndex`
-/// calls `Display::fmt` without a `use`). And the traits the `use`s of a body's blocks bring (`use core::fmt::Write;`
+/// declared inside fn, const and static bodies, by the def whose body (directly) holds them; the trait of a trait impl,
+/// by the impl, which is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display
+/// for WrappedIndex` calls `Display::fmt` without a `use`). And the traits the `use`s of a body's blocks bring (`use core::fmt::Write;`
 /// in rustc_demangle's `print_quoted_escaped_chars`), in scope in that block only: by the body's def and the block
 /// (`Facts::block_traits`, onto the flat body by `records::apply`), and by every def declared inside the block (an item
 /// of a block sees the block's `use`s), with its own items through the checker's walk up the parents.
@@ -563,9 +563,11 @@ fn body_traits(
             v.push(t);
         }
     };
+    // Also in a const's or static's body: displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
+    // for E { .. } }` calls `a.__displaydoc_display()` in the impl.
     for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
         let p = dump.defs[d.parent as usize];
-        if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
+        if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
             out.entry(p.id).or_default().push(d.id);
         }
     }

@@ -1,0 +1,12 @@
+[package]
+name = "c50_anyhow_thiserror"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+thiserror = "=2.0.21"
+
+# Not a member of the Concorde workspace.
+[workspace]

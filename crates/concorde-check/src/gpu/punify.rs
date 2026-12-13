@@ -1,4 +1,4 @@
-//! Parallel unification (docs/TYPES.md, "The GPU-resident check", step b): a drain as passes over every queued pair
+//! Parallel unification (docs/TYPES.md, "The GPU-resident check"): a drain as passes over every queued pair
 //! of a round, each pair on a thread of its own (`shaders/check_punify.metal` mirrors this file). The CPU twin runs
 //! the threads one after another, which is one of the orders the GPU may take.
 //!

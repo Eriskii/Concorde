@@ -21,10 +21,10 @@ pub const EMPTY_LIST: u32 = 1;
 /// | `ARRAY` | element type | const (list id) |
 /// | `SLICE`, `PTR_*`, `REF*` | pointee | |
 /// | `FN_DEF` | DefId | args list |
-/// | `FN_PTR` | list `[header, inputs.., output]` (`header`: `fnh::*`) | |
+/// | `FN_PTR` | list `[header, inputs.., output]` (`header`: `fnh::*`) | binder signature (`binder.rs`) or 0 |
 /// | `ADT` | DefId | args list |
 /// | `FOREIGN` | DefId | |
-/// | `DYN` | list, see `dynl` | |
+/// | `DYN` | list, see `dynl` | binder signature (`binder.rs`) or 0 |
 /// | `PARAM` | index | name symbol |
 /// | `ALIAS_PROJ` | assoc item DefId | args list `[Self, trait args.., own args..]` |
 /// | `ALIAS_OPAQUE` | arena node of the `impl Trait` | args list |
@@ -295,7 +295,10 @@ pub mod attr {
     ];
     /// Index of `Output` in the symbol table the shaders get (after the attribute names).
     pub const SYM_OUTPUT: usize = 32;
-    pub const N_SYMS: usize = 33;
+    /// Indices of the lifetime names `static` and `_` (`'static`, `'_`; binder signatures, `binder.rs`).
+    pub const SYM_STATIC: usize = 33;
+    pub const SYM_ANON: usize = 34;
+    pub const N_SYMS: usize = 35;
     pub const LANG: u32 = 0;
     pub const INTRINSIC: u32 = 1;
     pub const ALLOW_INCOHERENT_IMPL: u32 = 2;

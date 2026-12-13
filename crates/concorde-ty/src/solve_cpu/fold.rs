@@ -115,7 +115,6 @@ impl Tcx {
     /// The type `t` with its kids replaced by `new` (same length and order as `kids`).
     pub fn rebuild(&mut self, t: u32, new: &[u32]) -> u32 {
         let [k, a, b, _] = self.ents[t as usize];
-        let _ = b;
         match k {
             tk::TUPLE => self.tuple(new),
             // A type in the length slot (a type variable that stood for a const parameter) would be read as a list
@@ -137,7 +136,8 @@ impl Tcx {
                 let mut v = vec![self.list(a)[0]];
                 v.extend_from_slice(new);
                 let l = self.intern_list(&v);
-                self.mk(k, l, 0)
+                // The binder signature (`binder.rs`) names paths, which the new kids keep.
+                self.mk(k, l, b)
             }
             tk::DYN => {
                 let mut v = self.list(a).to_vec();
@@ -148,7 +148,7 @@ impl Tcx {
                     pair[1] = new[na + i];
                 }
                 let l = self.intern_list(&v);
-                self.mk(k, l, 0)
+                self.mk(k, l, b)
             }
             _ => t,
         }

@@ -23,6 +23,8 @@ enum Lk {
     Dyn,
     /// A const: `[VALUE, ty, lo, hi]`, `[PARAM, ..]`, `[UNEVAL, node, args list, 0]`, `[ERROR, ..]`.
     Const,
+    /// Plain words: the binder signature of a fn pointer or `dyn` type (`concorde_ty::binder`).
+    Words,
 }
 
 /// The shared prefix: ids below these are the same in every copy.
@@ -154,8 +156,8 @@ impl<'a> Export<'a> {
             | tk::ALIAS_OPAQUE
             | tk::ALIAS_INHERENT
             | tk::ALIAS_FREE => (a, self.list(b, Lk::Args)),
-            tk::FN_PTR => (self.list(a, Lk::FnPtr), b),
-            tk::DYN => (self.list(a, Lk::Dyn), b),
+            tk::FN_PTR => (self.list(a, Lk::FnPtr), self.list(b, Lk::Words)),
+            tk::DYN => (self.list(a, Lk::Dyn), self.list(b, Lk::Words)),
             tk::INFER => {
                 let n = self.vars.len() as u32;
                 (*self.vars.entry(a).or_insert(n), b)
@@ -209,6 +211,7 @@ impl<'a> Export<'a> {
                     self.memo.stack[at + i + 1] = v;
                 }
             }
+            Lk::Words => self.memo.stack.extend_from_slice(src),
             Lk::Const => {
                 self.memo.stack.extend_from_slice(src);
                 match src.first().copied() {
@@ -405,7 +408,8 @@ impl<'a> Import<'a> {
         }
         let [k, a, b] = d.tys[i];
         let (a, b) = match k {
-            tk::TUPLE | tk::FN_PTR | tk::DYN => (self.list(d, m, a), b),
+            tk::TUPLE => (self.list(d, m, a), b),
+            tk::FN_PTR | tk::DYN => (self.list(d, m, a), self.list(d, m, b)),
             tk::ARRAY => (self.ty(d, m, a), self.list(d, m, b)),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.ty(d, m, a), b),
             // A closure type whose stand-in def the chunk did not list (a closure of a body that gave up) is
@@ -465,6 +469,7 @@ impl<'a> Import<'a> {
                     self.stack[at + j + 1] = v;
                 }
             }
+            Lk::Words => self.stack.extend_from_slice(src),
             Lk::Const => {
                 self.stack.extend_from_slice(src);
                 match src.first().copied() {

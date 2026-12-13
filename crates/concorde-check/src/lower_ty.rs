@@ -169,7 +169,9 @@ impl Chk<'_> {
                 l.extend_from_slice(ins);
                 l.push(out);
                 let lid = self.s.tcx.intern_list(&l);
-                self.mk(tk::FN_PTR, lid, 0)
+                // Which regions are bound by the pointer's own `for<..>` (or elided in its inputs): `b`.
+                let sig = self.binder_sig(bi, n);
+                self.mk(tk::FN_PTR, lid, sig)
             }
             _ => {
                 self.unsupported(bi, "type kind");

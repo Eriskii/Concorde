@@ -25,10 +25,23 @@ harness::World                                std graph + resolve + lower (stand
   is `(kind, a, b)`, `flags` is the OR of the children's flags plus the type's own (`consts::tf`: `HAS_PARAM`,
   `HAS_PROJ`, `HAS_ERROR`, `HAS_INFER`, `HAS_OPAQUE`, `HAS_UNSUPPORTED`). Equal types have equal ids.
 * **List** = `u32` elements in `pool`; the word before an id is the length, the id is the pool offset of element 0, id 1 is
-  the empty list. Fn pointers are `FN_PTR(list [header, inputs.., output])` (`fnh::*`: unsafe, variadic, ABI code),
+  the empty list. Fn pointers are `FN_PTR(list [header, inputs.., output], binder signature)` (`fnh::*`: unsafe, variadic, ABI code),
   tuples, ADT / projection arguments and consts are lists too. A generic argument is a type id or, with bit 31 set
   (`CONST_TAG`), a const; a const is a list `[kind, x, y, z]` (`consts::ck`: value `[VALUE, ty, lo32, hi32]`, param
   `[PARAM, index, name, 0]`, unevaluated, error).
+* **Binder signatures.** The `b` word of a `FN_PTR` or `DYN` entry is 0, or a list naming the region positions of the
+  type that its own binder binds (`binder.rs`; rustc's `for<'a>` after region erasure and anonymization, which
+  `TypeId`, selection and `type_name` see). Entries `[len << 8 | var, step_1, .., step_len]`, sorted by their steps, the
+  variables numbered by first occurrence. A child step is a kid index in `Tcx::kids` order (fn pointer: inputs, output;
+  tuple: elements; ADT: arguments; reference, pointer, slice, array: 0; trait object: the principal's arguments, then
+  the binding terms in the list's order); the last step `binder::R | s` names a region slot (a reference's region `s =
+  0`, an ADT's or the principal's lifetime parameter `s`, the object's region bound `s = 0xFFFF`). Paths never pass a
+  parameter, an inference variable, a projection or an alias, so substitution keeps `b` (`Tcx::rebuild`). A region
+  bound by an inner fn pointer or object is in the inner type's list; one bound by an outer type is in the outer list
+  (its path goes through the inner type), and the inner type has it as erased: what a call instantiates it to. The list
+  `[binder::OVERFLOW]` stands for a signature longer than `binder::MAX_ENTRIES` entries of `MAX_STEPS` steps (none on
+  the std graph). Unification in bodies ignores `b` (regions are erased there); the solver's matches compare it (rustc's
+  leak check: `impl Tr for fn(&'static u8)` does not apply to `for<'a> fn(&'a u8)`).
 * **Preseeded ids** (`consts::ty`): bool, char, str, `!`, the ints, uints, floats, error, `()`, `Self`, and one `ERROR(r)` per
   unsupported-construct reason (`consts::err`). An `ERROR` leaf with reason > 0 marks "not lowered yet" (flag
   `HAS_UNSUPPORTED`); reason 0 is a real error (unresolved path).
@@ -72,8 +85,10 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    Reader>::Offset`) lowers to `UnitHeader<R, <R as Reader>::Offset>`, `Try: FromResidual` to `Try:
    FromResidual<<Self as Try>::Residual>`, and a default that names an earlier defaulted parameter reads that
    parameter's copy. In a copy made for a trait ref, `Self` is the ref's self type and the trait's parameter `k` its
-   argument `k`. Templates with a const argument or array length are not copied (they read the owner's const
-   parameters through `find_const_param`); such a use keeps `{unsupported:default-params}`.
+   argument `k`. A const argument or array length in a template that is a literal or a path is copied, and in the
+   copy a path naming a const parameter reads the use site's argument (`env_arg`; `Foo<4>` with `T = [u8; N]` is
+   `Foo<4, [u8; 4]>`); a template with a const expression is not copied (it reads the owner's const parameters
+   through `find_const_param`), and such a use keeps `{unsupported:default-params}`.
    A type path that names a trait is a bare trait object (editions 2015 and 2018): its kids are the trait's
    arguments (explicit, then defaults; the inputs' tuple of `Fn(A) -> R`) and the binding terms (`bare_trait_kids`,
    `winfo.z = 8`), and the round makes the `DYN` list of `dyn Trait` from them (`docs/TYPES.md` rule 440).
@@ -101,6 +116,22 @@ which layout needs for niches, is read from the call's tokens by `dump::pattern:
 field as `{pattern T}`, as the oracle does. In an impl header (`impl Copy for pattern_type!(*const T is !null)`, in
 `core::pat` and `core::marker`) the splice leaves the call unexpanded: as its base type the impl would duplicate the
 base type's own impl, or (`pattern_type!(T is !null)`) become a blanket impl.
+
+## Binder signatures (`binder.rs`, `shaders/binder.metal`)
+
+After the instance rounds, one group (`fuel::BINDERS`): `ty_binder` over every W node (instances included) computes the
+signature of each *holder* (op `FN_PTR`, `DYN`, or a bare trait object's `PATH` with `winfo.z = 8`) from the syntax:
+mode 0 counts its words, an exclusive scan places them, mode 1 writes them (at most `binder_words(lim)` in all; past it
+status bit 1024 and a retry with doubled limits) and their list requests at W positions, one interning round makes the
+lists, and `ty_binder_fin` stores each list id in `wleaf[w].w`, which `ty_step_a` uses as the `b` word of the holder's
+type. The walk is `binder::signature` (the CPU twin, `ArenaSyntax`; bodies run it too, `concorde-check`
+`binder_body.rs`), loop for loop: the subtree's region positions (references, ADT lifetime parameters, a trait object's
+principal lifetimes and region bound), each resolved to a `for<..>` parameter of the innermost fn pointer or trait
+bound that declares it, a fresh variable of the innermost elision scope (fn pointer or `Fn(..)` sugar) when elided in
+its inputs, its output's elision lifetime when elided in the output, the referring reference's region for an object
+lifetime default; those of the root's own binder get their path. Fuel sites `BND_*`, kernel cap `ty_binder` (65 steps
+on the std graph). `tests/binder.rs`: a tiny crate against hand-written lists, the std graph's headers with the GPU's
+lists equal to the twin's.
 
 ## T2 (`index.rs`, `shaders/index.metal`)
 

@@ -14,11 +14,10 @@ pub(crate) const WAVE_NODES: usize = 4000;
 
 pub(crate) const WAVE_BODIES: usize = 64;
 
-/// Whether the type checker's rounds run on the GPU. Off by default until the lockstep kernels implement the typing
-/// rules the CPU checker gained for M2 (const inference variables, bindings from ambiguous answers, operator and probe
-/// changes; docs/TYPES.md): on main they decide items with the old rules, so their results differ from `run_typed`
-/// (std hello 93.6% clean against 97.5%, M2 12/18 against 16/18), and the CPU path is also faster (121 against
-/// 213-296 ms on 8 threads). The GPU path comes back on when it equals the CPU path again.
+/// Whether the type checker's rounds run on the GPU (`CONCORDE_CHECK_GPU=1`). Off by default until the lockstep
+/// kernels implement the typing rules the CPU checker has (const inference variables, bindings from ambiguous answers,
+/// operator and probe changes; docs/TYPES.md): they decide items with older rules, so their results differ from
+/// `run_typed`, and the CPU path is also faster. The GPU path comes back on when it equals the CPU path again.
 pub(crate) fn check_on_gpu() -> bool {
     std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
 }

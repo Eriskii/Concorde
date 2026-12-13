@@ -563,7 +563,7 @@ pub(crate) fn back(
             t.pending = Some(pending_rx);
         }
         let env_a = lw.env(p.tcx, &world.ctx, adts.0.clone(), None, ahead.lower.take());
-        let lo_a = lw.opts(vec![], shards, Some(crate::codegen::missing_of), ho.lowering);
+        let lo_a = lw.opts(vec![], shards, ho.lowering);
         // The expander goes back to the program's front: the second part reads a copy of it (made beside the check, or
         // here beside the first part).
         let span = trace::span("lower (what the macro host's main reaches)");
@@ -620,7 +620,7 @@ pub(crate) fn back(
                 let tcx = prior_a.tcx.clone();
                 let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
                 let env = lw.env(tcx, &ctx, adts.0, prior, None);
-                let lo = lw.opts(roots, shards, None, true);
+                let lo = concorde_lower::Opts { import_check: None, ..lw.opts(roots, shards, true) };
                 let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
                 let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
                 if ls.prior_funcs == 0 {
@@ -639,7 +639,7 @@ pub(crate) fn back(
     }
     let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
-    let lo = lw.opts(roots, shards, Some(crate::codegen::missing_of), keep);
+    let lo = lw.opts(roots, shards, keep);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
@@ -781,14 +781,10 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn opts(
-        &self,
-        roots: Vec<u32>,
-        shards: usize,
-        import_check: Option<fn(&[String]) -> Vec<bool>>,
-        keep: bool,
-    ) -> concorde_lower::Opts {
+    /// Lowering asks which imports libSystem lacks beside its merge (`codegen::missing_of`).
+    fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
         let (keep_going, threads) = (self.cfg.keep_going, self.cfg.threads);
+        let import_check = Some(crate::codegen::missing_of as _);
         concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep }
     }
 }

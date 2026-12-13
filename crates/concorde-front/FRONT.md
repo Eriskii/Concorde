@@ -443,7 +443,13 @@ after resolve). `REUSE_ITEM`'s payload is a symbol (`concorde-load` `payload.rs`
 delegation run-pass: 25 of 25 (0 before; 5 "passed" before front4 by ignoring the `reuse`); of the check-pass ones,
 `impl-reuse-pass.rs` does not parse (`reuse unsafe impl`, `reuse const impl`) and `fn-header.rs` needs its aux
 crate. `for await` compiles (`concorde-check` `prep/for_await.rs`, TYPES.md rule 189; tests/ui `async-await/for-await*`
-2/2).
+2/2). The expander leaves a block-like `$e:expr` fragment unwrapped (`concorde-expand` `plan::wrap::block_like`): rustc
+decides statement and match-arm boundaries looking through the invisible parentheses, so `parser/macro/
+statement-boundaries.rs` passes; the front digest is `d222a740da033112` since (145 std fragments lost their
+parentheses: 290 tokens, 114 merged nodes; defs, imports, entries and paths are the same). Derive output is lexed in
+the edition of the item's crate (`mark_derive_edition`: a 2015 field `try` or `dyn`). Not done: pin ergonomics
+(`&pin` stays an `unsupported:` error at the splice; see the agent's report). A re-sweep of 233 tests/ui cases
+(macros, parser, hygiene, async-await, delegation, editions, ..) against front4's: 44 more pass, none fewer.
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

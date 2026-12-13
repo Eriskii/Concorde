@@ -1591,6 +1591,13 @@ Further items of check7's (rule numbers 320-339 being used up):
   from the `repr` attribute) matches `(*self, *other)` and compares the fields by value, rustc's `{ self.0 } == {
   other.0 }` (it compared references into the packed struct, which can be misaligned: tests/ui
   `deriving-with-repr-packed-3`).
+- **Specialization needs implied where-clauses** (`solve_cpu/step_trait.rs`, `spec_winnow`): an impl with a strictly
+  more specific header drops a more general one only when the `SPEC` goal holds (it implies the general impl's
+  where-clauses), as equal headers already required; rustc's specialization graph holds overlapping impls only.
+  `impl Foo for Vec<Box<i32>>` beside `impl<T: MyCopy> Foo for Vec<T>` without `Box<i32>: MyCopy` leaves `Vec<?T>:
+  Foo` ambiguous until `?T` is known (it took the `Box<i32>` impl, and `x.push(0_i32)` pushed an `i32` into a
+  `Vec<Box<i32>>`: tests/ui `method-two-trait-defer-resolution-2`). The oracle and std hello's function list are
+  unchanged.
 
 ## T5: const eval
 

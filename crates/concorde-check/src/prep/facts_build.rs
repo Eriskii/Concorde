@@ -333,6 +333,30 @@ pub fn stability(d: &Dump<'_>) -> Stability {
             end = hash;
         }
     }
+    // `#[rustc_legacy_const_generics(i, ..)]` on fns (core_arch's intrinsics: `vshrn_n_u16(a, 4)` passes the const
+    // generic argument `4` at argument position 1). The attributes are a fn's first children.
+    let sym = d.c.sym_bytes_fn();
+    let (head, size, payload) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.payload.as_slice());
+    let tok_hi = parsed.ast.tok_hi.as_slice();
+    for def in &d.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || def.node as usize >= n_nodes {
+            continue;
+        }
+        let node = def.node as usize;
+        let end = node + size[node].max(1) as usize;
+        let mut c = node + 1;
+        while c < end && concorde_syntax::ast::kind_of(head[c]) == k::ATTR {
+            if *sym(payload[c]) == *b"rustc_legacy_const_generics" {
+                let pos: Vec<u32> = (tok_lo[c] as usize..(tok_hi[c] as usize).min(n_tok))
+                    .filter_map(|t| std::str::from_utf8(p.get(t)).ok()?.parse::<u32>().ok())
+                    .collect();
+                if !pos.is_empty() {
+                    f.legacy_const.insert(def.id, pos);
+                }
+            }
+            c += size[c].max(1) as usize;
+        }
+    }
     // The methods of an unstable trait are unstable under its feature (unless marked themselves).
     for def in &d.defs {
         if def.kind == dk::ASSOC_FN
@@ -383,10 +407,11 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     f
 }
 
-/// What `stability` finds: `Facts::unstable`, `crate_features` and `crate_edition`.
+/// What `stability` finds: `Facts::unstable`, `crate_features`, `crate_edition` and `legacy_const`.
 #[derive(Default)]
 pub struct Stability {
     pub unstable: FxMap<u32, String>,
+    pub legacy_const: FxMap<u32, Vec<u32>>,
     pub crate_features: Vec<Vec<String>>,
     pub crate_edition: Vec<u16>,
 }

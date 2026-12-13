@@ -312,6 +312,16 @@ impl<'a> Flattener<'a> {
                 (false, _) => v,
             };
         }
+        // An ABI string (`extern "C"`): its code plus one (`concorde_ty::consts::ABI_NAMES`, "other" when unknown), as
+        // the header kernels read it; 0 for a bare `extern`.
+        if kd == k::ABI && a.payload[i] != NONE {
+            let t = a.payload[i] as usize;
+            let txt = ex.src.text(ex.toks.lo[t], ex.toks.hi[t]);
+            let inner = txt.get(1..txt.len().saturating_sub(1)).unwrap_or_default();
+            let names = &concorde_ty::consts::ABI_NAMES;
+            let code = names[..names.len() - 1].iter().position(|n| n.as_bytes() == inner).unwrap_or(names.len() - 1);
+            self.b.litval[me as usize] = code as u64 + 1;
+        }
         if kd == k::E_LIT {
             let (c, s) = self.lit_class(a.payload[i]);
             self.b.lit[me as usize] = c;

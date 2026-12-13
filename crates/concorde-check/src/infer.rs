@@ -67,6 +67,9 @@ pub struct Infer {
     /// Failed unifications: `(origin, a, b)` of the pair that failed (the first `MAX_FAILS`; `st.mismatches` counts
     /// all). A failure is a type error of the program, or a gap of this checker: the body is not clean.
     pub fails: Vec<(u32, u32, u32)>,
+    /// Failed unifications with a side the header lowering left unsupported (lenient: their bodies' errors are,
+    /// rule 500).
+    pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
     /// Set when a unification failed during the current drain (the pair is in `last_fail`).
     pub last_fail: Option<(u32, u32)>,
@@ -96,6 +99,7 @@ impl Infer {
             cur_node: UNSET,
             step_org: UNSET,
             fails: vec![],
+            gaps: vec![],
             st: InferStats::default(),
             last_fail: None,
             step_budget: 50_000_000,
@@ -398,10 +402,11 @@ impl Infer {
                 }
                 let y = s.shallow(tcx, y);
                 let fl = tcx.flags(y);
-                if fl & tf::HAS_UNSUPPORTED != 0 {
+                // (Types the CPU made, `prep/synth`'s, carry `HAS_ERROR` only: the leaf's reason says it.)
+                if fl & tf::HAS_UNSUPPORTED != 0 || (tcx.kind(y) == tk::ERROR && tcx.ent(y)[1] != 0) {
                     return true;
                 }
-                if fl & tf::HAS_INFER != 0 && tcx.as_infer(y).is_none() {
+                if fl & (tf::HAS_INFER | tf::HAS_ERROR) != 0 && tcx.as_infer(y).is_none() {
                     kids.clear();
                     tcx.kids(y, &mut kids);
                     stack.extend_from_slice(&kids);
@@ -410,7 +415,14 @@ impl Infer {
             false
         };
         let gap = !crate::errors::strict_all() && (unsup(self, p) || unsup(self, t));
-        if self.fails.len() < MAX_FAILS && !never(self, p) && !never(self, t) && !gap {
+        if never(self, p) || never(self, t) {
+            return;
+        }
+        if gap {
+            if self.gaps.len() < MAX_FAILS {
+                self.gaps.push((o, p, t));
+            }
+        } else if self.fails.len() < MAX_FAILS {
             self.fails.push((o, p, t));
         }
     }

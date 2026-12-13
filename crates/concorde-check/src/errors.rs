@@ -37,6 +37,10 @@ pub mod ek {
     pub const INFER_LEFT: u8 = 11;
     /// The solver cannot answer `T: Trait` (overflow, an unsupported type, a builtin it lacks).
     pub const SOLVER: u8 = 12;
+    /// Bit on a kind: an error of a group whose strict check is off by default (`Chk::lenient`, rules 253-254 and
+    /// 500-519): listed by `CONCORDE_TYPE_ERRORS` (and only recorded then), never failing a build or making a body
+    /// unclean; `CONCORDE_STRICT_ALL=1` makes them errors.
+    pub const LENIENT: u8 = 0x80;
     pub const N: usize = 13;
     pub const NAMES: [&str; N] = [
         "?",
@@ -78,12 +82,24 @@ pub struct TypeErr {
 pub const MAX_PER_BODY: usize = 8;
 
 impl Chk<'_> {
-    /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's).
+    /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's); one of a lenient group as such.
     pub fn type_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
-        if node != UNSET && self.body_of(node) == bi && self.lenient(bi, node) {
+        let off = (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
+            || (kind == ek::MISMATCH && self.alias_gap(bi, a, b));
+        self.push_err(bi, if off { kind | ek::LENIENT } else { kind }, node, a, b);
+    }
+
+    /// Records an error of a group that is off by default (`ek::LENIENT`), an error with `CONCORDE_STRICT_ALL=1`.
+    pub fn type_err_off(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
+        self.push_err(bi, if strict_all() { kind } else { kind | ek::LENIENT }, node, a, b);
+    }
+
+    fn push_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
+        let lenient = kind & ek::LENIENT;
+        if lenient != 0 && !listing() {
             return;
         }
-        let n = self.errs.iter().filter(|e| e.body == bi as u32).count();
+        let n = self.errs.iter().filter(|e| e.body == bi as u32 && e.kind & ek::LENIENT == lenient).count();
         if n < MAX_PER_BODY {
             self.errs.push(RawErr { body: bi as u32, kind, node, a, b });
         }
@@ -103,8 +119,27 @@ impl Chk<'_> {
                 o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
                 g => (self.body_of(g), g),
             };
-            if bi < self.bi.len() && !self.lenient(bi, node) {
+            if bi < self.bi.len() {
                 self.type_err(bi, ek::MISMATCH, node, a, b);
+            }
+        }
+        // Mismatches with a side the header lowering left unsupported (`Infer::fail`): recorded whether listed or not,
+        // their bodies' errors are lenient (`typed.rs`, rule 500); errors with `CONCORDE_STRICT_ALL=1`.
+        for (o, a, b) in std::mem::take(&mut self.inf.gaps) {
+            let (bi, node) = match o {
+                UNSET => continue,
+                o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
+                g => (self.body_of(g), g),
+            };
+            if bi >= self.bi.len() {
+                continue;
+            }
+            if strict_all() {
+                self.type_err(bi, ek::MISMATCH, node, a, b);
+            } else if self.errs.iter().filter(|e| e.body == bi as u32 && e.kind & ek::LENIENT != 0).count()
+                < MAX_PER_BODY
+            {
+                self.errs.push(RawErr { body: bi as u32, kind: ek::MISMATCH | ek::LENIENT, node, a, b });
             }
         }
         for i in 0..self.pend.len() {
@@ -125,7 +160,9 @@ impl Chk<'_> {
                         // Ambiguous on types inference settled completely: the solver's gap (rustc decides it:
                         // overlapping impls of a `#[marker]` trait), not "type annotations needed"; off by default
                         // (rule 254).
-                        _ if !strict_all() && !self.args_open(&args) => {}
+                        _ if !self.args_open(&args) => {
+                            self.type_err_off(p.body as usize, ek::STUCK, node, p.kind as u32, p.a)
+                        }
                         _ => self.type_err(p.body as usize, ek::STUCK, node, p.kind as u32, p.a),
                     }
                     continue;
@@ -138,13 +175,25 @@ impl Chk<'_> {
     /// Whether the errors at global node `g` of body `bi` belong to a group whose strict check is off by default
     /// (`CONCORDE_STRICT_ALL=1` turns it on): a destructuring assignment (`(a, .., b) = t`, `[c, ..] = a`, `(..) = t`),
     /// whose left side the checker types as an expression (a `..` is a `RangeFull`, `_` has no type), so its mismatches
-    /// are its own; the lowering destructures by the right side's type (docs/TYPES.md, rule 253).
+    /// are its own; the lowering destructures by the right side's type (docs/TYPES.md, rule 253). Also a reference
+    /// pattern under `ref_pat_eat_one_layer_2024` (rule 502).
     fn lenient(&self, bi: usize, g: u32) -> bool {
-        if g == UNSET || strict_all() {
+        if strict_all() {
+            return false;
+        }
+        if g == UNSET {
             return false;
         }
         let b = self.bodies[bi];
         let mut n = g - self.bi[bi].base;
+        // A reference pattern under the unstable `ref_pat_eat_one_layer_2024(_structural)`, which lets `&` / `&mut`
+        // match an inherited reference (`Some(&mut x)` against `&mut Some(0)`): the checker has its stable rules only.
+        if b.kind[n as usize] == k::PAT_REF
+            && (self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
+                || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural"))
+        {
+            return true;
+        }
         for _ in 0..256 {
             let p = b.parent[n as usize];
             if p == UNSET {
@@ -160,6 +209,32 @@ impl Chk<'_> {
             n = p;
         }
         false
+    }
+
+    /// A mismatch with a type parameter on one side in a crate that enables `trait_alias`: the solver does not
+    /// elaborate a trait alias's where-clauses (`x: &impl SendEqAlias<i32>` with `trait SendEqAlias<T> = Send where T:
+    /// PartialEq<Self>` makes `22_i32 == *x` select `PartialEq<i32>`), off by default (rule 501).
+    fn alias_gap(&mut self, bi: usize, a: u32, b: u32) -> bool {
+        if strict_all() || !self.crate_feature(bi, "trait_alias") {
+            return false;
+        }
+        [a, b].into_iter().any(|t| {
+            t != UNSET && t != 0 && t & CONST_TAG == 0 && {
+                let r = self.resolve(t);
+                self.s.tcx.flags(r) & concorde_ty::consts::tf::HAS_PARAM != 0
+            }
+        })
+    }
+
+    /// Whether type `t` of body `bi`, resolved and normalized, holds a construct the header lowering left unsupported
+    /// (`{unsupported:impl-trait}`: a nested `impl Trait`, an `impl Trait` type alias, a default with const parameters).
+    pub(crate) fn unsupported_side(&mut self, bi: usize, t: u32) -> bool {
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 {
+            return false;
+        }
+        let r = self.resolve(t);
+        let r = self.norm_now(bi, r);
+        unsupported_leaf(&self.s.tcx, r)
     }
 
     /// Whether pending item `i` is a `Sized` / `MetaSized` / `PointeeSized` obligation on a type still unknown: rustc's
@@ -218,7 +293,7 @@ impl Chk<'_> {
             Printer::new(c.s.tcx.view(), c.f).ty(r)
         };
         let path = |c: &Self, d: u32| c.f.paths.get(d as usize).cloned().unwrap_or_else(|| format!("def{d}"));
-        match e.kind {
+        match e.kind & !ek::LENIENT {
             ek::MISMATCH => format!("mismatched types: `{}` and `{}`", ty(self, e.a), ty(self, e.b)),
             ek::ARGS => format!("this call takes {} arguments but {} were supplied", e.b, e.a),
             ek::OBLIG | ek::SOLVER => {
@@ -259,6 +334,35 @@ impl Chk<'_> {
             k => ek::NAMES.get(k as usize).copied().unwrap_or("?").to_string(),
         }
     }
+}
+
+/// Whether type `t` holds a construct the header lowering left unsupported: `tf::HAS_UNSUPPORTED` (the GPU's
+/// types), or an error leaf with a reason (`{unsupported:..}`; the CPU interner gives those `HAS_ERROR` only).
+pub fn unsupported_leaf(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
+    use concorde_ty::consts::{tf, tk};
+    let (mut stack, mut kids) = (vec![t], vec![]);
+    for _ in 0..4096 {
+        let Some(x) = stack.pop() else { return false };
+        if x == UNSET || x == 0 || x & CONST_TAG != 0 {
+            continue;
+        }
+        let fl = tcx.flags(x);
+        if fl & tf::HAS_UNSUPPORTED != 0 || (tcx.kind(x) == tk::ERROR && tcx.ent(x)[1] != 0) {
+            return true;
+        }
+        if fl & tf::HAS_ERROR != 0 {
+            kids.clear();
+            tcx.kids(x, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
+    }
+    false
+}
+
+/// `CONCORDE_TYPE_ERRORS` is set: the lenient errors are recorded too (for the driver's list).
+pub fn listing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_TYPE_ERRORS").is_some())
 }
 
 /// `CONCORDE_STRICT_ALL=1`: the groups `Chk::lenient` leaves out are errors too.

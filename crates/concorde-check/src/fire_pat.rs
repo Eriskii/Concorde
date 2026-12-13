@@ -51,7 +51,15 @@ impl Chk<'_> {
                 path_def = Some(res::payload(rr));
             } else {
                 let f = b.fl(n);
-                let mode = if f & k::F_PAT_REF != 0 { if f & k::F_PAT_MUT != 0 { 2 } else { 1 } } else { m };
+                let mode = if f & k::F_PAT_REF != 0 {
+                    if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+                    // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
+                    // &Foo(0)` binds a `u8`; 2024 rejects it).
+                    0
+                } else {
+                    m
+                };
                 self.bind_node(g, x, mode);
                 for &c in &kids {
                     self.set_child(bi, c, x, m);
@@ -160,6 +168,12 @@ impl Chk<'_> {
         // With deref patterns, what a peeled type still has to be peeled of is decided once it is known (rustc has
         // resolved the scrutinee's type structurally by then): `&mut *s.to_string()` against `"x"`.
         if dp && peeled > 0 && self.phase <= 1 && self.is_infer(xs) {
+            return Fire::Wait;
+        }
+        // A reference peeled down to a type still unknown (`match &y { Registry => .. }` before the parameter `y`'s
+        // type is in): the pattern waits as for an unknown matched type, else it would take the peeled type for the
+        // pattern's and miss the next layer (`&Registry` unified with `Registry`).
+        if peeled > 0 && self.phase == 0 && self.is_unresolved_var(xs) {
             return Fire::Wait;
         }
         if peeled > 0 {
@@ -351,6 +365,8 @@ impl Chk<'_> {
                         if b.fl(c) & k::F_SHORTHAND != 0 {
                             let fm = if b.fl(c) & k::F_PAT_REF != 0 {
                                 if b.fl(c) & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                            } else if b.fl(c) & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+                                0
                             } else {
                                 mode
                             };
@@ -368,6 +384,16 @@ impl Chk<'_> {
             // `check_pat_lit`: it denotes arrays and slices alike); elsewhere it is `&[u8; N]`.
             k::PAT_LIT if b.lit[n as usize] == lit::BYTESTR && self.is_slice_ref(pt) => {
                 self.unify(t, pt);
+            }
+            // Against a reference whose pointee is still unknown (`&buf[0..3]` before its `Index` output is
+            // normalized) it waits: rustc has resolved the pointee to tell a slice from an array.
+            k::PAT_LIT
+                if b.lit[n as usize] == lit::BYTESTR
+                    && self.phase <= 1
+                    && matches!(self.kind(pt), tk::REF | tk::REF_MUT)
+                    && self.is_unresolved_var(self.ent(pt)[1]) =>
+            {
+                return Fire::Wait;
             }
             // With `deref_patterns` a string literal matches a `str` (typed `str`), a byte string an array or slice of
             // bytes (typed `[u8; N]` / `[u8]`): rustc's `check_pat_lit`.
@@ -494,8 +520,13 @@ impl Chk<'_> {
 
     /// Whether the crate of body `bi` enables `deref_patterns`.
     pub fn deref_patterns(&self, bi: usize) -> bool {
+        self.crate_feature(bi, "deref_patterns")
+    }
+
+    /// Whether the crate of body `bi` enables the feature `name`.
+    pub fn crate_feature(&self, bi: usize, name: &str) -> bool {
         let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == "deref_patterns"))
+        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == name))
     }
 
     /// The ADT a constructor pattern names (`STOP_NONE` for other patterns, `STOP_ALL` when its path is type-relative

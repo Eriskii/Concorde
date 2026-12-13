@@ -355,6 +355,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
             Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator })
         }))
         .collect();
+    // The libraries whose type errors fail the build as the user crate's do: those outside Cargo's registry (path
+    // dependencies, workspace members, `--extern` sources). A registry crate compiles with rustc, so an error the
+    // checker finds in one is the checker's gap: it is listed and counted like the std graph's (docs/TYPES.md, rule
+    // 514).
+    let own_libs: Vec<u32> = graph
+        .libs
+        .iter()
+        .zip(&lib_ids)
+        .filter(|(m, _)| !crate::libs::in_registry(&m.root))
+        .filter_map(|(_, id)| *id)
+        .collect();
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
@@ -698,23 +709,27 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         let mut listed = vec![];
         for &(d, why) in &batch.fails {
             let k = p.facts.krate.get(d as usize).copied().unwrap_or(u32::MAX);
-            if k == user || all {
+            if k == user || own_libs.contains(&k) || all {
                 let msg = format!("body not prepared: {why}");
                 let e = crate::errors::Found { def: d, kind: 0, msg, at: None, node: u32::MAX, node_kind: "-" };
-                if k == user {
+                if k == user || own_libs.contains(&k) {
                     user_found.push(e.clone());
                 }
                 listed.push((k, e));
             }
         }
+        // The libraries compiled from source are checked here, in the program's build (their own `concorde rustc`
+        // compiles nothing): their errors fail the build as the user crate's do.
+        let own = |k: u32| k == user || own_libs.contains(&k);
         for (tb, v) in ordered.iter().zip(&tr.verdicts) {
-            if *v == Verdict::Clean {
+            // (A clean body may still carry lenient errors, recorded only for the list.)
+            if *v == Verdict::Clean && (!all || tb.errors.is_empty()) {
                 continue;
             }
             let k = p.facts.krate.get(tb.def as usize).copied().unwrap_or(u32::MAX);
-            if k == user || all {
+            if own(k) || all {
                 for e in crate::errors::of_body(&world.ex, tb, v, &cfg.file) {
-                    if k == user {
+                    if own(k) && e.kind & concorde_check::errors::ek::LENIENT == 0 {
                         user_found.push(e.clone());
                     }
                     listed.push((k, e));
@@ -722,9 +737,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
             }
         }
         let at = |n: u32| crate::errors::arena_place(&world.ex, &world.merged_old, n, &cfg.file);
-        for e in crate::errors::of_headers(&p.sworld, &p.tcx, &p.facts, user, &at) {
-            user_found.push(e.clone());
-            listed.push((user, e));
+        for &k in std::iter::once(&user).chain(&own_libs) {
+            for e in crate::errors::of_headers(&p.sworld, &p.tcx, &p.facts, k, &at) {
+                if e.kind & concorde_check::errors::ek::LENIENT == 0 {
+                    user_found.push(e.clone());
+                }
+                listed.push((k, e));
+            }
         }
         if all {
             let names: Vec<String> = world.corpus.specs.iter().map(|s| s.name.clone()).collect();

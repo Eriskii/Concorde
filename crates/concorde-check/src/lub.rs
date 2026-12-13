@@ -62,10 +62,11 @@ impl Chk<'_> {
                 m = t;
             }
         }
-        // References that all agree with the merged type at the top (the same kind, pointees of one head, no array
-        // against a slice) unify one by one: rustc's first arm meets the fresh variable by unification, with no
-        // adjustment (rule 334).
-        if matches!(self.kind(m), tk::REF | tk::REF_MUT) {
+        // Arms that are references all agreeing with the merged type at the top (the same kind, pointees of one head,
+        // no array against a slice) unify one by one: rustc's first arm meets the fresh variable by unification, with
+        // no adjustment (rule 334). (Array elements and `break` values take the merged type at once: an element's
+        // type must be known before a use of the array's later in the round, `["a"].iter()` then `m.entry(w)`.)
+        if self.pend[i].c == 4 && matches!(self.kind(m), tk::REF | tk::REF_MUT) {
             let (mk, mp) = (self.kind(m), self.shallow(self.ent(m)[1]));
             let agree = srcs.iter().all(|&s| {
                 let sp = self.shallow(self.ent(s)[1]);

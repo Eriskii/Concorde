@@ -7,6 +7,7 @@ use crate::ast::NONE;
 use crate::cx::{Chk, Pending, pk};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
+use concorde_ty::solve_cpu::Status;
 use concorde_ty::solve_cpu::tcx::dyn_parts;
 
 /// How deep nested struct tails are followed (`S<S<S<dyn Tr>>>`); deeper ones are not unsizings here.
@@ -62,12 +63,20 @@ impl Chk<'_> {
         let (aa, ab) = (&la[pa.autos.clone()], &lb[pb.autos.clone()]);
         // (Dropping the principal too, `dyn Any + Send` to `dyn Send`, keeps the pointer: rustc allows it.)
         let no_principal = |p: u32| p == 0 || p == u32::MAX;
-        if (pa.principal != pb.principal && !no_principal(pb.principal))
-            || (aa == ab && pa.principal == pb.principal)
-            || !ab.iter().all(|t| aa.contains(t))
-            || pa.args.len() != pb.args.len()
-            || pa.binds.len() != pb.binds.len()
-        {
+        if (pa.principal != pb.principal && !no_principal(pb.principal)) || (aa == ab && pa.principal == pb.principal) {
+            return false;
+        }
+        if !no_principal(pa.principal) && no_principal(pb.principal) {
+            // The principal dropped: each of the target's auto traits is one of the source's or a supertrait of its
+            // principal (`dyn Bar` to `dyn Send + Sync` with `trait Bar: Send + Sync`, rustc's elaborated set). The
+            // principal's arguments and bindings go with it.
+            let (ab, aa) = (ab.to_vec(), aa.to_vec());
+            let bi = self.inf.cur_body;
+            return ab.iter().all(|&t| {
+                aa.contains(&t) || (bi != UNSET && self.solve_trait(bi as usize, t, &[a], false) == Status::Ok)
+            });
+        }
+        if !ab.iter().all(|t| aa.contains(t)) || pa.args.len() != pb.args.len() || pa.binds.len() != pb.binds.len() {
             return false;
         }
         let (ba, bb) = (&la[pa.binds.clone()], &lb[pb.binds.clone()]);

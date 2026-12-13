@@ -1784,6 +1784,92 @@ Further items of check7's (rule numbers 320-339 being used up):
     and `&(Tr + 'a)` without `dyn` are parse errors (the parser makes `+` after a path type a bound list only after
     `dyn`, `impl` and `for<..>`).
 
+### Strict, made mergeable (agent "strict2", 2026-12-13; rules 500-519 are strict2's)
+
+The tests/ui run-pass cases that passed before type errors failed the build and failed after it (28 against main's
+binary) are either checker gaps, fixed here, or a construct the checker cannot judge, put in the lenient group.
+
+500. **The lenient group is listed, never fatal** (`errors.rs`, `ek::LENIENT`, `Chk::type_err_off`): an error of a group
+    whose strict check is off by default is recorded with the `LENIENT` bit (only when `CONCORDE_TYPE_ERRORS` is set:
+    the list is its one reader), does not make the body unclean (its verdict skips it) and never fails a build; the
+    list prints its kind as `lenient <kind>`; `CONCORDE_STRICT_ALL=1` makes it an error. The groups: rules 253-254
+    (destructuring assignments, solver `No`, ambiguity on settled types, a value where `!` is expected), a
+    mismatch with a side the header lowering left unsupported, and every error of a body whose types meet such a
+    side (`typed.rs`: a mismatch whose side, resolved and normalized, holds `{unsupported:..}`, or a node of such a
+    type: a nested `impl Trait`, an `impl Trait` type alias, a default with const parameters; an error leaf with a
+    reason is unsupported even where the CPU interner gave it `HAS_ERROR` only), every error of a body made by fn
+    delegation (`prep/deleg_body`: `reuse Iterator::{next, fold} { self.inner }` builds a `next` the checker cannot
+    type), rules 501-502, and item headers whose types are unsupported rather than naming nothing (driver
+    `errors::of_headers`, rule 258).
+501. **Trait alias where-clauses are not elaborated** (`errors.rs`, `alias_gap`): a mismatch with a type parameter on
+    one side, in a crate that enables `trait_alias`, is lenient (`x: &impl SendEqAlias<i32>` with `trait
+    SendEqAlias<T> = Send where T: PartialEq<Self>`: `22_i32 == *x` selected `PartialEq<i32>`; the bound is not even
+    a predicate row of the fn).
+502. **`ref_pat_eat_one_layer_2024(_structural)`** (`errors.rs`, `lenient`): errors at a reference pattern in a crate
+    with either feature are lenient (`Some(&mut x)` against `&mut Some(0)` eats the inherited reference; the checker
+    has the stable rules only).
+503. **A repeat's element is a coercion site** (`genr.rs`, `E_REPEAT`; was unified with the element type): `[r; 2]`
+    against `[&dyn Foo; 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`, waiting for an expected element type like an
+    array element. **A borrow and a repeat pass a tuple's expectation on** (`tuple_expected`): the first tuple of
+    `&[("test", test), ..]` against `&[(_, fn())]` reifies `test`.
+504. **Raw pointers of different mutability compared** (`fire_ops.rs`, builtin comparison): the right operand coerces
+    to the left's type (`c_p == m_p`, `*const i32` and `*mut i32`); `*const` against `*mut` stays a mismatch.
+505. **Fn pointer types in bodies keep `unsafe`, the ABI and `...`** (`lower_ty.rs`, `TY_FN`; flatten records an `ABI`
+    node's code in `litval`, as `leaf.metal`'s `sig_header`): `S::f as unsafe extern "C" fn(...) -> i32` called with
+    one argument was "takes 0 arguments".
+506. **`pat` is `pat_param` before edition 2021** (concorde-expand `compile`, `CF_PAT_PARAM`, by the edition of the
+    crate whose macro wrote the definition, else the defining crate's): `$($pat:pat)|+` over `Ok(i) | Err(i)` makes
+    two arms; one or-pattern bound `i` to `i64` and `i32` (std's crates are 2021+: the digest is unchanged).
+507. **Waits that stand for rustc's order of checking** (phase 0): an argument or other coercion whose target is a
+    variable a pending projection normalizes into, when the source may coerce (`En2::<&str>::V3(|| 12u8)` with the
+    field `<<T::As1 as Tr2>::As2 as Tr3>::As3 = fn() -> u8`; `fire_coerce`, `proj_decides`), and a reference
+    target whose pointee is such a variable (`x = &[S(3)]` where `x = &arr[..]`); a byte string pattern against a
+    reference to a pointee still unknown (`match &buf[0..3] { b"abc" => .. }`, `fire_pat`); any pattern whose matched
+    type is peeled down to a variable (`match &y { Unit => .. }` before the parameter `y`'s type is in: it took
+    `&Unit` for `Unit`); a coercion of a local (also as a block's tail) whose binding mode is unknown or which is
+    nested in a pattern and still untyped (`Err(y) => { let q: u32 = y; let w: i32 = y; .. }` with `y: !`:
+    `local_pending`).
+508. **What runs first diverges** (`fire.rs`, `operand_diverges`): an `if` whose first condition, a `match` whose
+    scrutinee, a `let` condition whose scrutinee diverges makes the statement diverge (`if let _ = return x {};` as a
+    body's last statement: the body is `!`, not `()`).
+509. **`mut x` resets the default binding mode before edition 2024** (`fire_pat.rs`, also a `mut` field shorthand):
+    `let Foo(mut a) = &Foo(0)` binds a `u8` (2024 rejects it).
+510. **Dropping the principal keeps the source's implied auto traits** (`unsize.rs`, `drops_autos`): `&dyn Bar` to
+    `&(dyn Send + Sync)` with `trait Bar: Send + Sync` (each target auto trait is the source's or holds for the source
+    by its supertraits); the principal's arguments and bindings go with it.
+511. **An unsizing cast unifies the array's element with the slice's** (`fire_cast`; was only when the slice's was
+    unknown): `&mut [] as *mut _` into a `*mut [isize]`.
+512. **A const argument written as an expression is checked against the parameter's type** (`gen_misc.rs`,
+    `type_const_args`, fn paths): `takes_empty_array::<{ [] }>()` with `const A: [u32; 0]`.
+513. **`derive(Reborrow)` and `derive(CoerceShared)`** (concorde-expand `derive/impls.rs`; the target from
+    `#[coerce_shared(Target)]`): marker impls with the item's generics and no added bounds (they expanded to nothing,
+    so rule 247's coercion found no `CoerceShared` impl).
+514. **Libraries outside Cargo's registry fail the build like the user crate** (driver `pipeline.rs`, `own_libs`;
+    `libs::in_registry`): their body and header errors are reported in the program's build (a library's own
+    `concorde rustc` compiles nothing): path dependencies, workspace members, `--extern` sources (m10). A registry
+    crate compiles with rustc, so an error the checker finds in one is the checker's gap: listed by
+    `CONCORDE_TYPE_ERRORS` and counted like the std graph's (the cargo corpus met three: allocator-api2's
+    `Box::from_raw_in(raw as *mut [T; 1], alloc)` as a `Box<[T], A>`, fixed by rustc's expected inputs for pointer
+    inputs, `fire_call.rs`, `expected_pointee_inputs`; num-traits' `T::from(n)` with `T: NumCast`, fixed by taking a
+    type parameter's where-clause traits first in a type-relative path, `pathrel_on`; strsim's `for x in
+    a.into_iter()` with `&'a I: IntoIterator<Item = E>`, whose `IntoIter: Iterator` item bound the solver does not
+    elaborate for a reference self type, open).
+515. **One `CoerceMany`** (the merge with check7): rules 327/334 (reference arms) are `lub.rs`'s, with rule 259: arms
+    of an `if` / `match` that all agree at the top with the merged reference type still unify one by one (no
+    adjustment on the first); array elements and `break` values take the merged type at once (an element's type must
+    be in before a later use of the array in the same round: `["zeta", ..].iter().enumerate()` then `m.entry(w)`
+    deref-coerced `&?E` to `&str` with `?E` unknown and made the elements `str`; indexmap's program printed garbage on
+    main). A parameter, projection or opaque type derefs only when its bounds make it `Deref` (check7's guard on rule
+    255).
+516. **`#[rustc_legacy_const_generics(i, ..)]`** (`prep/facts_build.rs`, `stability`, into `Facts::legacy_const`;
+    `fire_call.rs`): the arguments at those positions are the fn's const generic arguments, typed as its const
+    parameters, and left out of the argument list (`vshrn_n_u16(a, 4)` "takes 1 argument but 2 were supplied": six
+    hashbrown and memchr NEON calls in the std graph and the cargo corpus; the lowering already evaluated them).
+
+Not every failure the sweep showed printed its `error:` lines in strict's list: the ids of revisions
+(`mut-ref-mut.rs#stable2021`) are not file paths, so the re-run there failed to open the file; the driver prints an
+`error:` and a `-->` line per error before the summary line (the sweep's detail keeps only the last line).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

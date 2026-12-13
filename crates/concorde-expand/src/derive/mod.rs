@@ -47,6 +47,8 @@ pub struct ItemInfo {
     pub variants: Vec<VariantInfo>,
     /// `#[repr(packed)]` (or `packed(N)`): derives read the fields by copying them out, never through references.
     pub packed: bool,
+    /// The target type of `#[coerce_shared(Target)]` (`derive(CoerceShared)`), as written.
+    pub coerce_shared: Option<String>,
 }
 
 fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
@@ -166,12 +168,21 @@ pub fn item_info(ex: &Expander, item: usize) -> ItemInfo {
         projections: vec![],
         variants: vec![],
         packed: false,
+        coerce_shared: None,
     };
     for c in a.children(item) {
         match a.kind(c) {
             k::ATTR if !ex.is_dead(c) && ex.sym_text(a.payload[c]) == "repr" => {
                 let text = tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[c] as usize, a.tok_hi[c] as usize);
                 info.packed |= text.contains("packed");
+            }
+            k::ATTR if !ex.is_dead(c) && ex.sym_text(a.payload[c]) == "coerce_shared" => {
+                let text = tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[c] as usize, a.tok_hi[c] as usize);
+                if let (Some(l), Some(r)) = (text.find('('), text.rfind(')'))
+                    && l < r
+                {
+                    info.coerce_shared = Some(text[l + 1..r].trim().to_string());
+                }
             }
             k::GENERICS => ty_params_text(ex, c, &mut info),
             k::WHERE => {

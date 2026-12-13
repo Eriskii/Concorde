@@ -379,6 +379,13 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                 construct(v, n, false, |_| "value".to_string())
             )
         }
+        // `derive(Reborrow)` / `derive(CoerceShared)` (`reborrow`): marker impls with the item's own generics and no
+        // added bounds; `CoerceShared`'s target is the `#[coerce_shared(Target)]` helper attribute's.
+        "Reborrow" => format!("{} {{}}", h.header_with(&format!("{C}::marker::Reborrow"), None)),
+        "CoerceShared" => {
+            let target = i.coerce_shared.as_deref()?;
+            format!("{} {{}}", h.header_with(&format!("{C}::marker::CoerceShared<{target}>"), None))
+        }
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
             let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));

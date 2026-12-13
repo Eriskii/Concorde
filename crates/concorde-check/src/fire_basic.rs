@@ -4,7 +4,7 @@ use crate::ast::{NONE, k, lit};
 use crate::cx::{Adj, Chk, pk};
 use crate::errors::ek;
 use crate::fire::Fire;
-use concorde_resolve::consts::dk;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
@@ -22,6 +22,52 @@ impl Chk<'_> {
         if node != NONE {
             self.adj.entry(node).or_default().push(a);
         }
+    }
+
+    /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
+    /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
+    /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
+    /// }`).
+    fn local_pending(&mut self, bi: usize, g: u32) -> bool {
+        if g == NONE || self.body_of(g) != bi {
+            return false;
+        }
+        let b = self.bodies[bi];
+        let mut n = g - self.bi[bi].base;
+        for _ in 0..16 {
+            match b.kind[n as usize] {
+                k::E_PAREN => n = b.kid_list(n)[0],
+                k::E_BLOCK => match b.kid_list(n).last() {
+                    Some(&s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.kid_list(s)[0],
+                    _ => return false,
+                },
+                k::E_PATH => {
+                    let r = b.res[n as usize];
+                    if r == 0 || res::class(r) != res::LOCAL {
+                        return false;
+                    }
+                    let l = res::payload(r);
+                    let gl = self.g(bi, l);
+                    if self.bm[gl as usize] == 255 {
+                        return true;
+                    }
+                    let par = b.parent[l as usize];
+                    return par != NONE
+                        && (k::PAT_WILD..=k::PAT_CONST).contains(&b.kind[par as usize])
+                        && self.is_unresolved_var(self.ty[gl as usize]);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether a live projection item of body `body` normalizes into the variable `v` (shallow-resolved).
+    fn proj_decides(&mut self, body: u32, v: u32) -> bool {
+        (0..self.pend.len()).any(|j| {
+            let q = self.pend[j];
+            q.alive && q.kind == pk::PROJ && q.body == body && self.shallow(q.b) == v
+        })
     }
 
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
@@ -160,9 +206,9 @@ impl Chk<'_> {
             }
             // A class variable meeting a concrete numeric type is just a unification.
             let to = self.shallow(p.b);
-            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER && crate::errors::strict_all() {
+            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER {
                 // A literal where `!` is expected (`fn f() -> ! { 5 }`): the drain does not report `!` mismatches.
-                self.type_err(bi, ek::MISMATCH, p.node, to, from);
+                self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
             }
             // A literal's class variable meeting a still unknown target: nothing but unification can happen.
             if matches!(self.ent(from)[2], 1 | 2) && self.is_unresolved_var(to) {
@@ -181,6 +227,11 @@ impl Chk<'_> {
             if self.node_kind(p.node) == k::E_BLOCK && !self.block_has_tail(p.node) {
                 return Fire::Wait;
             }
+            // A local whose pattern has not been typed yet (`Err(y)` before the scrutinee is known, where `y` may be
+            // `!` and coerce to every type it meets): rustc has typed the pattern before any use of the binding.
+            if self.local_pending(bi, p.node) {
+                return Fire::Wait;
+            }
             // Target known and not a pointer-like type: nothing but unification can happen.
             if !self.is_infer(to)
                 && matches!(
@@ -197,10 +248,10 @@ impl Chk<'_> {
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
         // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
-        if tk_ == tk::NEVER && fk != tk::NEVER && crate::errors::strict_all() {
+        if tk_ == tk::NEVER && fk != tk::NEVER {
             // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
             // are coercions the other way (`Infer::fail`).
-            self.type_err(bi, ek::MISMATCH, p.node, to, from);
+            self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
         }
         if fk == tk::NEVER {
             if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
@@ -240,6 +291,11 @@ impl Chk<'_> {
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
             // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
             if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
+                return Fire::Wait;
+            }
+            // A target a pending projection decides (an input `<<T::A as Tr2>::B as Tr3>::C` that normalizes to `fn()
+            // -> u8`): rustc has normalized the signature before it coerces, so a closure source reifies.
+            if self.phase == 0 && may_coerce && self.proj_decides(p.body, to) {
                 return Fire::Wait;
             }
             // About to take the source's type for an unknown target: rustc has unified everything checked before
@@ -299,6 +355,11 @@ impl Chk<'_> {
                     let nb = self.shallow(b);
                     if self.inf.own_drains != n && !self.is_infer(nb) {
                         return self.fire_coerce(i);
+                    }
+                    // A pointee a pending projection decides (`x = &[S(3)]` where `x` is `&arr[..]`, the `Index`
+                    // output not normalized yet): rustc knows it is `[S]` and unsizes.
+                    if self.is_infer(nb) && self.proj_decides(p.body, nb) {
+                        return Fire::Wait;
                     }
                 }
                 if self.is_upcast(sa, sb) {
@@ -874,7 +935,8 @@ impl Chk<'_> {
                 && matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             {
                 let (te, fp) = (self.ent(tp)[1], self.shallow(self.ent(from)[1]));
-                if self.is_unresolved_var(te) && self.kind(fp) == tk::ARRAY {
+                // (Either way: `&mut [] as *mut _` into a `*mut [isize]` gives the empty array its element type.)
+                if self.kind(fp) == tk::ARRAY {
                     let fe = self.ent(fp)[1];
                     self.unify(te, fe);
                 } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {

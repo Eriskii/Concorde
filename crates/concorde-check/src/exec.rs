@@ -218,7 +218,11 @@ pub(crate) fn verdict(tcx: &Tcx, tb: &TypedBody, body: &Body) -> Verdict {
         return Verdict::Unsupported(u.clone());
     }
     use crate::errors::ek;
-    if let Some(e) = tb.errors.iter().find(|e| !matches!(e.kind, ek::UNSUPPORTED | ek::ERROR_TYPE | ek::INFER_LEFT)) {
+    if let Some(e) = tb
+        .errors
+        .iter()
+        .find(|e| e.kind & ek::LENIENT == 0 && !matches!(e.kind, ek::UNSUPPORTED | ek::ERROR_TYPE | ek::INFER_LEFT))
+    {
         return Verdict::TypeError(e.msg.clone());
     }
     let mut infer = None;

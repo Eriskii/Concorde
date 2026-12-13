@@ -116,9 +116,9 @@ impl Chk<'_> {
             // The bound does not hold (rustc: E0277). Off by default (`CONCORDE_STRICT_ALL=1`): the solver also says
             // `No` for bounds that hold (`i32: MetaSized`, `String: Default`, `Chars: DoubleEndedIterator` in m4
             // programs that run right; docs/TYPES.md, rule 254).
-            Status::No if crate::errors::strict_all() => {
+            Status::No => {
                 let node = self.pend_node(i);
-                self.type_err(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
+                self.type_err_off(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
                 Fire::Done
             }
             _ => Fire::Done,

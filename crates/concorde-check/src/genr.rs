@@ -97,6 +97,9 @@ impl Chk<'_> {
     fn gen_body(&mut self, bi: usize) {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
+        if crate::dbg::body_filter().is_some() {
+            crate::dbg::set_body(self.f.paths.get(self.bi[bi].def as usize).map(String::as_str));
+        }
         // Parameters and the body block.
         let params = self.bi[bi].params.clone();
         let mut pi = 0;
@@ -179,6 +182,9 @@ impl Chk<'_> {
                 // has the array's expectation.
                 k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
                 k::E_ARRAY => c = p,
+                // A borrow passes its expectation on (rustc's `check_expr_addr_of`: `&[("a", f)]` against `&[(_,
+                // fn())]` checks the first tuple against `(_, fn())`), as does a repeat's element.
+                k::E_REF | k::E_REPEAT if b.kids(p).first() == Some(&c) => c = p,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
                 k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
                 k::ARM if b.kid_list(p).last() == Some(&c) => {
@@ -308,7 +314,22 @@ impl Chk<'_> {
                 self.unify(t, at)
             }
             k::E_REPEAT => {
-                let e = tk_(self, kids[0]);
+                // The element is a coercion site to the element type, which waits for an expected one like an array
+                // element's (rustc's `check_expr_repeat` coerces it to the expectation: `[r; 2]` against `[&dyn Foo;
+                // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
+                let ct = tk_(self, kids[0]);
+                let e = self.fresh();
+                self.push(Pending {
+                    kind: pk::COERCE,
+                    body: bi as u32,
+                    node: self.g(bi, kids[0]),
+                    a: ct,
+                    b: e,
+                    c: 1,
+                    seen: 0,
+                    alive: true,
+                });
+                self.stats.created[pk::COERCE as usize] += 1;
                 let mut len = self.len_const(bi, kids[1]);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {

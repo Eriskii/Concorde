@@ -131,7 +131,8 @@ pub fn report(found: &[Found], f: &Facts) -> String {
 }
 
 /// `CONCORDE_TYPE_ERRORS=<file>` (a dev aid): every error of every crate, one line each,
-/// `crate<TAB>kind<TAB>item<TAB>place<TAB>message<TAB>#node kind`.
+/// `crate<TAB>kind<TAB>item<TAB>place<TAB>message<TAB>#node kind`; the kind of an error of a group that is off by
+/// default reads `lenient <kind>` (it fails no build).
 pub fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
     let Some(path) = std::env::var_os("CONCORDE_TYPE_ERRORS") else { return };
     use std::io::Write;
@@ -139,7 +140,8 @@ pub fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
     for (k, e) in found {
         let item = f.paths.get(e.def as usize).map_or("", |s| s.as_str());
         let cr = crate_names.get(*k as usize).map_or("?", |s| s.as_str());
-        let kind = ek::NAMES.get(e.kind as usize).copied().unwrap_or("?");
+        let name = ek::NAMES.get((e.kind & !ek::LENIENT) as usize).copied().unwrap_or("?");
+        let kind = if e.kind & ek::LENIENT != 0 { format!("lenient {name}") } else { name.to_string() };
         let at = e.at.as_deref().unwrap_or("-");
         let _ = writeln!(out, "{cr}\t{kind}\t{item}\t{at}\t{}\t#{} {}", e.msg, e.node as i32, e.node_kind);
     }
@@ -157,39 +159,72 @@ pub fn of_headers(
 ) -> Vec<Found> {
     use concorde_ty::consts::tf;
     let mut out = vec![];
-    let bad = |t: u32| {
-        t != 0
-            && t != u32::MAX
-            && t & concorde_ty::consts::CONST_TAG == 0
-            && tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0
+    // 0: fine, 1: a construct the header lowering left unsupported (lenient: `{unsupported:impl-trait}`, a default
+    // with const parameters), 2: names nothing (an error type with no reason).
+    let bad = |t: u32| -> u8 {
+        if t == 0 || t == u32::MAX || t & concorde_ty::consts::CONST_TAG != 0 {
+            return 0;
+        }
+        let fl = tcx.flags(t);
+        if fl & tf::HAS_ERROR == 0 && fl & tf::HAS_UNSUPPORTED == 0 {
+            return 0;
+        }
+        // (An error leaf with a reason is unsupported; the CPU's types carry `HAS_ERROR` only.)
+        let (mut stack, mut kids) = (vec![t], vec![]);
+        for _ in 0..4096 {
+            let Some(x) = stack.pop() else { break };
+            if x == 0 || x == u32::MAX || x & concorde_ty::consts::CONST_TAG != 0 || tcx.flags(x) & tf::HAS_ERROR == 0 {
+                continue;
+            }
+            let e = tcx.ent(x);
+            if e[0] == concorde_ty::consts::tk::ERROR && e[1] == 0 {
+                return 2;
+            }
+            kids.clear();
+            tcx.kids(x, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
+        1
     };
-    let mut push = |d: u32, msg: String| {
+    let mut push = |d: u32, how: u8, msg: String| {
         let node = sw.defs.get(d as usize).map_or(NONE, |x| x.node);
-        out.push(Found { def: d, kind: ek::ERROR_TYPE, msg, at: at(node), node: NONE, node_kind: "-" });
+        let kind = if how == 1 { ek::ERROR_TYPE | ek::LENIENT } else { ek::ERROR_TYPE };
+        out.push(Found { def: d, kind, msg, at: at(node), node: NONE, node_kind: "-" });
     };
     for d in 0..sw.defs.len() as u32 {
         if f.krate.get(d as usize) != Some(&user) {
             continue;
         }
         let t = sw.ty_of.get(d as usize).copied().unwrap_or(0);
-        if bad(t) {
-            push(d, "cannot find a type in this item's signature (an error type)".into());
+        let how = bad(t);
+        if how != 0 {
+            push(d, how, "cannot find a type in this item's signature (an error type)".into());
         }
         for pr in sw.preds_of(d) {
-            let args_bad =
-                pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 && tcx.list(pr.a).iter().any(|&x| bad(x));
-            if args_bad || (pr.kind == concorde_ty::consts::pk::TRAIT && pr.b == NONE) {
-                push(d, "cannot find a type or trait in this item's bounds".into());
+            let args_bad = if pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 {
+                tcx.list(pr.a).iter().map(|&x| bad(x)).max().unwrap_or(0)
+            } else {
+                0
+            };
+            let how = if pr.kind == concorde_ty::consts::pk::TRAIT && pr.b == NONE { 2 } else { args_bad };
+            if how != 0 {
+                push(d, how, "cannot find a type or trait in this item's bounds".into());
                 break;
             }
         }
     }
     for im in &sw.impls {
         let no_trait = im.flags & concorde_ty::index::iflag::TRAIT != 0 && im.trait_def == NONE;
-        if f.krate.get(im.def as usize) == Some(&user)
-            && (im.flags & concorde_ty::index::iflag::ERROR != 0 || no_trait || bad(im.self_ty))
-        {
-            push(im.def, "cannot find a type or trait in this impl's header".into());
+        if f.krate.get(im.def as usize) != Some(&user) {
+            continue;
+        }
+        let how = match bad(im.self_ty) {
+            _ if no_trait => 2,
+            0 if im.flags & concorde_ty::index::iflag::ERROR != 0 => 2,
+            h => h,
+        };
+        if how != 0 {
+            push(im.def, how, "cannot find a type or trait in this impl's header".into());
         }
     }
     out

@@ -45,6 +45,8 @@ pub(crate) struct Cx<'a> {
     pub classes: Vec<u32>,
     /// Leave inert attributes (`doc`, `stable`, ..) out of item-level transcriber text.
     pub strip_inert: bool,
+    /// A definition written before edition 2021: `pat` is `pat_param` (no top-level `|`).
+    pub pat_param: bool,
 }
 
 impl Cx<'_> {
@@ -69,7 +71,8 @@ impl Cx<'_> {
         if t.kind[tok] == kind::IDENT {
             let name = self.env.syms.text(self.env.src, t.aux[tok]);
             if let Some(p) = FRAG_NAMES.iter().position(|n| n.as_bytes() == name) {
-                return Ok(p as u32);
+                let p = p as u32;
+                return Ok(if p == FK_PAT && self.pat_param { FK_PAT_PARAM } else { p });
             }
         }
         err(tok, "invalid fragment specifier")
@@ -102,6 +105,11 @@ impl Cx<'_> {
 /// rustc's by exactly those attributes.
 pub const CF_STRIP_INERT: u32 = 1 << 16;
 
+/// Compile-time flag in `kind_flags` of `compile_macro` (not stored): the definition's tokens are of an edition before
+/// 2021, where a `pat` fragment is `pat_param`, which stops at a top-level `|` (rustc reads the edition off the
+/// fragment specifier's span).
+pub const CF_PAT_PARAM: u32 = 1 << 17;
+
 /// Where the rules of a definition are.
 #[derive(Clone)]
 pub enum Rules {
@@ -114,8 +122,9 @@ pub enum Rules {
 /// Compiles one definition into `prog` and returns the macro id.
 pub fn compile_macro(env: &Env, prog: &mut Program, rules: Rules, kind_flags: u32) -> R<u32> {
     let strip_inert = kind_flags & CF_STRIP_INERT != 0;
-    let kind_flags = kind_flags & !CF_STRIP_INERT;
-    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert };
+    let pat_param = kind_flags & CF_PAT_PARAM != 0;
+    let kind_flags = kind_flags & !(CF_STRIP_INERT | CF_PAT_PARAM);
+    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert, pat_param };
     let first_arm = prog.arms.len() as u32;
     let mut spans: Vec<((usize, usize), (usize, usize))> = vec![];
     match rules {

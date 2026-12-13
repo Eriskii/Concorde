@@ -350,8 +350,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let span_f = span("prepare_world: wait for facts");
             let mut facts = facts.join().unwrap();
             let st = stability.join().unwrap();
-            (facts.unstable, facts.crate_features, facts.crate_edition) =
-                (st.unstable, st.crate_features, st.crate_edition);
+            (facts.unstable, facts.crate_features, facts.crate_edition, facts.legacy_const) =
+                (st.unstable, st.crate_features, st.crate_edition, st.legacy_const);
             drop(span_f);
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");

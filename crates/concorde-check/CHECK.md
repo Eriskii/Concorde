@@ -22,7 +22,7 @@ final report of the task that built it; reproduce with the example below).
 | `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
 | `prep/deleg`, `prep/deleg_body` | fn delegation (`reuse`): the delegated fns' signatures, generics and where-clauses after the other post-passes (`synth_deleg`), their bodies at preparation (`deleg_body`, `finish`); `docs/TYPES.md` rules 180-188 |
 | `prep/for_await` | `for await` flattened into `into_async_iter`, a loop and an awaited `poll_fn` of `poll_next`, its well-known paths resolved by `resolve_flat` (rule 189) |
-| `errors` | type errors per body (`docs/TYPES.md`, rules 240-253): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. |
+| `errors` | type errors per body (`docs/TYPES.md`, rules 240-259, 500-515): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. Errors of the groups that are off by default carry `ek::LENIENT` (`Chk::type_err_off`, `Chk::lenient`; recorded only for `CONCORDE_TYPE_ERRORS`): listed, never making a body unclean (rule 500). |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
 ## Rounds
@@ -122,6 +122,10 @@ captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reb
 adjustments, dyn upcasting, higher-ranked fn pointers as types of their own (`for<'a> fn(&'a T)` and `fn(&'static T)` are
 one type: `TypeId`, impl selection on them and `type_name` cannot tell them apart; the header types come from the GPU
 lowering), `do yeet` inside a `try` block, a const parameter's default in an impl header (`Foo<N>` with `T = [u8; N]`).
+Judged leniently (rule 500: listed, not failing the build): bodies whose types meet a construct the header lowering
+left unsupported (nested `impl Trait`, `impl Trait` type aliases, defaults with const parameters), bodies made by fn
+delegation, a trait alias's where-clauses (not elaborated: rule 501), `ref_pat_eat_one_layer_2024` reference
+patterns (rule 502), and the groups of rules 253-254.
 Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
 firing is sequential because the solver and interner are single-threaded (see the report for the GPU consequences).
 
@@ -141,10 +145,12 @@ CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test ora
 # std hello's check alone, N runs per thread count, with a hash of every result (docs/SPEED.md, "How to measure")
 CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=7,1,16 target/release/concorde build examples/hello_m3.rs -o /tmp/h
 ```
-`ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
+`ECHK_DEBUG=1` prints bodies and probes; `ECHK_BODY=<part of a def path>` limits the switches to the matching bodies'
+generation and items. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
 `ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category). Driver: `CONCORDE_TYPE_ERRORS=<file>` lists every type
-error of every crate; `CONCORDE_STRICT_ALL=1` reports the groups that are off by default (`docs/TYPES.md`, rules 253-254).
+error of every crate (`lenient <kind>` for the groups that are off by default); `CONCORDE_STRICT_ALL=1` makes those
+errors too (`docs/TYPES.md`, rules 253-254, 500).
 
 ## Batch API for the driver (`prep::prepare_batch`, `exec::run_typed`, `merge`, `session`)
 

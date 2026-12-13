@@ -56,6 +56,7 @@ struct Rw<'a, 'b> {
     args: u32,
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
     impl_self: &'a std::collections::HashMap<u32, (u32, u32)>,
+    facts: &'a crate::facts::Facts,
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
@@ -202,6 +203,63 @@ impl Rw<'_, '_> {
         }
     }
 
+    /// `<P>::Name` (a qualified path without a trait, `P` a type parameter or `Self`: zerovec's `type ULE =
+    /// Tuple2ULE<<A>::ULE, <B>::ULE>`), which the header lowering leaves an error type: the projection `<P as
+    /// Tr>::Name` of the bound of `P` whose trait (or a supertrait) has the associated type, as for `P::Name`.
+    fn qself_shorthand(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
+        let d = self.d;
+        if d.kind(n) != k::TY_PATH || d.flags(n) & k::F_QSELF == 0 || d.payload(n) != 0 {
+            return None;
+        }
+        let kids = d.children(n);
+        let (&q, segs) = kids.split_first()?;
+        let [seg] = segs else { return None };
+        if d.kind(*seg) != k::PATH_SEG || !d.children(*seg).is_empty() || d.kind(q) != k::TY_PATH {
+            return None;
+        }
+        let rs = self.paths.get(q)?;
+        let base = match res::class(rs) {
+            res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
+            res::DEF if self.w.kind(res::payload(rs)) == dk::TY_PARAM => {
+                let p = res::payload(rs);
+                tcx.mk(tk::PARAM, *self.facts.param_index.get(&p)?, self.w.defs[p as usize].name)
+            }
+            _ => return None,
+        };
+        let name = d.payload(*seg);
+        let mut owners = vec![];
+        let mut o = self.def;
+        while o != u32::MAX && owners.len() < 6 {
+            owners.push(o);
+            o = self.w.generics_parent(o);
+        }
+        let mut cands: Vec<(u32, Vec<u32>)> = vec![];
+        for &o in &owners {
+            if self.w.kind(o) == dk::TRAIT && base == concorde_ty::consts::ty::SELF_PARAM {
+                let mut a: Vec<u32> = (0..self.w.gen_total[o as usize]).map(|i| tcx.mk(tk::PARAM, i, 0)).collect();
+                if let Some(s) = a.first_mut() {
+                    *s = base;
+                }
+                cands.push((o, a));
+            }
+            for pr in self.w.preds_of(o) {
+                if pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 && !pr.neg {
+                    let l = tcx.list(pr.a).to_vec();
+                    if l.first() == Some(&base) {
+                        cands.push((pr.b, l));
+                    }
+                }
+            }
+        }
+        // The first bound whose trait or a supertrait has the item (rustc reports two as ambiguous).
+        for (tr, a) in cands {
+            if let Some((item, targs)) = trait_item(self.w, tcx, tr, &a, name, 0) {
+                return Some(tcx.alias(item, &targs));
+            }
+        }
+        None
+    }
+
     /// `t` rewritten in step with its syntax node `n`: an array's length with its `ARRAY_LEN`, an ADT's (or alias's)
     /// generic arguments with the last path segment's arguments in order (lifetimes and associated bindings
     /// skipped), tuples, references, pointers and slices with their parts. Where the shapes differ (a type alias the
@@ -215,6 +273,11 @@ impl Rw<'_, '_> {
         while d.kind(n) == k::TY_PAREN {
             let Some(c) = d.children(n).into_iter().next() else { break };
             n = c;
+        }
+        if tcx.kind(t) == tk::ERROR
+            && let Some(p) = self.qself_shorthand(tcx, n)
+        {
+            return p;
         }
         // `Self` of an impl whose self type was rewritten (`fn from(hash: Hash) -> Self` in `impl From<Hash> for [u8;
         // OUT_LEN]`): the header lowering wrote the impl's type before.
@@ -265,6 +328,28 @@ impl Rw<'_, '_> {
         }
         if new == kids { t } else { tcx.rebuild(t, &new) }
     }
+}
+
+/// The associated type `name` of trait `tr` (arguments `targs`) or of one of its supertraits: the item and its trait's
+/// arguments.
+fn trait_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32, depth: u32) -> Option<(u32, Vec<u32>)> {
+    use concorde_ty::solve_cpu::world::NS_TYPE;
+    if let Some(&i) = w.assoc.get(&(tr, NS_TYPE | (name & 0x7FFF_FFFF))) {
+        return Some((i, targs.to_vec()));
+    }
+    if depth > 6 {
+        return None;
+    }
+    for pr in w.preds_of(tr) {
+        if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 && pr.a != 0 {
+            let el = tcx.list(pr.a).to_vec();
+            let sa = tcx.subst_all(&el, targs);
+            if let Some(x) = trait_item(w, tcx, pr.b, &sa, name, depth + 1) {
+                return Some(x);
+            }
+        }
+    }
+    None
 }
 
 /// The components of a def's type and their syntax: `(type, type node)`.
@@ -357,8 +442,17 @@ pub fn anon_consts(
             _ => 0,
         };
         let values_only = def.kind == dk::IMPL;
-        let mut rw =
-            Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only, args, impl_self: &impl_self };
+        let mut rw = Rw {
+            d: dump,
+            paths: &paths,
+            w,
+            def: def.id,
+            sites: vec![],
+            values_only,
+            args,
+            impl_self: &impl_self,
+            facts,
+        };
         // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
         let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
         let mut new_parts = vec![];

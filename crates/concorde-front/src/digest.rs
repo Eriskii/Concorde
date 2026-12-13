@@ -3,11 +3,10 @@
 
 use crate::run::Front;
 
-/// FNV-1a over the bytes of `v`.
+/// The digest of the bytes of `v` (`concorde_cpu::digest`: AES rounds, about 100x FNV-1a's byte-at-a-time speed, which
+/// took about a quarter of a second for the std graph's columns).
 pub fn fnv<T: Copy>(v: &[T]) -> u64 {
-    // SAFETY: plain-data columns (integers and arrays of them), read as bytes.
-    let b = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) };
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    concorde_cpu::digest::column(v)
 }
 
 impl Front {

@@ -15,11 +15,13 @@
 //! - [`crash`]: a crash report on stderr for fatal signals (fault address, thread, frames).
 //! - [`exit`]: the end of the process, with the allocator's memory given back on several threads first.
 //! - [`chaos`]: random pauses where threads hand work over (`CONCORDE_CHAOS`), for determinism tests.
+//! - [`digest`]: 128-bit digests of large outputs on the AES units.
 
 mod barrier;
 pub mod big;
 pub mod chaos;
 pub mod crash;
+pub mod digest;
 pub mod exit;
 mod fx;
 mod lock;

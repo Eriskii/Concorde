@@ -148,7 +148,11 @@ fn main() {
         f.merged.mod_files.len()
     );
     if args.iter().any(|a| a == "--digest") {
-        f.digest().iter().for_each(|l| println!("{l}"));
+        let td = Instant::now();
+        let d = f.digest();
+        let td = td.elapsed().as_secs_f64() * 1e3;
+        d.iter().for_each(|l| println!("{l}"));
+        eprintln!("[digest] {td:.2} ms");
     }
     if concorde_ty::FuelOpts::from_env().stats {
         // `CONCORDE_TY_FUEL_STATS=1`: the most steps one thread took in each loop and in each kernel of the type

@@ -79,7 +79,7 @@ pub fn entries(a: &Arena, input: &ResolveInput, s: &Scan, t: &mut Tables) -> Vec
                             if a.kind(c) == k::FIELD as u32 && !a.dead.is_some_and(|dd| dd[c as usize] != 0) {
                                 cv = t.vis_min(cv, node_vis(a, t, c, df.module));
                             }
-                            c += a.size[c as usize];
+                            c = c.saturating_add(a.size[c as usize].max(1));
                         }
                     }
                     if df.attrs & da::NON_EXHAUSTIVE != 0 && cv == PUBLIC {
@@ -130,7 +130,7 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
         let (end, mut c, mut v) = (tn + a.size[tn as usize], tn + 1, Vec::new());
         while c < end && a.kind(c) == k::PATH_SEG as u32 {
             v.push(c);
-            c += a.size[c as usize];
+            c = c.saturating_add(a.size[c as usize].max(1));
         }
         v
     };

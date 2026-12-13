@@ -116,7 +116,15 @@ impl Loaded {
         // 2. Read and lex.
         let t0 = Instant::now();
         let paths: Vec<&Path> = self.files[base..].iter().map(|f| f.path.as_path()).collect();
-        let lex = lex_level(lo, self, &fs, &paths)?;
+        let mut lex = lex_level(lo, self, &fs, &paths)?;
+        // An older edition's keywords are identifiers (`concorde_lex::mark_edition`).
+        for f in 0..n_files {
+            let edition = self.crates[self.files[base + f].crate_id as usize].edition;
+            if edition < 2024 {
+                let (a, b) = (lex.file_token_start[f] as usize, lex.file_token_start[f + 1] as usize);
+                lex.mark_edition(a, b, edition);
+            }
+        }
         st.lex_ms = ms(t0);
         st.tokens = lex.token_count();
 

@@ -73,6 +73,39 @@ impl Fx<'_, '_, '_> {
         })
     }
 
+    /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
+    /// `UseCloned` one, else the operand moved.
+    pub fn use_expr(&mut self, n: u32) -> R<V> {
+        let op = self.kids(n)[0];
+        let t = self.nty(op)?;
+        if !self.use_clones(t) {
+            return self.expr(op);
+        }
+        let (pl, _) = {
+            let st = self.adjusted(op)?;
+            self.into_place(st)?
+        };
+        let a = self.addr(pl);
+        self.clone_at(V::Sc(a, TY_PTR), t)
+    }
+
+    /// Whether a by-use of a `t` (`x.use`, a `use ||` capture) is a clone: `t: UseCloned` and not `Copy`.
+    pub fn use_clones(&mut self, t: u32) -> bool {
+        let holds = |s: &mut Self, path: &str| {
+            let tr = s.cx.f.lookup(path);
+            tr != u32::MAX && s.cx.lc.tcx.solver.select(tr, &[t], 0).ans.status == concorde_ty::solve_cpu::Status::Ok
+        };
+        holds(self, "core::clone::UseCloned") && !holds(self, "core::marker::Copy")
+    }
+
+    /// `Clone::clone(addr)` of the `t` at `addr`.
+    pub fn clone_at(&mut self, addr: V, t: u32) -> R<V> {
+        let clone_tr = self.cx.f.lookup("core::clone::Clone");
+        let clone = self.cx.trait_fn(clone_tr, "clone")?;
+        let rt = self.cx.tcx().mk(tk::REF, t, 0);
+        self.call_def(clone, vec![t], vec![(addr, rt)], t)
+    }
+
     pub(crate) fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
         let tl = self.tl(t)?;
         // A zero-sized constant has no allocation: its address is its alignment (rustc's dangling well-aligned

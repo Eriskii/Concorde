@@ -33,6 +33,7 @@
 #define TF_RAW       2u  // raw identifier r#foo or raw lifetime 'r#foo
 #define TF_DOC_INNER 4u  // doc comment is inner (//! or /*!)
 #define TF_DOC_BLOCK 8u  // doc comment is a block comment
+#define TF_WEAK      32u // async/await/dyn/try in 2015, gen before 2024: an identifier (bit 4 is the expander's)
 
 // `aux` of a literal without a suffix.
 #define NO_SYM 0xFFFFFFFFu
@@ -188,6 +189,8 @@
 #define SYM_S_RUSTC_PASS_BY_VALUE 132u
 #define SYM_S_RUSTC_DIAGNOSTIC_ITEM 133u
 #define SYM_S_RUSTC_NON_CONST_TRAIT_METHOD 134u
-#define SYM_FIRST_DYNAMIC 135u
+#define SYM_S_REUSE 135u
+#define SYM_S_PIN 136u
+#define SYM_FIRST_DYNAMIC 137u
 
 #endif

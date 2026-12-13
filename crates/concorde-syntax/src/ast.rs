@@ -18,6 +18,8 @@ kinds! {
     MOD = 2, ITEM_LIST = 3, EXTERN_CRATE = 4, USE = 5, USE_TREE = 6, FN = 7, STRUCT = 8, UNION = 9, ENUM = 10,
     TRAIT = 11, IMPL = 12, TYPE_ALIAS = 13, CONST = 14, STATIC = 15, EXTERN_BLOCK = 16, MACRO_CALL = 17,
     MACRO_RULES = 18, MACRO2 = 19,
+    // Fn delegation (`reuse path [as name] [{ target }];`, `reuse prefix::{a, b as c}`, `reuse prefix::*`).
+    REUSE = 39, REUSE_ITEM = 47,
     // Item parts.
     ATTR = 21, VIS_PATH = 22, ABI = 23, IMPL_RESTRICT = 20, PARAMS = 24, PARAM = 25, SELF_PARAM = 26, FIELDS = 27, FIELD = 28,
     VARIANT = 29, GENERICS = 30, LIFETIME_PARAM = 31, TYPE_PARAM = 32, CONST_PARAM = 33, WHERE = 34,
@@ -44,6 +46,9 @@ kinds! {
     E_MATCH = 132, ARM = 133, E_CLOSURE = 134, E_RETURN = 135, E_BREAK = 136, E_CONTINUE = 137, E_YIELD = 138,
     E_BECOME = 139, E_YEET = 140, E_STRUCT = 141, E_FIELD_INIT = 142, E_TUPLE = 143, E_ARRAY = 144, E_REPEAT = 145,
     E_PAREN = 146, E_MACRO = 147, E_BUILTIN = 148, E_INFER = 149,
+    // `x.use` (ergonomic_clones): a clone if the type is `UseCloned`, else the value itself (moved or copied). The
+    // expression kinds are `E_LIT..=E_USE`.
+    E_USE = 151,
     // Reserved by concorde-expand: `format_args!` and friends, children = the argument expressions, payload = index of
     // its record. The parser never produces it; the expander rewrites the node of the argument array to it.
     E_FORMAT_ARGS = 150,
@@ -90,10 +95,18 @@ pub const F_INNER: u32 = 1 << 0; // ATTR
 pub const F_ANGLE: u32 = 1 << 0; // PATH_SEG
 pub const F_PAREN_ARGS: u32 = 1 << 1; // PATH_SEG
 pub const F_TURBOFISH: u32 = 1 << 2; // PATH_SEG
+/// PATH_SEG `method(..)`: return-type notation (return_type_notation), no children; also ASSOC_BINDING `m(..): B`.
+pub const F_RTN: u32 = 1 << 4; // PATH_SEG
+pub const F_ASSOC_RTN: u32 = 1 << 2; // ASSOC_BINDING `method(..): Bounds`
+pub const F_REUSE_GLOB: u32 = 1 << 11; // REUSE `prefix::*` (bit 10 is `F_HAS_BODY`)
+pub const F_REUSE_LIST: u32 = 1 << 12; // REUSE `prefix::{a, b as c}`: one REUSE_ITEM per suffix
+pub const F_REUSE_IMPL: u32 = 1 << 12; // IMPL `reuse impl Trait for T { target }`
 pub const F_REF: u32 = 1 << 0; // SELF_PARAM
 pub const F_SELF_MUT: u32 = 1 << 1; // SELF_PARAM
 pub const F_TYPED: u32 = 1 << 2; // SELF_PARAM
+pub const F_SELF_PIN: u32 = 1 << 3; // SELF_PARAM `&pin mut self` / `&pin const self` (pin_ergonomics)
 pub const F_PTR_MUT: u32 = 1 << 0; // TY_REF, TY_PTR
+pub const F_TY_PIN: u32 = 1 << 2; // TY_REF `&pin mut T` / `&pin const T`: `Pin<&mut T>` / `Pin<&T>`
 pub const F_PTR_CONST: u32 = 1 << 1; // TY_PTR
 pub const F_BARE: u32 = 1 << 0; // TY_DYN without `dyn`
 pub const F_MAYBE: u32 = 1 << 0; // TRAIT_BOUND `?`
@@ -149,16 +162,19 @@ pub const F_RANGE_LO: u32 = 1 << 1; // E_RANGE (bit 0 is `F_RANGE_INCL`)
 pub const F_RANGE_HI: u32 = 1 << 2; // E_RANGE
 pub const F_REF_MUT: u32 = 1 << 0; // E_REF
 pub const F_REF_RAW: u32 = 1 << 1; // E_REF `&raw const` / `&raw mut`
+pub const F_REF_PIN: u32 = 1 << 2; // E_REF `&pin mut x` / `&pin const x` (pin_ergonomics)
 pub const F_MOVE: u32 = 1 << 10; // E_BLOCK, E_CLOSURE
 pub const F_BLOCK_LABEL: u32 = 1 << 11; // E_BLOCK: first child is the LIFETIME label
 pub const F_TRY: u32 = 1 << 12; // E_BLOCK `try { }`
 pub const F_LABEL: u32 = 1 << 0; // E_LOOP, E_WHILE, E_FOR, E_BREAK, E_CONTINUE: first child is the LIFETIME
 pub const F_HAS_ELSE: u32 = 1 << 1; // E_IF: the last child is the else block
+pub const F_FOR_AWAIT: u32 = 1 << 2; // E_FOR `for await pat in stream` (async_for_loop)
 pub const F_HAS_VALUE: u32 = 1 << 1; // E_BREAK, E_RETURN, E_YIELD, E_BECOME, E_YEET
 pub const F_HAS_GUARD: u32 = 1 << 0; // ARM
 pub const F_CL_STATIC: u32 = 1 << 11; // E_CLOSURE
 pub const F_CL_RET: u32 = 1 << 12; // E_CLOSURE: a return type precedes the body
 pub const F_CL_BINDER: u32 = 1 << 13; // E_CLOSURE: starts with a `for<..>` BINDER
+pub const F_CL_USE: u32 = 1 << 14; // E_CLOSURE `use || ..` (ergonomic_clones): captures by value, cloning `UseCloned`
 pub const F_HAS_BASE: u32 = 1 << 0; // E_STRUCT: `..base`
 pub const F_STRUCT_REST: u32 = 1 << 1; // E_STRUCT: bare `..`
 pub const F_FI_SHORTHAND: u32 = 1 << 0; // E_FIELD_INIT `S { a }`

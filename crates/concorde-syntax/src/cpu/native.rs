@@ -164,10 +164,16 @@ impl View<'_> {
             | c::KW_IMPL
             | c::KW_TYPE
             | c::KW_MOD
-            | c::KW_USE
             | c::KW_EXTERN
             | c::KW_MACRO
             | c::KW_FINAL => true,
+            // Not `use || ..` / `use move |x| ..` (ergonomic_clones closures, rustc's `is_use_closure`).
+            c::KW_USE => {
+                let d = if matches!(c1, c::KW_MOVE | c::KW_ASYNC) { self.at(p + 2, end) as u8 } else { c1 };
+                d != c::PIPE
+            }
+            // Fn delegation: `reuse path ..` (not `reuse::..`, a macro path) or `reuse impl ..` (`is_reuse_item`).
+            c::REUSE => pathseg(c1) || c1 == c::LT || c1 == c::KW_IMPL,
             c::KW_STATIC => c1 == c::KW_MUT || c1 == c::UNDERSCORE || pathseg(c1),
             c::UNION => pathseg(c1),
             c::AUTO => c1 == c::KW_TRAIT,

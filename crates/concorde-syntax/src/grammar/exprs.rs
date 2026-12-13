@@ -14,7 +14,7 @@ use crate::isa::*;
 use crate::program::{Asm, Label, Set, path_segment_classes};
 
 /// Context bits `callx` replaces: everything except `CTX_INLINE`.
-pub const CTX_ALL: u16 = CTX_MINP_MASK | CTX_NOSTRUCT | CTX_STMT;
+pub const CTX_ALL: u16 = CTX_MINP_MASK | CTX_NOSTRUCT | CTX_STMT | CTX_ARM;
 /// Minimum binding power and statement position (the right operand of a binary operator).
 pub const CTX_RHS: u16 = CTX_MINP_MASK | CTX_STMT;
 
@@ -163,6 +163,7 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
         under,
         path,
         err,
+        use_l,
         ..,
     ] = ls[..]
     else {
@@ -180,6 +181,7 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
             (&[c::AMP], refl),
             (&[c::DOTDOT, c::DOTDOTEQ], prange),
             (&[c::PIPE, c::KW_MOVE, c::KW_STATIC], closure),
+            (&[c::KW_USE], use_l),
             (&[c::KW_ASYNC], async_l),
             (&[c::KW_CONST], const_l),
             (&[c::KW_UNSAFE], unsafe_l),
@@ -224,18 +226,25 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
     {
         a.open(k::E_REF);
         a.adv();
-        let (raw, plain, body) = (a.label(), a.label(), a.label());
+        let (raw, plain, body, pin, raw_kw) = (a.label(), a.label(), a.label(), a.label(), a.label());
         let raw_s = a.s(&[c::RAW]);
         let raw_next = a.s(&[c::KW_CONST, c::KW_MUT]);
+        let pin_s = a.s(&[c::PIN]);
         a.if_((raw_s, raw_next), raw);
+        a.if_((pin_s, raw_next), pin);
         a.bind(plain);
         a.when(x.kw_mut, |a| {
             a.flag(k::F_REF_MUT);
             a.adv();
         });
         a.jmp(body);
+        // `&pin mut x` / `&pin const x` (pin_ergonomics).
+        a.bind(pin);
+        a.flag(k::F_REF_PIN);
+        a.jmp(raw_kw);
         a.bind(raw);
         a.flag(k::F_REF_RAW);
+        a.bind(raw_kw);
         a.adv();
         a.when(x.kw_mut, |a| a.flag(k::F_REF_MUT));
         a.adv();
@@ -299,6 +308,11 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
     a.switch_again(postfix_table);
     a.bind(not_gen);
     a.jmp(path);
+    // `use || ..`, `use |x| ..` (ergonomic_clones).
+    let kw_use = a.s(&[c::KW_USE]);
+    a.bind(use_l);
+    a.if_((kw_use, x.pipe), closure);
+    a.jmp(err);
     let kw_for = a.s(&[c::KW_FOR]);
     a.bind(for_l);
     a.if_((kw_for, s.lt), closure);

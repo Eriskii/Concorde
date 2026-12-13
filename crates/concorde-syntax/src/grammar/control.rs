@@ -91,6 +91,12 @@ fn define_control(a: &mut Asm, g: &G, x: &ExprSets) {
     a.ret();
     a.def(r.for_tail, "for_tail");
     a.adv();
+    // `for await x in stream` (async_for_loop).
+    let kw_await = a.s(&[c::KW_AWAIT]);
+    a.when(kw_await, |a| {
+        a.flag(k::F_FOR_AWAIT);
+        a.adv();
+    });
     a.call(r.pat);
     a.exp(x.kw_in);
     a.callx(r.expr, CTX_NOSTRUCT, CTX_ALL);
@@ -203,7 +209,9 @@ fn define_match(a: &mut Asm, g: &G, x: &ExprSets) {
         a.callx(r.expr, 0, CTX_ALL);
     });
     a.exp(x.fatarrow);
-    a.callx(r.expr, CTX_STMT, CTX_ALL);
+    // Block-like expressions end the arm's expression as they end a statement, brace macros do not (rustc: `X =>
+    // m! {} | Y` is a `|`, `X => if c {} | Y` a new arm).
+    a.callx(r.expr, CTX_STMT | CTX_ARM, CTX_ALL);
     a.when(s.comma, |a| a.adv());
     a.close();
     a.ret();
@@ -234,6 +242,11 @@ fn define_closure(a: &mut Asm, g: &G, x: &ExprSets) {
     });
     a.when(x.kw_move, |a| {
         a.flag(k::F_MOVE);
+        a.adv();
+    });
+    let kw_use = a.s(&[c::KW_USE]);
+    a.when(kw_use, |a| {
+        a.flag(k::F_CL_USE);
         a.adv();
     });
     // params

@@ -8,7 +8,9 @@ use crate::classes;
 use crate::isa::*;
 use std::collections::{BTreeMap, HashMap};
 
-pub use sets::{ident_like_classes, item_start_classes, path_segment_classes, stmt_after_brace_classes};
+pub use sets::{
+    dyn_2015_bound_classes, ident_like_classes, item_start_classes, path_segment_classes, stmt_after_brace_classes,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Label(usize);

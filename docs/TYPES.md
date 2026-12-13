@@ -1214,6 +1214,16 @@ read, not any id order in lowering.)
 104. **Vtable segments** (`solve_cpu/resolve.rs`, `vtable_segments`): rustc's layout, see `LOWER.md` ("The lowering
     groups of the 2026-12-12 sweep"); supertrait refs are normalized (`super_refs_norm`).
 
+### Ergonomic clones (agent "front4", 2026-12-12; rules 120-139 are front4's)
+
+120. **`x.use`** (`E_USE`, `genr.rs`): the operand's type. Captures (`capture_use.rs`, rustc's `consume_clone_or_copy`):
+   a `Copy` operand is a copy, a `UseCloned` one a shared borrow (a plain closure that only `.use`s an upvar borrows
+   it and clones per evaluation, rustc #157141), anything else a move. Lowering (`expr_cast.rs`, `use_expr`): a
+   `UseCloned` non-`Copy` operand is `Clone::clone(&x)`, else the operand's value.
+121. **`use || ..` closures** (`F_CL_USE`, `capture.rs`): capture as a `move` closure does (rustc's
+   `adjust_for_use_closure`: by value, truncated at the first deref); lowering (`closure.rs`) clones a by-value capture
+   whose type is `UseCloned` and not `Copy` into the closure instead of moving it (rustc's `ByUse`).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

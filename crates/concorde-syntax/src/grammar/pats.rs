@@ -37,10 +37,17 @@ fn define_params(a: &mut Asm, g: &G) {
     a.jmp(done);
     a.bind(self_l);
     a.setk(k::SELF_PARAM);
+    let (pin_s, mut_const) = (a.s(&[c::PIN]), a.s(&[c::KW_MUT, c::KW_CONST]));
     a.when(s.amp, |a| {
         a.flag(k::F_REF);
         a.adv();
         a.when(s.lifetime, |a| a.leaf(k::LIFETIME));
+        // `&pin mut self` / `&pin const self` (pin_ergonomics).
+        a.when((pin_s, mut_const), |a| {
+            a.flag(k::F_SELF_PIN);
+            a.adv();
+            a.when(s.kw_const, |a| a.adv());
+        });
     });
     a.when(s.kw_mut, |a| {
         a.flag(k::F_SELF_MUT);

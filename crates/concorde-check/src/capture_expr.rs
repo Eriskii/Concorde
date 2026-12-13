@@ -22,7 +22,7 @@ impl Vis<'_, '_> {
                     let mut exprs = sk
                         .iter()
                         .copied()
-                        .filter(|&c| !is_pat(c) && (k::E_LIT..=k::E_FORMAT_ARGS).contains(&b.kind[c as usize]));
+                        .filter(|&c| !is_pat(c) && (k::E_LIT..=k::E_USE).contains(&b.kind[c as usize]));
                     let init = (b.fl(s) & k::F_LET_INIT != 0).then(|| exprs.next()).flatten();
                     let els = (b.fl(s) & k::F_LET_ELSE != 0).then(|| sk.last().copied()).flatten();
                     match init {

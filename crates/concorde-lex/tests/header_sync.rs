@@ -46,6 +46,7 @@ fn token_kinds_flags_and_errors_match() {
     assert_eq!(d["TF_RAW"], TokenFlags::RAW as u32);
     assert_eq!(d["TF_DOC_INNER"], TokenFlags::DOC_INNER as u32);
     assert_eq!(d["TF_DOC_BLOCK"], TokenFlags::DOC_BLOCK as u32);
+    assert_eq!(d["TF_WEAK"], TokenFlags::WEAK as u32);
     assert_eq!(d["NO_SYM"], token::NO_SYM);
     for (name, v) in [
         ("UNKNOWN_CHAR", error_code::UNKNOWN_CHAR),

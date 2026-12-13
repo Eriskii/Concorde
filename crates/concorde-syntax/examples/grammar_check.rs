@@ -2,9 +2,11 @@
 //! with their line and the tokens around them: a grammar check over a set rustc accepts (the tests/ui run-pass
 //! files), where every error is a gap in the grammar. CPU only.
 //!
-//! `cargo run --release -p concorde-syntax --example grammar_check -- [--root DIR] FILE...` or `--list FILE` (one
-//! path per line, relative to `--root`; a `#revision` suffix is dropped). Macro bodies and arguments are token trees
-//! here, as in the loader: what macros make is not checked.
+//! `cargo run --release -p concorde-syntax --example grammar_check -- [--root DIR] [--edition N] FILE...` or `--list
+//! FILE` (one path per line, relative to `--root`; a `#revision` suffix is dropped). Each file is parsed in the
+//! edition of its first `//@ edition:` directive (a range's lower bound, as the testkit), else `--edition` (default
+//! 2015, compiletest's). Macro bodies and arguments are token trees here, as in the loader: what macros make is not
+//! checked.
 
 use concorde_lex::cpu::CpuLexer;
 use concorde_syntax::cpu::{CpuOptions, CpuParser, Pool, Tokens};
@@ -16,6 +18,11 @@ fn main() {
     let mut root = String::new();
     if let Some(i) = args.iter().position(|a| a == "--root") {
         root = args[i + 1].clone();
+        args.drain(i..i + 2);
+    }
+    let mut default_edition = 2015u16;
+    if let Some(i) = args.iter().position(|a| a == "--edition") {
+        default_edition = args[i + 1].parse().expect("--edition N");
         args.drain(i..i + 2);
     }
     let mut files: Vec<String> = vec![];
@@ -45,13 +52,10 @@ fn main() {
         };
         let nt = out.token_count();
         let iota: Vec<u32> = (0..nt as u32).collect();
-        let toks = Tokens {
-            kind: out.kind(),
-            flags: out.flags(),
-            lo: &iota,
-            aux: out.aux(),
-            file_start: &out.file_token_start,
-        };
+        let mut flags = out.flags().to_vec();
+        concorde_lex::mark_edition(out.kind(), &mut flags, out.aux(), edition_of(&src).unwrap_or(default_edition));
+        let toks =
+            Tokens { kind: out.kind(), flags: &flags, lo: &iota, aux: out.aux(), file_start: &out.file_token_start };
         let r = match parser.parse_deep(&pool, &toks, &CpuOptions::exact()) {
             Ok(r) => r.0,
             Err(e) => {
@@ -75,4 +79,16 @@ fn main() {
         }
     }
     eprintln!("{n} files, {bad} with parse errors");
+}
+
+/// The edition of a test's first `//@ edition:` (or `//@[rev] edition:`) directive: the year, or a range's lower
+/// bound.
+fn edition_of(src: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(src);
+    text.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("//@")?;
+        let rest = if rest.starts_with('[') { &rest[rest.find(']')? + 1..] } else { rest };
+        let v = rest.trim_start().strip_prefix("edition")?.trim_start().strip_prefix(':')?.trim();
+        v.get(..4)?.parse().ok()
+    })
 }

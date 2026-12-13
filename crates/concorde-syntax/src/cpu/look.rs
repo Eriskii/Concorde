@@ -237,6 +237,9 @@ impl<'a> View<'a> {
                 if cl == c::LT as u32 {
                     p = self.skip_angles(p, end);
                     cl = self.at(p, end);
+                } else if cl == c::LPAREN as u32 && self.at(p + 1, end) == c::DOTDOT as u32 && self.tm(p) == p + 3 {
+                    // `method(..): Bounds` (return-type notation).
+                    return self.at(p + 4, end) == c::COLON as u32;
                 }
                 cl == c::EQ as u32 || cl == c::COLON as u32
             }
@@ -247,7 +250,12 @@ impl<'a> View<'a> {
                     if self.at(p, end) == c::LIFETIME as u32 {
                         p += 1;
                     }
-                    if self.at(p, end) == c::KW_MUT as u32 {
+                    let pin_next = self.at(p + 1, end);
+                    if self.at(p, end) == c::PIN as u32
+                        && (pin_next == c::KW_MUT as u32 || pin_next == c::KW_CONST as u32)
+                    {
+                        p += 2;
+                    } else if self.at(p, end) == c::KW_MUT as u32 {
                         p += 1;
                     }
                 } else if c0 == c::KW_MUT as u32 {

@@ -41,7 +41,7 @@ fn attrs(p: &Parsed, i: usize) -> Vec<(usize, usize)> {
     let mut c = i + 1;
     while c < i + size[i] as usize && p.kind(c) == ast::ATTR {
         v.push((tlo[c] as usize, thi[c] as usize));
-        c += size[c] as usize;
+        c = c.saturating_add((size[c] as usize).max(1));
     }
     v
 }

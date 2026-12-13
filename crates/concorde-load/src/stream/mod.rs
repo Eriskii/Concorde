@@ -68,6 +68,8 @@ impl From<String> for StreamError {
 pub struct Shared<'a> {
     pub opts: &'a LoadOptions,
     pub sets: &'a [crate::cfgset::CfgSet],
+    /// Each crate's edition (its tokens' `TokenFlags::WEAK`, `concorde_lex::mark_edition`).
+    pub editions: Vec<u16>,
     pub src_ptr: *mut u8,
     pub src_cap: usize,
     pub cols: &'a Columns,
@@ -247,6 +249,7 @@ impl Loaded {
         let sh = Shared {
             opts: &self.st.opts,
             sets: &self.st.crate_cfg,
+            editions: self.crates.iter().map(|c| c.edition).collect(),
             src_ptr: self.src.as_mut_ptr(),
             src_cap: self.src.len(),
             cols: &self.cols,

@@ -59,10 +59,17 @@ impl Fx<'_, '_, '_> {
         let tl = self.tl(t)?;
         let cl = self.tb.closures.iter().find(|c| c.node == n).cloned().ok_or("closure without capture info")?;
         let p = self.obj(tl.size, tl.align);
+        // A `use ||` closure (ergonomic_clones) clones its `UseCloned` captures in (rustc's `ByUse`).
+        let by_use = self.fl(n) & k::F_CL_USE != 0;
         for (i, cap) in cl.caps.iter().enumerate() {
             let fp = self.field_pl(p, t, 0, i)?;
             let (src, sty) = self.chain_place(cap.var, &cap.projs)?;
-            if cap.kind == VALUE {
+            if cap.kind == VALUE && by_use && self.use_clones(sty) {
+                let a = self.addr(src);
+                let v = self.clone_at(V::Sc(a, TY_PTR), sty)?;
+                let stl = self.tl(sty)?;
+                self.store_v(fp, v, &stl);
+            } else if cap.kind == VALUE {
                 let stl = self.tl(sty)?;
                 self.copy(fp, src, stl.size);
                 if self.cx.needs_drop(sty) {

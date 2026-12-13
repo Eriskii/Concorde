@@ -149,7 +149,7 @@ impl Parsed {
         let mut c = i + 1;
         while c < i + size[i] as usize {
             v.push(c);
-            c += size[c] as usize;
+            c = c.saturating_add((size[c] as usize).max(1));
         }
         v
     }

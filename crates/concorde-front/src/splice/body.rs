@@ -32,7 +32,7 @@ impl Cx<'_> {
         // A root of size 0 (an empty parse of the expansion) would never advance.
         while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i && a.size[r as usize] != 0 {
             out.push(r);
-            r += a.size[r as usize];
+            r = r.saturating_add(a.size[r as usize]);
         }
         Some(out)
     }

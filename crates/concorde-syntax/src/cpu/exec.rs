@@ -159,9 +159,9 @@ pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> 
                 pc += 1;
             }
             Op::BlkMark => {
-                if a != 0 {
+                if a == 1 {
                     blkpos = NONE;
-                } else if ctx & CTX_STMT as u32 != 0 {
+                } else if ctx & CTX_STMT as u32 != 0 && (a == 0 || ctx & CTX_ARM as u32 == 0) {
                     blkpos = pos;
                 }
                 pc += 1;

@@ -29,7 +29,7 @@ impl Expander {
                 continue;
             }
             for (name, lo, hi) in self.item_attrs(item) {
-                let fn_name = self.ident_text(a.payload[item], krate);
+                let fn_name = self.ident_text(a.payload[item], self.crates[krate as usize].edition);
                 if (name == bang || name == attr) && hi == lo + 1 {
                     let kind = if name == bang { BANG } else { ATTR };
                     out.push((kind, self.sym_text(a.payload[item]), vec![], fn_name));

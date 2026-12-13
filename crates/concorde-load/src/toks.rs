@@ -68,6 +68,46 @@ impl<'a> Toks<'a> {
 
     /// The contents of a string literal token without quotes (`None` for other tokens, byte/raw strings with
     /// escapes are not decoded: module paths and cfg values in std are plain ASCII).
+    /// The value of string literal `i` with its escapes resolved (`str_value` is the text between the quotes): a path
+    /// `include!` names may be continued over lines (`"a.\<newline>   b"`).
+    pub fn str_unescaped(&self, i: usize) -> Option<String> {
+        let raw = self.str_value(i)?;
+        let s = String::from_utf8_lossy(raw);
+        if TokenKind::from_u8(*self.kind.get(i)?)? != TokenKind::LitStr || !s.contains('\\') {
+            return Some(s.into_owned());
+        }
+        let mut out = String::new();
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                '\n' => {
+                    while it.peek().is_some_and(|c| c.is_whitespace()) {
+                        it.next();
+                    }
+                }
+                'x' => {
+                    let h: String = [it.next()?, it.next()?].iter().collect();
+                    out.push(u8::from_str_radix(&h, 16).ok()? as char);
+                }
+                'u' => {
+                    it.next()?;
+                    let h: String = it.by_ref().take_while(|&c| c != '}').filter(|&c| c != '_').collect();
+                    out.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                }
+                c => out.push(c),
+            }
+        }
+        Some(out)
+    }
+
     pub fn str_value(&self, i: usize) -> Option<&'a [u8]> {
         let t = self.text(i);
         match TokenKind::from_u8(*self.kind.get(i)?)? {

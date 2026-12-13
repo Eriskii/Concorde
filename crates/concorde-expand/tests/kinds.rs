@@ -35,6 +35,9 @@ fn kinds_match_concorde_syntax() {
         (k::STMT_MACRO, ast::STMT_MACRO),
         (k::PAT_TUPLE, ast::PAT_TUPLE),
         (k::STMT_LET, ast::STMT_LET),
+        (k::STMT_EXPR, ast::STMT_EXPR),
+        (k::STMT_SEMI, ast::STMT_SEMI),
+        (k::E_CLOSURE, ast::E_CLOSURE),
         (k::E_BINARY, ast::E_BINARY),
         (k::E_LIT, ast::E_LIT),
         (k::E_ARRAY, ast::E_ARRAY),
@@ -49,6 +52,7 @@ fn kinds_match_concorde_syntax() {
     // `format_args` has its kind reserved in concorde-syntax; the parser never makes it.
     assert_eq!(k::E_FORMAT_ARGS, ast::E_FORMAT_ARGS);
     assert!(ast::ALL.iter().any(|(_, v)| *v == k::E_FORMAT_ARGS));
+    assert_eq!(concorde_expand::arena::F_GEN, ast::F_GEN);
     // Fragment entry points.
     assert_eq!(p::ENTRY_FILE, isa::ENTRY_FILE);
     assert_eq!(p::ENTRY_BLOCK, isa::ENTRY_BODY_BASE);

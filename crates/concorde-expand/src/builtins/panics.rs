@@ -1,20 +1,43 @@
 //! `panic!`, `unreachable!`, `assert!`: rewritten to calls into `panicking` (edition 2021 semantics: the message is
-//! always a `format_args`). The library path is `$crate` of the macro's crate, so inside core it is core's own; std's
+//! always a `format_args`; before 2021 a lone message is displayed, not formatted, see `call_edition`). The library path is `$crate` of the macro's crate, so inside core it is core's own; std's
 //! `panic!` goes through `$crate::rt::panic_fmt` (std has no `panicking::panic_fmt`; `rt` re-exports core's).
 
 use super::emit::*;
 use super::*;
 
-/// The edition a `panic!` call is in: the one of the crate whose macro wrote its path token, else the calling
-/// crate's (rustc reads it off the path's span).
+/// The edition a `panic!` / `assert!` / `unreachable!` call is in: the one of the crate whose macro wrote its path
+/// token, else the calling crate's (rustc reads it off the path's span, `use_panic_2021`). A macro allowed the unstable
+/// `edition_panic` (core's and std's `panic!`, `assert!`, `debug_assert!`, `unreachable!`) is looked through to its
+/// own call: `debug_assert!(c, "{}")` in a 2015 crate is a 2015 `assert!`.
 fn call_edition(ex: &Expander, call: &Call) -> u16 {
-    let ctx = ex.toks.ctx.get(call.path_tok as usize).copied().unwrap_or(0);
-    let cr = match ex.hyg.dollar_crate_macro(ctx) {
-        Some(m) if (m as usize) < ex.macros.len() => ex.macros[m as usize].crate_id as usize,
-        _ if call.node == NONE => 0,
-        _ => ex.crate_of(call.node) as usize,
-    };
+    let mut ctx = ex.toks.ctx.get(call.path_tok as usize).copied().unwrap_or(0);
+    // Each step goes to an outer expansion's call (bounded by the number of contexts).
+    for _ in 0..ex.hyg.ctx.len() {
+        let Some(m) = ex.hyg.dollar_crate_macro(ctx).filter(|&m| (m as usize) < ex.macros.len()) else { break };
+        if !edition_panic(ex, m) {
+            let cr = ex.macros[m as usize].crate_id as usize;
+            return ex.crates.get(cr).map_or(2021, |c| c.edition);
+        }
+        let e = ex.hyg.ctx[ctx as usize].expn as usize;
+        ctx = ex.hyg.expn[e].call_ctx;
+    }
+    let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
     ex.crates.get(cr).map_or(2021, |c| c.edition)
+}
+
+/// Whether the definition of macro `m` carries `#[allow_internal_unstable(.., edition_panic, ..)]`.
+fn edition_panic(ex: &Expander, m: u32) -> bool {
+    let node = ex.macros[m as usize].def_node;
+    if node == NONE || node as usize >= ex.arena.len() {
+        return false;
+    }
+    let a = &ex.arena;
+    a.children(node as usize).any(|c| {
+        a.kind(c) == crate::arena::k::ATTR && ex.sym_text(a.payload[c]) == "allow_internal_unstable" && {
+            let (lo, hi) = ex.attr_content(c);
+            (lo..hi).any(|i| ex.toks.kind[i] == kind::IDENT && ex.sym_text(ex.toks.aux[i]) == "edition_panic")
+        }
+    })
 }
 
 /// `panic!` before edition 2021 (std's and core's `panic_2015`): one argument is the payload itself, not a format
@@ -106,8 +129,19 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             }
         }
         BI_UNREACHABLE => {
+            let parts = split_exprs(&ex.toks, lo, hi);
             let mut e = Emit::new(ex, p, call, m);
-            if lo == hi {
+            if parts.len() == 1 && call_edition(ex, call) < 2021 {
+                // `unreachable_2015!($msg)`: the message is displayed, not a format string.
+                e.open('{');
+                e.crate_path(&["panicking", "unreachable_display"]);
+                e.open('(');
+                e.punct('&', false);
+                e.copy(parts[0].0, parts[0].1);
+                e.close(')');
+                e.punct(';', false);
+                e.close('}');
+            } else if lo == hi {
                 e.crate_path(&["panicking", "panic"]);
                 e.open('(');
                 e.str_lit("internal error: entered unreachable code");
@@ -132,6 +166,15 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
                 e.open('(');
                 e.str_lit(&format!("assertion failed: {text}"));
                 e.close(')');
+            } else if call_edition(ex, call) < 2021 {
+                // Before 2021 the message goes to the `panic!` in scope at the call (std's or core's), which takes
+                // one argument as it is (`assert!(c, "{}",)` panics with `{}`).
+                e.ident_in("panic", e.call_ctx);
+                e.punct('!', false);
+                e.open('(');
+                e.copy(parts[1].0, hi);
+                e.close(')');
+                e.punct(';', false);
             } else {
                 panic_fmt(&mut e, parts[1].0, hi, None);
             }

@@ -1032,9 +1032,13 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
   initializers (their promoteds are stored where they are
   made, as before), not for zero-sized values (their alignment), and where the evaluation fails (the value is computed
   and stored where it stands, as before). Std hello: about 200 promoteds, lowering time unchanged within noise, 887 ops
-  fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares
-  functions and statics, which a walk that stops cannot take back); a walk that stops forgets what it placed
-  (`forget_installed`).
+  fewer. ("lower5") An operand's adjustments may be an unsizing, a reify or a shared reborrow (a `Deref` then a shared
+  `Borrow`: `"x"` coerced in `&["x"]`), and a shared `&` of a constant inside one is constant too (`&[&[1, 2]]`; not
+  of a value that needs drop: `&&D(..)` makes a `D` temporary): `{ let a: &'static [&'static str] = &["helper"];
+  v.push(a) }` was a frame temporary that dangled once the block's frame was reused (m4 `f53`). A lone autoderef
+  (`&S.0` of a const parameter `S: &MyStr`) is a place in the referent. The flat walk does the same for values
+  without pointers and stops at the others (placing those declares functions and statics, which a walk that stops
+  cannot take back); a walk that stops forgets what it placed (`forget_installed`).
 - **`super let` in a block no `let` extends** (`stmt.rs` `let_stmt_in`, `stmt`; rustc 1.99's #145784): its initializer
   is neither an extending expression nor a temporary scope, so its temporaries, then its binding, are held by the
   statement (`hold_temps`: `stmt` does not drop what the statement made, at the depth of the statement around the

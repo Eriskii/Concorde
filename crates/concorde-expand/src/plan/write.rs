@@ -26,6 +26,10 @@ pub fn write_plan(plan: &PlanOut, t: &mut Toks) {
             let last = t.len() - 1;
             t.flags[last] &= !F_JOINT;
         }
+        if o[0] & PF_ALONE != 0 && t.len() > first {
+            let last = t.len() - 1;
+            t.flags[last] |= F_ALONE;
+        }
     }
 }
 
@@ -118,6 +122,9 @@ pub unsafe fn write_plan_raw(ops: &[PlanOp], src: &Toks, dst: &Cols, at: usize) 
         let cont = o[0] & PF_CONT != 0 && n + 1 < ops.len();
         if !cont && cnt > 0 {
             unsafe { dst.flags.set(d + cnt - 1, dst.flags.get(d + cnt - 1) & !F_JOINT) };
+        }
+        if o[0] & PF_ALONE != 0 && cnt > 0 {
+            unsafe { dst.flags.set(d + cnt - 1, dst.flags.get(d + cnt - 1) | F_ALONE) };
         }
     }
 }

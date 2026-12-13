@@ -11,4 +11,6 @@ pub mod chain;
 pub mod clock;
 pub mod live;
 pub mod mtl4;
+pub mod resident;
 pub mod rig;
+pub mod vm;

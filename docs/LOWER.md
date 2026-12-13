@@ -1365,7 +1365,7 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
 ### Memory-corrupting miscompiles of real crates ("mc1", 2026-12-13)
 
 The cargo corpus's c20_regex_syntax (SIGSEGV), c21_aho_corasick (a double free, SIGTRAP from libmalloc), c22_regex
-(both) and b05_anyhow (SIGSEGV) now run like rustc's builds. Found by building each crate's source as one program (its `src/` with a `main`
+(both), b05_anyhow (SIGSEGV) and corpus3's c38_crossbeam_channel (SIGSEGV) now run like rustc's builds. Found by building each crate's source as one program (its `src/` with a `main`
 appended to `lib.rs`, `concorde build lib.rs --cfg 'feature="std"' ..` beside `rustc` of the same file) with a signal
 handler that prints `std::backtrace::Backtrace::force_capture()` for SIGSEGV, SIGBUS, SIGTRAP, SIGABRT and SIGILL
 (Concorde's builds symbolize their frames); `MallocScribble=1` makes a use after free fail where it happens.
@@ -1386,6 +1386,10 @@ handler that prints `std::backtrace::Backtrace::force_capture()` for SIGSEGV, SI
   `T` from the argument, the box, and the lowering stored the returned box pointer as a `Big` (TYPES.md rule 602). The
   checker counts such a mismatch (`stats.mismatches`) but still calls the body clean, so a checker bug of this kind
   reaches the lowering as a silent miscompile.
+- **crossbeam-channel's `select!`** (corpus3's c38_crossbeam_channel, SIGSEGV in `run_select`): `sel[i] = (r, i, ptr)`
+  with `r: &Receiver<T>` was not checked against the element type `(&dyn SelectHandle, usize, *const u8)`, so the
+  tuple was 8 bytes short and the handle's vtable was its index (TYPES.md rule 603). Found by printing the handles in
+  a `[patch.crates-io]` copy of the crate: their indices were stack addresses.
 
 ## Intrinsics, shims and runtime pieces
 

@@ -1957,11 +1957,23 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     mem::take(&mut n.left)` with `left: Box<Big>`, `let c: Big = Clone::clone(&boxed)`, `let v: Vec<String> =
     mem::replace(&mut boxed_vec, ..)`: `?T` is the annotation's type and the argument deref-coerces to it. The checker
     took `?T` from the argument (the box), the call's box was stored as a `Big`, and the program read garbage (a
-    mismatch the checker counts but does not report). Only a `let` with a type (through parentheses) is an expectation
-    here, and only when the argument's pointee has another head that its deref steps reach; a source still unknown
-    waits in phase 0. Not done: `Clone::clone(&rc)` with `rc: Rc<String>` into a `String` (an overloaded deref):
+    mismatch the checker counts but does not report). Also through references: `let t: String = Clone::clone(&sr)` with
+    `sr: &String` clones the `String` (it returned the reference). Only a `let` with a type (through parentheses) is an
+    expectation here, and only when the argument's pointee has another head that its deref steps reach (a literal's
+    variable fits a number: `let k: i32 = Clone::clone(&&5)`); a source, or a deref step, still unknown waits in phase
+    0. Not done: `Clone::clone(&rc)` with `rc: Rc<String>` into a `String` (an overloaded deref):
     `Self` is the `Rc` before the argument's coercion fires (as before this rule; rustc clones the `String`). M4
     `f82_let_expected_deref_input`.
+603. **The value of an assignment has the place's type as its expectation** (`genr.rs`, `tuple_expected`; rustc's
+    `check_expr_assign`): a tuple assigned to a place is checked against the place's element types, each element a
+    coercion site. crossbeam-channel's `select!` writes `sel[i] = (r, i, r as *const Receiver<_> as *const u8)` with `r:
+    &Receiver<T>` into a `[(&dyn SelectHandle, usize, *const u8); N]`: the tuple stayed `(&Receiver<T>, usize, *const
+    u8)` (the assignment's coercion of two tuples only unifies, and the mismatch was counted, not reported), the
+    lowering stored its 24 bytes over the 32-byte element, the handle's vtable was its index, and `run_select` crashed
+    (c38_crossbeam_channel, SIGSEGV). Not for a destructuring assignment, whose value rustc binds without an expected
+    type. Likewise the tail of a closure body with a return type (`|| -> (&'static dyn H, u8) { (&X, 1) }`) and a `break`
+    value, which has the expectation of the loop or labeled block it leaves (rustc's `check_expr_break`): both crashed
+    the same way. M4 `f83_assign_tuple_expected`.
 
 ## T5: const eval
 

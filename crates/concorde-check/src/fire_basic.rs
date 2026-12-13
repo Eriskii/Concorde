@@ -224,22 +224,23 @@ impl Chk<'_> {
         Some(self.ty[(base + kids[0]) as usize])
     }
 
-    /// Whether some deref steps of `t` (builtin or overloaded) reach a type of `target`'s head.
-    fn derefs_to_head(&mut self, bi: usize, t: u32, target: u32) -> bool {
+    /// Whether some deref steps of `t` (builtin or overloaded) reach a type of `target`'s head (a literal's
+    /// variable fits a number); `None` while a step is a type variable.
+    fn derefs_to_head(&mut self, bi: usize, t: u32, target: u32) -> Option<bool> {
         let mut cur = self.resolve(t);
         for _ in 0..8 {
-            let Some((n, _)) = self.deref_step(bi, cur) else { return false };
+            let Some((n, _)) = self.deref_step(bi, cur) else { return Some(false) };
             let n = self.resolve(n);
             let sn = self.shallow(n);
-            if self.is_infer(sn) {
-                return false;
+            if self.is_unresolved_var(sn) {
+                return None;
             }
             if self.heads_compatible(sn, target) {
-                return true;
+                return Some(true);
             }
             cur = sn;
         }
-        false
+        Some(false)
     }
 
     /// One builtin or overloaded deref step of a resolved type (`&T`, `Box<T>`, `Deref::Target`).
@@ -417,12 +418,6 @@ impl Chk<'_> {
                 if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
                     return Fire::Wait;
                 }
-                // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
-                // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
-                // this is a deref coercion; unifying now would make `?T` the guard. A source pointee not known yet waits
-                // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
-                // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
-                // wrote a 16-byte `Ast` over the 8-byte box.
                 // rustc's expected inputs for the expected output: a call whose output is this input's pointee `?T`,
                 // its value typed by a `let` annotation, has `?T` from the annotation when the source only derefs to
                 // it (`let b: Big = mem::take(&mut n.left)` with `left: Box<Big>`, `let v: Big = Clone::clone(&boxed)`).
@@ -436,12 +431,24 @@ impl Chk<'_> {
                         if self.is_unresolved_var(sa) && self.phase == 0 {
                             return Fire::Wait;
                         }
-                        if !self.is_infer(sa) && !self.heads_compatible(sa, se) && self.derefs_to_head(bi, sa, se) {
-                            self.unify_now(b, e);
-                            return self.fire_coerce(i);
+                        if !self.is_infer(sa) && !self.heads_compatible(sa, se) {
+                            match self.derefs_to_head(bi, sa, se) {
+                                Some(true) => {
+                                    self.unify_now(b, e);
+                                    return self.fire_coerce(i);
+                                }
+                                None if self.phase == 0 => return Fire::Wait,
+                                _ => {}
+                            }
                         }
                     }
                 }
+                // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
+                // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
+                // this is a deref coercion; unifying now would make `?T` the guard. A source pointee not known yet waits
+                // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
+                // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
+                // wrote a 16-byte `Ast` over the 8-byte box.
                 if matches!(p.c, 2 | 6)
                     && self.is_infer(sb)
                     && self.phase == 0

@@ -29,4 +29,13 @@ fn main() {
     let r = &mut n;
     let last: Big = mem::take(&mut r.left);
     println!("{:?} {:?}", last, n.left);
+    // Through references: `Self` is the referent, not the reference.
+    let big = Big(10, 11, 12);
+    let br = &big;
+    let copied: Big = Clone::clone(&br);
+    let s = String::from("text");
+    let sr = &s;
+    let t: String = Clone::clone(&sr);
+    let k: i32 = Clone::clone(&&5);
+    println!("{:?} {} {}", copied, t, k);
 }

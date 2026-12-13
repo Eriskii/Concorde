@@ -151,3 +151,24 @@ fn imports_naming_modules() {
     assert_eq!(w.show("top", "deptop::m::S", ty), w.show("dep", "m::S", ty));
     assert_eq!(w.show("dep", "m::n::up::S", ty), w.show("dep", "m::S", ty));
 }
+
+/// A header path with a leading `::` names an extern crate even beside a module of that name (miniz_oxide's `inflate`
+/// has `mod core;` and writes `f: &mut ::core::fmt::Formatter<'_>`): header paths dropped the `::` and found the module.
+#[test]
+fn global_header_paths() {
+    let w = common::crates(&[
+        ("dep", &[("lib.rs", "pub mod m { pub struct S; } pub trait Tr { type A; }")], 2021, &[]),
+        (
+            "top",
+            &[(
+                "lib.rs",
+                "pub mod inner { pub mod dep { pub struct Local; }
+                   pub fn f(_: ::dep::m::S, _: dep::Local) {}
+                   pub struct W<T: ::dep::Tr>(<T as ::dep::Tr>::A); }",
+            )],
+            2021,
+            &[("dep", 0)],
+        ),
+    ]);
+    compare(&w);
+}

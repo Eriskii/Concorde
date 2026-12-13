@@ -349,6 +349,10 @@ kernel void res_paths(
     uint ns_ = 0;
     uint end = node + size[node];
     uint fk = 0u;
+    // A leading `::` (`&mut ::core::fmt::Formatter` beside a module named `core`: miniz_oxide's `inflate`): as in a
+    // body (`node_words`).
+    bool global = (flags_of(head[node]) & A_F_GLOBAL) != 0u;
+    if (global) sw[ns_++] = SEG_ROOT;
     for (uint c = node + 1u; c < end; c += size[c]) {
         if (!rtake(ovf, ++fk > FUEL_KIDS)) break;
         if (kind_of(head[c]) != K_PATH_SEG) continue;
@@ -360,7 +364,7 @@ kernel void res_paths(
     uint ed = crates[cr].w & 3u;
     PathOut o;
     if (qself) {
-        o = resolve_qself(t, a, d0, n_defs, d, m, cr, sw, ns_, payload[node], NS_TYPE, ed, ovf);
+        o = resolve_qself(t, a, d0, n_defs, d, m, cr, sw, ns_, payload[node] + (global ? 1u : 0u), NS_TYPE, ed, ovf);
     } else {
         o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, ns_, NS_TYPE, ed, ovf);
     }

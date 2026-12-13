@@ -153,7 +153,7 @@ impl Fx<'_, '_, '_> {
         }
         let e = self.cx.ent(t);
         let cargs = self.cx.list(e[2]);
-        let key = Key { kind: kind::REIFY, def: e[1], args: cargs[..cargs.len() - 3].to_vec() };
+        let key = Key::new(kind::REIFY, e[1], cargs[..cargs.len() - 3].to_vec());
         let f = self.cx.func_id(self.b.m, key);
         let d = self.tmp(TY_PTR);
         self.b.func_addr(d, f);
@@ -183,7 +183,7 @@ impl Fx<'_, '_, '_> {
             let tl = fx.tl(t)?;
             vals.push((fx.load_v(pl, &tl), t));
         }
-        let f = fx.cx.func_id(fx.b.m, Key { kind: kind::CLOSURE, def: key.def, args: key.args });
+        let f = fx.cx.func_id(fx.b.m, Key::new(kind::CLOSURE, key.def, key.args));
         let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
         fx.emit_return(Some((v, ret)))?;
         fx.finish()

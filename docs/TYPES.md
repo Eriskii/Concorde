@@ -1843,9 +1843,8 @@ Further items of check7's (rule numbers 320-339 being used up):
     default like any other default that mentions a parameter, now also when the default has an array length or const
     argument that is a literal or a path; in the copy a path naming a const parameter is the use site's argument for
     it. `impl<const N: usize> Foo<N>` has the self type `Foo<N, [u8; N]>` (it was `Foo<N, {unsupported:
-    default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
-    [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
-    const variables.
+    default-params}>`). tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 == [0; 10]`,
+    through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`: rule 621.
 
 540. **`&x as &[_]` through a dereference** (`fire_basic.rs`, `fire_cast`): when the target's slice element is still
     unknown and the operand is a reference whose pointee is not an array, the element is the one of the first slice
@@ -2024,6 +2023,52 @@ binary) are either checker gaps, fixed here, or a construct the checker cannot j
 Not every failure the sweep showed printed its `error:` lines in strict's list: the ids of revisions
 (`mut-ref-mut.rs#stable2021`) are not file paths, so the re-run there failed to open the file; the driver prints an
 `error:` and a `-->` line per error before the summary line (the sweep's detail keeps only the last line).
+
+### Const generics (agent "constgen", 2026-12-13; rules 620-639 are constgen's)
+
+620. **A slice pattern of fixed length decides an array length still open**: agent "corpus2"'s rule 560 (the same code,
+    taken from its branch: `let [_, _] = a.arr` with `arr: [u8; N]` of `A::new()`, tests/ui
+    `const-generics/infer_arg_from_pat.rs`). M4 `f71_array_len_from_slice_pattern`.
+621. **A selection decides the const variables of its goal** (concorde-ty `solve_cpu/unify.rs`, `Mode::Pat`;
+    `fire.rs`, `bind_consts`, `bind_const_positions`): the solver still matches the checker's const variables like
+    errors (they are not canonicalized), but an impl's const parameter first bound to one takes a concrete const met
+    later in the header (`[u8; ?N]: PartialEq<[i32; 10]>` against `impl PartialEq<[U; N]> for [T; N]`: `N = 10`, not
+    `?N`), so the selected impl's trait ref has the value and rule 37 unifies the goal with it. When that trait ref still
+    holds type variables (`[?int; ?N] == [u8; 3]`), only its consts at the positions of the goal's const variables are
+    taken. tests/ui `const-generics/defaults/const-param-in-ty-defaults.rs` (`Foo::new().0 == [0; 10]`).
+622. **`_` as an array length, repeat count or const argument is a const variable** (`lower_ty.rs`, `len_const`;
+    `generic_arg_infer`): `let x: [u8; _] = [0; _]`, `Foo::<_>::make_arr()`; the repeat count was an anonymous const
+    whose body `_` lowering could not evaluate. M4 `f72_const_var_from_selection` (with rule 621).
+623. **A const item as a trait's const argument of an impl header** (`prep/anon.rs`, `walk_trait_args`,
+    `const_item_value`): `impl Print<L> for Printer` (`const L: usize = 4`) had the error type the header lowering
+    makes of a path it reads as a type, so the impl's default `print` had no value for `N`. The trait ref's arguments
+    are now rewritten like the self type: a const item whose initializer is an expression of literals of an integer
+    type becomes its value (the solver compares an impl's values: `impl Print<L> for Deep` and `impl Print<DEPTH> for
+    Deep` are two impls), any other `[UNEVAL, item, 0, CONST_ITEM]`; a header left without errors takes part in
+    selection again. Not done: a braced argument there (`impl Print<{ L }>`): the header arena has only its tokens, and
+    an impl has no scope for an anonymous const's body. M4 `f73_const_item_in_impl_trait_ref`.
+624. **Unsizing to a `dyn` whose const arguments are still variables registers the object's trait** (`unsize.rs`,
+    `unsize_hint`): `bar(&true)` with `fn bar<const N: u8>(arg: &dyn Traitor<N>)` gets `bool: Traitor<?N, ?N>`, whose
+    impl (`impl Traitor<2> for bool`) decides `N` (rule 37); only type variables counted before, so `N` fell back to
+    the error const and the vtable's `owo` had none. M4 `f74_dyn_const_args_from_impl`.
+625. **An object candidate decides the const variables of its goal** (`fire.rs`, `bind_consts`, `object_trait_ref`):
+    a method of `dyn Foo<N>` gets the trait's const arguments from the object type (its principal's trait ref, or a
+    supertrait's), as an impl or a where-clause gives them (rule 37); they were the error const, so `v.test()` with
+    `fn test(&self) -> [u8; N + 1]` evaluated its signature's const without `N` (tests/ui
+    `generic_const_exprs/dyn-compatibility-ok.rs`). M4 `f75_dyn_method_const_args`.
+626. **A const argument written as an expression is typed by its parameter** (`gen_misc.rs`,
+    `anon_const_arg_expects`): rustc types an anonymous const with the parameter's type, so the expression of
+    `function_with_bytes::<{ &[0x41, 0x41] }>()` is a coercion site to `&'static [u8]` (its literals were `i32`s, and
+    lowering read four bytes of the first as the slice's bytes; `-5` for an `i8` was an `i32`). Only a parameter type
+    without parameters of its own. tests/ui `const-generics/slice-const-param.rs`. M4 `f76_anon_const_arg_param_type`.
+627. **Anonymous consts in the bounds of a return-position `impl Trait` and in a `dyn`'s bindings** (`prep/anon.rs`,
+    `opaque_bound_consts`, `Rw::walk` on `TY_DYN`): the opaque type's rows (`-> impl Iterator<Item = [(); { .. }]>`)
+    and a signature's `Box<dyn Iterator<Item = [(); { .. }]>>` kept the header lowering's error const; a trait row is
+    rewritten with its bound's path, a projection row's term and a `dyn`'s binding term with the binding of the same
+    name, as anonymous consts of the fn with its identity arguments (the opaque type's are the fn's). tests/ui
+    `impl-trait/closure-in-impl-trait.rs`. Not done: an item declared inside such a const (`{ const FOO: usize = 1;
+    FOO }`, `impl-trait/nesting.rs`) has no def (the front does not collect items of a header's anonymous consts), so
+    its body's path stays unresolved. M4 `f79_anon_consts_in_impl_trait_bounds`.
 
 ## T5: const eval
 

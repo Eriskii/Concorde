@@ -170,6 +170,12 @@ impl Infer {
         c
     }
 
+    /// Whether the const `c` (tagged or not) is a const variable that nothing has bound yet.
+    pub fn const_unbound(&self, tcx: &Tcx, c: u32) -> bool {
+        let c = self.shallow_const(tcx, c | CONST_TAG);
+        matches!(tcx.list(c & !CONST_TAG), &[ck::INFER, ..])
+    }
+
     pub fn resolve(&self, tcx: &mut Tcx, t: u32) -> u32 {
         tcx.resolve_all(t, &self.ivar)
     }

@@ -149,7 +149,7 @@ impl Chk<'_> {
             }
         }
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
-            self.bind_consts(&sol, r, env);
+            self.bind_consts(&sol, trait_def, r, env);
         }
         if sol.ans.status == Status::Ok && apply && self.register_nested {
             self.nested_obligations(bi, &sol);
@@ -260,7 +260,7 @@ impl Chk<'_> {
     /// (`R: Sw<?N>` selecting `impl Sw<3> for R` makes `?N` 3; the where-clause `Self: Sw<N>`, `N`;
     /// `Simd<i16, N>: Shr<Simd<i16, ?M>>` selecting `impl Shr<Simd<i16, N>> for Simd<i16, N>`, `?M` N). rustc unifies
     /// the goal with the candidate's header the same way.
-    fn bind_consts(&mut self, sol: &concorde_ty::solve_cpu::Solution, goal: &[u32], env: u32) {
+    fn bind_consts(&mut self, sol: &concorde_ty::solve_cpu::Solution, trait_def: u32, goal: &[u32], env: u32) {
         use concorde_ty::solve_cpu::CandKind;
         let tref: Vec<u32> = match sol.ans.cand {
             CandKind::Impl => {
@@ -278,6 +278,12 @@ impl Chk<'_> {
                 Some(&concorde_ty::solve_cpu::goal::Clause::Trait { args, .. }) => self.s.tcx.list(args).to_vec(),
                 _ => return,
             },
+            // The object's trait ref (its principal's, or a supertrait's): a method called on `dyn Foo<N>` gets `N` for
+            // the trait's const parameter (`v.test()` in `fn use_dyn<const N: usize>(v: &dyn Foo<N>)`).
+            CandKind::Object => match self.object_trait_ref(goal.first().copied().unwrap_or(UNSET), trait_def) {
+                Some(r) => r,
+                None => return,
+            },
             _ => return,
         };
         // An impl parameter the selection left unbound stays a parameter in `tref`: then only a header free of
@@ -286,9 +292,85 @@ impl Chk<'_> {
         let bad = if unbound { tf::HAS_PARAM | tf::HAS_INFER } else { tf::HAS_INFER };
         for (j, &a) in goal.iter().enumerate() {
             let Some(&c) = tref.get(j) else { continue };
-            if self.open_const(a) && self.s.tcx.arg_flags(c) & bad == 0 {
-                self.unify(a, c);
+            if !self.open_const(a) {
+                continue;
             }
+            if self.s.tcx.arg_flags(c) & bad == 0 {
+                self.unify(a, c);
+            } else {
+                // The candidate's side still holds type variables (`[?int; ?N]: PartialEq<[u8; 3]>` selects the
+                // impl with `[?int; 3]`): only its consts at the positions of the goal's const variables are taken.
+                self.bind_const_positions(a, c, bad);
+            }
+        }
+    }
+
+    /// The trait ref `[dyn, args..]` of trait `tr` among the principal of object type `d` and its supertraits.
+    fn object_trait_ref(&mut self, d: u32, tr: u32) -> Option<Vec<u32>> {
+        if self.kind(d) != tk::DYN {
+            return None;
+        }
+        let l = self.list(self.ent(d)[1]);
+        let parts = concorde_ty::solve_cpu::tcx::dyn_parts(&l);
+        if parts.principal == NONE || parts.principal == 0 {
+            return None;
+        }
+        let mut refs = vec![(parts.principal, std::iter::once(d).chain(l[parts.args].iter().copied()).collect())];
+        let mut i = 0;
+        while i < refs.len() && i < 64 {
+            if refs[i].0 == tr {
+                return Some(refs.swap_remove(i).1);
+            }
+            let (t, a): (u32, Vec<u32>) = refs[i].clone();
+            for s in self.s.super_refs_norm(t, &a) {
+                if !refs.contains(&s) {
+                    refs.push(s);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Unifies each const variable of `a` with the const at the same position of `c` when that one is free of
+    /// `bad` flags (types are walked in step, as far as their shapes agree; bounded: at most 1024 nodes).
+    fn bind_const_positions(&mut self, a: u32, c: u32, bad: u32) {
+        let (mut stack, mut ka, mut kc, mut n) = (vec![(a, c)], Vec::new(), Vec::new(), 0);
+        let mut found = vec![];
+        while let Some((x, y)) = stack.pop() {
+            n += 1;
+            if n > 1024 {
+                return;
+            }
+            let tcx = &self.s.tcx;
+            if x & CONST_TAG != 0 || y & CONST_TAG != 0 {
+                let open = x & CONST_TAG != 0 && tcx.list(x & !CONST_TAG).first() == Some(&ck::INFER);
+                if open
+                    && y & CONST_TAG != 0
+                    && tcx.list(y & !CONST_TAG).first().is_some_and(|&k| k != ck::INFER && k != ck::ERROR)
+                    && tcx.arg_flags(y) & bad == 0
+                {
+                    found.push((x, y));
+                }
+                continue;
+            }
+            if x == UNSET || y == UNSET || x == 0 || y == 0 || tcx.arg_flags(x) & tf::HAS_INFER == 0 {
+                continue;
+            }
+            let (ex, ey) = (tcx.ent(x), tcx.ent(y));
+            if ex[0] != ey[0] || ex[0] == tk::INFER {
+                continue;
+            }
+            ka.clear();
+            kc.clear();
+            tcx.kids(x, &mut ka);
+            tcx.kids(y, &mut kc);
+            if ka.len() == kc.len() {
+                stack.extend(ka.iter().copied().zip(kc.iter().copied()));
+            }
+        }
+        for (x, y) in found {
+            self.unify(x, y);
         }
     }
 

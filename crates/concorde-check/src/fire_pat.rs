@@ -472,6 +472,15 @@ impl Chk<'_> {
                     b.kind[c as usize] == k::PAT_IDENT
                         && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
                 };
+                // An array whose length is not a value yet (a callee's `const N`: `tokens.last_chunk()` against
+                // `Some([a, b])`) takes the pattern's length when the pattern has no `..` (rustc's
+                // `check_array_pat_len`: the pattern's array type is equated with the expected one).
+                let has_rest = kids.iter().any(|&c| b.kind[c as usize] == k::PAT_REST || rest_binding(c));
+                if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_value(pt).is_none() {
+                    let l = self.const_usize(kids.len() as u64);
+                    let at = self.mk(tk::ARRAY, e, l);
+                    self.unify(pt, at);
+                }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_REST || rest_binding(c) {
                         continue;

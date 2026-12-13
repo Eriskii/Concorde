@@ -53,7 +53,9 @@ above codegen.
   GPU clocks then need ~10 ms of compute load to ramp (the first ~8 ms run at ~1/5 speed), so run a small FMA
   "pump" while the CPU does early stages, and hand over real work only when it's ready. All of this is
   `concorde_gpu::boot`: the driver binary invokes `boot_at_start!()`. Boot-window CPU workers must run at utility
-  QoS; at default QoS they delay device creation from ~5.5 to ~20 ms.
+  QoS; at default QoS they delay device creation from ~5.5 to ~20 ms. Once the boot is done
+  (`concorde_cpu::note_boot_done`) they must not: at utility other processes' threads take their cores first (the
+  front 10-25 ms slower under load), so the pools go up to user-initiated (`concorde_cpu::after_boot`).
 - **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
   our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
   no instruction selection or register allocation search on the critical path.
@@ -106,7 +108,8 @@ above codegen.
 crates/
   concorde-gpu       Metal context, buffers, batches; primitives: scan, compaction, radix sort, segmented ops;
                  boot (`boot_at_start!` constructor, fast device, helpers, wake, clock pump)
-  concorde-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, utility-QoS thread pool, the process
+  concorde-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, the thread pool (utility QoS while the
+                 device boots), the process
                  allocator (per-thread small blocks, large blocks that grow in place), the timeline tracer
   concorde-lex       source files -> token stream + symbol table (GPU)
   concorde-syntax    token trees, AST arena, parser (GPU)

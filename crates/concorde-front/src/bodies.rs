@@ -37,7 +37,7 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
         }
     };
     if chunks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run(&work);
+        ex.pool.run_claimed(&work);
     } else {
         work(0);
     }

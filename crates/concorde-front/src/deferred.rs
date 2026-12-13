@@ -76,7 +76,7 @@ impl Deferred {
             }
         };
         if n_blocks > 1 && ex.pool.threads() > 1 {
-            ex.pool.run(&work);
+            ex.pool.run_claimed(&work);
         } else {
             work(0);
         }

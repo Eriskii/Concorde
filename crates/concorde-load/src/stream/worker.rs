@@ -117,9 +117,17 @@ pub fn run(sh: &Shared, id: usize, stats: &Mutex<StreamStats>) {
     }
     let mut idle_since: Option<Tick> = None;
     let mut spins = 0u32;
+    // The load runs at the utility class so that it does not delay the Metal device's creation; once the device and
+    // the libraries registered at start are made (`concorde_cpu::boot_done`), each worker goes up to the class the
+    // pools of the later stages run at (at utility, other processes' threads take the cores first).
+    let mut raised = false;
     loop {
         if sh.abort.load(Ordering::Relaxed) || sh.pool.abort_flag().load(Ordering::Relaxed) {
             break;
+        }
+        if !raised && concorde_cpu::boot_done() {
+            raised = true;
+            concorde_cpu::Qos::UserInitiated.set_current();
         }
         let mut worked = true;
         if sh.helpers.try_run(lw) {

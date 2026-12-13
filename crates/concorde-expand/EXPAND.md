@@ -110,6 +110,10 @@ and gets its expansion attached as a later round would have (`ExpandOptions::cha
 
 Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
 tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __concorde_body }`).
+Synthesized texts and `include!`d files are lexed on four threads, or on the calling thread under 64 KiB
+(`Expander::lexer_for`: a pool job costs more than such a lex). The expander's pool jobs are claimed jobs
+(`concorde_cpu::Pool::run_claimed`: every one takes its work from a shared counter, and workers that start after the
+caller's share is done skip it).
 
 **Deferred bodies** (`driver/defer.rs`, `ExpandOptions::defer_bodies`, on by default). A function body written
 literally in an item-level stretch of a template (after `fn`, in the template itself or in `impl`/`trait`/`mod`/

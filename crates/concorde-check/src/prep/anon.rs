@@ -187,6 +187,7 @@ pub fn anon_consts(
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     let (wr, tr) = (&*w, &*tcx);
+    let sp = concorde_cpu::trace::span("anon consts: candidates");
     let has = super::par_map(&dump.defs, threads, |def| {
         if !kinds.contains(&def.kind) || def.node == u32::MAX {
             return false;
@@ -197,6 +198,8 @@ pub fn anon_consts(
         }
         has_candidate(tr, t)
     });
+    drop(sp);
+    let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
     for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
         let t = w.ty_of[def.id as usize];
@@ -259,6 +262,8 @@ pub fn anon_consts(
     // Enum discriminants given by an expression that is not one of literals (`Bar = { let x = 1; 3 }`): the layout's
     // ADT table evaluates those that name consts and variants from their tokens, lowering evaluates the others as
     // these anonymous consts of their variants (`Cx::fix_discriminants`), typed as the discriminant.
+    drop(sp);
+    let _sp = concorde_cpu::trace::span("anon consts: discriminants");
     let p = &dump.c.parsed;
     for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
         for c in dump.children(def.node).into_iter().filter(|&c| dump.kind(c) == k::DISCR) {

@@ -32,12 +32,23 @@ impl Expander {
         Some((self.files[f].path.clone(), line, col))
     }
 
+    /// The lexer for `bytes` bytes of text. Four threads: round 0 of the std graph lexes about 1,200 derived items at
+    /// once (1 thread: 2.0 ms for its derives, 4: 1.4 ms). Small texts (`include!`d files, one item's derives, a body
+    /// round's few) on the calling thread alone: a pool job of four threads cost 0.1-1 ms each under load for
+    /// microseconds of lexing (seven of them took 2.8 ms of item round 0's builtins). The numbering does not depend
+    /// on the thread count.
+    fn lexer_for(&mut self, bytes: usize) -> &CpuLexer {
+        const SMALL: usize = 64 << 10;
+        if bytes < SMALL {
+            self.lexer1.get_or_insert_with(|| CpuLexer::new(1))
+        } else {
+            self.lexer.get_or_insert_with(|| CpuLexer::new(4))
+        }
+    }
+
     /// Lexes `bytes` as a new file and appends its tokens (and the bytes) to the buffers. Returns the token range.
     pub fn add_source(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(usize, usize), String> {
-        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
-        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
-        let out = lexer.lex_blocking(&bytes, &[0, bytes.len() as u32])?;
+        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &[0, bytes.len() as u32])?;
         let base = self.src.base.len() as u32;
         // Local symbol ids (>= the pre-seeded ones) are mapped to global ones by text.
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
@@ -76,10 +87,7 @@ impl Expander {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
-        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
-        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
-        let out = lexer.lex_blocking(&bytes, &fs)?;
+        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &fs)?;
         let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         for id in concorde_lex::sym::FIRST_DYNAMIC as usize..out.symbol_count() {

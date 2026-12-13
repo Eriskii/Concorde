@@ -274,7 +274,7 @@ fn gather(
         }
     };
     if n_blocks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run(&work);
+        ex.pool.run_claimed(&work);
     } else {
         work(0);
     }
@@ -384,7 +384,7 @@ impl<'a> Part<'a> {
             }
         };
         if ranges > 1 && pool.threads() > 1 {
-            pool.run(&work);
+            pool.run_claimed(&work);
         } else {
             work(0);
         }
@@ -473,7 +473,7 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
         }
     };
     if n_blocks > 1 && ex.pool.threads() > 1 {
-        ex.pool.run(&work);
+        ex.pool.run_claimed(&work);
     } else {
         work(0);
     }

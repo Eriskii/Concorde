@@ -78,7 +78,7 @@ impl Expander {
                 }
             }
         };
-        self.pool.run(&work);
+        self.pool.run_claimed(&work);
         let a = &mut self.arena;
         // SAFETY: every node of `base..base + n` was written.
         unsafe {
@@ -197,7 +197,7 @@ impl Expander {
             }
         };
         if n >= 24 && self.pool.threads() > 1 {
-            self.pool.run(&work);
+            self.pool.run_claimed(&work);
         } else {
             work(0);
         }
@@ -207,7 +207,7 @@ impl Expander {
     /// Runs `work` on the pool if there are enough chunks to be worth it.
     fn par_chunks(&self, n: usize, work: &(dyn Fn(usize) + Sync)) {
         if n >= 4 && self.pool.threads() > 1 {
-            self.pool.run(work);
+            self.pool.run_claimed(work);
         } else {
             work(0);
         }

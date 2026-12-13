@@ -73,11 +73,25 @@ impl World {
         let i = &i;
         // Independent passes over the buffers run on scoped threads; `ty_of` gets the impl self types afterwards.
         let (pd, ip, lp, mp) = std::thread::scope(|sc| {
-            let a = sc.spawn(|| per_def(i));
-            let b = sc.spawn(|| impl_tables(i));
-            let c = sc.spawn(|| lang_and_preds(i));
+            use concorde_cpu::trace::span;
+            let a = sc.spawn(|| {
+                let _s = span("SWorld: per_def");
+                per_def(i)
+            });
+            let b = sc.spawn(|| {
+                let _s = span("SWorld: impl_tables");
+                impl_tables(i)
+            });
+            let c = sc.spawn(|| {
+                let _s = span("SWorld: lang_and_preds");
+                lang_and_preds(i)
+            });
+            let s = span("SWorld: maps");
             let m = maps(i);
+            drop(s);
+            let s = span("SWorld: discr_tys");
             let r = discr_tys(d);
+            drop(s);
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), (m, r))
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
@@ -133,17 +147,55 @@ fn discr_tys(d: &Dump<'_>) -> FxMap<u32, u32> {
 
 type PerDef = (Vec<DefInfo>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
 
-/// Per-def facts: generics counts, the declared type's node output, trait / assoc flags.
+/// Defs per piece of `per_def` and `lang_and_preds` on threads (the tables run beside the GPU's body paths: most cores
+/// are idle; on one thread these two took 3-5 ms, much of it the page faults of their fresh vectors).
+const PIECES: usize = 6;
+
+/// Per-def facts: generics counts, the declared type's node output, trait / assoc flags. A def's slot is its id, which
+/// is its index (else the defs are done on one thread).
 fn per_def(i: &In) -> PerDef {
     let n_defs = i.defs.len();
-    let (head, size, gi, wpos, out, abits) = (i.head, i.size, i.gi, i.wpos, i.out, i.abits);
-    let hflags = |n: u32| ast::flags_of(head[n as usize]);
-    let mut defs = Vec::with_capacity(n_defs);
+    let mut defs = vec![DefInfo { kind: 0, parent: 0, name: 0, node: 0 }; n_defs];
     let (mut gen_total, mut gen_own) = (vec![0u32; n_defs], vec![0u32; n_defs]);
     let (mut ty_of, mut dflags) = (vec![0u32; n_defs], vec![0u32; n_defs]);
-    for def in i.defs {
-        defs.push(DefInfo { kind: def.kind, parent: def.parent, name: def.name, node: def.node });
-        let id = def.id as usize;
+    let in_order = i.defs.iter().enumerate().all(|(k, d)| d.id as usize == k);
+    let pieces = if in_order { PIECES } else { 1 };
+    let per = n_defs.div_ceil(pieces).max(1);
+    std::thread::scope(|sc| {
+        let mut rest = (&mut defs[..], &mut gen_total[..], &mut gen_own[..], &mut ty_of[..], &mut dflags[..]);
+        for p in 0..pieces {
+            let lo = (p * per).min(n_defs);
+            let hi = ((p + 1) * per).min(n_defs);
+            let take = if p + 1 == pieces { rest.0.len() } else { hi - lo };
+            let (d0, d1) = std::mem::take(&mut rest.0).split_at_mut(take);
+            let (a0, a1) = std::mem::take(&mut rest.1).split_at_mut(take);
+            let (b0, b1) = std::mem::take(&mut rest.2).split_at_mut(take);
+            let (c0, c1) = std::mem::take(&mut rest.3).split_at_mut(take);
+            let (e0, e1) = std::mem::take(&mut rest.4).split_at_mut(take);
+            rest = (d1, a1, b1, c1, e1);
+            let base = if pieces == 1 { 0 } else { lo };
+            let mut run = move || per_def_range(i, lo, hi, base, (d0, a0, b0, c0, e0));
+            if p + 1 == pieces {
+                run();
+            } else {
+                sc.spawn(run);
+            }
+        }
+    });
+    (defs, gen_total, gen_own, ty_of, dflags)
+}
+
+type PerDefOut<'a> = (&'a mut [DefInfo], &'a mut [u32], &'a mut [u32], &'a mut [u32], &'a mut [u32]);
+
+/// `per_def` for the defs `lo..hi`, whose slots start at `base` in the given pieces of the five columns (`base` 0 and
+/// whole columns when the ids are not the indices).
+fn per_def_range(i: &In, lo: usize, hi: usize, base: usize, out: PerDefOut<'_>) {
+    let (head, size, gi, wpos, out_ty, abits) = (i.head, i.size, i.gi, i.wpos, i.out, i.abits);
+    let (defs, gen_total, gen_own, ty_of, dflags) = out;
+    let hflags = |n: u32| ast::flags_of(head[n as usize]);
+    for (k, def) in i.defs[lo..hi].iter().enumerate() {
+        defs[k + lo - base] = DefInfo { kind: def.kind, parent: def.parent, name: def.name, node: def.node };
+        let id = def.id as usize - base;
         if def.node == NONE || def.node as usize >= head.len() {
             continue;
         }
@@ -160,8 +212,8 @@ fn per_def(i: &In) -> PerDef {
         }
         if src != NONE {
             let w = wpos[src as usize];
-            if w != NONE && out[w as usize] != UNSET {
-                ty_of[id] = out[w as usize];
+            if w != NONE && out_ty[w as usize] != UNSET {
+                ty_of[id] = out_ty[w as usize];
             }
         }
         let f = hflags(n);
@@ -189,7 +241,6 @@ fn per_def(i: &In) -> PerDef {
             }
         }
     }
-    (defs, gen_total, gen_own, ty_of, dflags)
 }
 
 type ImplPart = (Vec<ImplRec>, Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>);
@@ -223,21 +274,41 @@ fn lang_and_preds(i: &In) -> LangPart {
     let dof = i.dof;
     let mut lang = vec![0u8; n_defs];
     let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
-    for (node, &t) in i.lang_tok.iter().enumerate().take(i.n_nodes) {
-        if t == NONE || dof[node] == NONE {
-            continue;
-        }
-        let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
-        if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
-            lang[dof[node] as usize] = k as u8 + 1;
-            lang_def[k] = dof[node];
-        }
-    }
+    // The nodes with a `#[lang]` item are found in pieces on threads, the rows' owners on this one meanwhile; the hits
+    // are applied in node order (a later node wins, as in one pass).
+    let n_nodes = i.n_nodes.min(i.lang_tok.len());
+    let per = n_nodes.div_ceil(PIECES).max(1);
     let p0 = i.prow0;
-    let mut order: Vec<(u32, u32)> = (0..i.n_rows)
-        .filter_map(|r| (dof[p0[r][0] as usize] != NONE).then_some((dof[p0[r][0] as usize], r as u32)))
-        .collect();
-    order.sort_unstable();
+    let (hits, order) = std::thread::scope(|sc| {
+        let found: Vec<_> = (0..PIECES)
+            .map(|p| {
+                sc.spawn(move || {
+                    let (lo, hi) = ((p * per).min(n_nodes), ((p + 1) * per).min(n_nodes));
+                    let mut hits: Vec<(u32, usize)> = vec![];
+                    for (node, &t) in i.lang_tok[lo..hi].iter().enumerate() {
+                        let node = node + lo;
+                        if t == NONE || dof[node] == NONE {
+                            continue;
+                        }
+                        let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
+                        if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
+                            hits.push((dof[node], k));
+                        }
+                    }
+                    hits
+                })
+            })
+            .collect();
+        let mut order: Vec<(u32, u32)> = (0..i.n_rows)
+            .filter_map(|r| (dof[p0[r][0] as usize] != NONE).then_some((dof[p0[r][0] as usize], r as u32)))
+            .collect();
+        order.sort_unstable();
+        (found.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>(), order)
+    });
+    for (def, k) in hits {
+        lang[def as usize] = k as u8 + 1;
+        lang_def[k] = def;
+    }
     let (mut pred_first, mut pred_count) = (vec![0u32; n_defs], vec![0u32; n_defs]);
     let mut preds = Vec::with_capacity(order.len());
     for (j, &(def, row)) in order.iter().enumerate() {

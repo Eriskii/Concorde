@@ -58,7 +58,6 @@ pub struct RootRec {
     pub work: [u32; unit::N],
     pub flags: u32,
     pub status: u8,
-    pub goals: u32,
     /// Wall time of the root's `drive`, in nanoseconds.
     pub ns: u32,
 }
@@ -133,7 +132,7 @@ impl super::solver::Solver<'_> {
         }
     }
 
-    pub(crate) fn probe_end(&mut self, key: Key, root: u32, goals: usize) {
+    pub(crate) fn probe_end(&mut self, key: Key, root: u32) {
         let (ne, np) = (self.tcx.ents.len(), self.tcx.pool.len());
         let a = self.nodes[root as usize].ans;
         let Some(p) = &mut self.probe else { return };
@@ -150,7 +149,7 @@ impl super::solver::Solver<'_> {
             p.flags |= rf::NEW_TERM;
         }
         let ns = p.t0.map_or(0, |t| t.elapsed().as_nanos() as u32);
-        p.log.push(RootRec { key, work: p.cur, flags: p.flags, status: a.status as u8, goals: goals as u32, ns });
+        p.log.push(RootRec { key, work: p.cur, flags: p.flags, status: a.status as u8, ns });
     }
 
     pub(crate) fn probe_hit(&mut self, key: Key) {

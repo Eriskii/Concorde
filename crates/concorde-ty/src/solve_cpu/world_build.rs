@@ -40,7 +40,6 @@ struct In<'a> {
 impl World {
     pub fn build(d: &Dump<'_>) -> World {
         let l = d.l;
-        let n_defs = d.defs.len();
         let ix = &l.index;
         let n_impls = ix.n_impls.as_slice()[0] as usize;
         let n_trait = ix.n_trait.as_slice()[0] as usize;
@@ -105,7 +104,6 @@ impl World {
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
         let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty) = mp;
-        let _ = n_defs;
         World {
             defs,
             gen_total,
@@ -226,11 +224,6 @@ fn per_def_range(i: &In, lo: usize, hi: usize, base: usize, out: PerDefOut<'_>) 
             }
         }
         if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && def.parent != NONE {
-            match i.defs[def.parent as usize].kind {
-                dk::TRAIT => dflags[id] |= dyf::IN_TRAIT,
-                dk::IMPL => dflags[id] |= dyf::IN_IMPL,
-                _ => {}
-            }
             let has = match def.kind {
                 dk::ASSOC_FN => f & ast::F_HAS_BODY != 0,
                 dk::ASSOC_CONST => f & ast::F_HAS_INIT != 0,

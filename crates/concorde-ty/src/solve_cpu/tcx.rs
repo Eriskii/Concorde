@@ -1,7 +1,7 @@
 //! The CPU type interner of the solver: a mutable copy of the GPU tables (entries and list pool), extended in place.
 //! Ids of types the GPU made are unchanged, so everything T1 and T2 produced stays valid. Equal types have equal ids.
 
-use crate::consts::{CONST_TAG, EMPTY_LIST, NONE, UNSET, ck, tf, tk};
+use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck, tf, tk};
 use crate::interner::{TyView, own_flags};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -98,8 +98,6 @@ pub struct Tcx {
     /// lowering shard does) copies a few flat tables instead of allocating every list again.
     lmap: FxMap<u64, u32>,
     lmore: FxMap<u64, Vec<u32>>,
-    /// Entries added after construction (the GPU made `ents.len() - added`).
-    pub added: usize,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
@@ -117,7 +115,6 @@ impl Tcx {
             tmap: FxMap::default(),
             lmap: FxMap::default(),
             lmore: FxMap::default(),
-            added: 0,
             scratch: Default::default(),
             infer_ids: Vec::new(),
         };
@@ -306,7 +303,6 @@ impl Tcx {
         let id = self.ents.len() as u32;
         self.ents.push([kind, a, b, f]);
         self.tmap.insert((kind, a, b), id);
-        self.added += 1;
         id
     }
 
@@ -378,10 +374,6 @@ impl Tcx {
         }
         let e = self.ents[t as usize];
         (e[0] == tk::INFER).then_some((e[1], e[2]))
-    }
-
-    pub fn is_none(&self, t: u32) -> bool {
-        t == UNSET || t == NONE
     }
 
     /// Whether `x` and `y` are the same type up to the binder signatures of their fn pointer and trait object types

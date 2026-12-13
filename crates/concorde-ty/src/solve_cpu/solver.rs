@@ -386,7 +386,7 @@ impl<'w> Solver<'w> {
         }
         let n = &self.nodes[root as usize];
         self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before, key.op());
-        self.probe_end(key, root, self.nodes.len() - before);
+        self.probe_end(key, root);
         root
     }
 

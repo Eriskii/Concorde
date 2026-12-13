@@ -4,31 +4,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-use std::path::{Path, PathBuf};
-
 use common::canon::{CTok, from_gpu};
 use common::cmp::{Report, compare};
-use common::{lex_files, pm2, refl};
+use common::{lex_files, library_dir, pm2, refl, rs_files};
 use concorde_lex::TokenKind;
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-    entries.sort();
-    for p in entries {
-        let md = std::fs::symlink_metadata(&p).unwrap();
-        if md.is_dir() {
-            collect(&p, out);
-        } else if md.is_file() && p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
-    }
-}
-
-fn library_dir() -> PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-    let sysroot = String::from_utf8(out.stdout).unwrap();
-    PathBuf::from(sysroot.trim()).join("lib/rustlib/src/rust/library")
-}
 
 struct FileResult {
     pm2: Report,
@@ -69,8 +48,7 @@ fn check_file(label: &str, src: &str, mine: &[CTok]) -> FileResult {
 
 fn load_sources() -> Vec<(String, String)> {
     let root = library_dir();
-    let mut paths = Vec::new();
-    collect(&root, &mut paths);
+    let paths = rs_files(&root);
     let mut sources: Vec<(String, String)> = Vec::new();
     let mut non_utf8 = 0;
     for p in &paths {

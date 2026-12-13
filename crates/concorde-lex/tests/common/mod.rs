@@ -11,8 +11,35 @@ pub mod lit;
 pub mod pm2;
 pub mod refl;
 
+use std::path::{Path, PathBuf};
+
 use concorde_gpu::MetalContext;
 use concorde_lex::{LexOutput, Lexer, TokenKind};
+
+/// The toolchain's rust-src `library` directory.
+pub fn library_dir() -> PathBuf {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
+}
+
+/// The `.rs` files under `dir`, in sorted order (symlinks not followed).
+pub fn rs_files(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            let md = std::fs::symlink_metadata(&p).unwrap();
+            if md.is_dir() {
+                walk(&p, out);
+            } else if md.is_file() && p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, &mut v);
+    v
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tok {

@@ -15,34 +15,18 @@
 //!
 //! `cargo test --release -p concorde-lex --test cpu_stress -- --nocapture`
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use concorde_lex::cpu::{CpuLexOutput, CpuLexer};
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-    entries.sort();
-    for p in entries {
-        let md = std::fs::symlink_metadata(&p).unwrap();
-        if md.is_dir() {
-            collect(&p, out);
-        } else if md.is_file() && p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
-    }
-}
-
 /// core + alloc + std concatenated.
 fn corpus() -> (Vec<u8>, Vec<u32>) {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-    let lib = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library");
-    let mut paths = Vec::new();
-    for c in ["core", "alloc", "std"] {
-        collect(&lib.join(c), &mut paths);
-    }
+    let lib = common::library_dir();
+    let paths: Vec<_> = ["core", "alloc", "std"].iter().flat_map(|c| common::rs_files(&lib.join(c))).collect();
     let mut src = Vec::new();
     let mut file_start = vec![0u32];
     for p in paths {

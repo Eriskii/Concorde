@@ -4,30 +4,11 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-
 use common::cpu::{assert_same, concat, gpu_lex, lexer};
 use common::fuzzgen::{Rng, random_file};
+use common::{library_dir, rs_files};
 use concorde_lex::LexLimits;
 use concorde_lex::cpu::CpuLexer;
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-    entries.sort();
-    for p in entries {
-        let md = std::fs::symlink_metadata(&p).unwrap();
-        if md.is_dir() {
-            collect(&p, out);
-        } else if md.is_file() && p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
-    }
-}
-
-fn library_dir() -> PathBuf {
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
-}
 
 /// Lexes with both lexers under the same limits and asserts identical output.
 fn same(label: &str, files: &[&[u8]], limits: Option<LexLimits>) {
@@ -43,9 +24,7 @@ fn rust_src_every_file_identical() {
     if common::gpu_lexer_gated() {
         return;
     }
-    let root = library_dir();
-    let mut paths = Vec::new();
-    collect(&root, &mut paths);
+    let paths = rs_files(&library_dir());
     let contents: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let files: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
     let (src, file_start) = concat(&files);
@@ -234,8 +213,7 @@ fn lex_paths_matches_lex_of_the_loaded_bytes() {
         return;
     }
     let root = library_dir().join("core/src/num");
-    let mut paths = Vec::new();
-    collect(&root, &mut paths);
+    let paths = rs_files(&root);
     let loaded = lexer().lex_paths(&paths).unwrap();
     let contents: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let files: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();

@@ -184,6 +184,9 @@ struct Cx<'a> {
     /// Bodies emitted, and their leaves (local row numbers).
     bodies: usize,
     leaves: Vec<u32>,
+    /// The traits glob delegations name (`deleg.rs`), and the first glob whose trait was not found.
+    globs: &'a deleg::Globs,
+    glob_err: u32,
 }
 
 /// `(rank, expansion)`: rustc's expansion queue order (see `ranks`).
@@ -291,6 +294,19 @@ impl Cx<'_> {
         } else {
             self.children(a.children(i), new);
         }
+        // A glob delegation: an `FN` per fn of its trait (`deleg.rs`), after its own children.
+        if deleg::is_glob(ex, i) {
+            match self.globs.names(ex, old) {
+                Some(names) => {
+                    let head = deleg::glob_fn_head(ex, i);
+                    for nm in names {
+                        self.push([head, new, 1, a.tok_lo[i], a.tok_hi[i], nm, old, 0, 1]);
+                        self.items += 1;
+                    }
+                }
+                None => self.glob_err = self.glob_err.min(old),
+            }
+        }
         self.rows[ri][2] = self.n - new;
         // Derives: the impls follow the item, as siblings.
         if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
@@ -308,22 +324,27 @@ struct Walked {
     leaves: Vec<u32>,
     dead: usize,
     bodies: usize,
+    glob_err: u32,
 }
 
-type Shared<'a> = (&'a Expander, &'a [u32], &'a [u32], &'a [u64], &'a [AtomicU8]);
+type Shared<'a> = (&'a Expander, &'a [u32], &'a [u32], &'a [u64], &'a [AtomicU8], &'a deleg::Globs);
 
 /// Walks one file's subtree on the calling worker.
 fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
-    let (ex, exp_at, rank, want, dirty) = *c;
+    let (ex, exp_at, rank, want, dirty, globs) = *c;
     let (rows, locals, decls, leaves) = (vec![], vec![], vec![], vec![]);
-    let mut cx = Cx { ex, exp_at, rank, want, dirty, rows, n: 0, locals, decls, dead: 0, items: 0, bodies: 0, leaves };
+    let (n, dead, items, bodies, glob_err) = (0, 0, 0, 0, NONE);
+    let mut cx =
+        Cx { ex, exp_at, rank, want, dirty, rows, n, locals, decls, dead, items, bodies, leaves, globs, glob_err };
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
     cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
     cx.children(a.children(i), 0);
     cx.rows[0][2] = cx.n;
-    Walked { rows: cx.rows, n: cx.n, decls: cx.decls, leaves: cx.leaves, dead: cx.dead, bodies: cx.bodies }
+    let (rows, n, decls, leaves, dead, bodies, glob_err) =
+        (cx.rows, cx.n, cx.decls, cx.leaves, cx.dead, cx.bodies, cx.glob_err);
+    Walked { rows, n, decls, leaves, dead, bodies, glob_err }
 }
 
 /// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
@@ -380,11 +401,12 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
             want[d >> 6] |= 1 << (d & 63);
         }
     }
-    let dirty = {
+    let (dirty, any_glob) = {
         let _span = concorde_cpu::trace::span("splice: dirty");
         dirty(ex, &exp_at)
     };
-    let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..]);
+    let globs = deleg::Globs::new(ex, any_glob);
+    let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..], &globs);
     // Biggest files first (by the loaded size; expansions only add to it).
     let mut by_size: Vec<usize> = (0..order.len()).collect();
     by_size.sort_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
@@ -399,6 +421,11 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
         .collect();
     upload::par(tasks);
     let walked: Vec<Walked> = walked.into_iter().map(|m| m.into_inner().unwrap().expect("every file walked")).collect();
+    if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
+        let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
+        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
+        return Err(format!("unsupported: glob fn delegation whose trait is not found by its name{at}"));
+    }
     let n_bodies: usize = walked.iter().map(|w| w.bodies).sum();
     let mut base = Vec::with_capacity(order.len());
     let mut total = 0u32;
@@ -565,8 +592,6 @@ fn unsupported(head: u32) -> Option<&'static str> {
     use concorde_syntax::ast as k;
     let (kind, flags) = (k::kind_of(head), k::flags_of(head));
     match kind {
-        // Single and list delegations are `FN`s in the merged arena (`splice/deleg.rs`); a list's `REUSE` stays.
-        k::REUSE if flags & k::F_REUSE_GLOB != 0 => Some("glob fn delegation (`reuse prefix::*`, `reuse impl`)"),
         k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
         k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
         k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),

@@ -15,10 +15,10 @@
 //!   the first argument, with `self` the first parameter; a callee that takes `self` gets the tail as a method
 //!   receiver (autoderef and autoref toward the callee alone: `Chk::probe_fixed`).
 //!
-//! `synth_deleg` runs after the other signature post-passes (`synth.rs`) on the collected tables; `deleg_body` makes
+//! `synth_deleg` runs after the other signature post-passes (`synth.rs`) on the collected tables; `deleg_body.rs` makes
 //! the flat body at body preparation.
 
-use crate::ast::{Body, NONE, k};
+use crate::ast::{NONE, k};
 use crate::facts::Facts;
 use concorde_expand::driver::Expander;
 use concorde_resolve::Resolved;
@@ -42,8 +42,17 @@ pub struct Deleg {
     pub args: Vec<u32>,
     /// The callee takes `self` (the target's tail is its receiver).
     pub method: bool,
-    /// The delegation has a target block.
+    /// The delegation has a target block, and passes its tail (a list's or a glob's callee without `self` gets none:
+    /// rustc removes it from static fns).
     pub target: bool,
+    /// One of the fns of a glob delegation (`reuse prefix::*`, `reuse impl`).
+    pub glob: bool,
+    /// In a trait impl with a target: the inputs after the first the target maps too (their type in the trait item
+    /// mentions `Self`), and whether the output does (`From::from(Self(call))`, `deleg_body.rs`).
+    pub mapped: Vec<bool>,
+    pub wrap: bool,
+    /// The def the delegated fn is an item of.
+    pub ctx: u32,
     /// Inputs of the delegated fn.
     pub n_inputs: u32,
     /// Own generic parameters that a path could give (not the `impl Trait` ones).
@@ -52,8 +61,9 @@ pub struct Deleg {
     pub error: String,
 }
 
-/// The delegated fns of the merged arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`. One pass
-/// over the defs (a lookup of the expander node of each fn's node).
+/// The delegated fns of the merged arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`; a glob's
+/// fns are children of its `REUSE`, named by their payload. One pass over the defs (a lookup of the expander node of
+/// each fn's node).
 fn find(dump: &Dump<'_>, ex: &Expander, merged_old: &[u32]) -> Vec<(u32, u32, u32, u32)> {
     let parent = dump.c.parsed.ast.parent.as_slice();
     let mut out = vec![];
@@ -64,6 +74,9 @@ fn find(dump: &Dump<'_>, ex: &Expander, merged_old: &[u32]) -> Vec<(u32, u32, u3
         let n = def.node;
         let Some(&old) = merged_old.get(n as usize) else { continue };
         match ex.arena.kind(old as usize) {
+            k::REUSE if k::flags_of(ex.arena.head[old as usize]) & k::F_REUSE_GLOB != 0 => {
+                out.push((def.id, n, parent[n as usize], dump.payload(n)))
+            }
             k::REUSE => out.push((def.id, n, n, NONE)),
             k::REUSE_ITEM => out.push((def.id, n, parent[n as usize], ex.arena.payload[old as usize])),
             _ => {}
@@ -167,6 +180,9 @@ struct Made {
     args: Vec<u32>,
     has_self: bool,
     n_explicit: u32,
+    /// Which inputs of the signature's source (the trait item, in a trait impl) mention `Self`, and its output.
+    self_ins: Vec<bool>,
+    self_out: bool,
 }
 
 /// The callee's path as the delegation writes it: the explicit arguments of the callee's own segment and of its
@@ -178,6 +194,9 @@ struct Written {
 }
 
 fn written(dump: &Dump<'_>, path: u32, list: bool) -> Written {
+    if path == NONE {
+        return Written { own: None, parent: None, qself: None };
+    }
     let kids = dump.children(path);
     let segs: Vec<u32> = kids.iter().copied().filter(|&c| dump.kind(c) == k::PATH_SEG).collect();
     let qs = dump.flags(path) & k::F_QSELF != 0;
@@ -248,7 +267,14 @@ fn in_trait_impl(
         None => {}
     }
     trait_parent_args(w, c, wr, &mut args);
-    Ok(Made { sig, own, preds, args, has_self: f.has_self[t as usize], n_explicit: te })
+    // Which inputs and whether the output of the trait item mention `Self`: the target maps them (rustc).
+    let l: Vec<u32> = tcx.list(tcx.ent(w.ty_of[t as usize])[1]).to_vec();
+    let mentions = |tcx: &Tcx, x: u32| x & CONST_TAG == 0 && tcx.any_node(x, u32::MAX, &|_, y| y == ty::SELF_PARAM);
+    let n = l.len();
+    let self_ins = l[1..n.saturating_sub(1).max(1)].iter().map(|&x| mentions(tcx, x)).collect();
+    let self_out = n >= 2 && mentions(tcx, l[n - 1]);
+    let has_self = f.has_self[t as usize];
+    Ok(Made { sig, own, preds, args, has_self, n_explicit: te, self_ins, self_out })
 }
 
 /// The arguments of a trait method callee's trait the path gives: `<T as Trait<..>>::` or `Trait::<..>::`.
@@ -339,7 +365,8 @@ fn elsewhere(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, c: u32, wr: &Written, 
     // The explicit ones: all but the callee's `impl Trait` parameters (the last of its own).
     let n_synth = c_own - explicit(f, c);
     let n_explicit = (own.len() as u32).saturating_sub(n_synth);
-    Made { sig, own, preds, args, has_self: f.has_self[c as usize], n_explicit }
+    let has_self = f.has_self[c as usize];
+    Made { sig, own, preds, args, has_self, n_explicit, self_ins: vec![], self_out: false }
 }
 
 /// The signatures of the delegated fns (`ty_of`, generics counts, where-clauses, `has_self`, the method indices) and
@@ -377,7 +404,14 @@ pub fn synth_deleg(
     for &(d, node, reuse, suffix) in &found {
         let path = dump.children(reuse).into_iter().find(|&c| dump.kind(c) == k::E_PATH);
         let target = dump.children(reuse).into_iter().any(|c| dump.kind(c) == k::FN_BODY);
-        let mut x = Deleg { node, reuse, callee: NONE, target, ..Default::default() };
+        let glob = reuse != node && dump.flags(reuse) & k::F_REUSE_GLOB != 0;
+        let mut x = Deleg { node, reuse, callee: NONE, target, glob, ..Default::default() };
+        // `reuse impl Trait for T`: the impl's trait's fn.
+        let ctx = w.parent(d);
+        if path.is_none() && glob && w.trait_of_impl(ctx) != NONE {
+            let c = w.assoc.get(&(w.trait_of_impl(ctx), NS_VALUE | (suffix & 0x7FFF_FFFF))).copied();
+            x.callee = c.filter(|&c| w.kind(c) == dk::ASSOC_FN).unwrap_or(NONE);
+        }
         if let Some(path) = path {
             let p = concorde_resolve::twin::resolve_item_path(
                 r,
@@ -426,7 +460,8 @@ pub fn synth_deleg(
                 x.error = "fn delegation: the callee's signature was not lowered".into();
                 continue;
             }
-            let list = dump.kind(x.reuse) == k::REUSE && x.reuse != x.node;
+            let list = x.reuse != x.node;
+            x.target = x.target && (!list || f.has_self[c as usize]);
             let wr = written(dump, *path, list);
             let made = if in_trait_impl {
                 match self::in_trait_impl(f, w, tcx, d, c, ctx, &wr, impl_sym) {
@@ -440,6 +475,9 @@ pub fn synth_deleg(
                 elsewhere(f, w, tcx, d, c, &wr, impl_sym, this)
             };
             install(f, w, d, &made);
+            x.ctx = ctx;
+            x.mapped = made.self_ins.iter().enumerate().map(|(i, &m)| i > 0 && m && x.target).collect();
+            x.wrap = made.self_out && x.target;
             x.args = made.args;
             x.method = f.has_self[c as usize];
             x.n_explicit = made.n_explicit;
@@ -450,12 +488,59 @@ pub fn synth_deleg(
             break;
         }
     }
+    let bad_globs = check_globs(r, &arena, w, &todo);
     for (d, mut x, _) in todo {
         if !done.contains(&d) {
             x.error = "fn delegation: a cycle of delegations".into();
         }
+        if bad_globs.contains(&x.reuse) {
+            x.error = "glob fn delegation: the trait the front found by its name is not the one the path names".into();
+        }
         f.deleg.insert(d, x);
     }
+}
+
+/// The glob delegations whose trait the splice guessed wrong (`concorde-front/src/splice/deleg.rs` finds it by its
+/// name before resolve): the path's trait (for `reuse impl`, the impl's) has a fn that no item of the impl defines.
+fn check_globs(
+    r: &Resolved,
+    arena: &concorde_resolve::twin::Arena<'_>,
+    w: &World,
+    todo: &[(u32, Deleg, u32)],
+) -> Vec<u32> {
+    let mut bad = vec![];
+    let mut seen = vec![];
+    for (d, x, path) in todo {
+        if !x.glob || seen.contains(&x.reuse) {
+            continue;
+        }
+        seen.push(x.reuse);
+        let imp = w.parent(*d);
+        let tr = if *path == NONE {
+            w.trait_of_impl(imp)
+        } else {
+            let p = concorde_resolve::twin::resolve_item_path(
+                r,
+                arena,
+                x.node,
+                *path,
+                NONE,
+                concorde_resolve::consts::NS_TYPE,
+            );
+            if res::class(p.res) == res::DEF && p.rest == 0 { res::payload(p.res) } else { NONE }
+        };
+        let ok = tr != NONE
+            && w.kind(tr) == dk::TRAIT
+            && w.trait_fns
+                .get(&tr)
+                .into_iter()
+                .flatten()
+                .all(|&m| w.assoc.contains_key(&(imp, NS_VALUE | (w.defs[m as usize].name & 0x7FFF_FFFF))));
+        if !ok {
+            bad.push(x.reuse);
+        }
+    }
+    bad
 }
 
 /// Puts what `d` got into the tables.
@@ -495,88 +580,3 @@ fn install(f: &mut Facts, w: &mut World, d: u32, m: &Made) {
         v.sort_unstable();
     }
 }
-
-/// The flat body of delegated fn `d` (`x`): the parameters, the target's statements, and the call.
-pub fn deleg_body(ex: &Expander, merged_old: &[u32], f: &Facts, d: u32, x: &Deleg) -> Option<Body> {
-    let a = &ex.arena;
-    let reuse_old = *merged_old.get(x.reuse as usize)?;
-    let item_old = *merged_old.get(x.node as usize)?;
-    let mut fl = super::flatten::Flattener { ex, b: Body { def: d, ..Default::default() } };
-    let sp = fl.span_of(item_old as usize);
-    fl.b.push(k::FN, 0, a.payload[item_old as usize], NONE, sp);
-    let ps = fl.b.push(k::PARAMS, 0, NONE, 0, sp);
-    let mut pats = vec![];
-    for _ in 0..x.n_inputs {
-        let p = fl.b.push(k::PARAM, 0, NONE, ps, sp);
-        pats.push(fl.b.push(k::PAT_IDENT, 0, concorde_lex::sym::KW_SELF_LOWER, p, sp));
-        fl.b.size[p as usize] = 2;
-    }
-    fl.b.size[ps as usize] = fl.b.len() as u32 - ps;
-    let blk = fl.b.push(k::E_BLOCK, 0, NONE, 0, sp);
-    // The target block's statements, its tail kept for the first argument.
-    let leaf = a.children(reuse_old as usize).find(|&c| a.kind(c) == k::FN_BODY);
-    let root = leaf.and_then(|l| ex.body_root.get(&(l as u32)).copied());
-    let mut tail = None;
-    if let Some(root) = root {
-        let stmts: Vec<usize> = a.children(root as usize).filter(|&c| a.kind(c) != k::ATTR).collect();
-        let n = stmts.len();
-        for (i, &s) in stmts.iter().enumerate() {
-            if i + 1 == n && a.kind(s) == k::STMT_EXPR {
-                tail = a.children(s).find(|&c| a.kind(c) != k::ATTR);
-            } else {
-                fl.emit(s, blk);
-            }
-        }
-    }
-    let st = fl.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
-    let call = fl.b.push(k::E_CALL, F_DELEG_CALL, NONE, st, sp);
-    let callee = fl.b.push(k::E_PATH, F_DELEG_CALLEE, NONE, call, sp);
-    fl.b.res[callee as usize] = res::make(res::DEF, x.callee);
-    fl.b.push(k::PATH_SEG, 0, f.names.get(x.callee as usize).copied().unwrap_or(NONE), callee, sp);
-    fl.b.size[callee as usize] = 2;
-    for (i, &p) in pats.iter().enumerate() {
-        if i == 0
-            && let Some(t) = tail
-        {
-            fl.emit(t, call);
-            continue;
-        }
-        let e = fl.b.push(k::E_PATH, 0, NONE, call, sp);
-        fl.b.res[e as usize] = res::make(res::LOCAL, p);
-        fl.b.push(k::PATH_SEG, 0, concorde_lex::sym::KW_SELF_LOWER, e, sp);
-        fl.b.size[e as usize] = 2;
-    }
-    let end = fl.b.len() as u32;
-    fl.b.size[call as usize] = end - call;
-    fl.b.size[st as usize] = end - st;
-    fl.b.size[blk as usize] = end - blk;
-    fl.b.size[0] = end;
-    super::flatten::mark_async_closures(&mut fl.b);
-    Some(fl.b)
-}
-
-/// After the target's records are on the body: `self` in the target is the first parameter (`self_param`, its
-/// pattern), not the module the body resolver made it (the delegated fn has no `self` parameter in the arena).
-pub fn fix_self(b: &mut Body) {
-    let Some(ps) = b.first_of(0, k::PARAMS) else { return };
-    let Some(p0) = b.children(ps).next() else { return };
-    let Some(pat) = b.children(p0).next() else { return };
-    let Some(blk) = b.first_of(0, k::E_BLOCK) else { return };
-    for n in blk..b.end(blk) {
-        if b.kind[n as usize] != k::E_PATH || b.fl(n) & (k::F_GLOBAL | k::F_QSELF) != 0 {
-            continue;
-        }
-        let mut segs = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG);
-        if let (Some(s), None) = (segs.next(), segs.next())
-            && b.payload[s as usize] == concorde_lex::sym::KW_SELF_LOWER
-            && res::class(b.res[n as usize]) != res::LOCAL
-        {
-            b.res[n as usize] = res::make(res::LOCAL, pat);
-            b.rest[n as usize] = 0;
-        }
-    }
-}
-
-/// Body-only flags (above the AST's 16): the call a delegated fn makes, and its callee path.
-pub const F_DELEG_CALL: u32 = 1 << 16;
-pub const F_DELEG_CALLEE: u32 = 1 << 17;

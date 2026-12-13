@@ -5,6 +5,7 @@
 mod anon;
 mod bodies;
 pub mod deleg;
+pub mod deleg_body;
 mod facts_build;
 pub mod flatten;
 pub mod locals;

@@ -151,7 +151,8 @@ impl<'a> Flattener<'a> {
         u64::from_str_radix(&digits[..end], radix).unwrap_or(u64::MAX)
     }
 
-    fn exp_roots(&self, i: usize) -> Option<Vec<usize>> {
+    /// The roots of the expansion of macro node `i`, if it was expanded.
+    pub fn exp_roots(&self, i: usize) -> Option<Vec<usize>> {
         let e = *self.ex.exp_of.get(&(i as u32))?;
         let mut r = self.ex.expansions[e as usize].root;
         let mut out = vec![];

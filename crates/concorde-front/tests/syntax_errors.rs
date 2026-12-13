@@ -42,11 +42,12 @@ fn parse_errors_fail_the_front_with_their_position() {
     fails_at("header", "fn main() {}\nstruct ;\n", "parse error: ", "2:8");
 }
 
-/// A single and a list delegation are fns of the merged arena (`splice/deleg.rs`), so the front takes them.
+/// Single, list and glob delegations are fns of the merged arena (`splice/deleg.rs`), so the front takes them.
 #[test]
 fn delegations_pass_the_front() {
     let src = "trait T { fn f(&self) -> i32 { 1 } fn g(&self) -> i32 { 2 } }\nstruct S;\nimpl T for S {\n    \
-               reuse T::f;\n    reuse T::{g as h};\n}\nfn main() {\n    reuse T::f as k { &S }\n}\n";
+               reuse T::f;\n    reuse T::{g as h};\n}\nfn main() {\n    reuse T::f as k { &S }\n}\n\
+               struct U(S);\nimpl T for U {\n    reuse T::* { &self.0 }\n}\nreuse impl T for (S,) { &self.0 }\n";
     front("reuse", src, 2021).expect("the front");
 }
 
@@ -62,10 +63,11 @@ fn range_patterns_with_global_path_bounds_parse() {
 /// the program without it (an ignored `reuse` fell back to a trait's default method and "passed").
 #[test]
 fn parsed_but_unsupported_syntax_fails_the_front() {
+    // A glob delegation's trait is found by its name before resolve (`splice/deleg.rs`).
     fails_at(
         "reuse_glob",
-        "trait T { fn f(&self) -> i32 { 1 } }\nstruct S;\nimpl T for S {\n    reuse T::* { 1 }\n}\nfn main() {}\n",
-        "unsupported: glob fn delegation",
+        "trait T { fn f(&self) -> i32 { 1 } }\nstruct S;\nimpl T for S {\n    reuse Nope::* { 1 }\n}\nfn main() {}\n",
+        "unsupported: glob fn delegation whose trait is not found",
         "4:5",
     );
     fails_at(

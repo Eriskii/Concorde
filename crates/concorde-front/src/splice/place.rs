@@ -11,15 +11,16 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 /// Per old node, whether its subtree (`node..node + size`, contiguous in a parse) holds a node the walk does not copy
 /// as it is: a dead node, an expanded one (a call, a type or body macro, an item with derives), a body leaf with a
 /// parsed body, an item (in a body, the walk flags nodes by whether their subtree holds one; a delegation item becomes
-/// an `FN`, `deleg.rs`), or one of size 0. Each
+/// an `FN`, `deleg.rs`), or one of size 0 (and whether there is a glob delegation). Each
 /// such node and its ancestors are marked, on the pool (a thread stops at a node marked already: whoever marked it goes
 /// on up). A clean node's subtree is emitted as one run of old nodes.
-pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
+pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
     use concorde_syntax::ast::CONST_INIT;
     let a = &ex.arena;
     let n = a.len();
     let d: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
     let next = AtomicUsize::new(0);
+    let glob = std::sync::atomic::AtomicBool::new(false);
     let work = |_id: usize| {
         loop {
             let lo = next.fetch_add(DIRTY_BLOCK, Ordering::Relaxed);
@@ -37,6 +38,9 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
                     || (matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
                 if !split {
                     continue;
+                }
+                if super::deleg::is_glob(ex, j) {
+                    glob.store(true, Ordering::Relaxed);
                 }
                 d[j].store(1, Ordering::Relaxed);
                 // Bounded by the arena size (parent links of a valid arena form a forest).
@@ -56,7 +60,7 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
     } else {
         work(0);
     }
-    d
+    (d, glob.into_inner())
 }
 
 /// Old nodes per unit of work of `dirty`.

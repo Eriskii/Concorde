@@ -1310,6 +1310,23 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    field reaches `F`'s method, and an inherent method of the same name is not taken.
 185. **Method indices** (`install`): a delegated fn that takes `self` (in a trait impl: when the trait item does)
    enters `methods_by_name` or `inherent_methods` as `facts_world` would have put it.
+186. **Glob delegation** (`reuse prefix::* { target }` in an impl; `reuse impl Trait for T { target }`, which is
+   `impl Trait for T { reuse Trait::* { target } }`): one delegated fn per fn of the trait the prefix names that the
+   impl does not define itself (written fns and other delegations win). The front needs the names before resolve, so
+   the splice finds the trait by its name (`concorde-front/src/splice/deleg.rs`, `Globs`: of the glob's crate first,
+   then one whose module holds the glob); after resolve `check_globs` fails the build when the path's trait (the
+   impl's for `reuse impl`) has a fn the impl does not define, so a wrong guess cannot fall back to a default method.
+187. **`Self` through the target** (`deleg_body.rs`, `Deleg::mapped`, `Deleg::wrap`): in a trait impl, with a target,
+   every argument after the first whose type in the trait item mentions `Self` is the target's tail too, with `self`
+   that argument (the target's statements run once per mapped argument, in order, before the call); with a receiver
+   probe, such an argument is adjusted like the receiver toward the callee's input with the receiver's bindings
+   (`probe.rs`, `adjust_to`; a plain coercion when that input is not known yet). An output that mentions `Self` is
+   `From::from(Self(call))` (`Self { field: call }` for a named field), the field the one the target's tail reads off
+   `self` (`self.0`, `*self.0`, `self.0.a.b`). The first copy of the target takes the body records, the others its
+   resolutions node by node (`finish`). Rustc's self mapping (tests/ui `delegation/self-mapping-*.rs`).
+188. **Errors**: a delegation whose path names no fn, whose callee has no signature, whose trait impl has no item of
+   its name, a cycle, a wrong glob guess, or an output mapping without a field fails the build with its reason
+   (`resolve_flat`), not as a stub.
 
 ## T5: const eval
 

@@ -90,7 +90,6 @@ pub mod why {
     pub const PARSE_ERROR: &str = "parse: syntax error in the body";
     pub const NOT_PARSED: &str = "parse: body was not parsed";
     pub const FLATTEN: &str = "prepare: flattening failed";
-    pub const DELEG: &str = "prepare: fn delegation without a signature";
 }
 
 /// The result of preparing a batch of defs.
@@ -383,25 +382,23 @@ pub fn resolve_flat(
     }
     out.gpu_resolved = out.bodies.len() - cpu.len();
     out.cpu_resolved = cpu.len();
-    // Delegated fns: their bodies, with the records of their target block (`prep/deleg.rs`).
+    // Delegated fns: their bodies, with the records of their target block (`prep/deleg.rs`). A delegation rustc
+    // would reject, or one this compiler cannot make, fails the build with its reason.
     for d in deleg {
         let x = &facts.deleg[&d];
+        let fail = |e: &str| format!("{}: {e}", facts.paths.get(d as usize).map_or("?", |s| s.as_str()));
         if !x.error.is_empty() {
-            out.fails.push((d, why::DELEG));
-            continue;
+            return Err(fail(&x.error));
         }
-        let Some(mut b) = super::deleg::deleg_body(ex, w.merged_old, facts, d, x) else {
-            out.fails.push((d, why::FLATTEN));
-            continue;
-        };
+        let mut db = super::deleg_body::deleg_body(ex, w.merged_old, facts, d, x).map_err(|e| fail(&e))?;
         let leaf = ex.arena.children(w.merged_old[x.reuse as usize] as usize).find(|&c| ex.arena.kind(c) == k::FN_BODY);
         if let (Some(br), Some(&t)) = (w.bodies, leaf.and_then(|l| src.leaf_rec.get(&(l as u32)))) {
             let blocks = facts.block_traits.get(&d).map_or(&[][..], Vec::as_slice);
-            unresolved += super::records::apply(&mut b, br.of(t as usize), blocks, w.merged_old, sworld);
+            unresolved += super::records::apply(&mut db.body, br.of(t as usize), blocks, w.merged_old, sworld);
         }
-        super::deleg::fix_self(&mut b);
+        super::deleg_body::finish(&mut db);
         out.parsed += 1;
-        out.bodies.push(b);
+        out.bodies.push(db.body);
     }
     if !cpu.is_empty() {
         let mut rest: Vec<Body> = cpu.iter().map(|&i| std::mem::take(&mut out.bodies[i])).collect();

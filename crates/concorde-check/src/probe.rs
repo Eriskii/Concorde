@@ -18,6 +18,8 @@ pub struct Pick {
     pub adjusted: u32,
     pub trait_: Option<u32>,
     pub steps: Vec<(u32, bool)>,
+    /// `probe_fixed`: the bindings of the item's generic parameters the receiver gives (`UNSET`: none).
+    pub pbind: Vec<u32>,
 }
 
 impl Chk<'_> {
@@ -211,7 +213,7 @@ impl Chk<'_> {
                         self.probe_ambiguous = true;
                         return None;
                     }
-                    return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps });
+                    return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                 }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
                 // candidate of an array before 2021, nor of a boxed slice before 2024: `array.into_iter()` iterates by
@@ -239,7 +241,8 @@ impl Chk<'_> {
                         self.probe_ambiguous = true;
                         return None;
                     }
-                    return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps });
+                    let pbind = vec![];
+                    return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps, pbind });
                 }
             }
         }
@@ -263,13 +266,30 @@ impl Chk<'_> {
                 if let Some(pb) = self.xform_matches(item, adj)
                     && tr.is_none_or(|tr| self.trait_applicable(bi, tr, &pb))
                 {
+                    found = Some((si, mode, adj, pb));
+                    break 'steps;
+                }
+            }
+        }
+        let (step, mode, adjusted, pbind) = found?;
+        Some(Pick { item, step, mode, adjusted, trait_: tr, steps, pbind })
+    }
+
+    /// For an argument of a delegated fn's call that the target maps (`prep/deleg.rs`, `Deleg::mapped`): the first
+    /// autoderef step and mode of `steps` whose adjusted type is `want` (resolved, without variables or parameters).
+    pub fn adjust_to(&mut self, item: u32, want: u32, steps: Vec<(u32, bool)>) -> Option<Pick> {
+        let mut found = None;
+        'steps: for (si, &(s, _)) in steps.iter().enumerate() {
+            for mode in 0..3u8 {
+                let adj = self.adjusted_ty(s, mode);
+                if self.resolve(adj) == want {
                     found = Some((si, mode, adj));
                     break 'steps;
                 }
             }
         }
         let (step, mode, adjusted) = found?;
-        Some(Pick { item, step, mode, adjusted, trait_: tr, steps })
+        Some(Pick { item, step, mode, adjusted, trait_: None, steps, pbind: vec![] })
     }
 
     /// The edition of the crate whose body `bi` is.

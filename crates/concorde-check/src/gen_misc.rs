@@ -44,7 +44,7 @@ impl Chk<'_> {
                     dk::FN | dk::ASSOC_FN => {
                         let mut args = self.fresh_args(d);
                         // A delegated fn's call of its callee: the arguments the delegation fixes (`prep/deleg.rs`).
-                        if b.fl(n) & crate::prep::deleg::F_DELEG_CALLEE != 0
+                        if b.fl(n) & crate::prep::deleg_body::F_DELEG_CALLEE != 0
                             && let Some(x) = self.f.deleg.get(&self.bi[bi].def)
                         {
                             for (i, &a) in x.args.iter().enumerate() {

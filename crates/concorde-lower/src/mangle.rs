@@ -85,9 +85,19 @@ pub struct SymCx<'c, 'a> {
 impl Cx<'_> {
     /// The symbol of instance `key` (`SymCx::symbol`).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
+        self.sym_cx(|s| s.symbol(key))
+    }
+
+    /// The symbol of fn or static `def` when it is not mangled (`SymCx::fixed_symbol`: `#[no_mangle]`,
+    /// `#[export_name]`).
+    pub fn fixed_symbol(&mut self, def: u32) -> Option<Box<str>> {
+        self.sym_cx(|s| s.fixed_symbol(def))
+    }
+
+    fn sym_cx<T>(&mut self, f: impl FnOnce(&mut SymCx) -> T) -> T {
         let (closures, typed) = (self.sess.closures.clone(), self.sess.typed.clone());
         let libs = self.libs.clone();
-        SymCx {
+        let mut s = SymCx {
             tcx: &mut self.lc.tcx.solver.tcx,
             mangle: &mut self.mangle,
             f: self.f,
@@ -99,8 +109,8 @@ impl Cx<'_> {
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
             libs: &libs,
-        }
-        .symbol(key)
+        };
+        f(&mut s)
     }
 }
 

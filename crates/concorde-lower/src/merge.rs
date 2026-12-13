@@ -439,6 +439,11 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                 OP_BR => op.a = block(op.a),
                 OP_JMPNZ | OP_JMPZ => op.b = block(op.b),
                 OP_JMP_EQ..=OP_JMP_SLE => op.d = block(op.d),
+                // The address an import is bound to (an extern static): an import as a `CallExt`'s.
+                OP_GLOBALADDR if op.flags & 7 == 2 => {
+                    op.a = imports[op.a as usize];
+                    exts.push(new_op + k as u32);
+                }
                 OP_GLOBALADDR => {
                     addrs.push(new_op + k as u32);
                     // A data address is a reference; its merged offset comes in `point_data`.

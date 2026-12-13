@@ -18,6 +18,13 @@ impl Fb<'_, '_, '_> {
     pub(super) fn call(&mut self, n: u32) -> B<u32> {
         let tb = self.tb;
         let ret = self.nty(n)?;
+        // `Fx::call_node`: where `expr_dest` wants the result. (Left in `dest` unless the constructor below makes the
+        // value there: the walk stops at the other uses, `emit_call_to`, and `expr_dest` tells by it whether the value
+        // is that place.)
+        let rdst = match self.dest {
+            Some((m, d, sz)) if m == n => (sz == self.tl(ret)?.size).then_some(d),
+            _ => None,
+        };
         if self.nk(n) == k::E_METHOD {
             let (def, a) = tb.callee.get(&n).ok_or(bail!())?;
             let mut args = Vec::with_capacity(a.len());
@@ -30,6 +37,7 @@ impl Fb<'_, '_, '_> {
             for c in tb.body.children(n) {
                 let ck = self.nk(c);
                 if ck != k::ATTR && ck != k::PATH_SEG {
+                    self.not_built(c)?;
                     vals.push(self.expr_t(c)?);
                 }
             }
@@ -38,7 +46,7 @@ impl Fb<'_, '_, '_> {
             if let Some(seg) = tb.body.children(n).find(|&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
             }
-            return self.call_def(*def, args, vals, ret);
+            return self.final_call(*def, args, vals, ret, rdst);
         }
         let callee = self.kid(n, 0)?;
         let ct = self.nty(callee)?;
@@ -54,12 +62,75 @@ impl Fb<'_, '_, '_> {
         if self.cx.legacy_const_generics(e[1]).is_some_and(|l| l.iter().all(|&p| p < nargs)) {
             return Err(bail!());
         }
+        if let Some(d) = rdst
+            && matches!(self.cx.w.kind(e[1]), dk::STRUCT | dk::VARIANT)
+        {
+            self.dest = None;
+            return self.ctor_into(e[1], ret, n, d);
+        }
+        // (`Fx::write_box_via_move`, which makes the value in the box: not covered.)
+        if nargs == 2
+            && self.cx.f.paths.get(e[1] as usize).is_some_and(|p| p.ends_with("intrinsics::write_box_via_move"))
+        {
+            return Err(bail!());
+        }
         let mut vals = Vec::with_capacity(4);
         for c in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1) {
+            self.not_built(c)?;
             vals.push(self.expr_t(c)?);
         }
         self.args_covered(&vals)?;
-        self.call_def(e[1], args, vals, ret)
+        self.final_call(e[1], args, vals, ret, rdst)
+    }
+
+    /// `Fx::final_call`.
+    fn final_call(&mut self, def: u32, args: Vec<u32>, vals: Vec<Sv>, ret: u32, rdst: Option<u32>) -> B<u32> {
+        self.sret_dst = rdst.map(|_| ret);
+        let r = self.call_def(def, args, vals, ret);
+        self.sret_dst = None;
+        r
+    }
+
+    /// `Fx::arg_value` makes an argument passed by pointer that is no place in the callee's copy: the call instruction
+    /// copies every such argument, so the walk stops there.
+    fn not_built(&mut self, a: u32) -> B<()> {
+        if !crate::expr::dest_on() || !self.takes_dest(a) {
+            return Ok(());
+        }
+        let t = self.nty(a)?;
+        let l = self.tl(t)?;
+        if Self::abi(l.size) == 3 && self.tb.adj.get(&a).is_none_or(|x| x.is_empty()) {
+            return Err(bail!());
+        }
+        Ok(())
+    }
+
+    /// `Fx::ctor_into`: the call of constructor `def` (node `n`) with its result's place `dst` given, each field made
+    /// in its place.
+    fn ctor_into(&mut self, def: u32, t: u32, n: u32, dst: u32) -> B<u32> {
+        let vi = self.variant_of_def(def);
+        let l = self.tl(t)?;
+        self.set_variant(dst, t, vi)?;
+        let tb = self.tb;
+        let argn: Vec<u32> = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1).collect();
+        let nf = match self.cx.kind_of(t) {
+            Kind::Adt(a) => a.variants.get(vi).map_or(usize::MAX, |v| v.len()),
+            _ => usize::MAX,
+        };
+        if nf != argn.len() {
+            return Err(bail!());
+        }
+        for (i, &a) in argn.iter().enumerate() {
+            let off = self.field_off_static(t, vi, i as u32)?;
+            let fp = self.ins(op::FIELD, &[dst, off, 0], 0)?;
+            let (v, taken) = self.expr_dest(a, fp)?;
+            self.part_covered(v.t, i + 1 == argn.len())?;
+            if !taken {
+                let fl = self.tl(v.t)?;
+                self.ins(op::STORE_V, &[fp, v.i, fl.size], 32)?;
+            }
+        }
+        self.ins(op::LOAD_V, &[dst, l.size, l.sc], 32)
     }
 
     /// `Fx::eval_args` makes an argument but the last a drop entry when it needs drop and the program unwinds: the walk
@@ -112,6 +183,16 @@ impl Fb<'_, '_, '_> {
             Instance::Shim { builtin, method, .. } => return self.shim_call(method, builtin, &vals, ret),
             _ => return Err(bail!()),
         };
+        // (`Fx::special_item`: `mem::zeroed` lowered in place.)
+        if vals.is_empty() && a.len() == 1 && crate::expr::dest_on() {
+            let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
+                let z = self.cx.f.def("core::mem::zeroed");
+                z.filter(|&z| self.cx.w.kind(z) == dk::FN)
+            });
+            if Some(d) == zeroed {
+                return Err(bail!());
+            }
+        }
         if self.cx.track_caller(d) {
             let loc = self.caller_arg()?;
             let lt = self.cx.loc_ref_ty().map_err(|_| bail!())?;
@@ -178,6 +259,10 @@ impl Fb<'_, '_, '_> {
             return Err(bail!());
         }
         let r = self.tl(ret)?;
+        // (The lowerer's call writes the result where `sret_dst` says.)
+        if self.sret_dst == Some(ret) && Self::abi(r.size) == 3 {
+            return Err(bail!());
+        }
         let mut w: Vec<u32> = Vec::with_capacity(6 + 3 * vals.len());
         w.extend_from_slice(&[fid, r.size, r.align, r.sc, 0, vals.len() as u32]);
         for v in vals {

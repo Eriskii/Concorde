@@ -2,7 +2,6 @@
 //! `child <variant> ...` arguments, round-robin across variants (so machine drift hits every variant alike), and
 //! times spawn-to-exit with `CLOCK_UPTIME_RAW`: dyld, constructors, `main` and teardown all count. A child reports
 //! extra numbers as `val <name> <number>` lines on stdout.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::ffi::CString;

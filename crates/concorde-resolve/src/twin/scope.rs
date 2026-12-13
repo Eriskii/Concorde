@@ -115,6 +115,53 @@ fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &
     r
 }
 
+/// `block_extern_crate`: the crate an `extern crate x [as y];` declared directly in block `blk` binds under `name` (its
+/// alias, else its crate name) in the type namespace, as the root of that crate (`self`: the body's crate `cr`);
+/// rustc binds a block's `extern crate` in that block's scope only (serde_derive's `const _: () = { extern crate serde
+/// as _serde; impl _serde::Serialize for .. }`).
+fn block_extern_crate(t: &Tab<'_>, a: &Arena<'_>, blk: u32, name: u32, cr: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = blk.wrapping_add(a.size(blk));
+    let mut c = blk + 1;
+    let (mut f, mut r) = (0u32, 0u32);
+    'kids: while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let cur = c;
+        c = c.wrapping_add(a.size(cur));
+        if a.kind(cur) != kk(k::EXTERN_CRATE) {
+            continue;
+        }
+        // The alias (a `NAME` child), else the crate's name.
+        let mut own = a.payload[cur as usize];
+        let (end2, mut g) = (cur.wrapping_add(a.size(cur)), cur + 1);
+        while g < end2 {
+            f += 1;
+            if f > fuel::KIDS {
+                *o |= ovf::FUEL;
+                break 'kids;
+            }
+            if a.kind(g) == kk(k::NAME) {
+                own = a.payload[g as usize];
+            }
+            g = g.wrapping_add(a.size(g));
+        }
+        if own != name {
+            continue;
+        }
+        let src = a.payload[cur as usize];
+        let target = if src == sym::KW_SELF_LOWER { cr } else { t.ext_find(cr, src, m) };
+        if target != NONE {
+            r = res::make(res::DEF, t.croot_def[target as usize]);
+        }
+        break;
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
 /// `block_has_scope_items`: whether block `blk` declares an item or a `use` (every child is looked at).
 pub(super) fn block_has_scope_items(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> bool {
     let end = blk.wrapping_add(a.size(blk));
@@ -456,6 +503,9 @@ fn scope_first(
     let mut r = blocks.len();
     while r > 0 && first == 0 {
         first = block_item(a, d0, blocks[r - 1], w0, ns0, o, m);
+        if first == 0 && ns0 == NS_TYPE {
+            first = block_extern_crate(t, a, blocks[r - 1], w0, cr, o, m);
+        }
         if first == 0 {
             first = block_use(t, a, d0, blocks[r - 1], w0, ns0, false, d, mm, cr, ed, o, m);
         }

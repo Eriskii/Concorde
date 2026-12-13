@@ -219,7 +219,8 @@ find in its `-L` directories (`libname.rlib`), follows their own externs, and lo
   crates of one name in one build (two versions, or a dependency named like a std graph crate: `memchr`, `libc`,
   `hashbrown`) never share a symbol; the std graph's crates have none.
 - **`extern crate`, the extern prelude, `$crate`.** `extern crate name [as alias];` resolves through the crate's
-  extern prelude, and an `extern crate` at the root adds to it, as in rustc. A crate found through `-L` is in the
+  extern prelude, and an `extern crate` at the root adds to it, as in rustc; one in a block (serde_derive's `const _: ()
+  = { extern crate serde as _serde; .. }`) binds its name in that block only. A crate found through `-L` is in the
   extern prelude of the crate that names it (rustc adds it only through the `extern crate` item: a difference only
   for programs rustc rejects). `$crate` names the crate of the macro's definition through hygiene (the expander's
   syntax contexts, `Hygiene::ctx_crate`), as for std's macros.

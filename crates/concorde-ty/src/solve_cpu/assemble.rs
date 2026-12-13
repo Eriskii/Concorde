@@ -5,7 +5,7 @@ use super::consts::dyf;
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::dyn_parts;
-use super::unify::{UState, clause_matches, unify_args};
+use super::unify::{UState, clause_matches, header_cycle, unify_args};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
 use std::collections::HashSet;
@@ -98,7 +98,8 @@ impl Solver<'_> {
     pub(crate) fn match_impl(&self, rec: u32, goal: &[u32]) -> Option<UState> {
         let im = self.w.impls[rec as usize];
         let mut st = UState::new(self.w.gen_total[im.def as usize] as usize);
-        unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false).then_some(st)
+        (unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false) && !header_cycle(&self.tcx, &st))
+            .then_some(st)
     }
 
     /// Whether a declared bound of the associated type that `goal[0]` projects (elaborated with its supertraits) is

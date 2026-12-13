@@ -847,6 +847,15 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    Std hello: 0 check failures (from 4 after rules 84-90: all of gimli's); its backtraces still print `<unknown>`
    frames, as the executable has no symbol table (`nsyms 0`; rustc's frame names come from the Mach-O symbols and
    DWARF), a codegen matter. M4 `f30_item_bound_projections`.
+93. Solver: **specialization chains of impls with equal headers follow their where-clauses** (`step_proj.rs`,
+   `leaf_impl` through `spec_next`, `preds_follow`): the index kernel (`ix_spec`) orders impls with equal headers by
+   their `default` items only, so `Zip`'s `TrustedRandomAccess` impl had the general impl as its parent and the
+   `TrustedRandomAccessNoCoerce` impl none; an item the most specific impl leaves out (`get_unchecked`) came from the
+   general impl, `unreachable!("Always specialized")` (a nested `zip` over slices: tests/ui
+   `let-else/let-else-drop-order`). Among equal-header impls the next one up is now the most specific whose trait
+   clauses (elaborated with supertraits) and projection clauses follow from the impl's own (rustc orders them by
+   predicates, as the solver's `SPEC` goals do for selection). The kernel's parents stay for impls with more general
+   headers. Oracle: 10,283 bodies fully exact (10,282). M4 `f31_spec_chain`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

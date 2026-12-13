@@ -44,12 +44,69 @@ impl Solver<'_> {
                 }
                 return Some((r, st.pbind));
             }
-            r = self.w.spec_parent[r as usize];
+            r = self.spec_next(r);
             if r == crate::consts::NONE {
                 return None;
             }
         }
         None
+    }
+
+    /// The next impl up the specialization chain of impl record `r`: `spec_parent`, except among impls whose headers
+    /// equal `r`'s, which the index kernel orders by their `default` items only (`ix_spec`). There it is the most
+    /// specific impl whose where-clauses follow from `r`'s, as rustc orders them by their predicates: `Zip`'s
+    /// `TrustedRandomAccess` impl specializes the `TrustedRandomAccessNoCoerce` one (which has `get_unchecked`), which
+    /// specializes the general one (whose `get_unchecked` is `unreachable!("Always specialized")`).
+    fn spec_next(&mut self, r: u32) -> u32 {
+        let p = self.w.spec_parent[r as usize];
+        let im = self.w.impls[r as usize];
+        // An impl with `default` items has no parent among its equal-header peers in the kernel's order (`Zip`'s
+        // `TrustedRandomAccessNoCoerce` impl), so equal headers are looked at whatever `p` is.
+        if p != crate::consts::NONE && self.w.impls[p as usize].tref != im.tref {
+            return p;
+        }
+        let (exact, blanket) = self.w.impls_for(im.trait_def, im.simp);
+        let cands: Vec<u32> = exact
+            .chain(blanket)
+            .map(|j| self.w.tent[j][2])
+            .filter(|&x| x != r && self.w.impls[x as usize].tref == im.tref && self.w.impls[x as usize].flags & 1 == 0)
+            .collect();
+        let anc: Vec<u32> =
+            cands.into_iter().filter(|&x| self.preds_follow(r, x) && !self.preds_follow(x, r)).collect();
+        let best = anc.iter().copied().find(|&x| anc.iter().all(|&y| y == x || self.preds_follow(x, y)));
+        best.unwrap_or(p)
+    }
+
+    /// Whether the where-clauses of impl record `b` follow from those of `a` (same header, so the same parameters):
+    /// each trait clause of `b` is one of `a`'s elaborated with supertraits, each projection clause one of `a`'s.
+    fn preds_follow(&mut self, a: u32, b: u32) -> bool {
+        use crate::consts::pk;
+        let (da, db) = (self.w.impls[a as usize].def, self.w.impls[b as usize].def);
+        let mut have: Vec<(u32, Vec<u32>)> = vec![];
+        let mut projs: Vec<(u32, u32)> = vec![];
+        for pr in self.w.preds_of(da).to_vec() {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg {
+                continue;
+            }
+            match pr.kind {
+                pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                    let args = self.tcx.list(pr.a).to_vec();
+                    have.extend(self.elaborate(pr.b, &args));
+                }
+                pk::PROJ => projs.push((pr.a, pr.b)),
+                _ => {}
+            }
+        }
+        self.w.preds_of(db).to_vec().into_iter().filter(|pr| pr.tags & pk::TAG_PRED != 0 && !pr.neg).all(|pr| match pr
+            .kind
+        {
+            pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                let args = self.tcx.list(pr.a);
+                have.iter().any(|(t, a2)| *t == pr.b && a2.as_slice() == args)
+            }
+            pk::PROJ => projs.contains(&(pr.a, pr.b)),
+            _ => true,
+        })
     }
 
     pub(crate) fn step_proj(&mut self, g: u32) -> Step {

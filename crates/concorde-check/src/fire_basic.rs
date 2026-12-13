@@ -375,8 +375,15 @@ impl Chk<'_> {
                 }
                 // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
                 // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
-                // this is a deref coercion; unifying now would make `?T` the guard.
-                if p.c == 2 && self.is_infer(sb) && self.phase == 0 && self.deref_step(bi, sa).is_some() {
+                // this is a deref coercion; unifying now would make `?T` the guard. A source pointee not known yet waits
+                // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
+                // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
+                // wrote a 16-byte `Ast` over the 8-byte box.
+                if p.c == 2
+                    && self.is_infer(sb)
+                    && self.phase == 0
+                    && (self.is_unresolved_var(sa) || self.deref_step(bi, sa).is_some())
+                {
                     return Fire::Wait;
                 }
                 // A struct unsizing (`&S<A16>` to `&S<dyn Tr>`): it waits for the source's tail (a struct literal's

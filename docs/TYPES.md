@@ -1931,6 +1931,19 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
 
+### Miscompiles of real crates (agent "mc1", 2026-12-13; rules 600-619 are mc1's)
+
+600. **A reference argument whose pointee is not typed yet waits when its target's `?T` is shared with another
+    input** (`fire_basic.rs`, `fire_coerce`, rule 17's `c = 2` wait extended to an unresolved source pointee):
+    `mem::replace(&mut x.ast, Ast::empty(..))` with `x.ast: Box<Ast>` (regex-syntax's heap-stack `Drop` for `Ast`)
+    is rustc's deref coercion of the first argument, `T` the `Ast` its expected output gives. The field is typed after
+    the call fires (it waits for `x`'s autoderef), so the coercion met `&mut ?F` to `&mut ?T`, unified, and `T` became
+    the box: `replace` wrote a 16-byte `Ast` over the 8-byte box field and returned it as a box (a SIGSEGV in safe code;
+    regex-syntax, regex). Now the site waits in phase 0 until the field's type is known, and the other argument decides
+    `?T` as rule 17 has it. Only a plain type variable waits (an integer or float literal's variable never derefs).
+    The hybrid checker sends every coercion to the CPU rule (`gpu::driver::STALE`), so its twin is unchanged. M4
+    `f80_replace_through_box_field`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

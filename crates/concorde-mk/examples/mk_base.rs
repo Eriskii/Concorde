@@ -1,7 +1,7 @@
 //! Probe 1 (docs/MEGAKERNEL.md): one tiny command buffer, commit to the CPU knowing it is done, by each way of
 //! learning it, raw and through concorde-gpu's `CommandBatch`.
 //!
-//!     CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-mk --example mk_base -- [runs=200] [gap_us=50]
+//!     CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-mk --example mk_base -- [runs=200] [gap_us=50] [awake=1]
 //!
 //! The ways are interleaved run by run, so drift and other processes' load hit all of them alike.
 
@@ -20,10 +20,12 @@ fn us(ns: f64) -> f64 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (runs, gap_us): (usize, u64) = (num(&args, "runs", 200), num(&args, "gap_us", 50));
+    let awake = num(&args, "awake", 0) == 1;
     refuse_if_tripped();
     let mut rig = Rig::new().unwrap();
     base::load(&mut rig).unwrap();
     let out = base::out(&rig).unwrap();
+    let keep = awake.then(|| base::Awake::start(&mut rig).unwrap());
     // Warm up both paths.
     for i in 0..20 {
         base::raw(&rig, &out, i + 1, How::Wait).unwrap();
@@ -39,6 +41,9 @@ fn main() {
             trips[c].push(t.unwrap());
             spin_until(now_ns() + gap_us * 1000);
         }
+    }
+    if let Some(k) = keep {
+        println!("a one-thread lease kept the GPU busy on another queue all along ({} leases)", k.finish().unwrap());
     }
     println!(
         "one tiny command buffer (1 threadgroup of 32 threads, one store), {runs} runs per way, {gap_us} us apart;"

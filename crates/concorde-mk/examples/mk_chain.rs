@@ -3,7 +3,7 @@
 //! gated encoder per step) and Metal 4 (`MTL4CommandQueue`, queue-level waits).
 //!
 //!     CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-mk --example mk_chain -- [chains=20] [steps=8]
-//!         [settle_us=500] [gap_us=20] [skip=mtl4]
+//!         [settle_us=500] [gap_us=20] [skip=mtl4] [awake=1]
 
 use concorde_mk::base;
 use concorde_mk::chain::{self, Shape, Step};
@@ -45,9 +45,11 @@ fn main() {
     let (chains, steps): (usize, usize) = (num(&args, "chains", 20), num(&args, "steps", 8));
     let (settle, gap): (u64, u64) = (num(&args, "settle_us", 500), num(&args, "gap_us", 20));
     let skip = args.iter().find_map(|a| a.strip_prefix("skip=")).unwrap_or("");
+    let awake = num(&args, "awake", 0) == 1;
     refuse_if_tripped();
     let mut rig = Rig::new().unwrap();
     base::load(&mut rig).unwrap();
+    let keep = awake.then(|| base::Awake::start(&mut rig).unwrap());
     let mut all: [Vec<Step>; 3] = Default::default();
     for _ in 0..chains {
         all[0].extend(chain::run(&rig, Shape::Buffers, steps.min(8), settle, gap).unwrap());
@@ -55,6 +57,9 @@ fn main() {
         if skip != "mtl4" {
             all[2].extend(mtl4::run(&rig, steps.min(8), settle, gap).unwrap());
         }
+    }
+    if let Some(k) = keep {
+        println!("a one-thread lease kept the GPU busy on another queue all along ({} leases)", k.finish().unwrap());
     }
     println!(
         "event-gated steps: {chains} chains of {steps}, {settle} us settle, {gap} us between steps; us after the signal"

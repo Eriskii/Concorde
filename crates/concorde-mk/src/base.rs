@@ -164,3 +164,66 @@ mod tests {
         assert_eq!(names.len(), 4);
     }
 }
+
+/// Keeps a one-thread lease (`mk_count` of variant 0: 10,000 steps, 10 ms by construction, about 4 ms in practice)
+/// running back to back on a queue of its own, two in flight, until dropped: is a round trip faster when the GPU
+/// is never idle?
+pub struct Awake {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<usize, String>>>,
+}
+
+struct SendAll<T>(T);
+// SAFETY: Metal's queues, pipelines and buffers are documented thread-safe; the buffers are only written by the GPU.
+unsafe impl<T> Send for SendAll<T> {}
+
+impl Awake {
+    pub fn start(rig: &mut Rig) -> Result<Self, String> {
+        use objc2::Message;
+        use objc2_metal::{MTLCommandQueue, MTLDevice};
+        let (_, kernel) = crate::live::load(rig, 0)?;
+        let pso = rig.pso(&kernel).retain();
+        let queue = rig.device().newCommandQueue().ok_or("no command queue")?;
+        let bufs = (rig.buffer(Mem::Shared, 4)?, rig.buffer(Mem::Shared, 4)?);
+        crate::budget::check("awake lease", 10_000.0 * crate::budget::POLL_STEP_NS / 1e6)?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stop.clone();
+        let kit = SendAll((pso, queue, bufs));
+        let thread = std::thread::spawn(move || {
+            let kit = kit;
+            let (pso, queue, (out, log)) = &kit.0;
+            let mut live: std::collections::VecDeque<rig::Cmd> = Default::default();
+            let mut leases = 0;
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                let cmd = queue.commandBuffer().ok_or("no command buffer")?;
+                rig::encode(&cmd, pso, &[out, log], Some(&[10_000u32, 32u32]), 1, 32);
+                cmd.commit();
+                leases += 1;
+                live.push_back(cmd);
+                while live.len() >= 2 {
+                    rig::wait(&live.pop_front().unwrap(), 0)?;
+                }
+            }
+            for c in live {
+                rig::wait(&c, 0)?;
+            }
+            Ok(leases)
+        });
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    /// Stops and returns how many leases ran.
+    pub fn finish(mut self) -> Result<usize, String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.thread.take().unwrap().join().map_err(|_| "the awake thread panicked".to_string())?
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

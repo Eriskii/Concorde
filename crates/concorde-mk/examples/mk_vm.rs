@@ -1,7 +1,7 @@
 //! Probe 6 (docs/MEGAKERNEL.md): what an instruction of the tiny VM costs, what a dependency wait between two cores
 //! costs, and the same chain as separate dispatches and as separate command buffers.
 //!
-//!     CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-mk --example mk_vm -- [runs=9] [n=4000]
+//!     CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-mk --example mk_vm -- [runs=9] [n=4000] [awake=1]
 
 use concorde_mk::clock::Stats;
 use concorde_mk::rig::{Rig, refuse_if_tripped};
@@ -82,6 +82,7 @@ fn main() {
     }
     println!("  one command buffer, ns per dispatch: GPU {} ; wall {}", gpu.line(1), wall.line(1));
     let small = 200usize;
+    let keep = (num(&args, "awake", 0) == 1).then(|| concorde_mk::base::Awake::start(&mut rig).unwrap());
     let (mut gpu, mut wall) = (Stats::default(), Stats::default());
     for _ in 0..runs.min(5) {
         let (m, g, w) = vm::run_dispatches(&rig, &ops[..small], &mem, 1).unwrap();
@@ -89,6 +90,12 @@ fn main() {
         gpu.push(g * 1e3 / small as f64);
         wall.push(w * 1e3 / small as f64);
     }
-    println!("  a command buffer per dispatch ({small}), us each: GPU {} ; wall {}", gpu.line(1), wall.line(1));
+    let awake = keep.map(|k| format!(", the GPU kept busy by a one-thread lease ({} leases)", k.finish().unwrap()));
+    println!(
+        "  a command buffer per dispatch ({small}{}), us each: GPU {} ; wall {}",
+        awake.unwrap_or_default(),
+        gpu.line(1),
+        wall.line(1)
+    );
     refuse_if_tripped();
 }

@@ -279,7 +279,7 @@ pub(crate) fn back(
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw, &from_host_def);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
-                ahead = Ahead::make(&world.ctx);
+                ahead = Ahead::make(&world.ctx, cfg.threads);
                 // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
                 let _sp = trace::span("lowering's roots (beside the check)");
                 pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
@@ -498,7 +498,7 @@ pub(crate) fn back(
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
+    let shards = lower_shards();
     // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
     // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
@@ -520,6 +520,7 @@ pub(crate) fn back(
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
         prior,
+        ahead: ahead.lower.take(),
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = concorde_lower::Opts {

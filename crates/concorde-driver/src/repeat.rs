@@ -42,6 +42,7 @@ pub(crate) fn lower_repeat(
             ctx: env.ctx,
             adts: env.adts.clone(),
             prior: None,
+            ahead: None,
         };
         let Ok(m) = ModuleBuf::new(ctx, LOWER_CAPS) else { return };
         let o = concorde_lower::Opts {

@@ -315,18 +315,27 @@ fn names_extern_crate(src: &str, name: &str) -> bool {
     words.windows(3).any(|w| w == ["extern", "crate", name])
 }
 
-/// Lowering's module, made on the driver thread (which holds the Metal context) while the check runs on its own.
-/// Empty when the check did not run beside.
+/// Lowering's module, and its shards' modules and const evaluation scratch (`concorde_lower::Ahead`), made on the
+/// driver thread (which holds the Metal context) while the check runs on its own. Empty when the check did not run
+/// beside.
 #[derive(Default)]
 pub(crate) struct Ahead {
     pub module: Option<ModuleBuf>,
+    pub lower: Option<concorde_lower::Ahead>,
 }
 
 impl Ahead {
-    pub(crate) fn make(ctx: &concorde_gpu::MetalContext) -> Ahead {
-        let _span = trace::span("lowering's module (beside the check)");
-        Ahead { module: ModuleBuf::new(ctx, LOWER_CAPS).ok() }
+    pub(crate) fn make(ctx: &concorde_gpu::MetalContext, threads: usize) -> Ahead {
+        let span = trace::span("lowering's module (beside the check)");
+        let module = ModuleBuf::new(ctx, LOWER_CAPS).ok();
+        drop(span);
+        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, lower_shards().min(threads))) }
     }
+}
+
+/// How many shards lowering runs on (`CONCORDE_LOWER_SHARDS`, else `LOWER_SHARDS`; at most the threads).
+pub(crate) fn lower_shards() -> usize {
+    std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS)
 }
 
 /// The crate index of each of the library crates `libs` (by their index in `LoadOptions::libs`, after the std graph)

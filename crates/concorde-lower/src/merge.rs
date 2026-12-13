@@ -66,7 +66,11 @@ pub fn fork(
     m: &ModuleBuf,
     caps: concorde_codegen::ir::Caps,
 ) -> Result<ModuleBuf, String> {
-    let mut n = ModuleBuf::new(ctx, caps)?;
+    Ok(fork_into(ModuleBuf::new(ctx, caps)?, m))
+}
+
+/// `fork` into `n`, a module as `ModuleBuf::new` makes it, of capacity enough for the copy and what will be added.
+pub fn fork_into(mut n: ModuleBuf, m: &ModuleBuf) -> ModuleBuf {
     n.n_funcs = m.n_funcs;
     n.entry_func = m.entry_func;
     n.bound_words = m.bound_words;
@@ -79,7 +83,7 @@ pub fn fork(
     n.tdata_relocs = m.tdata_relocs.clone();
     n.tbss_len = m.tbss_len;
     n.personality = m.personality;
-    Ok(n)
+    n
 }
 
 /// What a function of a shard is, the same in every shard.

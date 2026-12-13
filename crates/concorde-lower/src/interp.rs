@@ -30,6 +30,8 @@ const REGION: u64 = 1 << 36;
 /// first, grown (doubled, the contents kept at the top) up to `STACK_MAX` when a frame or a result needs more (a
 /// `[u8; 32 << 20]` built in a const's frame, tests/ui `mir/mir_heavy_promoted.rs`).
 const STACK_SIZE: usize = 8 << 20;
+/// The page size (`stack_ahead`).
+const PAGE: usize = 16 << 10;
 const STACK_MAX: usize = 256 << 20;
 const STACK_TOP: u64 = STACK_BASE + STACK_MAX as u64;
 const STEP_BUDGET: u64 = 50_000_000;
@@ -138,6 +140,19 @@ impl State {
     /// A machine about to call function `f` with integer arguments `args` (internal convention).
     pub fn new(f: u32, args: &[u64]) -> State {
         State::with_stack(f, args, vec![0; STACK_SIZE])
+    }
+
+    /// Stack memory for `with_stack`, made ahead (`ceval::Scratch::ahead`): its top `touch` bytes, where frames go
+    /// first, faulted in.
+    pub fn stack_ahead(touch: usize) -> Vec<u8> {
+        let mut mem = vec![0u8; STACK_SIZE];
+        let lo = STACK_SIZE.saturating_sub(touch);
+        for i in (lo..STACK_SIZE).step_by(PAGE) {
+            // SAFETY: `i` is in bounds; a volatile write of the zero already there faults the page in (a plain one could
+            // be left out).
+            unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(i), 0) };
+        }
+        mem
     }
 
     /// `new` on the stack memory of an earlier state (`take_stack`): all zero, as a new one is.

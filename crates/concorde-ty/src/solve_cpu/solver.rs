@@ -92,6 +92,23 @@ pub struct Solution {
     pub taint: u32,
 }
 
+/// A solver's owned memory (`Solver::into_owned`), freed when dropped (nothing reads it).
+#[allow(clippy::type_complexity)]
+pub struct Owned(
+    #[allow(dead_code)]
+    Box<(
+        Tcx,
+        Vec<Node>,
+        FxMap<Key, u32>,
+        FxMap<[u32; 7], (u32, Vec<u32>)>,
+        Vec<Env>,
+        Vec<u32>,
+        FxMap<u32, u32>,
+        FxMap<(u32, u32), u32>,
+        Option<Box<super::probe::Probe>>,
+    )>,
+);
+
 pub struct Solver<'w> {
     pub tcx: Tcx,
     pub w: &'w World,
@@ -149,6 +166,13 @@ impl<'w> Solver<'w> {
             last_taint: crate::consts::NONE,
             probe: None,
         }
+    }
+
+    /// What the solver owns (its interner and caches), apart from the world and tables it borrows: to be freed on
+    /// another thread (a check worker's solvers, which the check would otherwise wait for at its end).
+    pub fn into_owned(self) -> Owned {
+        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe, .. } = self;
+        Owned(Box::new((tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe)))
     }
 
     /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into

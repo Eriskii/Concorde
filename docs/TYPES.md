@@ -1513,6 +1513,9 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     `&str` with the first arm deref-coerced; the arm that fired first decided before, `&?X` met `""` and `s()` was typed
     `str` (a crash at run time; libtest's `#[should_panic]` reporting has `if .. { &format!(..) } else { "" }`).
     Oracle: semantic 138 -> 135 with rules 328-331.
+328. **`do yeet [value]`** (`prep/for_await.rs`, `yeet`): flattened as rustc lowers it outside a `try` block, `return
+    core::ops::try_trait::from_yeet(value)` (`()` without a value), its path a placeholder resolved like `for await`'s
+    (`WK_FROM_YEET`). (`do yeet` inside a `try` block, which rustc makes a `break` out of the block, is not handled.)
 
 ## T5: const eval
 

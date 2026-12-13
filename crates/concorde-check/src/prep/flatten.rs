@@ -184,6 +184,10 @@ impl<'a> Flattener<'a> {
             self.for_await(i, parent);
             return;
         }
+        if kd == k::E_YEET {
+            self.yeet(i, parent);
+            return;
+        }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {

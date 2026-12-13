@@ -30,7 +30,8 @@ const WK_POLL_NEXT: u32 = 2;
 const WK_NEW_UNCHECKED: u32 = 3;
 const WK_NONE: u32 = 4;
 const WK_SOME: u32 = 5;
-const N_WK: usize = 6;
+const WK_FROM_YEET: u32 = 6;
+const N_WK: usize = 7;
 
 /// A placeholder resolution: `ERR` with a payload no resolver makes.
 const WK_BASE: u32 = 0x0FFF_FF00;
@@ -115,7 +116,30 @@ impl Flattener<'_> {
     }
 }
 
-/// The defs of the placeholders (`NONE` where missing), found once per batch that has a `for await`.
+impl Flattener<'_> {
+    /// Emits `do yeet [value]` (node `i`) under `parent` as rustc lowers it outside a `try` block:
+    /// `return core::ops::try_trait::from_yeet(value)`, with `()` for a missing value (`from_yeet` is the
+    /// `FromResidual::from_residual(Yeet(value))` of the function's return type).
+    pub(super) fn yeet(&mut self, i: usize, parent: u32) {
+        let a = &self.ex.arena;
+        let sp = self.span_of(i);
+        let value = a.children(i).find(|&c| a.kind(c) != k::ATTR);
+        let r = self.b.push(k::E_RETURN, k::F_HAS_VALUE, NONE, parent, sp);
+        let c = self.b.push(k::E_CALL, 0, NONE, r, sp);
+        self.synth_path(k::E_PATH, placeholder(WK_FROM_YEET), c, sp);
+        match value {
+            Some(v) => self.emit(v, c),
+            None => {
+                self.b.push(k::E_TUPLE, 0, NONE, c, sp);
+            }
+        }
+        self.close(c);
+        self.close(r);
+        self.b.wk = true;
+    }
+}
+
+/// The defs of the placeholders (`NONE` where missing), found once per batch that has a `for await` or `do yeet`.
 pub fn defs(f: &Facts, w: &World) -> [u32; N_WK] {
     let by_path = |p: &str| f.def(p).unwrap_or(NONE);
     let mut out = [NONE; N_WK];
@@ -124,6 +148,7 @@ pub fn defs(f: &Facts, w: &World) -> [u32; N_WK] {
     out[WK_POLL_NEXT as usize] = by_path("core::async_iter::async_iter::AsyncIterator::poll_next");
     out[WK_NONE as usize] = by_path("core::option::Option::None");
     out[WK_SOME as usize] = by_path("core::option::Option::Some");
+    out[WK_FROM_YEET as usize] = by_path("core::ops::try_trait::from_yeet");
     // `Pin::new_unchecked`, an inherent method: the item of that name of an inherent impl of `Pin`.
     let pin = by_path("core::pin::Pin");
     let name = f.syms.iter().position(|s| s == "new_unchecked").map_or(NONE, |s| s as u32);

@@ -145,7 +145,7 @@ pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
-    if cfg.timings || r.is_err() && std::env::var_os("CONCORDE_PM_TIMINGS").is_some() {
+    if cfg.timings {
         sc.print(&cfg.file, r.as_ref().err());
     } else if sc.reach_stubs > 0 {
         eprintln!(

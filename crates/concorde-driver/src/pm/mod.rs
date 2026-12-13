@@ -109,7 +109,10 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, t0: Instant) -> Result<Prepared, St
         debug_assertions: true,
         ub_checks: true,
         overflow_checks: true,
-        keep_going: false,
+        // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
+        // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not
+        // keep the macros that work from running (the number is reported).
+        keep_going: true,
         edition: 2021,
         cfgs: vec![],
         test: None,

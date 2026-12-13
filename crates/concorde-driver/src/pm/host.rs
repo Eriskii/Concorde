@@ -7,9 +7,9 @@
 
 use concorde_expand::procmacro::{PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// Wire encoding (the host's `server/wire.rs`): little-endian, strings as an 8-byte length and their bytes.
@@ -137,7 +137,8 @@ impl R<'_> {
 pub struct Host {
     child: Child,
     stdin: ChildStdin,
-    rx: Receiver<Vec<u8>>,
+    /// The host's answers (read on this thread, each wait bounded by `poll`).
+    out: std::fs::File,
     timeout: Duration,
     /// `(proc-macro crate index, decl)` in the host's numbering.
     pub decls: Vec<(u32, PmDecl)>,
@@ -165,26 +166,10 @@ impl Host {
         unsafe { libc::close(fds[1]) };
         let mut child = spawned.map_err(|e| format!("proc-macro host {}: {e}", exe.display()))?;
         let stdin = child.stdin.take().ok_or("proc-macro host: no stdin")?;
-        // SAFETY: the read end of the pipe, owned by the reader thread from here on.
-        let mut out = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-        let (tx, rx) = channel();
-        std::thread::Builder::new()
-            .name("proc-macro host reader".into())
-            .spawn(move || {
-                loop {
-                    let mut n = [0u8; 4];
-                    if out.read_exact(&mut n).is_err() {
-                        return;
-                    }
-                    let mut b = vec![0u8; u32::from_le_bytes(n) as usize];
-                    if out.read_exact(&mut b).is_err() || tx.send(b).is_err() {
-                        return;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        // SAFETY: the read end of the pipe, owned here from now on.
+        let out = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let secs = std::env::var("CONCORDE_PROC_MACRO_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
-        let mut h = Host { child, stdin, rx, timeout: Duration::from_secs(secs), decls: vec![] };
+        let mut h = Host { child, stdin, out, timeout: Duration::from_secs(secs), decls: vec![] };
         let m = h.recv(Instant::now() + h.timeout, "starting")?;
         let mut r = R(&m, 0);
         if r.u8()? != b'D' {
@@ -221,20 +206,44 @@ impl Host {
     }
 
     fn recv(&mut self, deadline: Instant, what: &str) -> Result<Vec<u8>, String> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match self.rx.recv_timeout(left) {
-            Ok(b) => Ok(b),
-            Err(RecvTimeoutError::Timeout) => {
+        let mut n = [0u8; 4];
+        self.read_exact(&mut n, deadline, what)?;
+        let mut b = vec![0u8; u32::from_le_bytes(n) as usize];
+        self.read_exact(&mut b, deadline, what)?;
+        Ok(b)
+    }
+
+    /// Fills `buf` from the host's pipe, waiting at most until `deadline`.
+    fn read_exact(&mut self, buf: &mut [u8], deadline: Instant, what: &str) -> Result<(), String> {
+        let mut got = 0;
+        while got < buf.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut p = libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut p, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+            if r == 0 {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
-                Err(format!(
+                return Err(format!(
                     "proc macro {what}: no answer within {} s (an endless loop?); the host was stopped \
                      (CONCORDE_PROC_MACRO_TIMEOUT sets the limit)",
                     self.timeout.as_secs()
-                ))
+                ));
             }
-            Err(RecvTimeoutError::Disconnected) => Err(self.died()),
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(self.died());
+            }
+            match self.out.read(&mut buf[got..]) {
+                Ok(0) => return Err(self.died()),
+                Ok(k) => got += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(self.died()),
+            }
         }
+        Ok(())
     }
 
     /// Answers one request the host made while a macro runs.

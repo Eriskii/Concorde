@@ -604,6 +604,16 @@ fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
 /// splicing them would copy nodes twice or drop them (`binding/pat-ranges.rs` wrote 4.29M rows into columns of 2.95M,
 /// a body parsed as nothing ran an empty `main`), so any parse error fails the build, as rustc's does.
 fn syntax_errors(ex: &Expander) -> Result<(), String> {
+    // An expanded `compile_error!` fails the build (a proc macro's way of reporting an error, too).
+    if let Some(d) = ex.diags.iter().find(|d| d.msg.starts_with("compile_error!: ")) {
+        let at = match (d.node as usize) < ex.arena.len() {
+            true => ex.locate(ex.arena.tok_lo[d.node as usize] as usize),
+            false => None,
+        };
+        let at = at.map_or(String::new(), |(path, line, col)| format!(" at {}:{line}:{col}", path.display()));
+        let n = ex.diags.iter().filter(|d| d.msg.starts_with("compile_error!: ")).count();
+        return Err(more(format!("{}{at}", &d.msg["compile_error!: ".len()..]), n));
+    }
     let Some(e) = ex.syntax_errors.first() else { return Ok(()) };
     let at = |tok: usize| match ex.locate(tok) {
         Some((path, line, col)) => format!(" at {}:{line}:{col}", path.display()),

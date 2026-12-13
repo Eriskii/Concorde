@@ -7,8 +7,7 @@ usage: several_crates.py OUT_DIR [runs] [items]
 """
 import os, re, statistics, subprocess, sys, time
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
+from harness import CONCORDE
 
 def lib(n):
     out = ["use std::collections::HashMap;", "use std::fmt;", "",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The critical path after the front of traced builds (`CONCORDE_TRACE`, docs/SPEED.md "Speed round five"):
+"""The critical path after the front of traced builds (`CONCORDE_TRACE`, docs/SPEED.md "How to measure"):
 critpath.py TRACE... prints the medians (minimums, maximums) over the traces of the windows from the end of collect to
 the end of code generation (ms), and the process's cores busy in each (CPU time over wall, from the 500 us samples)."""
 import statistics, sys

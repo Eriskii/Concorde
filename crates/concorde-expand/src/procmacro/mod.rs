@@ -132,6 +132,12 @@ pub trait PmServices {
     fn span_info(&mut self, s: PmSpan) -> PmSpanInfo;
     /// A non-ASCII identifier, validated (`None`: not an identifier).
     fn ident(&mut self, text: &str) -> Option<String>;
+    /// `Span::parent`: the invocation of the macro whose expansion made the span's context (`None` for a span of the
+    /// source itself).
+    fn span_parent(&mut self, s: PmSpan) -> Option<PmSpan>;
+    /// `TokenStream::expand_expr`: `toks` (an expression) with its macro calls expanded, if that gives a literal
+    /// (rustc: only literals succeed).
+    fn expand_expr(&mut self, toks: &[PmTok]) -> Option<Vec<PmTok>>;
 }
 
 /// The running host: expands one invocation of its macro `index` (`attr`: an attribute macro's arguments).
@@ -169,6 +175,9 @@ pub struct ProcMacros {
     pub derive_names: std::collections::HashSet<u32>,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
+    /// Statements and expressions in bodies an attribute macro stands on, found by the scan, not expanded yet: the
+    /// body rounds expand them (`calls.rs`), before anything inside them.
+    pub(crate) body_targets: std::collections::HashSet<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
     /// No invocation goes to the host (`Expander::pm_hold`): the rounds stop where only proc macros are left.
@@ -226,6 +235,7 @@ impl crate::driver::Expander {
             attr_names,
             derive_names,
             attr_pending: vec![],
+            body_targets: Default::default(),
             invocations: 0,
             hold: false,
             ext_pos: vec![],

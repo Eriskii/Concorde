@@ -253,6 +253,19 @@ impl Server<'_> {
         self.io.recv()
     }
 
+    /// `Span::parent`, asked of the compiler (which knows the expansions).
+    fn parent(&mut self, s: Sp) -> Option<Sp> {
+        if s.ctx == 0 {
+            return None;
+        }
+        let mut w = W::new();
+        w.u8(4);
+        put_sp(&mut w, s);
+        let b = self.ask(&w);
+        let mut r = R::new(&b);
+        if r.u8() == 0 { Some(get_sp(&mut r)) } else { None }
+    }
+
     fn span_info(&mut self, s: Sp) -> SpanInfo {
         if let Some(i) = self.info.get(&s) {
             return i.clone();
@@ -443,8 +456,23 @@ impl Server<'_> {
             }
             // ts_is_empty
             7 => w.bool(self.get(r.u32()).is_empty()),
-            // ts_expand_expr: not supported (rustc: unstable `proc_macro_expand`)
-            8 => w.u8(1),
+            // ts_expand_expr: the compiler expands the expression's macro calls; a literal is the only success
+            8 => {
+                let ts = self.get(r.u32());
+                let mut q = W::new();
+                q.u8(5);
+                put_stream(&mut q, &ts);
+                let b = self.ask(&q);
+                let mut a = R::new(&b);
+                if a.u8() == 0 {
+                    let out = get_stream(&mut a);
+                    w.u8(0);
+                    let h = self.ts(out);
+                    w.u32(h);
+                } else {
+                    w.u8(1);
+                }
+            }
             // ts_from_str
             9 => {
                 let s = r.str().to_string();
@@ -529,10 +557,31 @@ impl Server<'_> {
                 let s = self.sp(r.u32());
                 w.str(&format!("#{} bytes({}..{})", s.ctx, s.lo, s.hi));
             }
-            // span_parent: the call site of the span's expansion is not kept here
-            16 => w.u8(1),
-            // span_source
-            17 => w.u32(r.u32()),
+            // span_parent: the invocation of the macro whose expansion made the span's context
+            16 => {
+                let s = self.sp(r.u32());
+                match self.parent(s) {
+                    Some(p) => {
+                        w.u8(0);
+                        let h = self.span(p);
+                        w.u32(h);
+                    }
+                    None => w.u8(1),
+                }
+            }
+            // span_source: the parents up to a span of the source itself
+            17 => {
+                let mut s = self.sp(r.u32());
+                // Each parent is an earlier expansion's invocation: the chain ends (bounded all the same).
+                for _ in 0..4096 {
+                    match self.parent(s) {
+                        Some(p) => s = p,
+                        None => break,
+                    }
+                }
+                let h = self.span(s);
+                w.u32(h);
+            }
             // span_byte_range
             18 => {
                 let s = self.sp(r.u32());

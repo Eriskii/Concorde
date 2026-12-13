@@ -304,19 +304,26 @@ source, the program's beside the host's:
    host: the driver starts it (a child process; requests on its stdin, answers on a pipe of their own, so a macro's
    printing reaches the compiler's stdout and stderr) and checks that it lists the same macros. The program's back end
    starts only once the host is up (an error of the host's build fails the program's). The expander (`concorde-expand` `procmacro/`) sends an invocation of a stub's macro to the host:
-   function-like calls in item rounds and in bodies, attributes on items (the item is replaced by the output), derives
+   function-like calls in item rounds and in bodies, attributes on items (the item is replaced by the output) and on
+   statements and expressions in bodies (rustc's `proc_macro_hygiene`: a `let` or macro statement, an expression
+   statement, or the leftmost operand when it is a binary operator's, as rustc's parser attaches them), derives
    (their outputs follow the builtin derives' output, one expansion per item). The input is rustc's token trees: a
    derive's item configured as `cfg_eval` does (`cfg`-false parts gone, `cfg_attr` applied, `#[derive]` removed), a
    token's spacing from the text after it where it was lexed, its span its bytes, syntax context and file. Output
    tokens get their span's syntax context; text the output adds keeps its span (another macro sees it, and a panic's
    `Location` names its place). While a macro runs the host asks the compiler only what needs it: lexing text
    (`TokenStream::from_str`, `Literal::from_str`, with the expander's lexer), where a span is (line, column, file,
-   source text), whether a non-ASCII string is an identifier.
+   source text), a span's parent, whether a non-ASCII string is an identifier, and an expression's expansion
+   (`TokenStream::expand_expr`: its macro calls expanded in scratch tokens, builtins and `macro_rules!` macros but not
+   proc macros, whose host is busy; a literal is the only success, as in rustc).
 
 **Spans and hygiene.** Each expansion takes two contexts: mixed site (a semi-transparent mark on the call's context,
 as `macro_rules!`'s) and def site (an opaque mark); call-site spans keep the call's own context. `quote!`'s tokens
 get the def site's span (rustc's context for them). `Span::start`, `end`, `join`, `resolved_at`, `subspan`, `byte_range`
-are computed in the host; `parent` is `None`, `source` the span itself.
+are computed in the host; `parent` asks the compiler for the invocation of the macro whose expansion made the span's
+context (its path through the closing delimiter of `path!(..)`, with the invocation's context), `source` follows the
+parents to a span of the source. Not as rustc: a fragment substituted for `$e:expr` keeps its tokens' spans (rustc
+gives its invisible group the span of `$e` in the definition, in the expansion's context).
 
 **Why a host process, not the alternatives (measured).** (a) The server in the compiler, the macro in the host,
 every bridge call a pipe round trip: a function-like macro of a few tokens costs 0.2 ms per invocation with two round

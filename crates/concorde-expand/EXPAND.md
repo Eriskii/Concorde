@@ -216,7 +216,17 @@ id, which the splice reads as "replaced"), then function-like calls resolved to 
 derives: items with a proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names
 out) followed by each proc-macro derive's output, one `Out` per item. `pm_dependent_crates` marks the crates that can
 see a proc macro's output (the stub crates and what depends on them): the front parses the other crates' bodies before
-the proc macros' turn. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
+the proc macros' turn. Attribute macros on statements and expressions in bodies: the scan finds the attribute's target
+(`pm_attr_target`: the `let` or macro statement it leads, an expression statement, or that statement's leftmost operand
+when it is a binary operator, an assignment or a cast, as rustc's parser attaches it; else the expression after it, the
+parser making an expression's attributes its siblings) and queues it with the body's macro calls (`body_targets`); the
+body round (`calls.rs`) runs it first (`pm_body_attr_run`: the target and an expression's attribute marked dead, the
+output parsed as statements or as an expression under the target), and holds back every call inside it and, in the
+item rounds of blocks, every item. The splice and the check's flattening put the output in the target's place.
+`Span::parent` asks `PmServices::span_parent` (the context's expansion's `call_tok`, through the call's closing
+delimiter); `TokenStream::expand_expr` asks `expand_expr`, which appends the expression, expands it while it is a macro
+call (`expand_call`) and drops those scratch tokens again before answering (the invocation's output must follow the
+tokens before it). Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
 call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
 invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
 Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the

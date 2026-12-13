@@ -33,12 +33,14 @@ const PLAN_CHUNK: usize = 4096;
 /// Outputs of fewer tokens than this are written on the calling thread (`flush`).
 const FLUSH_PAR_TOKENS: usize = 1 << 15;
 
-/// One macro call of a round: its node, macro, arguments and the parser entry of its output.
+/// One macro call of a round: its node, macro, arguments and the parser entry of its output. An attribute macro on a
+/// statement or an expression (`attr`: its attribute node, `call.args` the attribute's content) is one too.
 struct BodyCall {
     node: u32,
     m: u32,
     call: Call,
     entry: u32,
+    attr: u32,
 }
 
 /// Contexts a builtin call takes (see `builtins::expand_builtin`): one for those that emit through `Emit`, none for
@@ -96,6 +98,19 @@ impl Expander {
         if self.dead[node as usize] != 0 || self.exp_of.contains_key(&node) {
             return Found::Skip;
         }
+        // Proc macros: an attribute macro on a statement or expression goes first, and nothing inside it before it.
+        if let Some(pm) = self.pm.as_ref().filter(|p| !p.body_targets.is_empty()) {
+            if pm.body_targets.contains(&node)
+                && let Some((attr, m, args, entry)) = self.pm_body_attr(node as usize)
+            {
+                let call = Call { node, args, path_tok: args.0 as u32 };
+                return Found::Call(BodyCall { node, m, call, entry, attr });
+            }
+            let p = self.arena.parent[node as usize];
+            if p != NONE && self.pm_in_held(p, &pm.body_targets) {
+                return Found::Later;
+            }
+        }
         let Some(m) = self.resolve_call(node) else { return Found::Later };
         let Some(call) = self.call_of_node(node) else { return Found::Skip };
         let entry = match self.arena.kind(node as usize) {
@@ -108,7 +123,7 @@ impl Expander {
                 if whole_stmt { crate::parse::ENTRY_STMTS } else { crate::parse::ENTRY_EXPR }
             }
         };
-        Found::Call(BodyCall { node, m, call, entry })
+        Found::Call(BodyCall { node, m, call, entry, attr: NONE })
     }
 
     /// Expands the macro invocations `nodes` (found in parsed bodies): one unit each, parsed with the entry of its
@@ -119,6 +134,12 @@ impl Expander {
         nodes: Vec<u32>,
         st: &mut BodyStats,
     ) -> Result<(), String> {
+        let mut nodes = nodes;
+        if self.pm.as_ref().is_some_and(|p| !p.body_targets.is_empty()) {
+            // A macro statement an attribute macro stands on is queued twice (as a call and as the attribute's target).
+            let mut seen = std::collections::HashSet::new();
+            nodes.retain(|&n| seen.insert(n));
+        }
         let lo = self.toks.len();
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         // Resolved on the pool (nothing is written), then taken in node order.
@@ -174,7 +195,10 @@ impl Expander {
                     // A proc macro: in place, after the outputs placed before it are written.
                     replan = self.hyg.ctx.len() as u32 != bases[i];
                     self.flush(&mut placed, end);
-                    let r = self.pm_bang(c.node, c.m, &c.call).map(|_| 0);
+                    let r = match c.attr {
+                        NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
+                        attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
+                    };
                     end = self.toks.len();
                     r
                 } else if self.macros[c.m as usize].builtin != 0 {

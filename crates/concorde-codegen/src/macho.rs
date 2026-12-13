@@ -493,24 +493,32 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
     };
     // Fixups first: its length is needed by the header.
     let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    let sp = concorde_cpu::trace::span("image: plan data");
     let plan = plan_data(m);
+    drop(sp);
+    let sp = concorde_cpu::trace::span("image: imports, fixups");
     let it = import_table(m);
     fixups(m, &plan, &it, &mut wf);
+    drop(sp);
     let fixups_len = wf.buf.len() as u32;
     // Every function when the caller did not say which the image keeps (only looked for when needed).
     let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
     let fs = funcs.or(all.as_ref());
+    let sp = concorde_cpu::trace::span("image: symbols");
     let sy = match fs {
         Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len),
         _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
     };
+    drop(sp);
     wf.buf.extend_from_slice(&sy.bytes);
     let le_len = wf.buf.len() as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
 
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
+    let sp = concorde_cpu::trace::span("image: unwind plan");
     let uplan = m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan(m, ubase, at, f));
+    drop(sp);
     let error = uplan.as_ref().and_then(|p| p.bad_pad).map(|i| {
         format!(
             "codegen error at op {i} ({:?}): its landing pad names a block that does not exist",

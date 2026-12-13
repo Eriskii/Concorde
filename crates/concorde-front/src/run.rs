@@ -22,8 +22,11 @@ pub struct Options {
     pub user: Option<UserCrate>,
     /// The user crate's root file as named on the command line (`file!`), when it differs from `user`'s `root`.
     pub user_given: Option<String>,
-    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`.
+    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`, or is built with `--test`.
     pub test: bool,
+    /// `--test`: the user crate gets libtest's harness (`Expander::expand_test_harness`); `Some(abort)`, `abort` for
+    /// `-C panic=abort` with `-Z panic-abort-tests` (libtest's `test_main_static_abort`).
+    pub harness: Option<bool>,
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
@@ -50,6 +53,7 @@ impl Options {
             user: None,
             user_given: None,
             test: false,
+            harness: None,
             lazy: false,
             bodies: false,
             defer_body_paths: false,
@@ -322,10 +326,21 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
+    drop(span);
+    let mut harness_crate = None;
+    if let Some(abort) = opts.harness {
+        let _span = trace::span("front: test harness");
+        // The crate under test is the user crate (an empty root file has no nodes, so no crate: rustc's harness would
+        // still run its zero tests).
+        let user =
+            ld.crates.iter().position(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+        let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
+        ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
+        harness_crate = Some(krate);
+    }
     syntax_errors(&ex)?;
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
-    drop(span);
     let mut body_stats = None;
     if opts.bodies {
         let t = Instant::now();
@@ -337,6 +352,9 @@ pub fn run_with<R: Send>(
         body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
         syntax_errors(&ex)?;
+    }
+    if let Some(krate) = harness_crate {
+        ex.clean_entry_points(krate);
     }
     drop(recycling);
 

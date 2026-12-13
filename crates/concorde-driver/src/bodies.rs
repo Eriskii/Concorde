@@ -1,6 +1,7 @@
 //! What a build compiles: every def with a body in every crate the program links. A std program links the whole std
 //! graph (`std` and its dependencies, transitively); a `#![no_std]` program links `core` and `compiler_builtins`, plus
-//! the crates it names with `extern crate` (and their dependencies).
+//! the crates it names with `extern crate` (and their dependencies). A test build (`--test`) links libtest too, which
+//! its harness calls.
 
 use concorde_check::facts::Facts;
 use concorde_resolve::consts::dk;
@@ -8,13 +9,17 @@ use concorde_resolve::harness::CrateSpec;
 use concorde_ty::consts::tf;
 use concorde_ty::solve_cpu::{Tcx, World};
 
-/// Per crate index: whether the program links it (the user crate included).
-pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32) -> Vec<bool> {
+/// Per crate index: whether the program links it (the user crate included); `test`: a test build, which links libtest.
+pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, test: bool) -> Vec<bool> {
     let by_name = |n: &str| specs.iter().position(|s| s.name == n);
     let mut roots: Vec<usize> = vec![user as usize];
     let base: &[&str] =
         if specs[user as usize].no_std { &["core", "compiler_builtins"] } else { &["std", "core", "alloc"] };
     roots.extend(base.iter().filter_map(|n| by_name(n)));
+    // libtest by the user crate's own name for it (a crate of the std graph; the user crate may be called `test`).
+    if test {
+        roots.extend(specs[user as usize].deps.iter().filter(|d| d.0 == "test").map(|d| d.1));
+    }
     for d in 0..w.defs.len() as u32 {
         if w.kind(d) == dk::EXTERN_CRATE && f.krate.get(d as usize) == Some(&user) {
             let name = f.syms.get(w.defs[d as usize].name as usize).map(String::as_str).unwrap_or("");

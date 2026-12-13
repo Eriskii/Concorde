@@ -1,10 +1,11 @@
-//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [-O] [-C OPT[=VALUE]]...`: the
-//! whole crate graph the program links, compiled on every run (front half over the full std graph, every body parsed,
-//! resolved and type-checked, every non-generic function and every generic instance they need lowered, CPU code
-//! generator), ending in a signed Mach-O executable. Of rustc's codegen options, `panic=abort`, `opt-level` (`-O`),
+//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [--test] [-O]
+//! [-C OPT[=VALUE]]...`: the whole crate graph the program links, compiled on every run (front half over the full
+//! std graph, every body parsed, resolved and type-checked, every non-generic function and every generic instance they
+//! need lowered, CPU code generator), ending in a signed Mach-O executable. Of rustc's codegen options, `panic=abort`, `opt-level` (`-O`),
 //! `debug-assertions` and `overflow-checks` change what is built (the last three: the user crate's
 //! `debug_assertions`, `overflow_checks` and `ub_checks` cfgs and its arithmetic's overflow checks); the others are
-//! accepted and ignored.
+//! accepted and ignored. `--test` builds the program as `rustc --test` does: cfg `test`, and libtest's harness, which
+//! runs the `#[test]` fns, as the entry point (`concorde_expand`'s `expand_test_harness`).
 //!
 //! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
@@ -138,7 +139,7 @@ impl CodegenOpts {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [-O] [-C OPT[=VALUE]]... | concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [--test] [-O] [-C OPT[=VALUE]]... | concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
@@ -273,7 +274,8 @@ fn main() {
         .collect();
     let cg = codegen_opts(&args);
     // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
-    let ub_checks = flag_values(&args, "-Z")
+    let z = flag_values(&args, "-Z");
+    let ub_checks = z
         .iter()
         .rev()
         .find_map(|z| {
@@ -294,6 +296,8 @@ fn main() {
         keep_going: false,
         edition,
         cfgs,
+        // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
+        test: args.iter().any(|a| a == "--test").then(|| z.iter().any(|v| v.replace('_', "-") == "panic-abort-tests")),
         lib_dirs: flag_values(&args, "-L"),
         libs: flag_values(&args, "-l"),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),

@@ -204,7 +204,8 @@ impl Chk<'_> {
         }
         match kd {
             k::E_LIT => self.gen_lit(bi, n),
-            k::E_PAREN => {
+            // `x.use` (ergonomic_clones): the operand's type (a copy, a clone or the value moved).
+            k::E_PAREN | k::E_USE => {
                 let c = tk_(self, kids[0]);
                 self.unify(t, c)
             }

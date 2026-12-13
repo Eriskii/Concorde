@@ -145,7 +145,7 @@ pub fn comparable(b: &Body, n: u32) -> bool {
         | k::ARM => false,
         k::SELF_PARAM | k::PAT_REST => false,
         k::PAT_FIELD => b.fl(n) & k::F_SHORTHAND != 0,
-        _ => (k::PAT_WILD..=k::PAT_CONST).contains(&kd) || (k::E_LIT..=k::E_FORMAT_ARGS).contains(&kd),
+        _ => (k::PAT_WILD..=k::PAT_CONST).contains(&kd) || (k::E_LIT..=k::E_USE).contains(&kd),
     }
 }
 

@@ -434,6 +434,7 @@ impl Fx<'_, '_, '_> {
             k::E_CALL | k::E_METHOD => self.call(n),
             k::E_CAST => self.cast(n),
             k::E_REF => self.ref_expr(n),
+            k::E_USE => self.use_expr(n),
             // An `async` / `gen` block is a coroutine value (`coro.rs` lowers its body).
             k::E_BLOCK if self.fl(n) & (k::F_ASYNC | k::F_GEN) != 0 => self.closure_expr(n),
             k::E_BLOCK => self.block_expr(n),

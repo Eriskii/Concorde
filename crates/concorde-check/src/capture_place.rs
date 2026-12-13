@@ -150,6 +150,13 @@ impl Chk<'_> {
         c
     }
 
+    /// `t: UseCloned` (ergonomic_clones: `x.use` and `use ||` captures clone such a value).
+    pub fn is_use_cloned(&mut self, bi: usize, t: u32) -> bool {
+        let tr = self.f.lookup("core::clone::UseCloned");
+        let env = self.bi[bi].env;
+        tr != u32::MAX && self.s.eval(tr, &[t], env).ans.status == Status::Ok
+    }
+
     pub fn has_drop_impl(&mut self, bi: usize, t: u32) -> bool {
         if self.kind(t) != tk::ADT {
             return false;

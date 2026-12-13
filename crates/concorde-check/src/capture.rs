@@ -94,7 +94,9 @@ impl<'w> Chk<'w> {
             evs.retain(|(p, _)| !inner.contains(&p.var));
             evs.splice(0..0, moves);
         }
-        let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
+        // A `use ||` closure captures as a `move` one does (rustc's `adjust_for_use_closure`: by value, truncated at
+        // the first deref); lowering clones the `UseCloned` captures instead of moving them.
+        let mut info = self.finish_closure(bi, b.fl(n) & (k::F_MOVE | k::F_CL_USE) != 0, evs);
         let g = self.bi[bi].base + n;
         if let Some(&e) = self.cl_expected.get(&g) {
             info.kind = e;

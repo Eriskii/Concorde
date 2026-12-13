@@ -85,8 +85,10 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    Reader>::Offset`) lowers to `UnitHeader<R, <R as Reader>::Offset>`, `Try: FromResidual` to `Try:
    FromResidual<<Self as Try>::Residual>`, and a default that names an earlier defaulted parameter reads that
    parameter's copy. In a copy made for a trait ref, `Self` is the ref's self type and the trait's parameter `k` its
-   argument `k`. Templates with a const argument or array length are not copied (they read the owner's const
-   parameters through `find_const_param`); such a use keeps `{unsupported:default-params}`.
+   argument `k`. A const argument or array length in a template that is a literal or a path is copied, and in the
+   copy a path naming a const parameter reads the use site's argument (`env_arg`; `Foo<4>` with `T = [u8; N]` is
+   `Foo<4, [u8; 4]>`); a template with a const expression is not copied (it reads the owner's const parameters
+   through `find_const_param`), and such a use keeps `{unsupported:default-params}`.
    A type path that names a trait is a bare trait object (editions 2015 and 2018): its kids are the trait's
    arguments (explicit, then defaults; the inputs' tuple of `Fn(A) -> R`) and the binding terms (`bare_trait_kids`,
    `winfo.z = 8`), and the round makes the `DYN` list of `dyn Trait` from them (`docs/TYPES.md` rule 440).

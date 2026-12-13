@@ -476,6 +476,7 @@ impl Prep<'_> {
             b.set_buffer(11, &isz);
             b.set_buffer(12, &ik);
             b.set_buffer(13, &l.cw);
+            b.set_buffer(17, &l.wleaf);
         });
         scan::encode_scan_u32_total(ctx, b, &isz, &ioff_s, &ts, all)?;
         scan::encode_scan_u32_total(ctx, b, &ik, &ioff_k, &tk_, all)?;

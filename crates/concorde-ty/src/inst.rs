@@ -175,9 +175,18 @@ fn kid_entries(s: &Static, wl: u32, end: u32) -> u32 {
 
 /// The W node of the default of parameter `an` of owner `dn` (`Self` not counted) and the end of the generics' W nodes,
 /// if `dn` has such a parameter (one that the use site leaves out) and its default and the later ones mention a
-/// parameter or `Self` (not as a whole default) and no const expression (a const argument or array length reads the
-/// item's own const parameters, not the use site's).
-fn defaults_range(s: &Static, wrec: &[[u32; 4]], dn: u32, an: u32, st: &mut Steps, si: &Sites) -> Option<(u32, u32)> {
+/// parameter or `Self` (not as a whole default) and no const expression (a const argument or array length that is a
+/// literal or a path is copied, and a path naming a const parameter reads the use site's argument in the copy; an
+/// expression reads the item's own const parameters, not the use site's).
+fn defaults_range(
+    s: &Static,
+    wrec: &[[u32; 4]],
+    wleaf: &[[u32; 4]],
+    dn: u32,
+    an: u32,
+    st: &mut Steps,
+    si: &Sites,
+) -> Option<(u32, u32)> {
     let g = find_child(s, dn, ast::GENERICS, st, si);
     if g == NONE {
         return None;
@@ -211,7 +220,13 @@ fn defaults_range(s: &Static, wrec: &[[u32; 4]], dn: u32, an: u32, st: &mut Step
         }
         let r = wrec[x as usize];
         if r[3] == op::ARRAY_LEN || r[3] == op::CONST_ARG {
-            return None;
+            // 1, 4: a literal; 2: a path, which in the copy reads the use site's const argument (`T = [u8; N]`).
+            match wleaf[x as usize][0] {
+                2 => mention = true,
+                1 | 4 => {}
+                _ => return None,
+            }
+            continue;
         }
         if r[3] != op::PATH {
             continue;
@@ -233,14 +248,22 @@ fn defaults_range(s: &Static, wrec: &[[u32; 4]], dn: u32, an: u32, st: &mut Step
 }
 
 /// The template of W node `w`, or None if it is no use site (`inst_template` in `inst.metal`).
-pub fn template(s: &Static, wrec: &[[u32; 4]], winfo: &[[u32; 4]], w: u32, st: &mut Steps) -> Option<Template> {
-    template_in(s, wrec, winfo, w, st, &Sites::get())
+pub fn template(
+    s: &Static,
+    wrec: &[[u32; 4]],
+    winfo: &[[u32; 4]],
+    wleaf: &[[u32; 4]],
+    w: u32,
+    st: &mut Steps,
+) -> Option<Template> {
+    template_in(s, wrec, winfo, wleaf, w, st, &Sites::get())
 }
 
 fn template_in(
     s: &Static,
     wrec: &[[u32; 4]],
     winfo: &[[u32; 4]],
+    wleaf: &[[u32; 4]],
     w: u32,
     st: &mut Steps,
     si: &Sites,
@@ -253,7 +276,7 @@ fn template_in(
             return None;
         }
         let dn = s.d0[res::payload(s.pres[p as usize]) as usize][0];
-        let (wl, we) = defaults_range(s, wrec, dn, info[1], st, si)?;
+        let (wl, we) = defaults_range(s, wrec, wleaf, dn, info[1], st, si)?;
         return Some(Template { wl, sz: we - wl, kk: kid_entries(s, wl, we), root: NONE, ext: true });
     }
     if r[3] != op::PATH {
@@ -286,7 +309,7 @@ fn template_in(
         }
         let bw = s.wpos[body as usize];
         let be = w_end(s, bw, body + s.size[body as usize], st, si);
-        let wl = match defaults_range(s, wrec, dn, an, st, si) {
+        let wl = match defaults_range(s, wrec, wleaf, dn, an, st, si) {
             Some((wl, _)) => wl,
             None => bw,
         };
@@ -295,7 +318,7 @@ fn template_in(
     if kind != dk::STRUCT && kind != dk::UNION && kind != dk::ENUM {
         return None;
     }
-    let (wl, we) = defaults_range(s, wrec, dn, an, st, si)?;
+    let (wl, we) = defaults_range(s, wrec, wleaf, dn, an, st, si)?;
     Some(Template { wl, sz: we - wl, kk: kid_entries(s, wl, we), root: NONE, ext: true })
 }
 
@@ -317,7 +340,7 @@ pub fn run(s: &Static, t: &mut Tables, rounds: usize, cap_w: u32, cap_k: u32) ->
         let (mut ioff_s, mut ioff_k) = (vec![0u32; cw as usize], vec![0u32; cw as usize]);
         let (mut ts, mut tk) = (0u32, 0u32);
         for w in 0..cw {
-            let x = if w >= first { template_in(s, &t.wrec, &t.winfo, w, &mut st, &si) } else { None };
+            let x = if w >= first { template_in(s, &t.wrec, &t.winfo, &t.wleaf, w, &mut st, &si) } else { None };
             ioff_s[w as usize] = ts;
             ioff_k[w as usize] = tk;
             if let Some(x) = x {

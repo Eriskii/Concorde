@@ -119,8 +119,9 @@ written as an assoc-type bound in a where-clause on a path (item bounds of trait
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting, the binder signatures of fn items' late-bound regions and of closures (`docs/TYPES.md` rules
-441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const parameter's default in
-an impl header (`Foo<N>` with `T = [u8; N]`).
+441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable bound only
+through a selection (`Foo::new().0 == [0; 10]` with `Foo<?N, [u8; ?N]>`: the solver does not bind the checker's const
+variables).
 Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
 firing is sequential because the solver and interner are single-threaded (see the report for the GPU consequences).
 

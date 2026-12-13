@@ -1719,6 +1719,15 @@ Further items of check7's (rule numbers 320-339 being used up):
     Info`, `<Wrap<u8> as Tr>::make::Made`), as fn items and closures there already were (lowering `ty.rs`,
     `impl_item_name`).
 
+445. **A default that mentions a const parameter** (`struct Foo<const N: usize, T = [u8; N]>`, `const B: usize = A`;
+    concorde-ty `inst.metal` / `inst.rs`, `lower.metal`): a use site that leaves the argument out gets a copy of the
+    default like any other default that mentions a parameter, now also when the default has an array length or const
+    argument that is a literal or a path; in the copy a path naming a const parameter is the use site's argument for
+    it. `impl<const N: usize> Foo<N>` has the self type `Foo<N, [u8; N]>` (it was `Foo<N, {unsupported:
+    default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
+    [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
+    const variables.
+
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
 object lifetime defaults from an ADT's `T: 'a` bounds, the late-bound regions of fn items (a fn item reified without a

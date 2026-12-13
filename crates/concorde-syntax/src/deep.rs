@@ -1,12 +1,11 @@
 //! A fragment pass and its nested bodies in a few command batches.
 //!
-//! `parse_frags` with `deep` used to run the units pass and then `parse_all_bodies`: per body pass, a body table built
-//! from the relocated arena (a batch of its own), the pass (another batch) and a relocation of every record so far.
-//! Here the body passes follow the units pass without the host in between. After the levels of a pass, the per-token
-//! node counts and their scan are recomputed over the record pool, and `syn_deep_queue` queues every record that the
-//! relocated arena would show as an unparsed body leaf (a body kind with subtree size 1, the entries of
-//! `build_body_table`) as a unit of the next pass, which runs with the cut parameters of `parse_bodies`. The pool is
-//! relocated once, at the end.
+//! `parse_all_bodies` takes, per body pass, a body table built from the relocated arena (a batch of its own), the pass
+//! (another batch) and a relocation of every record so far. Here the body passes follow the units pass without the host
+//! in between. After the levels of a pass, the per-token node counts and their scan are recomputed over the record
+//! pool, and `syn_deep_queue` queues every record that the relocated arena would show as an unparsed body leaf (a body
+//! kind with subtree size 1, the entries of `build_body_table`) as a unit of the next pass, which runs with the cut
+//! parameters of `parse_bodies`. The pool is relocated once, at the end.
 //!
 //! `DEEP_PASSES` body passes are encoded (the std graph needs 2); a pass with no unit costs its count, scan and empty
 //! levels. A final count over the pool (`CTL_PROBE`) says whether bodies are still waiting, and then the remaining
@@ -31,18 +30,12 @@ use crate::shaderdefs::NONE;
 use crate::tree::{TokenInput, TokenTrees, encode_token_trees};
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, PendingBatch, ops};
 
-/// Body passes encoded into the batch of the units pass (`CONCORDE_DEEP_PASSES` overrides, for tests; 0 runs every
-/// body pass as a batch of its own, the old way).
+/// Body passes encoded into the batch of the units pass.
 pub const DEEP_PASSES: usize = 3;
 
 /// Steps of the rank walk of `syn_deep_queue`: the chain of ancestors that start at the same token as a record (a
 /// method chain, say). The std bodies need at most `queue_twin`'s measured maximum, far below this.
 pub const RANK_FUEL: u32 = 4096;
-
-/// Body passes to encode with the units pass.
-pub fn deep_passes() -> usize {
-    std::env::var("CONCORDE_DEEP_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEEP_PASSES)
-}
 
 /// The most tokens a deep batch takes on the GPU: its token trees stay within `safety::TARGET_MS` (`trees_ms`), and so do
 /// the per-record kernels of its buffers. A larger batch is parsed by the CPU twin (`CONCORDE_DEEP_MAX_TOKENS` sets
@@ -185,7 +178,7 @@ impl FragScratch {
     fn fits(&self, n: usize, n_units: usize, lb: usize) -> bool {
         n <= self.n_tokens
             && n_units <= self.n_units
-            && self.levels == Layout { l0: self.lim.levels, lb, passes: deep_passes() }.total()
+            && self.levels == Layout { l0: self.lim.levels, lb, passes: DEEP_PASSES }.total()
     }
 }
 
@@ -195,7 +188,7 @@ impl Parser {
     pub fn frag_scratch(&self, ctx: &MetalContext, n_tokens: usize, n_units: usize) -> Result<FragScratch, String> {
         let lim = crate::frags::frag_limits(n_tokens, n_units);
         let levels =
-            Layout { l0: lim.levels, lb: ParseLimits::for_bodies(0, 0, 0).levels, passes: deep_passes() }.total();
+            Layout { l0: lim.levels, lb: ParseLimits::for_bodies(0, 0, 0).levels, passes: DEEP_PASSES }.total();
         let pass = self.alloc_pass_levels(ctx, n_tokens, &lim, levels)?;
         let pool = Pool::new(ctx, lim.pool_cap)?;
         let b = ctx.begin_batch()?;
@@ -211,7 +204,7 @@ impl Parser {
         Ok(FragScratch { n_tokens, n_units, lim, levels, pass, pool, resident: Some(b.commit()) })
     }
 
-    /// The units pass seeded with `seeds` plus every body pass (`parse_all_bodies`), with the first `deep_passes()`
+    /// The units pass seeded with `seeds` plus every body pass (`parse_all_bodies`), with the first `DEEP_PASSES`
     /// body passes in its batch. Returns the result and the number of body passes that had units.
     pub(crate) fn parse_deep(
         &self,
@@ -221,11 +214,6 @@ impl Parser {
         lim: ParseLimits,
         scratch: Option<FragScratch>,
     ) -> Result<(ParseResult, usize), String> {
-        if deep_passes() == 0 {
-            let (trees, seeds, _) = self.frag_trees(ctx, tokens, entries.as_slice())?;
-            let res = self.parse_seeded(ctx, &trees, tokens, lim, Some(&seeds))?;
-            return self.parse_all_bodies_from(ctx, &trees, tokens, res, 0);
-        }
         let (trees, att, pending) = self.deep_begin(ctx, tokens, entries, lim, scratch)?;
         self.deep_end(ctx, tokens, entries, &trees, att, pending)
     }
@@ -351,7 +339,7 @@ impl Parser {
         Ok((ParseResult { ast, errors: out.errors, stats, state: None }, passes))
     }
 
-    /// Encodes one attempt (the seeds, the units pass, `deep_passes()` body passes, the queue and the relocation) with
+    /// Encodes one attempt (the seeds, the units pass, `DEEP_PASSES` body passes, the queue and the relocation) with
     /// limits `lim` and `lb` levels per body pass into the command buffers of `Layout::buffers` (each one's worst case
     /// within `safety::TARGET_MS`), and commits them. Takes the buffers allocated ahead if they fit (with their
     /// limits: larger capacities do not change the result).
@@ -366,7 +354,7 @@ impl Parser {
         lb: usize,
         scratch: Option<FragScratch>,
     ) -> Result<(Attempt, Vec<PendingBatch>), String> {
-        let passes = deep_passes();
+        let passes = DEEP_PASSES;
         // Cut parameters of a body pass (they depend on the environment only).
         let body = ParseLimits::for_bodies(0, 0, 0);
         let n = tokens.n;

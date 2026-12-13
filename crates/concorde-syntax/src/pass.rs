@@ -286,8 +286,7 @@ impl Parser {
         batch.dispatch_threadgroups_indirect(&p.arena_args, 0, 256);
     }
 
-    /// Runs one pass in a single command batch (or, with `CONCORDE_SYN_PROFILE`, batch by batch with timings):
-    /// `encode_init`, every unit level, the node counts (on top of `prior`, from record `first_rec`), the scan and
+    /// Runs one pass in a single command batch: `encode_init`, every unit level, the node counts (on top of `prior`, from record `first_rec`), the scan and
     /// the relocation. Returns the GPU time in ms.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_pass(
@@ -301,30 +300,6 @@ impl Parser {
         first_rec: usize,
     ) -> Result<f64, String> {
         let (lim, n) = (inp.lim, inp.tokens.n);
-        if std::env::var_os("CONCORDE_SYN_PROFILE").is_some() {
-            let b = ctx.begin_batch()?;
-            encode_init(&b)?;
-            let init_ms = b.commit_and_wait()?;
-            let mut per_level = Vec::new();
-            for level in 0..lim.levels {
-                let b = ctx.begin_batch()?;
-                self.encode_levels(ctx, &b, pass, pool, inp, level..=level);
-                per_level.push(b.commit_and_wait()?);
-            }
-            let used = per_level.iter().rposition(|&ms| ms > 0.003).map_or(0, |i| i + 1);
-            eprintln!("[profile] init {init_ms:.2} ms, per-level parse ms {:.2?}", &per_level[..used]);
-            let rest = {
-                let b = ctx.begin_batch()?;
-                self.encode_levels(ctx, &b, pass, pool, inp, lim.levels..=lim.levels);
-                self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;
-                pass.arm_fuel();
-                self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
-                b.commit_and_wait()?
-            };
-            eprintln!("[profile] final plan + counts + scan + relocate {rest:.2} ms");
-            Self::check_fuel(pass, None)?;
-            return Ok(init_ms + per_level.iter().sum::<f64>() + rest);
-        }
         let b = ctx.begin_batch()?;
         encode_init(&b)?;
         self.encode_levels(ctx, &b, pass, pool, inp, 0..=lim.levels);

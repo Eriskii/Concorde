@@ -72,7 +72,6 @@ pub struct ParseLimits {
 
 impl ParseLimits {
     pub fn for_tokens(n_tokens: usize, n_files: usize) -> Self {
-        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let split_min = 256;
         let unit_cap = n_files + n_tokens / 64 + 64;
         let nodes_cap = (n_tokens * 3 / 10).max(4096);
@@ -84,8 +83,8 @@ impl ParseLimits {
             stack_words: 128,
             max_stack_words: MAX_STACK_WORDS,
             split_min,
-            split_big: env("CONCORDE_SYN_SPLIT_BIG", 128),
-            chunk: env("CONCORDE_SYN_CHUNK", 32),
+            split_big: 128,
+            chunk: 32,
             levels: 12,
         }
     }

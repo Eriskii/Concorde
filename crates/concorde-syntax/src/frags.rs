@@ -110,12 +110,6 @@ impl Parser {
             let entries = ctx.upload_slice(inp.entries)?;
             let (res, passes) = self.parse_deep(ctx, &tokens, &entries, lim, scratch)?;
             st.units_pass_ms = ms(t);
-            if std::env::var_os("CONCORDE_FRAG_TIMING").is_some() {
-                eprintln!(
-                    "[frags] trees, units pass and nested bodies {:.2} ms wall, gpu {:.2} ms, retries {}, nodes {}, units {}",
-                    st.units_pass_ms, res.stats.gpu_ms, res.stats.retries, res.ast.n_nodes, res.stats.units
-                );
-            }
             st.gpu_ms += res.stats.gpu_ms;
             st.units = res.stats.units;
             st.body_passes = passes;
@@ -191,7 +185,7 @@ impl FragTokens {
 
 impl Parser {
     /// The first half of `parse_frags_with` for a deep input: uploads the tokens and commits the batch. `None` when
-    /// there is nothing to parse, the input is not deep or the deep passes are off (`parse_frags_with` does those).
+    /// there is nothing to parse or the input is not deep (`parse_frags_with` does those).
     pub fn begin_frags(
         &self,
         ctx: &MetalContext,
@@ -199,7 +193,7 @@ impl Parser {
         scratch: Option<crate::deep::FragScratch>,
     ) -> Result<Option<PendingFrags>, String> {
         inp.check()?;
-        if !inp.deep || crate::deep::deep_passes() == 0 || inp.n() == 0 || inp.starts.is_empty() {
+        if !inp.deep || inp.n() == 0 || inp.starts.is_empty() {
             return Ok(None);
         }
         let t = Instant::now();
@@ -236,7 +230,7 @@ impl Parser {
             deep: true,
         };
         inp.check()?;
-        if crate::deep::deep_passes() == 0 || n == 0 || starts.is_empty() {
+        if n == 0 || starts.is_empty() {
             return Ok(None);
         }
         let file_start = inp.file_start();

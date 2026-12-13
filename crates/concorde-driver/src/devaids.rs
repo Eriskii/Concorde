@@ -6,6 +6,42 @@ use crate::pipeline::ms;
 use concorde_check::exec::{Verdict, run_typed_shared};
 use std::time::Instant;
 
+/// Whether the build prints hashes of its stages' outputs (`CONCORDE_BODY_HASH=1`): `tools/determinism.py` compares
+/// them between builds of one input to find the stage where two builds part.
+pub(crate) fn body_hash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_BODY_HASH").is_some())
+}
+
+/// Development aid (`CONCORDE_BODY_HASH=1`): a hash of a lowered module (its ops, data and counts; the hash
+/// `CONCORDE_LOWER_REPEAT` prints).
+pub(crate) fn module_fingerprint(at: &str, m: &concorde_codegen::ir::ModuleBuf) {
+    if body_hash() {
+        eprintln!("[hash] {at}: ops {} funcs {} hash {:016x}", m.n_ops, m.n_funcs, module_hash(m));
+        solver_overflows(at);
+    }
+}
+
+/// The solvers' overflows so far (`concorde_ty::solve_cpu::overflow_counts`): a root goal that overflows may be
+/// answered differently by solvers whose caches hold different goals, so they are printed beside the hashes.
+pub(crate) fn solver_overflows(at: &str) {
+    let (budget, depth, deepest) = concorde_ty::solve_cpu::overflow_counts();
+    eprintln!(
+        "[solver] after {at}: step budget overflows {budget}, depth overflows {depth}, deepest goal stack {deepest}"
+    );
+}
+
+/// A hash of a lowered module's ops, data and counts.
+pub(crate) fn module_hash(m: &concorde_codegen::ir::ModuleBuf) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    for op in m.ops() {
+        (op.code, op.ty, op.flags, op.d, op.a, op.b).hash(&mut s);
+    }
+    (&m.rodata, &m.data, m.n_funcs, m.n_blocks).hash(&mut s);
+    s.finish()
+}
+
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
 /// param envs and the typed results, to check that a change to the scheduling of the env table or the check leaves
 /// them byte-identical.
@@ -16,7 +52,7 @@ pub(crate) fn fingerprint<'a>(
     typed: impl Iterator<Item = &'a concorde_check::typed::TypedBody>,
 ) {
     use std::hash::{Hash, Hasher};
-    if std::env::var_os("CONCORDE_BODY_HASH").is_none() {
+    if !body_hash() {
         return;
     }
     let h = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
@@ -42,6 +78,7 @@ pub(crate) fn fingerprint<'a>(
         c.hash(&mut s);
     }
     let res = s.finish();
+    solver_overflows(at);
     eprintln!(
         "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {} {res:016x}",
         tcx.ents.len(),
@@ -62,7 +99,6 @@ pub(crate) fn check_repeat(
     bodies: &[concorde_check::ast::Body],
     threads: usize,
 ) {
-    use std::hash::{Hash, Hasher};
     let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
     let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
     let n = it.next().unwrap_or(0);
@@ -82,36 +118,7 @@ pub(crate) fn check_repeat(
             let cpu = cpu_ms() - c0;
             walls.push(wall);
             cpus.push(cpu);
-            let mut s = std::collections::hash_map::DefaultHasher::new();
-            (&dst.ents, &dst.pool).hash(&mut s);
-            for tb in &sh.ordered {
-                (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
-                let mut c: Vec<_> = tb.callee.iter().collect();
-                c.sort_unstable();
-                c.hash(&mut s);
-                let mut c: Vec<_> = tb.coerce_to.iter().collect();
-                c.sort_unstable();
-                c.hash(&mut s);
-                let mut c: Vec<_> = tb.padj.iter().collect();
-                c.sort_unstable();
-                c.hash(&mut s);
-                let mut c: Vec<_> = tb.pderef.iter().collect();
-                c.sort_unstable();
-                c.hash(&mut s);
-                let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
-                c.sort_unstable();
-                c.hash(&mut s);
-                for cl in &tb.closures {
-                    (cl.def, cl.node, cl.kind, cl.ty, &cl.params, cl.ret).hash(&mut s);
-                    for cap in &cl.caps {
-                        (cap.var, format!("{:?}", cap.projs), cap.kind, cap.place_ty, cap.field_ty).hash(&mut s);
-                    }
-                }
-                tb.body.len().hash(&mut s);
-            }
-            for v in &tr.verdicts {
-                format!("{v:?}").hash(&mut s);
-            }
+            let hash = results_hash(&tr, &sh, &dst);
             eprintln!(
                 "[repeat] threads {t} run {i}: {wall:.2} ms (check {:.2}, cpu {cpu:.1}), {} results, types {} pool {}, \
                  hash {:016x}",
@@ -119,7 +126,7 @@ pub(crate) fn check_repeat(
                 sh.ordered.len(),
                 dst.ents.len(),
                 dst.pool.len(),
-                s.finish()
+                hash
             );
             drop((tr, sh, dst));
             // The check's own leftovers (the interner it replaced, the emptied bodies) are freed on threads of their own.
@@ -139,6 +146,122 @@ pub(crate) fn check_repeat(
             );
         }
     }
+}
+
+/// A hash of everything a check's results hold (every field of every typed body, the verdicts, the interner they are
+/// in): `check_repeat` and `check_repeat_beside`.
+fn results_hash(
+    tr: &concorde_check::exec::TypedRun,
+    sh: &concorde_check::exec::Shared,
+    dst: &concorde_ty::solve_cpu::Tcx,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    (&dst.ents, &dst.pool).hash(&mut s);
+    for tb in &sh.ordered {
+        (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
+        let mut c: Vec<_> = tb.callee.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        let mut c: Vec<_> = tb.coerce_to.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        let mut c: Vec<_> = tb.padj.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        let mut c: Vec<_> = tb.pderef.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        for cl in &tb.closures {
+            (cl.def, cl.node, cl.kind, cl.ty, &cl.params, cl.ret).hash(&mut s);
+            for cap in &cl.caps {
+                (cap.var, format!("{:?}", cap.projs), cap.kind, cap.place_ty, cap.field_ty).hash(&mut s);
+            }
+        }
+        tb.body.len().hash(&mut s);
+    }
+    for v in &tr.verdicts {
+        format!("{v:?}").hash(&mut s);
+    }
+    s.finish()
+}
+
+/// Development aid (`CONCORDE_CHECK_REPEAT=N[,threads..]` on the default path, where the check starts before the param
+/// env table is built and its workers take the table at their next chunk once it is: `typed_run.rs`): before the real
+/// check, waits for the table, then checks copies of `bodies` N times per thread count with the table handed over at
+/// a different moment each run (before the start in run 0, then after 1, 4, 9, .. ms, cycling through 0-63 ms) and
+/// prints each run's hash (`results_hash`). Every run must print the same hash: the results and the interner are meant
+/// to be those of building the table first, whenever it comes.
+pub(crate) fn check_repeat_beside(
+    f: &concorde_check::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    bodies: &[concorde_check::ast::Body],
+    threads: usize,
+    later: &concorde_check::exec::EnvLater,
+) {
+    let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
+    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
+    let n = it.next().unwrap_or(0);
+    let mut ts: Vec<usize> = it.filter(|&t| t > 0).collect();
+    if ts.is_empty() {
+        ts.push(threads);
+    }
+    let Some((etcx, table)) = later.wait().as_ref() else {
+        eprintln!("[repeat beside] no env table");
+        return;
+    };
+    let (wn, wb) = wave_sizes();
+    let mut seen: Vec<u64> = vec![];
+    for &t in &ts {
+        for i in 0..n {
+            let copy = bodies.to_vec();
+            let delay_ms = if i == 0 { None } else { Some((i * i) as u64 % 64) };
+            let l2: concorde_check::exec::EnvLater = std::sync::OnceLock::new();
+            let give = || {
+                let tab = concorde_check::gpu::env::EnvTable {
+                    envs: table.envs.clone(),
+                    env_of: table.env_of.clone(),
+                    stats: table.stats.clone(),
+                };
+                let _ = l2.set(Some((etcx.clone(), tab)));
+            };
+            if delay_ms.is_none() {
+                give();
+            }
+            let t0 = Instant::now();
+            let (tr, sh, dst) = std::thread::scope(|sc| {
+                if let Some(d) = delay_ms {
+                    sc.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(d));
+                        give();
+                    });
+                }
+                run_typed_shared(f, w, tcx, copy, t, wn, wb, Some(&l2), None)
+            });
+            let wall = ms(t0);
+            let hash = results_hash(&tr, &sh, &dst);
+            let new = !seen.contains(&hash);
+            if new {
+                seen.push(hash);
+            }
+            eprintln!(
+                "[repeat beside] threads {t} run {i}: table {}, {wall:.2} ms, {} results, types {} pool {}, hash \
+                 {hash:016x}{}",
+                delay_ms.map_or("first".to_string(), |d| format!("after {d} ms")),
+                sh.ordered.len(),
+                dst.ents.len(),
+                dst.pool.len(),
+                if new && seen.len() > 1 { " DIFFERENT" } else { "" }
+            );
+            drop((tr, sh, dst));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    eprintln!("[repeat beside] {} distinct hashes", seen.len());
 }
 
 /// Development aid (`CONCORDE_SHOW=path-substring`): the typed bodies whose def path contains the pattern, node by

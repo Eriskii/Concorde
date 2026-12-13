@@ -36,13 +36,53 @@ agents, so every number says what the load was.
   checks copies of the prepared bodies N times per thread count before the real check and prints each run's wall and
   process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
   the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
-  whole builds.
-- Lowering alone: `CONCORDE_LOWER_REPEAT=N concorde build hello.rs` lowers everything N times from copies of its
-  inputs before the real lowering and prints each run's wall, the shards' part, process CPU time and a hash of the
-  merged module. `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
+  whole builds. Without `CONCORDE_ENV_TABLE=first` (the default path, the check started before the param env table
+  is built) the repeats hand the table over at a different moment each run (before the start, then after 1, 4, 9, ..
+  ms) and must all print one hash ("[repeat beside] 1 distinct hashes").
+- Lowering alone: `CONCORDE_LOWER_REPEAT=N[,shards..] concorde build hello.rs` lowers everything N times (per shard
+  count given) from copies of its inputs before the real lowering and prints each run's wall, the shards' part, process
+  CPU time and a hash of the merged module (one hash for every shard count above 1: one shard lowers on the driver's
+  thread, another layout). `CONCORDE_LOWER_PROF=1` prints lowering's work by kind, summed over the shards (exclusive and
   inclusive time, calls; about 40 ns per span, so the small kinds are inflated: confirm with the repeat runs).
 - The profile-guided compiler: `crates/concorde-driver/tools/pgo.sh` (about 3 minutes) builds `target/pgo/concorde`
   (round four: 4-10% less CPU in the check and lowering, the same executables).
+- Determinism ("Determinism" below): `python3 crates/concorde-driver/tools/determinism.py [--set m4 [--only ..]]
+  [prog.rs ..]` builds each program N times, some at a time, on several thread counts and QoS clamps, and compares the
+  executables and every stage's hash (`CONCORDE_BODY_HASH=1`: the front's digest, the bodies' preparation, the check,
+  the signature consts, lowering); `CONCORDE_CHAOS=<us>` puts random pauses where check workers and lowering shards
+  take work (and makes shards take each other's claims), for the repeat aids above; `front_timing --bodies --defer
+  --repeat N` runs the front N times in one process and counts distinct digests.
+
+## Determinism (2026-12-13, agent "race")
+
+Two builds of one input by one compiler must be byte-identical, at any thread count and under any load. What was
+measured, and what broke it:
+
+- **Stress and repeats, current main (f4b5db8 + fixes).** `tools/determinism.py` over the M4 set (158 programs, 4
+  builds each on 1, 4, 16 and the default threads, crash reports on): every executable identical, every stage hash
+  identical but one program's (below); f12 and hello 60-160 builds each on all thread counts and QoS clamps, identical;
+  the front 250 times in one process (`front_timing --repeat`), one digest; the check 84 times in one process (table
+  first, and the table handed over at 0-63 ms), one hash; lowering at 1, 2, 3, 5, 7 and 16 shards, also under
+  `CONCORDE_CHAOS` (a shard takes another's claim one time in four, pauses of up to 300 us), one hash per count above 1.
+  No solver root overflows its step budget or depth in a std build (deepest goal stack 115 of 256), so no answer depends
+  on what a solver's cache held.
+- **The signature consts' closures (fixed).** The signature consts are checked on the check's import thread after the
+  middle chunk's import, into the interner the chunks go into, while the workers still check: their closures took
+  stand-in defs from the process-wide counter (how far the workers were) in the very range the import renumbers the
+  chunks' closures to. m4 f34 (`Bar = (|x: i32| {}, 42).1`) had a different interner in every build, and such a
+  closure could share its def with a std closure. They are now numbered from the import's next def (`Chk::closure_next`).
+- **Builds dying before `main` (fixed).** About one build in 300 under load died with SIGSEGV or SIGBUS and nothing on
+  stderr (even with `CONCORDE_CRASH_TRACE`); `run_m1.py` retried them as the machine's launch failures. macOS's crash
+  reports (`~/Library/Logs/DiagnosticReports/concorde-*.ips`) show the cause: the boot constructor's threads ran
+  `dlopen` of the GPU driver bundle and Open Directory's first use while dyld still ran image initializers on the main
+  thread (a pointer-authentication trap in `runInitializersBottomUp`; a fault in dyld's allocator on a helper thread).
+  The threads now wait for `main` (`concorde-gpu/src/boot/threads.rs`). Launches that end at `main`: 6 crashes in 54,000
+  before, 0 in 50,000 after.
+- **Not reproduced.** tail1's f12 that built differently (its saved executable: `IndexRange::try_fold` with
+  `NeverShortCircuit<()>` a trap stub, the `<NeverShortCircuit<T> as Try>::Residual` of three instances left a
+  projection), and corpus2's f24 that trapped at run time (also a `brk` stub, per its crash report): 160 builds of f12
+  with tail1's compiler (d37724c) and 300 runs of both f24 programs, all identical. Both are lowering failures of std
+  instances (an instance lowered to a stub); what made them is not found.
 
 ## Headline numbers
 

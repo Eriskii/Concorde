@@ -62,6 +62,9 @@ pub(crate) fn back(
             eprintln!("expand: crate {cr}: {}{text}", d.msg);
         }
     }
+    if body_hash() {
+        front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
+    }
     sc.notes.push(format!("front: {}", front.timings.report()));
     FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();
@@ -267,6 +270,11 @@ pub(crate) fn back(
             }
         });
     }
+    if body_hash()
+        && let Some(b) = &world.bodies
+    {
+        eprintln!("[hash] front: {}", concorde_front::digest::body_paths_line(b));
+    }
     let refs = WorldRefs {
         corpus: &world.corpus,
         resolved: &world.resolved,
@@ -299,6 +307,9 @@ pub(crate) fn back(
             let tc = Instant::now();
             let span = trace::span("type check");
             let bodies = std::mem::take(&mut b.bodies);
+            if overlap {
+                check_repeat_beside(facts, sw, tcx, &bodies, cfg.threads, &later);
+            }
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
@@ -551,6 +562,7 @@ pub(crate) fn back(
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();
     drop(span);
+    module_fingerprint("lower", &m);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if shards > 1 {
         let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);

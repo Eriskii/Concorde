@@ -469,6 +469,7 @@ pub fn run_typed_shared<'w>(
                     // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
                     // results. Imported chunks waiting to be finished go first.
                     loop {
+                        concorde_cpu::chaos::pause();
                         if let Some(j) = fin.try_pop() {
                             fin.run(j);
                             continue;

@@ -1505,6 +1505,14 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     (`<i32 as Foo>::NUM`) is an associated const, typed like the expression (`gen_qself_path`) and not peeling
     references. `Self { .. }` takes the impl's struct only without type-relative segments (`Self::Baz { i }` took the
     enum).
+327. **Reference arms meet in `CoerceMany` order** (`fire_basic.rs`, `ref_arm_lub`, `ref_coerces`): an arm of an `if`
+    / `match` whose type is still unknown (no expected type, rule 200) and whose source is a reference waits in phase
+    0 until every arm and every reference arm's pointee is known; then the arms' type is the first arm's, replaced by
+    a later arm's when that one does not coerce to it but the type so far coerces to it (same head, array to slice,
+    sized to `dyn`, deref steps), and every arm coerces to that. `if c { &s() } else { "" }` with `s() -> String` is
+    `&str` with the first arm deref-coerced; the arm that fired first decided before, `&?X` met `""` and `s()` was typed
+    `str` (a crash at run time; libtest's `#[should_panic]` reporting has `if .. { &format!(..) } else { "" }`).
+    Oracle: semantic 138 -> 135 with rules 328-331.
 
 ## T5: const eval
 

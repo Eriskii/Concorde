@@ -9,6 +9,7 @@ pub mod demos;
 pub mod demos_call;
 pub mod demos_dyn;
 pub mod demos_mt;
+pub mod far;
 pub mod ir;
 pub mod macho;
 mod macho_fixups;

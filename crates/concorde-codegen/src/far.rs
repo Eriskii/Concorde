@@ -1,0 +1,216 @@
+//! Frame slots out of direct reach (`IR.md`, "Frame and slots"). A function whose slots do not all fit the scaled
+//! offsets of their accesses (`FuncBuilder::allow_far`) is rewritten when it is finished so that every access is
+//! direct: each operand slot out of reach goes through a scratch area low in the frame. Before the op, `FrameAddr` of
+//! the far slot and `Load`s copy it into scratch; the op works on the scratch copy; after it, `Store`s copy written
+//! ones back. Ops that pass values in registers (arguments, parameters, call results, machine-instruction runs) move
+//! as one run: the loads go before its first op, the stores after its last, since the copies use x0..x3 and x9.
+//! `CopyN` with a far side becomes `Memcpy` between two `FrameAddr`s.
+
+use crate::ir::*;
+use crate::opcodes::*;
+
+/// Bytes of the scratch area: two pointer slots, then the copies (each 16-aligned).
+pub const SCRATCH: u32 = 256;
+
+/// One slot operand of an op: field (0 `d`, 1 `a`, 2 `b`), bytes accessed, read or written, reach limit (the
+/// offset plus the bytes must not pass it).
+#[derive(Clone, Copy)]
+struct Opnd {
+    field: u8,
+    size: u32,
+    input: bool,
+    lim: u32,
+}
+
+fn tsz(ty: u8) -> u32 {
+    1 << TY_LOG2[ty as usize]
+}
+
+/// The direct reach of an access of `size` bytes (one scalar; 16 is two words).
+fn reach(size: u32) -> u32 {
+    match size {
+        1 => 4096,
+        2 => 8192,
+        4 => 16384,
+        _ => 32768,
+    }
+}
+
+fn operands(op: &Op) -> Vec<Opnd> {
+    let t = tsz(op.ty);
+    let sub = (op.flags & 7) as u8;
+    let i = |field, size| Opnd { field, size, input: true, lim: reach(size) };
+    let o = |field, size| Opnd { field, size, input: false, lim: reach(size) };
+    // A value and its flag byte (overflow pairs, compare-and-swap): the byte's reach.
+    let pair = |field, size| Opnd { field, size, input: false, lim: 4096 };
+    match op.code {
+        OP_CONST | OP_COPY | OP_TRUNC => {
+            if op.code == OP_CONST {
+                vec![o(0, t)]
+            } else {
+                vec![o(0, t), i(1, t)]
+            }
+        }
+        OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR => vec![o(0, 8)],
+        OP_LOAD | OP_ATOMIC_LOAD => vec![o(0, t), i(1, 8)],
+        OP_STORE | OP_ATOMIC_STORE => vec![i(0, 8), i(1, t)],
+        OP_MEMCPY => vec![i(0, 8), i(1, 8)],
+        OP_PTRIDX => vec![o(0, 8), i(1, 8), i(2, 8)],
+        OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => vec![o(0, t), i(1, t), i(2, t)],
+        OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => vec![o(0, t), i(1, t)],
+        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => vec![o(0, t), i(1, tsz(sub))],
+        OP_FPTOSI | OP_FPTOUI => vec![o(0, t), i(1, if sub == 0 { 4 } else { 8 })],
+        OP_FPEXT => vec![o(0, 8), i(1, 4)],
+        OP_FPTRUNC => vec![o(0, 4), i(1, 8)],
+        OP_ADDOVF_U..=OP_MULOVF_S => vec![pair(0, t + 1), i(1, t), i(2, t)],
+        OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => vec![o(0, 1), i(1, t), i(2, t)],
+        OP_JMPNZ | OP_JMPZ => vec![i(1, 1)],
+        OP_JMP_EQ..=OP_JMP_SLE => vec![i(1, t), i(2, t)],
+        OP_RETI => vec![i(1, t)],
+        OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => vec![o(0, t)],
+        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => vec![i(1, t)],
+        OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => vec![i(1, 8)],
+        OP_VST | OP_ZST => vec![i(0, 8)],
+        OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => vec![o(0, t), i(1, 8), i(2, t)],
+        OP_ATOMIC_CAS => vec![pair(0, t + 1), i(1, 8), Opnd { field: 2, size: 2 * t, input: true, lim: 4096 }],
+        _ => vec![],
+    }
+}
+
+/// How an op takes part in passing values in registers: 1 sets registers a later op reads (arguments, calls,
+/// machine instructions), 2 reads registers an earlier op set (parameters, call results, vector stores), 0 neither.
+fn reg_role(code: u8) -> u8 {
+    match code {
+        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_VLD | OP_ZLD | OP_INSN | OP_CALL | OP_CALLIND | OP_CALLEXT
+        | OP_TAILCALL | OP_TAILCALLIND => 1,
+        OP_RETVAL | OP_RETVALF | OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_VST | OP_ZST => 2,
+        _ => 0,
+    }
+}
+
+fn field(op: &mut Op, f: u8) -> &mut u32 {
+    match f {
+        0 => &mut op.d,
+        1 => &mut op.a,
+        _ => &mut op.b,
+    }
+}
+
+/// Scalar pieces covering `n` bytes: (offset, type).
+fn pieces(n: u32) -> Vec<(u32, u8)> {
+    let mut v = vec![];
+    let mut k = 0;
+    while k < n {
+        let (s, ty) = [(8, TY_I64), (4, TY_I32), (2, TY_I16), (1, TY_I8)]
+            .into_iter()
+            .find(|&(s, _)| k + s <= n && k % s == 0)
+            .unwrap();
+        v.push((k, ty));
+        k += s;
+    }
+    v
+}
+
+/// Rewrites the ops `prologue..m.n_ops` of the function being finished (blocks `first_block..` are its) so that
+/// every slot access is direct, with `scratch` (`SCRATCH` bytes, in reach) for the copies.
+pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch: u32) -> Result<(), String> {
+    let old: Vec<Op> = m.ops.as_slice()[prologue..m.n_ops].to_vec();
+    let end = m.n_ops;
+    let mut starts: Vec<(usize, usize)> = vec![];
+    let mut is_start = vec![false; old.len() + 1];
+    for b in first_block..m.n_blocks {
+        let f = m.block_first_op.as_slice()[b] as usize;
+        if f >= prologue && f <= end {
+            starts.push((b, f - prologue));
+            is_start[f - prologue] = true;
+        }
+    }
+    for op in &old {
+        m.bound_words -= op_bound(op) as u64;
+    }
+    m.n_ops = prologue;
+    let (p0, p1) = (scratch, scratch + 8);
+    let mut newpos = vec![0u32; old.len() + 1];
+    let mut i = 0;
+    while i < old.len() {
+        // The unit: one op, or a run of register-passing ops (a run ends where a producer follows a consumer, or at
+        // a block start).
+        let mut j = i + 1;
+        if reg_role(old[i].code) != 0 {
+            let mut consumed = reg_role(old[i].code) == 2;
+            while j < old.len() && !is_start[j] {
+                match reg_role(old[j].code) {
+                    0 => break,
+                    1 if consumed => break,
+                    2 => consumed = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        newpos[i] = m.n_ops as u32;
+        // `CopyN` reaches 4 KiB on both sides.
+        let c = old[i];
+        if c.code == OP_COPYN && (c.d >= 4096 || c.a >= 4096) {
+            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: c.d, b: 0 });
+            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p1, a: c.a, b: 0 });
+            m.push(Op { code: OP_MEMCPY, ty: TY_I8, flags: 0, d: p0, a: p1, b: c.b });
+            i = j;
+            continue;
+        }
+        // Far operands of the unit, one scratch copy per (slot, bytes): (far offset, bytes, copy, read, written).
+        let mut copies: Vec<(u32, u32, u32, bool, bool)> = vec![];
+        let mut next = scratch + 16;
+        let mut ops: Vec<Op> = old[i..j].to_vec();
+        for op in ops.iter_mut() {
+            for od in operands(op) {
+                let off = *field(op, od.field);
+                if off + od.size <= od.lim {
+                    continue;
+                }
+                let at = match copies.iter().position(|c| c.0 == off && c.1 == od.size) {
+                    Some(k) => k,
+                    None => {
+                        if next + od.size > scratch + SCRATCH {
+                            return Err(format!("far slots: more than {SCRATCH} B of far operands in one run"));
+                        }
+                        copies.push((off, od.size, next, false, false));
+                        next += (od.size + 15) & !15;
+                        copies.len() - 1
+                    }
+                };
+                copies[at].3 |= od.input;
+                copies[at].4 |= !od.input;
+                *field(op, od.field) = copies[at].2;
+            }
+        }
+        for &(off, n, tmp, read, _) in &copies {
+            if read {
+                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: off, b: 0 });
+                for (k, ty) in pieces(n) {
+                    m.push(Op { code: OP_LOAD, ty, flags: 0, d: tmp + k, a: p0, b: k });
+                }
+            }
+        }
+        for (k, op) in ops.into_iter().enumerate() {
+            if k > 0 {
+                newpos[i + k] = m.n_ops as u32;
+            }
+            m.push(op);
+        }
+        for &(off, n, tmp, _, written) in &copies {
+            if written {
+                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: off, b: 0 });
+                for (k, ty) in pieces(n) {
+                    m.push(Op { code: OP_STORE, ty, flags: 0, d: p0, a: tmp + k, b: k });
+                }
+            }
+        }
+        i = j;
+    }
+    newpos[old.len()] = m.n_ops as u32;
+    for (b, f) in starts {
+        m.block_first_op.as_mut_slice()[b] = newpos[f];
+    }
+    Ok(())
+}

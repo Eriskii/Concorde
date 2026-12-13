@@ -1198,6 +1198,22 @@ read, not any id order in lowering.)
    `async` / `gen` block's type as non-semantic ("coroutine block": rustc types the desugared body's block by its
    value).
 
+### Lowering-side rules (agent "lower2", 2026-12-12)
+
+100. **Trait upcasting is an unsizing** (`unsize.rs` `is_upcast`, `fire_basic.rs`): `&dyn Sub` to `&dyn Super` (two
+    object types with different principals), and the same behind raw pointers, `Box` and other `CoerceUnsized`
+    structs, records `Unsize` instead of unifying the object types (which made the call use the subtrait's vtable).
+101. **`become f(..)`** (`genr.rs`, `genr_ctl.rs` `gen_jump`): typed like `return f(..)`: the call coerces to the fn's
+    return type, the expression is `!`.
+102. **`&T` to `*const dyn Tr` and `&S<T>` to `*const S<dyn Tr>`** (`fire_basic.rs`, reference to raw pointer): an
+    unsizing (`Deref`, `Borrow`, `Unsize`, then `MutToConst`), waiting in phase 0 for a source still unknown; it was a
+    unification, so `let p: *const dyn Tr = &x` typed `x` as the object. A struct tail that is a literal's class
+    variable unsizes without waiting (`&Foo { a: 1, inner: 32 }` as `&Foo<dyn Get>`).
+103. **Negative float literal patterns** (`prep/flatten.rs`): `-0.25` flips the sign bit of the `f64` pattern (it took
+    the integer negation of the bits).
+104. **Vtable segments** (`solve_cpu/resolve.rs`, `vtable_segments`): rustc's layout, see `LOWER.md` ("The lowering
+    groups of the 2026-12-12 sweep"); supertrait refs are normalized (`super_refs_norm`).
+
 ### Ergonomic clones (agent "front4", 2026-12-12; rules 120-139 are front4's)
 
 120. **`x.use`** (`E_USE`, `genr.rs`): the operand's type. Captures (`capture_use.rs`, rustc's `consume_clone_or_copy`):

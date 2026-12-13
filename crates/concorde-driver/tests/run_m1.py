@@ -89,10 +89,17 @@ def main():
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
             fails.append((name, "rustc's build timed out")); continue
         if os.path.exists(mine): os.remove(mine)
-        t = time.time()
-        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra, 120, cwd=HERE)
-        wall = (time.time() - t) * 1e3
-        cerr = cerr.decode(errors="replace")
+        # A build killed by a signal with nothing on stderr died at launch (the external injector, see `run`): Concorde's
+        # own crashes print a report. Retried, and said so, so a real crash is never hidden.
+        for attempt in range(3):
+            t = time.time()
+            crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra, 120,
+                               cwd=HERE)
+            wall = (time.time() - t) * 1e3
+            cerr = cerr.decode(errors="replace")
+            if not (isinstance(crc, int) and crc < 0 and not cerr.strip()):
+                break
+            print("  note: %s: concorde died at launch (signal %d, no output); retrying" % (name, -crc))
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
             fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue

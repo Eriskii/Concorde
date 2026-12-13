@@ -185,6 +185,17 @@ pub struct Fx<'c, 'a, 'm> {
     pub unwind_override: Option<u32>,
     /// Call arguments evaluated while the later ones are (`eval_args`): drop entries for the landing pads only.
     pub arg_ents: Vec<DropEnt>,
+    /// The call node of a `become` being lowered (`become_expr`), and the call node `call` is lowering: `emit_call` of
+    /// that call makes it a tail call.
+    pub become_call: Option<u32>,
+    pub cur_call: Option<u32>,
+    /// `&CONST[i]`: the next `index_place` promotes its array base (`ref_expr`).
+    pub promote_base: bool,
+    /// While an or-pattern binds (`bind_or`): the binding roots declared in it, which every alternative shares.
+    pub or_roots: Option<Vec<u32>>,
+    /// Bindings of an or-pattern's later alternatives the body's alias table does not link to the first's (pattern
+    /// parameters): binding node -> the first alternative's (`binding_root`).
+    pub or_alias: FxMap<u32, u32>,
     /// The edition of the crate whose body is lowered: a block's tail temporaries are dropped before its locals in
     /// 2024, after them before (`block_expr`).
     pub edition: u16,
@@ -219,6 +230,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         if cx.small_reserve > 0 {
+            // The retry of a function with slots out of direct reach: what does not fit the pool is far
+            // (`far::legalize`); the scratch area for that comes first, in reach.
+            b.allow_far();
             b.reserve_small(cx.small_reserve);
         }
         let init_blk = b.new_block();
@@ -271,6 +285,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             pending_pads: vec![],
             unwind_override: None,
             arg_ents: vec![],
+            become_call: None,
+            cur_call: None,
+            promote_base: false,
+            or_roots: None,
+            or_alias: FxMap::default(),
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,
@@ -282,12 +301,21 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    /// Lowers instance `key` into function `fid`. A function whose narrow slots end up out of direct reach (more
-    /// than 4 KiB of slots before them) is lowered again with a pool for them reserved first.
+    /// Lowers instance `key` into function `fid` (`with_far_retry`).
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+    }
+
+    /// Runs `f`, which lowers one function into `m`. A function whose slots end up out of direct reach (more than
+    /// 4 KiB of narrow slots before them, more than 32 KiB of words) is lowered again with a pool for narrow slots
+    /// reserved first and the rest made reachable when it is finished (`FuncBuilder::allow_far`).
+    pub fn with_far_retry(
+        cx: &mut Cx<'a>,
+        m: &mut ModuleBuf,
+        mut f: impl FnMut(&mut Cx<'a>, &mut ModuleBuf) -> R<()>,
+    ) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
-        let r =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
         match r {
             Ok(r) => r,
             Err(p) => {
@@ -299,9 +327,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 // The reserve is for this function only: it must not outlive the retry, even when the retry panics (a
                 // reserve left behind put every later function of the shard's slots out of reach).
-                cx.small_reserve = 3584;
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key, fid)));
+                cx.small_reserve = 3584 - concorde_codegen::far::SCRATCH;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
                 cx.small_reserve = 0;
                 r.unwrap_or_else(|p| std::panic::resume_unwind(p))
             }
@@ -332,6 +359,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
             kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
+            kind::TRACK => Fx::lower_track_shim(cx, m, key, fid),
             kind::CORO => Fx::lower_coro(cx, m, key, fid),
             kind::CORO_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             k => Err(format!("unknown instance kind {k}")),

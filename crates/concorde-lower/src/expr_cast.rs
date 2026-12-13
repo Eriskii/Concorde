@@ -40,6 +40,18 @@ impl Fx<'_, '_, '_> {
         let op = self.kids(n)[0];
         let saved = self.extending;
         let promoted = self.fl(n) & k::F_REF_MUT == 0 && self.promotable(op)?;
+        // `&CONST[i]`: the constant array is promoted and indexed in place (the element outlives the frame).
+        if !promoted && self.fl(n) & k::F_REF_MUT == 0 {
+            let mut e = op;
+            while self.nk(e) == k::E_PAREN {
+                e = self.kids(e)[0];
+            }
+            if self.nk(e) == k::E_INDEX {
+                let base = self.kids(e)[0];
+                let bt = self.nty(base)?;
+                self.promote_base = self.cx.tkind(bt) == tk::ARRAY && self.promotable(base)?;
+            }
+        }
         let (pl, t) = match self.adjusted(op)? {
             // The referent of `&rvalue` in an initializer, or of `&<constant expression>` anywhere (rustc's promotion),
             // lives in the data image: it outlives the frame and is never dropped. (It is stored on every run; the
@@ -94,8 +106,14 @@ impl Fx<'_, '_, '_> {
         self.call_def(clone, vec![t], vec![(addr, rt)], t)
     }
 
-    fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
+    pub(crate) fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
         let tl = self.tl(t)?;
+        // A zero-sized constant has no allocation: its address is its alignment (rustc's dangling well-aligned
+        // pointer: `&() as *const () as usize` is 1, `&[] as &[u32]` points at 4).
+        if tl.size == 0 {
+            let p = self.konst(TY_I64, tl.align.max(1) as u64);
+            return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
+        }
         let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(1) as usize);
         let f = self.cx.cur_fn;
         self.cx.log_item(off, tl.size.max(1) as usize, tl.align.max(1) as usize, crate::merge::ik::OWNED, f);
@@ -125,6 +143,19 @@ impl Fx<'_, '_, '_> {
         let kids = self.kids(n);
         match self.nk(n) {
             k::E_LIT => true,
+            // Arithmetic, bit and comparison operators of primitive constants (`&(3 + N)`); not `/` and `%` (they may
+            // panic) or the short-circuit ones.
+            k::E_BINARY => {
+                let op = self.fl(n) & k::F_OP_MASK;
+                let prim = |c: u32| {
+                    matches!(
+                        self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[c as usize]),
+                        tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR
+                    )
+                };
+                !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
+                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c))
+            }
             k::E_PATH => {
                 let def = match self.tb.callee.get(&n) {
                     Some(&(d, _)) => d,
@@ -138,7 +169,7 @@ impl Fx<'_, '_, '_> {
                 };
                 matches!(
                     self.cx.w.kind(def),
-                    dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
+                    dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
@@ -188,9 +219,9 @@ impl Fx<'_, '_, '_> {
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
         {
             let (fp, tp) = (self.cx.pointee(st).unwrap(), self.cx.pointee(tt).unwrap());
-            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) {
-                let (d, _) = self.ptr_parts(v, st)?;
-                let meta = self.unsize_meta(fp, tp)?;
+            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) || self.cx.is_upcast(fp, tp) {
+                let (d, old) = self.ptr_parts(v, st)?;
+                let meta = self.unsize_meta(fp, tp, old)?;
                 return Ok(self.fat_v(d, meta));
             }
             let (fat_s, fat_t) = (self.cx.is_fat(st), self.cx.is_fat(tt));
@@ -210,7 +241,9 @@ impl Fx<'_, '_, '_> {
             let tl = self.tl(st)?;
             let pl = self.v_place(v, &tl);
             let (d, dty) = self.discr_value(pl, st)?;
-            return Ok(V::Sc(self.int_conv(d, dty, ty, false), ty));
+            // A signed discriminant type's value (sign-extended to 64 bits) widens with its sign (`-1 as i128`).
+            let signed = matches!(self.cx.kind_of(st), Kind::Adt(a) if a.repr.discr_type().is_signed());
+            return Ok(V::Sc(self.int_conv(d, dty, ty, signed), ty));
         }
         if matches!(sk, tk::FN_DEF) {
             let p = self.fn_item_ptr(st)?;

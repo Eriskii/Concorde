@@ -48,8 +48,9 @@ impl Cx<'_> {
 
     #[inline]
     pub(crate) fn log_static(&mut self, def: u32) {
-        if let Some(r) = self.refs.as_deref_mut() {
-            r.log.push(Ev::Static(def));
+        match self.refs.as_deref_mut() {
+            Some(r) => r.log.push(Ev::Static(def)),
+            None => self.static_refs.push((self.cur_fn, def)),
         }
     }
 
@@ -147,5 +148,43 @@ pub fn replay(
         }
         statics_done = statics.len();
     }
+    // A static's initializer reads the statics it names (`static B: usize = A;`): those go first.
+    let statics = init_order(&statics, |def| {
+        let Some((s, lo, hi)) = init(def).and_then(|f| lowered.get(f as usize).copied().flatten()) else {
+            return vec![];
+        };
+        let log = &logs[s as usize].refs.log[lo as usize..hi as usize];
+        log.iter().filter_map(|ev| if let Ev::Static(d) = *ev { Some(d) } else { None }).collect()
+    });
     (seen, statics)
+}
+
+/// The statics in the order their initializers run before `main`: each after the statics its initializer names
+/// (`deps`, in the order named), otherwise in the order of `statics` (first reference). rustc evaluates them at compile
+/// time, so a static reading another sees its value; here the initializers run in this order. Cycles (statics that
+/// take each other's addresses) keep the first-reference order.
+pub fn init_order(statics: &[u32], deps: impl Fn(u32) -> Vec<u32>) -> Vec<u32> {
+    let known: FxMap<u32, ()> = statics.iter().map(|&d| (d, ())).collect();
+    let mut done: FxMap<u32, ()> = FxMap::default();
+    let mut out = Vec::with_capacity(statics.len());
+    for &root in statics {
+        if done.insert(root, ()).is_some() {
+            continue;
+        }
+        // Post-order, iteratively: (static, its dependencies, the next one to visit).
+        let mut stack: Vec<(u32, Vec<u32>, usize)> = vec![(root, deps(root), 0)];
+        while let Some(top) = stack.last_mut() {
+            if let Some(&d) = top.1.get(top.2) {
+                top.2 += 1;
+                if known.contains_key(&d) && done.insert(d, ()).is_none() {
+                    let dd = deps(d);
+                    stack.push((d, dd, 0));
+                }
+            } else {
+                out.push(top.0);
+                stack.pop();
+            }
+        }
+    }
+    out
 }

@@ -245,6 +245,10 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             return Ok(l);
         }
         let l = self.cx.tl(t).map_err(|_| bail!())?;
+        // (A type of 4 GiB or more: `size_of` reads the layout's 64-bit size; not covered.)
+        if l.l.size != l.size as u64 {
+            return Err(bail!());
+        }
         let l = Tl { size: l.size, align: l.align, sc: l.sc.map_or(NO_SC, |s| s as u32) };
         self.sc.tls.insert(t, l);
         Ok(l)

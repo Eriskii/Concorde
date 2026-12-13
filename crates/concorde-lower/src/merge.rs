@@ -424,7 +424,7 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                 pads = true;
             }
             match op.code {
-                OP_CALL | OP_FUNCADDR => {
+                OP_CALL | OP_TAILCALL | OP_FUNCADDR => {
                     op.a = sf.func(op.a);
                     refs.push(op.a);
                 }

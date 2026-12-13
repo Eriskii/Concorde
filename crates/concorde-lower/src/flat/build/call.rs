@@ -86,7 +86,9 @@ impl Fb<'_, '_, '_> {
             Some(_) => return Ok(()),
             None => {}
         }
-        if self.cx.f.paths.get(def as usize).is_some_and(|p| p == "core::ptr::drop_glue") {
+        if self.cx.f.paths.get(def as usize).is_some_and(|p| {
+            p == "core::ptr::drop_glue" || (p.starts_with("core::any::") && p.ends_with("::trait_info_of"))
+        }) {
             return Err(bail!());
         }
         Ok(())
@@ -102,6 +104,8 @@ impl Fb<'_, '_, '_> {
         }
         let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
             Instance::Item { def, args } => (def, args),
+            // (A method whose trait declaration tracks takes a location through the vtable: not covered.)
+            Instance::Virtual { .. } if self.cx.track_caller(def) => return Err(bail!()),
             Instance::Virtual { slot, .. } => return self.virtual_call(slot, vals, ret),
             Instance::Shim { builtin, method, .. } => return self.shim_call(method, builtin, &vals, ret),
             _ => return Err(bail!()),

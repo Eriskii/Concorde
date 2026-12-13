@@ -65,8 +65,17 @@ impl Fx<'_, '_, '_> {
     pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
         let rtl = self.tl(ret)?;
         let rabi = Abi::of(&rtl);
+        // The call of a `become` (taken first: the drops below make calls of their own).
+        let tail = self.become_call.is_some() && self.become_call == self.cur_call;
+        if tail {
+            self.become_call = None;
+        }
         let mut args: Vec<(u8, Slot)> = vec![];
-        let rpl = if rabi == Abi::Ind {
+        let rpl = if tail && rabi == Abi::Ind && self.sret.is_some() {
+            // The callee writes the result where this function's caller wants it.
+            args.push((TY_PTR, self.sret.unwrap()));
+            None
+        } else if rabi == Abi::Ind {
             let p = self.obj(rtl.size, rtl.align);
             let a = self.addr(p);
             args.push((TY_PTR, a));
@@ -104,6 +113,9 @@ impl Fx<'_, '_, '_> {
             Abi::W16 => Some(TY_I128),
             _ => None,
         };
+        if tail {
+            return self.tail_call(target, &args, vals, ret, rpl);
+        }
         let r = match target {
             Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
             Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
@@ -129,13 +141,66 @@ impl Fx<'_, '_, '_> {
         })
     }
 
+    /// The call of `become f(..)`, its arguments marshalled: every live local and temporary is dropped, then the call
+    /// replaces this frame (`TailCall`: the arguments in registers, the result where this function's caller wants
+    /// it). When an argument lives in this frame (a by-pointer copy, a stack word) or the result would, it is an
+    /// ordinary call (without a landing pad: the drops are done) whose result is returned.
+    fn tail_call(&mut self, target: Target, args: &[(u8, Slot)], vals: &[(V, u32)], ret: u32, rpl: Option<Pl>) -> R<V> {
+        let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
+        let in_frame = rpl.is_some()
+            || concorde_codegen::builder_ext::arg_places(&tys).1 > 0
+            || vals.iter().any(|&(_, t)| self.tl(t).is_ok_and(|tl| Abi::of(&tl) == Abi::Ind));
+        self.drop_live()?;
+        if !in_frame {
+            match target {
+                Target::Direct(f) => self.b.tail_call(f, args),
+                Target::Indirect(p) => self.b.tail_call_ind(p, args),
+            }
+            self.b.block();
+            return self.undef(ret);
+        }
+        let rtl = self.tl(ret)?;
+        let rabi = Abi::of(&rtl);
+        let rty = match rabi {
+            Abi::W8 => Some(TY_I64),
+            Abi::W16 => Some(TY_I128),
+            _ => None,
+        };
+        let saved = self.unwind_override.replace(0);
+        let r = match target {
+            Target::Direct(f) => self.b.call(f, args, rty),
+            Target::Indirect(p) => self.b.call_ind(p, args, rty),
+        };
+        self.unwind_override = saved;
+        let v = match (rabi, r, rpl) {
+            (Abi::Ind, _, Some(p)) => V::Mem(p),
+            (Abi::W8 | Abi::W16, Some(s), _) => {
+                let p = Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None };
+                self.load_v(p, &rtl)
+            }
+            _ => V::Zst,
+        };
+        self.emit_ret_value(Some((v, ret)), false)?;
+        self.undef(ret)
+    }
+
     pub fn call(&mut self, n: u32) -> R<V> {
+        let saved = self.cur_call.replace(n);
+        let r = self.call_node(n);
+        self.cur_call = saved;
+        r
+    }
+
+    fn call_node(&mut self, n: u32) -> R<V> {
         let kids = self.kids(n);
         let ret = self.nty(n)?;
         if self.nk(n) == k::E_METHOD {
             let (def, args) = self.tb.callee.get(&n).cloned().ok_or("method call without a callee")?;
             let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
             let argn: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::PATH_SEG).collect();
+            if let Some(v) = self.trait_info_of(def, &args, &argn, ret)? {
+                return Ok(v);
+            }
             let vals = self.eval_args(&argn)?;
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
@@ -451,6 +516,11 @@ impl Fx<'_, '_, '_> {
                 let fp = self.vtable_fn(vt, slot);
                 let mut v2 = vals.clone();
                 v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0));
+                // A method whose trait declaration tracks takes the caller's location through the vtable too.
+                if self.cx.track_caller(def) {
+                    let loc = self.caller_arg()?;
+                    v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
+                }
                 self.emit_call(Target::Indirect(fp), &v2, ret)
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
@@ -806,12 +876,7 @@ impl Fx<'_, '_, '_> {
             Key { kind: kind::CTOR, def, args }
         } else {
             match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
-                Instance::Item { def, .. } if self.cx.track_caller(def) => {
-                    return Err(format!(
-                        "fn pointer to the #[track_caller] fn {} (needs a reify shim)",
-                        self.cx.path(def)
-                    ));
-                }
+                Instance::Item { def, args } if self.cx.track_caller(def) => Key { kind: kind::TRACK, def, args },
                 Instance::Item { def, args } => Key::item(def, args),
                 other => return Err(format!("fn pointer to {other:?}")),
             }

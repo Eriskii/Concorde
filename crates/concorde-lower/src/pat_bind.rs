@@ -79,10 +79,71 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_SLICE => self.bind_slice(pat, pl, ty, origin, path),
             k::PAT_OR => {
-                // The alternative that matched (`test_pat` recorded it) binds; none binds when no alternative has
-                // bindings.
-                let Some(&sel) = self.or_sel.get(&pat) else { return Ok(()) };
+                let outer = self.or_roots.is_none();
+                if outer {
+                    self.or_roots = Some(vec![]);
+                }
+                let r = self.bind_or(pat, pl, ty, origin, path);
+                if outer {
+                    self.or_roots = None;
+                }
+                r
+            }
+            // `box p`: `p` binds in the box's contents (a move out of them is a move of that part, `BOX_STEP`).
+            k::PAT_BOX => {
+                let (bp, inner) = self.box_deref(pl, ty)?;
+                path.push(crate::moves::BOX_STEP);
+                let r = self.bind_at(self.kids(pat)[0], bp, inner, origin, path);
+                path.pop();
+                r
+            }
+            kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
+        }
+    }
+
+    /// An or-pattern's bindings: the alternative that matched (`test_pat` recorded it) binds; none binds when no
+    /// alternative has bindings.
+    fn bind_or(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
+        // Each name binds one local in every alternative: link the later alternatives' bindings to the first's where
+        // the alias table does not.
+        let alts = self.kids(pat);
+        let mut first = vec![];
+        if let Some(&a0) = alts.first() {
+            self.pat_names(a0, &mut first);
+        }
+        for &a in alts.iter().skip(1) {
+            let mut names = vec![];
+            self.pat_names(a, &mut names);
+            for (nm, node) in names {
+                if let Some(&(_, n0)) = first.iter().find(|x| x.0 == nm) {
+                    let (r0, r) = (self.binding_root(n0), self.binding_root(node));
+                    if r != r0 {
+                        self.or_alias.insert(r, r0);
+                    }
+                }
+            }
+        }
+        {
+            {
                 let alts = self.kids(pat);
+                let Some(&sel) = self.or_sel.get(&pat) else {
+                    // An irrefutable one nothing tested (`let (Ok(y) | Err(y)) = x;`): the first alternative that
+                    // matches binds (the last one without a test).
+                    let end = self.b.new_block();
+                    for (i, &a) in alts.iter().enumerate() {
+                        if i + 1 < alts.len() {
+                            let next = self.b.new_block();
+                            self.test_pat(a, pl, ty, next)?;
+                            self.bind_at(a, pl, ty, origin, path)?;
+                            self.goto(end);
+                            self.b.place(next);
+                        } else {
+                            self.bind_at(a, pl, ty, origin, path)?;
+                        }
+                    }
+                    self.enter(end);
+                    return Ok(());
+                };
                 let end = self.b.new_block();
                 for (i, &a) in alts.iter().enumerate() {
                     let next = self.b.new_block();
@@ -95,15 +156,6 @@ impl Fx<'_, '_, '_> {
                 self.enter(end);
                 Ok(())
             }
-            // `box p`: `p` binds in the box's contents (a move out of them is a move of that part, `BOX_STEP`).
-            k::PAT_BOX => {
-                let (bp, inner) = self.box_deref(pl, ty)?;
-                path.push(crate::moves::BOX_STEP);
-                let r = self.bind_at(self.kids(pat)[0], bp, inner, origin, path);
-                path.pop();
-                r
-            }
-            kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
         }
     }
 
@@ -127,6 +179,8 @@ impl Fx<'_, '_, '_> {
         let mut r = Ok(());
         for (p, fi, short) in fields {
             let fp = self.field_pl(pl, ty, vi, fi)?;
+            // An unsized tail field keeps the value's metadata (`Foo { ref inner, .. }` of a `Foo<[u8]>`).
+            let fp = if self.cx.is_unsized(tys[fi]) { Pl { meta: pl.meta, ..fp } } else { fp };
             path.push(fi as u32);
             r = if short {
                 self.bind_var_at(p, fp, tys[fi], origin, path)
@@ -224,15 +278,31 @@ impl Fx<'_, '_, '_> {
                 _ => break,
             }
         }
-        d
+        self.or_alias.get(&d).copied().unwrap_or(d)
+    }
+
+    /// The by-name bindings (`PAT_IDENT`s that declare) in pattern `p`: (name, node).
+    pub(crate) fn pat_names(&self, p: u32, out: &mut Vec<(u32, u32)>) {
+        if self.nk(p) == k::PAT_IDENT && self.tb.body.res[p as usize] == 0 {
+            out.push((self.tb.body.payload[p as usize], p));
+        }
+        for c in self.kids(p) {
+            self.pat_names(c, out);
+        }
     }
 
     /// The local of binding node `node` (declared here, or for a repeated or-pattern name, the first alternative's).
     fn binding_local(&mut self, node: u32, ty: u32) -> R<Pl> {
         let root = self.binding_root(node);
         match self.locals.get(&root) {
-            Some(&(pl, _)) if root != node => Ok(pl),
-            _ => self.declare_local(root, ty),
+            // (Within one or-pattern every alternative binds the same local, whichever binds first.)
+            Some(&(pl, _)) if root != node || self.or_roots.as_ref().is_some_and(|r| r.contains(&root)) => Ok(pl),
+            _ => {
+                if let Some(r) = self.or_roots.as_mut() {
+                    r.push(root);
+                }
+                self.declare_local(root, ty)
+            }
         }
     }
 

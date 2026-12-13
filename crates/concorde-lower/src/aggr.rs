@@ -95,7 +95,8 @@ impl Fx<'_, '_, '_> {
     /// Whether `n` names a const item (possibly in parentheses).
     fn is_const_path(&self, n: u32) -> bool {
         match self.nk(n) {
-            k::E_PAREN => self.is_const_path(self.kids(n)[0]),
+            // A coerced constant (`[Y as X<dyn Tr>; 0]`) is a constant operand too (rustc 1.99, issue 143671).
+            k::E_PAREN | k::E_CAST => self.is_const_path(self.kids(n)[0]),
             k::E_PATH => {
                 let def = match self.tb.callee.get(&n) {
                     Some(&(d, _)) => d,

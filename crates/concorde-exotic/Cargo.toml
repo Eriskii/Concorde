@@ -1,0 +1,26 @@
+[package]
+name = "concorde-exotic"
+version = "0.1.0"
+description = "Real compiler work on the chip's unusual units (docs/EXOTIC.md): bitset dataflow on the GPU's matrix units and the Neural Engine, ray tracing, lossless GPU compression"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+block2 = "0.6"
+concorde-codegen = { path = "../concorde-codegen" }
+concorde-gpu.workspace = true
+concorde-hw = { path = "../concorde-hw" }
+concorde-mk = { path = "../concorde-mk" }
+libc = "0.2"
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSData", "NSString", "NSError", "NSValue"] }
+objc2-metal = { workspace = true, features = [
+    "block2",
+    "MTLAccelerationStructure",
+    "MTLAccelerationStructureCommandEncoder",
+    "MTLAccelerationStructureTypes",
+    "MTLBlitCommandEncoder",
+    "MTLPixelFormat",
+    "MTLTexture",
+] }

@@ -69,6 +69,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-exotic"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "concorde-codegen",
+ "concorde-gpu",
+ "concorde-hw",
+ "concorde-mk",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "concorde-expand"
 version = "0.1.0"
 dependencies = [

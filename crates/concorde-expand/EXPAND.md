@@ -249,8 +249,9 @@ output made): the output is a statement list (`Out::stmts`), parsed with `ENTRY_
 outputs of one kind with one call: items with `parse_items`, statements with `parse_fragments`), its roots hanging off
 the item (`Exp::root` is the first). `concorde-front`'s splice (`splice/body.rs`) and `concorde-check`'s flattener put
 an attribute's statements in the item's place and a derive's after the item. So `#[attr] struct S;` in `fn main` may
-expand to `println!(..);`, for proc-macro attributes too. Not done: the order of a `#[derive]` written before an
-attribute macro (rustc expands the derive first, with the attribute still on the item); attribute macros on
+expand to `println!(..);`, for proc-macro attributes too. A `#[derive]` written before the attribute macro expands first (rustc's order), on the item with the attribute
+still on it: the derives' output, then the attribute's, is the item's expansion, and the attribute's input lacks them
+(`derives_before`, `derive_first`; the derived bodies are not deferred). Not done: attribute macros on
 statements and expressions (agent "pm2").
 
 ## Test harness (`--test`)

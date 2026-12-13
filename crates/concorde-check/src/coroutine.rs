@@ -152,7 +152,7 @@ impl Chk<'_> {
     pub fn coro_block_tail(&mut self, bi: usize, e: u32, value: u32) {
         let ge = self.g(bi, e);
         let et = self.ty[ge as usize];
-        self.push(pk::COERCE, bi, ge, et, value, 1);
+        self.push(pk::COERCE, bi, ge, et, value, crate::cx::cm::EXPECT);
     }
 
     /// `yield v`: `v` (or `()`) coerces to the enclosing coroutine's yield type; the expression has its resume type.

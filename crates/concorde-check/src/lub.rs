@@ -1,5 +1,5 @@
 //! rustc's `CoerceMany` for the arms of an `if` / `match`, the elements of an array and the values of `break`: the
-//! coercion sites of one variable (`c = 4`) decide its type together, in order, instead of the first one to fire
+//! coercion sites of one variable (`cm::ARM`) decide its type together, in order, instead of the first one to fire
 //! (docs/TYPES.md, rule 259). The merged type starts as the expected type when one is known (an outer coercion of the
 //! variable to a known type, `let s: &[_] = loop { break &x }`), else as the first arm's type; each next arm either
 //! coerces to it, or every earlier arm coerces to the new one (`&v` then `&v[..]` is `&[T]`), or the arms are fn items
@@ -23,7 +23,7 @@ pub enum Many {
 const DEPTH: u32 = 64;
 
 impl Chk<'_> {
-    /// The merged type of the `c = 4` sites of the variable pending coercion `i` coerces into.
+    /// The merged type of the `cm::ARM` sites of the variable pending coercion `i` coerces into.
     pub fn coerce_many(&mut self, i: usize) -> Many {
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
         if srcs.is_empty() {
@@ -85,7 +85,7 @@ impl Chk<'_> {
         // no array against a slice) unify one by one: rustc's first arm meets the fresh variable by unification, with
         // no adjustment (rule 334). (Array elements and `break` values take the merged type at once: an element's
         // type must be known before a use of the array's later in the round, `["a"].iter()` then `m.entry(w)`.)
-        if self.pend[i].c == 4 && matches!(self.kind(m), tk::REF | tk::REF_MUT) {
+        if self.pend[i].c == crate::cx::cm::ARM && matches!(self.kind(m), tk::REF | tk::REF_MUT) {
             let (mk, mp) = (self.kind(m), self.shallow(self.ent(m)[1]));
             let agree = srcs.iter().all(|&s| {
                 let sp = self.shallow(self.ent(s)[1]);

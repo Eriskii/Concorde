@@ -1,7 +1,7 @@
 //! Coercion sites, projections, obligations, casts, `?`.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Adj, Chk, pk};
+use crate::cx::{Adj, Chk, cm, pk};
 use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
@@ -483,20 +483,21 @@ impl Chk<'_> {
         // array element: rules 780, 781) waits in phase 0 for the type the position gives it, when it could unsize
         // (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`; `f(if c { Box::new(D) } else {
         // Box::new(S) })` against `Box<dyn Debug>`: the first arm decided the `if`'s type and the second was stored as
-        // that type). A block's tail does the same (`c = 7`). Fn items and closures meet by their own rule (`coerce_many`).
+        // that type). A block's tail does the same (`cm::TAIL`). Fn items and closures meet by their own rule (`coerce_many`).
         // (A pointer to something unsized already, `Box<dyn Tr>`, `&[T]`, `&str`, has nothing left to unsize to: it
         // decides at once. Waiting let a later statement decide the type: `let mut v = vec![if c { b as Box<dyn Tr> }
         // else { .. }].pop().unwrap(); .. v = Box::new(String::new());` made it a `Box<String>`.)
         let unsizes = (matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]))))
             && !self.points_to_unsized(from);
-        if self.phase == 0 && unsizes && (p.c == 7 || (p.c == 4 && self.arm_of_ref_operand(p.node))) {
+        if self.phase == 0 && unsizes && (p.c == cm::TAIL || (p.c == cm::ARM && self.arm_of_ref_operand(p.node))) {
             return Fire::Wait;
         }
-        // An argument of a call in an expected position whose input is in the output (rule 782, `c = 8`): it waits for
+        // An argument of a call in an expected position whose input is in the output (rule 782, `cm::ARG_EXPECTED`): it waits for
         // the expected output to decide the input, through phase 0 and the first half of phase 1, unless the site
         // the call meets released it (an unsizing to `Box<dyn ..>` decides nothing of `?T`).
-        if (self.phase == 0 || self.pat_hold) && unsizes && p.c == 8 && self.arg_of_expected_call(p.node) {
+        if (self.phase == 0 || self.pat_hold) && unsizes && p.c == cm::ARG_EXPECTED && self.arg_of_expected_call(p.node)
+        {
             return Fire::Wait;
         }
         // An arm, a `break` value or (from phase 1, when no expected element type came) an array element whose source
@@ -506,7 +507,7 @@ impl Chk<'_> {
         // typed the call `str`).
         let pointer_like =
             matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST);
-        if pointer_like && (p.c == 4 || (p.c == 1 && self.phase >= 1 && self.in_array(p.node))) {
+        if pointer_like && (p.c == cm::ARM || (p.c == cm::EXPECT && self.phase >= 1 && self.in_array(p.node))) {
             match self.coerce_many(i) {
                 crate::lub::Many::Ty(m) => {
                     self.unify_now(to, m);
@@ -525,16 +526,16 @@ impl Chk<'_> {
         // `Pin<Box<[T]>>`: futures' `JoinAll::poll`).
         let may_coerce = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
             || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.ent(from)[1] == self.lang.pin));
-        // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
+        // `cm::DECIDED_EARLIER`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
         // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
         // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
         // (`vec!["p", "q"].join(&dash)`: the array's element type is decided there, then `Join<&str>`).
-        // `c = 9`: an assignment's value (rule 783) waits like `c = 1`, and through the first half of phase 1 too:
+        // `cm::ASSIGN`: an assignment's value (rule 783) waits like `cm::EXPECT`, and through the first half of phase 1 too:
         // rustc checked the statements before it first, so a place whose type an earlier expression decides only
         // in phase 1 (an array element that waited for an expectation: `let mut v = vec![if c { b as Box<dyn Tr> }
         // else { .. }].pop().unwrap(); .. v = Box::new(String::new());`) is not decided by the assigned value.
-        if (p.c == 1 || p.c == 3 || p.c == 9)
-            && (self.phase == 0 || ((p.c == 3 || p.c == 9) && self.pat_hold))
+        if matches!(p.c, cm::EXPECT | cm::DECIDED_EARLIER | cm::ASSIGN)
+            && (self.phase == 0 || (matches!(p.c, cm::DECIDED_EARLIER | cm::ASSIGN) && self.pat_hold))
             && may_coerce
         {
             return Fire::Wait;
@@ -599,7 +600,7 @@ impl Chk<'_> {
         // n.left)` with `left: Box<Big>`.) Not when the pointee is a pointer to something unsized:
         // `mem::replace(&mut self.0, Box::new(()))` with `self.0: Box<dyn Any + Send>` in std's
         // `RewrapBox::take_box`; its `?T` is the box.
-        if matches!(p.c, 5 | 6)
+        if matches!(p.c, cm::POINTEE_OUT | cm::POINTEE_SHARED_OUT)
             && self.is_infer(sb)
             && self.phase == 0
             && self.arg_of_expected_call(p.node)
@@ -613,7 +614,7 @@ impl Chk<'_> {
         // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
         // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
         // wrote a 16-byte `Ast` over the 8-byte box.
-        if matches!(p.c, 2 | 6)
+        if matches!(p.c, cm::SHARED_POINTEE | cm::POINTEE_SHARED_OUT)
             && self.is_infer(sb)
             && self.phase == 0
             && (self.is_unresolved_var(sa) || self.deref_step(bi, sa).is_some())

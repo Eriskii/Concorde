@@ -110,9 +110,9 @@ impl Chk<'_> {
                     let had = self.expect_at.contains_key(&ge);
                     self.coerce_site(bi, ge, et, t);
                     // An expected block (rules 780, 781): the tail waits in phase 0 for the block's type when it could
-                    // unsize (`c = 7`).
+                    // unsize (`cm::TAIL`).
                     if self.ref_expect.contains_key(&self.g(bi, n)) {
-                        self.pend.last_mut().unwrap().c = 7;
+                        self.pend.last_mut().unwrap().c = crate::cx::cm::TAIL;
                     }
                     // A labeled block without an expectation: its type is what its `break`s and tail make it, as
                     // an `if`'s arms (no expectation of the tail).
@@ -147,7 +147,7 @@ impl Chk<'_> {
                             let bv = self.fresh();
                             self.pend.last_mut().unwrap().a = bv;
                             let ge = self.g(bi, e);
-                            self.push(pk::COERCE, bi, ge, bv, t, 1);
+                            self.push(pk::COERCE, bi, ge, bv, t, crate::cx::cm::EXPECT);
                         }
                         None => self.pend.last_mut().unwrap().a = t,
                     }

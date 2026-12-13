@@ -91,6 +91,9 @@ compiles it for its macro host); rustc links its prebuilt std.
 
 Each is a compiler bug the crate exposes (the Cargo side works for all of them):
 
+- Since (agent "tail2", 2026-12-13): b05_anyhow and c50_anyhow_thiserror behave like rustc's builds (a call's
+  arguments coerce to the inputs its expected type gives, TYPES.md rule 720), and so does c29_rand (rules 721-722:
+  rand's `impl_fill_arrays!` lengths, getrandom's pointer constant pattern); the table above is from before them.
 - b05_anyhow, c50_anyhow_thiserror, c38_crossbeam_channel: SIGSEGV at run time (anyhow builds since tail1's fixes);
   not reduced; with c20_regex_syntax, c22_regex (SIGSEGV) and c21_aho_corasick (exit 101) they are agent "mc1"'s
   (memory-corruption miscompiles).

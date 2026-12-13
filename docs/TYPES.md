@@ -1965,6 +1965,17 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `match self.addr.load(..) { Self::UNINIT => .., addr => .. }` with `const UNINIT: *mut c_void = 1 as *mut c_void`
     asked the back end for a compare-and-jump of pointers, which has no code for it ("no stencil for op code 71 type
     7"); it is the 64-bit compare. M4 `f91_pointer_const_pattern`.
+723. **The header kernels read every argument of a shorthand path's trait ref** (`shaders/lower.metal`, `mode != 0`;
+    `shaders/preds.metal`, `put_projection`; CPU twin `concorde-ty` `shorthand.rs`): `<T as Tr<..>>::Name`, `P::Name`,
+    `Self::Name` and a projection bound `P: Tr<.., Name = X>` built the ref that leads to the item in arrays of 16 and
+    lost the arguments past them without a word (a trait ref of 20 arguments: the 20th, which picked the impl, gone);
+    each argument is now read where it is, by a walk back through the supertrait hops (fuel sites `PROJ_ENV`,
+    `PROJ_ARGS`, `PROJ_BACK`, `PRED_PROJ_ARGS`). A shorthand path's row also has room for the ref of the item's trait
+    (`shorthand_pad` in `ty_kids_count`: kid entries nobody reads): `Self::Name` in a trait of 9 or more parameters
+    has no kid for the trait's identity list, and its row overflowed ("lowering tables still overflow after 4
+    retries"). A projection bound wider than a predicate row (`LK`, 32) fails the stage (status `WIDE_PROJ`) instead of
+    losing the rest. GPU == twin on a 20-argument crate and on the std graph's 3,039 shorthand types
+    (`tests/shorthand.rs`). M4 `f91_twenty_argument_trait_refs`.
 
 ### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
 

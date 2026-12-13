@@ -233,21 +233,7 @@ impl Gpu {
         let t_ctx = t.elapsed().as_secs_f64() * 1e3;
         ctx.add_libraries(&specs())?;
         let t_lib = t.elapsed().as_secs_f64() * 1e3;
-        let mut defs = Vec::with_capacity(st.def_kind.len() * 4);
-        for d in 0..st.def_kind.len() {
-            defs.extend_from_slice(&[st.def_kind[d], st.def_parent[d], st.def_name[d], st.ty_of[d]]);
-        }
-        let glob = Glob {
-            n_base: base.ents.len() as u32,
-            pool_blen: base.pool.len() as u32,
-            n_defs: st.def_kind.len() as u32,
-            n_fs: st.fld_start.len() as u32,
-            n_fld: st.fld.len() as u32,
-            option: st.option,
-            result: st.result,
-            boxed: st.boxed,
-            ..Default::default()
-        };
+        let (defs, glob) = super::metal::def_tables(base, st);
         let slots = (0..n_slots).map(|_| SlotBufs::new(&ctx, c)).collect::<Result<Vec<_>, _>>()?;
         if std::env::var_os("CONCORDE_CHECK_GPU_TRACE").is_some() {
             eprintln!(

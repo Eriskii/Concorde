@@ -126,6 +126,23 @@ pub struct Metal {
     pub verify: Option<Verify>,
 }
 
+/// The def table the kernels read (`[kind, parent, name, type]` per def), and the globals of `base` and `st`.
+pub(super) fn def_tables(base: &Tcx, st: &Statics) -> (Vec<u32>, Glob) {
+    let defs = (0..st.def_kind.len()).flat_map(|d| [st.def_kind[d], st.def_parent[d], st.def_name[d], st.ty_of[d]]);
+    let glob = Glob {
+        n_base: base.ents.len() as u32,
+        pool_blen: base.pool.len() as u32,
+        n_defs: st.def_kind.len() as u32,
+        n_fs: st.fld_start.len() as u32,
+        n_fld: st.fld.len() as u32,
+        option: st.option,
+        result: st.result,
+        boxed: st.boxed,
+        ..Default::default()
+    };
+    (defs.collect(), glob)
+}
+
 /// Replaces `b` by a buffer of at least `need` elements (a power of two, 1024 at least) when it is smaller.
 pub(super) fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
     if b.len() < need {
@@ -144,21 +161,7 @@ impl Metal {
         let mut ctx = MetalContext::empty()?;
         let header = super::msl::header();
         ctx.add_libraries(&specs(&header))?;
-        let mut defs = Vec::with_capacity(st.def_kind.len() * 4);
-        for d in 0..st.def_kind.len() {
-            defs.extend_from_slice(&[st.def_kind[d], st.def_parent[d], st.def_name[d], st.ty_of[d]]);
-        }
-        let glob = Glob {
-            n_base: base.ents.len() as u32,
-            pool_blen: base.pool.len() as u32,
-            n_defs: st.def_kind.len() as u32,
-            n_fs: st.fld_start.len() as u32,
-            n_fld: st.fld.len() as u32,
-            option: st.option,
-            result: st.result,
-            boxed: st.boxed,
-            ..Default::default()
-        };
+        let (defs, glob) = def_tables(base, st);
         Ok(Metal {
             eb: ctx.upload_slice(&base.ents)?,
             pb: ctx.upload_slice(&base.pool)?,

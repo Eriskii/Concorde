@@ -81,13 +81,15 @@ def check(src, work, name="p.rs"):
         if rrc == "timeout":
             return "rejected", {"rustc": "reference timed out"}
         detail.update(rrc=rrc, rout=rout, rerr=rerr)
-        for _ in range(3):
+        # (A build killed by a signal with nothing on stderr died at launch, as `run_m1.py` says: retried.)
+        for attempt in range(5):
             t = time.time()
             crc, _, cerr = run([CONCORDE, "build", name, "-o", mine, "--edition", ed, "--timings"], BUILD_TIMEOUT,
                                cwd=work)
             detail["build_ms"] = (time.time() - t) * 1e3
             if not (isinstance(crc, int) and crc != 0 and launch_noise(cerr)):
                 break
+            time.sleep(0.5 * (attempt + 1))
         if crc == "timeout":
             return "build-timeout", detail
         if crc != 0 or not os.path.exists(mine):
@@ -99,7 +101,11 @@ def check(src, work, name="p.rs"):
         # functions that failed to compile are stubs that trap when called (`--timings` names those main reaches)
         stubs = re.findall(r"reachable stub: (.*)", cerr.decode(errors="replace"))
         detail["stubs"] = [re.sub(r" \[in \S+ at byte \[\d+, \d+\]\]", "", x) for x in stubs]
-        mrc, mout, merr = run([mine], RUN_TIMEOUT, cwd=work)
+        for _ in range(3):
+            mrc, mout, merr = run([mine], RUN_TIMEOUT, cwd=work)
+            # (a crash with no output at all is a launch crash too)
+            if not (isinstance(mrc, int) and mrc < 0 and not mout and launch_noise(merr)):
+                break
         detail.update(mrc=mrc, mout=mout, merr=merr)
         same = mout == rout and mrc == rrc and norm_err(merr) == norm_err(rerr)
         if stubs and not same:
@@ -203,6 +209,136 @@ def same_mismatch(verdict, d, want_verdict, want):
     return True
 
 
+def skip_lit(s, i):
+    """The index after the string or char literal at `s[i]` (or `i + 1` for a label's quote)."""
+    if s[i] == '"':
+        j = i + 1
+        while j < len(s) and s[j] != '"':
+            j += 2 if s[j] == "\\" else 1
+        return j + 1
+    if s[i] == "'":
+        if i + 2 < len(s) and s[i + 1] == "\\":
+            j = s.find("'", i + 2)
+            return j + 1 if j > 0 else i + 1
+        if i + 2 < len(s) and s[i + 2] == "'":
+            return i + 3
+    return i + 1
+
+
+def close_of(s, i):
+    """The index of the bracket closing the one at `s[i]`, skipping literals; -1 if none."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    j = i
+    while j < len(s):
+        c = s[j]
+        if c in "\"'":
+            j = skip_lit(s, j)
+            continue
+        if c in pairs:
+            stack.append(pairs[c])
+        elif c in ")]}":
+            if not stack or stack.pop() != c:
+                return -1
+            if not stack:
+                return j
+        j += 1
+    return -1
+
+
+def split_top(s):
+    """`s` split at its top-level commas."""
+    out, depth, cur, j = [], 0, 0, 0
+    while j < len(s):
+        c = s[j]
+        if c in "\"'":
+            j = skip_lit(s, j)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            out.append(s[cur:j])
+            cur = j + 1
+        j += 1
+    out.append(s[cur:])
+    return [x.strip() for x in out]
+
+
+# Identity-like wrappers of gen.py: (prefix, how the inside maps to replacements)
+WRAPPERS = ["gid(", "std::convert::identity(", "*gbox(", "Some(", "[", "vec![", "(|| ", "loop { break (",
+            "gapply(", "gpick(", "Into::<", "match ", "gunbox(Box::new("]
+
+
+def simplifications(line):
+    """Candidate rewrites of one line that keep its type in most cases: a wrapper around a value replaced by the
+    value, one element of a list or one arm of a `match` / `gpick` kept."""
+    out = []
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c in "\"'":
+            i = skip_lit(line, i)
+            continue
+        for w in WRAPPERS:
+            if not line.startswith(w, i):
+                continue
+            o = i + len(w) - 1  # the opening bracket (or the space of `match ` / `(|| `)
+            if w == "match ":
+                b = line.find("{", i)
+                e = close_of(line, b) if b > 0 else -1
+                if e < 0:
+                    break
+                for arm in split_top(line[b + 1:e]):
+                    if "=>" in arm:
+                        out.append(line[:i] + "(" + arm.split("=>", 1)[1].strip() + ")" + line[e + 1:])
+                break
+            if w == "(|| ":
+                e = close_of(line, i)
+                if e > 0 and line.startswith("()", e + 1):
+                    out.append(line[:i] + "(" + line[i + 4:e] + ")" + line[e + 3:])
+                break
+            if w == "Into::<":
+                b = line.find(">::into(", i)
+                if b < 0:
+                    break
+                o = b + len(">::into(") - 1
+            e = close_of(line, o)
+            if e < 0:
+                break
+            inner = line[o + 1:e]
+            if w in ("gid(", "std::convert::identity(", "*gbox(", "Into::<"):
+                out.append(line[:i] + "(" + inner + ")" + line[e + 1:])
+            elif w == "gunbox(Box::new(":
+                out.append(line[:i] + "(" + inner[:-1] + ")" + line[e + 1:])
+            elif w == "loop { break (":
+                e2 = line.find("}", e)
+                if e2 > 0:
+                    out.append(line[:i] + "(" + inner + ")" + line[e2 + 1:])
+            elif w == "Some(" and line.startswith(".unwrap()", e + 1):
+                out.append(line[:i] + "(" + inner + ")" + line[e + 10:])
+            elif w in ("[", "vec!["):
+                parts = split_top(inner)
+                if len(parts) > 1 and not any(";" in x for x in parts):
+                    for k in range(len(parts)):
+                        out.append(line[:o + 1] + ", ".join(parts[:k] + parts[k + 1:]) + line[e:])
+                if w == "[" and line.startswith(".into_iter().next().unwrap()", e + 1) and len(parts) == 1:
+                    out.append(line[:i] + "(" + inner + ")" + line[e + 1 + len(".into_iter().next().unwrap()"):])
+            elif w == "gapply(":
+                parts = split_top(inner)
+                if len(parts) == 2 and parts[1] == "|v| v":
+                    out.append(line[:i] + "(" + parts[0] + ")" + line[e + 1:])
+            elif w == "gpick(":
+                parts = split_top(inner)
+                if len(parts) == 3:
+                    out.append(line[:i] + "(" + parts[1] + ")" + line[e + 1:])
+                    out.append(line[:i] + "(" + parts[2] + ")" + line[e + 1:])
+            break
+        i += 1
+    return out
+
+
 def reduce_prog(src, verdict, detail, work, jobs=4, log=None, budget=1500):
     """Greedy removal of units (largest first, then single ones), keeping rustc's acceptance and the mismatch."""
     lines = src.split("\n")
@@ -243,6 +379,31 @@ def reduce_prog(src, verdict, detail, work, jobs=4, log=None, budget=1500):
                 i += hit
                 continue
             i += len(batch)
+    # then expressions inside the lines that are left, longest lines first
+    changed = True
+    while changed and checks[0] < budget:
+        changed = False
+        order = sorted(range(len(lines)), key=lambda k: -len(lines[k]))
+        for li in order:
+            if checks[0] >= budget:
+                break
+            cands = simplifications(lines[li])
+            k = 0
+            while k < len(cands) and checks[0] < budget:
+                batch = cands[k:k + jobs]
+                trials = [lines[:li] + [c] + lines[li + 1:] for c in batch]
+                with ThreadPoolExecutor(len(trials)) as ex:
+                    res = list(ex.map(lambda kc: ok(kc[1], kc[0]), enumerate(trials)))
+                hit = next((x for x, r in enumerate(res) if r), None)
+                if hit is not None:
+                    lines = trials[hit]
+                    changed = True
+                    if log:
+                        log("  simplify: line %d now %d chars (%d checks)" % (li + 1, len(lines[li]), checks[0]))
+                    cands = simplifications(lines[li])
+                    k = 0
+                    continue
+                k += len(batch)
     # drop blank lines left over
     out = "\n".join(l for l in lines if l.strip() or False) + "\n"
     shutil.rmtree(work, ignore_errors=True)

@@ -159,16 +159,7 @@ impl Solver<'_> {
                         clauses.extend(self.super_projs(t, &a2));
                     }
                 }
-                pk::PROJ => {
-                    let pe = self.tcx.ent(pr.a);
-                    if pe[0] == tk::ALIAS_PROJ {
-                        let al = self.tcx.list(pe[2]).to_vec();
-                        let sub = self.tcx.subst_all(&al, &pargs);
-                        let l = self.tcx.intern_list(&sub);
-                        let term = self.tcx.subst(pr.b, &pargs);
-                        clauses.push(Clause::Proj { item: pe[1], args: l, term });
-                    }
-                }
+                pk::PROJ => clauses.extend(self.proj_clause(pr, &pargs)),
                 _ => {}
             }
         }

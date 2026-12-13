@@ -233,7 +233,11 @@ impl Expander {
                     if self.arena.flags(i) & 1 != 0 && self.arena.kind(target) == k::ITEM_LIST {
                         target = self.arena.parent[target] as usize;
                     }
-                    kills.push((target as u32, self.arena.end(target) as u32));
+                    // A false `#![cfg]` of a crate root empties the crate (rustc keeps the crate, without items or
+                    // attributes); of a module file, it removes the module.
+                    let crate_root =
+                        self.arena.kind(target) == k::FILE && self.root_crate.contains_key(&(target as u32));
+                    kills.push((target as u32 + crate_root as u32, self.arena.end(target) as u32));
                 }
                 Ok(true) => {}
                 Err(e) => diags.push(Diag { node: i as u32, msg: format!("cfg: {}", e.0) }),

@@ -38,6 +38,10 @@ pub struct Cfg {
     /// The user crate's edition and extra `--cfg`s.
     pub edition: u16,
     pub cfgs: Vec<String>,
+    /// `--test`: the user crate is built as rustc builds a test (cfg `test`, libtest's harness as the entry, libtest
+    /// compiled with the std graph); with `-Z panic-abort-tests` too (`Some(true)`), under `-C panic=abort` the
+    /// harness runs each test in a child process.
+    pub test: Option<bool>,
     /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s).
     pub lib_dirs: Vec<String>,
     pub libs: Vec<String>,
@@ -151,11 +155,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             .chain(cfg.debug_assertions.then(|| "debug_assertions".to_string()))
             .chain(cfg.overflow_checks.then(|| "overflow_checks".to_string()))
             .chain(cfg.ub_checks.then(|| "ub_checks".to_string()))
+            .chain(cfg.test.is_some().then(|| "test".to_string()))
             .collect(),
     });
     opts.user_given = Some(cfg.file.clone());
-    // A program that links libtest (`extern crate test;`, for `test::black_box`) compiles it too.
-    opts.test = std::fs::read_to_string(&abs).is_ok_and(|s| names_extern_crate(&s, "test"));
+    // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
+    // it through libtest's harness) compiles it too.
+    opts.test = cfg.test.is_some() || std::fs::read_to_string(&abs).is_ok_and(|s| names_extern_crate(&s, "test"));
+    opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
@@ -228,7 +235,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     });
     let specs = &world.corpus.specs;
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
-        let linked = linked_crates(specs, f, sw, user);
+        let linked = linked_crates(specs, f, sw, user, cfg.test.is_some());
         let defs = body_defs(f, sw, &linked);
         (linked, defs)
     };

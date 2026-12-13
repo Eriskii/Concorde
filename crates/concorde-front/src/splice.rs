@@ -340,7 +340,10 @@ fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
     let i = root as usize;
     let a = &ex.arena;
     cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
-    cx.children(a.children(i), 0);
+    // A crate root's own expansion (the test harness, `Expander::expand_test_harness`): its items after the root's.
+    let exp = exp_at[i];
+    let made = (exp != NONE).then(|| ex.expansions[exp as usize].root).filter(|&r| r != NONE);
+    cx.children(a.children(i).chain(made.into_iter().flat_map(|r| a.children(r as usize))), 0);
     cx.rows[0][2] = cx.n;
     let (rows, n, decls, leaves, dead, bodies, glob_err) =
         (cx.rows, cx.n, cx.decls, cx.leaves, cx.dead, cx.bodies, cx.glob_err);

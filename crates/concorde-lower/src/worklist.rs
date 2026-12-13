@@ -166,6 +166,25 @@ fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
     })
 }
 
+/// The user crate's fn with a live `#[rustc_main]`, rustc's entry point before any `main` (`rustc_passes::entry`): the
+/// test harness's (`concorde_expand`'s `expand_test_harness`, which also removes the crate's own under `--test`).
+fn rustc_main(cx: &Cx) -> Option<u32> {
+    let a = &cx.prov.ex.arena;
+    (0..cx.w.defs.len() as u32).find(|&d| {
+        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && {
+            let node = cx.w.defs[d as usize].node;
+            let tl = cx.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+            cx.prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
+                a.children(f as usize).any(|c| {
+                    a.kind(c) == concorde_syntax::ast::ATTR
+                        && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
+                        && !cx.prov.ex.is_dead(c)
+                })
+            })
+        }
+    })
+}
+
 /// The fn a `use` at the user crate's root brings in as `main` (`use foo::bar as main;`): a path from the crate root
 /// (`crate::`, `self::` or, at the root, none), found by its def path. Globs and re-exports are not followed.
 fn imported_main(cx: &Cx) -> Option<u32> {
@@ -440,7 +459,10 @@ pub fn lower_all<'a>(
     let mut st = Stats::default();
     st.link_libs = cx.link_libs();
     let t0 = Instant::now();
-    let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
+    let main = rustc_main(&cx)
+        .or_else(|| user_fn(&cx, "main"))
+        .or_else(|| imported_main(&cx))
+        .ok_or("no `main` function in the user crate")?;
     // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
         .find(|&d| {

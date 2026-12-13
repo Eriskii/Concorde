@@ -107,7 +107,8 @@ pub struct Lowered {
     pub wk: GpuBuffer<u32>,
     /// T2: the impl index.
     pub index: crate::index::ImplIndex,
-    /// `[0]` overflow bits (1 identity row, 2 list row, 4 W nodes, 8 parameter nodes, 16 owner nodes, 32 kids),
+    /// `[0]` overflow bits (1 identity row, 2 list row, 4 W nodes, 8 parameter nodes, 16 owner nodes, 32 kids; and
+    /// `status::WIDE_PROJ`),
     /// `[1]` W nodes without a result after the last round.
     pub status: GpuBuffer<u32>,
     pub wlist: GpuBuffer<u32>,
@@ -201,4 +202,10 @@ impl Lowered {
     pub fn nw(&self) -> usize {
         self.cw.as_slice()[0] as usize
     }
+}
+
+/// Status bits (`Lowered::status[0]`) that are no overflow a retry with larger tables fixes.
+pub mod status {
+    /// A projection bound's trait ref is wider than a predicate row (`LK`, `put_projection` in `shaders/preds.metal`).
+    pub const WIDE_PROJ: u32 = 4096;
 }

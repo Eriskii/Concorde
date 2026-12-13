@@ -189,6 +189,18 @@ impl Chk<'_> {
                 // `check_argument_types`, `check_expr_struct_fields`).
                 k::E_CALL | k::E_METHOD if b.kid_list(p).first() != Some(&c) => return true,
                 k::E_FIELD_INIT => return true,
+                // The value of an assignment, checked against the place's type (rustc's `check_expr_assign`):
+                // crossbeam's `select!` writes `sel[i] = (r, i, ptr)` with `r: &Receiver<T>` into a
+                // `(&dyn SelectHandle, usize, *const u8)`; without the expectation the tuple stayed `(&Receiver<T>,
+                // ..)`, 24 bytes stored over the 32-byte element, and the handle's vtable was its index. Not a
+                // destructuring assignment (rustc's desugaring binds the value without an expected type).
+                k::E_ASSIGN => {
+                    let kids = b.kid_list(p);
+                    let destructures = kids.first().is_some_and(|&l| {
+                        matches!(b.kind[l as usize], k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER)
+                    });
+                    return kids.get(1) == Some(&c) && !destructures;
+                }
                 k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
@@ -198,7 +210,26 @@ impl Chk<'_> {
                     if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
                         return true;
                     }
+                    // The body of a closure with a return type (`|| -> (&dyn H, u8) { (&x, 1) }`): checked against it.
+                    let cl = b.parent[blk as usize];
+                    if cl != NONE
+                        && b.kind[cl as usize] == k::E_CLOSURE
+                        && b.fl(cl) & k::F_CL_RET != 0
+                        && b.kid_list(cl).last() == Some(&blk)
+                    {
+                        return true;
+                    }
                     c = blk;
+                }
+                // A `break` value has the expectation of the loop or labeled block it leaves (rustc's
+                // `check_expr_break`: `let v: (&dyn H, u8) = loop { break (&x, 1); }`).
+                k::E_BREAK => {
+                    let base = self.bi[bi].base;
+                    let tg = self.target[(base + p) as usize];
+                    if tg == NONE || tg < base || !matches!(b.kind[(tg - base) as usize], k::E_LOOP | k::E_BLOCK) {
+                        return false;
+                    }
+                    c = tg - base;
                 }
                 // An element of an array literal after the first is checked against the element type the ones
                 // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
@@ -247,13 +278,19 @@ impl Chk<'_> {
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
         self.stats.created[pk::COERCE as usize] += 1;
+        self.expect_at.entry(node).or_insert((to, false));
     }
 
     /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`c = 4`): the arms' least upper bound
-    /// (`fire_basic.rs`, `arm_lub`).
+    /// (`fire_basic.rs`, `arm_lub`). The arms' type is no expectation of the arm (it may be another arm's type): an arm
+    /// has the `if` / `match`'s own (`expectation_of`).
     pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
+        let had = self.expect_at.contains_key(&node);
         self.coerce_site(bi, node, from, to);
         self.pend.last_mut().unwrap().c = 4;
+        if !had {
+            self.expect_at.remove(&node);
+        }
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {

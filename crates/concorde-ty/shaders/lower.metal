@@ -7,7 +7,6 @@
 // tmode: 1 = type request ready, 2 / 3 = type request whose word `a` / `b` takes the list id, 4 = the result is a
 // const made from the list, 5 = the result is the list id itself.
 
-#define ROW_SLACK 8u  // a node's row in `lsc` holds (kids + ROW_SLACK) elements (mirrors `ROW_SLACK` in lib.rs)
 
 struct Lw {
     device uint* out;
@@ -403,23 +402,16 @@ kernel void ty_step_a(
             }
             if (mode != 0u) {
                 // `<T as Tr>::Name`, `P::Name`, `Self::Name`: an alias type from the trait ref that leads to the item.
+                // The ref's arguments are read where they are, each by a walk back through the hops (`shorthand.rs`,
+                // the CPU twin), so a ref has any number of them (arrays of 16 lost the rest without a word).
                 uint an_t = info.x & 0xFFu, nh = (info.x >> 8) & 0xFFu, an_g = (info.x >> 16) & 0xFFFu;
-                uint cur[16];
-                uint ncur = 0u, kp = 0u;
+                uint n0 = 0u, kp = 0u, qself = 0u, list = 0u;
                 if (mode == 1u || mode == 2u) {
                     uint own_t = ginfo[d0[info.w].x].x;
-                    uint m = own_t - 1u - an_t;
-                    uint qself = out[w + wkids[kid0]];
-                    cur[0] = qself;
-                    ncur = 1u;
-                    for (uint i = 0u; i < an_t + m && ncur < 16u; i++) {  // fuel: bounded (ncur < 16)
-                        uint v = out[w + wkids[kid0 + 1u + i]];
-                        if (i >= an_t && v == TY_SELF_PARAM) v = qself;
-                        cur[ncur++] = v;
-                    }
-                    kp = 1u + an_t + m;
+                    qself = out[w + wkids[kid0]];
+                    n0 = own_t;
+                    kp = own_t;
                 } else {
-                    uint list = 0u;
                     if (mode == 4u) {
                         list = gident[d0[pay].x];
                     } else {
@@ -427,53 +419,74 @@ kernel void ty_step_a(
                         kp = 1u;
                     }
                     if (list == 0u || list == UNSET) { set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND); break; }
-                    uint len = pool[list - 1u];
-                    for (uint i = 0u; i < len && ncur < 16u; i++) cur[ncur++] = pool[list + i];  // fuel: bounded
+                    n0 = pool[list - 1u];
                 }
-                bool bad = false;
-                uint e = wenv[w];
+                uint e = wenv[w], u = NONE, nu = 0u;
                 if (e != 0u && mode >= 3u) {
                     // Inside a copy of an alias body: the bound's trait ref speaks of the alias's parameters, which
-                    // stand for the arguments of the use site.
-                    uint u = e - 1u, nu = wrec[u].z;
+                    // stand for the arguments of the use site (all of them done before the ref is read).
+                    u = e - 1u;
+                    nu = wrec[u].z;
                     if (wrec[u].w == OP_BOUND || wrec[u].w == OP_TRAITREF) nu = 1u + nu - winfo[u].x;
-                    uint env[16];
                     bool waiting = false;
-                    for (uint i = 0u; i < nu && i < 16u; i++) {  // fuel: bounded
-                        uint v = env_arg(wrec, winfo, wkids, winst, out, parent, pout, u, i);
-                        if (v == UNSET) { waiting = true; break; }
-                        env[i] = v;
+                    for (uint i = 0u, f = 0u; i < nu; i++) {
+                        FUEL_STEP(fu, f, PROJ_ENV);
+                        if (env_arg(wrec, winfo, wkids, winst, out, parent, pout, u, i) == UNSET) { waiting = true; break; }
                     }
                     if (waiting) break;
-                    for (uint i = 0u; i < ncur; i++) cur[i] = map_hop_arg(ents, pool, cur[i], env, nu);  // fuel: bounded
                 }
+                bool bad = false;
+                uint nfin = n0, hk = kid0 + kp;
                 for (uint hop = 0u, fh = 0u; hop < nh; hop++) {
                     FUEL_STEP(fu, fh, PROJ_HOPS);
-                    uint hl = out[w + wkids[kid0 + kp + hop]];
+                    uint hl = out[w + wkids[hk + hop]];
                     if (hl == 0u || hl == UNSET) { bad = true; break; }
-                    uint hlen = pool[hl - 1u];
-                    uint nxt[16];
-                    uint nn = 0u;
-                    nxt[nn++] = cur[0];
-                    for (uint i = 1u; i < hlen && nn < 16u; i++) {  // fuel: bounded (nn < 16)
-                        nxt[nn++] = map_hop_arg(ents, pool, pool[hl + i], cur, ncur);
-                    }
-                    for (uint i = 0u; i < nn; i++) cur[i] = nxt[i];  // fuel: bounded
-                    ncur = nn;
+                    nfin = pool[hl - 1u];
                 }
                 kp += nh;
-                uint total = ncur + an_g;
-                if (bad || total > nk + ROW_SLACK) {
+                uint total = nfin + an_g;
+                if (bad || total > nk + ROW_SLACK + shorthand_pad(d0, ginfo, info, nk)) {
                     atomic_fetch_or_explicit(&status[0], 2u, memory_order_relaxed);
                     set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND);
                     break;
                 }
                 uint af = 0u;
-                for (uint i = 0u; i < ncur; i++) { row[i] = cur[i]; af |= elem_flags(ents, pool, cur[i]); }  // fuel: bounded
+                for (uint i = 0u, f = 0u; i < nfin; i++) {
+                    FUEL_STEP(fu, f, PROJ_ARGS);
+                    // Back through the hops (a hop's list speaks of the sub-trait's parameters, `Self` at 0) to the
+                    // argument of the starting ref that argument `i` is, or what a hop writes there itself.
+                    uint idx = i, v = NONE;
+                    for (uint h = nh, fb = 0u; h > 0u; h--) {
+                        FUEL_STEP(fu, fb, PROJ_BACK);
+                        if (idx == 0u) continue;
+                        uint nb = (h == 1u) ? n0 : pool[out[w + wkids[hk + h - 2u]] - 1u];
+                        uint a = pool[out[w + wkids[hk + h - 1u]] + idx];
+                        uint k = hop_param(ents, pool, a);
+                        if (k == NONE) { v = hop_other(ents, a); break; }
+                        if (k >= nb) { v = TY_ERROR; break; }
+                        idx = k;
+                    }
+                    if (v == NONE) {
+                        if (mode == 1u || mode == 2u) {
+                            v = idx == 0u ? qself : out[w + wkids[kid0 + idx]];
+                            if (idx > an_t && v == TY_SELF_PARAM) v = qself;
+                        } else {
+                            v = pool[list + idx];
+                            if (u != NONE) {
+                                uint k = hop_param(ents, pool, v);
+                                v = k == NONE ? hop_other(ents, v)
+                                              : (k < nu ? env_arg(wrec, winfo, wkids, winst, out, parent, pout, u, k)
+                                                        : TY_ERROR);
+                            }
+                        }
+                    }
+                    row[i] = v;
+                    af |= elem_flags(ents, pool, v);
+                }
                 for (uint i = 0u, f = 0u; i < an_g; i++) {
                     FUEL_STEP(fu, f, PROJ_OWN_ARGS);
                     uint v = out[w + wkids[kid0 + kp + i]];
-                    row[ncur + i] = v;
+                    row[nfin + i] = v;
                     af |= elem_flags(ents, pool, v);
                 }
                 treq[w] = uint4(TK_ALIAS_PROJ, info.y, 0u, af | TF_HAS_PROJ);

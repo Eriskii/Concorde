@@ -35,13 +35,23 @@ impl Chk<'_> {
         if args.len() != ins.len() && !(variadic && args.len() >= ins.len()) {
             self.stats.mismatches += 1;
         }
+        // Each argument coerces to its expected input where the call has an expectation (rule 720).
+        let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
+        let ins = &targets[..];
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             let at = self.ty[ga as usize];
             if let Some(&inp) = ins.get(j) {
+                if let Some(e) = rvalue[j] {
+                    self.expect_at.insert(ga, (e, true));
+                }
                 self.coerce_site(bi, ga, at, inp);
+                // `c`: 2 the pointee `?T` is in another input too, 5 it is the output, 6 both (`fire_coerce`).
+                let to_out = self.pointee_is_output(inp, out);
                 if self.shared_pointee(ins, j) {
-                    self.pend.last_mut().unwrap().c = 2;
+                    self.pend.last_mut().unwrap().c = if to_out { 6 } else { 2 };
+                } else if to_out {
+                    self.pend.last_mut().unwrap().c = 5;
                 } else if self.decided_earlier(ins, j) {
                     self.pend.last_mut().unwrap().c = 3;
                 }
@@ -70,6 +80,17 @@ impl Chk<'_> {
                     tcx.as_infer(y).is_some_and(|(w, _)| w == v)
                 })
         })
+    }
+
+    /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` the call's output `out` (`mem::take(dest: &mut T) -> T`,
+    /// `Clone::clone(&self) -> Self`): a `let` annotation of the call's value may decide `?T` (`fire_coerce`).
+    fn pointee_is_output(&mut self, inp: u32, out: u32) -> bool {
+        let t = self.shallow(inp);
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(t)[1]);
+        self.is_unresolved_var(pt) && self.shallow(out) == pt
     }
 
     /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.

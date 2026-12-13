@@ -123,8 +123,41 @@ impl Fx<'_, '_, '_> {
         Ok(out)
     }
 
+    /// A foreign fn used as a value (`indirect_call(get_x, s)` with `get_x` from a C library): a function of the
+    /// internal convention that calls it as a call of it would (`call_def`: the import, or the user crate's own export),
+    /// since the import has no body here. Not for C-variadic fns, whose callers pass the variadic part on the stack.
+    pub fn lower_foreign_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let def = key.def;
+        let t = cx.w.ty_of[def as usize];
+        if t == 0 || cx.tkind(t) != tk::FN_PTR {
+            return Err(format!("foreign item {} used as a value", cx.path(def)));
+        }
+        let lid = cx.ent(t)[1];
+        let l = cx.list(lid).to_vec();
+        if l.len() < 2 || l[0] & concorde_ty::consts::fnh::VARIADIC != 0 {
+            return Err("fn pointer to a C-variadic foreign fn".into());
+        }
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        let (pts, ret) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
+        fx.ret_ty = ret;
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let mut vals = vec![];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let v = fx.call_def(def, vec![], vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
     pub fn lower_item(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let def = key.def;
+        if cx.is_foreign(def) && matches!(cx.w.kind(def), dk::FN) && key.args.is_empty() {
+            return Fx::lower_foreign_shim(cx, m, key, fid);
+        }
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
         fx.edition = fx.cx.edition_of(def);

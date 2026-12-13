@@ -135,16 +135,22 @@ pub fn wanted(args: &[String]) -> bool {
 /// Whether the rustc command line `args` builds a program (`--crate-type bin`, the default, or `--test`): versions,
 /// print requests and libraries do not (nor use the GPU).
 pub fn builds_program(args: &[String]) -> bool {
-    let has = |a: &str| args.iter().any(|x| x == a);
-    if has("-V") || has("--version") || has("-vV") || has("-Vv") {
-        return false;
-    }
     let prints = crate::long_values(args, "--print");
-    if !prints.is_empty() && prints.iter().all(|p| !p.starts_with("native-static-libs") && !p.starts_with("link-args"))
-    {
+    if asks_version(args) || (!prints.is_empty() && prints_end_run(&prints)) {
         return false;
     }
-    has("--test") || list(args, "--crate-type").iter().all(|t| t == "bin")
+    args.iter().any(|a| a == "--test") || list(args, "--crate-type").iter().all(|t| t == "bin")
+}
+
+/// Whether the command line asks for rustc's version (`-V`, `--version`, `-vV`).
+fn asks_version(args: &[String]) -> bool {
+    args.iter().any(|a| matches!(a.as_str(), "-V" | "--version" | "-vV" | "-Vv"))
+}
+
+/// Whether the print requests `prints` end the run, as in rustc: printing the link's native libraries or arguments
+/// needs a build, every other request does not.
+fn prints_end_run(prints: &[String]) -> bool {
+    prints.iter().all(|p| !p.starts_with("native-static-libs") && !p.starts_with("link-args"))
 }
 
 /// The arguments after the program name (and after `rustc`, if given).
@@ -348,9 +354,8 @@ const PRINTS: &[&str] = &[
 pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let report = Report::of(args);
     let fail = |e: String| (report, e);
-    let has = |a: &str| args.iter().any(|x| x == a);
-    let verbose = has("-v") || has("--verbose") || has("-vV") || has("-Vv");
-    if has("-V") || has("--version") || has("-vV") || has("-Vv") {
+    if asks_version(args) {
+        let verbose = args.iter().any(|a| matches!(a.as_str(), "-v" | "--verbose" | "-vV" | "-Vv"));
         print!("{}", version(verbose));
         return Ok(Job::Exit(0));
     }
@@ -397,8 +402,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             }
         }
         print!("{out}");
-        // Printing the link's native libraries or arguments needs a build; every other request ends the run.
-        if prints.iter().all(|p| !p.starts_with("native-static-libs") && !p.starts_with("link-args")) {
+        if prints_end_run(&prints) {
             return Ok(Job::Exit(0));
         }
     }
@@ -414,7 +418,6 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let src = src.unwrap_or_default();
     cfg.file = file.clone();
     cfg.crate_name = Some(name.clone());
-    cfg.metadata = codegen.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect();
     feature_gate(&src, &name, &cfg).map_err(fail)?;
     // `--emit kind[=PATH]`: rustc's default is `link`.
     let mut emit: Vec<(String, Option<String>)> = list(args, "--emit")

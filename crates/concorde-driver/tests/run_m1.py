@@ -33,34 +33,10 @@ locations show the path as given.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
 execute. A reference that times out fails the program instead of comparing two timeouts.
 """
-import os, re, shlex, subprocess, sys, tempfile, time
+import os, re, shlex, sys, tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-CONCORDE = os.environ.get("CONCORDE_BIN") or os.path.join(ROOT, "target", "release", "concorde")
-
-def run(cmd, timeout=20, env=None, cwd=None):
-    # `close_fds=False` makes subprocess use posix_spawn instead of fork + exec: a forked Python child can be hit by a
-    # thread an external injector starts in it just as it execs (crashes before `main`; codegen IR.md, "Launch
-    # reliability").
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env, cwd=cwd)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", b"", b""
-
-def norm_err(b):
-    """stderr without the OS thread ids of panic messages and without the frames of a backtrace (a panic during a panic
-    prints one; addresses and symbol names are the build's own)."""
-    s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
-    return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
-
-def norm_bt(b):
-    """stderr (m9) without the OS thread ids of panic messages and the `at file:line` lines of backtrace frames, which
-    come from DWARF; the frames' names stay, but those of a full backtrace (a panic during a panic prints one), which
-    carry addresses and crate hashes, are left out."""
-    s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
-    return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+from harness import CONCORDE, TESTS as HERE, died_at_launch, first_diff, launch_noise, norm_err, run
 
 def norm_test(b):
     """libtest's stdout (m11) without the run time (`finished in 0.00s`) and the thread ids of the panic messages it
@@ -86,14 +62,6 @@ def rustc_env(text):
 def crate_name(path):
     m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"\]', open(path).read())
     return m.group(1) if m else os.path.splitext(os.path.basename(path))[0].replace("-", "_")
-
-def launch_noise(err):
-    """Whether stderr holds nothing but what the OS prints when a process fails at launch under load (macOS's objc
-    runtime: `task_restartable_ranges_register failed ... service not supported`; twice on 2026-12-13, a build killed by
-    SIGSEGV before `main`)."""
-    if isinstance(err, bytes):
-        err = err.decode(errors="replace")
-    return all("task_restartable_ranges_register" in l for l in err.strip().splitlines())
 
 def build_aux(pset, src, out_dir, concorde):
     """The library crates of `src` (its `aux-build`s, `aux-crate`s and `proc-macro`s, and theirs), each built once into
@@ -150,7 +118,7 @@ def build_aux(pset, src, out_dir, concorde):
         # A build killed by a signal with nothing on stderr (or only the OS's launch noise) died at launch (see `run`):
         # retried.
         for _ in range(3):
-            rc, _, err = run(cmd + externs + flags, 120, env, cwd=HERE)
+            rc, _, err, _ = run(cmd + externs + flags, 120, env, cwd=HERE)
             if not (isinstance(rc, int) and rc < 0 and launch_noise(err)):
                 break
         if rc != 0:
@@ -229,8 +197,8 @@ def main():
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
-            rc, _, err = run(["rustc", "--edition", edition] + flags + extra + raux + [src, "-o", ref], 120,
-                             dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
+            rc, _, err, _ = run(["rustc", "--edition", edition] + flags + extra + raux + [src, "-o", ref], 120,
+                                dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
@@ -239,7 +207,7 @@ def main():
         penv = dict(os.environ, RUST_BACKTRACE="1") if pset == "m9" else None
         if pset == "m11":
             penv = dict(os.environ, RUSTC_BOOTSTRAP="1")
-        rrc, rout, rerr = run([ref] + run_args, env=penv)
+        rrc, rout, rerr, _ = run([ref] + run_args, 20, env=penv)
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
             fails.append((name, "rustc's build timed out")); continue
@@ -248,12 +216,10 @@ def main():
         # row exited 1 silently under load, an OS launch error): Concorde's own failures print an error and its crashes a
         # report. Retried, and said so, so a real failure is never hidden.
         for attempt in range(3):
-            t = time.time()
-            crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux, 120,
-                               dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
-            wall = (time.time() - t) * 1e3
+            crc, _, cerr, wall = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux,
+                                     120, dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
             cerr = cerr.decode(errors="replace")
-            if not (isinstance(crc, int) and crc != 0 and launch_noise(cerr)):
+            if not died_at_launch(crc, cerr):
                 break
             print("  note: %s: concorde died at launch (%s, no output); retrying"
                   % (name, "signal %d" % -crc if crc < 0 else "exit %d" % crc))
@@ -263,7 +229,7 @@ def main():
             first = [l for l in cerr.splitlines() if "error" in l]
             how = "signal %d" % -crc if crc < 0 else "exit %d" % crc
             fails.append((name, "BUILD (%s): %s" % (how, first[0] if first else cerr[-300:]))); continue
-        mrc, mout, merr = run([mine] + run_args, env=penv)
+        mrc, mout, merr, _ = run([mine] + run_args, 20, env=penv)
         if pset == "m11":
             rout, mout = norm_test(rout), norm_test(mout)
         stages = {}
@@ -271,25 +237,18 @@ def main():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
-        ne = norm_bt if pset == "m9" else norm_err
-        same_err = pset not in ("m6", "m7", "m8", "m9", "m10") or ne(merr) == ne(rerr)
+        same_err = pset not in ("m6", "m7", "m8", "m9", "m10") or norm_err(merr) == norm_err(rerr)
         ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))
         else:
             why = "exit %s vs %s" % (mrc, rrc) if mrc != rrc else "stdout differs" if mout != rout else "stderr differs"
-            if mout == rout and not same_err:
-                a, b = ne(merr).splitlines(), ne(rerr).splitlines()
-                for i in range(max(len(a), len(b))):
-                    x = a[i] if i < len(a) else "<none>"; y = b[i] if i < len(b) else "<none>"
-                    if x != y:
-                        why += " | line %d: got %r want %r" % (i + 1, x, y); break
             if mout != rout:
-                a, b = mout.decode(errors="replace").splitlines(), rout.decode(errors="replace").splitlines()
-                for i in range(max(len(a), len(b))):
-                    x = a[i] if i < len(a) else "<none>"; y = b[i] if i < len(b) else "<none>"
-                    if x != y:
-                        why += " | line %d: got %r want %r" % (i + 1, x, y); break
+                line = first_diff(mout, rout)
+            else:
+                line = None if same_err else first_diff(norm_err(merr), norm_err(rerr))
+            if line:
+                why += " | " + line
             fails.append((name, "RUN: " + why))
     print("passed %d / %d" % (passed, len(runs)))
     for n, why in fails: print("  FAIL %-22s %s" % (n, why))
@@ -305,4 +264,5 @@ def main():
         ws = sorted(r[1] for r in rows)
         print("  median %.0f ms, min %.0f ms, max %.0f ms" % (ws[len(ws) // 2], ws[0], ws[-1]))
 
-main()
+if __name__ == "__main__":
+    main()

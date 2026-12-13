@@ -165,10 +165,6 @@ impl Options {
     pub fn is_run(&self) -> bool {
         self.mode.starts_with("run-")
     }
-
-    pub fn expects_compile_ok(&self) -> bool {
-        self.mode.ends_with("-pass") || self.is_run()
-    }
 }
 
 /// `aux-build` etc. of an auxiliary file's own header (aux crates may depend on other aux crates).

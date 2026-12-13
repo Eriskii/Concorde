@@ -27,22 +27,13 @@ with the build's stderr), unless `--keep`. Exit status 1 if any program had more
 """
 import collections, concurrent.futures, hashlib, os, re, shlex, subprocess, sys, tempfile, time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-TESTS = os.path.join(ROOT, "crates", "concorde-driver", "tests")
-CONCORDE = os.path.abspath(os.environ.get("CONCORDE_BIN") or os.path.join(ROOT, "target", "release", "concorde"))
-TRIP = os.path.join(os.environ.get("TMPDIR", "/tmp/"), "concorde-gpu.tripped")
+from harness import CONCORDE, TESTS, TRIP, launch_noise, run
+
+sys.path.insert(0, TESTS)
+import run_m1
+
 # `--crash-trace`: builds run with `CONCORDE_CRASH_TRACE=1` (a crash report from before `main` on, frames named).
 CRASH_TRACE = False
-
-
-def run(cmd, timeout, env=None, cwd=None):
-    # `close_fds=False`: posix_spawn, not fork + exec (a forked child can be hit by an injected thread at exec).
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env, cwd=cwd)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", b"", b""
 
 
 def headers(path):
@@ -58,17 +49,6 @@ def headers(path):
     if os.path.basename(os.path.dirname(path)) == "m11":
         flags = ["--test"] + flags
     return edition, flags, aux
-
-
-def aux_args(pset, src, out_dir):
-    """The library crates of a regression program (`tests/<pset>/auxiliary`), built once by `run_m1.py`'s `build_aux`
-    (manifests: they compile nothing; the program's builds compile them): the program's extra arguments, or an error."""
-    path = os.path.join(TESTS, "run_m1.py")
-    code = open(path).read().rsplit("\nmain()", 1)[0]
-    m1 = {"__file__": path, "__name__": "run_m1"}
-    exec(compile(code, path, "exec"), m1)
-    m1["CONCORDE"] = CONCORDE
-    return m1["build_aux"](pset, src, out_dir, True)
 
 
 def stage_hashes(err):
@@ -110,10 +90,9 @@ def build(prog, i, threads, qos, out_dir, keep):
     # `launch_noise`), retried and counted apart.
     launch_fails = 0
     for _ in range(3):
-        rc, _, err = run(clamp + [CONCORDE, "build", src, "-o", exe, "--edition", edition] + flags, 600, env, cwd)
+        rc, _, err, _ = run(clamp + [CONCORDE, "build", src, "-o", exe, "--edition", edition] + flags, 600, env, cwd)
         err = err.decode(errors="replace")
-        noise = all("task_restartable_ranges_register" in l for l in err.strip().splitlines())
-        if not (isinstance(rc, int) and rc < 0 and noise):
+        if not (isinstance(rc, int) and rc < 0 and launch_noise(err)):
             break
         launch_fails += 1
     wall = time.time() - t
@@ -132,7 +111,7 @@ def launch_stress(n, jobs):
     (the boot threads racing dyld's initializers, `concorde-gpu/src/boot/threads.rs`) shows here in a few seconds as a
     rare signal instead of a build lost now and then."""
     def one(_):
-        rc, _, err = run([CONCORDE, "build", "/nonexistent/concorde-launch.rs", "-o", "/nonexistent/out"], 60)
+        rc, _, err, _ = run([CONCORDE, "build", "/nonexistent/concorde-launch.rs", "-o", "/nonexistent/out"], 60)
         return rc, err
     t = time.time()
     counts, example = collections.Counter(), {}
@@ -198,7 +177,8 @@ def main():
             edition, flags, aux = headers(os.path.join(TESTS, pset, f))
             name = "%s_%s" % (pset, f[:-3])
             if aux:
-                extra = aux_args(pset, os.path.join(pset, f), os.path.join(out, name, "aux"))
+                # The library crates, built once by `run_m1.py` (manifests: the program's builds compile them).
+                extra = run_m1.build_aux(pset, os.path.join(pset, f), os.path.join(out, name, "aux"), True)
                 if isinstance(extra, str):
                     print("skipped %s: %s" % (name, extra))
                     continue
@@ -301,7 +281,7 @@ def main():
                     outs = collections.Counter()
                     test = "--test" in prog[3]
                     for _ in range(exec_n):
-                        rc, o, e = run([exe] + (["--test-threads=1"] if test else []), 60, cwd=prog[0])
+                        rc, o, e, _ = run([exe] + (["--test-threads=1"] if test else []), 60, cwd=prog[0])
                         # (libtest prints its run time.)
                         o = re.sub(rb"finished in \d+\.\d+s", b"", o)
                         outs[(rc, hashlib.sha256(o).hexdigest()[:12])] += 1

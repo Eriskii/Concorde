@@ -18,46 +18,22 @@ Builds run in their own directory per program, both compilers given the same rel
 agree. `--jobs` programs are tested at once (default 4: each Concorde build compiles the whole std graph, ~1.5 GB).
 Binaries are deleted as soon as they ran. Results go to OUT/results.txt (one line per seed) and a summary is printed.
 """
-import os, re, shutil, subprocess, sys, time
+import os, re, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
-CONCORDE = os.environ.get("CONCORDE_BIN") or os.path.join(ROOT, "target", "release", "concorde")
+sys.path.insert(0, os.path.join(HERE, ".."))
+from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, run, tool_path
+
 GEN = os.path.join(HERE, "gen.py")
-RUSTC = shutil.which("rustc") or "rustc"
+RUSTC = tool_path("rustc")
 BUILD_TIMEOUT = 180
 RUN_TIMEOUT = 10
-
-
-def run(cmd, timeout, cwd=None, env=None):
-    # posix_spawn (`close_fds=False`): forked children can crash at launch on this machine (docs/AGENTS.md)
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, cwd=cwd, env=env)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", b"", b""
-
-
-def norm_err(b):
-    s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
-    return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
-
-
-def launch_noise(err):
-    err = err.decode(errors="replace") if isinstance(err, bytes) else err
-    return all("task_restartable_ranges_register" in l for l in err.strip().splitlines())
 
 
 def edition_of(src):
     m = re.search(r"edition (\d{4})", src[:200])
     return m.group(1) if m else "2021"
-
-
-def first_error(err):
-    lines = err.decode(errors="replace").splitlines()
-    errs = [l for l in lines if re.search(r"\berror(\[E\d+\])?:", l)] or [l for l in lines if "error" in l.lower()]
-    return (errs[0] if errs else (lines[-1] if lines else "")).strip()[:300]
 
 
 def check(src, work, name="p.rs"):
@@ -71,30 +47,28 @@ def check(src, work, name="p.rs"):
     detail = {}
     try:
         for _ in range(3):
-            rc, _, err = run([RUSTC, "--edition", ed, name, "-o", ref], BUILD_TIMEOUT, cwd=work)
+            rc, _, err, _ = run([RUSTC, "--edition", ed, name, "-o", ref], BUILD_TIMEOUT, cwd=work)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
-            detail["rustc"] = first_error(err)
+            detail["rustc"] = first_error(err, 300)
             return "rejected", detail
-        rrc, rout, rerr = run([ref], RUN_TIMEOUT, cwd=work)
+        rrc, rout, rerr, _ = run([ref], RUN_TIMEOUT, cwd=work)
         if rrc == "timeout":
             return "rejected", {"rustc": "reference timed out"}
         detail.update(rrc=rrc, rout=rout, rerr=rerr)
         # (A build killed by a signal with nothing on stderr died at launch, as `run_m1.py` says: retried.)
         for attempt in range(5):
-            t = time.time()
-            crc, _, cerr = run([CONCORDE, "build", name, "-o", mine, "--edition", ed, "--timings"], BUILD_TIMEOUT,
-                               cwd=work)
-            detail["build_ms"] = (time.time() - t) * 1e3
-            if not (isinstance(crc, int) and crc != 0 and launch_noise(cerr)):
+            crc, _, cerr, detail["build_ms"] = run([CONCORDE, "build", name, "-o", mine, "--edition", ed, "--timings"],
+                                                   BUILD_TIMEOUT, cwd=work)
+            if not died_at_launch(crc, cerr):
                 break
             time.sleep(0.5 * (attempt + 1))
         if crc == "timeout":
             return "build-timeout", detail
         if crc != 0 or not os.path.exists(mine):
             detail["cerr"] = cerr
-            detail["first"] = first_error(cerr)
+            detail["first"] = first_error(cerr, 300)
             if isinstance(crc, int) and crc < 0:
                 return "build-crash", detail
             return "build-fail", detail
@@ -102,7 +76,7 @@ def check(src, work, name="p.rs"):
         stubs = re.findall(r"reachable stub: (.*)", cerr.decode(errors="replace"))
         detail["stubs"] = [re.sub(r" \[in \S+ at byte \[\d+, \d+\]\]", "", x) for x in stubs]
         for _ in range(3):
-            mrc, mout, merr = run([mine], RUN_TIMEOUT, cwd=work)
+            mrc, mout, merr, _ = run([mine], RUN_TIMEOUT, cwd=work)
             # (a crash with no output at all is a launch crash too)
             if not (isinstance(mrc, int) and mrc < 0 and not mout and launch_noise(merr)):
                 break
@@ -128,33 +102,24 @@ def check(src, work, name="p.rs"):
                 os.remove(b)
 
 
-def first_diff(a, b):
-    a = a.decode(errors="replace").splitlines() if isinstance(a, bytes) else a.splitlines()
-    b = b.decode(errors="replace").splitlines() if isinstance(b, bytes) else b.splitlines()
-    for i in range(max(len(a), len(b))):
-        x = a[i] if i < len(a) else "<none>"
-        y = b[i] if i < len(b) else "<none>"
-        if x != y:
-            return "line %d: concorde %r, rustc %r" % (i + 1, x[:160], y[:160])
-    return "same"
-
-
 def describe(verdict, d):
+    """A mismatch in one line: the first line where Concorde's output (`got`) differs from rustc's (`want`)."""
+    diff = lambda a, b: first_diff(a, b, 160) or "same"
     if verdict == "rejected":
         return d.get("rustc", "")
     if verdict in ("build-fail", "build-crash", "stub"):
         return d.get("first", "")
     if verdict == "stdout":
-        return first_diff(d["mout"], d["rout"])
+        return diff(d["mout"], d["rout"])
     if verdict in ("exit", "crash"):
-        return "exit %s vs %s; %s" % (d.get("mrc"), d.get("rrc"), first_diff(d.get("mout", b""), d.get("rout", b"")))
+        return "exit %s vs %s; %s" % (d.get("mrc"), d.get("rrc"), diff(d.get("mout", b""), d.get("rout", b"")))
     if verdict == "stderr":
-        return first_diff(norm_err(d["merr"]), norm_err(d["rerr"]))
+        return diff(norm_err(d["merr"]), norm_err(d["rerr"]))
     return ""
 
 
 def gen(seed, profile):
-    rc, out, err = run([sys.executable, GEN, str(seed), "--profile", profile], 60)
+    rc, out, err, _ = run([sys.executable, GEN, str(seed), "--profile", profile], 60)
     if rc != 0:
         raise RuntimeError("gen.py %d failed: %s" % (seed, err.decode()[-500:]))
     return out.decode()

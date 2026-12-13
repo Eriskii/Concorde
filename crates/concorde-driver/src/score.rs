@@ -97,8 +97,8 @@ pub fn reason_key(s: &str) -> String {
 }
 
 /// The cause a normalized reason belongs to: without the leading def path, the trailing `[in NODE at byte ..]`, the
-/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_SCORE_ALL=1`
-/// prints every reason).
+/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_FAIL_LIST`
+/// lists every failure).
 pub fn cause_key(r: &str) -> String {
     let mut s = r.trim_start_matches("<path> ").to_string();
     if let Some(i) = s.find(" [in ") {
@@ -186,15 +186,42 @@ impl Score {
         *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
     }
 
-    /// What `take_lower` records, with the roots' kinds (`root_const`, by root in `Stats::root_fids` order), in a score
-    /// of its own (to be made beside codegen and taken with `take_lowering`).
+    /// What lowering's stats `ls` add to the scoreboard (with the roots' kinds, `root_const`, by root in
+    /// `Stats::root_fids` order), in a score of its own: made beside codegen, then merged with `take_lowering`.
     pub fn of_lowering(ls: &Stats, root_const: Vec<bool>) -> Score {
         let mut s = Score { root_kind: ls.root_fids.iter().copied().zip(root_const).collect(), ..Default::default() };
-        s.take_lower(ls);
+        s.ok = ls.ok;
+        s.stubbed = ls.stubbed;
+        s.reach_funcs = ls.reach_funcs;
+        s.reach_statics = ls.reach_statics;
+        s.all_statics = ls.all_statics;
+        s.data_statics = ls.data_statics;
+        for z in &ls.tls_zeroed {
+            s.reach_examples.push(format!("thread-local starts zeroed: {z}"));
+        }
+        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
+            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
+            fail_list(&v, false);
+        }
+        for st in &ls.stubs {
+            s.fail(3, st.reason.clone());
+            if let Some(&c) = s.root_kind.get(&st.fid) {
+                s.roots_stubbed[c as usize] += 1;
+            }
+            if st.reachable {
+                s.reach_stubs += 1;
+                if s.reach_examples.len() < 8 {
+                    s.reach_examples.push(format!("{}: {}", st.name, st.reason));
+                }
+            }
+            if st.user {
+                s.user_stubs += 1;
+            }
+        }
         s
     }
 
-    /// Takes what `of_lowering` recorded (before `take_rejected`, as `take_lower` would have been called).
+    /// Takes what `of_lowering` recorded (before `take_rejected`).
     pub fn take_lowering(&mut self, l: Score) {
         self.root_kind = l.root_kind;
         self.ok = l.ok;
@@ -215,37 +242,6 @@ impl Score {
         self.user_stubs += l.user_stubs;
     }
 
-    pub fn take_lower(&mut self, ls: &Stats) {
-        self.ok = ls.ok;
-        self.stubbed = ls.stubbed;
-        self.reach_funcs = ls.reach_funcs;
-        self.reach_statics = ls.reach_statics;
-        self.all_statics = ls.all_statics;
-        self.data_statics = ls.data_statics;
-        for z in &ls.tls_zeroed {
-            self.reach_examples.push(format!("thread-local starts zeroed: {z}"));
-        }
-        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
-            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
-            fail_list(&v, false);
-        }
-        for s in &ls.stubs {
-            self.fail(3, s.reason.clone());
-            if let Some(&c) = self.root_kind.get(&s.fid) {
-                self.roots_stubbed[c as usize] += 1;
-            }
-            if s.reachable {
-                self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
-                    self.reach_examples.push(format!("{}: {}", s.name, s.reason));
-                }
-            }
-            if s.user {
-                self.user_stubs += 1;
-            }
-        }
-    }
-
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
     pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
         if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
@@ -262,7 +258,7 @@ impl Score {
             let reachable = ls.reachable.get(r.func) == Some(&true);
             if reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
+                if self.reach_examples.len() < 8 {
                     self.reach_examples.push(format!("{}: {}", ls.name(r.func, paths), r.reason));
                 }
             }
@@ -344,20 +340,21 @@ impl Score {
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
             e(format!("  failures: {st} ({n})"));
-            let all = std::env::var_os("CONCORDE_SCORE_ALL").is_some();
             let mut by: HashMap<String, usize> = HashMap::new();
             for (r, c) in &self.fails[i] {
-                *by.entry(if all { r.clone() } else { cause_key(r) }).or_insert(0) += c;
+                *by.entry(cause_key(r)).or_insert(0) += c;
             }
             let mut v: Vec<(String, usize)> = by.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let top = if all { v.len() } else { TOP };
-            for (r, c) in v.iter().take(top) {
+            for (r, c) in v.iter().take(TOP) {
                 e(format!("    {c:>7}  {r}"));
             }
-            if v.len() > top {
-                let rest: usize = v[top..].iter().map(|x| x.1).sum();
-                e(format!("    {rest:>7}  ({} other causes; CONCORDE_SCORE_ALL=1 lists every reason)", v.len() - top));
+            if v.len() > TOP {
+                let rest: usize = v[TOP..].iter().map(|x| x.1).sum();
+                e(format!(
+                    "    {rest:>7}  ({} other causes; CONCORDE_FAIL_LIST=<file> lists every failure)",
+                    v.len() - TOP
+                ));
             }
         }
         for x in &self.reach_examples {

@@ -4,8 +4,10 @@
 #   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
 #
 # Builds the driver, check and front examples, then runs M1-M8, M10 (several crates), M11 (test programs built with
-# `--test`), the fuzzer's fixed seeds and the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
-# set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
+# `--test`), M12 (proc macros), the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the
+# fuzzer's fixed seeds, the std hello (byte-identical builds, the program's output), determinism, the flat lowering
+# path, the oracle check, the kernels' twin tests and the front digest. Stops before anything touches the GPU if the
+# tripwire is set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -18,6 +20,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     PATH="$(dirname "$(rustup which cargo)"):$PATH"
     export PATH
 fi
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 
 tripped() {
     if [ -e "$TRIP" ]; then
@@ -27,9 +30,9 @@ tripped() {
 }
 
 echo "gates: building" >&2
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-driver --bins &&
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-check --example check &&
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-front --example front_timing ||
+cargo build --release -q -p concorde-driver --bins &&
+    cargo build --release -q -p concorde-check --example check &&
+    cargo build --release -q -p concorde-front --example front_timing ||
     { echo "gates: build failed" >&2; exit 1; }
 
 fail=0
@@ -37,8 +40,8 @@ for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
-    # Builds retried after dying at launch (`run_m1.py`): rare since the boot race was fixed (race, 2026-12-13), so
-    # shown: a retried crash could hide a real one.
+    # Builds retried after dying at launch (`run_m1.py`): rare since the boot threads wait for `main`, so shown: a
+    # retried crash could hide a real one.
     retried=$(grep -c 'died at launch' "$OUT/$set.log")
     echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')$([ "$retried" -gt 0 ] && echo "($retried launch retries)")"
     echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
@@ -77,7 +80,7 @@ if [ "$hfail" = 0 ] && cmp -s "$a" "$b" && cmp -s "$a" "$OUT/t4/hello"; then sam
 printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subprocess,sys;p=subprocess.run([sys.argv[1]],capture_output=True,close_fds=False);print(repr(p.stdout.decode()), 'exit', p.returncode)" "$a")" \
     "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
 
-# Stage times of the first build (noisy under load; for spotting a stage that jumps, as tables did 8 -> 27 ms once).
+# Stage times of the first build (noisy under load; for spotting a stage that jumps).
 stages=$(awk '/^  front \(/{f=$(NF-1)} /^  tables /{t=$(NF-1)} /^  bodies: /{b=$(NF-1)} /^  type check/{c=$(NF-1)} /^  lower \(/{l=$(NF-1)} /^  codegen/{g=$(NF-1)} END{printf "front %s | tables %s | bodies %s | check %s | lower %s | codegen %s", f, t, b, c, l, g}' "$OUT/hello.log" | sed 's/ms//g')
 echo "stages (ms): $stages$(grep -q 'holds the GPU lock' "$OUT/hello.log" && echo ' (waited for the GPU lock: the front includes the wait)')"
 
@@ -113,20 +116,20 @@ printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")
 tripped
 # GPU kernels: no out-of-line call writes through a thread reference (a platform fault, docs/GPU-SAFETY.md), and the
 # resolver gives the same results over 60 std runs.
-gpu_tests=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-gpu --test call_conv -- --test-threads=1 2>&1 |
+gpu_tests=$(cargo test --release -q -p concorde-gpu --test call_conv -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
-det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-resolve --test determinism -- --test-threads=1 2>&1 |
+det=$(cargo test --release -q -p concorde-resolve --test determinism -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
 # The codegen kernels against their CPU twin (rule 0), random IR and the unwind tables included.
-cg=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-codegen --test cpu_twin --test unwind -- --test-threads=1 2>&1 |
+cg=$(cargo test --release -q -p concorde-codegen --test cpu_twin --test unwind -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
 # The parser kernels against their CPU ports (std's files, bodies, errors), and the reminder that a changed shader is
-# ported (`cpu_sync`: the shaders' hashes; three agents changed shaders and ported them, but nobody ran these).
-syn=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-syntax --test cpu_sync --test cpu_exact \
+# ported (`cpu_sync`: the shaders' hashes).
+syn=$(cargo test --release -q -p concorde-syntax --test cpu_sync --test cpu_exact \
     --test cpu_bodies --test cpu_errors -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
 # The type stage's binder kernel against its CPU twin on the std graph, the bare trait objects' header lowering, and the
 # shorthand paths' trait refs against their CPU twin (a 20-argument crate).
-ty=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-ty --test binder --test bare_dyn --test shorthand \
+ty=$(cargo test --release -q -p concorde-ty --test binder --test bare_dyn --test shorthand \
     -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
 echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN} | parser twin ${syn:-FAILED TO RUN} | binder twin ${ty:-FAILED TO RUN}"
 case "$gpu_tests$det$cg$syn$ty" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac

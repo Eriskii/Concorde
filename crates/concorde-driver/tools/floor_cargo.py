@@ -25,42 +25,26 @@ and every program's own invocation run in turn, N rounds, so that the difference
 under the same load (medians per stage, the GPU lock's wait taken out). `--trace` also writes one `CONCORDE_TRACE`
 per program (OUT/<name>.trace.tsv).
 """
-import json, os, re, shutil, statistics, subprocess, sys, time
+import json, os, re, shutil, sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+from harness import CONCORDE, ROOT, TRIP, cargo_env as env_of, median as med, run as run_bytes, text, tool_path
+
 CORPUS = os.path.join(ROOT, "crates", "concorde-driver", "tests", "cargo")
-CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 PROGS = ["c36_syn", "c42_toml", "p02_serde_derive", "c41_indexmap_serde", "p03_bytemuck", "p04_zerocopy", "c37_rayon"]
+CARGO = tool_path("cargo")
 
 
-def cargo_path():
-    if shutil.which("cargo"):
-        return shutil.which("cargo")
-    return subprocess.run(["rustup", "which", "cargo"], capture_output=True, text=True, close_fds=False).stdout.strip()
-
-
-CARGO = cargo_path()
-
-
-def run(cmd, env=None, cwd=None, timeout=900, shell=False):
-    t = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False, env=env, cwd=cwd, shell=shell)
-    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"), (time.perf_counter() - t) * 1e3
+def run(cmd, env=None, cwd=None, timeout=900):
+    """`run` with the output decoded; a string is a shell command line."""
+    if isinstance(cmd, str):
+        cmd = ["/bin/sh", "-c", cmd]
+    rc, out, err, ms = run_bytes(cmd, timeout, env, cwd)
+    return rc, text(out), text(err), ms
 
 
 def cargo_env(target, concorde, trace=None):
-    env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_BUILD_JOBS="6", CARGO_TERM_COLOR="never")
-    env.pop("RUSTC_BOOTSTRAP", None)
-    env.pop("CONCORDE_TRACE", None)
-    env["PATH"] = os.path.dirname(CARGO) + ":" + env.get("PATH", "")
-    if concorde:
-        env["RUSTC"] = CONCORDE
-        if trace:
-            env["CONCORDE_TRACE"] = trace
-    else:
-        env.pop("RUSTC", None)
-    return env
+    """A `cargo build` environment, Concorde's traced into `trace` when given."""
+    return env_of(target, concorde, **({"CONCORDE_TRACE": trace} if concorde and trace else {}))
 
 
 def timings(text):
@@ -104,11 +88,6 @@ def lock_wait(trace):
     except OSError:
         pass
     return w
-
-
-def med(v):
-    v = [x for x in v if x == x]
-    return statistics.median(v) if v else float("nan")
 
 
 def source_bytes(target, prog):
@@ -179,7 +158,7 @@ def program(out, prog, runs, edits, nexec, trip):
         for _ in range(runs):
             if os.path.exists(trip):
                 sys.exit("TRIPWIRE SET: stopping")
-            rc, so2, se2, ms2 = run(cmd + " --timings", cwd=pkg, shell=True)
+            rc, so2, se2, ms2 = run(cmd + " --timings", cwd=pkg)
             st = timings(so2 + se2)
             st["wall"] = ms2
             sts.append(st)
@@ -253,8 +232,8 @@ def interleave(out, names, rounds, hello, trace, trip):
             env = dict(os.environ)
             if trace and i == 0:
                 env["CONCORDE_TRACE"] = os.path.join(out, n + ".trace.tsv")
-            p = subprocess.run(cmd + " --timings", shell=True, cwd=cwd, env=env, capture_output=True, close_fds=False)
-            st = timings(p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace"))
+            _, so, se, _ = run(cmd + " --timings", env=env, cwd=cwd)
+            st = timings(so + se)
             st["load"] = os.getloadavg()[0]
             runs[n].append(st)
             print("%2d %-20s total-ctx %7.1f load %5.1f" % (i, n, st.get("total-ctx", 0), st["load"]), file=sys.stderr, flush=True)
@@ -294,7 +273,7 @@ def main():
         else:
             names.append(a)
     os.makedirs(out, exist_ok=True)
-    trip = os.path.join(os.environ.get("TMPDIR", "/tmp/"), "concorde-gpu.tripped")
+    trip = TRIP
     if os.path.exists(trip):
         sys.exit("TRIPWIRE SET: not starting")
     if inter:

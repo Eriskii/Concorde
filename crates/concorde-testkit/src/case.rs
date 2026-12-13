@@ -70,10 +70,6 @@ impl TestCase {
         self.mode.starts_with("run-")
     }
 
-    pub fn expects_pass(&self) -> bool {
-        self.mode.ends_with("-pass")
-    }
-
     pub fn has_tag(&self, t: &str) -> bool {
         self.tags.iter().any(|x| x == t)
     }

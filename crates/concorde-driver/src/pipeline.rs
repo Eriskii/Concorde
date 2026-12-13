@@ -12,6 +12,7 @@ use concorde_load::{LibCrate, UserCrate};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+#[derive(Default)]
 pub struct Cfg {
     pub file: String,
     pub out: String,
@@ -92,9 +93,8 @@ pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Phase B of lowering runs in at most this many shards, one per thread (`CONCORDE_LOWER_SHARDS` overrides; 1 =
-/// serial, a different path). The output does not depend on it (nor on the thread count): the merge places everything
-/// by key (docs/LOWER.md).
+/// Phase B of lowering runs in at most this many shards, one per thread. The output does not depend on it (nor on the
+/// thread count): the merge places everything by key (docs/LOWER.md).
 pub(crate) const LOWER_SHARDS: usize = 16;
 
 /// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
@@ -109,15 +109,21 @@ pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, Str
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
+    host_report(cfg, &sc, r.as_ref().err());
+    r
+}
+
+/// The end of a macro host's build: its scoreboard (`CONCORDE_PM_TIMINGS`), else a warning when some of the functions
+/// it reaches failed to compile.
+pub(crate) fn host_report(cfg: &Cfg, sc: &Score, err: Option<&String>) {
     if cfg.timings {
-        sc.print(&cfg.file, r.as_ref().err());
+        sc.print(&cfg.file, err);
     } else if sc.reach_stubs > 0 {
         eprintln!(
             "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
             sc.reach_stubs
         );
     }
-    r
 }
 
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
@@ -169,9 +175,9 @@ pub(crate) fn front_options(
     opts.lazy = false;
     opts.bodies = true;
 
-    // Every body's paths are made on this thread beside the tables (`prepare_world_beside`), not in the front, which
-    // still resolves what collect needs (its header pass). `CONCORDE_DEFER_BODY_PATHS=0` makes them in the front.
-    opts.defer_body_paths = std::env::var_os("CONCORDE_DEFER_BODY_PATHS").is_none_or(|v| v != "0");
+    // Every body's paths are made on this thread beside the tables (`tables.rs`), not in the front, which still
+    // resolves what collect needs (its header pass).
+    opts.defer_body_paths = true;
     opts.user = Some(UserCrate {
         name: cr.name.clone(),
         root: cr.abs.clone(),
@@ -205,16 +211,13 @@ pub(crate) fn front_options(
     // it through libtest's harness) compiles it too. The program's module files count (`extern crate test;` in a
     // `#[path]` module of `numbers-arithmetic/saturating-float-casts.rs` left `test` unresolved).
     let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
+    let names = |src: &str, name: &str| crate::libs::extern_crates(src).iter().any(|n| n == name);
     let mut in_user = |name: &str| {
-        names_extern_crate(user_src, name)
-            || user_files
-                .get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs))
-                .iter()
-                .any(|f| names_extern_crate(&f.1, name))
+        names(user_src, name)
+            || user_files.get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs)).iter().any(|f| names(&f.1, name))
     };
-    let lib_names = |name: &str| {
-        libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, name)))
-    };
+    let lib_names =
+        |name: &str| libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names(&s, name)));
     opts.test = cfg.test.is_some() || in_user("test") || lib_names("test");
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
     opts.proc_macro = in_user("proc_macro") || lib_names("proc_macro");
@@ -236,13 +239,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
     let mut graph = crate::libs::graph(&abs, cfg)?;
     // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host and
-    // this build share one world (`pm/share.rs`), compiled in this process; or (`CONCORDE_PM_SHARE=0`, and what the
-    // shared world does not support) the host is built on a thread of its own and started, each proc-macro crate
-    // becomes a stub crate here as soon as the host's build has listed the macros, and this build runs beside the
-    // host's (`pm/mod.rs`).
+    // this build share one world (`pm/share.rs`), compiled in this process; or (what the shared world does not
+    // support) the host is built on a thread of its own and started, each proc-macro crate becomes a stub crate here as
+    // soon as the host's build has listed the macros, and this build runs beside the host's (`pm/mod.rs`).
     let used = crate::pm::used(&graph, cfg.pm_host)?;
     let shown = cfg.shown_path(&cfg.file);
-    if !used.is_empty() && !cfg.pm_host && crate::pm::share::enabled() {
+    if !used.is_empty() && !cfg.pm_host {
         let cr =
             Crates { abs: abs.clone(), shown: shown.clone(), name: name.clone(), strip: strip.clone(), libs: vec![] };
         if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, &user_src, &graph, &used)? {
@@ -311,12 +313,6 @@ pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expa
 /// The capacity of the module lowering merges into.
 pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
 
-/// Whether `src` has `extern crate <name>` (any whitespace between the words).
-fn names_extern_crate(src: &str, name: &str) -> bool {
-    let words: Vec<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-    words.windows(3).any(|w| w == ["extern", "crate", name])
-}
-
 /// Lowering's module, and its shards' modules and const evaluation scratch (`concorde_lower::Ahead`), made on the
 /// driver thread (which holds the Metal context) while the check runs on its own. Empty when the check did not run
 /// beside.
@@ -331,13 +327,8 @@ impl Ahead {
         let span = trace::span("lowering's module (beside the check)");
         let module = ModuleBuf::new(ctx, LOWER_CAPS).ok();
         drop(span);
-        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, lower_shards().min(threads))) }
+        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, LOWER_SHARDS.min(threads))) }
     }
-}
-
-/// How many shards lowering runs on (`CONCORDE_LOWER_SHARDS`, else `LOWER_SHARDS`; at most the threads).
-pub(crate) fn lower_shards() -> usize {
-    std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS)
 }
 
 /// The crate index of each of the library crates `libs` (by their index in `LoadOptions::libs`, after the std graph)

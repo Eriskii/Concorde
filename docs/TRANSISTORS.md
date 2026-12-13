@@ -50,7 +50,7 @@ ranges where runs disagreed. Estimates are marked as such.
 | GPU shader ALUs (20 cores) | fp16 (`half2`) fma 6.2 TFLOP/s, fp32 1.65 (dependent chains) | 95-117 us a command buffer, 29-57 with a keep-awake lease (MEGAKERNEL) | the GPU lock, other processes | parse, resolve, collect, lowering's emission, codegen (opt-in) | as FLOOR says |
 | GPU simdgroup matrices | 8.3 TFLOP/s fp16 into fp32 | same | | none | |
 | GPU tensor ops (Metal 4, the per-core neural accelerators) | fp16 15.6 TFLOP/s, int8 28.7 TOP/s (1024^3); 256^3 runs at a third of that | same | | none | no dense work found |
-| Neural Engine (16 cores) | fp16 17.7 TFLOP/s (conv chains), 97 GB/s elementwise | load 15-17 ms per program per process; a call 58-90 us; compile 10-45 ms warm, 0 when `aned` has it | one command in flight machine-wide | none | **no** (numbers above) |
+| Neural Engine (16 cores) | fp16 17.7 TFLOP/s (conv chains), 97 GB/s elementwise | load 15-17 ms per program per process; a call 58-90 us; compile 10-45 ms warm, 0 when `aned` has it | one command in flight machine-wide (arXiv 2606.22283; not measured here) | none | **no** (numbers above) |
 | Crypto (AES, SHA-1/2/3, PMULL), CRC32 | silicon | | | SHA-256 page hashes (codegen, ARM SHA2) | `docs/SILICON.md` |
 | GPU ray tracing, texture units, blit/DMA engines | silicon | | | | `docs/SILICON.md` |
 | Memory: DRAM, SLC | FLOOR (bandwidth, latency); SLC size silicon | | | | `docs/FLOOR.md`, `docs/SILICON.md` |

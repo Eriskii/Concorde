@@ -242,6 +242,7 @@ impl Fx<'_, '_, '_> {
         } else {
             match self.temp_moved.get(&e.flag).cloned() {
                 Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved),
+                None if self.async_drops() && self.cx.needs_async_drop(e.ty) => self.async_drop_value(e.pl, e.ty),
                 None => self.drop_value(e.pl, e.ty),
             }
         };

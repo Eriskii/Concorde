@@ -188,6 +188,21 @@ impl Fx<'_, '_, '_> {
         // Unresumed: in capture order.
         made.sort_by_key(|x| x.0);
         fx.cf_mut().start_ents = made.into_iter().map(|x| x.1).collect();
+        // `async_drop_in_place::<T>(ptr)`: the async drop glue of `*ptr` (`async_drop.rs`).
+        if fx.cx.path(owner) == crate::async_drop::ASYNC_DROP_IN_PLACE
+            && let (Some(&local), Some(&t)) = (fx.cf().cap_local.get(&0), key.args.first())
+            && !fx.cx.is_unsized(t)
+        {
+            let p = fx.ld(local, TY_PTR);
+            let pl = Pl { b: Base::Ptr(p), off: 0, meta: None };
+            if fx.cx.needs_async_drop(t) {
+                fx.async_drop_value(pl, t)?;
+            } else {
+                fx.drop_value(pl, t)?;
+            }
+            fx.emit_return(Some((V::Zst, c.ret)))?;
+            return fx.finish();
+        }
         let body = if fx.nk(node) == k::E_CLOSURE {
             // The first resume argument binds the parameter (a copy: the parameter is the next resume's).
             let kids = fx.kids(node);
@@ -340,6 +355,7 @@ impl Fx<'_, '_, '_> {
             stmt_objs: vec![],
             keeps: vec![],
             super_let: false,
+            sync_drops: false,
             arg,
             arg_ty: c.resume,
             mode,
@@ -755,6 +771,8 @@ impl Fx<'_, '_, '_> {
         }
         let saved =
             (std::mem::take(&mut self.scopes), std::mem::take(&mut self.temps), std::mem::take(&mut self.arg_ents));
+        // (A dropped coroutine drops its values synchronously.)
+        self.cf_mut().sync_drops = true;
         for (blk, e, rest, next) in todo {
             self.b.place(blk);
             // The rest are the drop's landing pad's entries, in their order (each entry's depth, as `live_ents`).
@@ -765,6 +783,7 @@ impl Fx<'_, '_, '_> {
             self.b.br(next);
         }
         (self.scopes, self.temps, self.arg_ents) = saved;
+        self.cf_mut().sync_drops = false;
         self.b.place(done);
         self.coro_set_state(RETURNED);
         self.b.ret();

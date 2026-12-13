@@ -208,9 +208,10 @@ impl<'m> Fx<'_, '_, 'm> {
             }
             self.b.br(next);
         }
-        // Calls in cleanup code abort when they unwind.
+        // Calls in cleanup code abort when they unwind; its drops are synchronous (`async_drop.rs`).
         let t = self.terminate_pad(false);
         let saved = self.unwind_override.replace(t);
+        let sync = self.coro.as_mut().map(|c| std::mem::replace(&mut c.sync_drops, true));
         for (c, e, next) in drops {
             self.b.place(c);
             self.drop_ent(e)?;
@@ -218,6 +219,9 @@ impl<'m> Fx<'_, '_, 'm> {
             self.b.br(next);
         }
         self.unwind_override = saved;
+        if let (Some(c), Some(s)) = (self.coro.as_mut(), sync) {
+            c.sync_drops = s;
+        }
         self.b.place(resume);
         if self.nounwind {
             let t = self.terminate_pad(true);

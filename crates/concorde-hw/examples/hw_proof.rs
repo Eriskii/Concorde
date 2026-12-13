@@ -43,6 +43,26 @@ fn main() {
         cpu(&gs);
     }
     let big: Vec<usize> = (0..gs.len()).filter(|&i| gs[i].n > 64 && gs[i].n <= 2048).collect();
+    // What the dense squarings cost on SME2 at the measured `bmopa` rate (Super cluster: one 16 x 16 x 32-bit outer
+    // product per 0.261 ns), the instructions alone: a lower bound (no packing, no thresholds, no transposes).
+    let bmopas: f64 = big
+        .iter()
+        .map(|&i| {
+            let n32 = gs[i].n.next_multiple_of(32) as f64;
+            squarings_for(gs[i].n) as f64 * (n32 / 16.0).powi(2) * (n32 / 32.0)
+        })
+        .sum();
+    let t = Instant::now();
+    for &i in &big {
+        std::hint::black_box(closure_scc(&gs[i]));
+    }
+    println!(
+        "the {} functions of 65-2048 blocks: CPU components {:.2} ms; SME2 bmopa squarings at least {:.1} ms (instructions only, {:.2e} of them)",
+        big.len(),
+        t.elapsed().as_secs_f64() * 1e3,
+        bmopas * 0.261e-6,
+        bmopas
+    );
     if want("ane") {
         ane(&gs, &big);
     }
@@ -95,7 +115,7 @@ fn ane(gs: &[concorde_hw::cfg::Cfg], big: &[usize]) {
         let g = &gs[i];
         let size = class_of(g.n);
         let k = squarings_for(size);
-        if !progs.contains_key(&size) {
+        progs.entry(size).or_insert_with(|| {
             let t = Instant::now();
             let mil = closure_mil(size, k);
             let p = Program::compile(&ane, &mil, &[], &[size * size * 2], &[size * size * 2]).expect("compile");
@@ -106,8 +126,8 @@ fn ane(gs: &[concorde_hw::cfg::Cfg], big: &[usize]) {
                 if p.prep.cached { " (aned had it)" } else { "" },
                 p.prep.load_ms
             );
-            progs.insert(size, p);
-        }
+            p
+        });
         let p = &progs[&size];
         let t = Instant::now();
         let bytes: Vec<u8> =
@@ -119,7 +139,7 @@ fn ane(gs: &[concorde_hw::cfg::Cfg], big: &[usize]) {
         let mut out = vec![0u8; size * size * 2];
         p.outputs[0].read(&mut out);
         let got: Vec<u8> =
-            out.chunks_exact(2).map(|c| (f32_of(u16::from_le_bytes([c[0], c[1]])) != 0.0) as u8).collect();
+            out.as_chunks::<2>().0.iter().map(|c| (f32_of(u16::from_le_bytes(*c)) != 0.0) as u8).collect();
         let got = Bits::from_bytes(&got, size, g.n);
         io_us += (t1 - t).as_secs_f64() * 1e6 + t2.elapsed().as_secs_f64() * 1e6;
         eval_us += (t2 - t1).as_secs_f64() * 1e6;

@@ -263,3 +263,31 @@ pub fn matmul_twin(a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> Vec<f6
     }
     c
 }
+
+/// Buffers for repeated int8 products (`Mx::repeat_i8`): A, B (N x N, small values) and C.
+pub struct Repeat {
+    a: GpuBuffer<i8>,
+    b: GpuBuffer<i8>,
+    c: GpuBuffer<i32>,
+    n: usize,
+}
+
+impl Mx {
+    pub fn repeat_buffers(&self, n: usize) -> Result<Repeat, String> {
+        let v: Vec<i8> = (0..n * n).map(|i| (i % 3) as i8 - 1).collect();
+        Ok(Repeat { a: self.upload(&v)?, b: self.upload(&v)?, c: self.alloc::<i32>(n * n)?, n })
+    }
+
+    /// `reps` int8 products of N x N in one command buffer (bounded like any other). GPU ms.
+    pub fn repeat_i8(&self, r: &Repeat, reps: usize) -> Result<f64, String> {
+        let n = r.n;
+        let d = Mnk { m: n as u32, n: n as u32, k: n as u32 };
+        self.run("hw_repeat_i8", worst_ms(2.0 * (n as f64).powi(3)) * reps as f64, |cmd| {
+            with_encoder(cmd, |enc| {
+                for _ in 0..reps {
+                    dispatch(enc, self.pso("hw_tmm_i8"), &[&r.a, &r.b, &r.c], Some(&d), tmm_groups(n, n), 128);
+                }
+            })
+        })
+    }
+}

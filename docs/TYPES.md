@@ -1434,10 +1434,11 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    `ErrorType` / `InferLeft`).
 241. **The user crate's type errors fail the build** (driver `errors.rs`): each is printed as `error: <message>` and
    `--> file:line:col (in `item`)` (the node's first token, through macro expansions to the outermost call site),
-   then the build fails. Bodies the preparation could not make fail the same way. `concorde scoreboard` (`keep_going`)
-   notes them and goes on. The std graph's are counted on the scoreboard (`failures: check`) and lowered as before (a body
-   that is unsupported is a stub that traps; the driver warns when main reaches a stub). `CONCORDE_TYPE_ERRORS=<file>`
-   lists every error of every crate (`crate, kind, item, place, message, node`).
+   then the build fails. Bodies the preparation could not make fail the same way. `concorde scoreboard`
+   (`keep_going`) notes them and goes on. The std graph's are counted on the scoreboard (`failures: check`) and
+   lowered as before (a body that is unsupported is a stub that traps; the driver warns when main reaches a stub:
+   `vec-macro-no-std.rs`). `CONCORDE_TYPE_ERRORS=<file>` lists every error of every crate (`crate, kind, item, place,
+   message, node`).
 242. **A unification that fails because one side is `!` is not an error** (`Infer::fail`): rustc coerces a `!` value to
    any type wherever an expression meets its expected type, where this checker often unifies (a block and its tail,
    a coercion site decided early, `if c { panic!() }`). The other direction, a value where `!` is expected (`fn f() ->
@@ -1487,6 +1488,21 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    static or type alias whose type has an error (`struct S { x: NoSuch }` with no body using it), a bound with an
    error type, an impl of a trait that resolved to nothing. Not seen: a bound on a trait that resolved to nothing
    (the collector drops it: `where T: NoSuchTrait` builds).
+
+Measured (2026-12-12). The std graph (std hello, `CONCORDE_TYPE_ERRORS`, at most 8 per body): 17,071 errors at first
+(13,550 parent-related pattern items that never fire, 2,678 `!` / `()` and about 200 other `!` unifications, 84 `rest @
+..`, 59 + 13 + 9 statement macros forced to `()`, the rest spread), 64 after rules 242-258 (all lowered as before; the
+largest groups: object's `R` vs `&[u8]` 12, hashbrown NEON calls with 2 arguments for 1 parameter 6, `RefCell<&dyn
+Send>` CoerceUnsized 4). The M sets: 6 m4 programs failed at first (rules 246-251 fixed them), 5 m4 and 1 m8 when a
+solver `No` was an error (rule 254). tests/ui run-pass (the sweep `strict`): 174 cases rejected by a type error; with
+the 44a836e binary 101 of them were build errors already, 22 ran wrongly (11 wrong exit status, 7 reached a stub, 4
+crashed) and 51 passed: 6 pass again since rule 253 took in every destructuring assignment, 45 are rejected though
+they ran right (checker gaps: least-upper-bound coercions of arms, arrays and `break` values (fn items to fn pointers,
+`&Vec<T>` then `&[T]`, arrays of different lengths), the unstable `splat` (7) and custom `CoerceShared` reborrows
+(6), `#[marker]` trait overlap (2), `impl Trait` in type aliases and `Default` with const generics, and singletons).
+Compile-fail sample (300 `check-fail` / `build-fail` tests without auxiliary crates, flags or revisions: every 32nd
+of 9,652, sorted by path): the 44a836e binary built 181 and rejected 119 (36 parse errors, 83 others); now 154 build
+and 146 are rejected (36 parse errors, 94 type errors, 16 others).
 
 ## T5: const eval
 

@@ -285,6 +285,7 @@ impl Chk<'_> {
             let node = if e.node == UNSET { UNSET } else { e.node - self.bi[bi].base };
             errs[bi].push(TypeErr { kind: e.kind, node, msg });
         }
+        let mut errs = errs.into_iter();
         for bi in 0..self.bodies.len() {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
@@ -350,7 +351,7 @@ impl Chk<'_> {
             let rr = self.resolve(self.bi[bi].ret);
             let rr = self.norm_now(bi, rr);
             tb.ret = cc.complete(&mut self.s.tcx, rr);
-            let found = std::mem::take(&mut errs[bi]);
+            let found = errs.next().unwrap_or_default();
             let kind_at = |l: usize| concorde_syntax::ast::kind_name(self.bodies[bi].kind[l]);
             verdicts.push(match (&tb.unsupported, found.first(), err, left) {
                 (Some(u), ..) => Verdict::Unsupported(u.clone()),

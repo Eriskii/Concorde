@@ -214,8 +214,10 @@ find in its `-L` directories (`libname.rlib`), follows their own externs, and lo
   the resolver's paths and injected prelude), `#![no_std]` / `#![no_core]` read from each root.
 - **Names.** A crate's name is `--crate-name`, else `#![crate_name]`, else its file stem; the name it is imported
   under may differ (`--extern alias=libfoo.rlib`, `aux-crate: alias=foo.rs`). `type_name`, `module_path!`, def paths
-  and v0 symbols spell the crate name. Crate roots carry no disambiguator in symbols (as for std): two crates of one
-  name in one build would share symbol names (rustc separates them by `-C metadata`), not supported yet.
+  and v0 symbols spell the crate name. A crate built with `-C metadata` (every crate Cargo builds) has a disambiguator in
+  its symbols' crate root (`libs::disambiguator`, a hash of the name and the values, recorded in its manifest), so two
+  crates of one name in one build (two versions, or a dependency named like a std graph crate: `memchr`, `libc`,
+  `hashbrown`) never share a symbol; the std graph's crates have none.
 - **`extern crate`, the extern prelude, `$crate`.** `extern crate name [as alias];` resolves through the crate's
   extern prelude, and an `extern crate` at the root adds to it, as in rustc. A crate found through `-L` is in the
   extern prelude of the crate that names it (rustc adds it only through the `extern crate` item: a difference only
@@ -236,15 +238,27 @@ find in its `-L` directories (`libname.rlib`), follows their own externs, and lo
 - **Cost.** A library is one more crate of the std graph's kind: the same stages run once over all crates, so a build
   with libraries costs what the same code costs in one crate (`docs/SPEED.md`, "Several crates").
 
-**Cargo, later** (designed, not built). Cargo runs `rustc --crate-name foo --edition 2021 src/lib.rs --crate-type lib
---emit=dep-info,metadata,link -C metadata=H -C extra-filename=-H --out-dir target/debug/deps -L dependency=.. --extern
-bar=target/debug/deps/libbar-H.rlib --cfg 'feature="x"'` per library, then the same for the binary. With a
-rustc-compatible entry point (`RUSTC=concorde-rustc`: rustc's flags, `--emit`, `--print`, `-vV`), each library
-invocation writes its manifest under every name cargo expects (`libfoo-H.rlib`, `libfoo-H.rmeta`) and a `.d` dep-info
-file listing its sources (the loader knows them: `Loaded::files`), capturing `CARGO_*` and `OUT_DIR`; the binary's
-invocation compiles the whole graph from source in one process. `-C metadata` becomes the crate disambiguator in
-symbols (two versions of one crate). Build scripts are binaries, built and run like any program. Proc-macro crates
-need a host library the compiler loads (the proc-macro work).
+**Cargo** (`concorde-driver/src/rustc.rs`). `RUSTC=path/to/concorde cargo build` (or `cargo run`): the
+driver takes rustc's command line when its first argument is not one of its own commands (or after `concorde rustc`).
+`-vV` prints rustc 1.99.1's lines plus a `concorde:` line naming the executable (Cargo hashes them into fingerprints and
+`-C metadata`, so a rebuilt compiler rebuilds everything and rustc's artifacts are never taken for ours); `--print`
+answers `cfg` (rustc's list for this target), `sysroot`, `file-names`, `crate-name`, `split-debuginfo` and the like;
+the default edition is rustc's (2015). A library invocation (`--crate-name foo --edition 2021 src/lib.rs --crate-type lib
+--emit=dep-info,metadata,link -C metadata=H -C extra-filename=-H --out-dir target/debug/deps -L dependency=..
+--extern bar=../libbar-H.rmeta --cfg 'feature="x"'`) writes its manifest under every name its `--emit` asks for
+(`libfoo-H.rlib`, `libfoo-H.rmeta`), the `-C metadata` and the environment of its build (`CARGO_*`, `OUT_DIR`, a build
+script's `rustc-env`) in it, a `foo-H.d` dep-info listing every source of the crate (the loader's module walk of that
+crate alone, its cfgs applied: Cargo's freshness check), and rustc's JSON artifact notices; it starts no GPU work (the
+boot constructor asks `wants_gpu` first) and takes about 5 ms. The program's invocation compiles the whole graph from
+source, as `concorde build` does, and writes its dep-info. Build scripts are programs: Cargo builds and runs them, and
+passes what they print (`rustc-cfg` as `--cfg`, `rustc-env` in the environment the manifest records, `OUT_DIR` files read
+by `include!(concat!(env!("OUT_DIR"), ..))`). As a stable compiler, a crate root's `#![feature]` (also through a
+`cfg_attr` that holds) is E0554 unless `RUSTC_BOOTSTRAP` allows it, which is what nightly probes like anyhow's test.
+Errors go out as JSON diagnostics under `--error-format=json`. What is not modelled: a library is checked only when a
+program that links it is built, so a probe (autocfg's `--emit=llvm-ir` of a snippet on stdin) always succeeds unless the
+feature gate fails; `cargo check` builds the program (that is the check); proc-macro crates are the proc-macro work's.
+The corpus of real crates is `crates/concorde-driver/tests/cargo/` (`tools/cargo_corpus.py`, results in its
+`RESULTS.md`).
 
 ## Future: resident mode and what fast compiles enable
 

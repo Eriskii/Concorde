@@ -5,8 +5,9 @@
 //! items as `<T as Trait>::f`, closure-like expressions as `{closure#N}`, shims as `{shim:reify#0}`) with its generic
 //! arguments (trailing ones equal to their defaults left out), and backreferences for the paths and types it repeats,
 //! as `rustc_symbol_mangling::v0` does. What std prints of it in a short backtrace (`{:#}`: no crate hashes) is what it
-//! prints for rustc's symbol. What differs, and shows only in full backtraces or `nm`: crate roots and impls carry no
-//! disambiguators, the instantiating crate is left out, and late-bound regions are erased (`for<'a> fn(&'a u8)` is
+//! prints for rustc's symbol. What differs, and shows only in full backtraces or `nm`: impls carry no disambiguators,
+//! nor do the std graph's crate roots (a library's or the program's root has its `-C metadata`'s, so two crates of one
+//! name never share a symbol), the instantiating crate is left out, and late-bound regions are erased (`for<'a> fn(&'a u8)` is
 //! `fn(&u8)`, as everywhere in the checker).
 
 use crate::cx::Cx;
@@ -77,12 +78,15 @@ pub struct SymCx<'c, 'a> {
     pub fn_once: u32,
     pub panic_handler: Option<u32>,
     pub user_krate: u32,
+    /// The user crate and the libraries compiled with it (`Env::libs`): their disambiguators.
+    pub libs: &'c [crate::inst::LibKrate],
 }
 
 impl Cx<'_> {
     /// The symbol of instance `key` (`SymCx::symbol`).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
         let (closures, typed) = (self.sess.closures.clone(), self.sess.typed.clone());
+        let libs = self.libs.clone();
         SymCx {
             tcx: &mut self.lc.tcx.solver.tcx,
             mangle: &mut self.mangle,
@@ -94,6 +98,7 @@ impl Cx<'_> {
             fn_once: self.sess.lang.fn_once,
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
+            libs: &libs,
         }
         .symbol(key)
     }
@@ -467,10 +472,10 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     }
 
     /// `[s<dis - 1>]<identifier>`.
-    fn ident(&mut self, dis: u32, name: &str) {
+    fn ident(&mut self, dis: u64, name: &str) {
         if dis > 0 {
             self.sc.out.push('s');
-            self.push_int62(dis as u64 - 1);
+            self.push_int62(dis - 1);
         }
         let name = name.strip_prefix("r#").unwrap_or(name);
         let _ = write!(self.sc.out, "{}", name.len());
@@ -516,7 +521,10 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         if parent == NONE {
             self.sc.out.push('C');
             let name = self.cx.crate_name_of(def);
-            self.ident(0, name);
+            // The crate's disambiguator (its `-C metadata`; none for the std graph's crates).
+            let k = self.cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
+            let dis = self.cx.libs.iter().find(|l| l.krate == k).map_or(0, |l| l.disambiguator);
+            self.ident(dis, name);
             return;
         }
         if k == dk::IMPL {
@@ -626,7 +634,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
         self.path(owner, args);
         for &i in &chain {
-            self.ident(i, "");
+            self.ident(i as u64, "");
         }
     }
 

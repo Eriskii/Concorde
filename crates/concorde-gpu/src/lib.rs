@@ -50,13 +50,18 @@ pub fn register_all(ctx: &mut MetalContext) -> Result<(), String> {
 /// Starts GPU boot (see [`boot`]) from a constructor that runs right after dyld, before `main`. Invoke it once at
 /// the top level of a binary crate; the optional argument is a `fn() -> Vec<LibrarySpec<'static>>` (for example
 /// `concorde_gpu::all_specs`) whose libraries are built as soon as the device exists. `CONCORDE_BOOT=0` disables it at run
-/// time. Libraries and tests that do not invoke it are unaffected.
+/// time, and so does a second argument, `if PRED` (a `fn() -> bool` that may read the command line, `std::env::args`,
+/// before `main`), when it returns false: a run that will not use the GPU. Libraries and tests that do not invoke it are
+/// unaffected.
 #[macro_export]
 macro_rules! boot_at_start {
     (@ctor $specs:expr) => {
+        $crate::boot_at_start!(@ctor $specs, None);
+    };
+    (@ctor $specs:expr, $when:expr) => {
         const _: () = {
             extern "C" fn __concorde_boot_ctor() {
-                $crate::boot::__ctor($specs);
+                $crate::boot::__ctor($specs, $when);
             }
             #[used]
             #[unsafe(link_section = "__DATA,__mod_init_func")]
@@ -68,5 +73,8 @@ macro_rules! boot_at_start {
     };
     ($specs:path) => {
         $crate::boot_at_start!(@ctor Some($specs as $crate::boot::SpecsFn));
+    };
+    ($specs:path, if $when:path) => {
+        $crate::boot_at_start!(@ctor Some($specs as $crate::boot::SpecsFn), Some($when as fn() -> bool));
     };
 }

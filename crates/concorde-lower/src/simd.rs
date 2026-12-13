@@ -56,7 +56,7 @@ impl Fx<'_, '_, '_> {
         };
         let etl = self.tl(et)?;
         let (esz, ety) = (etl.size, etl.sc.ok_or("simd lane of a non-scalar")?);
-        let signed = self.tint(et).is_some_and(|x| x.1);
+        let signed = self.cx.tint(et).is_some_and(|x| x.1);
         let float = matches!(ety, TY_F32 | TY_F64);
         let vtl = self.tl(vt)?;
         let a = self.v_place(vals[0].0, &vtl);

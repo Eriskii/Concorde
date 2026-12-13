@@ -6,11 +6,11 @@ use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
 use crate::inst::{Key, kind};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
 use concorde_codegen::ir::{FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
-use concorde_layout::tycx::Kind;
 use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
@@ -553,9 +553,4 @@ impl Fx<'_, '_, '_> {
         self.b.place(cont);
         Ok(())
     }
-}
-
-#[allow(dead_code)]
-fn _unused(_: Kind<u32>) -> u32 {
-    tk::BOOL
 }

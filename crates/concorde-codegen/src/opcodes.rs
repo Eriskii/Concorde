@@ -1,8 +1,6 @@
 //! IR opcode, type and hole numbering. Shared by the runtime crate, `build.rs` (stencil generator) and the Metal
 //! sources (`build.rs` also writes these as `#define`s), so there is exactly one definition.
 
-#![allow(dead_code)]
-
 macro_rules! numbered {
     ($($name:ident = $v:expr),* $(,)?) => { $(pub const $name: u8 = $v;)* };
 }

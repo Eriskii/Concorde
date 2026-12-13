@@ -22,17 +22,17 @@ use super::prog::{NO_SC, NONE, Prog, op};
 use super::twin;
 use crate::cx::Cx;
 use crate::inst::{Key, kind};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::ModuleBuf;
 use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason). The site
-/// (file and line of the walk) is kept for the counts of `CONCORDE_FLAT_TIME`.
+/// (file and line of the walk) is kept for the counts of `CONCORDE_LOWER_TRACE`.
 #[derive(Debug, Clone, Copy)]
 pub struct Bail(pub &'static str, pub u32);
 
@@ -192,12 +192,6 @@ fn covers_kinds(kinds: &[u16]) -> bool {
     kinds.iter().all(|&x| (x as usize) < 192 && KINDS[x as usize / 64] & (1 << (x % 64)) != 0)
 }
 
-/// Whether `CONCORDE_CALL_TRACE` is on (the lowerer then writes a trace call into every function).
-fn call_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
-}
-
 impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     fn nk(&self, n: u32) -> u16 {
         self.tb.body.kind[n as usize]
@@ -209,8 +203,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     /// The `i`-th child of `n` that is not an attribute.
     fn kid(&self, n: u32, i: usize) -> B<u32> {
-        let b = &self.tb.body;
-        b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).nth(i).ok_or(bail!())
+        self.kid_at(n, i).ok_or(bail!())
     }
 
     fn budget(&mut self, bytes: u32) -> B<()> {
@@ -220,12 +213,12 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     fn ins(&mut self, opc: u32, w: &[u32], bytes: u32) -> B<u32> {
         self.budget(bytes)?;
-        // `Fx::obj`'s far area: past `colour_min` the lowerer lowers the function again for colouring; an object of
+        // `Fx::obj`'s far area: past `COLOUR_MIN` the lowerer lowers the function again for colouring; an object of
         // `HUGE` bytes goes to its huge area.
         if opc == op::OBJ && w[0] > 16 {
             let a = w[1].max(8);
             self.far = self.far.next_multiple_of(a) + w[0];
-            if w[0] >= crate::place::HUGE || crate::colour::colour_min().is_some_and(|min| self.far >= min) {
+            if w[0] >= crate::place::HUGE || self.far >= crate::colour::COLOUR_MIN {
                 return Err(bail!());
             }
         }
@@ -248,7 +241,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         Ok(r)
     }
 
-    fn nty(&mut self, n: u32) -> B<u32> {
+    pub(crate) fn nty(&mut self, n: u32) -> B<u32> {
         let t = self.tb.ty[n as usize];
         if t == 0 {
             return Err(bail!());
@@ -270,20 +263,11 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         Ok(l)
     }
 
-    fn abi(size: u32) -> u32 {
-        match size {
-            0 => 0,
-            1..=8 => 1,
-            9..=16 => 2,
-            _ => 3,
-        }
-    }
-
     // Functions.
 
     /// `Fx::lower_item` for an instance of kind `ITEM`.
     pub fn item(cx: &'c mut Cx<'a>, m: &'c mut ModuleBuf, key: &Key, p: &'c mut Prog, sc: &'c mut Scratch) -> B<()> {
-        if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
+        if key.kind != kind::ITEM || cx.small_reserve > 0 || crate::fx::call_trace() {
             return Err(bail!());
         }
         // Arithmetic without overflow checks (`-C overflow-checks=off`: `Cx::overflow_checks`) is the lowerer's only.
@@ -412,14 +396,14 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     /// `Fx::incoming`: the parameters' IR types (after an sret pointer), then each parameter's place.
     fn incoming(&mut self, tys: &[u32], ret: u32) -> B<Vec<u32>> {
-        let rabi = Self::abi(self.tl(ret)?.size);
+        let rabi = twin::abi_of(self.tl(ret)?.size);
         let mut irtys: Vec<u32> = Vec::with_capacity(tys.len() + 1);
         if rabi == 3 {
             irtys.push(TY_PTR as u32);
         }
         let mut abis = Vec::with_capacity(tys.len());
         for &t in tys {
-            let a = Self::abi(self.tl(t)?.size);
+            let a = twin::abi_of(self.tl(t)?.size);
             abis.push(a);
             match a {
                 0 => {}
@@ -458,33 +442,5 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             return Ok(());
         }
         Err(bail!())
-    }
-
-    fn binding_mode(&mut self, node: u32, t: u32) -> B<u8> {
-        let bt = self.tb.ty[node as usize];
-        if bt == 0 {
-            return Ok(0);
-        }
-        let bt = self.mono(bt)?;
-        if bt == t {
-            return Ok(0);
-        }
-        match self.cx.tkind(bt) {
-            tk::REF if self.cx.pointee(bt) == Some(t) => Ok(1),
-            tk::REF_MUT if self.cx.pointee(bt) == Some(t) => Ok(2),
-            _ => Ok(0),
-        }
-    }
-
-    fn binding_root(&self, node: u32) -> u32 {
-        let al = &self.tb.body.alias;
-        let mut d = node;
-        for _ in 0..al.len() {
-            match al.get(d as usize) {
-                Some(&a) if a != concorde_check::ast::NONE => d = a,
-                _ => break,
-            }
-        }
-        d
     }
 }

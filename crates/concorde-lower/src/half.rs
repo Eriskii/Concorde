@@ -101,13 +101,13 @@ impl Fx<'_, '_, '_> {
         }
         if self.is_f16(st) {
             let s = self.sc(v, TY_I16)?;
-            if self.tfloat(tt) == Some(TY_F64) {
+            if self.cx.tfloat(tt) == Some(TY_F64) {
                 return Ok(V::Sc(self.half_to(s, TY_F64), TY_F64));
             }
             let f = self.half_to(s, TY_F32);
             return self.num_cast(V::Sc(f, TY_F32), F32, tt);
         }
-        let (s, fty) = match self.tfloat(st) {
+        let (s, fty) = match self.cx.tfloat(st) {
             Some(fty) => (self.sc(v, fty)?, fty),
             None => {
                 let w = self.num_cast(v, st, F32)?;

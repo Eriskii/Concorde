@@ -1,6 +1,6 @@
 //! What lowering would allocate before it lowers anything, made ahead by its caller while the bodies are checked
 //! (`Env::ahead`): the shards' modules, and the scratch modules and interpreter stacks of the starting context's first
-//! const evaluations (the thread-locals' initial values). Made on the shards' threads and in the start, they were on
+//! const evaluations (the thread-locals' initial values). Made on the shards' threads and in the start, they would be on
 //! the critical path between the check and the shards (Metal allocations and their first page faults).
 
 use crate::ceval::Scratch;

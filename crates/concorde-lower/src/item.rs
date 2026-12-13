@@ -260,7 +260,7 @@ impl Fx<'_, '_, '_> {
         let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
         fx.ret_ty = t;
-        let vi = fx.variant_of_def(def);
+        let vi = fx.cx.variant_of_def(def);
         let ftys = fx.field_tys(t, vi)?;
         let pls = fx.incoming(&ftys, t)?;
         fx.begin_body();
@@ -471,7 +471,7 @@ impl Fx<'_, '_, '_> {
     /// on a smaller stack than the array). Its body's `assert_zero_valid::<T>()` runs first, as there (`init_check`:
     /// rustc's panic for a type zeroes do not make valid, `mem::zeroed::<&i32>()`).
     pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        if !vals.is_empty() || args.len() != 1 || self.in_coro() || !crate::expr::dest_on() {
+        if !vals.is_empty() || args.len() != 1 || self.in_coro() {
             return Ok(None);
         }
         let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
@@ -606,33 +606,4 @@ impl Fx<'_, '_, '_> {
         fx.finish()?;
         Ok(())
     }
-}
-
-/// Debugging aid (`CONCORDE_POISON_STACK=<byte>`, off by default): the byte the program fills the 1 MiB of stack below
-/// its entry frame with before anything else runs, so a read of a frame slot nothing wrote sees that byte instead of
-/// whatever dyld left there. Running a program with two different bytes and comparing finds such reads.
-pub fn poison_byte() -> Option<u8> {
-    let v = std::env::var("CONCORDE_POISON_STACK").ok()?;
-    let v = v.trim_start_matches("0x");
-    u8::from_str_radix(v, 16).ok()
-}
-
-/// The entry wrapper of `CONCORDE_POISON_STACK`: `memset(sp - 1 MiB, byte, 1 MiB)`, then the real entry.
-/// (`_platform_memset` uses no stack, so it does not write into the range it fills.)
-pub fn build_poison(m: &mut ModuleBuf, fid: FuncId, entry: FuncId, byte: u8) {
-    use concorde_codegen::builder::FuncBuilder;
-    let imp = m.import("_memset");
-    let mut b = FuncBuilder::new(m, fid, 0);
-    let ps = b.params(&[TY_I64, TY_I64]);
-    let sp = b.slot(TY_PTR);
-    b.frame_addr(sp, 0);
-    let lo = b.slot(TY_PTR);
-    b.imm(OP_SUBI, TY_I64, lo, sp, 1 << 20);
-    let c = b.konst_new(TY_I64, byte as u64);
-    let n = b.konst_new(TY_I64, 1 << 20);
-    b.call_ext(imp, &[(TY_PTR, lo), (TY_I64, c), (TY_I64, n)], Some(TY_PTR));
-    let r = b.call(entry, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
-    b.ret_val(TY_I64, r);
-    b.block();
-    b.finish();
 }

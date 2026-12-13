@@ -7,6 +7,7 @@ use concorde_layout::TyCx;
 use concorde_layout::abi::{Integer, Primitive};
 use concorde_layout::data::{BackendRepr, Layout};
 use concorde_layout::tycx::Kind;
+use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::goal::Status;
@@ -21,12 +22,6 @@ pub struct TL {
     pub align: u32,
     /// The IR type when the layout is a single scalar.
     pub sc: Option<u8>,
-}
-
-impl TL {
-    pub fn zst(&self) -> bool {
-        self.size == 0
-    }
 }
 
 pub fn prim_ir(p: Primitive) -> u8 {
@@ -541,10 +536,6 @@ impl Cx<'_> {
         Ok(x)
     }
 
-    pub fn is_unit(&mut self, t: u32) -> bool {
-        t == ty::UNIT
-    }
-
     /// `(pointee, mutable)` of a reference or raw pointer.
     pub fn pointee(&mut self, t: u32) -> Option<u32> {
         match self.tkind(t) {
@@ -579,6 +570,64 @@ impl Cx<'_> {
 
     pub fn kind_of(&mut self, t: u32) -> Kind<u32> {
         self.lc.tcx.kind(t)
+    }
+
+    /// No `UnsafeCell` inside (rustc's `Freeze`), as far as the layout's fields show.
+    pub fn freeze(&mut self, t: u32) -> bool {
+        match self.kind_of(t) {
+            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
+            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
+            Kind::Array(e, _) => self.freeze(e),
+            _ => true,
+        }
+    }
+
+    /// Whether the unsized tail of `t` is a trait object (its alignment is known only from the vtable).
+    pub fn dyn_tail(&mut self, t: u32) -> bool {
+        let mut t = t;
+        for _ in 0..64 {
+            match self.kind_of(t) {
+                Kind::Dyn => return true,
+                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
+                    t = *a.variants[0].last().unwrap()
+                }
+                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// `(IR type, signed)` of an integer-like type (`expr_ops::int_info`).
+    pub fn tint(&mut self, t: u32) -> Option<(u8, bool)> {
+        let (kd, e) = (self.tkind(t), self.ent(t));
+        crate::expr_ops::int_info(kd, e)
+    }
+
+    /// The IR type of `f32` and `f64` (`f16` is `half.rs`'s; `f128` has no arithmetic here).
+    pub fn tfloat(&mut self, t: u32) -> Option<u8> {
+        if self.tkind(t) != tk::FLOAT {
+            return None;
+        }
+        match self.ent(t)[1] {
+            1 => Some(TY_F32),
+            2 => Some(TY_F64),
+            _ => None,
+        }
+    }
+
+    pub fn is_scalar_ty(&mut self, t: u32) -> bool {
+        matches!(self.tkind(t), tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
+    }
+
+    /// The index of variant `d` in its enum; 0 for any other def.
+    pub fn variant_of_def(&self, d: u32) -> usize {
+        if self.w.kind(d) == dk::VARIANT {
+            let en = self.w.parent(d);
+            self.f.variants.get(&en).and_then(|v| v.iter().position(|&x| x == d)).unwrap_or(0)
+        } else {
+            0
+        }
     }
 
     /// Whether `t` is `Copy`.

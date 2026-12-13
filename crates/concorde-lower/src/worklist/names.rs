@@ -19,11 +19,6 @@ pub(super) fn symbols(
     let span = concorde_cpu::trace::span("lower: what the executable keeps");
     let plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
-    // `CONCORDE_SYMBOLS=0`: no symbol table.
-    if std::env::var_os("CONCORDE_SYMBOLS").is_some_and(|v| v == "0") {
-        m.strip_plan = Some(Box::new(plan));
-        return;
-    }
     let mut kept = vec![false; m.n_funcs];
     for (k, &r) in kept.iter_mut().zip(&plan.of_id) {
         *k = r != u32::MAX && plan.live[r as usize];
@@ -69,7 +64,7 @@ pub(super) fn symbols(
 
 /// `CONCORDE_LOWER_FUNCS`: one line per function (id, name, op count, hash of the ops' codes, types and flags, hash of
 /// the whole ops), then the sizes and hashes of the images.
-pub(super) fn funcs_listing(m: &ModuleBuf, st: &Stats, paths: &DefPaths) -> String {
+pub(super) fn funcs_listing(m: &ModuleBuf, st: &Stats, paths: &DefPaths, inits: &[(FuncId, u32, u32)]) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let mut starts: Vec<u32> = ffo.to_vec();
@@ -85,7 +80,11 @@ pub(super) fn funcs_listing(m: &ModuleBuf, st: &Stats, paths: &DefPaths) -> Stri
         }
         let name = st.name(f, paths);
         let n = hi.saturating_sub(lo as usize);
-        out.push_str(&format!("{f}\t{name}\t{n}\t{:016x}\t{:016x}\n", shape.finish(), all.finish()));
+        let reached = if st.reachable.get(f) == Some(&true) { "reached" } else { "-" };
+        out.push_str(&format!("{f}\t{name}\t{n}\t{:016x}\t{:016x}\t{reached}\n", shape.finish(), all.finish()));
+    }
+    for (f, _, _) in inits {
+        out.push_str(&format!("static init {}\n", st.name(f.0 as usize, paths)));
     }
     let h = |b: &[u8]| {
         let mut x = DefaultHasher::new();

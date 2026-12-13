@@ -6,8 +6,8 @@
 //! references, raw and fn pointers, tuples, arrays, slices, `str`, primitives and `dyn` of traits are understood
 //! (`WideptrField<dyn Send>`, `Foo::<fn(&u32)>`, `((u8, u8), u8)`); a type alias is its type with the arguments put in.
 //! Fields are named or tuple indices, nested through `.` (`0.1.1` is one float token: split); on an enum the first
-//! names a variant (`Some.0`, offset_of_enum). `SUN_PATH_OFFSET` in `std::os::unix::net::addr` (every Unix socket
-//! address) was a stub.
+//! names a variant (`Some.0`, offset_of_enum); `SUN_PATH_OFFSET` in `std::os::unix::net::addr` (every Unix socket
+//! address) is one.
 
 use crate::R;
 use crate::expr::V;

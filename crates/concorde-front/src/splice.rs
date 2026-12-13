@@ -14,6 +14,7 @@
 //! expander (`Expander::body_root`) are emitted under their leaves (`body.rs`).
 
 mod body;
+mod deleg;
 mod order;
 mod place;
 mod types;
@@ -268,14 +269,16 @@ impl Cx<'_> {
                 base = roots.first().copied();
             }
         }
-        let (ri, new) = self.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old, 0, 1]);
+        // A delegated fn is an `FN` (`deleg.rs`).
+        let (head, payload) = deleg::as_fn(ex, old).unwrap_or((a.head[i], a.payload[i]));
+        let (ri, new) = self.push([head, parent, 0, a.tok_lo[i], a.tok_hi[i], payload, old, 0, 1]);
         if let Some(b) = base {
             self.item(b, new, queue);
         }
         if self.want[i >> 6] >> (i & 63) & 1 != 0 {
             self.decls.push((old, new));
         }
-        if (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE {
+        if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || deleg::is_reuse(kd) {
             self.items += 1;
         }
         if matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT)
@@ -562,7 +565,8 @@ fn unsupported(head: u32) -> Option<&'static str> {
     use concorde_syntax::ast as k;
     let (kind, flags) = (k::kind_of(head), k::flags_of(head));
     match kind {
-        k::REUSE => Some("fn delegation (`reuse`)"),
+        // Single and list delegations are `FN`s in the merged arena (`splice/deleg.rs`); a list's `REUSE` stays.
+        k::REUSE if flags & k::F_REUSE_GLOB != 0 => Some("glob fn delegation (`reuse prefix::*`, `reuse impl`)"),
         k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
         k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
         k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),

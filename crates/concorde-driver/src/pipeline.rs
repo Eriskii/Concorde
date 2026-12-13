@@ -291,7 +291,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mut sig = None;
     let beside = SigBeside::default();
     let (batch, checked, env_ms) = {
-        let mut batch = flat.and_then(|f| resolve_flat(f, &refs, &dump, &src, facts, sw, cfg.threads));
+        let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
         let mut checked = None;
         // The bodies are prepared: the CPU check starts here, unless the table must go in first.

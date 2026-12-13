@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Per old node, whether its subtree (`node..node + size`, contiguous in a parse) holds a node the walk does not copy
 /// as it is: a dead node, an expanded one (a call, a type or body macro, an item with derives), a body leaf with a
-/// parsed body, an item (in a body, the walk flags nodes by whether their subtree holds one), or one of size 0. Each
+/// parsed body, an item (in a body, the walk flags nodes by whether their subtree holds one; a delegation item becomes
+/// an `FN`, `deleg.rs`), or one of size 0. Each
 /// such node and its ancestors are marked, on the pool (a thread stops at a node marked already: whoever marked it goes
 /// on up). A clean node's subtree is emitted as one run of old nodes.
 pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
@@ -32,6 +33,7 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
                     || a.size[j] == 0
                     || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                     || kd == k::MACRO_CALL
+                    || super::deleg::is_reuse(kd)
                     || (matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
                 if !split {
                     continue;

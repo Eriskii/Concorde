@@ -65,6 +65,11 @@ pub struct Facts {
     pub crate_features: Vec<Vec<String>>,
     /// Per crate: its edition (2015, 2018, 2021, 2024).
     pub crate_edition: Vec<u16>,
+    /// Fn delegations (`reuse`), by the delegated fn's def (`prep/deleg.rs`).
+    pub deleg: FxMap<u32, crate::prep::deleg::Deleg>,
+    /// The identity arguments of the own generic parameters of a def that has no parameter defs (a delegated fn's
+    /// are copies of its callee's): what `prep::synth::identity` gives them.
+    pub own_idents: FxMap<u32, Vec<u32>>,
 }
 
 impl Facts {

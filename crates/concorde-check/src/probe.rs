@@ -246,6 +246,32 @@ impl Chk<'_> {
         None
     }
 
+    /// The probe with one candidate, `item` (rustc's `ProbeScope::Single`: a delegated fn's call of its callee, whose
+    /// receiver is the target's value): the first autoderef step and mode whose adjusted receiver `item`'s `self`
+    /// accepts, with a trait method's trait holding.
+    pub fn probe_fixed(&mut self, bi: usize, item: u32, steps: Vec<(u32, bool)>) -> Option<Pick> {
+        let p = self.w.parent(item);
+        let tr = (self.w.kind(p) == dk::TRAIT).then_some(p);
+        let mut found = None;
+        'steps: for (si, &(s, _)) in steps.iter().enumerate() {
+            let ss = self.shallow(s);
+            if self.is_unresolved_var(ss) && self.phase < 2 {
+                return None;
+            }
+            for mode in 0..3u8 {
+                let adj = self.adjusted_ty(s, mode);
+                if let Some(pb) = self.xform_matches(item, adj)
+                    && tr.is_none_or(|tr| self.trait_applicable(bi, tr, &pb))
+                {
+                    found = Some((si, mode, adj));
+                    break 'steps;
+                }
+            }
+        }
+        let (step, mode, adjusted) = found?;
+        Some(Pick { item, step, mode, adjusted, trait_: tr, steps })
+    }
+
     /// The edition of the crate whose body `bi` is.
     pub fn edition(&self, bi: usize) -> u16 {
         let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);

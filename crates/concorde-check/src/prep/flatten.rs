@@ -14,6 +14,11 @@ fn is_stmt(kind: u16) -> bool {
 }
 
 impl<'a> Flattener<'a> {
+    /// The source byte range of expander node `i` (`[NONE, NONE]` if it has none).
+    pub fn span_of(&self, i: usize) -> [u32; 2] {
+        self.span(i)
+    }
+
     fn span(&self, i: usize) -> [u32; 2] {
         let a = &self.ex.arena;
         let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
@@ -190,7 +195,8 @@ impl<'a> Flattener<'a> {
             }
             return;
         }
-        if (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE {
+        // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
+        if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || kd == k::REUSE {
             self.b.n_items += 1;
             return;
         }
@@ -335,7 +341,8 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
     if let Some(ps) = a.children(fnode as usize).find(|&c| a.kind(c) == k::PARAMS) {
         let psp = f.span(ps);
         let pn = f.b.push(k::PARAMS, 0, NONE, 0, psp);
-        let params: Vec<usize> = a.children(ps).collect();
+        // A parameter `#[cfg]` removed is not one (the signature leaves it out too).
+        let params: Vec<usize> = a.children(ps).filter(|&p| ex.dead.get(p).is_none_or(|&d| d == 0)).collect();
         for p in params {
             if a.kind(p) == k::SELF_PARAM {
                 let s = f.span(p);

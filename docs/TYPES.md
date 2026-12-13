@@ -1274,6 +1274,43 @@ read, not any id order in lowering.)
    `()` / `!` at its last statement, a `let`'s initializer too (`genr_ctl.rs`): with only `let`s its return type was
    unified with the block's `!`, and the `return`'s value was lost.
 
+### Fn delegation (agent "deleg", 2026-12-12; rules 180-199 are deleg's)
+
+`reuse path [as name] [{ target }]`, `reuse prefix::{a, b as c} ..` (fn_delegation), as rustc desugars them
+(`-Zunpretty=hir` shows the generics and the body it makes). The front makes each delegated fn an `FN` of the merged
+arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like any fn; `prep/deleg.rs` does the rest.
+
+180. **The callee** (`synth_deleg`, `concorde_resolve::twin::resolve_item_path`): the path (a list's prefix and the
+   suffix) resolved in the value namespace where the delegation is written: the items and `use`s of the blocks around
+   it, its generics, its module; `<T as Trait>::f` is the trait's item. Delegated fns that read another (their callee,
+   or in a trait impl the item they implement) are made after it; a cycle is an error.
+181. **The signature in a trait impl** (`in_trait_impl`): the implemented trait item's, with the impl's trait
+   arguments; its own generic parameters are copies of the trait item's (constness and names), its own where-clauses
+   are the item's, so instantiated. The call passes the delegated fn's own parameters on to the callee's own ones
+   when the path gives none and the counts of parameters a path could give agree (`impl Trait` parameters are not
+   such): `to_reuse::foo::<'x, 'y, AA, BB, NN>()` in rustc's HIR.
+182. **The signature elsewhere** (`elsewhere`; a module, a block, a trait, an inherent impl): the callee's, its
+   parameters the path does not give becoming the delegated fn's own, in rustc's order (lifetimes are erased): a trait
+   method's `Self` (a parameter of its own, named `This`, outside traits and impls; there `Self` is the context's
+   `Self` or self type, even when `<T as Trait>::` names another type for the call), the trait's parameters, the
+   callee's own, its `impl Trait` parameters last (never given). The where-clauses are the callee's and its trait's
+   (and the trait's parents'), instantiated; `Self: Trait` only for a `Self` of its own (an inherent impl's delegation
+   to a trait method holds for a self type that does not implement it: rustc). Turbofish on the delegated fn fills
+   its own parameters as on any fn (`gen_misc.rs`). Rustc's `inherit_sig_for_delegation_item`.
+183. **The body** (`deleg_body`): `{ target statements; callee(arg0, arg1, ..) }` with the parameters as locals, the
+   callee path's arguments fixed as rules 181-182 say (`Deleg::args`, applied where the checker types the callee path,
+   `F_DELEG_CALLEE`). With a target block its statements come first (their locals live to the end of the fn, so they
+   drop after the call) and its tail is the first argument, with `self` (unresolved by the body resolver, which saw no
+   `self` parameter) the first parameter (`fix_self`). A list's or glob's callee without `self` drops the target
+   (rustc: "delegation's expression is removed from static functions").
+184. **The receiver** (`fire_call.rs`, `F_DELEG_CALL`; `probe.rs`, `probe_fixed`): when the callee takes `self` and a
+   target gives the first argument, it is a method receiver with the callee as the only candidate (rustc's
+   `ProbeScope::Single`): the first autoderef step and mode (by value, `&`, `&mut`) whose adjusted type the callee's
+   `self` accepts, its trait holding; the adjustments are recorded as for a method call. So `self.0` of a `Box<Box<F>>`
+   field reaches `F`'s method, and an inherent method of the same name is not taken.
+185. **Method indices** (`install`): a delegated fn that takes `self` (in a trait impl: when the trait item does)
+   enters `methods_by_name` or `inherent_methods` as `facts_world` would have put it.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

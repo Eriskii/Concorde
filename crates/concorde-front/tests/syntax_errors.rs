@@ -42,6 +42,14 @@ fn parse_errors_fail_the_front_with_their_position() {
     fails_at("header", "fn main() {}\nstruct ;\n", "parse error: ", "2:8");
 }
 
+/// A single and a list delegation are fns of the merged arena (`splice/deleg.rs`), so the front takes them.
+#[test]
+fn delegations_pass_the_front() {
+    let src = "trait T { fn f(&self) -> i32 { 1 } fn g(&self) -> i32 { 2 } }\nstruct S;\nimpl T for S {\n    \
+               reuse T::f;\n    reuse T::{g as h};\n}\nfn main() {\n    reuse T::f as k { &S }\n}\n";
+    front("reuse", src, 2021).expect("the front");
+}
+
 #[test]
 fn range_patterns_with_global_path_bounds_parse() {
     let src = "#![allow(ellipsis_inclusive_range_patterns)]\nconst NUM1: i32 = 10;\nmod m { pub const NUM2: i32 = 16; }\n\
@@ -55,9 +63,9 @@ fn range_patterns_with_global_path_bounds_parse() {
 #[test]
 fn parsed_but_unsupported_syntax_fails_the_front() {
     fails_at(
-        "reuse",
-        "trait T { fn f(&self) -> i32 { 1 } }\nstruct S;\nimpl T for S {\n    reuse T::f;\n}\nfn main() {}\n",
-        "unsupported: fn delegation",
+        "reuse_glob",
+        "trait T { fn f(&self) -> i32 { 1 } }\nstruct S;\nimpl T for S {\n    reuse T::* { 1 }\n}\nfn main() {}\n",
+        "unsupported: glob fn delegation",
         "4:5",
     );
     fails_at(

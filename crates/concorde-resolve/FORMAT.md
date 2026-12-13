@@ -20,6 +20,8 @@ Resolved::body_count_begin / body_paths_begin -> BodiesBegun     resolve_bodies 
 concorde_resolve::cpu::resolve_cpu(&ResolveInput)                single-threaded Rust version of the header stages
 concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolver's CPU twin, in kernel shape (rule 0)
 concorde_resolve::twin::resolve_heads(&Resolved, ..)             the header pass's twin
+concorde_resolve::twin::resolve_item_path(&Resolved, ..)         a value path in an item, where the item is (CPU; the
+                                                                 callee of a fn delegation, concorde-check prep/deleg.rs)
 ```
 
 ## Inputs (`input.rs`)

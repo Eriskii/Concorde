@@ -4,6 +4,7 @@
 
 mod anon;
 mod bodies;
+pub mod deleg;
 mod facts_build;
 pub mod flatten;
 pub mod locals;
@@ -302,6 +303,10 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);
+            drop(sp);
+            // After the other signature passes: a delegated fn copies its callee's signature and where-clauses.
+            let sp = span("prepare_world tail: fn delegation");
+            deleg::synth_deleg(dump, &w.resolved, &w.ex, &w.merged_old, &mut facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts = anon::anon_consts(dump, &w.resolved, &mut sworld, &mut tcx, threads);

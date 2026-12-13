@@ -8,6 +8,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | --- | --- | --- |
 | `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
 | `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
+| `splice/deleg` | expand -> resolve, ty | fn delegation: each delegated fn an `FN` (named by its rename or last segment, children kept), a list's `REUSE` kept with an `FN` per `REUSE_ITEM`; `concorde-check` `prep/deleg.rs` gives them signatures and bodies |
 | `splice/types` | expand -> resolve, ty | an expanded type macro of a header replaced by its output; a pattern type (`pattern_type!(T is P)`, no syntax of its own) keeps its `TY_MACRO` node with the base type as first child, except in impl headers (left unexpanded) |
 | `cfgattr` | expand -> ty | `#[cfg_attr(p, repr(C))]` becomes the `ATTR` node `repr` (payload = name, `tok_lo` = its first token), applied by the splice to each row it emits |
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
@@ -432,6 +433,13 @@ so what macros make is not checked):
   `f34_big_macro_statements` (480 steps, 600 `let`s; 5,000 steps build in 0.8 s).
 - Walks that step by a node's size (`c += size[c]`) in the front, resolve's CPU twin, check prep and load now always
   advance (saturating, at least 1): a failed unit's nodes of size 0 or -1 cannot spin them.
+
+**Status (2026-12-12, agent "deleg").** Fn delegation (`reuse`) compiles: the splice makes each delegated fn an `FN`
+of the merged arena (`splice/deleg.rs`; a single `reuse path` is one, a list's `REUSE` stays with one per
+`REUSE_ITEM`), the front parses a delegation's target block as a body (`bodies.rs`), and `concorde-check` gives the
+fns their signatures and bodies (`prep/deleg.rs`, `docs/TYPES.md` rules 180-185). `REUSE_ITEM`'s payload is a symbol
+(`concorde-load` `payload.rs` left it a worker-local id). tests/ui delegation: 20 of 25 (0 before; 5 "passed" before
+front4 by ignoring the `reuse`).
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

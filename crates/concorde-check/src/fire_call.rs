@@ -96,9 +96,42 @@ impl Chk<'_> {
             tk::FN_DEF => {
                 let fargs = self.list(e[2]);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                // A delegated fn's call of a callee that takes `self`, with a target: the target's tail is the
+                // receiver, adjusted toward the callee alone (`prep/deleg.rs`).
+                let recv = b.fl(g - base) & crate::prep::deleg::F_DELEG_CALL != 0
+                    && !args.is_empty()
+                    && self.f.deleg.get(&self.bi[bi].def).is_some_and(|x| x.method && x.target);
+                let pick = if recv {
+                    let at = self.ty[(base + args[0]) as usize];
+                    let rs = self.shallow(at);
+                    if self.is_infer(rs) && self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    let rr = self.resolve(at);
+                    let (steps, stuck) = self.autoderef(bi, rr);
+                    if stuck && self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    match self.probe_fixed(bi, e[1], steps) {
+                        Some(p) => Some(p),
+                        None if self.phase >= 2 => {
+                            self.unsupported(bi, "fn delegation: the target does not fit the callee's `self`");
+                            return Fire::Done;
+                        }
+                        None => return Fire::Wait,
+                    }
+                } else {
+                    None
+                };
                 let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
                 let Some((ins, out)) = sig else { return Fire::Done };
                 let variadic = !ctor && self.is_variadic(e[1]);
+                if let Some(p) = pick {
+                    self.unify(ins[0], p.adjusted);
+                    self.record_receiver_adjust(base + args[0], &p);
+                    self.call_args(bi, g, &args[1..], &ins[1..], out, variadic);
+                    return Fire::Done;
+                }
                 let n0 = self.pend.len();
                 self.call_args(bi, g, args, &ins, out, variadic);
                 if ctor {

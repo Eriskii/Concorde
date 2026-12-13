@@ -15,6 +15,7 @@
 mod bodies;
 mod header;
 mod heads;
+mod item_path;
 mod locals;
 mod look;
 mod paths;
@@ -26,7 +27,9 @@ use crate::tables::Resolved;
 
 pub use bodies::{Arena, body_count, body_paths};
 pub use heads::{NOT_HEADER, head_count, head_paths};
+pub use item_path::resolve_item_path;
 pub use look::Tab;
+pub use paths::PathOut;
 
 /// Loop classes (indices of `Meter::max`), one per budget in `consts::fuel`, and the binary searches (at most
 /// `BIN_STEPS` each).

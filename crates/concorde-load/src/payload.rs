@@ -54,6 +54,7 @@ pub fn of(kind: u16, flags: u32) -> Payload {
         | ast::LIFETIME_BOUND
         | ast::PAT_IDENT
         | ast::PAT_FIELD
+        | ast::REUSE_ITEM
         | E_FIELD
         | E_BUILTIN => Sym,
         E_FIELD_INIT if flags & F_FI_NUMERIC == 0 => Sym,

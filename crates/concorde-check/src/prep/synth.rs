@@ -246,6 +246,14 @@ pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> V
         if w.kind(o) == dk::TRAIT && n > 0 {
             v[0] = ty::SELF_PARAM;
         }
+        if let Some(own) = f.own_idents.get(&o) {
+            let off = (w.gen_total[o as usize] - w.gen_own[o as usize]) as usize;
+            for (j, &t) in own.iter().enumerate() {
+                if off + j < n {
+                    v[off + j] = t;
+                }
+            }
+        }
         for &p in f.param_defs.get(&o).into_iter().flatten() {
             let i = f.param_index[&p] as usize;
             if i < n {

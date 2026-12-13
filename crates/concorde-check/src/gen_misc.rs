@@ -42,7 +42,20 @@ impl Chk<'_> {
                 let d = res::payload(r);
                 match self.w.kind(d) {
                     dk::FN | dk::ASSOC_FN => {
-                        let args = self.fresh_args(d);
+                        let mut args = self.fresh_args(d);
+                        // A delegated fn's call of its callee: the arguments the delegation fixes (`prep/deleg.rs`).
+                        if b.fl(n) & crate::prep::deleg::F_DELEG_CALLEE != 0
+                            && let Some(x) = self.f.deleg.get(&self.bi[bi].def)
+                        {
+                            for (i, &a) in x.args.iter().enumerate() {
+                                match args.get(i).copied() {
+                                    Some(_) if a == concorde_ty::consts::UNSET => {}
+                                    Some(_) if a & concorde_ty::consts::CONST_TAG != 0 => args[i] = a,
+                                    Some(v) => self.unify(v, a),
+                                    None => {}
+                                }
+                            }
+                        }
                         let own = self.w.gen_own[d as usize] as usize;
                         let off = args.len().saturating_sub(own);
                         let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();

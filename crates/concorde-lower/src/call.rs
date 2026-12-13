@@ -671,6 +671,12 @@ impl Fx<'_, '_, '_> {
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         drop(psp);
         match inst {
+            // `Fn*::call*` of a closure named as a method (`zero.call_mut(())`, `FnOnce::call_once(c, args)`): the
+            // solver answers with the closure's body (a stand-in def past the world's); the arguments tuple untupled,
+            // as for the `closure_once` shim.
+            Instance::Item { def: d, .. } if self.cx.sess.closures.contains_key(&d) => {
+                self.shim_call(def, &args, "closure_once", vals, ret)
+            }
             Instance::Item { def: d, args: a } => {
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {
                     return Ok(v);
@@ -818,7 +824,8 @@ impl Fx<'_, '_, '_> {
                         let env = self.addr(spl);
                         avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
                         let v = self.emit_call(Target::Direct(f), &avals, ret)?;
-                        if !by_ref {
+                        // (A `FnOnce` closure's body owns its environment; an `Fn` / `FnMut` one's is dropped here.)
+                        if !by_ref && cl[cl.len() - 3] != concorde_ty::consts::ty::INT0 + 2 {
                             self.drop_value(spl, st)?;
                         }
                         Ok(v)

@@ -8,7 +8,8 @@ pub fn can_begin_expr(r: &Rec, i: usize) -> bool {
     let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
     match k {
         kind::IDENT => {
-            !reserved(a)
+            r.raw(i)
+                || !reserved(a)
                 || matches!(
                     a,
                     KW_ASYNC

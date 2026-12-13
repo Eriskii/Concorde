@@ -54,7 +54,11 @@ the base type `T`; the pattern stays in the call's tokens, see `concorde-front` 
 position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
 `tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
 two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
-gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`).
+gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg(version("1.50"))` compares with
+1.99.1 (or `RUSTC_OVERRIDE_VERSION_STRING`, as rustc). A raw identifier (`r#struct`) can begin an `expr`, `ty`,
+`pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
+raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
+failed expansion of the front (a dev aid).
 Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
 and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
 or tokens whose symbol or source text is still to be made), the texts it interns or adds to the source in order, the

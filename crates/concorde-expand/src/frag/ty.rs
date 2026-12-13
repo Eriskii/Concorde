@@ -6,7 +6,8 @@ pub fn can_begin_type(r: &Rec, i: usize) -> bool {
     let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
     match k {
         kind::IDENT => {
-            !reserved(a)
+            r.raw(i)
+                || !reserved(a)
                 || matches!(a, KW_FOR | KW_IMPL | KW_FN | KW_UNSAFE | KW_EXTERN | KW_TYPEOF | KW_DYN)
                 || matches!(a, KW_SELF_LOWER | KW_SELF_UPPER | KW_SUPER | KW_CRATE)
         }

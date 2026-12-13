@@ -157,6 +157,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         })
     })?;
     drop(span);
+    // `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
+    if std::env::var_os("CONCORDE_EXPAND_DIAGS").is_some() {
+        for d in &front.diags {
+            let cr = if d.node == u32::MAX { 0 } else { front.ex.crate_of(d.node) as usize };
+            eprintln!("expand: crate {cr}: {}", d.msg);
+        }
+    }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
     let t = Instant::now();

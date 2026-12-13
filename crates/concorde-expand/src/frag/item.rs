@@ -6,7 +6,8 @@ pub fn can_begin_pat(r: &Rec, i: usize) -> bool {
     let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
     match k {
         kind::IDENT => {
-            !reserved(a)
+            r.raw(i)
+                || !reserved(a)
                 || matches!(
                     a,
                     KW_BOX
@@ -44,7 +45,13 @@ pub fn can_begin_item(r: &Rec, i: usize) -> bool {
     }
     let a = r.v.aux[i];
     // Any identifier can start a macro invocation or a path.
-    !reserved(a) || ITEM_KW.contains(&a) || a == KW_PUB || a == KW_CRATE || a == KW_SELF_LOWER || a == KW_SUPER
+    r.raw(i)
+        || !reserved(a)
+        || ITEM_KW.contains(&a)
+        || a == KW_PUB
+        || a == KW_CRATE
+        || a == KW_SELF_LOWER
+        || a == KW_SUPER
 }
 
 pub fn skip_vis(r: &Rec, i: usize) -> u32 {

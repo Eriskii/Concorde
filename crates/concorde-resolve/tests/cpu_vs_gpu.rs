@@ -70,9 +70,8 @@ fn small_crates() {
 }
 
 /// A crate root with 40 `extern crate` items, each named from a module (through the extern prelude, which the root's
-/// items join): more than the 32 rows the table of them held, which the kernels filled in their own order and cut
-/// silently (the world of a program and its macro host has more than 32, cargo corpus p02). Past its rows the run is
-/// repeated with a larger table; every alias resolves, as on the CPU.
+/// items join): more than the 32 rows of the table of them (the world of a program and its macro host has more than
+/// 32, cargo corpus p02). Past its rows the run is repeated with a larger table; every alias resolves, as on the CPU.
 #[test]
 fn many_root_extern_crates() {
     let mut root = String::new();
@@ -96,8 +95,8 @@ fn many_root_extern_crates() {
 }
 
 /// Imports whose whole path names a module: `use crate as name;`, `use super as name;`, `use $crate as ..` (icu's
-/// baked data: `pub mod icu { pub use crate as properties; }`, then `icu::properties::provider::..`). The last
-/// segment was looked up as a name and never found; now the walk takes it too, and the binding is the module.
+/// baked data: `pub mod icu { pub use crate as properties; }`, then `icu::properties::provider::..`). The walk takes
+/// the last segment too, and the binding is the module.
 #[test]
 fn imports_naming_modules() {
     let w = common::crates(&[

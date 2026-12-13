@@ -432,8 +432,8 @@ pub fn synth_deleg(
         }
         todo.push((d, x, path.unwrap_or(NONE)));
     }
-    let is_deleg: std::collections::HashSet<u32> = found.iter().map(|x| x.0).collect();
-    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let is_deleg: concorde_cpu::FxSet<u32> = found.iter().map(|x| x.0).collect();
+    let mut done: concorde_cpu::FxSet<u32> = concorde_cpu::FxSet::default();
     for _ in 0..=todo.len() {
         let mut progress = false;
         for (d, x, path) in todo.iter_mut() {

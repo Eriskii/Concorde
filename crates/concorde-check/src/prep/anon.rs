@@ -55,7 +55,7 @@ struct Rw<'a, 'b> {
     /// 0 for none.
     args: u32,
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
-    impl_self: &'a std::collections::HashMap<u32, (u32, u32)>,
+    impl_self: &'a concorde_cpu::FxMap<u32, (u32, u32)>,
     facts: &'a crate::facts::Facts,
 }
 
@@ -502,7 +502,7 @@ pub fn anon_consts(
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     // The impl records of each impl def with a trait ref whose arguments after `Self` have a candidate.
-    let mut tref_recs: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
     for (ri, r) in w.impls.iter().enumerate() {
         if r.tref != 0
             && r.tref != u32::MAX
@@ -546,7 +546,7 @@ pub fn anon_consts(
         .flat_map(|_| aliases.iter().copied())
         .chain(cands.iter().copied().filter(|d| d.kind == dk::IMPL))
         .chain(cands.iter().copied().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)));
-    let mut impl_self = std::collections::HashMap::new();
+    let mut impl_self = concorde_cpu::FxMap::default();
     for def in order {
         if def.kind == dk::TY_ALIAS && !has_candidate(tcx, w.ty_of[def.id as usize]) {
             continue;
@@ -714,7 +714,7 @@ fn opaque_bound_consts(
         };
         let bounds: Vec<u32> = dump.children(node).into_iter().filter(|&c| dump.kind(c) == k::TRAIT_BOUND).collect();
         // (No impl's `Self` in a fn's opaque bounds.)
-        let no_impls = std::collections::HashMap::new();
+        let no_impls = concorde_cpu::FxMap::default();
         let mut rw = Rw {
             d: dump,
             paths,

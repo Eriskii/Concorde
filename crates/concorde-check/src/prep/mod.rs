@@ -33,7 +33,6 @@ use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::dk;
 use concorde_ty::dump::{DefPaths, Dump, OracleItems};
 use concorde_ty::solve_cpu::{Tcx, World as SWorld};
-use std::collections::HashMap;
 
 pub struct Prepared {
     pub facts: Facts,
@@ -89,7 +88,7 @@ pub fn dump_with_items<'a>(
 ) -> Dump<'a> {
     let mut dump = Dump::new(corpus, resolved, lowered, Default::default());
     // The span join reads defs and spans only (no paths), so the overrides go into the same dump.
-    let mut overrides = HashMap::new();
+    let mut overrides = std::collections::HashMap::new();
     for (krate, text, strip) in items {
         let oi = OracleItems::parse(text);
         if let Some(c) = corpus.specs.iter().position(|c| c.name == *krate) {

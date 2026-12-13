@@ -289,7 +289,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
 }
 
 /// What the front's side job makes (`side_job`): the bodies flattened ahead, and the item nodes by token.
-pub(crate) type Side = (Option<concorde_check::prep::preflat::PreFlat>, std::collections::HashMap<u32, u32>);
+pub(crate) type Side = (Option<concorde_check::prep::preflat::PreFlat>, concorde_cpu::FxMap<u32, u32>);
 
 /// The front's side job: every body flattened while the front's last stages run (`concorde_check::prep::preflat`; with
 /// `from`, those of the crates from that expander id on), and the item nodes by token on a thread of its own beside the

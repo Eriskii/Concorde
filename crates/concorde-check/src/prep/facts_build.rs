@@ -2,13 +2,13 @@
 
 use crate::ast::{NONE, k};
 use crate::facts::Facts;
+use concorde_cpu::FxSet;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res};
 use concorde_resolve::harness::Corpus;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashSet;
 
 /// `(own, total)` generics counts of def `p` from the collected tables (what `SWorld::build` records).
 fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
@@ -609,7 +609,7 @@ pub type Scopes = FxMap<u32, Vec<u32>>;
 
 /// Every module that holds a fn: the modules `Facts::scope_traits` covers (the demand-driven path: any body may be
 /// asked for later).
-pub fn fn_modules(d: &Dump<'_>) -> HashSet<u32> {
+pub fn fn_modules(d: &Dump<'_>) -> FxSet<u32> {
     d.defs.iter().filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE).map(|x| x.module).collect()
 }
 
@@ -654,7 +654,7 @@ impl ScopeIndex {
     }
 
     /// Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
-    fn visible(&self, c: u32, seen: &mut HashSet<u32>, out: &mut Vec<u32>) {
+    fn visible(&self, c: u32, seen: &mut FxSet<u32>, out: &mut Vec<u32>) {
         if !seen.insert(c) {
             return;
         }
@@ -666,20 +666,20 @@ impl ScopeIndex {
 
     /// Traits in scope in each module of `want`: explicit entries, glob targets, the crate prelude (crates with a
     /// `#[prelude_import]` glob apply it to every module; `preludes` are found by path).
-    pub fn modules(&self, want: HashSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
+    pub fn modules(&self, want: FxSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
         let [core_prelude, std_prelude] = preludes;
         let mut out = Scopes::default();
         for m in want {
             let mut set: Vec<u32> = vec![];
-            self.visible(m, &mut HashSet::new(), &mut set);
+            self.visible(m, &mut FxSet::default(), &mut set);
             if let Some(&kr) = self.crate_of_module.get(&m) {
                 if let Some(p) = self.prelude.get(&kr) {
-                    self.visible(*p, &mut HashSet::new(), &mut set);
+                    self.visible(*p, &mut FxSet::default(), &mut set);
                 }
                 let name = d.c.specs.get(kr as usize).map_or("", |c| c.name.as_str());
                 let pre = if name == "core" || name == "alloc" { core_prelude } else { std_prelude };
                 if let Some(p) = pre {
-                    self.visible(p, &mut HashSet::new(), &mut set);
+                    self.visible(p, &mut FxSet::default(), &mut set);
                 }
             }
             set.sort_unstable();
@@ -694,7 +694,7 @@ impl ScopeIndex {
         let mut exported = Scopes::default();
         for &c in globbed {
             let mut set: Vec<u32> = vec![];
-            self.visible(c, &mut HashSet::new(), &mut set);
+            self.visible(c, &mut FxSet::default(), &mut set);
             set.sort_unstable();
             set.dedup();
             exported.insert(c, set);

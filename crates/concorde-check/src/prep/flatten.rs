@@ -154,7 +154,7 @@ impl<'a> Flattener<'a> {
         // A root of size 0 (an empty parse of the expansion) would never advance.
         while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
             out.push(r as usize);
-            r += a.size[r as usize];
+            r = r.saturating_add(a.size[r as usize]);
         }
         Some(out)
     }
@@ -217,7 +217,7 @@ impl<'a> Flattener<'a> {
                                 if self.b.parent[c as usize] == parent {
                                     last = Some(c);
                                 }
-                                c += self.b.size[c as usize];
+                                c = c.saturating_add(self.b.size[c as usize].max(1));
                             }
                             if let Some(l) = last {
                                 if self.b.kind[l as usize] == k::STMT_EXPR {

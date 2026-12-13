@@ -74,7 +74,7 @@ impl ArenaView<'_> {
         std::iter::from_fn(move || {
             (c < end).then(|| {
                 let r = c;
-                c += self.size[c] as usize;
+                c = c.saturating_add((self.size[c] as usize).max(1));
                 r
             })
         })

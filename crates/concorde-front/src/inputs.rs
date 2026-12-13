@@ -71,7 +71,7 @@ fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
                 found[i] |= t == *n;
             }
         }
-        c += size[c as usize];
+        c = c.saturating_add(size[c as usize].max(1));
     }
     found
 }

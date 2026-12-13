@@ -23,7 +23,7 @@ fn generics_lookup(a: &Arena, t: &Tables, def: u32, ns: u32, name: u32) -> u32 {
                 return res::def(d);
             }
         }
-        c += a.size[c as usize];
+        c = c.saturating_add(a.size[c as usize].max(1));
     }
     0
 }
@@ -246,7 +246,7 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
             if a.kind(c) == k::PATH_SEG as u32 && sw.len() < 16 {
                 sw.push(seg_word(a, &t.wk, c, cr));
             }
-            c += a.size[c as usize];
+            c = c.saturating_add(a.size[c as usize].max(1));
         }
         let hd = a.head[node as usize];
         let qself = (hd & 0xFFFF) == k::TY_PATH as u32 && (hd >> 16) & k::F_QSELF != 0;

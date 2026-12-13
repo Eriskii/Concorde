@@ -255,10 +255,10 @@ impl Solver<'_> {
         }
         // builtin
         let lkind = self.w.lk(tr);
-        if lkind != 0 {
-            if let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty()) {
-                a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
-            }
+        if lkind != 0
+            && let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty())
+        {
+            a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
         }
         // object
         if self.tcx.kind(goal[0]) == tk::DYN {

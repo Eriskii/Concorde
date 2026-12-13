@@ -151,7 +151,6 @@ impl Solver<'_> {
                     let own = args[ntr..].to_vec();
                     match self.leaf_impl(sel.rec, sel.args, item) {
                         Some((r, mut a)) => {
-                            if r != sel.rec {}
                             let leaf = self.w.assoc_like(self.w.impls[r as usize].def, item).unwrap();
                             a.extend_from_slice(&own);
                             let t = self.w.ty_of[leaf as usize];

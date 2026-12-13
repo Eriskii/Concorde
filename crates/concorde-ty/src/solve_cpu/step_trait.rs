@@ -118,10 +118,10 @@ impl Solver<'_> {
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
-                if asm.cands.len() == 1 {
-                    if let Some(a) = self.lone(tr, &goal, asm.cands[0], env) {
-                        return Step::Done(a);
-                    }
+                if asm.cands.len() == 1
+                    && let Some(a) = self.lone(tr, &goal, asm.cands[0], env)
+                {
+                    return Step::Done(a);
                 }
                 Box::new(TraitWork {
                     last: vec![None; asm.cands.len()],

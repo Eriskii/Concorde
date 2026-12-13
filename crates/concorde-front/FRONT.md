@@ -15,7 +15,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |
 | `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of the front (the driver flattens every body there, `concorde_check::prep::preflat`) |
-| `bodies` | expand -> splice | with `Options::bodies`: every body leaf (`FN_BODY`, `CONST_INIT` of a fn, const or static, also one the header parser or a macro filled in place) parsed and expanded, round by round for the bodies of items declared inside bodies |
+| `bodies` | expand -> splice | with `Options::bodies`: every body leaf (`FN_BODY`, `CONST_INIT` of a fn, const or static, also one the header parser or a macro filled in place) parsed and expanded, round by round for the bodies of items declared inside bodies; also a header's array length, discriminant or const argument that declares a macro (`macro_rules!` among its tokens), so the bodies see it (the others wait for the checker's signature consts) |
 
 Changes outside this crate: `concorde-lex` pre-seeds the names (`sym::S_*`, ids 60..135, `N_KEYWORD_SYMS` stays 60 for the
 parser's classes), `LexOutput::from_columns`; `concorde-load` reserved names skip pre-seeded ones; `concorde-ty` `LK` 16 -> 32

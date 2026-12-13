@@ -2167,7 +2167,9 @@ corpus (all 46 programs, `cargo_corpus.py`): 32 pass with main adbeec2's binary 
     cargo corpus's `p04_zerocopy` rejected at the merge with main (main built it: the error was silent there). A clause
     is global when none of its arguments holds a parameter, a variable, a projection, an opaque type or an error (a const
     argument keeps it out): an opaque type's bounds, clauses of its environment, are rustc's alias bounds, which beat
-    blanket impls (m4 `f90_ambiguous_open_impl_params`).
+    blanket impls (m4 `f90_ambiguous_open_impl_params`). A global bound with an associated-type binding stays (`where
+    B: A<X = i32>` under `trivial_bounds`: rustc normalizes `<B as A>::X` by it, to `i32`; tests/ui
+    `trivial-bounds/trivial-bounds-inconsistent-projection.rs`, met by the final sweep).
 667. **A pointer cast whose target pointee is unknown only in part takes the source's** (`fire_cast`): `$var as *const
     Receiver<_> as *const u8` in crossbeam's `select!` left the `_` undecided, a type error once main's mc1 merge
     (tuple elements of an assignment checked against the place) made the cargo corpus's `c38_crossbeam_channel` build

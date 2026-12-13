@@ -345,13 +345,19 @@ impl Solver<'_> {
         // docs/TYPES.md rule 666.
         if a.cands.iter().any(|c| c.kind == CandKind::Impl) && a.cands.iter().any(|c| c.kind == CandKind::Env) {
             let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
+            // (A global bound with an associated-type binding, `where B: A<X = i32>` under `trivial_bounds`, is kept:
+            // rustc normalizes `<B as A>::X` by it, to `i32`, not by the impl.)
+            let bound = |args: u32| {
+                cl.iter()
+                    .any(|c| matches!(*c, Clause::Proj { item, args: a, .. } if a == args && self.w.parent(item) == tr))
+            };
             let global: Vec<bool> = a
                 .cands
                 .iter()
                 .map(|c| {
                     c.kind == CandKind::Env
                         && match cl.get(c.id as usize) {
-                            Some(&Clause::Trait { args, .. }) => self.tcx.list(args).iter().all(|&x| {
+                            Some(&Clause::Trait { args, .. }) if !bound(args) => self.tcx.list(args).iter().all(|&x| {
                                 x != 0
                                     && x & crate::consts::CONST_TAG == 0
                                     && self.tcx.flags(x)

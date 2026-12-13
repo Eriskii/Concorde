@@ -2017,6 +2017,44 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `body_traits`, as for a fn's body): displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
     for E { .. a.__displaydoc_display() .. } }` was "method not found". M4 `f90_trait_in_const_body`.
 
+### Found by differential fuzzing (agent "fuzz", 2026-12-13; rules 780-799 are fuzz's)
+
+The fuzzer (`crates/concorde-driver/tools/fuzz/`, `docs/LOWER.md` "Differential fuzzing") builds random programs with
+rustc and Concorde and compares what they print.
+
+780. **The operand of a borrow has the borrow's expected referent as its expected type, when that is sized**
+    (`genr.rs`, `ref_operand_expects`; `fire_basic.rs`, `fire_coerce`; rustc's `check_expr_addr_of` with
+    `Expectation::rvalue_hint`): a plain block with a tail, an `if` with `else` or a `match` under `&` / `&mut` is
+    marked (`Chk::ref_expect`); a block's tail becomes a coercion site to the block's type, and the tail or the arms
+    wait in phase 0 for that type when they could coerce (a pointer, a box, a fn item or closure: `c = 1`, and for arms
+    `arm_of_ref_operand`). When the borrow coerces to `&Y` / `&mut Y` with `Y` known and not a slice, `str`, `dyn` or
+    parameter, the operand's type is `Y` first (`borrow_of_ref_operand`), so the tail or arms unsize to it.
+    `h(&mut { Box::new(D(1)) })` against `&mut Box<dyn Tr>`: the block was `Box::new`'s `Box<?T>`, the borrow's
+    coercion (no unsizing through `&mut`) made `?T` the object type, and the `Box::<dyn Tr>::new` instance that could
+    not be compiled trapped when called; `&mut if c { Box::new(a) } else { Box::new(b) }` likewise. An unsized
+    referent (`&{ [1u8, 2] }` as `&[u8]`) is no expectation: the operand keeps its type and the borrow unsizes. M4
+    `f91_borrow_operand_expected`.
+781. **An `if` / `match` / block in an expected position takes the position's type before its arms decide it**
+    (`genr_ctl.rs`, `gen_block`, `gen_if`, `gen_match` with `tuple_expected`; `fire_basic.rs`, `fire_coerce`,
+    `expected_node`): an argument, a field's value, an array or tuple element, `Some(..)`'s argument, the value of an
+    assignment (rustc's `check_expr_with_expectation` with `ExpectHasType`, the arms its `CoerceMany`). Such a node is
+    marked (`Chk::ref_expect`); a block's tail becomes a coercion site to the block's type (`c = 7`), and the tail or
+    an arm waits in phase 0 for that type when it could unsize (a reference, a raw pointer, a box or another
+    `CoerceUnsized` ADT; fn items and closures meet by `arm_lub` as before); the site the node meets unifies its
+    type with a known target first. `f(if c { Box::new(D(1)) } else { Box::new(S("x")) })` against `Box<dyn Debug>`,
+    `&[if c { .. } else { .. }]` against `&[Box<dyn Debug>]`, `H { f: if c { .. } else { .. } }`: the first arm made
+    the `if` a `Box<D>`, the second (a `Box<S>`) was stored as one (a mismatch the checker counts and does not
+    report), and the program printed the wrong value through the wrong vtable. M4 `f91_arms_expected_type`.
+782. **A call in an expected position coerces an argument to the input its expected output gives** (`fire_call.rs`,
+    `call_args`, `c = 8`; `fire_basic.rs`, `arg_of_expected_call`, `release_expected_call`; rustc's
+    `expected_inputs_for_expected_output`): an argument whose input is a variable `?T` of the output (`Some(x)`,
+    `gid(x)`, `Box::new(x)`) waits through phase 0 and the first half of phase 1, when it could unsize, for the call's
+    output to meet its expected type (the call node is marked; its site unifies a still unknown output with a known
+    target, as for rule 781). `h(gid(Some(gbox(D(5)))))` against `Option<Box<dyn Tr>>`: `Some`'s `?T` was the
+    argument's `Box<D>`, an 8-byte option passed where a 16-byte one was read (SIGSEGV). A site that decides nothing
+    of `?T` (an unsizing to `Box<dyn ..>` or `Box<[U]>`: rustc has no sized expected input there) releases the call,
+    and the arguments decide as before. `CONCORDE_EXPECT_CALLS=0` turns the rule off. M4 `f91_call_expected_inputs`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

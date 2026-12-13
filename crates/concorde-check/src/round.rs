@@ -197,6 +197,8 @@ impl<'w> Chk<'w> {
             async_ret: FxMap::default(),
             closures: vec![],
             tail_coerce: vec![false; nn],
+            ref_expect: FxMap::default(),
+            ref_expect_calls: crate::dbg::expect_calls(),
             padj: FxMap::default(),
             pover: FxMap::default(),
             pmut: Default::default(),

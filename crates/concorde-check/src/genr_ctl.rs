@@ -53,6 +53,18 @@ impl Chk<'_> {
 
     pub fn gen_block(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
+        // A plain block with a tail in an expected position (an argument, a field's value, an array element: rule
+        // 781) coerces its tail to its type, which the position's coercion site decides first.
+        let gn = self.g(bi, n);
+        if !self.tail_coerce[gn as usize]
+            && b.fl(n) & (k::F_TRY | k::F_CONST | k::F_BLOCK_LABEL) == 0
+            && Self::coro_block_flavor(b, n).is_none()
+            && b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+            && self.tuple_expected(bi, n)
+        {
+            self.tail_coerce[gn as usize] = true;
+            self.ref_expect.insert(gn, ());
+        }
         let mut t = self.ty[self.g(bi, n) as usize];
         if b.fl(n) & (k::F_UNSAFE | k::F_CONST) != 0 && b.fl(n) & (k::F_BLOCK_LABEL | k::F_TRY) != 0 {
             self.unsupported(bi, "block form");
@@ -84,12 +96,21 @@ impl Chk<'_> {
                 {
                     // The expected type reaches a nested block / `if` / `match` tail: its arms coerce to that type.
                     self.unify(t, et);
+                    let ge = self.g(bi, e);
                     if tail_kind == k::E_BLOCK {
-                        let ge = self.g(bi, e);
                         self.tail_coerce[ge as usize] = true;
+                    }
+                    // (A borrow's operand, rule 780: the nested tail or arms wait for the referent too.)
+                    if self.ref_expect.contains_key(&self.g(bi, n)) {
+                        self.ref_expect.insert(ge, ());
                     }
                 } else if labeled || self.tail_coerce[self.g(bi, n) as usize] {
                     self.coerce_site(bi, self.g(bi, e), et, t);
+                    // An expected block (rules 780, 781): the tail waits in phase 0 for the block's type when it could
+                    // unsize (`c = 7`).
+                    if !labeled && self.ref_expect.contains_key(&self.g(bi, n)) {
+                        self.pend.last_mut().unwrap().c = 7;
+                    }
                 } else {
                     self.unify(t, et);
                 }
@@ -228,6 +249,10 @@ impl Chk<'_> {
     pub fn gen_if(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
+        // In an expected position (rule 781) the arms wait for the type the position gives (`fire_coerce`).
+        if b.fl(n) & k::F_HAS_ELSE != 0 && self.tuple_expected(bi, n) {
+            self.ref_expect.insert(g, ());
+        }
         let t = self.ty[g as usize];
         let cs = b.kid_list(n);
         let has_else = b.fl(n) & k::F_HAS_ELSE != 0;
@@ -253,6 +278,11 @@ impl Chk<'_> {
 
     pub fn gen_match(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
+        // In an expected position (rule 781) the arms wait for the type the position gives (`fire_coerce`).
+        if b.kid_list(n).len() > 1 && self.tuple_expected(bi, n) {
+            let g = self.g(bi, n);
+            self.ref_expect.insert(g, ());
+        }
         let t = self.ty[self.g(bi, n) as usize];
         let kids = b.kid_list(n);
         let st = self.ty[self.g(bi, kids[0]) as usize];

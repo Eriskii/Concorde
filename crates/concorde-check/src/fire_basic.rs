@@ -10,6 +10,90 @@ use concorde_ty::solve_cpu::Status;
 
 impl Chk<'_> {
     /// Does the block node `g` end in a tail expression (rustc then types it by the coercion of the tail)?
+    /// Whether node `g` is a borrow (through parentheses) whose operand waits for the borrow's expected referent
+    /// (`Chk::ref_expect`, rule 780).
+    fn borrow_of_ref_operand(&self, g: u32) -> bool {
+        if g == NONE {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut n = g - base;
+        while b.kind[n as usize] == k::E_PAREN {
+            n = b.kid_list(n)[0];
+        }
+        if b.kind[n as usize] != k::E_REF || b.fl(n) & k::F_REF_RAW != 0 {
+            return false;
+        }
+        let mut o = b.kid_list(n)[0];
+        while b.kind[o as usize] == k::E_PAREN {
+            o = b.kid_list(o)[0];
+        }
+        self.ref_expect.contains_key(&(base + o))
+    }
+
+    /// A call (through parentheses) whose arguments waited for its expected output (rule 782) meets an unsizing site
+    /// that decides nothing of them: they decide.
+    fn release_expected_call(&mut self, g: u32) {
+        if g == NONE || self.ref_expect.is_empty() {
+            return;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut n = g - base;
+        while b.kind[n as usize] == k::E_PAREN {
+            n = b.kid_list(n)[0];
+        }
+        if matches!(b.kind[n as usize], k::E_CALL | k::E_METHOD) {
+            self.ref_expect.remove(&(base + n));
+        }
+    }
+
+    /// Whether node `g` is an argument of a call whose arguments wait for its expected output (rule 782).
+    fn arg_of_expected_call(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let p = b.parent[(g - base) as usize];
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && self.ref_expect.contains_key(&(base + p))
+    }
+
+    /// Whether node `g` (through parentheses) is a block, `if` or `match` in an expected position (rule 781), or a
+    /// call whose arguments wait for its expected output (rule 782).
+    fn expected_node(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut n = g - base;
+        while b.kind[n as usize] == k::E_PAREN {
+            n = b.kid_list(n)[0];
+        }
+        self.ref_expect.contains_key(&(base + n))
+    }
+
+    /// Whether node `g` is an arm of an `if` / `match` that waits for its expected type (rules 780, 781).
+    fn arm_of_ref_operand(&self, g: u32) -> bool {
+        if g == NONE || self.ref_expect.is_empty() {
+            return false;
+        }
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let mut p = b.parent[(g - base) as usize];
+        if p != NONE && b.kind[p as usize] == k::ARM {
+            p = b.parent[p as usize];
+        }
+        p != NONE && matches!(b.kind[p as usize], k::E_IF | k::E_MATCH) && self.ref_expect.contains_key(&(base + p))
+    }
+
     pub fn block_has_tail(&self, g: u32) -> bool {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
@@ -278,6 +362,13 @@ impl Chk<'_> {
             eprintln!("coerce node {} phase {} from {} to {}", p.node, self.phase, pr.ty(a), pr.ty(b));
         }
         if self.is_infer(from) {
+            // An `if` / `match` / block in an expected position (rule 781) whose type is not decided yet: the site's
+            // target is its expected type, which its arms or tail coerce to (rustc checks it with that expectation).
+            let to0 = self.shallow(p.b);
+            if !self.is_infer(to0) && self.expected_node(p.node) {
+                self.unify_now(p.a, p.b);
+                return self.fire_coerce(i);
+            }
             // Both sides unknown, or only the target known: the source decides when it is known.
             if self.phase >= 1 {
                 // A call or method call not resolved yet: rustc has its type before it coerces, so the target does
@@ -338,6 +429,30 @@ impl Chk<'_> {
             }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
+        }
+        // An arm of an `if` / `match` that is a borrow's operand (rule 780) waits in phase 0 for the referent the borrow
+        // gives it, when it could coerce (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`).
+        // An arm of an `if` / `match` in an expected position (a borrow's operand, an argument, a field's value, an
+        // array element: rules 780, 781) waits in phase 0 for the type the position gives it, when it could unsize
+        // (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`; `f(if c { Box::new(D) } else {
+        // Box::new(S) })` against `Box<dyn Debug>`: the first arm decided the `if`'s type and the second was stored as
+        // that type). A block's tail does the same (`c = 7`). Fn items and closures meet by their own rule (`arm_lub`).
+        let unsizes = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+            || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1])));
+        if tk_ == tk::INFER && self.phase == 0 && unsizes && (p.c == 7 || (p.c == 4 && self.arm_of_ref_operand(p.node)))
+        {
+            return Fire::Wait;
+        }
+        // An argument of a call in an expected position whose input is in the output (rule 782, `c = 8`): it waits for
+        // the expected output to decide the input, through phase 0 and the first half of phase 1, unless the site
+        // the call meets released it (an unsizing to `Box<dyn ..>` decides nothing of `?T`).
+        if tk_ == tk::INFER
+            && (self.phase == 0 || self.pat_hold)
+            && unsizes
+            && p.c == 8
+            && self.arg_of_expected_call(p.node)
+        {
+            return Fire::Wait;
         }
         if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::FN_DEF | tk::CLOSURE) {
             // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
@@ -414,6 +529,17 @@ impl Chk<'_> {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let m = tk_ == tk::REF_MUT;
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
+                // The operand of the borrow has the target's referent as its expected type when that is sized (rule
+                // 780, rustc's `check_expr_addr_of`): a block's tail or an `if`'s / `match`'s arms coerce to it
+                // (they waited for it, `ref_expect`).
+                if self.is_infer(sa)
+                    && !self.is_infer(sb)
+                    && !matches!(self.kind(sb), tk::SLICE | tk::STR | tk::DYN | tk::PARAM)
+                    && self.borrow_of_ref_operand(p.node)
+                {
+                    self.unify_now(a, b);
+                    return self.fire_coerce(i);
+                }
                 // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
                 // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
                 // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
@@ -699,7 +825,11 @@ impl Chk<'_> {
                 Fire::Done
             }
             // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
-            (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => Fire::Wait,
+            // (A call whose arguments waited for this, rule 782, lets them decide it.)
+            (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => {
+                self.release_expected_call(p.node);
+                Fire::Wait
+            }
             (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
                 let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
@@ -721,6 +851,9 @@ impl Chk<'_> {
                 // result of `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>`, against `PtrWrapper<dyn Fn(u32) -> u32>`).
                 // A literal's `{integer}` is sized and stays an unsizing (`Box<{integer}>` to `Box<dyn Bar>`).
                 if self.is_infer(sx) && self.phase == 0 {
+                    // (A call whose arguments waited for this, rule 782, lets them decide `?T`: an unsized target
+                    // pointee is no expected input in rustc.)
+                    self.release_expected_call(p.node);
                     return Fire::Wait;
                 }
                 if self.is_infer(sx) && !self.is_lit_var(sx) {

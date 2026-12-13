@@ -47,3 +47,16 @@ pub fn on(i: usize) -> bool {
         s => s == 2,
     }
 }
+
+/// Rule 782 (`docs/TYPES.md`): on unless `CONCORDE_EXPECT_CALLS=0`.
+pub fn expect_calls() -> bool {
+    static S: AtomicU8 = AtomicU8::new(0);
+    match S.load(Ordering::Relaxed) {
+        0 => {
+            let v = std::env::var_os("CONCORDE_EXPECT_CALLS").is_none_or(|x| x != "0");
+            S.store(1 + v as u8, Ordering::Relaxed);
+            v
+        }
+        s => s == 2,
+    }
+}

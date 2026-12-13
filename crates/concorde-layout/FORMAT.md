@@ -57,8 +57,11 @@ print::layout_fields(&Layout)                  the oracle's text, field by field
 
 ## Coroutines
 
-`Kind::Coroutine(captures, body)`: the captures in order, a `u32` state, then a 16-aligned body area of `body` bytes,
-laid out linearly (no field reordering). The body area holds the coroutine body's objects and its saved frame
-(`concorde-lower` `coro.rs`), so its size comes from lowering: `HeaderCx::coro_body` maps a coroutine type to it, and a
-coroutine type not in the map has no layout (`Kind::Bad`). Sizes therefore differ from rustc's (which saves only the
-locals live across a suspension, overlapped per suspend point).
+`Kind::Coroutine(captures, shape)`, `calc_coro.rs`: a port of `rustc_abi::layout::coroutine` (rustc 1.99.1). The
+`CoroShape` is what lowering measures (`concorde-lower` `coro_live.rs`, rustc's `StateTransform`): the saved locals
+(size, alignment, niche), the locals live at each suspension point (variant `3 + k`) and their storage conflicts.
+`coroutine_layout` decides eligibility (a local in more than one variant, or the one with more conflicts of a
+conflicting pair, is promoted; with fewer than two variants in use, all are), lays the prefix out with `univariant`
+(the captures, the tag of `fit_unsigned(3 + suspension points - 1)`, the promoted locals; reordered) and each variant
+`Prefixed` after it, and returns the offset of each saved local and of the tag. The layout's fields are the captures and
+the tag; it has no niche (#63818). A coroutine type not in `HeaderCx::coro_body` has no layout (`Kind::Bad`).

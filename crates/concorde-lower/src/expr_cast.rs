@@ -259,7 +259,9 @@ impl Fx<'_, '_, '_> {
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
             k::E_REPEAT => self.promotable_expr(kids[0], nested),
             k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => {
+                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
+            }
             // Constructors, and `#[rustc_promotable]` const fns (`&RawWakerVTable::new(clone::<W>, ..)` in
             // `Waker::from`), of constant arguments.
             k::E_CALL => {
@@ -408,13 +410,14 @@ impl Fx<'_, '_, '_> {
     /// The discriminant value of the enum at `pl` and its IR type: `I64` (signed values sign-extended), or `I128` for a
     /// 128-bit discriminant type (`repr(u128)`).
     pub fn discr_value(&mut self, pl: Pl, t: u32) -> R<(Slot, u8)> {
-        // A coroutine's discriminant is its state (`coro.rs`: rustc's numbering, a `u32`).
+        // A coroutine's discriminant is its tag (`coro.rs`: rustc's numbering, the smallest unsigned integer).
         if let Kind::Coroutine(caps, _) = self.cx.kind_of(t) {
             let tl = self.tl(t)?;
             let off = self.field_off(&tl, 0, caps.len())?;
-            let s = self.ld(pl.at(off), TY_I32);
+            let tag = self.coro_tag_ty(t)?;
+            let s = self.ld(pl.at(off), tag);
             let w = self.tmp(TY_I64);
-            self.b.op(OP_ZEXT, TY_I64, TY_I32 as u16, w, s, 0);
+            self.b.op(OP_ZEXT, TY_I64, tag as u16, w, s, 0);
             return Ok((w, TY_I64));
         }
         let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("discriminant of a non-ADT".into()) };

@@ -15,11 +15,11 @@ pub const SCRATCH: u32 = 256;
 /// One slot operand of an op: field (0 `d`, 1 `a`, 2 `b`), bytes accessed, read or written, reach limit (the
 /// offset plus the bytes must not pass it).
 #[derive(Clone, Copy)]
-struct Opnd {
-    field: u8,
-    size: u32,
-    input: bool,
-    lim: u32,
+pub struct Opnd {
+    pub field: u8,
+    pub size: u32,
+    pub input: bool,
+    pub lim: u32,
 }
 
 fn tsz(ty: u8) -> u32 {
@@ -36,7 +36,8 @@ fn reach(size: u32) -> u32 {
     }
 }
 
-fn operands(op: &Op) -> Vec<Opnd> {
+/// The slot operands of `op` (`CopyN`'s frame ranges and `FrameAddr`'s target are not among them).
+pub fn operands(op: &Op) -> Vec<Opnd> {
     let t = tsz(op.ty);
     let sub = (op.flags & 7) as u8;
     let i = |field, size| Opnd { field, size, input: true, lim: reach(size) };

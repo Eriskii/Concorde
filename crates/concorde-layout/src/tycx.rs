@@ -50,9 +50,9 @@ pub enum Kind<T> {
     Tuple(Vec<T>),
     /// The types of the captures, in order.
     Closure(Vec<T>),
-    /// A coroutine (`concorde_ty::consts::coro`): its captures in order, then a `u32` state, then `body` bytes
-    /// (16-aligned) that hold the body's locals and saved frame while it is suspended (lowering measures them).
-    Coroutine(Vec<T>, u64),
+    /// A coroutine (`concorde_ty::consts::coro`): its captures in order, and what its body saves while suspended
+    /// (lowering measures it: `calc_coro`).
+    Coroutine(Vec<T>, std::rc::Rc<crate::calc_coro::CoroShape>),
     Adt(Rc<Adt<T>>),
     /// A pattern type: the base type with its scalar's valid range replaced.
     Pat(T, WrappingRange),

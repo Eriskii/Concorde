@@ -108,7 +108,7 @@ impl Fx<'_, '_, '_> {
         let p = self.obj(tl.size.max(16).next_multiple_of(8), tl.align.max(8));
         self.zero(p, tl.size.max(16).next_multiple_of(8));
         self.store_v(p, v, &tl);
-        Ok(self.addr(p))
+        Ok(self.addr_as(p, crate::coro_live::EV_USE))
     }
 
     /// The value of type `t` in memory at `p` (a C result), loaded.

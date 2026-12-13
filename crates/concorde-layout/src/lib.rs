@@ -3,6 +3,7 @@
 
 pub mod abi;
 mod calc;
+pub mod calc_coro;
 mod calc_enum;
 mod calc_union;
 pub mod compare;

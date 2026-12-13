@@ -457,7 +457,7 @@ impl Fx<'_, '_, '_> {
         }
         // A string literal against a `str` place (`deref_patterns`).
         if self.cx.tkind(ty) == tk::STR && self.tb.body.lit[pat as usize] == concorde_check::ast::lit::STR {
-            let d = self.addr(pl);
+            let d = self.addr_as(pl, crate::coro_live::EV_USE);
             return self.compare_bytes(pat, d, Some(pl.meta.ok_or("str place without a length")?), fail);
         }
         if self.tb.body.lit[pat as usize] == concorde_check::ast::lit::BYTESTR {
@@ -504,7 +504,7 @@ impl Fx<'_, '_, '_> {
             tk::SLICE => Some(place.meta.ok_or("byte string pattern against a slice without a length")?),
             _ => return Err(format!("byte string pattern against {}", self.cx.show(t))),
         };
-        let d = self.addr(place);
+        let d = self.addr_as(place, crate::coro_live::EV_USE);
         self.compare_bytes(pat, d, len, fail)
     }
 

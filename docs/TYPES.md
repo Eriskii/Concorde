@@ -1903,6 +1903,36 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
 
 
+### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
+
+700. **An evaluation that leaves impl parameters open is ambiguous while the goal has inference variables**
+    (concorde-ty `solve_cpu/step_trait.rs`, `step_cand.rs` `cand_answer`): a lone impl whose evaluation is ambiguous,
+    or holds with an impl parameter bound only to a variable of the candidate (a projection of the goal's variables,
+    `<?I as Stream>::Token`, normalized to one), was an error (`Why::Unbound`), which the method probe read as "not
+    applicable". With variables in the goal it is now `Ambig` with the candidate's bindings of the goal's variables
+    (rustc's ambiguous evaluation); without, it stays the error (T1 lowered something short). winnow's tuple impl
+    `Parser<I, (O1, O2), E> for (P1, P2)` with `P1` the opaque type of `opt(b"..")` or `opt(one_of(..))`: toml_edit's
+    `(..).void()` and `(..).take()` were "method not found". M4 `f90_ambiguous_open_impl_params`.
+701. **`?` waits for a closure's return type** (`fire_basic.rs`, `fire_try`): when the operand is a `Result` whose
+    error type is unknown and the target (the closure's return type) is still a variable, the item waits through
+    phase 0, then meets the target's error type (directly, or through `F: From<E>`, rule 573), as rustc's
+    `FromResidual` obligation waits for the return type. winnow's `dispatch!` closure (`let c = peek(any)
+    .parse_next(i)?; match c { .. }`, arms of `Result<_, ErrMode<ContextError>>`) left `Result<u8, _>`. M4
+    `f90_try_in_closure_waits`.
+702. **An opaque type's environment has its supertraits' bindings, and autoderef steps through its `Deref` bound**
+    (concorde-ty `solve_cpu/opaque.rs`, `env_with_opaques`, as `env.rs` elaborates where-clauses with `super_projs`;
+    `fire_basic.rs`, `deref_step`): zerocopy's `fn as_byte_slice(&self) -> &impl ByteSlice` with `trait ByteSlice:
+    Deref<Target = [u8]>`: `b.deref().as_ptr()` was "method not found: .cast on _" (rand_chacha through ppv-lite86,
+    zerocopy) and `b.len()` found nothing. M4 `f90_opaque_supertrait_binding`.
+703. **An impl header's array length that names a const item** (`prep/anon.rs`, `len_item`, `item_value`): the header
+    lowering leaves `impl From<Hash> for [u8; OUT_LEN]` an error const (the header resolver has no `Res` for the
+    tokens of an `ARRAY_LEN` leaf), so the impl took no part in selection and its items' `Self`, `&self` had no
+    layout (blake3: "layout of [u8; {unsupported:const-expr}]"). The leaf's one identifier is looked up as a value
+    entry of the impl's module (a `use`d name is one; glob imports and preludes are not looked at); the const's value
+    when its initializer is one of literals, else `[UNEVAL, item, 0, CONST_ITEM]`. Impls are rewritten before the
+    other defs, and `Self` paths and the self parameters of their items take the new self type. M4
+    `f90_impl_header_const_len`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

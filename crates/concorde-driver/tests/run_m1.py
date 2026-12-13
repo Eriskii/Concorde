@@ -257,9 +257,12 @@ def main():
                 break
             print("  note: %s: concorde died at launch (%s, no output); retrying"
                   % (name, "signal %d" % -crc if crc < 0 else "exit %d" % crc))
+        if crc == "timeout":
+            fails.append((name, "BUILD: timed out after 120 s (a GPU lock held by another process counts)")); continue
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
-            fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue
+            how = "signal %d" % -crc if crc < 0 else "exit %d" % crc
+            fails.append((name, "BUILD (%s): %s" % (how, first[0] if first else cerr[-300:]))); continue
         mrc, mout, merr = run([mine] + run_args, env=penv)
         if pset == "m11":
             rout, mout = norm_test(rout), norm_test(mout)

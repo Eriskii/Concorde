@@ -253,6 +253,7 @@ pub fn compile(
     }
     let mut rejected = vec![];
     let be = CpuBackend::new().dead_strip(strip());
+    codegen_repeat(&be, m, out);
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
@@ -322,4 +323,38 @@ pub fn compile(
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
+}
+
+/// Development aid (`CONCORDE_CODEGEN_REPEAT=N`): before the real back end run, runs it N times on the same module into
+/// a file beside the output and prints each run's wall time and a hash of the file, so that a change to the back end's
+/// machinery can be timed alone (and shown to write the same file), without the rest of the build's noise.
+fn codegen_repeat(be: &CpuBackend, m: &concorde_codegen::ir::ModuleBuf, out: &str) {
+    let Some(n) = std::env::var("CONCORDE_CODEGEN_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+    let path = format!("{out}.repeat");
+    let (mut walls, mut hashes) = (vec![], vec![]);
+    for i in 0..n {
+        let t = std::time::Instant::now();
+        let r = be.compile_collect(m, &path);
+        let wall = t.elapsed().as_secs_f64() * 1e3;
+        let hash = std::fs::read(&path).map_or(0, |b| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            b.hash(&mut h);
+            h.finish()
+        });
+        eprintln!(
+            "[codegen repeat] run {i}: {wall:.2} ms{}, file {hash:016x}",
+            if r.is_ok() { "" } else { " (failed)" }
+        );
+        walls.push(wall);
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_file(&path);
+    walls.sort_by(f64::total_cmp);
+    if let (Some(min), Some(med)) = (walls.first(), walls.get(walls.len() / 2)) {
+        eprintln!("[codegen repeat] min {min:.2} median {med:.2} ms, {} distinct files", hashes.len());
+    }
 }

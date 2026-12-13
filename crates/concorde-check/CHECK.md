@@ -25,6 +25,7 @@ final report of the task that built it; reproduce with the example below).
 | `prep/deleg`, `prep/deleg_body` | fn delegation (`reuse`): the delegated fns' signatures, generics and where-clauses after the other post-passes (`synth_deleg`), their bodies at preparation (`deleg_body`, `finish`); `docs/TYPES.md` rules 180-188 |
 | `prep/for_await` | `for await` flattened into `into_async_iter`, a loop and an awaited `poll_fn` of `poll_next`, its well-known paths resolved by `resolve_flat` (rule 189) |
 | `errors` | type errors per body (`docs/TYPES.md`, rules 240-259, 500-519, 660-679): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. Errors of the groups that are off by default carry `ek::LENIENT` (`Chk::type_err_off`, `Chk::lenient`; recorded only for `CONCORDE_TYPE_ERRORS`): listed, never making a body unclean (rule 500). |
+| `gpu2` | the GPU-first checker's core operations as whole-build passes (docs/GPU-FIRST.md): bulk interning (`intern`), method probing as a join (`probe`), their twins, kernels and the real-build workloads (`dump`, `CONCORDE_GPU2_DUMP`); off the build path |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
 ## Rounds

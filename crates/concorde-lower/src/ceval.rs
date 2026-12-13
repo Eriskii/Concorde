@@ -65,7 +65,38 @@ pub struct Scratch {
 /// scratch module and an interpreter stack). A deeper one is evaluated from the outermost's explicit stack instead.
 const NEST: usize = 8;
 
+/// A scratch module's capacity.
+const SCRATCH_CAPS: Caps = Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 };
+
 impl Scratch {
+    /// `n` scratch modules and interpreter stacks made ahead (`crate::Ahead`, while the bodies are checked), with the
+    /// pages a first evaluation writes faulted in: the starting context's evaluations (the thread-locals' initial
+    /// values, the first const evaluation of the build, nesting three deep) then make none, which cost about as much
+    /// as lowering what they run.
+    pub fn ahead(ctx: &concorde_gpu::MetalContext, n: usize) -> R<Scratch> {
+        const TOUCH: usize = 256 << 10;
+        let mut s = Scratch::default();
+        for _ in 0..n {
+            let mut m = ModuleBuf::new(ctx, SCRATCH_CAPS)?;
+            let per = |size: usize| (16 << 10) / size;
+            let ops = m.ops.as_mut_slice();
+            let n_ops = ops.len().min(TOUCH / std::mem::size_of::<Op>());
+            for o in ops[..n_ops].iter_mut().step_by(per(std::mem::size_of::<Op>())) {
+                *o = Op::default();
+            }
+            for x in [m.func_first_op.as_mut_slice(), m.block_first_op.as_mut_slice()] {
+                let n = x.len().min(TOUCH / 4);
+                for w in x[..n].iter_mut().step_by(per(4)) {
+                    // SAFETY: a valid reference; volatile so that the write of the zero already there stays.
+                    unsafe { std::ptr::write_volatile(w, 0) };
+                }
+            }
+            s.modules.push(m);
+            s.stacks.push(State::stack_ahead(TOUCH));
+        }
+        Ok(s)
+    }
+
     /// Whether it holds no scratch module or stack.
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty() && self.stacks.is_empty()
@@ -311,7 +342,7 @@ impl Cx<'_> {
     pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
         let mut m = match self.ceval.modules.pop() {
             Some(m) => m,
-            None => ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?,
+            None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
         };
         // It unwinds as the program does (`worklist.rs` gives a program that links std a personality): landing pads
         // take frame slots.
@@ -443,7 +474,7 @@ impl Cx<'_> {
         let tl = self.tl(t)?;
         let mut m = match self.ceval.modules.pop() {
             Some(m) => m,
-            None => ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?,
+            None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
         };
         let mut st = ModState::default();
         self.swap_state(&mut st);

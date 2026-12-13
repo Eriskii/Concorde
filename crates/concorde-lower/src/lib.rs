@@ -13,6 +13,7 @@
 pub mod abi;
 pub mod adt;
 pub mod aggr;
+pub mod ahead;
 pub mod arch_table;
 pub mod async_drop;
 pub mod cabi;
@@ -68,6 +69,7 @@ pub mod wide;
 pub mod wide_ops;
 pub mod worklist;
 
+pub use ahead::Ahead;
 pub use inst::Env;
 pub use worklist::{Opts, Stats, Stub, class, lower_all};
 

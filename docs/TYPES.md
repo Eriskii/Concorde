@@ -1296,6 +1296,13 @@ Results equal `exec::run`'s for every body (`check --envs`; before the const-par
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
+Beside the check (`build_beside_then`, speed6, 2026-12-13) the workers take their envs in blocks of 8 in env order
+(so that `fresh_clauses` still holds), the last worker to finish imports, the others wait for it and then rewrite the
+parts with it (the importer too), and whoever rewrites the last part assembles the table and hands it to the check:
+with the check on every core, each hand-over between threads waited for one. Until the driver's tables are done the
+workers run at the utility class (`low`), on the cores the tables leave idle. A def's contributor list is named by its
+innermost contributor when its whole chain is within the 8 steps (always in std), so the lists are not hashed.
+
 In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
@@ -2110,6 +2117,15 @@ drop without the feature, an extern type's pointer cast, three proc-macro hosts 
 flake that passes on both); none of the 100 others that fail here passes with main adbeec2's binary
 (`strict3-fails-main`). So no case that passes on main fails here, and nothing went into the lenient group. The cargo
 corpus (all 46 programs, `cargo_corpus.py`): 32 pass with main adbeec2's binary and the same 32 here.
+
+After merging main 4ec12d1 (mc1, tail2) with rules 664-667 (sweep `strict3final`, the binary before rule 666's
+refinement): 3,714 of 3,817 pass. Of the 81 that did not, main 4ec12d1's binary passes 2 (`strict3final-main`): the
+`trivial_bounds` case rule 666 now keeps, and `rangefrom-overflow-debug`, a build timeout under load (GPU lock
+contention, load 20); the final binary passes both and `rangefrom-overflow-2crates` (`strict3final-mine2`), and fails no
+case that main passes. Cargo corpus (69 programs): 61 pass, a superset of main's (main 4ec12d1 fails the 8 that fail
+here: c40, c46, c47, c49, c51, c52, c54, p06). Std hello's check (16 threads, interleaved, load 19-20): main 4ec12d1
+31.2-32.1 ms median (cpu 486-490), this branch 32.8-33.3 ms (cpu 506-512): +3-4%, from +6-7% at the strict merge; the rest
+is rule 257's `Src: Tr` checks and the waits of rules 507/660 and strict2's `CoerceMany`.
 
 660. **A `!` scrutinee is a diverging variable the patterns decide** (`fire_pat.rs`, `never_scrutinee`;
     `Chk::never_scrut`): rustc coerces a `match` scrutinee and a `let` / `let` condition initializer to a fresh

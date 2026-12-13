@@ -212,13 +212,28 @@ impl Prepared {
     }
 }
 
+/// The overflow checks of the macro host's root, which std's `#[rustc_inherit_overflow_checks]` fns follow in the host
+/// (`concorde_lower::Env::overflow_checks`): those of the proc-macro crates `pms` of `graph` when they all agree (rustc
+/// instantiates those fns in each proc-macro crate, with its `-C overflow-checks`), else on. Cargo builds a profile's
+/// proc macros with its overflow checks, so a release build's host lowers std as its program does and the program's
+/// lowering starts from the host's (`concorde_lower::prior::Settings`).
+fn pm_overflow_checks(graph: &Graph, pms: &[usize]) -> bool {
+    let mut v = pms.iter().map(|&i| graph.libs[i].overflow_checks);
+    match v.next() {
+        Some(first) if v.all(|x| x == first) => first,
+        _ => true,
+    }
+}
+
 /// The build settings of the macro host whose root is `root` (an executable at `exe`), linking the proc-macro crates
-/// `externs` (`alias(j)` each); `decls` is where its build's front sends the macro list.
+/// `externs` (`alias(j)` each) with overflow checks `ovf` (`pm_overflow_checks`); `decls` is where its build's front
+/// sends the macro list.
 fn host_cfg(
     cfg: &Cfg,
     root: &Path,
     exe: &Path,
     externs: Vec<(String, Option<String>)>,
+    ovf: bool,
     decls: Option<std::sync::mpsc::Sender<Vec<(u32, PmDecl)>>>,
 ) -> Cfg {
     Cfg {
@@ -229,7 +244,7 @@ fn host_cfg(
         panic_abort: false,
         debug_assertions: true,
         ub_checks: true,
-        overflow_checks: true,
+        overflow_checks: ovf,
         optimize: false,
         // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
         // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not
@@ -272,7 +287,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     let exe = dir.join("host");
     let (tx, rx) = std::sync::mpsc::channel();
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), Some(tx));
+    let ovf = pm_overflow_checks(graph, pms);
+    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), ovf, Some(tx));
     // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
     // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
     host_cfg.remap = vec![(format!("{}/", dir.display()), "concorde_pm_host/".into())];

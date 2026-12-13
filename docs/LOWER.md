@@ -1176,6 +1176,44 @@ pass; the sizes of every case in them equal rustc's).
 - **Debugging**: `CONCORDE_CORO_DEBUG=1` prints each coroutine's layout, saved locals and conflicts, `=2` also its ops
   with their events and folded branches (and on an analysis error), `=3` the conflict observations.
 
+### Values in their destination, huge frames, lazy statics ("lower7", 2026-12-13)
+
+Regression program m4 `f74_values_in_place`.
+
+- **Destination passing** (`expr.rs` `expr_dest`, `take_dest`): an expression whose value goes to a known place is made
+  there instead of in an object of its own that is then copied: a simple `let`'s binding (`expr_to`), a block's tail,
+  `if` / `match` arms and `break` values (`expr_into`, `result_dst_at`), the fields and elements of tuple, array,
+  struct and repeat expressions (`dest_or_obj`), a tuple-struct or variant constructor call (`call.rs` `ctor_into`), a
+  call's result (`sret_dst`: `call_node` gives the place to the final `emit_call`, whose callee writes it through
+  sret), the body of a fn or closure returned through sret and `return e` (`ret_place`: the caller's sret place), an
+  argument passed by pointer that is no place (`unwind.rs` `arg_value`: made in its own object, which `emit_call`
+  passes as the callee's copy, `built_args`), and `write_box_via_move(b, x)` (`vec![..]`: `x` made in the box, as
+  rustc's MIR building does). The place must be the value's final one that nothing reads or borrows before the
+  expression is done, the expression must have no adjustments, and the value must not be a scalar; a part made in place
+  is a drop entry while the later parts are made (`hold_part`), as before. `store_v` copies nothing when the value is
+  already at its place (`same_pl`, also through a pointer now). Off in coroutine bodies (their layouts are rustc's,
+  measured from the objects the body makes). `CONCORDE_DEST=0` turns it off. Std hello: 2,511,676 -> 2,367,167 ops,
+  executable 6.33 -> 5.93 MB, lowering time unchanged (39.7 vs 40.0 ms, medians of 7 interleaved, under load).
+- **`mem::zeroed::<T>()` in place** (`item.rs` `special_item`; `#[inline(always)]`, `#[track_caller]` in core): the
+  result's place is zeroed (with `memset` from 256 bytes, `place.rs` `zero`); unoptimized, the call held two copies of
+  the value. `[x; N]` fills the rest with `memset` when the element is a byte or an integer literal zero
+  (`[0u8; u32::MAX as usize]` was a loop of four billion copies).
+- **Huge frames** (`Base::Huge`, `place.rs` `HUGE`): an object of 16 MiB or more goes to an area above the far area
+  (`FuncBuilder::reserve_huge`), so the frame may pass 4 GiB; frame addresses past 16 MiB and prologues of 16 MiB or more
+  take their long forms (codegen `IR.md`; the interpreter runs the long prologue). Objects must start below 4 GiB (one
+  such object per frame, in practice).
+- Frames these give (`CONCORDE_FRAME_LOG=bytes` prints every lowered function with a frame at least that large,
+  `CONCORDE_FRAME_DUMP=name` also its ops): for a 32 KiB message, std's `zero::Channel::send` closure 920 -> 362 KB,
+  `mpmc::send` 329 -> 132 KB, `Option::unwrap` 131 -> 66 KB, `MaybeUninit::uninit` 66 KB -> 224 bytes (only its frame record and slots). `huge-stacks` (both
+  revisions), `init-large-type`, `issue-28950` (`vec![zeroed::<[u8; 32768]>()]` on a 16 KiB stack) and
+  `channel-stack-overflow-issue-102246` pass.
+- **The flat walk** mirrors destination passing where its instructions can (a result place, an aggregate's object, a
+  `let`, a constructor call: the place instruction is reused, and no store is made of a value made in place) and stops
+  where they cannot (a call whose result or by-pointer argument is made in place: its call instruction makes its own
+  copies; `mem::zeroed`; `write_box_via_move`). Std hello: 34,174 functions walked (38,795 before), all equal. Check
+  mode now rolls back the relocations a walk added (a walk that did not follow the lowerer left them pointing into the
+  lowerer's data).
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

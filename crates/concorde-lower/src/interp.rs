@@ -298,17 +298,19 @@ impl<'m> Interp<'m> {
             match op.code {
                 OP_NOP | OP_FENCE => {}
                 OP_PROLOGUE => {
+                    // (The long form's size is `a | b << 32`.)
+                    let size = if sub == 1 { a as u64 | (b as u64) << 32 } else { a as u64 };
                     self.s.sp -= 16;
                     self.s.fp = self.s.sp;
-                    self.s.sp -= a as u64;
-                    if self.s.sp < STACK_BASE {
+                    if self.s.sp < STACK_BASE + size {
                         return Err("const eval: stack overflow".into());
                     }
+                    self.s.sp -= size;
                     // A frame starts zeroed: what an earlier call left there must not show in the padding of a value
                     // built in it (a stray old pointer next to a `bool` would read as a pointer in the result,
                     // `ceval.rs` `Extract`, whose relocation would then overwrite the `bool`).
                     let lo = (self.s.sp - STACK_BASE) as usize;
-                    self.s.mem[lo..lo + a as usize].fill(0);
+                    self.s.mem[lo..lo + size as usize].fill(0);
                     self.s.low = self.s.low.min(self.s.sp);
                 }
                 OP_CONST => self.wr(ty, d, a as u128 | (b as u128) << 32)?,

@@ -22,6 +22,9 @@ pub enum Base {
     /// (the coroutine, or the frame) is decided when the body is finished (`coro_live.rs`); every access computes its
     /// address with an op `finish` patches.
     Obj(u32),
+    /// An object of 16 MiB or more at this offset into the huge area, which `finish` puts above the far area (the
+    /// frame may pass 4 GiB: `huge-stacks`' `[u8; u32::MAX as usize]`); reached by `FrameAddr`.
+    Huge(u32),
 }
 
 /// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
@@ -206,6 +209,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub far_size: u32,
     pub far_align: u32,
     pub far_ops: Vec<usize>,
+    /// The huge area (`Base::Huge`): its size and alignment, and the `FrameAddr` ops that address it.
+    pub huge_size: u64,
+    pub huge_align: u32,
+    pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
@@ -272,6 +279,15 @@ pub struct Fx<'c, 'a, 'm> {
     pub terminate: [Option<Block>; 2],
     /// A coroutine body (`coro.rs`).
     pub coro: Option<Box<CoroFx>>,
+    /// Where the value of the node being lowered next is built (`expr_dest`): (node, place, size). An aggregate, a
+    /// block, `if`, `match` or loop, or a call's result is made there instead of in an object of its own that is then
+    /// copied (`take_dest`).
+    pub dest: Option<(u32, Pl, u32)>,
+    /// The result place of the call being emitted (`call_node`: its arguments are evaluated): (result type, place).
+    /// The call's callee writes its result there (`emit_call`).
+    pub sret_dst: Option<(u32, Pl)>,
+    /// Call arguments built in the copy the callee owns (`eval_args`): `emit_call` passes them without another copy.
+    pub built_args: Vec<Pl>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -329,6 +345,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             far_size: 0,
             far_align: 16,
             far_ops: vec![],
+            huge_size: 0,
+            huge_align: 16,
+            huge_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
             fid,
@@ -358,6 +377,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             nounwind: false,
             terminate: [None; 2],
             coro: None,
+            dest: None,
+            sret_dst: None,
+            built_args: vec![],
         }
     }
 
@@ -414,8 +436,25 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
         let ovf = std::mem::replace(&mut cx.ovf, true);
         cx.ovf = cx.overflow_checks(&key);
+        let dkey = frame_log().map(|_| key.clone());
         let r = Self::lower_key_dispatch(cx, m, key, fid);
         cx.ovf = ovf;
+        if let (Some(min), Some(k), true) = (frame_log(), dkey, r.is_ok() && cx.const_active.is_empty()) {
+            let fsz = m.ops.as_slice()[m.func_first_op.as_slice()[fid.0 as usize] as usize].a;
+            if fsz >= min {
+                let name = crate::worklist::describe(cx, &k);
+                eprintln!("frame {fsz} {name}");
+                if std::env::var("CONCORDE_FRAME_DUMP").is_ok_and(|p| name.contains(&p)) {
+                    let first = m.func_first_op.as_slice()[fid.0 as usize] as usize;
+                    for (i, op) in m.ops.as_slice()[first..m.n_ops].iter().enumerate() {
+                        if i > 0 && op.code == OP_PROLOGUE {
+                            break;
+                        }
+                        eprintln!("  {i:5} op{:<3} t{} f{} d{} a{} b{}", op.code, op.ty, op.flags, op.d, op.a, op.b);
+                    }
+                }
+            }
+        }
         r
     }
 
@@ -479,6 +518,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
             for &i in &self.far_ops {
                 self.b.m.ops.as_mut_slice()[i].a += base;
+            }
+        }
+        if self.huge_size > 0 {
+            let base = self.b.reserve_huge(self.huge_size, self.huge_align);
+            for &i in &self.huge_ops {
+                let op = &mut self.b.m.ops.as_mut_slice()[i];
+                op.a = u32::try_from(base + op.a as u64).map_err(|_| "a frame address past 4 GiB")?;
             }
         }
         if self.coro.is_some() {
@@ -569,6 +615,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 fn call_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// Debugging aid (`CONCORDE_FRAME_LOG=bytes`): prints every lowered function whose frame is at least that large.
+fn frame_log() -> Option<u32> {
+    static ON: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CONCORDE_FRAME_LOG").ok().and_then(|v| v.parse().ok()))
 }
 
 thread_local! {

@@ -41,12 +41,17 @@ pub fn define(g: &mut Gen) {
         a.st(3, 0, SP, S_D);
         g.def(OP_PTRIDX, TY_I64, sh, a);
     }
-    // FrameAddr: d = sp + a (a < 16 MiB)
+    // FrameAddr: d = sp + a (a < 16 MiB); variant 1: any `a` (a frame past 16 MiB).
     let mut a = Asm::new();
     a.add_hole(true, 0, SP, false, K_ADD12_LO, S_A);
     a.add_hole(true, 0, 0, true, K_ADD12_HI, S_A);
     a.st(3, 0, SP, S_D);
     g.def(OP_FRAMEADDR, TY_PTR, 0, a);
+    let mut a = Asm::new();
+    a.movz_hole(true, 0, 0, S_A).movk_hole(true, 0, 1, S_A);
+    a.add_ext(0, SP, 0);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_FRAMEADDR, TY_PTR, 1, a);
     // ParamAddr: d = x29 + a (a < 4096)
     let mut a = Asm::new();
     a.add_hole(true, 0, FP, false, K_ADD12, S_A);
@@ -68,11 +73,18 @@ pub fn define(g: &mut Gen) {
     a.blr(16);
     a.st(3, 0, SP, S_D);
     g.def(OP_TLSADDR, TY_PTR, 0, a);
-    // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it.
+    // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it; variant 1:
+    // `a | b << 32` bytes (< 256 TiB), through x16 (a frame past 16 MiB).
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);
     a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
     a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
     g.def(OP_PROLOGUE, TY_I64, 0, a);
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.movz_hole(true, 16, 0, S_IMM64).movk_hole(true, 16, 1, S_IMM64).movk_hole(true, 16, 2, S_IMM64);
+    a.sub_ext(SP, SP, 16);
+    g.def(OP_PROLOGUE, TY_I64, 1, a);
 }

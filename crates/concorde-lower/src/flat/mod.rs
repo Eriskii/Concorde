@@ -161,13 +161,18 @@ impl Shard {
         // The data the lowerer added for this function is taken out while the walk runs (it adds its own at the same
         // offsets: promoted constants), then put back.
         let lowered_data = m.data.split_off(data0.min(m.data.len()));
-        let items0 = cx.items.len();
+        let (items0, relocs0) = (cx.items.len(), m.relocs.len());
         self.prog.clear();
         self.prog.begin();
         let r = build::Fb::item(cx, m, key, &mut self.prog, &mut self.scratch);
         m.data.truncate(data0);
         m.data.extend_from_slice(&lowered_data);
         cx.items.truncate(items0);
+        if m.relocs.len() > relocs0 {
+            // (Data the walk placed that the lowerer did not: a walk that does not follow the lowerer.)
+            m.relocs.truncate(relocs0);
+            self.check.notes.push(format!("{}: the walk placed data with pointers the lowerer did not", key.def));
+        }
         if let Some(rf) = cx.refs.as_mut() {
             rf.log.truncate(log0);
         }

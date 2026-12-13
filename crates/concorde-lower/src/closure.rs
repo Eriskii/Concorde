@@ -367,7 +367,8 @@ impl Fx<'_, '_, '_> {
             fx.bind_param(pat, pl, t)?;
         }
         let body = *kids.last().unwrap();
-        let (v, vt) = fx.expr_t(body)?;
+        let dst = fx.ret_place()?;
+        let (v, vt) = fx.expr_dest(body, dst)?;
         fx.emit_return(Some((v, vt)))?;
         fx.finish()?;
         Ok(())

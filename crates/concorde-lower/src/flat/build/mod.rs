@@ -117,6 +117,11 @@ pub struct Fb<'w, 'c, 'a> {
     pub promote: bool,
     /// The loops around the code being walked (`Fx::loops`): label, break block, continue block, result object.
     pub loops: Vec<(u32, u32, Option<u32>, u32)>,
+    /// `Fx::dest`: where the value of the node walked next is made (node, place instruction, size).
+    pub dest: Option<(u32, u32, u32)>,
+    /// `Fx::sret_dst`: the result type of the call being made with its result's place given (the walk stops where
+    /// the lowerer's `emit_call` would take it: its call instruction always makes its own).
+    pub sret_dst: Option<u32>,
 }
 
 /// The node kinds the walk may meet: a body with any other stops it before its first query (most bodies the walk
@@ -308,6 +313,8 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             caller_loc: None,
             promote: false,
             loops: vec![],
+            dest: None,
+            sret_dst: None,
         };
         fb.callees_covered()?;
         fb.lower_item(key.def)
@@ -374,8 +381,10 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             }
         }
         let block = body.children(0).filter(|&c| body.kind[c as usize] == k::E_BLOCK).last().ok_or(bail!())?;
-        let v = self.expr_t(block)?;
-        self.emit_return(Some(v))?;
+        let dst = self.ret_place()?;
+        let (v, taken) = self.expr_dest(block, dst)?;
+        // (A value made in the sret place is not stored again.)
+        self.emit_return((!taken).then_some(v))?;
         self.finish()
     }
 

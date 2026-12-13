@@ -264,7 +264,7 @@ impl Fx<'_, '_, '_> {
 
     pub fn match_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
-        let (dst, tl) = self.result_dst(t)?;
+        let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let scr = kids[0];
         // The scrutinee is not an extending context; the arms are.

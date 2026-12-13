@@ -241,7 +241,9 @@ impl Fx<'_, '_, '_> {
         }
         let block =
             body.kids(0).into_iter().rev().find(|&c| fx.nk(c) == k::E_BLOCK).ok_or("function without a body block")?;
-        let (v, vt) = fx.expr_t(block)?;
+        // (The value is made where the caller wants it, when it is returned through memory.)
+        let dst = fx.ret_place()?;
+        let (v, vt) = fx.expr_dest(block, dst)?;
         fx.emit_return(Some((v, vt)))?;
         fx.finish()?;
         Ok(())
@@ -448,8 +450,34 @@ impl Fx<'_, '_, '_> {
         Ok(Some(V::Mem(dst)))
     }
 
-    pub fn special_item(&mut self, _def: u32, _args: &[u32], _vals: &[(V, u32)], _ret: u32) -> R<Option<V>> {
-        Ok(None)
+    /// Calls lowered in place. `core::mem::zeroed::<T>()` (`#[inline(always)]`: `MaybeUninit::zeroed().assume_init()`)
+    /// zeroes the result's place (`sret_dst` when the caller gives one): unoptimized, the call holds two copies of
+    /// the value on the stack (`init-large-type`, a `[u8; 1 << 20]` in a thread of 2 MiB; `vec![zeroed::<[u8; N]>()]`
+    /// on a smaller stack than the array). `assert_zero_valid` panics nowhere here (`intrinsic`).
+    pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        if !vals.is_empty() || args.len() != 1 || self.coro.is_some() || !crate::expr::dest_on() {
+            return Ok(None);
+        }
+        let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
+            let d = self.cx.f.def("core::mem::zeroed");
+            d.filter(|&d| self.cx.w.kind(d) == dk::FN)
+        });
+        if Some(def) != zeroed {
+            return Ok(None);
+        }
+        let tl = self.tl(ret)?;
+        if tl.size == 0 {
+            return Ok(Some(V::Zst));
+        }
+        let p = match self.sret_dst {
+            Some((t, d)) if t == ret => {
+                self.sret_dst = None;
+                d
+            }
+            _ => self.obj(tl.size, tl.align),
+        };
+        self.zero(p, tl.size);
+        Ok(Some(self.load_v(p, &tl)))
     }
 }
 

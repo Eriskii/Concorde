@@ -11,6 +11,22 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 use std::rc::Rc;
 
+/// Whether `a` and `b` are the same place (the same base and offset; a coroutine object never is: its copy is an
+/// event of the analysis, `coro_live.rs`).
+pub fn same_pl(a: Pl, b: Pl) -> bool {
+    match (a.b, b.b) {
+        (Base::Fr(x), Base::Fr(y)) | (Base::Far(x), Base::Far(y)) => x + a.off == y + b.off,
+        (Base::Ptr(x), Base::Ptr(y)) | (Base::Huge(x), Base::Huge(y)) => x == y && a.off == b.off,
+        _ => false,
+    }
+}
+
+/// Destination passing (`Fx::expr_dest`); `CONCORDE_DEST=0` turns it off.
+pub fn dest_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_DEST").is_none_or(|v| v != "0"))
+}
+
 /// The value of an expression.
 #[derive(Clone, Copy, Debug)]
 pub enum V {
@@ -72,11 +88,7 @@ impl Fx<'_, '_, '_> {
             V::Zst => {}
             V::Sc(s, ty) => self.st(dst, ty, s),
             V::Mem(src) => {
-                let same = match (dst.b, src.b) {
-                    (Base::Fr(a), Base::Fr(b)) | (Base::Far(a), Base::Far(b)) => a + dst.off == b + src.off,
-                    _ => false,
-                };
-                if !same {
+                if !same_pl(dst, src) {
                     self.copy(dst, src, tl.size);
                 }
             }
@@ -403,10 +415,58 @@ impl Fx<'_, '_, '_> {
 
     /// Evaluates `n` into `dst`.
     pub fn expr_to(&mut self, n: u32, dst: Pl) -> R<()> {
-        let (v, t) = self.expr_t(n)?;
+        let (v, t) = self.expr_dest(n, Some(dst))?;
         let tl = self.tl(t)?;
         self.store_v(dst, v, &tl);
         Ok(())
+    }
+
+    /// `expr_t` of `n`, whose value is to be stored at `dst`: an expression that makes its value in an object of its
+    /// own (an aggregate, a block, `if`, `match`, a loop, a call's result) makes it at `dst` instead (`take_dest`), so
+    /// the store after it copies nothing. `dst` must be the value's final place, which nothing reads or borrows
+    /// before `n` is done (a binding being initialized, a result place, the callee's copy of an argument), and `n`
+    /// must have no adjustments (its value has `dst`'s type). Not in coroutine bodies, whose layouts are rustc's and
+    /// come from the objects the body makes, nor for scalars (they travel in slots).
+    pub fn expr_dest(&mut self, n: u32, dst: Option<Pl>) -> R<(V, u32)> {
+        let saved = self.dest.take();
+        if let Some(d) = dst
+            && self.coro.is_none()
+            && dest_on()
+            && self.tb.adj.get(&n).is_none_or(|a| a.is_empty())
+        {
+            let t = self.nty(n)?;
+            let tl = self.tl(t)?;
+            if tl.sc.is_none() && tl.size > 0 {
+                self.dest = Some((n, d, tl.size));
+            }
+        }
+        let r = self.expr_t(n);
+        self.dest = saved;
+        r
+    }
+
+    /// Whether node `n` makes its value where `expr_dest` says (else that place would be an object nothing uses).
+    pub fn takes_dest(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_CALL | k::E_METHOD | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_IF | k::E_MATCH => {
+                true
+            }
+            k::E_LOOP => true,
+            k::E_BLOCK => self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0,
+            k::E_PAREN => self.takes_dest(self.kids(n)[0]),
+            _ => false,
+        }
+    }
+
+    /// The place `expr_dest` gave node `n`'s value (once), for a value of `size` bytes.
+    pub fn take_dest(&mut self, n: u32, size: u32) -> Option<Pl> {
+        match self.dest {
+            Some((m, p, sz)) if m == n && sz == size => {
+                self.dest = None;
+                Some(p)
+            }
+            _ => None,
+        }
     }
 
     /// The place of `n` with adjustments (a temp for rvalues).
@@ -460,7 +520,17 @@ impl Fx<'_, '_, '_> {
         match self.nk(n) {
             k::E_LIT => self.lit(n),
             k::E_FIELD_INIT if self.kids(n).is_empty() => self.path_value(n),
-            k::E_PAREN | k::E_FIELD_INIT => self.expr(self.kids(n)[0]),
+            k::E_PAREN | k::E_FIELD_INIT => {
+                // (Where the value goes is where the inner expression's goes.)
+                let c = self.kids(n)[0];
+                match self.dest {
+                    Some((m, d, _)) if m == n => {
+                        self.dest = None;
+                        Ok(self.expr_dest(c, Some(d))?.0)
+                    }
+                    _ => self.expr(c),
+                }
+            }
             k::E_PATH => self.path_value(n),
             k::E_UNARY => self.unary(n),
             k::E_BINARY => self.binary(n),

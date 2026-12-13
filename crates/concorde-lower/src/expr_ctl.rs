@@ -19,6 +19,15 @@ impl Fx<'_, '_, '_> {
         Ok((p, tl))
     }
 
+    /// `result_dst` of node `n`: the place `expr_dest` gave its value, if any.
+    pub fn result_dst_at(&mut self, n: u32, t: u32) -> R<(Option<Pl>, Rc<TL>)> {
+        let tl = self.tl(t)?;
+        if let Some(p) = self.take_dest(n, tl.size) {
+            return Ok((Some(p), tl));
+        }
+        self.result_dst(t)
+    }
+
     pub fn finish_result(&mut self, dst: Option<Pl>, tl: &TL) -> V {
         match dst {
             Some(p) => self.load_v(p, tl),
@@ -28,7 +37,7 @@ impl Fx<'_, '_, '_> {
 
     /// Evaluates `n` for its value into `dst` (a zero-sized or absent destination just runs the code).
     pub fn expr_into(&mut self, n: u32, dst: Option<Pl>) -> R<()> {
-        let (v, t) = self.expr_t(n)?;
+        let (v, t) = self.expr_dest(n, dst)?;
         if let Some(d) = dst {
             let tl = self.tl(t)?;
             self.store_v(d, v, &tl);
@@ -57,7 +66,7 @@ impl Fx<'_, '_, '_> {
             }
         }
         let term = std::mem::take(&mut self.term_block);
-        let (dst, tl) = self.result_dst(t)?;
+        let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let labeled = self.fl(n) & k::F_BLOCK_LABEL != 0;
         let end = self.b.new_block();
@@ -85,7 +94,7 @@ impl Fx<'_, '_, '_> {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
                 self.extending = ext;
-                let r = self.expr_t(e);
+                let r = self.expr_dest(e, dst);
                 self.extending = false;
                 if late {
                     self.tail_level = None;
@@ -225,7 +234,7 @@ impl Fx<'_, '_, '_> {
 
     pub fn if_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
-        let (dst, tl) = self.result_dst(t)?;
+        let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
         let npairs = if has_else { (kids.len() - 1) / 2 } else { kids.len() / 2 };
@@ -288,7 +297,7 @@ impl Fx<'_, '_, '_> {
 
     pub fn loop_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
-        let (dst, tl) = self.result_dst(t)?;
+        let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let label = if self.fl(n) & k::F_LABEL != 0 { self.tb.body.payload[kids[0] as usize] } else { NONE };
         let kids: Vec<u32> = kids.into_iter().filter(|&c| self.nk(c) != k::LIFETIME).collect();
@@ -398,7 +407,8 @@ impl Fx<'_, '_, '_> {
 
     pub fn return_expr(&mut self, n: u32) -> R<V> {
         let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
-            let (v, t) = self.expr_t(self.kids(n)[0])?;
+            let dst = self.ret_place()?;
+            let (v, t) = self.expr_dest(self.kids(n)[0], dst)?;
             Some((v, t))
         } else {
             None
@@ -425,6 +435,18 @@ impl Fx<'_, '_, '_> {
             self.emit_return(Some((v, t)))?;
         }
         Ok(V::Zst)
+    }
+
+    /// Where the function's result goes when it is returned through memory (the sret pointer's place), for
+    /// `expr_dest`.
+    pub fn ret_place(&mut self) -> R<Option<Pl>> {
+        let Some(s) = self.sret else { return Ok(None) };
+        if self.coro.is_some() {
+            return Ok(None);
+        }
+        let rt = self.ret_ty;
+        let rtl = self.tl(rt)?;
+        Ok((Abi::of(&rtl) == Abi::Ind).then(|| self.deref_slot(s)))
     }
 
     /// Stages the result, runs the drops of every open scope, and returns.

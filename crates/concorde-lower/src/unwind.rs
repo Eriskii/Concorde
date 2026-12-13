@@ -116,7 +116,7 @@ impl<'m> Fx<'_, '_, 'm> {
         let mark = self.arg_ents.len();
         let mut vals = Vec::with_capacity(nodes.len());
         for (i, &a) in nodes.iter().enumerate() {
-            let (v, t) = self.expr_t(a)?;
+            let (v, t) = self.arg_value(a)?;
             if self.unwinds && i + 1 < nodes.len() && self.cx.needs_drop(t) {
                 let pl = match v {
                     V::Mem(p) => Some(p),
@@ -134,6 +134,28 @@ impl<'m> Fx<'_, '_, 'm> {
         }
         self.arg_ents.truncate(mark);
         Ok(vals)
+    }
+
+    /// The value of argument `a`. One passed by pointer that is no place (a call, an aggregate, a block) is made in
+    /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
+    fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
+        use crate::expr::V;
+        if self.coro.is_some() || !crate::expr::dest_on() || !self.takes_dest(a) {
+            return self.expr_t(a);
+        }
+        let t = self.nty(a)?;
+        let tl = self.tl(t)?;
+        if crate::abi::Abi::of(&tl) != crate::abi::Abi::Ind || self.tb.adj.get(&a).is_some_and(|x| !x.is_empty()) {
+            return self.expr_t(a);
+        }
+        let p = self.obj(tl.size, tl.align);
+        let (v, t) = self.expr_dest(a, Some(p))?;
+        if let V::Mem(q) = v
+            && crate::expr::same_pl(p, q)
+        {
+            self.built_args.push(p);
+        }
+        Ok((v, t))
     }
 
     /// A part of an aggregate being built (a field of a struct literal or tuple, an array element), stored at `pl`:

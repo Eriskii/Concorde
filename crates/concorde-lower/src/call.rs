@@ -77,8 +77,15 @@ impl Fx<'_, '_, '_> {
             args.push((TY_PTR, self.sret.unwrap()));
             None
         } else if rabi == Abi::Ind {
-            // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call).
-            let p = self.obj(rtl.size, rtl.align);
+            // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call): where `call_node`
+            // wants it, else an object of its own.
+            let p = match self.sret_dst {
+                Some((t, d)) if t == ret => {
+                    self.sret_dst = None;
+                    d
+                }
+                _ => self.obj(rtl.size, rtl.align),
+            };
             let a = self.addr_as(p, crate::coro_live::EV_DEF);
             args.push((TY_PTR, a));
             Some(p)
@@ -91,6 +98,15 @@ impl Fx<'_, '_, '_> {
                 Abi::Zst => {}
                 Abi::W8 => args.push((TY_I64, self.word(v, tl.size)?)),
                 Abi::W16 => args.push((TY_I128, self.dword(v, tl.size)?)),
+                // An argument `eval_args` built in an object of its own is the callee's copy already.
+                Abi::Ind
+                    if let V::Mem(q) = v
+                        && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q)) =>
+                {
+                    self.built_args.swap_remove(i);
+                    let a = self.addr_as(q, crate::coro_live::EV_USE);
+                    args.push((TY_PTR, a));
+                }
                 Abi::Ind => {
                     // A copy the callee owns: it reads it during the call (`EV_USE`).
                     let p = self.obj(tl.size, tl.align);
@@ -197,6 +213,14 @@ impl Fx<'_, '_, '_> {
     fn call_node(&mut self, n: u32) -> R<V> {
         let kids = self.kids(n);
         let ret = self.nty(n)?;
+        // Where `expr_dest` wants the result: the callee writes it there (`final_call`).
+        let rdst = match self.dest {
+            Some((m, _, _)) if m == n => {
+                let size = self.tl(ret)?.size;
+                self.take_dest(n, size)
+            }
+            _ => None,
+        };
         if self.nk(n) == k::E_METHOD {
             let (def, args) = self.tb.callee.get(&n).cloned().ok_or("method call without a callee")?;
             let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
@@ -212,7 +236,7 @@ impl Fx<'_, '_, '_> {
             if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
             }
-            return self.call_def(def, args, vals, ret);
+            return self.final_call(def, args, vals, ret, rdst);
         }
         let callee = kids[0];
         let ct = self.nty(callee)?;
@@ -241,11 +265,21 @@ impl Fx<'_, '_, '_> {
                 }
                 let rest: Vec<u32> =
                     argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
+                if let Some(d) = rdst
+                    && matches!(self.cx.w.kind(e[1]), dk::STRUCT | dk::VARIANT)
+                {
+                    return self.ctor_into(e[1], ret, &rest, d);
+                }
+                if rest.len() == 2
+                    && self.cx.f.paths.get(e[1] as usize).is_some_and(|p| p.ends_with("intrinsics::write_box_via_move"))
+                {
+                    return self.write_box_via_move(&rest);
+                }
                 let mut vals = self.eval_args(&rest)?;
                 if let Some(sig) = self.splat_sig(e[1], &args)? {
                     self.splat_args(sig, &mut vals, false)?;
                 }
-                self.call_def(e[1], args, vals, ret)
+                self.final_call(e[1], args, vals, ret, rdst)
             }
             tk::FN_PTR => {
                 let (cv, _) = self.expr_t(callee)?;
@@ -275,6 +309,53 @@ impl Fx<'_, '_, '_> {
             }
             _ => self.call_callable(n, callee, argn, ret),
         }
+    }
+
+    /// `call_def` of the call being lowered, its result made at `rdst` when one is given (`sret_dst`).
+    fn final_call(&mut self, def: u32, args: Vec<u32>, vals: Vec<(V, u32)>, ret: u32, rdst: Option<Pl>) -> R<V> {
+        self.sret_dst = rdst.map(|d| (ret, d));
+        let r = self.call_def(def, args, vals, ret);
+        self.sret_dst = None;
+        r
+    }
+
+    /// A tuple struct or variant constructor called with its result's place `dst` given: each field is made in its
+    /// place (`struct_expr`).
+    fn ctor_into(&mut self, def: u32, t: u32, argn: &[u32], dst: Pl) -> R<V> {
+        let vi = self.variant_of_def(def);
+        let tl = self.tl(t)?;
+        self.set_variant(dst, t, vi)?;
+        let ftys = self.field_tys(t, vi)?;
+        if ftys.len() != argn.len() {
+            return Err(format!("constructor of {} fields called with {} arguments", ftys.len(), argn.len()));
+        }
+        let mark = self.arg_ents.len();
+        for (i, &a) in argn.iter().enumerate() {
+            let fp = self.field_pl(dst, t, vi, i)?;
+            let (v, _) = self.expr_dest(a, Some(fp))?;
+            let ftl = self.tl(ftys[i])?;
+            self.store_v(fp, v, &ftl);
+            self.hold_part(fp, ftys[i], i + 1 == argn.len());
+        }
+        self.arg_ents.truncate(mark);
+        Ok(self.load_v(dst, &tl))
+    }
+
+    /// alloc's `write_box_via_move(b, x)` (`vec![..]`): the box first, then `x` made in it (rustc's MIR building writes
+    /// the value straight into the box: a large `vec![[0; N]]` never is on the stack); returns the box.
+    fn write_box_via_move(&mut self, argn: &[u32]) -> R<V> {
+        let mark = self.arg_ents.len();
+        let (bv, bt) = self.expr_t(argn[0])?;
+        let btl = self.tl(bt)?;
+        let bp = self.v_place(bv, &btl);
+        // (Freed when `x` unwinds.)
+        self.hold_part(bp, bt, false);
+        let (dst, _) = self.box_deref(bp, bt)?;
+        let (xv, xt) = self.expr_dest(argn[1], Some(dst))?;
+        self.arg_ents.truncate(mark);
+        let xtl = self.tl(xt)?;
+        self.store_v(dst, xv, &xtl);
+        Ok(self.load_v(bp, &btl))
     }
 
     /// `#[rustc_splat]` (`fnh::SPLAT_SHIFT` in the callee's signature `sig`, a `FN_PTR` type): the arguments at the

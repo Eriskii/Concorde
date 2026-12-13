@@ -5,6 +5,9 @@ use crate::fx::{Base, Fx, Pl};
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 
+/// The size from which a frame object goes to the huge area (`Base::Huge`).
+pub const HUGE: u32 = 1 << 24;
+
 pub fn tsize(ty: u8) -> u32 {
     1 << TY_LOG2[ty as usize]
 }
@@ -44,6 +47,15 @@ impl Fx<'_, '_, '_> {
             // Whatever a fresh object held before this point is dead.
             self.coro_event(crate::coro_live::EV_ALLOC, id);
             return Pl { b: Base::Obj(id), off: 0, meta: None };
+        }
+        // (One of 16 MiB or more goes to the huge area: the far area's offsets are `u32`s, and frame addresses past
+        // 16 MiB take the long form.)
+        if size >= HUGE {
+            let a = align.max(16);
+            let o = self.huge_size.next_multiple_of(a as u64);
+            self.huge_size = o + size as u64;
+            self.huge_align = self.huge_align.max(a);
+            return Pl { b: Base::Huge(o.min(u32::MAX as u64) as u32), off: 0, meta: None };
         }
         if size > 16 {
             let a = align.max(8);
@@ -87,6 +99,13 @@ impl Fx<'_, '_, '_> {
                 let d = self.tmp(TY_PTR);
                 self.far_ops.push(self.b.m.n_ops);
                 self.b.frame_addr(d, o + p.off);
+                d
+            }
+            Base::Huge(o) => {
+                let d = self.tmp(TY_PTR);
+                self.huge_ops.push(self.b.m.n_ops);
+                // (Past 4 GiB `finish` fails.)
+                self.b.frame_addr(d, o.saturating_add(p.off));
                 d
             }
             Base::Ptr(s) if p.off == 0 => s,
@@ -146,6 +165,19 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn zero(&mut self, p: Pl, n: u32) {
+        // (A large value with `memset`: one store per word is code the size of the value. Not in a coroutine body,
+        // whose analysis sees each store.)
+        if n > 256 && self.coro.is_none() {
+            let a = self.addr_as(p, self.write_kind(p, n));
+            let z = self.konst(TY_I8, 0);
+            let len = self.konst(TY_I64, n as u64);
+            let imp = self.b.m.import("_memset");
+            self.b.op(OP_ARG, TY_PTR, 0, 0, a, 0);
+            self.b.op(OP_ARG, TY_I8, 1, 0, z, 0);
+            self.b.op(OP_ARG, TY_I64, 2, 0, len, 0);
+            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+            return;
+        }
         let mut off = 0;
         let z = self.konst(TY_I64, 0);
         while off + 8 <= n {

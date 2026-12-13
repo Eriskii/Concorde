@@ -22,6 +22,8 @@ pub struct FuncBuilder<'m> {
     /// When set (`track_blocks`), every block placed and the op it starts at, in placement order (a coroutine body's
     /// analysis rebuilds its control flow from them).
     pub placed: Option<Vec<(Block, usize)>>,
+    /// The end of an area above every slot for objects past 4 GiB of frame (`reserve_huge`), if any.
+    huge_end: u64,
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -46,7 +48,17 @@ impl<'m> FuncBuilder<'m> {
             far: None,
             first_block: m_blocks,
             placed: None,
+            huge_end: 0,
         }
+    }
+
+    /// Reserves `size` bytes aligned to `align` above every slot taken so far (none may be taken after it): the
+    /// offset of the area, which may make the frame larger than 4 GiB. Its addresses are `FrameAddr`s of offsets
+    /// below 4 GiB.
+    pub fn reserve_huge(&mut self, size: u64, align: u32) -> u64 {
+        let base = (self.frame as u64).next_multiple_of(align.max(16) as u64);
+        self.huge_end = base + size;
+        base
     }
 
     /// Lets slots fall out of direct reach (a function with more than 4 KiB of narrow slots, or 32 KiB of words):
@@ -377,7 +389,19 @@ impl<'m> FuncBuilder<'m> {
         {
             panic!("{e}");
         }
-        let size = (self.frame + 15) & !15;
-        self.m.ops.as_mut_slice()[self.prologue].a = size;
+        let size = ((self.frame as u64).max(self.huge_end) + 15) & !15;
+        // A frame of 16 MiB or more: the prologue's and the frame addresses' long forms (`IR.md`, "Frame and slots").
+        if size >= 1 << 24 {
+            let end = self.m.n_ops;
+            for op in &mut self.m.ops.as_mut_slice()[self.prologue + 1..end] {
+                if op.code == OP_FRAMEADDR && op.a >= 1 << 24 {
+                    op.flags = 1;
+                }
+            }
+            let p = &mut self.m.ops.as_mut_slice()[self.prologue];
+            (p.flags, p.a, p.b) = (1, size as u32, (size >> 32) as u32);
+        } else {
+            self.m.ops.as_mut_slice()[self.prologue].a = size as u32;
+        }
     }
 }

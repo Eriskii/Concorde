@@ -181,6 +181,7 @@ fn start_cx<'a>(
         bodies: 0,
         check_ms: 0.0,
         global_alloc: None,
+        zeroed_def: None,
         nounwind: FxMap::default(),
         owners,
         ext_funcs: vec![],

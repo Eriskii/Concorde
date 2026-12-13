@@ -179,6 +179,10 @@ pub fn arena<'a>(a: &'a ArenaView<'a>, hyg: Option<crate::input::Hygiene<'a>>) -
             let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
             if n > 0 && s.len() >= 3 * n { &s[2 * n..3 * n] } else { &[][..] }
         }),
+        ctx_def: hyg.map_or(&[][..], |h| {
+            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
+            if n > 0 && s.len() >= 4 * n { &s[3 * n..4 * n] } else { &[][..] }
+        }),
     }
 }
 

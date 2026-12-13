@@ -200,7 +200,27 @@ impl Chk<'_> {
             _ => {
                 let r = self.resolve(h);
                 match self.deref_step(bi, r) {
-                    Some((x, _)) => self.unify(t, x),
+                    Some((x, ov)) => {
+                        // An overloaded `*x` on a type with unknowns registers `T: Deref` (rustc's obligation for the
+                        // adjustment), kept until it is selected: the impl's where-clauses then decide them
+                        // (`once_cell`'s `Lazy<?T, ?F>` derefs through `impl<T, F: FnOnce() -> T> Deref`, so once `?F`
+                        // is the closure its output is `?T`; rule 461).
+                        if ov && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                            let l = self.s.tcx.intern_list(&[r]);
+                            self.push(Pending {
+                                kind: pk::OBLIG,
+                                body: bi as u32,
+                                node: NONE,
+                                a: self.lang.deref,
+                                b: l,
+                                c: 0,
+                                seen: 0,
+                                alive: true,
+                            });
+                            self.stats.created[pk::OBLIG as usize] += 1;
+                        }
+                        self.unify(t, x)
+                    }
                     None => {
                         if self.phase >= 1 {
                             self.stats.mismatches += 1;

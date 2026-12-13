@@ -95,8 +95,11 @@ cg=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concor
 # ported (`cpu_sync`: the shaders' hashes; three agents changed shaders and ported them, but nobody ran these).
 syn=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-syntax --test cpu_sync --test cpu_exact \
     --test cpu_bodies --test cpu_errors -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
-echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN} | parser twin ${syn:-FAILED TO RUN}"
-case "$gpu_tests$det$cg$syn" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
+# The type stage's binder kernel against its CPU twin on the std graph, and the bare trait objects' header lowering.
+ty=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-ty --test binder --test bare_dyn \
+    -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN} | parser twin ${syn:-FAILED TO RUN} | binder twin ${ty:-FAILED TO RUN}"
+case "$gpu_tests$det$cg$syn$ty" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1

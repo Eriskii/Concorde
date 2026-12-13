@@ -21,6 +21,8 @@ pub(crate) struct NormWork {
     pub idx: usize,
     pub last: Option<Key>,
     pub failed: bool,
+    /// An alias that no answer decides yet (ambiguous, or an impl parameter only the goal's variables determine).
+    pub undecided: Option<Answer>,
 }
 
 impl Solver<'_> {
@@ -235,6 +237,10 @@ impl Solver<'_> {
                     let t = self.tcx.uncanon(a.term, &vars);
                     return Step::Done(ok(t));
                 }
+                Some((_, a)) if a.status == Status::Ambig => return Step::Done(Answer::of(Status::Ambig)),
+                Some((_, a)) if a.status == Status::Err && a.why == Why::Unbound => {
+                    return Step::Done(Answer::err(Why::Unbound));
+                }
                 Some(_) => return Step::Done(Answer::err(Why::Child)),
             }
         }
@@ -282,6 +288,7 @@ impl Solver<'_> {
                 idx: 0,
                 last: None,
                 failed: false,
+                undecided: None,
             }),
         };
         if !nw.started {
@@ -312,6 +319,16 @@ impl Solver<'_> {
                 Some((_, ans)) => {
                     let r = match ans.status {
                         Status::Ok | Status::Rigid => self.tcx.uncanon(ans.term, &vars),
+                        // Undecided, not failed: the caller may wait for the variables (`<Map<I, ?F> as
+                        // Iterator>::Item` before the closure is known; rule 463).
+                        Status::Ambig => {
+                            nw.undecided.get_or_insert(Answer::of(Status::Ambig));
+                            a2
+                        }
+                        Status::Err if ans.why == Why::Unbound => {
+                            nw.undecided.get_or_insert(Answer::err(Why::Unbound));
+                            a2
+                        }
                         _ => {
                             nw.failed = true;
                             a2
@@ -325,6 +342,9 @@ impl Solver<'_> {
         }
         if nw.failed {
             return Step::Done(Answer::err(Why::Child));
+        }
+        if let Some(a) = nw.undecided {
+            return Step::Done(a);
         }
         let term = if nw.map.is_empty() {
             ty

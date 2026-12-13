@@ -36,20 +36,22 @@ impl Chk<'_> {
                 return ty::ERROR;
             }
         }
-        self.mk_dyn(principal, autos, &args, binds)
+        let sig = self.binder_sig(bi, n);
+        self.mk_dyn(principal, autos, &args, binds, sig)
     }
 
     /// A type path naming a trait: a trait object without `dyn` (editions 2015 and 2018, rustc's
     /// `TraitObjectSyntax::None`; later editions reject it). An auto trait alone is an object with no principal.
     pub fn lower_bare_dyn(&mut self, bi: usize, n: u32, tr: u32) -> u32 {
         if self.w.flags(tr) & dyf::AUTO != 0 {
-            return self.mk_dyn(u32::MAX, vec![tr], &[], vec![]);
+            return self.mk_dyn(u32::MAX, vec![tr], &[], vec![], 0);
         }
         let (mut args, mut binds) = (vec![], vec![]);
         if !self.dyn_principal(bi, n, tr, &mut args, &mut binds) {
             return ty::ERROR;
         }
-        self.mk_dyn(tr, vec![], &args, binds)
+        let sig = self.binder_sig(bi, n);
+        self.mk_dyn(tr, vec![], &args, binds, sig)
     }
 
     /// The arguments and bindings of the principal trait `tr`, written in the last path segment of `holder` (a
@@ -99,7 +101,15 @@ impl Chk<'_> {
         true
     }
 
-    fn mk_dyn(&mut self, principal: u32, mut autos: Vec<u32>, args: &[u32], mut binds: Vec<(u32, u32)>) -> u32 {
+    /// The object type; `sig` its binder signature (`Chk::binder_sig`).
+    fn mk_dyn(
+        &mut self,
+        principal: u32,
+        mut autos: Vec<u32>,
+        args: &[u32],
+        mut binds: Vec<(u32, u32)>,
+        sig: u32,
+    ) -> u32 {
         autos.sort_unstable();
         autos.dedup();
         binds.sort_unstable();
@@ -112,6 +122,6 @@ impl Chk<'_> {
             l.extend([i, t]);
         }
         let lid = self.s.tcx.intern_list(&l);
-        self.mk(tk::DYN, lid, 0)
+        self.mk(tk::DYN, lid, sig)
     }
 }

@@ -173,34 +173,58 @@ impl Fx<'_, '_, '_> {
     /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
     /// needs no drop and has no interior mutability.
     fn promotable(&mut self, n: u32) -> R<bool> {
-        if !self.promotable_expr(n) {
+        let mut nested = vec![];
+        if !self.promotable_expr(n, &mut nested) {
             return Ok(false);
         }
-        let t = self.nty(n)?;
-        if self.cx.needs_drop(t) || !self.freeze(t) {
-            return Ok(false);
-        }
-        // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
-        // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
-        let mut b = n;
-        while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
-            b = self.kids(b)[0];
-            let bt = self.nty(b)?;
-            if self.cx.needs_drop(bt) {
+        // The operand, and the operand of each `&` inside it (`&&D(..)` makes a `D` temporary).
+        for m in std::iter::once(n).chain(nested) {
+            let t = self.nty(m)?;
+            if self.cx.needs_drop(t) || !self.freeze(t) {
                 return Ok(false);
+            }
+            // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
+            // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
+            let mut b = m;
+            while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+                b = self.kids(b)[0];
+                let bt = self.nty(b)?;
+                if self.cx.needs_drop(bt) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
     }
 
-    fn promotable_expr(&self, n: u32) -> bool {
-        // A fn item reified to a fn pointer is a constant too.
-        if self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| !matches!(x, concorde_check::cx::Adj::Reify))) {
-            return false;
+    fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
+        // Adjustments that keep a constant constant: a fn item reified to a fn pointer, an unsizing, and the reborrow
+        // of a shared reference (`&*"x"`: a string literal coerced in `&["x"]`).
+        if let Some(a) = self.tb.adj.get(&n) {
+            use concorde_check::cx::Adj;
+            // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
+            let shared = self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[n as usize]) == tk::REF;
+            let mut derefs = 0u32;
+            for x in a {
+                match x {
+                    Adj::Reify | Adj::Unsize => {}
+                    Adj::Deref { overloaded: false } if shared => derefs += 1,
+                    Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
+                    _ => return false,
+                }
+            }
+            if derefs != 0 {
+                return false;
+            }
         }
         let kids = self.kids(n);
         match self.nk(n) {
             k::E_LIT => true,
+            // A shared borrow of a constant inside one (`&[&[1, 2]]`).
+            k::E_REF => {
+                nested.push(kids[0]);
+                self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) == 0 && self.promotable_expr(kids[0], nested)
+            }
             // Arithmetic, bit and comparison operators of primitive constants (`&(3 + N)`); not `/` and `%` (they may
             // panic) or the short-circuit ones.
             k::E_BINARY => {
@@ -212,7 +236,7 @@ impl Fx<'_, '_, '_> {
                     )
                 };
                 !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
-                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c))
+                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c, nested))
             }
             k::E_PATH => {
                 let def = match self.tb.callee.get(&n) {
@@ -230,12 +254,12 @@ impl Fx<'_, '_, '_> {
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
-            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
-            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0]),
-            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c)),
-            k::E_REPEAT => self.promotable_expr(kids[0]),
-            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c)),
+            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
+            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
+            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_REPEAT => self.promotable_expr(kids[0], nested),
+            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
             // Constructors, and `#[rustc_promotable]` const fns (`&RawWakerVTable::new(clone::<W>, ..)` in
             // `Waker::from`), of constant arguments.
             k::E_CALL => {
@@ -248,7 +272,7 @@ impl Fx<'_, '_, '_> {
                     matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
                         || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN)
                             && self.cx.has_attr(d, "rustc_promotable"))
-                }) && kids[1..].iter().all(|&c| self.promotable_expr(c))
+                }) && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
             }
             _ => false,
         }
@@ -268,7 +292,9 @@ impl Fx<'_, '_, '_> {
         let e = self.kids(n)[0];
         let (v, st) = self.expr_t(e)?;
         let tt = self.nty(n)?;
-        if st == tt {
+        // Types that differ only in their binders (`Box<for<'a> fn(&'a u8)> as Box<fn(&'static u8)>`, subtyping in
+        // rustc) are the same value.
+        if st == tt || self.cx.tcx().same_mod_binders(st, tt) {
             return Ok(v);
         }
         let (sk, tk_) = (self.cx.tkind(st), self.cx.tkind(tt));

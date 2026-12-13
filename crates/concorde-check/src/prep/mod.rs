@@ -367,6 +367,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();
             facts.syms = syms.join().unwrap();
+            let sym_of = |t: &str| facts.syms.iter().position(|s| s == t).map_or(u32::MAX, |i| i as u32);
+            (facts.sym_static, facts.sym_anon) = (sym_of("static"), sym_of("_"));
             let mut tcx = tcx.join().unwrap();
             drop(sp);
             let sp = span("prepare_world tail: join sites");

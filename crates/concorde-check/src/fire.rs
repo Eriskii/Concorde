@@ -173,6 +173,27 @@ impl Chk<'_> {
             return;
         }
         let ia: Vec<u32> = ia.into_iter().map(|a| self.s.tcx.uncanon(a, &sol.vars)).collect();
+        // Projection where-clauses too (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`): once `F` is known
+        // its output decides `T` (rule 461).
+        let projs: Vec<(u32, u32)> = self
+            .s
+            .w
+            .preds_of(def)
+            .iter()
+            .filter(|p| p.kind == concorde_ty::consts::pk::PROJ && !p.neg)
+            .map(|p| (p.a, p.b))
+            .collect();
+        for (a, b) in projs {
+            let (alias, term) = (self.s.tcx.subst(a, &ia), self.s.tcx.subst(b, &ia));
+            let open = [alias, term].iter().any(|&x| {
+                let r = self.resolve(x);
+                self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
+            });
+            if open {
+                let term = self.norm_aliases(bi, term);
+                self.push_proj(bi, alias, term);
+            }
+        }
         let preds: Vec<(u32, u32)> = self
             .s
             .w

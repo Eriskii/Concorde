@@ -443,7 +443,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             // A library: its manifest under each name asked for, nothing compiled.
             let mut written = vec![];
             if wants("link") {
-                let p = explicit("link").unwrap_or_else(|| named(format!("lib{name}{extra}.rlib"), ""));
+                // rustc's file of the type: `.rlib`, or `.dylib` for a proc-macro crate (Cargo's `--extern` names it).
+                let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra), ""));
                 written.push((p, "link"));
             }
             if wants("metadata") {

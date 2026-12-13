@@ -295,7 +295,13 @@ impl Chk<'_> {
                         }
                         let n = q.node - base;
                         let closure = b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n);
-                        if closure || self.is_array_ref(q.a) {
+                        // A fn item likewise (`lower(Box::new(Foo(useful)))` with a `Foo<for<'a> fn(&'a u8)>`
+                        // parameter: it reifies to the field's fn pointer type).
+                        let fn_item = {
+                            let a = self.shallow(q.a);
+                            self.kind(a) == tk::FN_DEF
+                        };
+                        if closure || fn_item || self.is_array_ref(q.a) {
                             self.pend[j].c = 1;
                         }
                     }

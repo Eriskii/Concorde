@@ -33,6 +33,9 @@ pub(crate) fn err<T>(tok: usize, msg: impl Into<String>) -> R<T> {
 #[derive(Clone, Debug)]
 pub(crate) struct Binding {
     pub name: u32,
+    /// The syntax context of the name's token: metavariables are compared with hygiene, as rustc's
+    /// `MacroRulesNormalizedIdent` (a macro made by a macro may have two `$arg`s from different expansions).
+    pub ctx: u32,
     pub frag: u32,
     pub chain: Vec<u8>,
 }

@@ -39,6 +39,8 @@ pub mod k {
     pub const FN_BODY: u16 = 90;
     pub const DELIM: u16 = 95;
     pub const STMT_LET: u16 = 100;
+    pub const STMT_EXPR: u16 = 101;
+    pub const STMT_SEMI: u16 = 102;
     pub const STMT_MACRO: u16 = 103;
     pub const E_LIT: u16 = 110;
     pub const E_BINARY: u16 = 113;
@@ -46,6 +48,7 @@ pub mod k {
     pub const E_METHOD: u16 = 117;
     pub const E_TUPLE_FIELD: u16 = 119;
     pub const E_BLOCK: u16 = 126;
+    pub const E_CLOSURE: u16 = 134;
     pub const E_TUPLE: u16 = 143;
     pub const E_MACRO: u16 = 147;
     pub const E_ARRAY: u16 = 144;
@@ -65,6 +68,10 @@ pub const NONE: u32 = u32::MAX;
 pub const F_PAREN_INVISIBLE: u32 = 1;
 /// Flag of nodes that start with a leading `::`.
 pub const F_GLOBAL: u32 = 1 << 15;
+/// `ast::F_GEN`, which concorde-expand also sets on the `E_CLOSURE` of an `iter!` (a coroutine-closure of the `gen`
+/// kind: its parameters are moved into its body's `gen` block; `builtins/iter.rs`). The parser sets it on `gen`
+/// blocks and items only.
+pub const F_GEN: u32 = 1 << 9;
 
 #[derive(Default, Clone)]
 pub struct Arena {

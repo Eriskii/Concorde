@@ -42,12 +42,12 @@ fn seq(cx: &mut Cx, prog: &mut Program, mut i: usize, hi: usize, reps: &mut Vec<
         if k == kind::PUNCT && t.aux[i] == b'$' as u32 && i + 1 < hi {
             if t.kind[i + 1] == kind::IDENT && i + 3 < hi && cx.is_punct(i + 2, b':') && t.kind[i + 3] == kind::IDENT {
                 let frag = cx.frag_kind(i + 3)?;
-                let name = t.aux[i + 1];
-                if cx.bindings.iter().any(|b| b.name == name) {
+                let (name, ctx) = (t.aux[i + 1], t.ctx[i + 1]);
+                if cx.bindings.iter().any(|b| b.name == name && b.ctx == ctx) {
                     return err(i + 1, "duplicate matcher binding");
                 }
                 let x = cx.bindings.len() as u32;
-                cx.bindings.push(Binding { name, frag, chain: reps.clone() });
+                cx.bindings.push(Binding { name, ctx, frag, chain: reps.clone() });
                 prog.code.push(ins(M_FRAG, 0, x, frag, 0));
                 i += 4;
                 continue;

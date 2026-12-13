@@ -40,9 +40,10 @@ pub struct Printer<'a> {
     rust: Option<ClosureName<'a>>,
     /// `std::any::type_name`'s ADT arguments without trailing defaults.
     own: Option<OwnArgs<'a>>,
-    /// Inside the sugar of a `dyn Fn*` (`rust_fn_sugar`): references print `&'_ T`, their elided lifetimes being the
-    /// object's bound ones (`dyn FnMut(&'_ str)`).
-    bound_refs: std::cell::Cell<bool>,
+    /// `type_name`'s `&'_ T` for a reference whose region a binder binds (`for<'a> fn(&'a u32)` prints
+    /// `fn(&'_ u32)`, `fn(&'static u32)` `fn(&u32)`): the steps (`binder.rs`) of the bound regions below the type being
+    /// printed, relative to it.
+    bound: std::cell::RefCell<Vec<Vec<u32>>>,
 }
 
 /// Bounds of one printed type: its text and its nesting. A type that shares subterms (a DAG) prints in exponential
@@ -52,14 +53,7 @@ const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer {
-            view,
-            names,
-            depth: std::cell::Cell::new(0),
-            rust: None,
-            own: None,
-            bound_refs: std::cell::Cell::new(false),
-        }
+        Printer { view, names, depth: std::cell::Cell::new(0), rust: None, own: None, bound: Default::default() }
     }
 
     /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.
@@ -96,6 +90,11 @@ impl<'a> Printer<'a> {
     }
 
     fn arg_list(&self, elems: &[u32], open: &str, close: &str, out: &mut String) {
+        self.kids_at(elems, 0, open, close, out, &[]);
+    }
+
+    /// `arg_list` of the kids `base..` of a type whose bound region steps are `here` (`bound`).
+    fn kids_at(&self, elems: &[u32], base: u32, open: &str, close: &str, out: &mut String, here: &[Vec<u32>]) {
         if elems.is_empty() {
             return;
         }
@@ -104,9 +103,17 @@ impl<'a> Printer<'a> {
             if i > 0 {
                 out.push_str(", ");
             }
-            self.arg(e, out);
+            self.at_kid(here, base + i as u32, || self.arg(e, out));
         }
         out.push_str(close);
+    }
+
+    /// Runs `f` (printing kid `i` of a type whose bound region steps are `here`) with the kid's steps in `bound`.
+    fn at_kid(&self, here: &[Vec<u32>], i: u32, f: impl FnOnce()) {
+        let kid: Vec<Vec<u32>> = here.iter().filter(|s| s.len() > 1 && s[0] == i).map(|s| s[1..].to_vec()).collect();
+        let outer = self.bound.replace(kid);
+        f();
+        self.bound.replace(outer);
     }
 
     pub fn def_args(&self, def: u32, list: u32, out: &mut String) {
@@ -141,6 +148,12 @@ impl<'a> Printer<'a> {
         }
         let e = self.view.ty(id);
         let v = &self.view;
+        // The bound regions below this type (`type_name` only): the caller's, and those of its own binder.
+        let mut here = self.bound.take();
+        if self.rust.is_some() && matches!(e.kind, tk::FN_PTR | tk::DYN) && e.b != 0 {
+            here.extend(crate::binder::entries(v.list(e.b)).into_iter().map(|(_, s)| s.to_vec()));
+        }
+        let here = &here[..];
         match e.kind {
             tk::BOOL => out.push_str("bool"),
             tk::CHAR => out.push_str("char"),
@@ -152,7 +165,7 @@ impl<'a> Printer<'a> {
             tk::TUPLE => {
                 let l = v.list(e.a);
                 out.push('(');
-                self.arg_list(l, "", "", out);
+                self.kids_at(l, 0, "", "", out, here);
                 if l.len() == 1 {
                     out.push(',');
                 }
@@ -160,28 +173,29 @@ impl<'a> Printer<'a> {
             }
             tk::ARRAY => {
                 out.push('[');
-                self.ty_into(e.a, out);
+                self.at_kid(here, 0, || self.ty_into(e.a, out));
                 out.push_str("; ");
                 self.konst_into(e.b, out);
                 out.push(']');
             }
             tk::SLICE => {
                 out.push('[');
-                self.ty_into(e.a, out);
+                self.at_kid(here, 0, || self.ty_into(e.a, out));
                 out.push(']');
             }
             tk::PTR_CONST | tk::PTR_MUT => {
                 out.push_str(if e.kind == tk::PTR_MUT { "*mut " } else { "*const " });
-                self.ty_into(e.a, out);
+                self.at_kid(here, 0, || self.ty_into(e.a, out));
             }
             tk::REF | tk::REF_MUT => {
-                out.push_str(match (e.kind == tk::REF_MUT, self.bound_refs.get()) {
+                let bound = here.iter().any(|s| s[..] == [crate::binder::R]);
+                out.push_str(match (e.kind == tk::REF_MUT, bound) {
                     (true, false) => "&mut ",
                     (false, false) => "&",
                     (true, true) => "&'_ mut ",
                     (false, true) => "&'_ ",
                 });
-                self.ty_into(e.a, out);
+                self.at_kid(here, 0, || self.ty_into(e.a, out));
             }
             // A fn item whose path goes through an impl: the caller names it (`krate::S<_>::m::f`, `<S as Tr>::m`).
             tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
@@ -193,7 +207,7 @@ impl<'a> Printer<'a> {
                 self.def_args(e.a, e.b, out);
                 out.push('}');
             }
-            tk::FN_PTR => self.fn_sig(e.a, out),
+            tk::FN_PTR => self.fn_sig_at(e.a, out, here),
             tk::CLOSURE if self.rust.is_some_and(|f| f(id).is_some()) => {
                 let (owner, levels, once) = self.rust.unwrap()(id).unwrap();
                 out.push_str(&owner);
@@ -212,10 +226,12 @@ impl<'a> Printer<'a> {
                 self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
             }
-            tk::ADT if self.rust.is_some() => self.rust_args(id, e.a, self.view.list(e.b), out),
+            // A type declared in a method's body: the caller names it through the impl.
+            tk::ADT if self.rust.is_some_and(|f| f(id).is_some()) => out.push_str(&self.rust.unwrap()(id).unwrap().0),
+            tk::ADT if self.rust.is_some() => self.rust_args(id, e.a, self.view.list(e.b), out, here),
             tk::ADT => self.def_args(e.a, e.b, out),
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
-            tk::DYN => self.dyn_ty(e.a, out),
+            tk::DYN => self.dyn_ty(e.a, out, here),
             tk::PARAM => out.push_str(&self.names.sym(e.b)),
             tk::ALIAS_PROJ => self.projection(e.a, v.list(e.b), out),
             tk::ALIAS_OPAQUE => {
@@ -247,6 +263,10 @@ impl<'a> Printer<'a> {
 
     /// `[unsafe ][extern "abi" ]fn(A, B[, ...]) -> R` of a `FN_PTR` list `[header, inputs.., output]`.
     pub fn fn_sig(&self, list: u32, out: &mut String) {
+        self.fn_sig_at(list, out, &[]);
+    }
+
+    fn fn_sig_at(&self, list: u32, out: &mut String, here: &[Vec<u32>]) {
         let l = self.view.list(list);
         let hdr = l[0];
         if hdr & fnh::UNSAFE != 0 {
@@ -258,7 +278,7 @@ impl<'a> Printer<'a> {
         }
         out.push_str("fn(");
         let inputs = &l[1..l.len() - 1];
-        self.arg_list(inputs, "", "", out);
+        self.kids_at(inputs, 0, "", "", out, here);
         if hdr & fnh::VARIADIC != 0 {
             out.push_str(if inputs.is_empty() { "..." } else { ", ..." });
         }
@@ -266,14 +286,14 @@ impl<'a> Printer<'a> {
         let ret = l[l.len() - 1];
         if ret != ty::UNIT {
             out.push_str(" -> ");
-            self.ty_into(ret, out);
+            self.at_kid(here, inputs.len() as u32, || self.ty_into(ret, out));
         }
     }
 
     /// `type_name`'s `Path<'_, .., A, B>` of the ADT type `id` (`def` with `args`): a `'_` per lifetime parameter, the
     /// arguments the caller's `own_args` counts (trailing ones equal to their defaults left out, as rustc's
     /// `generic_args_to_print`).
-    fn rust_args(&self, id: u32, def: u32, args: &[u32], out: &mut String) {
+    fn rust_args(&self, id: u32, def: u32, args: &[u32], out: &mut String, here: &[Vec<u32>]) {
         out.push_str(&self.names.def_path(def));
         let n = self.own.and_then(|f| f(id)).unwrap_or(args.len()).min(args.len());
         let lts = self.names.lifetimes(def);
@@ -288,14 +308,14 @@ impl<'a> Printer<'a> {
             if i > 0 || lts > 0 {
                 out.push_str(", ");
             }
-            self.arg(a, out);
+            self.at_kid(here, i as u32, || self.arg(a, out));
         }
         out.push('>');
     }
 
     /// `type_name`'s sugar of a `dyn Fn*` principal: `Fn(A, B) -> R` (`-> ()` left out), when its one argument is the
     /// inputs' tuple and its only binding is `Output`.
-    fn rust_fn_sugar(&self, principal: u32, args: &[u32], binds: &[u32], out: &mut String) -> bool {
+    fn rust_fn_sugar(&self, principal: u32, args: &[u32], binds: &[u32], out: &mut String, here: &[Vec<u32>]) -> bool {
         let path = self.names.def_path(principal);
         let sugar = matches!(
             path.as_str(),
@@ -311,20 +331,20 @@ impl<'a> Printer<'a> {
         };
         out.push_str(&path);
         out.push('(');
-        let outer = self.bound_refs.replace(true);
-        self.arg_list(self.view.list(self.view.ty(args[0]).a), "", "", out);
+        // The inputs' tuple is kid 0, the output kid 1 (`binder.rs`).
+        let ins: Vec<Vec<u32>> = here.iter().filter(|s| s.len() > 1 && s[0] == 0).map(|s| s[1..].to_vec()).collect();
+        self.kids_at(self.view.list(self.view.ty(args[0]).a), 0, "", "", out, &ins);
         out.push(')');
         if let Some(r) = out_ty.filter(|&r| r != ty::UNIT) {
             out.push_str(" -> ");
-            self.ty_into(r, out);
+            self.at_kid(here, 1, || self.ty_into(r, out));
         }
-        self.bound_refs.set(outer);
         true
     }
 
     /// `dyn Principal<Args, Assoc = T> + Auto1 + Auto2` of a dyn list `[principal | NONE, #autos, autos.., #args, args..,
     /// #bindings, (item, term)..]`: bindings sorted by their text, autos by path.
-    fn dyn_ty(&self, list: u32, out: &mut String) {
+    fn dyn_ty(&self, list: u32, out: &mut String, here: &[Vec<u32>]) {
         let l = self.view.list(list);
         out.push_str("dyn ");
         let mut first = true;
@@ -333,7 +353,7 @@ impl<'a> Printer<'a> {
         let nargs = rest[0] as usize;
         let (args, rest) = (&rest[1..1 + nargs], &rest[1 + nargs..]);
         let nb = rest[0] as usize;
-        if l[0] != u32::MAX && self.rust.is_some() && self.rust_fn_sugar(l[0], args, &rest[1..1 + 2 * nb], out) {
+        if l[0] != u32::MAX && self.rust.is_some() && self.rust_fn_sugar(l[0], args, &rest[1..1 + 2 * nb], out, here) {
             first = false;
         } else if l[0] != u32::MAX {
             out.push_str(&self.names.def_path(l[0]));
@@ -345,16 +365,17 @@ impl<'a> Printer<'a> {
             let lts = if self.rust.is_some() { self.names.lifetimes(l[0]) } else { 0 };
             let mut items: Vec<String> = args
                 .iter()
-                .map(|&a| {
+                .enumerate()
+                .map(|(i, &a)| {
                     let mut s = String::new();
-                    self.arg(a, &mut s);
+                    self.at_kid(here, i as u32, || self.arg(a, &mut s));
                     s
                 })
                 .collect();
             let mut binds: Vec<String> = (0..nb)
                 .map(|i| {
                     let mut s = format!("{} = ", self.names.def_name(rest[1 + 2 * i]));
-                    self.arg(rest[2 + 2 * i], &mut s);
+                    self.at_kid(here, (nargs + i) as u32, || self.arg(rest[2 + 2 * i], &mut s));
                     s
                 })
                 .collect();

@@ -44,6 +44,18 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
 }
 
+/// Whether the tokens of leaf `i` hold `macro_rules!`.
+fn declares_macro(ex: &Expander, i: usize) -> bool {
+    let (lo, hi) = (ex.arena.tok_lo[i] as usize, (ex.arena.tok_hi[i] as usize).min(ex.toks.len()));
+    let t = &ex.toks;
+    (lo..hi.saturating_sub(1)).any(|j| {
+        t.kind[j] == concorde_expand::tok::kind::IDENT
+            && t.aux[j] == concorde_lex::sym::MACRO_RULES
+            && t.kind[j + 1] == concorde_expand::tok::kind::PUNCT
+            && t.aux[j + 1] == b'!' as u32
+    })
+}
+
 /// Nodes per unit of work of `unparsed_leaves`.
 const LEAF_CHUNK: usize = 1 << 16;
 
@@ -53,13 +65,20 @@ fn leaves_in(ex: &Expander, roots: &std::collections::HashSet<u32>, lo: usize, h
     let mut out = vec![];
     for i in lo..hi {
         let kd = a.kind(i);
-        if !matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || ex.body_root.contains_key(&(i as u32)) {
+        // An array length, discriminant or const argument of a header that declares a macro (`[u8; { macro_rules!
+        // m { .. } m!() }]`): its macros are visible to the bodies (a `#[macro_export]` one in the whole crate), so it
+        // is parsed with them; the others wait for the checker (`prepare_sig_consts`).
+        let anon =
+            (concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG).contains(&kd) && declares_macro(ex, i);
+        if !(matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || anon)
+            || ex.body_root.contains_key(&(i as u32))
+        {
             continue;
         }
         let owner = a.parent[i];
         // A delegation's target block (`reuse path { target }`) is a body too (`splice/deleg.rs`).
         let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC) || kd == concorde_syntax::ast::REUSE;
-        if owner == NONE || !ok(a.kind(owner as usize)) {
+        if owner == NONE || !(anon || ok(a.kind(owner as usize))) {
             continue;
         }
         // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a

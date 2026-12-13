@@ -1,5 +1,6 @@
 //! T4: body type checking in data-parallel rounds, CPU-first (`docs/TYPES.md`). See `CHECK.md`.
 pub mod ast;
+pub mod binder_body;
 pub mod capture;
 pub mod capture_expr;
 pub mod capture_pat;

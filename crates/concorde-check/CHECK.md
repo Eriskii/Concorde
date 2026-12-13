@@ -119,9 +119,10 @@ written as an assoc-type bound in a where-clause on a path (item bounds of trait
 `async gen` blocks, async closures, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
-adjustments, dyn upcasting, higher-ranked fn pointers as types of their own (`for<'a> fn(&'a T)` and `fn(&'static T)` are
-one type: `TypeId`, impl selection on them and `type_name` cannot tell them apart; the header types come from the GPU
-lowering), `do yeet` inside a `try` block, a const parameter's default in an impl header (`Foo<N>` with `T = [u8; N]`).
+adjustments, dyn upcasting, the binder signatures of fn items' late-bound regions and of closures (`docs/TYPES.md` rules
+441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable bound only
+through a selection (`Foo::new().0 == [0; 10]` with `Foo<?N, [u8; ?N]>`: the solver does not bind the checker's const
+variables).
 Judged leniently (rule 500: listed, not failing the build): bodies whose types meet a construct the header lowering
 left unsupported (nested `impl Trait`, `impl Trait` type aliases, defaults with const parameters), bodies made by fn
 delegation, a trait alias's where-clauses (not elaborated: rule 501), `ref_pat_eat_one_layer_2024` reference

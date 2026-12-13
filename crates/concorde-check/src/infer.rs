@@ -127,6 +127,7 @@ impl Infer {
 
     /// Follows bindings at the head of `t`.
     pub fn shallow(&mut self, tcx: &Tcx, mut t: u32) -> u32 {
+        let start = t;
         let mut n = 0;
         while let Some((v, _)) = tcx.as_infer(t) {
             let b = self.ivar[v as usize];
@@ -138,6 +139,20 @@ impl Infer {
         }
         if n > self.st.max_chain {
             self.st.max_chain = n;
+        }
+        // Path compression: every variable of the chain is bound to its end. The roots are what unification chose,
+        // so nothing resolves differently; without it, an array literal of thousands of literals (unicode-ident's
+        // `LEAF`) chained its element variable through every element's, longer than `resolve_all` follows (4096).
+        if n > 1 {
+            let mut c = start;
+            while let Some((v, _)) = tcx.as_infer(c) {
+                let b = self.ivar[v as usize];
+                if b == UNSET || b == t {
+                    break;
+                }
+                self.ivar[v as usize] = t;
+                c = b;
+            }
         }
         t
     }

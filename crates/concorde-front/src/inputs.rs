@@ -154,11 +154,12 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
 /// the definition of the innermost opaque (`macro` 2.0) macro the context went through (`NONE` if none; a context's
 /// parent is older than the context, `Hygiene::begin`, so one pass in id order finds it); then per context its parent
 /// if its mark is that of a `macro_rules!` declared inside a body, else `NONE` (such a macro's body sees the locals in
-/// scope where it is declared: `run_unchecked_loop!` in `from_str_radix`).
+/// scope where it is declared: `run_unchecked_loop!` in `from_str_radix`); then per such context the new node of that
+/// macro's definition (`NONE` for the others): the locals it sees are the ones visible there.
 pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
     let n = ex.hyg.ctx.len();
     let mut out = ctx_crates(ex);
-    out.reserve(2 * n);
+    out.reserve(3 * n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];
         let site = if c == 0 {
@@ -173,33 +174,17 @@ pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
         };
         out.push(site);
     }
-    let a = &ex.arena;
-    let in_body = |node: u32| {
-        let mut p = a.parent[node as usize];
-        for _ in 0..a.len() {
-            if p == NONE {
-                return false;
-            }
-            if matches!(a.kind(p as usize), k::FN_BODY | concorde_syntax::ast::CONST_INIT) {
-                return true;
-            }
-            p = a.parent[p as usize];
-        }
-        false
-    };
-    let local: Vec<bool> = ex
-        .macros
-        .iter()
-        .map(|mi| mi.def_node != NONE && a.kind(mi.def_node as usize) == k::MACRO_RULES && in_body(mi.def_node))
-        .collect();
+    let local: std::collections::HashSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
+    let mut defs = Vec::with_capacity(n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];
-        let mac = ex.hyg.expn.get(d.expn as usize).map(|e| e.macro_id as usize);
-        let strip = c != 0
-            && d.transp == concorde_expand::hygiene::TRANSP_SEMI
-            && mac.is_some_and(|x| local.get(x) == Some(&true));
+        let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
+        let def = mac.map_or(NONE, |mi| mi.def_node);
+        let strip = c != 0 && d.transp == concorde_expand::hygiene::TRANSP_SEMI && local.contains(&def);
         out.push(if strip { d.parent } else { NONE });
+        defs.push(if strip { m.local_rules_defs.get(&def).copied().unwrap_or(NONE) } else { NONE });
     }
+    out.extend(defs);
     out
 }
 

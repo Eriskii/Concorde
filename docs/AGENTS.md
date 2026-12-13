@@ -99,8 +99,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after cargo and procmacro: M1 30/30, M2 18/18, M3 9/9, M4 105/105, M5 15/15 (SIMD, f16, f128, i128), M6 22/22 (unwinding), M7 67/67 (drop order), M8 21/21 (coroutines, async), M10 12/12 (several crates), M11 12/12 (test programs, `--test`), M12 10/10 (proc macros), cargo 7/7 (real crates, `tools/cargo_corpus.py`), hello identical,
-  flat 0 different, oracle 10724 / 99.45% / semantic 127, digest d222a740da033112):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after corpus's first merge: M1 30/30, M2 18/18, M3 9/9, M4 125/125, M5 15/15 (SIMD, f16, f128, i128), M6 22/22 (unwinding), M7 67/67 (drop order), M8 21/21 (coroutines, async), M10 12/12 (several crates), M11 13/13 (test programs, `--test`), M12 10/10 (proc macros), cargo 7/7 (real crates, `tools/cargo_corpus.py`), hello identical,
+  flat 0 different, oracle 10724 / 99.46% / semantic 117, digest 34b7f0d9f096ebc1 (corpus: doc comments as #[doc] in macro_rules input; before it hrfn's binder types and expand2's F_ALONE moved it)):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,

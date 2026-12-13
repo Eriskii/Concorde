@@ -58,11 +58,20 @@ impl CfgCx<'_> {
     }
 
     /// Evaluates the predicate in tokens `lo..hi`.
-    pub fn eval(&self, set: &CfgSet, lo: usize, hi: usize) -> Result<bool, CfgError> {
+    pub fn eval(&self, set: &CfgSet, mut lo: usize, mut hi: usize) -> Result<bool, CfgError> {
+        let t = self.t;
+        // An interpolated `$e:expr` keeps its invisible parentheses (`cfg_select! { $e => .. }`).
+        while hi > lo + 1
+            && t.kind[lo] == kind::OPEN_PAREN
+            && t.flags[lo] & F_INVIS != 0
+            && group_end(&t.view(), lo, hi) == hi - 1
+        {
+            lo += 1;
+            hi -= 1;
+        }
         if lo >= hi {
             return Err(CfgError("empty cfg predicate".into()));
         }
-        let t = self.t;
         if t.kind[lo] != kind::IDENT {
             return Err(CfgError("cfg predicate must start with an identifier".into()));
         }

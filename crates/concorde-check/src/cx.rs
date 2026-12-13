@@ -50,6 +50,8 @@ pub struct Lang {
     pub string: u32,
     pub boxed: u32,
     pub sized: u32,
+    /// `core::pin::Pin` (pin_ergonomics' `&pin` types, coercions and receivers).
+    pub pin: u32,
 }
 
 impl Lang {
@@ -131,6 +133,7 @@ impl Lang {
             string: l("alloc::string::String"),
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
+            pin: l("core::pin::Pin"),
         }
     }
 }
@@ -340,7 +343,7 @@ impl<'w> Chk<'w> {
     }
     /// `Pin<r>`: `&pin mut T` is `Pin<&mut T>`, `&pin const T` `Pin<&T>` (pin_ergonomics).
     pub fn pin_(&mut self, r: u32) -> u32 {
-        match self.f.lookup("core::pin::Pin") {
+        match self.lang.pin {
             u32::MAX => r,
             pin => self.adt(pin, &[r]),
         }

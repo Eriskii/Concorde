@@ -98,7 +98,7 @@ impl Chk<'_> {
     fn pin_reborrow(&mut self, s: u32) -> Option<u32> {
         let ss = self.shallow(s);
         let e = self.ent(ss);
-        if e[0] != tk::ADT || e[1] != self.f.lookup("core::pin::Pin") {
+        if e[0] != tk::ADT || e[1] != self.lang.pin {
             return None;
         }
         let r = self.shallow(*self.list(e[2]).first()?);

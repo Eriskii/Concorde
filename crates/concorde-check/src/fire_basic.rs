@@ -653,8 +653,8 @@ impl Chk<'_> {
     /// A pin coercion (pin_ergonomics) from `from` to `to`, each a reference or a `Pin` of one, at least one a `Pin`,
     /// not both of the same form: the pointees `(T, U)` to unify.
     fn pin_coerce(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
-        let pin = self.f.lookup("core::pin::Pin");
-        if pin == crate::ast::NONE {
+        let pin = self.lang.pin;
+        if pin == crate::ast::NONE || !matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::ADT) {
             return None;
         }
         // (pointee, pinned, mutable) of a reference or a `Pin` of a reference.
@@ -677,7 +677,7 @@ impl Chk<'_> {
     /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
     fn pin_unsize(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
         let (ef, et) = (self.ent(from), self.ent(to));
-        let pin = self.f.lookup("core::pin::Pin");
+        let pin = self.lang.pin;
         if ef[1] != et[1] || ef[1] != pin || pin == crate::ast::NONE {
             return None;
         }

@@ -230,6 +230,18 @@ impl Chk<'_> {
                         self.probe_ambiguous = true;
                         return None;
                     }
+                    // One impl fits by value only through the receiver's unknowns while another fits it autoref'd:
+                    // rustc has checked the receiver by then, so which one applies is not known yet. Alloc's
+                    // `insertion_edge.insert_fit(k, v, edge)` on `Handle<NodeRef<_, K, V, ?N>, Edge>` took the leaf
+                    // impl's `insert_fit(self, ..)` over the internal one's `(&mut self, ..)`: every `BTreeMap` that
+                    // split an internal node lost the edge (rule 465).
+                    if self.phase < 1
+                        && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                        && self.other_mode_fits(bi, s, mode, item, &inh)
+                    {
+                        self.probe_ambiguous = true;
+                        return None;
+                    }
                     return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                 }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
@@ -285,6 +297,20 @@ impl Chk<'_> {
             }
         }
         unstable_pick
+    }
+
+    /// Whether an inherent candidate other than `item` accepts the step's type `s` at a mode after `mode` (autoref,
+    /// autoref-mut).
+    fn other_mode_fits(&mut self, bi: usize, s: u32, mode: u8, item: u32, inh: &[(u32, u32)]) -> bool {
+        for m2 in mode + 1..3 {
+            let adj2 = self.adjusted_ty(s, m2);
+            for &(_imp, it) in inh {
+                if it != item && self.field_visible(bi, it) && self.xform_matches(it, adj2).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// With `arbitrary_self_types(_pointers)`, rustc assembles method candidates past the end of the deref chain: a

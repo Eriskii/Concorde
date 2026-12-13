@@ -137,6 +137,36 @@ impl Chk<'_> {
         }
     }
 
+    /// Whether the expression `n` is surely checked without an expected type (rustc's `NoExpectation`): the
+    /// initializer of a `let` without a type, a method receiver, the base of a field access or of indexing, a `for`
+    /// loop's iterator, a `match` scrutinee, an expression statement; through parentheses and borrows (`&[..]` has the
+    /// borrow's expectation).
+    fn surely_unexpected(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let mut c = n;
+        for _ in 0..64 {
+            let p = b.parent[c as usize];
+            if p == NONE {
+                return false;
+            }
+            let kids = b.kid_list(p);
+            match b.kind[p as usize] {
+                k::E_PAREN | k::E_REF => c = p,
+                k::STMT_LET => {
+                    let init = b.fl(p) & k::F_LET_INIT != 0 && kids.get(1) == Some(&c);
+                    return b.fl(p) & k::F_HAS_TY == 0 && init;
+                }
+                k::E_METHOD | k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_MATCH => {
+                    return kids.first() == Some(&c);
+                }
+                k::E_FOR => return kids.len() >= 2 && kids[kids.len() - 2] == c,
+                k::STMT_SEMI => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the
     /// initializer of an annotated `let`, an argument, a field's value, or (through block tails and `if` / `match`
     /// arms) the tail of a block whose tail is coerced.
@@ -283,17 +313,20 @@ impl Chk<'_> {
             }
             k::E_ARRAY => {
                 let e = self.fresh();
+                // Elements wait for an expected element type (`let a: [&dyn T; 2] = [&x, &y]`) before the first one
+                // fixes the element type by unification. Without an expectation (`let a = ["ab", "c"];`) nothing will
+                // come: they meet as `if` arms do, in rustc's `CoerceMany` order (rule 460), so a method call on an
+                // element sees the type in the first phase (`a[0].len()` was `ExactSizeIterator::len` of `&_`).
+                let c_mode = if self.surely_unexpected(bi, n) { 4 } else { 1 };
                 for &c in &kids {
                     let ct = tk_(self, c);
-                    // Elements wait for an expected element type (`let a: [&dyn T; 2] = [&x, &y]`) before the first one
-                    // fixes the element type by unification.
                     self.push(Pending {
                         kind: pk::COERCE,
                         body: bi as u32,
                         node: self.g(bi, c),
                         a: ct,
                         b: e,
-                        c: 1,
+                        c: c_mode,
                         seen: 0,
                         alive: true,
                     });

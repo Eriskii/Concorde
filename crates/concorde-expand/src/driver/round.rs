@@ -196,6 +196,25 @@ impl Expander {
         }
     }
 
+    /// Whether tokens `lo..hi` hold a doc comment.
+    pub(super) fn has_docs(&self, lo: usize, hi: usize) -> bool {
+        self.toks.kind[lo..hi].contains(&kind::DOC)
+    }
+
+    /// rustc's matcher sees a doc comment in the input of a `macro_rules!` or `macro` macro as the attribute it stands
+    /// for (`desugar_doc_comments`), and transcribes it so: when `m` is such a macro and the arguments of `call` hold
+    /// doc comments, `call` takes a copy of them with each written as `#[doc = r".."]` (`desugar_docs`). Serial (it
+    /// appends tokens and source text): the callers do it before the outputs of their round. Builtins and proc
+    /// macros keep the doc comments.
+    pub(super) fn docs_as_attrs(&mut self, m: u32, call: &mut Call) {
+        if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
+            return;
+        }
+        if let Some(args) = self.desugar_docs(call.args.0, call.args.1) {
+            call.args = args;
+        }
+    }
+
     /// The tokens `lo..hi` with each doc comment written as the attribute it stands for (`/// x` as `#[doc = r" x"]`,
     /// `//! x` as `#![doc = r" x"]`, the raw string with as many `#` as its text needs), appended to the token buffer;
     /// `None` when there is no doc comment. rustc's macro matcher sees doc comments so (`desugar_doc_comments`); the
@@ -269,6 +288,21 @@ impl Expander {
         let calls = std::mem::take(&mut self.pending);
         let derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
+        // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
+        // round's outputs, so no copy sits in the range parsed below.
+        let mut doc_args: std::collections::HashMap<u32, (usize, usize)> = Default::default();
+        for &node in &calls {
+            let Some(call) = self.call_of(node) else { continue };
+            if self.dead[node as usize] != 0 || !self.has_docs(call.args.0, call.args.1) {
+                continue;
+            }
+            let Some(m) = self.resolve_call(node) else { continue };
+            let mut c = call;
+            self.docs_as_attrs(m, &mut c);
+            if c.args != call.args {
+                doc_args.insert(node, c.args);
+            }
+        }
         let round_lo = self.toks.len();
         let mut outs: Vec<Out> = vec![];
         let mut still = vec![];
@@ -288,10 +322,13 @@ impl Expander {
                 still.push(node);
                 continue;
             };
-            let Some(call) = self.call_of(node) else { continue };
+            let Some(mut call) = self.call_of(node) else { continue };
             if self.pm_is(m) {
                 pm_jobs.push((node, m, call));
             } else if self.macros[m as usize].builtin == 0 {
+                if let Some(&a) = doc_args.get(&node) {
+                    call.args = a;
+                }
                 rules.push((node, m, call));
             } else {
                 cpu_jobs.push((node, m, call));

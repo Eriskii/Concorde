@@ -1,6 +1,7 @@
 //! Generates the stencil table (`stencils.bin`), its metadata and the Metal `#define` header at build time.
 
 #[path = "src/opcodes.rs"]
+#[allow(dead_code)]
 mod opcodes;
 #[path = "src/stencil_gen/mod.rs"]
 #[allow(dead_code)]

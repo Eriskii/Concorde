@@ -94,11 +94,6 @@ impl Gen {
     }
 }
 
-/// Alias class used for plain data movement: floats move like same-sized integers, pointers like i64.
-pub fn move_sz(ty: u8) -> u32 {
-    TY_LOG2[ty as usize] as u32
-}
-
 pub const INT_TYS: [u8; 4] = [TY_I8, TY_I16, TY_I32, TY_I64];
 pub const INT_TYS128: [u8; 5] = [TY_I8, TY_I16, TY_I32, TY_I64, TY_I128];
 pub const ALL_TYS: [u8; 8] = [TY_I8, TY_I16, TY_I32, TY_I64, TY_I128, TY_F32, TY_F64, TY_PTR];

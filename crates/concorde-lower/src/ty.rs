@@ -536,10 +536,6 @@ impl Cx<'_> {
         Ok(x)
     }
 
-    pub fn is_unit(&mut self, t: u32) -> bool {
-        t == ty::UNIT
-    }
-
     /// `(pointee, mutable)` of a reference or raw pointer.
     pub fn pointee(&mut self, t: u32) -> Option<u32> {
         match self.tkind(t) {

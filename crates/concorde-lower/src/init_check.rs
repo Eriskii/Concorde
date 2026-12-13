@@ -109,7 +109,7 @@ impl Cx<'_> {
             // A wide pointer's fields are its thin self and its metadata; a vtable is a `&[usize; N]`, which fails
             // the alignment check.
             let p = self.pointee(t);
-            return Ok(!(self.is_fat(t) && p.is_some_and(|p| self.dyn_tail_of(p))));
+            return Ok(!(self.is_fat(t) && p.is_some_and(|p| self.dyn_tail(p))));
         }
         let fields = match (&l.fields, &l.variants) {
             (FieldsShape::Arbitrary { .. }, Variants::Multiple { tag, .. }) => return Ok(allows(*tag)),
@@ -142,22 +142,6 @@ impl Cx<'_> {
             }
         }
         Ok(true)
-    }
-
-    /// Whether the unsized tail of `t` is a trait object (`Fx::dyn_tail`).
-    fn dyn_tail_of(&mut self, t: u32) -> bool {
-        let mut t = t;
-        for _ in 0..64 {
-            match self.kind_of(t) {
-                Kind::Dyn => return true,
-                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
-                    t = *a.variants[0].last().unwrap()
-                }
-                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
-                _ => return false,
-            }
-        }
-        false
     }
 
     /// Size and alignment of a pointee as rustc lays it out: an unsized one's sized part (a slice, `str` and a trait

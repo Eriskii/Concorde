@@ -206,10 +206,6 @@ impl Fx<'_, '_, '_> {
         self.st(p.at(8), TY_I64, meta);
     }
 
-    pub fn ok_unit(&self) -> R<()> {
-        Ok(())
-    }
-
     /// The place `*b` names for a `Box` at `pl` of type `t` (builtin, as in rustc): the box's pointer is its first
     /// field's first field (`Box(Unique { pointer: NonNull<T> }, alloc)`), and `NonNull` is a transparent raw pointer.
     pub fn box_deref(&mut self, pl: Pl, t: u32) -> R<(Pl, u32)> {

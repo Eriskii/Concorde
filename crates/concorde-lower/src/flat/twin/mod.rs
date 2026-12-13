@@ -45,7 +45,7 @@ fn reach(ty: u32) -> u32 {
 }
 
 #[inline]
-fn abi_of(size: u32) -> u32 {
+pub(crate) fn abi_of(size: u32) -> u32 {
     match size {
         0 => 0,
         1..=8 => 1,

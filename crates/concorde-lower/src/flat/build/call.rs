@@ -100,7 +100,7 @@ impl Fb<'_, '_, '_> {
         }
         let t = self.nty(a)?;
         let l = self.tl(t)?;
-        if Self::abi(l.size) == 3 && self.tb.adj.get(&a).is_none_or(|x| x.is_empty()) {
+        if crate::flat::twin::abi_of(l.size) == 3 && self.tb.adj.get(&a).is_none_or(|x| x.is_empty()) {
             return Err(bail!());
         }
         Ok(())
@@ -261,7 +261,7 @@ impl Fb<'_, '_, '_> {
         }
         let r = self.tl(ret)?;
         // (The lowerer's call writes the result where `sret_dst` says.)
-        if self.sret_dst == Some(ret) && Self::abi(r.size) == 3 {
+        if self.sret_dst == Some(ret) && crate::flat::twin::abi_of(r.size) == 3 {
             return Err(bail!());
         }
         let mut w: Vec<u32> = Vec::with_capacity(6 + 3 * vals.len());

@@ -222,7 +222,6 @@ pub struct Fx<'c, 'a, 'm> {
     pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
-    pub fid: FuncId,
     /// A const or static initializer: `&rvalue` points into the data image, not the frame (rustc evaluates the
     /// initializer at compile time, so the referent outlives it; the frame of a run initializer does not).
     pub promote: bool,
@@ -370,7 +369,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             huge_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
-            fid,
             promote: false,
             temp_moved: FxMap::default(),
             box_temps: Vec::new(),

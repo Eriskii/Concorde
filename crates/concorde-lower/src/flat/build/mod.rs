@@ -203,8 +203,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     /// The `i`-th child of `n` that is not an attribute.
     fn kid(&self, n: u32, i: usize) -> B<u32> {
-        let b = &self.tb.body;
-        b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).nth(i).ok_or(bail!())
+        self.kid_at(n, i).ok_or(bail!())
     }
 
     fn budget(&mut self, bytes: u32) -> B<()> {
@@ -262,15 +261,6 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         let l = Tl { size: l.size, align: l.align, sc: l.sc.map_or(NO_SC, |s| s as u32) };
         self.sc.tls.insert(t, l);
         Ok(l)
-    }
-
-    fn abi(size: u32) -> u32 {
-        match size {
-            0 => 0,
-            1..=8 => 1,
-            9..=16 => 2,
-            _ => 3,
-        }
     }
 
     // Functions.
@@ -406,14 +396,14 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     /// `Fx::incoming`: the parameters' IR types (after an sret pointer), then each parameter's place.
     fn incoming(&mut self, tys: &[u32], ret: u32) -> B<Vec<u32>> {
-        let rabi = Self::abi(self.tl(ret)?.size);
+        let rabi = twin::abi_of(self.tl(ret)?.size);
         let mut irtys: Vec<u32> = Vec::with_capacity(tys.len() + 1);
         if rabi == 3 {
             irtys.push(TY_PTR as u32);
         }
         let mut abis = Vec::with_capacity(tys.len());
         for &t in tys {
-            let a = Self::abi(self.tl(t)?.size);
+            let a = twin::abi_of(self.tl(t)?.size);
             abis.push(a);
             match a {
                 0 => {}

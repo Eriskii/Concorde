@@ -37,7 +37,7 @@ impl Fb<'_, '_, '_> {
     /// returned through memory.
     pub(super) fn ret_place(&mut self) -> B<u32> {
         let l = self.tl(self.ret_ty)?;
-        if Self::abi(l.size) != 3 {
+        if crate::flat::twin::abi_of(l.size) != 3 {
             return Ok(NONE);
         }
         self.ins(op::PARAM_PL, &[0, 3], 8)

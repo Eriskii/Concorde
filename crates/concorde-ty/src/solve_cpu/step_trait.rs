@@ -175,7 +175,6 @@ impl Solver<'_> {
             return Step::Done(Answer::of(Status::Ambig));
         }
         let (c, e) = alive[0];
-        let env = key.0[2];
         if let Some(a) = e {
             // Parameters nothing determined (T1 does not lower associated bounds like `I: Iterator<Item: Tr<X = U>>`).
             // With inference variables in the goal that is only ambiguous, as rustc's evaluation is, and the

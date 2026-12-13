@@ -163,8 +163,10 @@ fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
             .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice()[c as usize] == 0)
             .collect();
         let i = vars.iter().position(|&v| d.def_of(v).is_some_and(|vd| d.sym(d.defs[vd as usize].name) == var))?;
-        // The variants up to this one only (a later one may name it: `Y = Foo::X as isize - 3`).
-        let bits = *enum_discrs_at(d, e.node, &vars[..=i], depth - 1).ok()?.get(i)?;
+        // From the nearest variant up to this one with a discriminant written: the others may name this one (`Y =
+        // Foo::X as isize - 3`, `X = Boo::Y as isize * 2, Y = 9`).
+        let j = (0..=i).rev().find(|&j| d.children(vars[j]).into_iter().any(|c| d.kind(c) == ast::DISCR)).unwrap_or(0);
+        let bits = *enum_discrs_at(d, e.node, &vars[j..=i], depth - 1).ok()?.get(i - j)?;
         let ty = parse_repr(d, e.node).discr_type();
         let n = ty.integer().size() * 8;
         let v = if ty.is_signed() && n < 128 && bits >> (n - 1) & 1 == 1 { bits | !((1u128 << n) - 1) } else { bits };

@@ -225,5 +225,18 @@ pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, 
             }
         }
     }
+    // Enum discriminants given by an expression that is not one of literals (`Bar = { let x = 1; 3 }`): the layout's
+    // ADT table evaluates those that name consts and variants from their tokens, lowering evaluates the others as
+    // these anonymous consts of their variants (`Cx::fix_discriminants`), typed as the discriminant.
+    let p = &dump.c.parsed;
+    for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
+        for c in dump.children(def.node).into_iter().filter(|&c| dump.kind(c) == k::DISCR) {
+            let (t0, t1) = (p.ast.tok_lo.as_slice()[c as usize] as usize, p.ast.tok_hi.as_slice()[c as usize] as usize);
+            let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+            if concorde_ty::const_expr::eval(&toks).is_none() {
+                sites.push((def.id, c));
+            }
+        }
+    }
     sites
 }

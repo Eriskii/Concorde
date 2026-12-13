@@ -12,7 +12,7 @@ use super::class;
 use super::locals::status_of;
 use super::look::Tab;
 use super::paths::def_of_node0;
-use super::scope::{NameCache, block_has_scope_items, def_site_retry, node_words, resolve_words};
+use super::scope::{NameCache, block_has_scope_items, def_site_retry, module_scope, node_words, resolve_words};
 use crate::consts::{NONE, bst, fuel, ovf, pf};
 use concorde_syntax::ast as k;
 
@@ -106,6 +106,10 @@ pub fn head_paths(
                 o |= ovf::FUEL;
                 break;
             }
+            // A module declared in a body starts a new scope: the blocks around it are not.
+            if a.kind(q) == kk(k::MOD) {
+                break;
+            }
             if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, m) {
                 anc[na] = q;
                 na += 1;
@@ -167,8 +171,12 @@ pub fn head_paths(
             continue;
         }
         let wd = node_words(t, a, i, x, cr, &mut o, m);
-        let mut p = resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nb], d, dd, mm, cr, ed, &mut o, m);
-        p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mm, p, &mut o, m);
+        let (nbd, mmd) = match module_scope(t, nested, nested_def, mm) {
+            Some(dm) => (0, dm),
+            None => (nb, mm),
+        };
+        let mut p = resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nbd], d, dd, mmd, cr, ed, &mut o, m);
+        p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
         if p.rest > pf::REST_MASK {
             p.rest = pf::REST_MASK;
         }

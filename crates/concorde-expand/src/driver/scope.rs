@@ -19,6 +19,8 @@ pub struct Renames {
     map: HashMap<(u16, u32), Vec<u32>>,
     /// The leaves that import a name as it is (`use proc_macro::{quote, ..}`), by `(crate, name)`.
     plain: HashMap<(u16, u32), Vec<u32>>,
+    /// The glob leaves (`use proc_macro::*;`), by crate.
+    globs: HashMap<u16, Vec<u32>>,
 }
 
 impl Expander {
@@ -139,27 +141,43 @@ impl Expander {
             return None;
         }
         let last = segs.last()?.0;
-        let (renamed, plain) = self.renamed(self.crate_of(at), last);
+        let (renamed, plain, globs) = self.renamed(self.crate_of(at), last);
         // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
         // a dependency: `exported`), after the renames.
-        let plain = if segs.len() == 1 && !global { plain } else { vec![] };
+        let bare = segs.len() == 1 && !global;
+        let plain = if bare { plain } else { vec![] };
         for t in renamed.into_iter().chain(plain) {
             let (path, glob) = self.use_path(t);
             if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
                 return Some(m);
             }
         }
+        // Then the glob imports (`use proc_macro::*;` with `#![feature(proc_macro_quote)]`: `quote!` is
+        // proc_macro's), as `path::name`.
+        if bare {
+            for t in globs {
+                let (mut path, glob) = self.use_path(t);
+                path.push(segs[0]);
+                if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
+                    return Some(m);
+                }
+            }
+        }
         None
     }
 
-    /// The `USE_TREE` leaves of crate `c` that rename something to `name`, and those that import `name` as it is,
-    /// the arena scanned as far as it grew.
-    fn renamed(&self, c: u16, name: u32) -> (Vec<u32>, Vec<u32>) {
+    /// The `USE_TREE` leaves of crate `c` that rename something to `name`, those that import `name` as it is, and
+    /// its glob leaves, the arena scanned as far as it grew.
+    fn renamed(&self, c: u16, name: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
         let a = &self.arena;
         let n = a.len().min(self.dead.len());
         for i in r.upto..n {
             if a.kind(i) != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
+                continue;
+            }
+            if a.flags(i) & F_GLOB != 0 && a.flags(i) & F_GROUP == 0 {
+                r.globs.entry(self.crate_of(i as u32)).or_default().push(i as u32);
                 continue;
             }
             if a.flags(i) & (F_GLOB | F_GROUP) != 0 {
@@ -173,7 +191,11 @@ impl Expander {
             }
         }
         r.upto = r.upto.max(n);
-        (r.map.get(&(c, name)).cloned().unwrap_or_default(), r.plain.get(&(c, name)).cloned().unwrap_or_default())
+        (
+            r.map.get(&(c, name)).cloned().unwrap_or_default(),
+            r.plain.get(&(c, name)).cloned().unwrap_or_default(),
+            r.globs.get(&c).cloned().unwrap_or_default(),
+        )
     }
 
     /// The full path of a `USE_TREE` leaf: the segments of the trees it is nested in, then its own; and whether it

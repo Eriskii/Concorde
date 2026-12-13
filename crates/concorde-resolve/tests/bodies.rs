@@ -256,6 +256,72 @@ fn block_local_names_in_the_headers_of_block_items() {
     assert_eq!(header, want, "the block's items, not the module's `Spec`");
 }
 
+/// A module declared in a body is a scope of its own (syn's `custom_keyword!` in thiserror's `mod kw` inside a fn):
+/// the headers and bodies of its items see its items, `self` and `super` are relative to it, and the items of the
+/// blocks around it are out of scope; the kernels equal the twin (the first, tiny GPU run of the changed kernel, GPU
+/// safety rule 0).
+#[test]
+fn a_module_declared_in_a_body_is_its_own_scope() {
+    let src = format!(
+        "{PRELUDE} pub struct Tp; fn f() {{
+            struct Outer;
+            mod kw {{
+                pub struct Tp(pub u8);
+                pub fn mk(x: Tp) -> self::Tp {{ let y: Tp = x; y }}
+                pub fn bad() -> Outer {{ loop {{}} }}
+                pub mod deeper {{ pub fn up() -> super::Tp {{ loop {{}} }} }}
+            }}
+            fn g() -> Tp {{ Tp }}
+        }}"
+    );
+    let stack = Stack::new().unwrap();
+    let dir = tmp_dir("body_mod");
+    let corpus =
+        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+    let nodes = corpus.body_nodes();
+    let input = corpus.input();
+    let br = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
+    let tw = concorde_resolve::twin::resolve_bodies(
+        &r,
+        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
+        &nodes,
+        1,
+    );
+    assert_eq!(br.off, tw.off);
+    assert_eq!(br.recs, tw.recs);
+    assert_eq!(br.status, tw.status);
+    r.merge_body_paths(&stack.ctx, &input.arena, &br).unwrap();
+    let body_recs = br.paths();
+    let syms = corpus.symbols();
+    let w = World { stack, corpus, r, syms };
+    let a = &w.corpus.parsed.ast;
+    let text = |n: u32| {
+        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
+        (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
+    };
+    let show = |r: u32| if r == 0 || res::class(r) == res::ERR { "none".to_string() } else { w.text(r) };
+    let header: Vec<(String, String)> =
+        w.r.paths()
+            .iter()
+            .filter(|p| ["Tp", "self::Tp", "super::Tp", "Outer"].contains(&text(p.0).as_str()))
+            .map(|p| (text(p.0), show(p.1)))
+            .collect();
+    let want = [
+        ("Tp", "struct t::f::kw::Tp"),
+        ("self::Tp", "struct t::f::kw::Tp"),
+        ("Tp", "struct t::f::kw::Tp"),
+        ("Outer", "none"),
+        ("super::Tp", "struct t::f::kw::Tp"),
+        ("Tp", "struct t::Tp"),
+    ];
+    let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    assert_eq!(header, want, "the module's items, not the block's or the crate root's");
+    // In `mk`'s body: `Tp` is the module's.
+    let in_body: Vec<String> = body_recs.iter().filter(|p| text(p.node) == "Tp").map(|p| show(p.res)).collect();
+    assert!(in_body.contains(&"struct t::f::kw::Tp".to_string()), "{in_body:?}");
+}
+
 #[test]
 fn items_of_extern_blocks_in_a_block() {
     // `extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`, and core_arch's LLVM intrinsics.

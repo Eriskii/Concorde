@@ -95,6 +95,23 @@ impl Chk<'_> {
         if srcs.len() < 2 || srcs.iter().any(|&s| !matches!(self.kind(s), tk::REF | tk::REF_MUT)) {
             return Ok(None);
         }
+        // References to arrays of different lengths meet only in what the `if` is expected to be (rustc's
+        // `CoerceMany` towards the expectation; without one, they are a mismatch): it waits through phase 0 and the
+        // first half of phase 1 for the expression's consumer to decide it (serde_json's
+        // `writer.write_all(if first { b"\n" } else { b",\n" })` against `&[u8]` wrote one byte of `",\n"`).
+        let lens: Vec<Option<u64>> = srcs
+            .iter()
+            .map(|&s| {
+                let pt = self.shallow(self.ent(s)[1]);
+                self.array_len_of(pt)
+            })
+            .collect();
+        if lens.iter().all(|l| l.is_some())
+            && lens.windows(2).any(|w| w[0] != w[1])
+            && (self.phase == 0 || self.pat_hold)
+        {
+            return Err(());
+        }
         let mut prev = srcs[0];
         for &new in &srcs[1..] {
             if !self.ref_coerces(bi, new, prev) && self.ref_coerces(bi, prev, new) {
@@ -313,8 +330,11 @@ impl Chk<'_> {
             let may_coerce =
                 matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
-            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
-            if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
+            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
+            // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
+            // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
+            // (`vec!["p", "q"].join(&dash)`: the array's element type is decided there, then `Join<&str>`).
+            if (p.c == 1 || p.c == 3) && (self.phase == 0 || (p.c == 3 && self.pat_hold)) && may_coerce {
                 return Fire::Wait;
             }
             // About to take the source's type for an unknown target: rustc has unified everything checked before
@@ -387,9 +407,11 @@ impl Chk<'_> {
                 // the object's trait decides it (`unsize_hint`) or the fallback does.
                 let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
                 if self.heads_compatible(sa, sb) && !arr_slice && !lit_to_dyn {
-                    if self.is_infer(sb) {
-                        // The target pointee is decided here: the next sites of this round see it, as rustc checks
-                        // arguments in order.
+                    if self.is_infer(sb) || self.is_infer(sa) {
+                        // The target pointee (or, from phase 1 on, the source's) is decided here: the next sites of
+                        // this round see it, as rustc checks arguments in order (the drain takes the last pair first:
+                        // `let mut g = Default::default(); m.fill(&mut g); m.take(&g)` made `g` the `[Id]` of `take`'s
+                        // `&[Id]`, not `fill`'s `Vec<Id>`; clap's `_do_parse`).
                         self.unify_now(a, b);
                     } else {
                         self.unify(a, b);
@@ -875,10 +897,14 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
+        // the pointer's holes are the item's (`field_i as fn(_) -> _`, serde_derive's `deserialize_seq`).
         if self.kind(target) == tk::FN_PTR {
             let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
-            if self.kind(from) == tk::FN_DEF && self.s.tcx.arg_flags(from) & concorde_ty::consts::tf::HAS_INFER != 0 {
+            let infer = concorde_ty::consts::tf::HAS_INFER;
+            if self.kind(from) == tk::FN_DEF
+                && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
+            {
                 let e = self.ent(from);
                 let args = self.list(e[2]);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
@@ -995,9 +1021,38 @@ impl Chk<'_> {
                 let ev = self.shallow(ra[1]);
                 if self.is_infer(ev) {
                     self.unify(ev, args[1]);
+                } else if self.is_unresolved_var(args[1]) {
+                    // The operand's error type unknown, the function's known: `?` converts through `F: From<E>`
+                    // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
+                    // (serde's `missing_field(..)?` in a derived `visit_map`: `E` is `__A::Error` through `impl<T>
+                    // From<T> for T`).
+                    let from = self.f.lookup("core::convert::From");
+                    if from != u32::MAX {
+                        let l = self.s.tcx.intern_list(&[ev, args[1]]);
+                        self.push(crate::cx::Pending {
+                            kind: pk::OBLIG,
+                            body: bi as u32,
+                            node: NONE,
+                            a: from,
+                            b: l,
+                            c: 0,
+                            seen: 0,
+                            alive: true,
+                        });
+                        self.stats.created[pk::OBLIG as usize] += 1;
+                    }
                 }
             }
         }
         Fire::Done
+    }
+
+    /// The length of an array type whose length is a known value.
+    fn array_len_of(&self, t: u32) -> Option<u64> {
+        if self.kind(t) != tk::ARRAY {
+            return None;
+        }
+        let c = self.s.tcx.list(self.ent(t)[2] & !concorde_ty::consts::CONST_TAG);
+        (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
     }
 }

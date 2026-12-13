@@ -122,6 +122,19 @@ impl Rw<'_, '_> {
             let Some(c) = d.children(n).into_iter().next() else { break };
             n = c;
         }
+        // A non-generic type alias the header lowering expanded (sha2's `state: consts::State512` with `type State512 =
+        // [u64; STATE_LEN]`): the alias's own type, whose anonymous consts were rewritten first (`anon_consts`).
+        if d.kind(n) == k::TY_PATH
+            && let Some(rs) = self.paths.get(n)
+            && res::class(rs) == res::DEF
+            && self.w.kind(res::payload(rs)) == dk::TY_ALIAS
+            && self.w.gen_total[res::payload(rs) as usize] == 0
+        {
+            let at = self.w.ty_of[res::payload(rs) as usize];
+            if at != 0 && at != t && !has_candidate(tcx, at) {
+                return at;
+            }
+        }
         let syn: Vec<u32> = match (tcx.kind(t), d.kind(n)) {
             (tk::ARRAY, k::TY_ARRAY) | (tk::TUPLE, k::TY_TUPLE) | (tk::SLICE, k::TY_SLICE) => d.children(n),
             (tk::PTR_CONST | tk::PTR_MUT, k::TY_PTR) => d.children(n),
@@ -201,7 +214,18 @@ pub fn anon_consts(
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
-    for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
+    // Type aliases first (an alias naming another one is rewritten in a later round, at most four deep): a field or
+    // signature that names one takes its rewritten type (`Rw::walk`).
+    let cands: Vec<&concorde_resolve::output::Def> =
+        dump.defs.iter().zip(has).filter(|(_, h)| *h).map(|(d, _)| d).collect();
+    let aliases: Vec<&concorde_resolve::output::Def> =
+        cands.iter().copied().filter(|d| d.kind == dk::TY_ALIAS).collect();
+    let order =
+        (0..4).flat_map(|_| aliases.iter().copied()).chain(cands.iter().copied().filter(|d| d.kind != dk::TY_ALIAS));
+    for def in order {
+        if def.kind == dk::TY_ALIAS && !has_candidate(tcx, w.ty_of[def.id as usize]) {
+            continue;
+        }
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let comps = components(dump, tcx, def.kind, def.node, t);

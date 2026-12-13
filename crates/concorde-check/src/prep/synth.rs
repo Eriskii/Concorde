@@ -79,6 +79,9 @@ fn assoc_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32) -> Op
 /// How deep associated-type bounds nest (`I: Iterator<Item: IntoIterator<IntoIter: Clone>>` is 2).
 const MAX_ASSOC_BOUND_DEPTH: u32 = 4;
 
+/// Synthetic parameters of one fn's argument-position `impl Trait`s, nested ones included (a bound on the walk).
+const MAX_NESTED_IMPLS: usize = 64;
+
 /// The trait-ref list of the bound `b` (`[Self, args..]`) with `self_ty` for `Self`, and for the defaults that are
 /// `Self` (`Rhs = Self`): the header lowering gives a bound without a self type of its own (in `impl Trait`, in an
 /// associated-type bound) the error type there.
@@ -328,16 +331,38 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         }
         let explicit = f.param_defs.get(&d).map_or(0, |v| v.len()) as u32;
         let own_off = w.gen_total[d as usize].saturating_sub(w.gen_own[d as usize]);
-        if w.gen_own[d as usize] < explicit + impls.len() as u32 {
-            w.gen_own[d as usize] = explicit + impls.len() as u32;
+        // An `impl Trait` in an associated-type binding of another (`impl IntoIterator<Item = impl Into<OsString>>`,
+        // clap_lex's `insert`) is a synthetic parameter of its own, after the outer ones, that the binding names
+        // (rustc's nested universal `impl Trait`). `order[j]` is the node of parameter `j`, `inner[j]` the slots of
+        // the ones written in its bindings, in order.
+        let mut order: Vec<u32> = impls.clone();
+        let mut inner: Vec<std::ops::Range<usize>> = vec![];
+        let mut q = 0;
+        while q < order.len() && order.len() < MAX_NESTED_IMPLS {
+            let start = order.len();
+            impl_nodes(dump, order[q], &mut order);
+            inner.push(start..order.len());
+            q += 1;
+        }
+        inner.resize(order.len(), 0..0);
+        if w.gen_own[d as usize] < explicit + order.len() as u32 {
+            w.gen_own[d as usize] = explicit + order.len() as u32;
             w.gen_total[d as usize] = own_off + w.gen_own[d as usize];
             f.gen_total[d as usize] = w.gen_total[d as usize];
         }
-        let mut repl: Vec<u32> =
-            (0..impls.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
+        let params: Vec<u32> =
+            (0..order.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
+        let mut repl: Vec<u32> = params[..impls.len()].to_vec();
         let mut rows: Vec<Pred> = vec![];
-        for (j, &im) in impls.iter().enumerate() {
-            rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
+        for (j, &im) in order.iter().enumerate() {
+            let mut own = bound_rows(dump, &paths, w, tcx, im, params[j], fn_once_output, ppk::TAG_PRED, 0);
+            if !inner[j].is_empty() {
+                let mut next = 0;
+                for r in own.iter_mut().filter(|r| r.kind == ppk::PROJ) {
+                    r.b = replace_in_order(tcx, r.b, leaf, &params[inner[j].clone()], &mut next);
+                }
+            }
+            rows.extend(own);
             // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
             // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
             // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
@@ -359,7 +384,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             if !explicit {
                 let tr = sizedness[relaxed as usize];
                 if tr != u32::MAX {
-                    let la = tcx.intern_list(&[repl[j]]);
+                    let la = tcx.intern_list(&[params[j]]);
                     rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
                 }
             }

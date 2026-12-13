@@ -157,7 +157,10 @@ the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_pani
 `MacroDefinition` rib),
 paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
-a leading `::`.
+a leading `::`, a module declared in a body as a scope of its own (2026-12-13, agent "corpus2": the paths in the
+headers of its items resolve in it, `self` and `super` relative to it, without the blocks around it, and the walk up
+from a body's owner for those blocks stops at a module: `twin::scope::module_scope`, in `res_head_paths` and
+`res_body_paths` alike; syn's `custom_keyword!` in thiserror's `fn parse_error_attribute() { mod kw { .. } }`).
 
 **Determinacy.** Imports resolve in place by rounds. A lookup never acts on an undetermined fact: it answers FOUND, ABSENT,
 INDET (an unresolved single import of that name that the asker can see) or WEAK (an unresolved glob), so the fixpoint does not

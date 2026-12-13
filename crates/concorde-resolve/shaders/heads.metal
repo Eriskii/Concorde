@@ -110,6 +110,7 @@ kernel void res_head_paths(
         uint fa = 0u;
         while (q != NONE && na < BODY_BLOCKS) {
             if (!rtake(ovf, ++fa > FUEL_UP)) break;
+            if (kind_of(head[q]) == K_MOD) break;   // a module declared in a body starts a new scope
             if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q, ovf)) anc[na++] = q;
             q = parent[q];
         }
@@ -138,9 +139,15 @@ kernel void res_head_paths(
         if (!is_head_path(k)) continue;
         Words wd;
         node_words(t, a, i, k, cr, tok_ctx, ctx_crate, hy, wd, ovf);
-        PathOut o = resolve_words(t, a, d0, n_defs, wd, 0u, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy,
-                                  ovf);
-        o = def_site(t, a, d0, n_defs, crates, wd, i, k, dd, m, tok_ctx, ctx_crate, hy, P.n_ctx, o, ovf);
+        // A nested item in a module declared in the body: that module's scope, no blocks (`module_scope`).
+        uint mmd = m, nbd = nb;
+        if (nested && nested_def != NONE) {
+            uint dm = t.d1[nested_def].x;
+            if (dm != NONE && dm != m) { mmd = dm; nbd = 0u; }
+        }
+        PathOut o = resolve_words(t, a, d0, n_defs, wd, 0u, nc, blocks, nbd, d, dd, mmd, cr, ed, tok_ctx, ctx_crate,
+                                  hy, ovf);
+        o = def_site(t, a, d0, n_defs, crates, wd, i, k, dd, mmd, tok_ctx, ctx_crate, hy, P.n_ctx, o, ovf);
         if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
         if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
     }

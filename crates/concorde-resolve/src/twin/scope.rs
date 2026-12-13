@@ -162,6 +162,18 @@ fn block_extern_crate(t: &Tab<'_>, a: &Arena<'_>, blk: u32, name: u32, cr: u32, 
     r
 }
 
+/// `module_scope`: the module scope of a path in the header of the nested item `nested_def` of a body whose owner's
+/// module is `mm`, when a module declared in the body holds the item (`fn f() { mod kw { pub fn g() -> T { .. } } }`):
+/// that module (`d1[def].0`, the innermost module above the def), whose items are in scope and none of the blocks
+/// around it (a module starts a new scope, as in rustc). `None` for an item of the body's own scope.
+pub(super) fn module_scope(t: &Tab<'_>, nested: bool, nested_def: u32, mm: u32) -> Option<u32> {
+    if !nested || nested_def == NONE {
+        return None;
+    }
+    let dm = t.d1[nested_def as usize][0];
+    (dm != NONE && dm != mm).then_some(dm)
+}
+
 /// `block_has_scope_items`: whether block `blk` declares an item or a `use` (every child is looked at).
 pub(super) fn block_has_scope_items(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> bool {
     let end = blk.wrapping_add(a.size(blk));

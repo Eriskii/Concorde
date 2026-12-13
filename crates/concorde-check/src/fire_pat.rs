@@ -73,7 +73,7 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if self.phase >= 1 => {
+                    None if self.phase >= 1 && !self.pat_hold => {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -122,7 +122,7 @@ impl Chk<'_> {
         // array literal's element type is decided there: `for s in ["a"] { match s.to_string() { "a" => .. } }`).
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if self.phase > u8::from(dp) => self.shallow(x),
+            None if self.phase > u8::from(dp) && !self.pat_hold => self.shallow(x),
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -157,6 +157,11 @@ impl Chk<'_> {
         // With deref patterns, what a peeled type still has to be peeled of is decided once it is known (rustc has
         // resolved the scrutinee's type structurally by then): `&mut *s.to_string()` against `"x"`.
         if dp && peeled > 0 && self.phase <= 1 && self.is_infer(xs) {
+            return Fire::Wait;
+        }
+        // So does what is under a peeled reference (rustc resolves the type structurally at every peel): `Some(E::A(_))`
+        // against `Option<&?I>` (`peek()` of a `map(|f| &f.m)` whose closure decides `?I = &E`) must not make `?I` an `E`.
+        if peeled > 0 && (self.phase == 0 || self.pat_hold) && self.is_infer(xs) {
             return Fire::Wait;
         }
         if peeled > 0 {
@@ -430,6 +435,19 @@ impl Chk<'_> {
                         return Fire::Done;
                     }
                 };
+                // An array whose length is not a value yet (a callee's `const N`: `tokens.last_chunk()` against
+                // `Some([a, b])`) takes the pattern's length when the pattern has no `..` (rustc's
+                // `check_array_pat_len`: the pattern's array type is equated with the expected one).
+                let has_rest = kids.iter().any(|&c| {
+                    b.kind[c as usize] == k::PAT_REST
+                        || (b.kind[c as usize] == k::PAT_IDENT
+                            && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST))
+                });
+                if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_value(pt).is_none() {
+                    let l = self.const_usize(kids.len() as u64);
+                    let at = self.mk(tk::ARRAY, e, l);
+                    self.unify(pt, at);
+                }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_REST {
                         continue;

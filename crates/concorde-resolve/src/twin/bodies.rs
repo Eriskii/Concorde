@@ -4,7 +4,8 @@ use super::locals::{Locals, binding_scope, name_ctx, same_local_ctx, status_of};
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
 use super::scope::{
-    NameCache, block_has_scope_items, def_site_retry, node_words, param_pattern, resolve_words, use_leaf_res,
+    NameCache, block_has_scope_items, def_site_retry, module_scope, node_words, param_pattern, resolve_words,
+    use_leaf_res,
 };
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
@@ -223,6 +224,10 @@ pub fn body_paths(
                 o |= ovf::FUEL;
                 break;
             }
+            // A module declared in a body starts a new scope: the blocks around it are not.
+            if a.kind(q) == kk(k::MOD) {
+                break;
+            }
             if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, m) {
                 anc[na] = q;
                 na += 1;
@@ -418,8 +423,13 @@ pub fn body_paths(
                     m.note(class::LOCALS, f);
                 }
             }
-            p = resolve_words(t, a, d0, &wd, first, &mut nc, &blocks[..nb], d, dd, mm, cr, ed, &mut o, m);
-            p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mm, p, &mut o, m);
+            // A nested item in a module declared in the body: that module's scope (`module_scope`).
+            let (nbd, mmd) = match module_scope(t, nested, nested_def, mm) {
+                Some(dm) => (0, dm),
+                None => (nb, mm),
+            };
+            p = resolve_words(t, a, d0, &wd, first, &mut nc, &blocks[..nbd], d, dd, mmd, cr, ed, &mut o, m);
+            p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {

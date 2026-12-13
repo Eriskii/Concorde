@@ -1821,6 +1821,88 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
     M4 `f54_borrowed_tuple_arrays`.
 
+### Real crates, continued (agent "corpus2", 2026-12-13; rules 560-579 are corpus2's)
+
+560. **An array pattern without `..` fixes an array length that is not a value** (`fire_pat.rs`, `PAT_SLICE`; rustc's
+    `check_array_pat_len`, which equates the pattern's array type with the expected one): `tokens.last_chunk()`
+    against `Some([TokenTree::Punct(p), TokenTree::Punct(q)])` (thiserror-impl's `follows_path_sep`) left the callee's
+    `const N` a const variable ("array length of [u8; {const-error}] is not a value"). M4
+    `f62_bool_const_args_slice_pattern_len`. (Const generics are agent "constgen"'s from here on.)
+561. **`true` / `false` as a const argument are `bool` values on both sides** (`lower_ty.rs`, `len_const`; concorde-lower
+    `ceval.rs`, `eval_consts`): the header lowering writes them `[VALUE, bool, 0/1]` (`const_leaf`), a body path's
+    `HasIterator::<false>` (also `{ false }`, braces peeled as the header does) was an anonymous const that unifies
+    with anything, so `HasIterator<false> | HasIterator<true>` matched all four of quote's `BitOr` impls and every
+    `quote!` repetition's `has_iter` stayed a variable ("layout of _" in thiserror's `to_tokens`, `impl_enum`,
+    `fields_pat`). Lowering's value of a `bool` const item or anonymous const is `bool`-typed too (it was `usize`, so
+    `impl Check<true> for Has<true>` did not match `Has<F>`). A const item as the argument is still not evaluated by
+    the checker (`Has::<F> | Has::<T>` stays ambiguous).
+562. **A pattern under a peeled reference waits for the type it matches** (`fire_pat.rs`): rustc resolves the
+    expected type structurally at every peel, so after peeling a known `&` an unknown inner type makes the pattern
+    wait (phase 0 and the first half of phase 1), as deref patterns already did. `match it.peek() { Some(E::A(_)) .. }`
+    on `fields.iter().map(|f| &f.member).peekable()` unified the closure's return variable with `E` (the `Item` under
+    `peek`'s `&`), so the scrutinee was `Option<&E>`, not `Option<&&E>`: the match read a pointer as the discriminant
+    (thiserror-impl's `fields_pat` took the `Named` arm for a tuple variant; the macro host died with SIGBUS).
+563. **Phase 1 runs twice, patterns of an unknown type held in the first** (`round.rs`, `Chk::pat_hold`; the GPU
+    driver's `Stepper` the same): what phase 1 decides about expressions (a closure body's coercion to its return
+    variable, which waits through phase 0 when the body is a reference) comes before a pattern of an unknown type
+    takes its own type, as rustc checks a scrutinee before its patterns. `match it.next() { Some(E::A(_)) .. }` on
+    `iter().map(|f| &f.m)` made the closure return `E`. M4 `f62_pattern_under_peeled_reference`.
+564. **An argument-position `impl Trait` in an associated-type binding of another is a synthetic parameter of its own**
+    (`prep/synth.rs`, `synth_params`): `items: impl IntoIterator<Item = impl Into<OsString>>` (clap_lex's `insert`) has
+    two, the inner after the outer ones; the outer's projection row names the inner parameter (rustc's nested universal
+    `impl Trait`). The inner one stayed an error type ("layout of [{unsupported:impl-trait}; 1]"). M4
+    `f62_nested_impl_trait_args`.
+565. **A type-relative path on a type parameter looks at the traits of its where-clauses first** (`fire_path.rs`,
+    `pathrel_on`, `param_bound_traits`; rustc's inherent candidates from the param env): `T::from(32u8)` with `T:
+    PrimInt` is `NumCast::from`, not the prelude's `From::from` that `impl<T> From<T> for T` also offers (num-bigint's
+    `biguint_shl`: "method not found: .unwrap on T"). M4 `f62_param_bound_items_first`.
+566. **So does a method call on a receiver whose autoderef chain holds a type parameter** (`probe.rs`, `param_cands`):
+    the methods of the parameter's where-clauses (elaborated) are candidates before the traits in scope, with `Self`
+    that parameter (`self.endian()` on `&mut Self` is `<Self as Reader>`, not `<&mut Self as Reader>`). In
+    `TypedValueParser::parse_ref_`'s default body, `self.parse_ref(..)` took `AnyValueParser::parse_ref`, the method of
+    a trait in scope that clap's blanket `impl<P: TypedValueParser<Value = T>> AnyValueParser for P` gives every
+    parser: the default method returned an `AnyValue` where its callers read a `u8` (SIGTRAP). M4
+    `f62_default_method_own_trait`.
+567. **A trait method whose impl only the receiver's unknowns may make apply waits while another trait in scope has a
+    method of that name** (`probe.rs`, `trait_applies`): in phase 0, a pick whose `trait: Ambig` evaluation is not
+    proven, on a receiver with variables, is ambiguous when `tcands` holds another trait. The nested repetition of
+    `quote!` (`$($($a)*)*`) called `quote_into_iter` on `RepInterp<?X>` and took `RepIteratorExt` by value through
+    `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was `&[u8; 2]`, which only `RepAsIteratorExt` takes
+    (tests/ui `proc-macro/quote/basic.rs`; M12 `p19_quote_nested_repetition`).
+568. **An argument whose formal type is a method parameter its obligations name as a trait argument waits for their
+    selection** (`fire_method.rs`, `args_wait_for_selection`; `fire_basic.rs`, `c = 3`): `fn join<S>(&self, sep: S)
+    where Self: Join<S>` with `sep: &String` waits in phase 0 and the first half of phase 1 (rule 563) for `[String]:
+    Join<?S>` to select `Join<&str>`, then deref-coerces (rustc selects pending obligations before it checks the
+    arguments). Unified at once, `?S = &String` made `Output` a `Vec<String>` (clap's `spec_vals`; "Display::fmt for
+    Vec<String>"). M4 `f62_argument_waits_for_selection`.
+569. **From phase 1 on, a reference coercion with an unknown source pointee decides it at once** (`fire_basic.rs`,
+    `unify_now`): the drain takes the last pair first, so of `m.fill(&mut g); m.take(&g)` (`&mut Vec<Id>`, `&[Id]`;
+    both waited through phase 0 for `g = Default::default()`) the later site decided `g` (`[Id]`, clap's
+    `_do_parse`). Now the first site in order does, as rustc checks them. M4 `f62_source_decided_in_order`.
+570. **A non-generic type alias in a field's or signature's type takes the alias's own rewritten type** (`prep/anon.rs`,
+    `Rw::walk`; aliases first, up to four rounds for aliases of aliases): the header lowering expands the alias, so
+    `state: consts::State512` with `type State512 = [u64; STATE_LEN]` had the error const of the alias's length,
+    which the field's own syntax (a path) cannot pair with an `ARRAY_LEN` (sha2: "array lengths of field state do not
+    match its type"). M4 `f62_alias_array_fields`.
+
+571. **References to arrays of different lengths as `if` / `match` arms wait for the expression's expectation**
+    (`fire_basic.rs`, `ref_arm_lub`): rustc's `CoerceMany` coerces them to the expected type (without one they are a
+    mismatch). They wait through phase 0 and the first half of phase 1, where the consumer (an argument's coercion
+    site, `writer.write_all(if first { b"\n" } else { b",\n" })`) decides the `if`'s type; unified with the first arm,
+    `b",\n"` was a `&[u8; 1]` and serde_json's pretty printer lost its newlines. M4 `f62_array_ref_arms_expected`.
+572. **A cast of a fn item to a fn pointer type with holes fills them from the item's signature** (`fire_basic.rs`,
+    `fire_cast`): `field_i as fn(_) -> _` (serde_derive's `deserialize_seq`) left the output a variable when the
+    item was not generic. M4 `f62_fn_pointer_cast_holes`.
+573. **`?` on a `Result` whose error type is unknown, in a fn whose error type is known, registers `F: From<E>`**
+    (`fire_basic.rs`, `fire_try`; rustc's `FromResidual` impl for `Result`): its selection decides `E` when one impl
+    applies (`impl<T> From<T> for T` for a rigid `M::Error`; the reservation impl `From<!>` is no candidate).
+    serde's derived `visit_map` writes `missing_field("x")?`. M4 `f62_question_mark_from_selection`.
+574. **A solver binding that is a projection without parameters is normalized before it is applied** (`sig.rs`,
+    `norm_open_aliases`): the trait argument of `impl<A: Arr> Extend<A::Item> for TinyVec<A>` binds `<[u8; 4] as
+    Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
+    and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
+
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

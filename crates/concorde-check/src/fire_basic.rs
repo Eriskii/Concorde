@@ -366,8 +366,12 @@ impl Chk<'_> {
                 // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
                 // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
                 // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
-                // checked the source before it coerces.
-                if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
+                // checked the source before it coerces. Also through the first half of phase 1 (rule 704), where the
+                // closure bodies that waited for their return types decide them first: `let joined = lits.map(|lit|
+                // ..).collect::<Option<Vec<_>>>()..join(" ")` over `v.iter().map(|x| x)` (displaydoc's `display`)
+                // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
+                // a `str`.
+                if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
                     return Fire::Wait;
                 }
                 // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may

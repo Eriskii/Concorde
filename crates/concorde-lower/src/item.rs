@@ -22,8 +22,12 @@ impl Cx<'_> {
     /// room holds its value, evaluated at compile time (`static_value`), or zeros until its initializer runs before
     /// `main`.
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
-        // An implemented EII declaration is its implementation (one address).
-        let def = self.eii_impl(def).unwrap_or(def);
+        // An implemented EII declaration is its implementation (one address); an extern static the program defines
+        // (`#[no_mangle]`) is that static.
+        let (def, t) = match self.exported_static(def) {
+            Some(d) => (d, self.static_ty(d)?),
+            None => (self.eii_impl(def).unwrap_or(def), t),
+        };
         if let Some(&o) = self.statics.get(&def) {
             if o & TLV == 0 {
                 self.log_static(def);
@@ -498,6 +502,20 @@ impl Cx<'_> {
     }
 }
 
+impl Cx<'_> {
+    /// The `#[used]` statics of the program in section `__DATA,__mod_init_func` (constructors), in def order.
+    pub fn init_func_statics(&self) -> Vec<u32> {
+        (0..self.w.defs.len() as u32)
+            .filter(|&d| {
+                self.w.kind(d) == dk::STATIC
+                    && self.in_user_crates(d)
+                    && self.item_attr(d, "used")
+                    && self.attr_str(d, "link_section").is_some_and(|s| s.starts_with("__DATA,__mod_init_func"))
+            })
+            .collect()
+    }
+}
+
 impl Fx<'_, '_, '_> {
     /// rustc's generated C `main(argc, argv)`: `lang_start::<T>(main, argc as isize, argv, sigpipe::DEFAULT)`, its
     /// result as the exit status.
@@ -510,6 +528,20 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
+        // `#[used]` statics in `__DATA,__mod_init_func` (constructors, the `ctor` crate's way: dyld calls each function
+        // pointer in the section before the program's `main`): called first, in def order.
+        for d in fx.cx.init_func_statics() {
+            let t = fx.cx.static_ty(d)?;
+            let n = fx.tl(t)?.size / 8;
+            let off = fx.cx.static_data(fx.b.m, d, t)?;
+            let p = fx.tmp(TY_PTR);
+            fx.b.global_addr(p, false, off);
+            for i in 0..n {
+                let f = fx.tmp(TY_PTR);
+                fx.b.load(TY_PTR, f, p, 8 * i);
+                fx.b.call_ind(f, &[], None);
+            }
+        }
         let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
         let fp = fx.tmp(TY_PTR);
         fx.b.func_addr(fp, mf);

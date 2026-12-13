@@ -5,7 +5,7 @@
 
 use concorde_codegen::cpu::{CompileError, CpuBackend};
 use concorde_codegen::ir::{ModuleBuf, Op};
-use concorde_codegen::opcodes::{OP_CALLEXT, OP_PROLOGUE, OP_TRAP, TY_I8};
+use concorde_codegen::opcodes::{OP_CALLEXT, OP_GLOBALADDR, OP_PROLOGUE, OP_TRAP, TY_I8};
 use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
@@ -115,7 +115,11 @@ pub fn check_imports(
         return Ok(vec![]);
     }
     let ops = m.ops();
-    let bad = |op: &Op| op.code == OP_CALLEXT && miss.get(op.a as usize) == Some(&true);
+    // (A `GlobalAddr` of an import, `sub` 2: an extern static.)
+    let bad = |op: &Op| {
+        (op.code == OP_CALLEXT || (op.code == OP_GLOBALADDR && op.flags & 7 == 2))
+            && miss.get(op.a as usize) == Some(&true)
+    };
     let hits: Vec<u32> = match calls {
         // The merge's calls, then the ops added after it (the entry wrapper).
         Some((calls, upto)) => calls
@@ -134,7 +138,9 @@ pub fn check_imports(
                 continue;
             }
             let name = m.imports[m.ops()[n as usize].a as usize].clone();
-            if ls.user.get(f) == Some(&true) && !keep_going {
+            // (A function of the user crate that `main` does not reach is stubbed: rustc's linker strips it, and the
+            // reference with it, `linking/executable-no-mangle-strip`.)
+            if ls.user.get(f) == Some(&true) && ls.reachable.get(f) != Some(&false) && !keep_going {
                 let also = if libs.is_empty() { String::new() } else { format!(" (nor {})", libs.paths.join(", ")) };
                 return Err(format!("{} calls `{name}`, which libSystem does not define{also}", ls.name(f, paths)));
             }
@@ -261,7 +267,9 @@ pub fn compile(
                 continue;
             }
             let name = ls.name(f, paths);
-            if ls.user.get(f) == Some(&true) && !keep_going {
+            // (A function of the user crate that `main` does not reach is stubbed: rustc's linker strips it, and the
+            // reference with it, `linking/executable-no-mangle-strip`.)
+            if ls.user.get(f) == Some(&true) && ls.reachable.get(f) != Some(&false) && !keep_going {
                 let _ = std::fs::remove_file(out);
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }

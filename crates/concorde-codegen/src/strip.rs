@@ -326,7 +326,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
         for op in &ops[s as usize..e as usize] {
             match op.code {
                 OP_CALL | OP_TAILCALL | OP_FUNCADDR => w.func(id(op.a), f),
-                OP_GLOBALADDR if op.flags & 1 == 0 => w.item(item_of(op.a)),
+                // (`sub` 1 is rodata, 2 an import.)
+                OP_GLOBALADDR if op.flags & 7 == 0 => w.item(item_of(op.a)),
                 _ => {}
             }
         }

@@ -1178,7 +1178,7 @@ pass; the sizes of every case in them equal rustc's).
 
 ### Values in their destination, huge frames, lazy statics ("lower7", 2026-12-13)
 
-Regression program m4 `f74_values_in_place`.
+Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_statics`, m8 `a15_async_drop_box_alloc`.
 
 - **Destination passing** (`expr.rs` `expr_dest`, `take_dest`): an expression whose value goes to a known place is made
   there instead of in an object of its own that is then copied: a simple `let`'s binding (`expr_to`), a block's tail,
@@ -1213,6 +1213,26 @@ Regression program m4 `f74_values_in_place`.
   copies; `mem::zeroed`; `write_box_via_move`). Std hello: 34,174 functions walked (38,795 before), all equal. Check
   mode now rolls back the relocations a walk added (a walk that did not follow the lowerer left them pointing into the
   lowerer's data).
+- **Statics are read lazily in const evaluation** (`ceval.rs` `run`, `interp.rs` `State::pending`): the statics the
+  scratch code addresses are evaluated when the run first reads one (the read stops the run before its op, which runs
+  again once the value is installed), not before the run. Statics that only take each other's addresses (`static A:
+  Node = Node { next: &B }` with `B` pointing back) are data now; they ran before `main` before. An evaluation that
+  addresses an extern static still fails (its address is no data offset).
+- **Extern statics the program defines** (`cx.rs` `exported_static`, `item.rs` `static_data`): `extern "C" { static X:
+  T; }` with a `#[no_mangle]` (or `#[export_name]`, also inside `#[unsafe(..)]`: the mangler's `fixed_symbol`) static
+  `X` in the user crate or a library is that static (`statics/check-recursion-foreign`).
+- **Extern statics of libraries** (`place_expr.rs` `static_place`): any other extern static is the address its import
+  is bound to, a `GlobalAddr` of `sub` 2 (codegen: `adrp`/`ldr` of its GOT entry; the merge maps its import as a
+  `CallExt`'s, dead-stripping counts no data item for it, the driver checks the import as a call's). It had a room of
+  zeros of its own, its "initializer" a build error (`abi/statics/static-mut-foreign`; libc's `mach_task_self_` read 0).
+  A function of the user crate that `main` does not reach and that names an import no library defines is stubbed, as
+  any library function is (rustc's linker strips it: `linking/executable-no-mangle-strip`); a reached one is still a
+  build error.
+- **Constructors in `__DATA,__mod_init_func`** (`item.rs` `init_func_statics`): `#[used]` statics in that section (the
+  `ctor` crate's way) are called by the generated C `main` first, in def order (`attributes/used_with_archive`).
+- **Async drop of a box's allocator** (`async_drop.rs` `async_drop_box_fields`): a `Box<T, A>` whose allocator needs
+  async drop needs async drop; in an `async` body its allocator is awaited after the allocation is freed, also when its
+  contents were moved out (`moves.rs` `drop_parts`) (`async-drop-box-allocator`).
 
 ## Intrinsics, shims and runtime pieces
 

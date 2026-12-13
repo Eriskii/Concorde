@@ -130,7 +130,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `CopyN` | - | s | s | n | frame-to-frame copy of `n` bytes (offsets < 4096, n <= 32 KiB), inline: 32 bytes per `ldp`/`stp` of `q0, q1` (post-indexed), then 8/4/2/1 |
 | `Memcpy` | - | s(ptr) | s(ptr) | n | `*d = *a` for `n` bytes through pointers held in slots, inline; larger: call `memcpy` |
 | `FrameAddr` | PTR | s | frame off | - | `d = sp + a`; `sub` 1: `a` past 16 MiB (`movz`/`movk`, `add x0, sp, x0`) |
-| `GlobalAddr` | PTR | s | data off | - | `flags` 0: address in `__DATA`, 1: in `__TEXT,__const` (rodata); adrp+add |
+| `GlobalAddr` | PTR | s | data off | - | `flags` 0: address in `__DATA`, 1: in `__TEXT,__const` (rodata); adrp+add; 2: `a` is an import, `d` = the address dyld bound it to (a library's data symbol: adrp+ldr of its GOT entry) |
 | `FuncAddr` | PTR | s | F | - | `d = &function` |
 | `Load` | any | s | s(ptr) | byte off | `d = *(ty*)(a + b)`; `b` multiple of access size < 4096 * size |
 | `Store` | any | s(ptr) | s | byte off | `*(ty*)(d + b) = a` |

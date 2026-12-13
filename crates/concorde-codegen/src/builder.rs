@@ -229,6 +229,11 @@ impl<'m> FuncBuilder<'m> {
         self.op(OP_GLOBALADDR, TY_PTR, rodata as u16, d, off, 0);
     }
 
+    /// `d` = the address import `imp` is bound to (an extern static of a library: its GOT entry's value).
+    pub fn got_addr(&mut self, d: Slot, imp: Import) {
+        self.op(OP_GLOBALADDR, TY_PTR, 2, d, imp.0, 0);
+    }
+
     pub fn func_addr(&mut self, d: Slot, f: FuncId) {
         self.op(OP_FUNCADDR, TY_PTR, 0, d, f.0, 0);
     }

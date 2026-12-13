@@ -65,6 +65,14 @@ pub fn define(g: &mut Gen) {
         a.st(3, 0, SP, S_D);
         g.def(code, TY_PTR, sub, a);
     }
+    // GlobalAddr sub 2: the address import `a` is bound to (a data symbol of a library: an extern static), loaded
+    // from its GOT entry.
+    let mut a = Asm::new();
+    a.adrp_hole(0, S_GOT_A);
+    a.ld(3, Ext::Zero, 0, 0, S_NONE);
+    a.hole(K_PAGEOFF3, S_GOT_A);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_GLOBALADDR, TY_PTR, 2, a);
     // TlsAddr: d = &thread_local[a]: x0 = descriptor, call its thunk (`tlv_get_addr`, installed by dyld), result in x0.
     let mut a = Asm::new();
     a.adrp_hole(0, S_TVAR_A);

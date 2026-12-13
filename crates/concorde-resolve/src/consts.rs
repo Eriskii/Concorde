@@ -205,7 +205,8 @@ pub mod st {
     pub const DUPLICATES: usize = 3;
     pub const DEPTH_OVERFLOW: usize = 4;
     pub const PRIVATE: usize = 5;
-    /// Number of `extern crate` items found in crate roots (rows of the dynamic extern prelude).
+    /// Number of `extern crate` items found in crate roots (rows of the dynamic extern prelude; past the table's
+    /// `Params::dyn_cap` rows: `OVERFLOW` bit 32, and the run is repeated with a larger table).
     pub const DYN_EXT: usize = 6;
     /// Threads of the header kernels whose loop ran out of fuel (`fuel`); nonzero fails the resolution.
     pub const FUEL: usize = 7;

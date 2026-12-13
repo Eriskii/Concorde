@@ -45,6 +45,7 @@ pub struct Tab<'a> {
     pub wk: &'a [u32],
     pub dyn_ext: &'a [[u32; 4]],
     pub dyn_n: u32,
+    pub dyn_cap: u32,
     pub sb: u32,
     pub n_ext: u32,
 }
@@ -69,6 +70,7 @@ impl<'a> Tab<'a> {
             wk: r.wk.as_slice(),
             dyn_ext: r.dyn_ext.as_slice(),
             dyn_n: r.status.as_slice()[st::DYN_EXT],
+            dyn_cap: r.params.dyn_cap,
             sb: r.params.sym_bits,
             n_ext: r.params.n_ext,
         }
@@ -102,15 +104,21 @@ impl<'a> Tab<'a> {
         if r != NONE {
             return r;
         }
+        // The table's rows (`Params::dyn_cap`), a step of fuel per 32 past the first 32 (the kernel's `rtake`).
         let n = self.dyn_n;
-        let mut i = 0;
-        while i < n && i < 32 {
+        let (mut i, mut steps) = (0, 0);
+        while i < n && i < self.dyn_cap {
+            if i != 0 && i % 32 == 0 {
+                steps += 1;
+            }
             let row = self.dyn_ext[i as usize];
             if row[0] == krate && row[1] == name {
+                m.note(class::BIN, steps);
                 return row[2];
             }
             i += 1;
         }
+        m.note(class::BIN, steps);
         NONE
     }
 

@@ -47,6 +47,9 @@ pub struct Facts {
     pub krate: Vec<u32>,
     /// Symbol texts that are printed (type parameter names).
     pub syms: Vec<String>,
+    /// The symbols of the lifetime names `static` and `_` (`'static`, `'_`; binder signatures).
+    pub sym_static: u32,
+    pub sym_anon: u32,
     pub gen_total: Vec<u32>,
     pub parents: Vec<u32>,
     pub names: Vec<u32>,

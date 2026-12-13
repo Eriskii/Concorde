@@ -20,17 +20,19 @@ pub struct TokenView<'a> {
 /// sources is `NONE` (nothing then matches it).
 #[derive(Clone, Debug)]
 pub struct TyWellKnown {
-    pub attrs: [u32; 33],
+    pub attrs: [u32; crate::consts::attr::N_SYMS],
 }
 
 impl TyWellKnown {
     /// Looks every name up with `find` (text to symbol id).
     pub fn from_lookup(mut find: impl FnMut(&str) -> Option<u32>) -> Self {
-        let mut attrs = [crate::consts::NONE; 33];
+        let mut attrs = [crate::consts::NONE; crate::consts::attr::N_SYMS];
         for (i, n) in crate::consts::attr::NAMES.iter().enumerate() {
             attrs[i] = find(n).unwrap_or(crate::consts::NONE);
         }
         attrs[crate::consts::attr::SYM_OUTPUT] = find("Output").unwrap_or(crate::consts::NONE);
+        attrs[crate::consts::attr::SYM_STATIC] = find("static").unwrap_or(crate::consts::NONE);
+        attrs[crate::consts::attr::SYM_ANON] = find("_").unwrap_or(crate::consts::NONE);
         TyWellKnown { attrs }
     }
 }

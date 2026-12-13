@@ -1647,8 +1647,8 @@ references inside the `dyn Fn(A) -> R` sugar (the object's bound lifetimes; the 
 `Output`), and a closure in a fn declared inside an impl's fn named through the impl (`owner_name` goes through
 `impl_item_name`: `Bar<_>::foo::f::{{closure}}`). One implementation after the merge with complete6 and crates: the
 lowering's `own_args` counts the printed arguments of each ADT (a default that mentions parameters is compared after
-substitution), the printer's `rust_args` prints them after the lifetimes. Not done: `for<'a> fn(&'a u32)` prints
-`fn(&u32)` (higher-ranked fn pointers are not types of their own here).
+substitution), the printer's `rust_args` prints them after the lifetimes. (`for<'a> fn(&'a u32)` printed
+`fn(&u32)` until rule 443.)
 
 Further items of check7's (rule numbers 320-339 being used up):
 
@@ -1690,6 +1690,49 @@ Further items of check7's (rule numbers 320-339 being used up):
     -> Option<&error::Error>` lowered to `Option<&{error}>` (num-traits' build script failed). Not done: `Tr + Send`
     and `&(Tr + 'a)` without `dyn` are parse errors (the parser makes `+` after a path type a bound list only after
     `dyn`, `impl` and `for<..>`).
+
+441. **Higher-ranked fn pointers and trait objects are types of their own** (concorde-ty `binder.rs`, FORMAT.md
+    "Binder signatures"): the `b` word of a `FN_PTR` / `DYN` type lists the region positions its own binder binds
+    (`for<'a>` parameters, elided input lifetimes, output lifetimes elided onto them), as paths from the type, with
+    the variables numbered by first occurrence: rustc's binder after `erase_regions` (free regions and `'static`
+    erased, bound ones anonymized). `fn(&'static u8)`, `fn(T)` and `for<'a> fn(&'static u8)` have none (`b = 0`);
+    `fn(&u8)` = `for<'a> fn(&'a u8)`; `for<'a, 'b> fn(&'a u8, &'b u8)` = `for<'a, 'b> fn(&'b u8, &'a u8)`;
+    `for<'a> fn(fn(&'a u8))` (the outer binds a position inside the inner type) differs from `fn(for<'a> fn(&'a
+    u8))`; lifetime parameters of ADTs and of a trait object's principal are positions (`fn(&String) -> Foo` binds
+    `Foo<'_>`, `-> Foo<'static>` does not), and so is an object's region bound (by default the referring reference's
+    region). The same walk computes it for header types (the GPU kernel `binder.metal`, its twin) and body types
+    (`binder_body.rs` from `lower_ty.rs` and `lower_dyn.rs`), so a type means one id wherever it is written.
+442. **Body unification ignores binders; selection does not** (`infer.rs` compares `FN_PTR` / `DYN` lists and kids
+    only; `solve_cpu/unify.rs` also requires equal `b`): a `for<'a> fn(&'a u8)` value meets a `fn(&'static u8)` slot
+    as rustc's subtyping lets it, while an impl for one never matches the other (rustc's leak check in selection:
+    `impl Trait for for<'a> fn(&'a ())` beside `impl<'a> Trait for fn(&'a ())`, tests/ui
+    leak-check-in-selection-1; `Foo<fn(&'static u8)>` and `Foo<for<'a> fn(&'a u8)>` with different `GetInner`
+    impls, subtyping-impacts-selection-1, which crashed). A cast between two types that differ only in binders keeps
+    the value (`expr_cast.rs`, `Tcx::same_mod_binders`).
+443. **`TypeId`, `type_name` and symbols see binders**: `canon.rs` spells the binder list out in instance keys and
+    `type_hash` (`for<'a> fn(&'a isize)` and `fn(&'static isize)` hash apart: tests/ui type-id-higher-rank,
+    any-lifetime-escape-higher-rank); `type_name` prints a bound reference `&'_ T` (`for<'a> fn(&'a u32)` is
+    `fn(&'_ u32)`, `fn(&'static u32)` `fn(&u32)`; inside `dyn Fn(..)` sugar too, replacing check7's rule that every
+    reference there is `&'_`); the v0 mangler writes rustc's binders (`FG_RL0_iEu`, `DG0_..`, lifetime arguments
+    of ADTs), so instances that differ only in binders get distinct symbols.
+444. **`type_name` of a type declared in a method's body** names it through the impl (`krate::main::Wrap<&()>::get::
+    Info`, `<Wrap<u8> as Tr>::make::Made`), as fn items and closures there already were (lowering `ty.rs`,
+    `impl_item_name`).
+
+445. **A default that mentions a const parameter** (`struct Foo<const N: usize, T = [u8; N]>`, `const B: usize = A`;
+    concorde-ty `inst.metal` / `inst.rs`, `lower.metal`): a use site that leaves the argument out gets a copy of the
+    default like any other default that mentions a parameter, now also when the default has an array length or const
+    argument that is a literal or a path; in the copy a path naming a const parameter is the use site's argument for
+    it. `impl<const N: usize> Foo<N>` has the self type `Foo<N, [u8; N]>` (it was `Foo<N, {unsupported:
+    default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
+    [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
+    const variables.
+
+Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
+recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
+object lifetime defaults from an ADT's `T: 'a` bounds, the late-bound regions of fn items (a fn item reified without a
+fn pointer type to coerce to, e.g. the least upper bound of two fn items, gets a pointer without bound regions), and
+closures' signatures; signatures longer than 12 positions of 10 steps are one `[OVERFLOW]` signature.
 
 ### Real crates (agent "corpus", 2026-12-13; rules 460-479 are corpus's)
 

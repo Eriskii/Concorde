@@ -36,10 +36,11 @@ inline void req_list(thread Lw& s, uint n, uint mode) {
     s.tmode[s.w] = mode;
 }
 
-// Const parameter named `sym` visible from `node`: the generics of the enclosing owner and of its parent owner.
+// The const parameter named `sym` visible from `node` (its node, NONE if none): the generics of the enclosing owner
+// and of its parent owner.
 inline uint find_const_param(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
-    device const uint* pout, uint node, uint sym, thread TyFuel* fu
+    uint node, uint sym, thread TyFuel* fu
 ) {
     uint owner = enclosing_owner(head, parent, node, fu);
     for (uint level = 0u; level < 2u && owner != NONE; level++) {  // fuel: bounded
@@ -48,13 +49,13 @@ inline uint find_const_param(
             uint c = g + 1u, end = g + size[g], f = 0u;
             while (c < end) {
                 FUEL_STEP(fu, f, CONST_PARAM);
-                if (kind_of(head[c]) == K_CONST_PARAM && payload[c] == sym) return pout[c];
+                if (kind_of(head[c]) == K_CONST_PARAM && payload[c] == sym) return c;
                 c += size[c];
             }
         }
         owner = parent_owner(head, parent, owner);
     }
-    return UNSET;
+    return NONE;
 }
 
 // The W node of kid `i` of node `w`. A use site whose missing arguments have instances (`winst[w].y`, an offset; see
@@ -214,7 +215,7 @@ kernel void ty_step_a(
                 row[q++] = bt[i];
                 af |= elem_flags(ents, pool, bt[i]);
             }
-            treq[w] = uint4(TK_DYN, 0u, 0u, af);
+            treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
             req_list(s, total, 2u);
             break;
         }
@@ -263,7 +264,8 @@ kernel void ty_step_a(
             }
             row[1u + n_in] = has_ret ? out[w + wkids[kid0 + n_in]] : TY_UNIT;
             if (sig && leaf.y != 0u) row[1u + n_in] = TY_ERR0 + ERR_ASYNC;
-            treq[w] = uint4(TK_FN_PTR, 0u, 0u, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
+            // `b`: the binder signature (`binder.metal`; 0 for a fn signature and a pointer binding no region).
+            treq[w] = uint4(TK_FN_PTR, 0u, leaf.w, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
             req_list(s, n_in + 2u, 2u);
             break;
         }
@@ -286,8 +288,16 @@ kernel void ty_step_a(
                 row[0] = CK_VALUE; row[1] = TY_BOOL; row[2] = leaf.y; row[3] = 0u;
                 req_list(s, 4u, 4u);
             } else {
-                uint c = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, pout, node, leaf.y, fu) : UNSET;
-                if (c != UNSET) {
+                uint pn = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, node, leaf.y, fu) : NONE;
+                uint c = UNSET;
+                if (pn != NONE) {
+                    // Inside a copy of a default made for a use site (`inst.metal`; `T = [u8; N]` used as `Foo<4>`):
+                    // the use site's argument for that parameter; else the parameter itself.
+                    uint e = wenv[w];
+                    c = (e == 0u) ? pout[pn] : env_arg(wrec, winfo, wkids, winst, out, parent, pout, e - 1u, pidx[pn]);
+                    if (c == UNSET) break;
+                }
+                if (pn != NONE) {
                     set_out(s, c);
                 } else {
                     row[0] = CK_ERROR; row[1] = ERR_CONST_EXPR; row[2] = 0u; row[3] = 0u;
@@ -373,7 +383,7 @@ kernel void ty_step_a(
                     row[q++] = bt[i];
                     af |= elem_flags(ents, pool, bt[i]);
                 }
-                treq[w] = uint4(TK_DYN, 0u, 0u, af);
+                treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
                 req_list(s, total, 2u);
                 break;
             }

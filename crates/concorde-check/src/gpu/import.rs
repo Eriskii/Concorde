@@ -72,11 +72,13 @@ impl<'a> Import<'a> {
             }
             tk::FN_PTR => {
                 let l = self.list_with(dst, a, 2, d + 1, |s, dst, i, e| if i == 0 { e } else { s.arg(dst, e, d + 1) });
-                dst.mk(k, l, b)
+                let bs = if b == 0 { 0 } else { self.list_with(dst, b, 6, d + 1, |_, _, _, e| e) };
+                dst.mk(k, l, bs)
             }
             tk::DYN => {
                 let l = self.dyn_list(dst, a, d + 1);
-                dst.mk(k, l, b)
+                let bs = if b == 0 { 0 } else { self.list_with(dst, b, 6, d + 1, |_, _, _, e| e) };
+                dst.mk(k, l, bs)
             }
             _ => dst.mk(k, a, b),
         };

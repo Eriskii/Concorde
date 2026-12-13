@@ -14,7 +14,6 @@ pub mod op {
     pub const NORM: u32 = 5;
     /// Whether impl `a` specializes impl `b`. Key `(SPEC, a, b, 0)`.
     pub const SPEC: u32 = 6;
-    pub const NAMES: [&str; 7] = ["?", "trait", "eval", "candeval", "proj", "norm", "spec"];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -28,29 +28,19 @@ pub struct Stats {
     pub cycles: usize,
     pub overflows: usize,
     pub depth_overflows: usize,
-    /// Steps per goal operation (`goal::op::NAMES`).
-    pub ops: [u64; 8],
     pub steps: u64,
-    /// Maxima over roots: steps, queue (stack) depth, rounds (longest dependency chain), goals created.
-    pub max_steps: u32,
-    pub max_queue: usize,
-    pub max_rounds: u32,
-    pub max_goals: usize,
-    /// `(steps, queue, rounds, goals)` per root (for percentiles).
+    /// `(steps, queue (stack) depth, rounds (longest dependency chain), goals created)` per root, for percentiles and
+    /// maxima (`quantile`).
     pub log: Vec<[u32; 4]>,
 }
 
 impl Stats {
-    pub fn record_root(&mut self, steps: u32, queue: usize, rounds: u32, goals: usize, _op: u32) {
+    pub fn record_root(&mut self, steps: u32, queue: usize, rounds: u32, goals: usize) {
         if queue > OVERFLOWS[2].load(Ordering::Relaxed) {
             OVERFLOWS[2].fetch_max(queue, Ordering::Relaxed);
         }
         self.roots += 1;
         self.steps += steps as u64;
-        self.max_steps = self.max_steps.max(steps);
-        self.max_queue = self.max_queue.max(queue);
-        self.max_rounds = self.max_rounds.max(rounds);
-        self.max_goals = self.max_goals.max(goals);
         self.log.push([steps, queue as u32, rounds, goals as u32]);
     }
 

@@ -327,8 +327,6 @@ impl<'w> Solver<'w> {
             steps += 1;
             self.nodes[g as usize].st = St::Active;
             self.want.clear();
-            let op = self.nodes[g as usize].key.op();
-            self.stats.ops[op as usize] += 1;
             if self.probe.is_some() {
                 let gk = self.nodes[g as usize].key;
                 self.mark_op(gk, key, root_trait);
@@ -367,7 +365,7 @@ impl<'w> Solver<'w> {
             }
         }
         let n = &self.nodes[root as usize];
-        self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before, key.op());
+        self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before);
         self.probe_end(key, root);
         root
     }

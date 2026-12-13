@@ -257,7 +257,7 @@ fn deep_goal_chains() {
             let sol = s.eval(display, &[t], 0);
             assert!(sol.ans.ok(), "{:?}", sol.ans);
             println!("depth 100: {}", s.stats.report());
-            assert!(s.stats.max_rounds >= 100 && s.stats.max_queue >= 100);
+            assert!(s.stats.quantile(2, 1.0) >= 100 && s.stats.quantile(1, 1.0) >= 100);
         }
     }
     for _ in 0..5000 {

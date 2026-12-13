@@ -124,7 +124,7 @@ impl Solver<'_> {
                     }
                 }
             }
-            for pr in self.w.preds_of(d).to_vec() {
+            for &pr in self.preds(d) {
                 if pr.tags & (pk::TAG_PRED | pk::TAG_BOUND) == 0 || pr.neg {
                     continue;
                 }
@@ -201,7 +201,7 @@ impl Solver<'_> {
     /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
     pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {
         let mut v = vec![];
-        for pr in self.w.preds_of(t).to_vec() {
+        for &pr in self.preds(t) {
             if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
                 continue;
             }
@@ -249,8 +249,9 @@ impl Solver<'_> {
             if self.proj_depth(targs.first().copied().unwrap_or(0)) >= MAX_BOUND_DEPTH {
                 continue;
             }
-            for a in self.w.trait_tys.get(&trait_def).cloned().unwrap_or_default() {
-                for pr in self.w.preds_of(a).to_vec() {
+            let w = self.w;
+            for &a in w.trait_tys.get(&trait_def).map_or(&[][..], |v| &v[..]) {
+                for &pr in self.preds(a) {
                     if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
                         continue;
                     }

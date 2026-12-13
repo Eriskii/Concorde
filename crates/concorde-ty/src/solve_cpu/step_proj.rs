@@ -86,7 +86,7 @@ impl Solver<'_> {
         let (da, db) = (self.w.impls[a as usize].def, self.w.impls[b as usize].def);
         let mut have: Vec<(u32, Vec<u32>)> = vec![];
         let mut projs: Vec<(u32, u32)> = vec![];
-        for pr in self.w.preds_of(da).to_vec() {
+        for &pr in self.preds(da) {
             if pr.tags & pk::TAG_PRED == 0 || pr.neg {
                 continue;
             }
@@ -99,7 +99,7 @@ impl Solver<'_> {
                 _ => {}
             }
         }
-        self.w.preds_of(db).to_vec().into_iter().filter(|pr| pr.tags & pk::TAG_PRED != 0 && !pr.neg).all(|pr| match pr
+        self.preds(db).iter().copied().filter(|pr| pr.tags & pk::TAG_PRED != 0 && !pr.neg).all(|pr| match pr
             .kind
         {
             pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
@@ -278,7 +278,7 @@ impl Solver<'_> {
                     return Some(term);
                 }
             }
-            for pr in self.w.preds_of(t).to_vec() {
+            for &pr in self.preds(t) {
                 if pr.kind != crate::consts::pk::TRAIT
                     || pr.neg
                     || pr.tags & crate::consts::pk::TAG_SUPER == 0

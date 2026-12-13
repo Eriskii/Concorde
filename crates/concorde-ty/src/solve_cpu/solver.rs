@@ -144,6 +144,13 @@ pub struct Solver<'w> {
 }
 
 impl<'w> Solver<'w> {
+    /// The predicate rows of `d`, read in place (the world outlives the solver, so they borrow nothing of it).
+    #[inline]
+    pub(crate) fn preds(&self, d: u32) -> &'w [super::world::Pred] {
+        let w: &'w World = self.w;
+        w.preds_of(d)
+    }
+
     /// The clauses of param env `id`.
     pub fn env_list(&self, id: u32) -> &[Clause] {
         env_clauses(self.table.envs, &self.envs, id)

@@ -45,7 +45,7 @@ impl Solver<'_> {
         for o in ops {
             let e = self.tcx.ent(o);
             let args = self.tcx.list(e[2]).to_vec();
-            for pr in self.w.preds_of(e[1]).to_vec() {
+            for &pr in self.preds(e[1]) {
                 if pr.neg || pr.a == 0 {
                     continue;
                 }

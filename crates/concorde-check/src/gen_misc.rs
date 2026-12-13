@@ -18,6 +18,31 @@ impl Chk<'_> {
         vec![]
     }
 
+    /// A const argument of fn `d` written as an expression of this body (`f::<{ [] }>()`, an anonymous const
+    /// `[UNEVAL, owner, 0, 2 | node << 2]`) coerces to the const parameter's type, as rustc's anon const does (the
+    /// empty array's element type is the parameter's).
+    fn type_const_args(&mut self, bi: usize, d: u32, off: usize, given: &[(usize, Option<u32>)], args: &[u32]) {
+        use concorde_ty::consts::{CONST_TAG, ck};
+        let owner = self.bi[bi].def;
+        for &(j, a) in given {
+            let Some(a) = a.filter(|&a| a & CONST_TAG != 0 && j >= off) else { continue };
+            let c = self.s.tcx.list(a & !CONST_TAG).to_vec();
+            if c.len() != 4 || c[0] != ck::UNEVAL || c[1] != owner || c[3] & 3 != 2 {
+                continue;
+            }
+            let node = c[3] >> 2;
+            let Some(&pd) = self.f.param_defs.get(&d).and_then(|ps| ps.get(j - off)) else { continue };
+            let Some(&pt) = self.f.const_param_ty.get(&pd) else { continue };
+            if (node as usize) < self.bodies[bi].len() {
+                // A coercion site, as the anon const's value meets its type (`{ &[7, 1] }` for a `&'static [u32]`).
+                let pt = self.s.tcx.subst(pt, args);
+                let g = self.g(bi, node);
+                let nt = self.ty[g as usize];
+                self.coerce_site(bi, g, nt, pt);
+            }
+        }
+    }
+
     /// The ADT def of a ctor def (struct or variant).
     pub fn adt_of(&self, d: u32) -> u32 {
         if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d }
@@ -79,11 +104,12 @@ impl Chk<'_> {
                                 ta.into_iter().enumerate().filter(|&(i, _)| 1 + i < off).map(|(i, a)| (1 + i, a)),
                             );
                         }
-                        for (j, a) in given {
+                        for &(j, a) in &given {
                             if let (Some(a), Some(&v)) = (a, args.get(j)) {
                                 self.unify(v, a);
                             }
                         }
+                        self.type_const_args(bi, d, off, &given, &args);
                         let l = self.s.tcx.intern_list(&args);
                         let ft = self.mk(tk::FN_DEF, d, l);
                         self.unify(t, ft);

@@ -2,6 +2,7 @@
 
 use crate::ast::{NONE, k, lit};
 use crate::cx::{Callee, Chk};
+use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
@@ -50,7 +51,15 @@ impl Chk<'_> {
                 path_def = Some(res::payload(rr));
             } else {
                 let f = b.fl(n);
-                let mode = if f & k::F_PAT_REF != 0 { if f & k::F_PAT_MUT != 0 { 2 } else { 1 } } else { m };
+                let mode = if f & k::F_PAT_REF != 0 {
+                    if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+                    // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
+                    // &Foo(0)` binds a `u8`; 2024 rejects it).
+                    0
+                } else {
+                    m
+                };
                 self.bind_node(g, x, mode);
                 for &c in &kids {
                     self.set_child(bi, c, x, m);
@@ -82,6 +91,8 @@ impl Chk<'_> {
                     None => return Fire::Wait,
                 };
                 if !matches!(self.kind(xs), tk::REF | tk::REF_MUT) {
+                    // `&p` against a type that is no reference.
+                    self.type_err(bi, ek::PAT, g, xs, 0);
                     self.unify(t, x);
                     return Fire::Done;
                 }
@@ -159,6 +170,12 @@ impl Chk<'_> {
         if dp && peeled > 0 && self.phase <= 1 && self.is_infer(xs) {
             return Fire::Wait;
         }
+        // A reference peeled down to a type still unknown (`match &y { Registry => .. }` before the parameter `y`'s
+        // type is in): the pattern waits as for an unknown matched type, else it would take the peeled type for the
+        // pattern's and miss the next layer (`&Registry` unified with `Registry`).
+        if peeled > 0 && self.phase == 0 && self.is_unresolved_var(xs) {
+            return Fire::Wait;
+        }
         if peeled > 0 {
             self.padj.insert(g, peeled);
         }
@@ -182,6 +199,7 @@ impl Chk<'_> {
                     return Fire::Wait;
                 } else {
                     self.stats.mismatches += 1;
+                    self.type_err(bi, ek::PAT, g, pt, 0);
                     return Fire::Done;
                 };
                 self.relate_seq(bi, &kids, &elems, rest, mode);
@@ -347,6 +365,8 @@ impl Chk<'_> {
                         if b.fl(c) & k::F_SHORTHAND != 0 {
                             let fm = if b.fl(c) & k::F_PAT_REF != 0 {
                                 if b.fl(c) & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                            } else if b.fl(c) & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+                                0
                             } else {
                                 mode
                             };
@@ -359,6 +379,21 @@ impl Chk<'_> {
                     }
                 }
                 self.unify(t, pt);
+            }
+            // A byte string pattern against a byte slice (`b"ab"` matching `&[u8]`) is that slice (rustc's
+            // `check_pat_lit`: it denotes arrays and slices alike); elsewhere it is `&[u8; N]`.
+            k::PAT_LIT if b.lit[n as usize] == lit::BYTESTR && self.is_slice_ref(pt) => {
+                self.unify(t, pt);
+            }
+            // Against a reference whose pointee is still unknown (`&buf[0..3]` before its `Index` output is
+            // normalized) it waits: rustc has resolved the pointee to tell a slice from an array.
+            k::PAT_LIT
+                if b.lit[n as usize] == lit::BYTESTR
+                    && self.phase <= 1
+                    && matches!(self.kind(pt), tk::REF | tk::REF_MUT)
+                    && self.is_unresolved_var(self.ent(pt)[1]) =>
+            {
+                return Fire::Wait;
             }
             // With `deref_patterns` a string literal matches a `str` (typed `str`), a byte string an array or slice of
             // bytes (typed `[u8; N]` / `[u8]`): rustc's `check_pat_lit`.
@@ -413,6 +448,7 @@ impl Chk<'_> {
                     tk::INFER => return Fire::Wait,
                     _ => {
                         self.stats.mismatches += 1;
+                        self.type_err(bi, ek::PAT, g, pt, 0);
                         return Fire::Done;
                     }
                 };
@@ -427,19 +463,23 @@ impl Chk<'_> {
                     tk::INFER => return Fire::Wait,
                     _ => {
                         self.stats.mismatches += 1;
+                        self.type_err(bi, ek::PAT, g, pt, 0);
                         return Fire::Done;
                     }
                 };
+                // (`rest @ ..` binds the sub-slice below, not an element.)
+                let rest_binding = |c: u32| {
+                    b.kind[c as usize] == k::PAT_IDENT
+                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                };
                 for &c in &kids {
-                    if b.kind[c as usize] == k::PAT_REST {
+                    if b.kind[c as usize] == k::PAT_REST || rest_binding(c) {
                         continue;
                     }
                     self.set_child(bi, c, e, mode);
                 }
                 for &c in &kids {
-                    if b.kind[c as usize] == k::PAT_IDENT
-                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
-                    {
+                    if rest_binding(c) {
                         // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
                         // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).
                         let sl = match self.array_len_value(pt) {
@@ -469,10 +509,24 @@ impl Chk<'_> {
 
     fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
 
+    /// Whether `t` is a reference to a slice.
+    fn is_slice_ref(&mut self, t: u32) -> bool {
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let p = self.shallow(self.ent(t)[1]);
+        self.kind(p) == tk::SLICE
+    }
+
     /// Whether the crate of body `bi` enables `deref_patterns`.
     pub fn deref_patterns(&self, bi: usize) -> bool {
+        self.crate_feature(bi, "deref_patterns")
+    }
+
+    /// Whether the crate of body `bi` enables the feature `name`.
+    pub fn crate_feature(&self, bi: usize, name: &str) -> bool {
         let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == "deref_patterns"))
+        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == name))
     }
 
     /// The ADT a constructor pattern names (`STOP_NONE` for other patterns, `STOP_ALL` when its path is type-relative
@@ -551,6 +605,11 @@ impl Chk<'_> {
     fn relate_seq(&mut self, bi: usize, kids: &[u32], elems: &[u32], rest: Option<usize>, mode: u8) {
         let b = self.bodies[bi];
         let n = kids.len();
+        // Fewer sub-patterns than elements and no `..`.
+        if rest.is_none() && n < elems.len() {
+            let (g, t) = (self.inf.cur_node, self.tuple(elems));
+            self.type_err(bi, ek::PAT, g, t, 0);
+        }
         for (j, &c) in kids.iter().enumerate() {
             if b.kind[c as usize] == k::PAT_REST {
                 continue;
@@ -561,7 +620,12 @@ impl Chk<'_> {
             };
             match idx.and_then(|ix| elems.get(ix)) {
                 Some(&e) => self.set_child(bi, c, e, mode),
-                None => self.stats.mismatches += 1,
+                None => {
+                    // More sub-patterns than the tuple has elements.
+                    self.stats.mismatches += 1;
+                    let (g, t) = (self.g(bi, c), self.tuple(elems));
+                    self.type_err(bi, ek::PAT, g, t, 0);
+                }
             }
         }
     }

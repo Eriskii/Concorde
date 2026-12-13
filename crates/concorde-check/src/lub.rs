@@ -1,0 +1,212 @@
+//! rustc's `CoerceMany` for the arms of an `if` / `match`, the elements of an array and the values of `break`: the
+//! coercion sites of one variable (`c = 4`) decide its type together, in order, instead of the first one to fire
+//! (docs/TYPES.md, rule 259). The merged type starts as the expected type when one is known (an outer coercion of the
+//! variable to a known type, `let s: &[_] = loop { break &x }`), else as the first arm's type; each next arm either
+//! coerces to it, or every earlier arm coerces to the new one (`&v` then `&v[..]` is `&[T]`), or the arms are fn items
+//! and closures without captures (`arm_lub`: a fn pointer). The arms' own coercions then run against that type, so an
+//! arm that fits none is a reported mismatch, never a silent choice.
+
+use crate::cx::{Chk, pk};
+use concorde_ty::consts::{CONST_TAG, UNSET, tk};
+
+/// What `coerce_many` decided.
+pub enum Many {
+    /// The merged type.
+    Ty(u32),
+    /// An arm's type (or the pointee of an arm's reference) is still unknown: decide later.
+    Wait,
+    /// Nothing to decide here (every arm the same type, or arms of kinds the merge leaves to unification).
+    Open,
+}
+
+/// How deep `fits` compares types (and how many deref steps a reference coercion takes).
+const DEPTH: u32 = 64;
+
+impl Chk<'_> {
+    /// The merged type of the `c = 4` sites of the variable pending coercion `i` coerces into.
+    pub fn coerce_many(&mut self, i: usize) -> Many {
+        let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
+        if srcs.is_empty() {
+            return Many::Open;
+        }
+        let open = |c: &mut Self, s: u32| {
+            if c.is_unresolved_var(s) {
+                return true;
+            }
+            // A reference whose pointee is still unknown (`&s()` before the call is typed) may deref-coerce.
+            matches!(c.kind(s), tk::REF | tk::REF_MUT) && {
+                let p = c.ent(s)[1];
+                c.is_unresolved_var(p)
+            }
+        };
+        if srcs.iter().any(|&s| open(self, s)) {
+            return if self.phase == 0 { Many::Wait } else { Many::Open };
+        }
+        // Fn items, fn pointers and closures without captures: `arm_lub` (a fn pointer, or nothing when all alike).
+        if srcs.iter().all(|&s| matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR | tk::CLOSURE)) {
+            return self.arm_lub(i).map_or(Many::Open, Many::Ty);
+        }
+        let bi = self.pend[i].body as usize;
+        if let Some(e) = self.expected_of(i)
+            && srcs.iter().all(|&s| self.coerces_to(bi, s, e))
+        {
+            return Many::Ty(e);
+        }
+        let mut m = srcs[0];
+        for k in 1..srcs.len() {
+            let t = srcs[k];
+            if self.coerces_to(bi, t, m) {
+                continue;
+            }
+            if srcs[..k].iter().all(|&s| self.coerces_to(bi, s, t)) {
+                m = t;
+            }
+        }
+        // Arms that are references all agreeing with the merged type at the top (the same kind, pointees of one head,
+        // no array against a slice) unify one by one: rustc's first arm meets the fresh variable by unification, with
+        // no adjustment (rule 334). (Array elements and `break` values take the merged type at once: an element's
+        // type must be known before a use of the array's later in the round, `["a"].iter()` then `m.entry(w)`.)
+        if self.pend[i].c == 4 && matches!(self.kind(m), tk::REF | tk::REF_MUT) {
+            let (mk, mp) = (self.kind(m), self.shallow(self.ent(m)[1]));
+            let agree = srcs.iter().all(|&s| {
+                let sp = self.shallow(self.ent(s)[1]);
+                self.kind(s) == mk
+                    && self.heads_compatible(sp, mp)
+                    && !(self.kind(sp) == tk::ARRAY && self.kind(mp) != tk::ARRAY)
+                    && self.fits(sp, mp, 0)
+            });
+            if agree {
+                return Many::Open;
+            }
+        }
+        Many::Ty(m)
+    }
+
+    /// Whether global node `g` is an element of an array expression.
+    pub fn in_array(&self, g: u32) -> bool {
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let p = b.parent[(g - self.bi[bi].base) as usize];
+        p != UNSET && b.kind[p as usize] == crate::ast::k::E_ARRAY
+    }
+
+    /// The expected type of the variable item `i` coerces into: the known target of a live coercion of that variable
+    /// (`let s: &[_] = loop { .. }`, an argument), when it is a pointer or an ADT (where a coercion differs from a
+    /// unification).
+    fn expected_of(&mut self, i: usize) -> Option<u32> {
+        let p = self.pend[i];
+        let to = self.shallow(p.b);
+        for j in 0..self.pend.len() {
+            let q = self.pend[j];
+            if j == i || !q.alive || q.kind != pk::COERCE || q.body != p.body || q.c == p.c {
+                continue;
+            }
+            if self.shallow(q.a) != to {
+                continue;
+            }
+            let e = self.shallow(q.b);
+            if !self.is_infer(e)
+                && matches!(self.kind(e), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ADT)
+            {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Whether a value of type `a` coerces to `b` (both shallow-resolved; no side effects): equal up to unknowns, `!`,
+    /// a reference to one whose pointee derefs (or unsizes) to the other's, `&mut` to `&`, a fn item or closure to a
+    /// fn pointer, `*mut` to `*const`, a box or other pointer ADT to the same one of an object.
+    fn coerces_to(&mut self, bi: usize, a: u32, b: u32) -> bool {
+        let (a, b) = (self.shallow(a), self.shallow(b));
+        if self.fits(a, b, 0) || self.kind(a) == tk::NEVER {
+            return true;
+        }
+        match (self.kind(a), self.kind(b)) {
+            (tk::REF | tk::REF_MUT, tk::REF) | (tk::REF_MUT, tk::REF_MUT) => {
+                let (pa, pb) = (self.ent(a)[1], self.ent(b)[1]);
+                let pb = self.shallow(pb);
+                let mut cur = self.resolve(pa);
+                for _ in 0..DEPTH {
+                    let sc = self.shallow(cur);
+                    if self.fits(sc, pb, 0) {
+                        return true;
+                    }
+                    if self.kind(sc) == tk::ARRAY && self.kind(pb) == tk::SLICE {
+                        let (ea, eb) = (self.ent(sc)[1], self.ent(pb)[1]);
+                        return self.fits(ea, eb, 0);
+                    }
+                    if self.kind(pb) == tk::DYN && self.kind(sc) != tk::DYN {
+                        return true;
+                    }
+                    match self.deref_step(bi, sc) {
+                        Some((n, _)) => cur = self.resolve(n),
+                        None => return false,
+                    }
+                }
+                false
+            }
+            (tk::FN_DEF | tk::CLOSURE, tk::FN_PTR) => true,
+            (tk::PTR_MUT, tk::PTR_CONST) => {
+                let (pa, pb) = (self.ent(a)[1], self.ent(b)[1]);
+                self.fits(pa, pb, 0)
+            }
+            (tk::ADT, tk::ADT) if self.ent(a)[1] == self.ent(b)[1] => {
+                let (la, lb) = (self.list(self.ent(a)[2]), self.list(self.ent(b)[2]));
+                match (la.first(), lb.first()) {
+                    (Some(&x), Some(&y)) => {
+                        let (x, y) = (self.shallow(x), self.shallow(y));
+                        self.kind(y) == tk::DYN && self.kind(x) != tk::DYN
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` could be the same type: equal, or equal where neither holds an unknown (a variable fits
+    /// anything; an integer or float variable fits numbers of its class).
+    fn fits(&mut self, a: u32, b: u32, depth: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth > DEPTH || a == UNSET || b == UNSET || a == 0 || b == 0 {
+            return depth > DEPTH;
+        }
+        if (a | b) & CONST_TAG != 0 {
+            // Consts: equal, or either still a variable or unevaluated.
+            let (ca, cb) = (self.s.tcx.list(a & !CONST_TAG).to_vec(), self.s.tcx.list(b & !CONST_TAG).to_vec());
+            let loose = |c: &[u32]| {
+                c.first().is_none_or(|&k| {
+                    matches!(
+                        k,
+                        concorde_ty::consts::ck::INFER
+                            | concorde_ty::consts::ck::UNEVAL
+                            | concorde_ty::consts::ck::ERROR
+                    )
+                })
+            };
+            return a & CONST_TAG != 0 && b & CONST_TAG != 0 && (ca == cb || loose(&ca) || loose(&cb));
+        }
+        let (a, b) = (self.shallow(a), self.shallow(b));
+        if a == b {
+            return true;
+        }
+        let (ea, eb) = (self.ent(a), self.ent(b));
+        let num = |k: u32| matches!(k, tk::INT | tk::UINT | tk::FLOAT);
+        match (ea[0] == tk::INFER, eb[0] == tk::INFER) {
+            (true, true) => return true,
+            (true, false) => return ea[2] == 0 || num(eb[0]),
+            (false, true) => return eb[2] == 0 || num(ea[0]),
+            _ => {}
+        }
+        if !self.heads_compatible(a, b) || ea[0] == tk::ALIAS_PROJ || eb[0] == tk::ALIAS_PROJ {
+            return ea[0] == tk::ALIAS_PROJ || eb[0] == tk::ALIAS_PROJ || ea[0] == tk::ERROR || eb[0] == tk::ERROR;
+        }
+        let (mut ka, mut kb) = (vec![], vec![]);
+        self.s.tcx.kids(a, &mut ka);
+        self.s.tcx.kids(b, &mut kb);
+        ka.len() == kb.len() && ka.iter().zip(&kb).all(|(&x, &y)| self.fits(x, y, depth + 1))
+    }
+}

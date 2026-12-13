@@ -22,6 +22,7 @@
 mod bodies;
 mod cfgtext;
 mod codegen;
+mod errors;
 mod libs;
 mod modwalk;
 mod native;

@@ -5,6 +5,7 @@
 use crate::ast::Body;
 use crate::capture_place::{MUT, PK, Place, UNIQUE, VALUE};
 use crate::cx::{Adj, Chk};
+use crate::errors::{TypeErr, ek};
 use crate::exec::Verdict;
 use concorde_ty::consts::{CONST_TAG, UNSET, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
@@ -59,6 +60,9 @@ pub struct TypedBody {
     pub params: Vec<u32>,
     pub ret: u32,
     pub unsupported: Option<String>,
+    /// The body's type errors (`errors.rs`), nodes local; the unsupported reason and the first node with an error
+    /// type or a variable left are among them. Empty for a clean body.
+    pub errors: Vec<crate::errors::TypeErr>,
 }
 
 /// Completes closure types: `CLOSURE(def, [.., kind, sig, upvars])` as the checker built it carries a placeholder kind
@@ -278,6 +282,28 @@ impl Chk<'_> {
         let mut vr = VarRes::new(self.inf.ivar.len());
         let mut out = vec![];
         let mut verdicts = Vec::with_capacity(self.bodies.len());
+        // The type errors by body, printed (in the order they were found).
+        let mut errs: Vec<Vec<TypeErr>> = vec![vec![]; self.bodies.len()];
+        // Bodies whose types meet a construct the header lowering left unsupported (a mismatch with such a side once
+        // resolved and normalized, a node of such a type), or made by fn delegation: their errors are lenient (rule
+        // 500).
+        let mut gap: Vec<bool> = (0..self.bodies.len()).map(|bi| self.f.deleg.contains_key(&self.bi[bi].def)).collect();
+        for e in std::mem::take(&mut self.errs) {
+            let msg = self.err_msg(&e);
+            let bi = e.body as usize;
+            // (Also any error whose printed types hold one: `{unsupported:impl-trait}: Copy` of a nested `impl
+            // Trait` argument.)
+            if msg.contains("{unsupported:")
+                || (e.kind & !ek::LENIENT == ek::MISMATCH
+                    && (self.unsupported_side(bi, e.a) || self.unsupported_side(bi, e.b)))
+            {
+                gap[bi] = true;
+            }
+            let node = if e.node == UNSET { UNSET } else { e.node - self.bi[bi].base };
+            errs[bi].push(TypeErr { kind: e.kind, node, msg });
+        }
+        let mut errs = errs.into_iter();
+        let mut gaps = gap.into_iter();
         for bi in 0..self.bodies.len() {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
@@ -291,7 +317,7 @@ impl Chk<'_> {
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
             tb.bm = vec![255; len];
-            // The kinds of the first expression or pattern with an error type and with a variable left.
+            // The first expression or pattern with an error type and with a variable left.
             let (mut err, mut left) = (None, None);
             for l in 0..len {
                 let g = base + l;
@@ -317,11 +343,10 @@ impl Chk<'_> {
                         && err.is_none()
                         && crate::exec::typed_node(self.bodies[bi], l as u32)
                     {
-                        let kd = self.bodies[bi].kind[l];
                         if fl & tf::HAS_ERROR != 0 {
-                            err = Some(kd);
+                            err = Some(l);
                         } else if left.is_none() {
-                            left = Some(kd);
+                            left = Some(l);
                         }
                     }
                 }
@@ -344,12 +369,39 @@ impl Chk<'_> {
             let rr = self.resolve(self.bi[bi].ret);
             let rr = self.norm_now(bi, rr);
             tb.ret = cc.complete(&mut self.s.tcx, rr);
-            verdicts.push(match (&tb.unsupported, err, left) {
-                (Some(u), _, _) => Verdict::Unsupported(u.clone()),
-                (None, Some(kd), _) => Verdict::ErrorType(concorde_syntax::ast::kind_name(kd)),
-                (None, None, Some(kd)) => Verdict::InferLeft(concorde_syntax::ast::kind_name(kd)),
-                (None, None, None) => Verdict::Clean,
+            let mut found = errs.next().unwrap_or_default();
+            let gap = gaps.next().unwrap_or(false);
+            let off = !crate::errors::strict_all()
+                && (gap || err.is_some_and(|l| crate::errors::unsupported_leaf(&self.s.tcx, tb.ty[l])));
+            if off {
+                for e in &mut found {
+                    e.kind |= ek::LENIENT;
+                }
+            }
+            let kind_at = |l: usize| concorde_syntax::ast::kind_name(self.bodies[bi].kind[l]);
+            verdicts.push(match (&tb.unsupported, found.iter().find(|e| e.kind & ek::LENIENT == 0), err, left) {
+                (Some(u), ..) => Verdict::Unsupported(u.clone()),
+                (None, Some(e), ..) => Verdict::TypeError(e.msg.clone()),
+                (None, None, Some(l), _) => Verdict::ErrorType(kind_at(l)),
+                (None, None, None, Some(l)) => Verdict::InferLeft(kind_at(l)),
+                (None, None, None, None) => Verdict::Clean,
             });
+            tb.errors = found;
+            let lenient = if off { ek::LENIENT } else { 0 };
+            if let Some(u) = &tb.unsupported {
+                let g = self.bi[bi].unsupported_node;
+                let node = if g == UNSET { UNSET } else { g - base as u32 };
+                let msg = format!("unsupported: {u}");
+                tb.errors.insert(0, TypeErr { kind: ek::UNSUPPORTED | lenient, node, msg });
+            }
+            if let Some(l) = err {
+                let msg = format!("this {} has an error type", kind_at(l));
+                tb.errors.push(TypeErr { kind: ek::ERROR_TYPE | lenient, node: l as u32, msg });
+            }
+            if let Some(l) = left {
+                let msg = format!("type annotations needed: this {} has an undecided type", kind_at(l));
+                tb.errors.push(TypeErr { kind: ek::INFER_LEFT | lenient, node: l as u32, msg });
+            }
             out.push(tb);
         }
         // The maps are moved into the results (the checker is dropped after this), in the order they iterate in.

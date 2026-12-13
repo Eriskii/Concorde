@@ -224,6 +224,7 @@ impl Chk<'_> {
                     None => {
                         if self.phase >= 1 {
                             self.stats.mismatches += 1;
+                            self.type_err(bi, crate::errors::ek::DEREF, p.node, h, 0);
                         } else {
                             return Fire::Wait;
                         }
@@ -294,7 +295,23 @@ impl Chk<'_> {
             eprintln!("binop op={op} sl={sl:?} sr={sr:?} builtin={builtin} phase={}", self.phase);
         }
         if builtin {
-            if !shift {
+            let (lk, rk) = (self.shallow(l), self.shallow(r));
+            if cmp && sl == Some(5) && sr == Some(5) && self.kind(lk) != self.kind(rk) {
+                // Raw pointers of different mutability: the right operand coerces to the left's type (rustc checks
+                // it coercible to the `PartialEq` impl's `Rhs`, the left type): `c_p == m_p` with `*const i32` and
+                // `*mut i32`.
+                self.push(Pending {
+                    kind: pk::COERCE,
+                    body: bi as u32,
+                    node: base + kids[1],
+                    a: r,
+                    b: l,
+                    c: 0,
+                    seen: 0,
+                    alive: true,
+                });
+                self.stats.created[pk::COERCE as usize] += 1;
+            } else if !shift {
                 self.unify(l, r);
             }
             if !assign {

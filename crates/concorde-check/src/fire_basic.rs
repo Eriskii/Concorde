@@ -2,8 +2,9 @@
 
 use crate::ast::{NONE, k, lit};
 use crate::cx::{Adj, Chk, pk};
+use crate::errors::ek;
 use crate::fire::Fire;
-use concorde_resolve::consts::dk;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
@@ -23,95 +24,65 @@ impl Chk<'_> {
         }
     }
 
-    /// The other arms of the `if` / `match` whose arm `i` is (`c = 4` coercions of the same body into the same type).
-    fn arm_sources(&mut self, i: usize) -> Vec<u32> {
+    /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
+    /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
+    /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
+    /// }`).
+    fn local_pending(&mut self, bi: usize, g: u32) -> bool {
+        if g == NONE || self.body_of(g) != bi {
+            return false;
+        }
+        let b = self.bodies[bi];
+        let mut n = g - self.bi[bi].base;
+        for _ in 0..16 {
+            match b.kind[n as usize] {
+                k::E_PAREN => n = b.kid_list(n)[0],
+                k::E_BLOCK => match b.kid_list(n).last() {
+                    Some(&s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.kid_list(s)[0],
+                    _ => return false,
+                },
+                k::E_PATH => {
+                    let r = b.res[n as usize];
+                    if r == 0 || res::class(r) != res::LOCAL {
+                        return false;
+                    }
+                    let l = res::payload(r);
+                    let gl = self.g(bi, l);
+                    if self.bm[gl as usize] == 255 {
+                        return true;
+                    }
+                    let par = b.parent[l as usize];
+                    return par != NONE
+                        && (k::PAT_WILD..=k::PAT_CONST).contains(&b.kind[par as usize])
+                        && self.is_unresolved_var(self.ty[gl as usize]);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether a live projection item of body `body` normalizes into the variable `v` (shallow-resolved).
+    fn proj_decides(&mut self, body: u32, v: u32) -> bool {
+        (0..self.pend.len()).any(|j| {
+            let q = self.pend[j];
+            q.alive && q.kind == pk::PROJ && q.body == body && self.shallow(q.b) == v
+        })
+    }
+
+    /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
+    /// same type: arms, `break` values, array elements).
+    pub(crate) fn arm_sources(&mut self, i: usize) -> Vec<u32> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
         let mut v = vec![];
         for j in 0..self.pend.len() {
             let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == 4 && q.body == p.body && self.shallow(q.b) == to {
+            if q.kind == pk::COERCE && q.c == p.c && q.body == p.body && self.shallow(q.b) == to {
                 v.push(self.shallow(q.a));
             }
         }
         v
-    }
-
-    /// Whether an arm's type is still unknown (`arm_lub` cannot decide yet).
-    fn arm_sources_pending(&mut self, i: usize) -> bool {
-        let srcs = self.arm_sources(i);
-        srcs.iter().any(|&s| self.is_infer(s))
-    }
-
-    /// Whether the reference `from` coerces to the reference `to` (both shallow-resolved): the same pointee head, an
-    /// array to a slice, a sized pointee to `dyn`, or a deref coercion (`&String` to `&str`); `&` never to `&mut`.
-    fn ref_coerces(&mut self, bi: usize, from: u32, to: u32) -> bool {
-        if self.kind(from) == tk::REF && self.kind(to) == tk::REF_MUT {
-            return false;
-        }
-        let (sa, sb) = (self.shallow(self.ent(from)[1]), self.shallow(self.ent(to)[1]));
-        if self.heads_compatible(sa, sb) {
-            return true;
-        }
-        if (self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE)
-            || (self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN)
-        {
-            return true;
-        }
-        let mut cur = self.resolve(sa);
-        for _ in 0..8 {
-            let Some((n, _)) = self.deref_step(bi, cur) else { return false };
-            let sn = self.shallow(n);
-            if self.heads_compatible(sn, sb) && !self.is_infer(sn) {
-                return true;
-            }
-            cur = self.resolve(n);
-        }
-        false
-    }
-
-    /// The type the reference arms of arm `i`'s `if` / `match` coerce to, as rustc's `CoerceMany` computes it: the
-    /// first arm's type, replaced by a later arm's when that one does not coerce to it but the type so far coerces to
-    /// it. `Err` (wait) in phase 0 while an arm or the pointee of a reference arm is unknown (`&s()` before the call's
-    /// type is known: unifying `&?X` with the `""` arm made `s()` a `str`); `Ok(None)` when an arm is not a reference
-    /// (unification decides, as before).
-    fn ref_arm_lub(&mut self, i: usize) -> Result<Option<u32>, ()> {
-        let bi = self.pend[i].body as usize;
-        let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
-        if self.phase == 0 {
-            for &s in &srcs {
-                if self.is_infer(s) {
-                    return Err(());
-                }
-                if matches!(self.kind(s), tk::REF | tk::REF_MUT) {
-                    let pointee = self.shallow(self.ent(s)[1]);
-                    if self.is_infer(pointee) {
-                        return Err(());
-                    }
-                }
-            }
-        }
-        let srcs: Vec<u32> = srcs.into_iter().filter(|&s| !self.is_infer(s)).collect();
-        if srcs.len() < 2 || srcs.iter().any(|&s| !matches!(self.kind(s), tk::REF | tk::REF_MUT)) {
-            return Ok(None);
-        }
-        let mut prev = srcs[0];
-        for &new in &srcs[1..] {
-            if !self.ref_coerces(bi, new, prev) && self.ref_coerces(bi, prev, new) {
-                prev = new;
-            }
-        }
-        // Arms that all agree with it at the top unify one by one, as before (rustc's first arm meets the fresh
-        // variable by unification, with no adjustment).
-        let pk_ = self.kind(prev);
-        let pp = self.shallow(self.ent(prev)[1]);
-        let agree = srcs.iter().all(|&s| {
-            let sp = self.shallow(self.ent(s)[1]);
-            self.kind(s) == pk_
-                && self.heads_compatible(sp, pp)
-                && !(self.kind(sp) == tk::ARRAY && self.kind(pp) != tk::ARRAY)
-        });
-        Ok((!agree).then_some(prev))
     }
 
     /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a
@@ -120,7 +91,7 @@ impl Chk<'_> {
     /// Closures that mention no variable of an enclosing scope count too (rustc's `upvars_mentioned`: std's
     /// `thread_local!` const initializer is `if needs_drop::<T>() { |_| .. } else { |_| .. }`); the fn pointer then
     /// has the first closure's signature.
-    fn arm_lub(&mut self, i: usize) -> Option<u32> {
+    pub(crate) fn arm_lub(&mut self, i: usize) -> Option<u32> {
         let bi = self.pend[i].body as usize;
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
         if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR | tk::CLOSURE)) {
@@ -193,10 +164,13 @@ impl Chk<'_> {
                 }
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
-            // A type parameter (or a rigid projection) whose where-clauses make it `Deref`: `<P as Deref>::Target`
-            // (PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`; it was unified with the target,
-            // and `Pin::deref_mut` returned the address of the pointer).
-            tk::PARAM | tk::ALIAS_PROJ if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok => {
+            // A type parameter, a rigid projection or an opaque type whose where-clauses (bounds) make it `Deref`:
+            // `<P as Deref>::Target` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`, `Pin::as_ref`'s `&*self.pointer`;
+            // PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`: it was unified with the target, and
+            // `Pin::deref_mut` returned the address of the pointer).
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
+                if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
+            {
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
             _ => None,
@@ -232,6 +206,10 @@ impl Chk<'_> {
             }
             // A class variable meeting a concrete numeric type is just a unification.
             let to = self.shallow(p.b);
+            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER {
+                // A literal where `!` is expected (`fn f() -> ! { 5 }`): the drain does not report `!` mismatches.
+                self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+            }
             // A literal's class variable meeting a still unknown target: nothing but unification can happen.
             if matches!(self.ent(from)[2], 1 | 2) && self.is_unresolved_var(to) {
                 self.unify(p.a, p.b);
@@ -249,6 +227,11 @@ impl Chk<'_> {
             if self.node_kind(p.node) == k::E_BLOCK && !self.block_has_tail(p.node) {
                 return Fire::Wait;
             }
+            // A local whose pattern has not been typed yet (`Err(y)` before the scrutinee is known, where `y` may be
+            // `!` and coerce to every type it meets): rustc has typed the pattern before any use of the binding.
+            if self.local_pending(bi, p.node) {
+                return Fire::Wait;
+            }
             // Target known and not a pointer-like type: nothing but unification can happen.
             if !self.is_infer(to)
                 && matches!(
@@ -264,6 +247,12 @@ impl Chk<'_> {
         self.coerce_to.insert(p.node, p.b);
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
+        // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
+        if tk_ == tk::NEVER && fk != tk::NEVER {
+            // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
+            // are coercions the other way (`Infer::fail`).
+            self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+        }
         if fk == tk::NEVER {
             if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
                 self.never_to.insert(p.node, p.b);
@@ -274,37 +263,24 @@ impl Chk<'_> {
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
-        if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::FN_DEF | tk::CLOSURE) {
-            // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
-            // items (or a fn item and a fn pointer) is a fn pointer (`if c { yes } else { no }`, in-place collect's
-            // `const { if .. { from_iter_in_place } else { SpecFromIterNested::from_iter } }`), so the arms' type is
-            // decided once every arm's type is known; unifying with the first made the second arm the first.
-            match self.arm_lub(i) {
-                Some(fp) => {
-                    self.unify_now(to, fp);
+        // An arm, a `break` value or (from phase 1, when no expected element type came) an array element whose source
+        // could coerce, the arms' type still unknown: the arms decide it together (`lub.rs`, rustc's `CoerceMany`; a
+        // fn pointer for different fn items, `&[T]` for `&v` then `&v[..]`, the expected type when there is one).
+        // Unifying with the first arm to fire made the others coerce to it, or not at all (`if c { &s() } else { "" }`
+        // typed the call `str`).
+        let pointer_like =
+            matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST);
+        if tk_ == tk::INFER && pointer_like && (p.c == 4 || (p.c == 1 && self.phase >= 1 && self.in_array(p.node))) {
+            match self.coerce_many(i) {
+                crate::lub::Many::Ty(m) => {
+                    self.unify_now(to, m);
                     let now = self.shallow(p.b);
                     if !self.is_infer(now) {
                         return self.fire_coerce(i);
                     }
                 }
-                None if self.phase == 0 && self.arm_sources_pending(i) => return Fire::Wait,
-                None => {}
-            }
-        }
-        if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::REF | tk::REF_MUT) {
-            // A reference arm, the arms' type still unknown: rustc's `CoerceMany` takes the arms in order, each new
-            // one coerced to the type so far, else the ones so far to it (`if c { &s() } else { "" }` is `&str`, the
-            // first arm deref-coerced); unifying with whichever arm fired first made `""` a `&String`.
-            match self.ref_arm_lub(i) {
-                Err(()) => return Fire::Wait,
-                Ok(Some(lub)) => {
-                    self.unify_now(to, lub);
-                    let now = self.shallow(p.b);
-                    if !self.is_infer(now) {
-                        return self.fire_coerce(i);
-                    }
-                }
-                Ok(None) => {}
+                crate::lub::Many::Wait => return Fire::Wait,
+                crate::lub::Many::Open => {}
             }
         }
         if tk_ == tk::INFER {
@@ -315,6 +291,11 @@ impl Chk<'_> {
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
             // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
             if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
+                return Fire::Wait;
+            }
+            // A target a pending projection decides (an input `<<T::A as Tr2>::B as Tr3>::C` that normalizes to `fn()
+            // -> u8`): rustc has normalized the signature before it coerces, so a closure source reifies.
+            if self.phase == 0 && may_coerce && self.proj_decides(p.body, to) {
                 return Fire::Wait;
             }
             // About to take the source's type for an unknown target: rustc has unified everything checked before
@@ -375,11 +356,23 @@ impl Chk<'_> {
                     if self.inf.own_drains != n && !self.is_infer(nb) {
                         return self.fire_coerce(i);
                     }
+                    // A pointee a pending projection decides (`x = &[S(3)]` where `x` is `&arr[..]`, the `Index`
+                    // output not normalized yet): rustc knows it is `[S]` and unsizes.
+                    if self.is_infer(nb) && self.proj_decides(p.body, nb) {
+                        return Fire::Wait;
+                    }
                 }
                 if self.is_upcast(sa, sb) {
                     self.record_adj(p.node, Adj::Deref { overloaded: false });
                     self.record_adj(p.node, Adj::Borrow { mutable: m });
                     self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
+                // `&(dyn Tr + Send)` to `&dyn Tr` (`&S<dyn Tr + Send>` to `&S<dyn Tr>`): the same pointer and vtable,
+                // a reborrow.
+                if self.drops_autos(sa, sb) || (self.kind(sa) == tk::ADT && self.adt_drops_autos(sa, sb)) {
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
                     return Fire::Done;
                 }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
@@ -417,7 +410,8 @@ impl Chk<'_> {
                 // Deref coercion: step through `a` until a head matches `b`.
                 let mut cur = self.resolve(sa);
                 let mut steps = vec![Adj::Deref { overloaded: false }];
-                for _ in 0..8 {
+                // (Up to rustc's recursion limit's order: `&&&&&&&&&&&&str` to `&str` in `spec_to_string`.)
+                for _ in 0..64 {
                     let Some((n, ov)) = self.deref_step(bi, cur) else { break };
                     let n = self.resolve(n);
                     let sn = self.shallow(n);
@@ -578,6 +572,9 @@ impl Chk<'_> {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
+            // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, `Arc<..>` likewise: the same pointer and vtable (no adjustment);
+            // the objects' arguments and the pointers' other arguments unify.
+            (tk::ADT, tk::ADT) if self.adt_drops_autos(from, to) => Fire::Done,
             // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
             (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => Fire::Wait,
             (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
@@ -607,8 +604,9 @@ impl Chk<'_> {
                     return self.unify_coerce(from, to);
                 }
                 if self.kind(sy) == tk::DYN {
-                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide.)
-                    if !self.is_upcast(sx, sy) {
+                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide; one that drops auto traits,
+                    // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, its arguments.)
+                    if !self.is_upcast(sx, sy) && !self.drops_autos(sx, sy) {
                         self.unsize_hint(bi, sx, sy);
                     }
                 } else {
@@ -635,6 +633,11 @@ impl Chk<'_> {
                 } else {
                     self.unify(from, to);
                 }
+                Fire::Done
+            }
+            // `CustomMut<T>` to `CustomRef<T>` by `impl CoerceShared<CustomRef<T>> for CustomMut<T>` (the unstable
+            // `reborrow`: a bitwise copy into the shared type).
+            (tk::ADT, tk::ADT) if self.ent(from)[1] != self.ent(to)[1] && self.coerces_shared(bi, from, to) => {
                 Fire::Done
             }
             _ => {
@@ -683,7 +686,23 @@ impl Chk<'_> {
         Fire::Done
     }
 
-    /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
+    /// `P<dyn Tr + Send, ..>` to `P<dyn Tr, ..>` for the same ADT `P` (`drops_autos` on the first arguments, the others
+    /// unified).
+    pub fn adt_drops_autos(&mut self, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] {
+            return false;
+        }
+        let (af, at) = (self.list(ef[2]), self.list(et[2]));
+        if af.is_empty() || af.len() != at.len() || !self.drops_autos(af[0], at[0]) {
+            return false;
+        }
+        for (&x, &y) in af.iter().zip(&at).skip(1) {
+            self.unify(x, y);
+        }
+        true
+    }
+
     /// Whether the ADT `def` has a `CoerceUnsized` impl (`Box`, `Rc`, `Pin`, a program's own smart pointer): only such
     /// an ADT coerces by unsizing what it points at. For any other (`ThinBox<?D>` to `ThinBox<dyn Error>`) the
     /// coercion is a unification, which decides the variable.
@@ -694,6 +713,13 @@ impl Chk<'_> {
             let st = self.w.impls[self.w.tent[i as usize][2] as usize].self_ty;
             self.s.tcx.kind(st) == tk::ADT && self.s.tcx.ent(st)[1] == def
         })
+    }
+
+    /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
+    /// Whether `from: CoerceShared<to>` holds (the unstable `reborrow`).
+    fn coerces_shared(&mut self, bi: usize, from: u32, to: u32) -> bool {
+        let tr = self.f.lookup("core::marker::CoerceShared");
+        tr != u32::MAX && self.solve_trait(bi, tr, &[from, to], false) == Status::Ok
     }
 
     fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
@@ -800,6 +826,8 @@ impl Chk<'_> {
             }
             Err(_) => {
                 self.stats.mismatches += 1;
+                let node = self.pend_node(i);
+                self.type_err(bi, ek::PROJ, node, p.a, 0);
                 Fire::Done
             }
         }
@@ -862,6 +890,13 @@ impl Chk<'_> {
                         return Fire::Wait;
                     }
                     self.unify(tp, fp);
+                } else if self.kind(fp) == tk::ARRAY
+                    && matches!(self.kind(from), tk::REF | tk::REF_MUT)
+                    && !matches!(self.kind(tp), tk::ARRAY | tk::SLICE)
+                {
+                    // `&[T; N] as *const T` (rustc's array-pointer cast): the element type is the pointee.
+                    let fe = self.ent(fp)[1];
+                    self.unify(fe, tp);
                 }
             }
         }
@@ -902,7 +937,8 @@ impl Chk<'_> {
                 && matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             {
                 let (te, fp) = (self.ent(tp)[1], self.shallow(self.ent(from)[1]));
-                if self.is_unresolved_var(te) && self.kind(fp) == tk::ARRAY {
+                // (Either way: `&mut [] as *mut _` into a `*mut [isize]` gives the empty array its element type.)
+                if self.kind(fp) == tk::ARRAY {
                     let fe = self.ent(fp)[1];
                     self.unify(te, fe);
                 } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {

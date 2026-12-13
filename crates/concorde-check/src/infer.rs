@@ -15,6 +15,10 @@ use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::dyn_parts;
 
 pub const CLASS_ANY: u8 = 0;
+/// An origin that names a body (`Infer::eq_org`), not a node.
+pub const ORG_BODY: u32 = 0x8000_0000;
+/// Failed unifications kept per wave (`Infer::fails`).
+pub const MAX_FAILS: usize = 4096;
 pub const CLASS_INT: u8 = 1;
 pub const CLASS_FLOAT: u8 = 2;
 
@@ -49,8 +53,23 @@ pub struct Infer {
     pub owner: Vec<u32>,
     pub n_bodies: u32,
     pub track_owner: bool,
-    /// Alias pairs whose equality waits for normalization (`(a, b)`).
+    /// Alias pairs whose equality waits for normalization (`(a, b)`), and the origin of each (`deferred_org`, as
+    /// `eq_org`; shorter when a GPU drain added pairs).
     pub deferred: Vec<(u32, u32)>,
+    pub deferred_org: Vec<u32>,
+    /// Where each pair of `eqs` comes from (`org`: the node whose generation or item queued it, else its body with
+    /// `ORG_BODY`, else `UNSET`). A pair a drain pushes (the kids of two composite types) has its parent's origin.
+    pub eq_org: Vec<u32>,
+    /// The node (global) whose generation or item runs (`UNSET`: none): the origin of the pairs it queues.
+    pub cur_node: u32,
+    /// The origin of the pair `step` works on (its deferred pairs get it).
+    step_org: u32,
+    /// Failed unifications: `(origin, a, b)` of the pair that failed (the first `MAX_FAILS`; `st.mismatches` counts
+    /// all). A failure is a type error of the program, or a gap of this checker: the body is not clean.
+    pub fails: Vec<(u32, u32, u32)>,
+    /// Failed unifications with a side the header lowering left unsupported (lenient: their bodies' errors are,
+    /// rule 500).
+    pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
     /// Set when a unification failed during the current drain (the pair is in `last_fail`).
     pub last_fail: Option<(u32, u32)>,
@@ -75,6 +94,12 @@ impl Infer {
             n_bodies: 0,
             track_owner: false,
             deferred: vec![],
+            deferred_org: vec![],
+            eq_org: vec![],
+            cur_node: UNSET,
+            step_org: UNSET,
+            fails: vec![],
+            gaps: vec![],
             st: InferStats::default(),
             last_fail: None,
             step_budget: 50_000_000,
@@ -152,6 +177,18 @@ impl Infer {
     /// The body whose generation or item runs from now on (`NONE`: none).
     pub fn set_body(&mut self, b: u32) {
         self.cur_body = b;
+        self.cur_node = UNSET;
+    }
+
+    /// The origin of a pair queued now for `body`: the current node when it is that body's, else the body.
+    fn org(&self, body: u32) -> u32 {
+        if self.cur_node != UNSET && body == self.cur_body {
+            self.cur_node
+        } else if body != UNSET {
+            ORG_BODY | body
+        } else {
+            UNSET
+        }
     }
 
     /// Queues `a = b` for the next drain, as a pair of the current body.
@@ -159,10 +196,19 @@ impl Infer {
         self.push_for(a, b, self.cur_body);
     }
 
+    /// Queues `a = b` as a pair of the current body with origin `org` (a deferred pair's, `Infer::deferred_org`).
+    pub fn push_org(&mut self, a: u32, b: u32, org: u32) {
+        self.push(a, b);
+        if let Some(o) = self.eq_org.last_mut() {
+            *o = org;
+        }
+    }
+
     /// Queues `a = b` as a pair of body `body`.
     pub fn push_for(&mut self, a: u32, b: u32, body: u32) {
         self.eqs.push((a, b));
         self.eq_body.push(body);
+        self.eq_org.push(self.org(body));
         if body != UNSET {
             let b = body as usize;
             if self.eq_count.len() <= b {
@@ -175,6 +221,7 @@ impl Infer {
     /// The queue is empty: no body has pairs in it.
     pub(crate) fn queue_drained(&mut self) {
         self.eq_body.clear();
+        self.eq_org.clear();
         self.eq_count.iter_mut().for_each(|c| *c = 0);
     }
 
@@ -224,24 +271,30 @@ impl Infer {
             seen += (self.eq_body[lo] == body) as usize;
         }
         let mut mine = Vec::with_capacity(own);
+        let mut mine_o = Vec::with_capacity(own);
         let mut w = lo;
         for k in lo..self.eqs.len() {
             if self.eq_body[k] == body {
                 mine.push(self.eqs[k]);
+                mine_o.push(self.eq_org[k]);
             } else {
                 self.eqs[w] = self.eqs[k];
                 self.eq_body[w] = self.eq_body[k];
+                self.eq_org[w] = self.eq_org[k];
                 w += 1;
             }
         }
         self.eqs.truncate(w);
         self.eq_body.truncate(w);
+        self.eq_org.truncate(w);
         let keep = std::mem::replace(&mut self.eqs, mine);
         let keep_b = std::mem::take(&mut self.eq_body);
+        let keep_o = std::mem::replace(&mut self.eq_org, mine_o);
         let counts = std::mem::take(&mut self.eq_count);
         let ok = self.drain(tcx);
         self.eqs = keep;
         self.eq_body = keep_b;
+        self.eq_org = keep_o;
         self.eq_count = counts;
         self.eq_count[body as usize] = 0;
         ok
@@ -313,7 +366,13 @@ impl Infer {
         let mut ok = true;
         let (mut kp, mut kt) = std::mem::take(&mut self.kids);
         let mut n = 0u64;
+        // The origins stay in step with the stack (a GPU drain or the census may have left them out: none then).
+        if self.eq_org.len() != self.eqs.len() {
+            self.eq_org.clear();
+            self.eq_org.resize(self.eqs.len(), UNSET);
+        }
         while let Some((p, t)) = self.eqs.pop() {
+            let o = self.eq_org.pop().unwrap_or(UNSET);
             n += 1;
             self.st.steps += 1;
             if n > self.step_budget {
@@ -323,16 +382,64 @@ impl Infer {
                 self.kids = (kp, kt);
                 return false;
             }
+            self.step_org = o;
+            let before = self.eqs.len();
             if !self.step(tcx, p, t, &mut kp, &mut kt) {
                 ok = false;
-                self.st.mismatches += 1;
-                self.last_fail = Some((p, t));
+                self.fail(tcx, o, p, t);
+            }
+            for _ in before..self.eqs.len() {
+                self.eq_org.push(o);
             }
         }
         self.queue_drained();
         self.kids = (kp, kt);
         self.st.max_pass_len = self.st.max_pass_len.max(n);
         ok
+    }
+
+    /// Records a failed unification of `(p, t)` from origin `o`. One side `!` is not an error: rustc coerces a value of
+    /// type `!` to any type wherever an expression meets its expected type, where this checker often unifies (a block
+    /// and its tail, a coercion site decided early, `if c { panic!() }`); the one direction that is an error, a value
+    /// where `!` is expected, `fire_coerce` reports itself.
+    pub(crate) fn fail(&mut self, tcx: &Tcx, o: u32, p: u32, t: u32) {
+        self.st.mismatches += 1;
+        self.last_fail = Some((p, t));
+        let never = |s: &mut Self, x: u32| x & CONST_TAG == 0 && tcx.kind(s.shallow(tcx, x)) == tk::NEVER;
+        // A side the header lowering left unsupported (`{unsupported:impl-trait}` of a type alias, a default with const
+        // parameters) is the lowering's gap, not the program's: off by default (`CONCORDE_STRICT_ALL=1`, rule 254).
+        let unsup = |s: &mut Self, x: u32| {
+            let (mut stack, mut kids) = (vec![x], vec![]);
+            for _ in 0..256 {
+                let Some(y) = stack.pop() else { return false };
+                if y == UNSET || y == 0 || y & CONST_TAG != 0 {
+                    continue;
+                }
+                let y = s.shallow(tcx, y);
+                let fl = tcx.flags(y);
+                // (Types the CPU made, `prep/synth`'s, carry `HAS_ERROR` only: the leaf's reason says it.)
+                if fl & tf::HAS_UNSUPPORTED != 0 || (tcx.kind(y) == tk::ERROR && tcx.ent(y)[1] != 0) {
+                    return true;
+                }
+                if fl & (tf::HAS_INFER | tf::HAS_ERROR) != 0 && tcx.as_infer(y).is_none() {
+                    kids.clear();
+                    tcx.kids(y, &mut kids);
+                    stack.extend_from_slice(&kids);
+                }
+            }
+            false
+        };
+        let gap = !crate::errors::strict_all() && (unsup(self, p) || unsup(self, t));
+        if never(self, p) || never(self, t) {
+            return;
+        }
+        if gap {
+            if self.gaps.len() < MAX_FAILS {
+                self.gaps.push((o, p, t));
+            }
+        } else if self.fails.len() < MAX_FAILS {
+            self.fails.push((o, p, t));
+        }
     }
 
     /// The drain as parallel unification (`gpu::punify`, `ECHK_PAR_DRAIN=1`): `None` when a body met a mismatch or the
@@ -512,6 +619,9 @@ impl Infer {
             _ => {}
         }
         if pe[0] == tk::ALIAS_PROJ || te[0] == tk::ALIAS_PROJ {
+            if self.deferred_org.len() == self.deferred.len() {
+                self.deferred_org.push(self.step_org);
+            }
             self.deferred.push((p, t));
             return true;
         }
@@ -531,8 +641,15 @@ impl Infer {
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
+                // Auto traits as a set: `dyn Tr + Send + Send` is `dyn Tr + Send` (f48's `impl dyn Trait + Send + Send`).
+                let set = |l: &[u32]| {
+                    let mut v = l.to_vec();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
                 if dp.principal != dt.principal
-                    || lp[dp.autos.clone()] != lt[dt.autos.clone()]
+                    || set(&lp[dp.autos.clone()]) != set(&lt[dt.autos.clone()])
                     || dp.args.len() != dt.args.len()
                 {
                     return false;

@@ -166,6 +166,24 @@ impl<'a> Flattener<'a> {
         Some(out)
     }
 
+    /// The last statement emitted under `parent` from node `before` on becomes `STMT_SEMI` if it is an expression
+    /// statement (the semicolon after a statement macro call).
+    fn semi_last(&mut self, before: usize, parent: u32) {
+        let mut last = None;
+        let mut c = before as u32;
+        while (c as usize) < self.b.len() {
+            if self.b.parent[c as usize] == parent {
+                last = Some(c);
+            }
+            c = c.saturating_add(self.b.size[c as usize].max(1));
+        }
+        if let Some(l) = last
+            && self.b.kind[l as usize] == k::STMT_EXPR
+        {
+            self.b.kind[l as usize] = k::STMT_SEMI;
+        }
+    }
+
     /// Emits the arena node `i` under `parent` (nothing if cfg removed it).
     pub fn emit(&mut self, i: usize, parent: u32) {
         let ex = self.ex;
@@ -214,8 +232,14 @@ impl<'a> Flattener<'a> {
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {
+                    let before = self.b.len();
                     for r in roots {
                         self.emit(r, parent);
+                    }
+                    // `m!(..);`: its last statement has the semicolon (rustc's `MacStmtStyle::Semicolon`), so an
+                    // expression there (`force_eval!(x + y);`, `unsafe { read_volatile(&$e) }`) is not `()`.
+                    if kd == xk::STMT_MACRO && a.flags(i) & k::F_STMT_SEMI != 0 {
+                        self.semi_last(before, parent);
                     }
                 }
                 None => {
@@ -274,19 +298,7 @@ impl<'a> Flattener<'a> {
                         }
                         // The last statement of a `m!(..);` is a statement with a semicolon.
                         if kd == k::STMT_SEMI {
-                            let mut last = None;
-                            let mut c = before as u32;
-                            while (c as usize) < self.b.len() {
-                                if self.b.parent[c as usize] == parent {
-                                    last = Some(c);
-                                }
-                                c = c.saturating_add(self.b.size[c as usize].max(1));
-                            }
-                            if let Some(l) = last {
-                                if self.b.kind[l as usize] == k::STMT_EXPR {
-                                    self.b.kind[l as usize] = k::STMT_SEMI;
-                                }
-                            }
+                            self.semi_last(before, parent);
                         }
                         return;
                     }
@@ -347,6 +359,16 @@ impl<'a> Flattener<'a> {
                 (true, _) => v.wrapping_neg(),
                 (false, _) => v,
             };
+        }
+        // An ABI string (`extern "C"`): its code plus one (`concorde_ty::consts::ABI_NAMES`, "other" when unknown), as
+        // the header kernels read it; 0 for a bare `extern`.
+        if kd == k::ABI && a.payload[i] != NONE {
+            let t = a.payload[i] as usize;
+            let txt = ex.src.text(ex.toks.lo[t], ex.toks.hi[t]);
+            let inner = txt.get(1..txt.len().saturating_sub(1)).unwrap_or_default();
+            let names = &concorde_ty::consts::ABI_NAMES;
+            let code = names[..names.len() - 1].iter().position(|n| n.as_bytes() == inner).unwrap_or(names.len() - 1);
+            self.b.litval[me as usize] = code as u64 + 1;
         }
         if kd == k::E_LIT {
             let (c, s) = self.lit_class(a.payload[i]);

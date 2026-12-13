@@ -56,12 +56,22 @@ impl Solver<'_> {
             }
             CandKind::Object => {
                 // The object's trait ref binds the goal's variables (`dyn Fn(&[u8]): Fn<(?A,)>` gives `?A = &[u8]`).
+                // Two of its trait refs that fit with different bindings (`dyn Both: PartialEq<?R>` with `trait Both:
+                // PartialEq<Foo> + PartialEq<Bar>`) are rustc's two object candidates: ambiguous, nothing bound.
+                let mut first = None;
                 for (t, args) in self.object_traits(goal[0]) {
                     let mut st = UState::new(0);
                     if t == tr && unify_args(&self.tcx, &args, goal, &mut st, true) {
-                        a.binds = self.header_binds(&st, ng);
-                        break;
+                        let b = self.header_binds(&st, ng);
+                        match &first {
+                            None => first = Some(b),
+                            Some(f) if *f == b => {}
+                            Some(_) => return Some(Answer { status: Status::Ambig, ..a }),
+                        }
                     }
+                }
+                if let Some(b) = first {
+                    a.binds = b;
                 }
             }
             CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,

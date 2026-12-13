@@ -19,6 +19,13 @@ pub const MAGIC: &str = "concorde-lib 1";
 const SYSROOT: &[&str] =
     &["alloc", "compiler_builtins", "core", "libc", "panic_abort", "panic_unwind", "proc_macro", "std", "test"];
 
+/// Whether `root` (a library's root source) is in Cargo's registry cache (`$CARGO_HOME/registry/src/..`): a published
+/// crate, which compiles with rustc.
+pub fn in_registry(root: &Path) -> bool {
+    let c: Vec<_> = root.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    c.windows(2).any(|w| w[0] == "registry" && w[1] == "src")
+}
+
 /// One library crate as its manifest describes it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Manifest {

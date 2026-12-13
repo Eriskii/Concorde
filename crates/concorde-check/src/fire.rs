@@ -18,6 +18,11 @@ impl Chk<'_> {
         let p = self.pend[i];
         let _p = prof::span(sp::FIRE + p.kind as usize);
         self.inf.set_body(p.body);
+        self.inf.cur_node = p.node;
+        if crate::dbg::body_filter().is_some() {
+            let def = self.bi[p.body as usize].def;
+            crate::dbg::set_body(self.f.paths.get(def as usize).map(String::as_str));
+        }
         let r = self.fire_kind(i);
         self.inf.set_body(NONE);
         prof::attempt(p.kind, self.phase, r == Fire::Done);
@@ -299,6 +304,23 @@ impl Chk<'_> {
             k::E_BINARY => !matches!(b.fl(e) & k::F_OP_MASK, k::B_AND | k::B_OR),
             _ => false,
         };
+        // An `if` / `while` whose (first) condition, a `match` whose scrutinee, a `let` condition whose scrutinee
+        // diverges (`if let _ = return x {}`): what runs first diverges.
+        let first = match b.kind[e as usize] {
+            k::E_IF | k::E_MATCH => b.kid_list(e).first().copied(),
+            k::E_LET => b.kid_list(e).last().copied(),
+            _ => None,
+        };
+        if let Some(c) = first
+            && depth <= 8
+        {
+            let t = self.ty[(base + c) as usize];
+            if t == concorde_ty::consts::UNSET || t == 0 {
+                return false;
+            }
+            let sh = self.shallow(t);
+            return self.kind(sh) == tk::NEVER || self.operand_diverges(bi, c, depth + 1);
+        }
         if !strict || depth > 8 {
             return false;
         }
@@ -348,6 +370,12 @@ impl Chk<'_> {
         }
         // A coroutine block's value is its return type (`a`), not the node's.
         let t = if p.a != crate::ast::NONE { p.a } else { self.ty[p.node as usize] };
+        // A diverging block whose type the expected type decided already (an arm unified with a known target, a
+        // nested tail): its `!` coerces to that type (never-to-any), as rustc gives the block the expected type.
+        let st = self.shallow(t);
+        if diverges && !self.is_infer(st) {
+            return Fire::Done;
+        }
         self.unify(t, if diverges { concorde_ty::consts::ty::NEVER } else { concorde_ty::consts::ty::UNIT });
         Fire::Done
     }

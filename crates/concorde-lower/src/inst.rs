@@ -33,6 +33,10 @@ pub mod kind {
     /// `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine (`def`, `args` as for `CLOSURE`): its body
     /// in mode 0.
     pub const CORO_SHIM: u8 = 8;
+    /// The by-move future of an `async` closure (`coro::CL_MOVE`; `def`, `args` as for its body's `CORO`): its body
+    /// (`coro.rs`, `lower_coro_move`), and its `Future::poll`.
+    pub const CORO_MOVE: u8 = 9;
+    pub const CORO_MOVE_SHIM: u8 = 10;
 }
 
 impl Key {

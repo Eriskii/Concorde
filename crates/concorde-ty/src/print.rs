@@ -18,11 +18,18 @@ pub trait Names {
     fn generics_count(&self, def: u32) -> usize;
 }
 
+/// A closure type's name for `std::any::type_name` (`Printer::rust_names`): the fn it is in (with its generic
+/// arguments), how deep it is among the closure-like expressions there (`::{{closure}}` per level), and whether it is
+/// the by-move future of an `async` closure (`::{{call_once}}`).
+pub type ClosureName<'a> = &'a dyn Fn(u32) -> Option<(String, u32, bool)>;
+
 pub struct Printer<'a> {
     pub view: TyView<'a>,
     pub names: &'a dyn Names,
     /// Nesting of the type being printed (`MAX_DEPTH` bounds it).
     depth: std::cell::Cell<u32>,
+    /// `std::any::type_name`'s spelling of fn items and closures (rustc's `type_name` printer).
+    rust: Option<ClosureName<'a>>,
 }
 
 /// Bounds of one printed type: its text and its nesting. A type that shares subterms (a DAG) prints in exponential
@@ -32,7 +39,13 @@ const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names, depth: std::cell::Cell::new(0) }
+        Printer { view, names, depth: std::cell::Cell::new(0), rust: None }
+    }
+
+    /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.
+    pub fn rust_names(mut self, closures: ClosureName<'a>) -> Self {
+        self.rust = Some(closures);
+        self
     }
 
     pub fn ty(&self, id: u32) -> String {
@@ -139,12 +152,23 @@ impl<'a> Printer<'a> {
                 out.push_str(if e.kind == tk::REF_MUT { "&mut " } else { "&" });
                 self.ty_into(e.a, out);
             }
+            tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
             tk::FN_DEF => {
                 out.push_str("{fn ");
                 self.def_args(e.a, e.b, out);
                 out.push('}');
             }
             tk::FN_PTR => self.fn_sig(e.a, out),
+            tk::CLOSURE if self.rust.is_some_and(|f| f(id).is_some()) => {
+                let (owner, levels, once) = self.rust.unwrap()(id).unwrap();
+                out.push_str(&owner);
+                for _ in 0..levels {
+                    out.push_str("::{{closure}}");
+                }
+                if once {
+                    out.push_str("::{{call_once}}");
+                }
+            }
             tk::CLOSURE => {
                 // The own kind, signature and upvar arguments are implied: only the parent's are printed.
                 out.push_str("{closure ");

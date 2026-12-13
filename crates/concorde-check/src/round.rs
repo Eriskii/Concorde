@@ -178,6 +178,7 @@ impl<'w> Chk<'w> {
             register_nested: false,
             closure_salt: 0,
             closure_ret: FxMap::default(),
+            async_ret: FxMap::default(),
             closures: vec![],
             tail_coerce: vec![false; nn],
             padj: FxMap::default(),

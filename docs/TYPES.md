@@ -1198,6 +1198,36 @@ read, not any id order in lowering.)
    `async` / `gen` block's type as non-semantic ("coroutine block": rustc types the desugared body's block by its
    value).
 
+### `AsyncFn*` and `async` closures (agent "async2", 2026-12-12)
+
+140. **Builtin `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`** (`builtin.rs`; lang items `async_fn*`, `call_ref_future`,
+   `call_once_future`, `async_fn_once_output`): a closure, fn item or fn pointer as for `Fn*` (the closure kind
+   decides which), plus `output: Future` for fn items and pointers (rustc's `AsyncClosureCandidate`; not for a closure,
+   whose output may still be open, nor for an opaque output, whose bounds only a goal that mentions it sees).
+   Projections: `CallRefFuture` is the output; `CallOnceFuture` and `FnOnce::Output` of an `async` closure are its
+   **by-move future** (`by_move_future`, below), of anything else the output; `AsyncFnOnce::Output` is
+   `<output as Future>::Output`, read off an opaque output's bounds directly (an `async fn` item). `async_call*` of a
+   closure resolves like `call*`; `Fn*::call*` and `AsyncFnOnce::async_call_once` of an `async` closure are the
+   `closure_once` shim (it builds the by-move future).
+141. **Calls through `AsyncFn*`** (`fire_call.rs`, `overloaded_call`): after `Fn`, `FnMut`, `FnOnce`, the call tries
+   `AsyncFn` (`async_call`, output `CallRefFuture`), `AsyncFnMut`, `AsyncFnOnce` (`CallOnceFuture`); an `async`
+   closure callee tries `AsyncFn*` first (rustc's `try_overloaded_call_traits`). `AsyncFn*(A) -> R` binds
+   `AsyncFnOnce::Output` (`synth.rs`, `bound_rows`; the header kernel's `find_assoc` walks the supertraits already).
+   A captured callable called through `AsyncFn*` is used by reference, mutably or by value (`call_trait_kind`), and
+   `AsyncFn*` obligations give a closure its expected kind (`expected_kinds`) and are evaluated (`fire_oblig.rs`).
+142. **`async` closures** (`prep::flatten`, `closure.rs`): a body that is not a block becomes the tail of a synthetic
+   `async` block (`async |x| x + 1`); the closure returns its body's coroutine (unified, not coerced); `-> T` is the
+   body's value type (`Chk::async_ret`, read by `gen_coro_block`). The body's marker is `(UINT0 + ASYNC, (), INT0 +
+   CL_BODY)` (`CoroCk::marker`; completion keeps it). The **by-move future** is `CLOSURE(body def, [parent args..,
+   (UINT0 + ASYNC, (), INT0 + CL_MOVE), body sig, (closure, args)])`: it owns the closure and the call's arguments;
+   completion leaves its kind and upvars alone (they are not the body's).
+143. **Closure kinds of `async` closures** (`capture.rs`): an `async` closure takes the kind an expected bound gives
+   only when it is a call's argument (rustc reads it off the type expected at the closure expression: `let c = async
+   || ..; once(c)` keeps the kind of its body, so its `FnOnce` call makes a `{{call_once}}` future). A `FnOnce` one is
+   consumed by its call: its body block is analyzed again with the closure's by-value captures (`owned`) as `move`
+   places, so the future owns what it would have borrowed from the closure (rustc's captures of a `FnOnce`
+   coroutine-closure's coroutine).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

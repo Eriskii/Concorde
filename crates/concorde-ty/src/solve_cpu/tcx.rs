@@ -62,6 +62,8 @@ pub struct Coro {
     pub resume: u32,
     pub yield_: u32,
     pub ret: u32,
+    /// 0, or `coro::CL_BODY` (an `async` closure's body) / `coro::CL_MOVE` (its by-move future).
+    pub cl: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -351,10 +353,11 @@ impl Tcx {
         let m = self.list(self.ent(kind)[1]);
         let s = self.list(self.ent(sig)[1]);
         let flavor = m.first()?.wrapping_sub(crate::consts::ty::UINT0);
-        if m.len() != 2 || flavor > crate::consts::coro::ASYNC_GEN || s.len() != 3 {
+        if !(2..=3).contains(&m.len()) || flavor > crate::consts::coro::ASYNC_GEN || s.len() != 3 {
             return None;
         }
-        Some(Coro { flavor, resume: s[1], yield_: m[1], ret: s[2] })
+        let cl = m.get(2).map_or(0, |&c| c.wrapping_sub(crate::consts::ty::INT0));
+        Some(Coro { flavor, resume: s[1], yield_: m[1], ret: s[2], cl })
     }
 
     /// `(var, class)` of an inference variable type.

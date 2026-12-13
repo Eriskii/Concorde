@@ -188,6 +188,7 @@ impl Fx<'_, '_, '_> {
         };
         // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
         let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
+        let (pl0, t0) = (pl, t);
         // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
         // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
         // the reference itself (peeling it reached `Drain`, which has none: `[T; N]::map` was a stub).
@@ -217,6 +218,19 @@ impl Fx<'_, '_, '_> {
             }
         }
         match self.cx.tkind(t) {
+            // An `async` closure called through `Fn*` / `AsyncFnOnce`: its by-move future.
+            tk::CLOSURE if self.is_by_move(ret) => {
+                let by_value = match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => matches!(self.cx.name_of(d).as_str(), "call_once" | "async_call_once"),
+                    None => false,
+                };
+                let vals = self.eval_args(argn)?;
+                if by_value && t == t0 {
+                    let size = self.tl(t)?.size;
+                    self.note_move_at(callee, pl0, size);
+                }
+                self.by_move_value(ret, pl, t, &vals)
+            }
             tk::CLOSURE => {
                 let e = self.cx.ent(t);
                 let cargs = self.cx.list(e[2]);
@@ -225,8 +239,14 @@ impl Fx<'_, '_, '_> {
                 let env = self.addr(pl);
                 let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
                 vals.extend(self.eval_args(argn)?);
+                // A `FnOnce` closure's body owns its environment (a temporary callee too: `make()()`).
                 if cargs[cargs.len() - 3] == concorde_ty::consts::ty::INT0 + 2 {
-                    self.note_move(callee);
+                    if t == t0 {
+                        let size = self.tl(t)?.size;
+                        self.note_move_at(callee, pl0, size);
+                    } else {
+                        self.note_move(callee);
+                    }
                 }
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
@@ -500,7 +520,27 @@ impl Fx<'_, '_, '_> {
                 let tl = self.tl(ret)?;
                 let p = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None };
                 let dst = self.obj(tl.size, tl.align);
-                self.copy(dst, p, tl.size);
+                // A tuple or closure that is not `Copy` clones its fields (a closure capturing a `String`).
+                let fields = match self.cx.tkind(ret) {
+                    tk::TUPLE => {
+                        let l = self.cx.ent(ret)[1];
+                        self.cx.list(l)
+                    }
+                    tk::CLOSURE if self.cx.tcx().coro_of(ret).is_none() => self.cx.coro_upvars(ret),
+                    _ => vec![],
+                };
+                if fields.is_empty() || self.cx.is_copy(ret) {
+                    self.copy(dst, p, tl.size);
+                } else {
+                    for (i, &ft) in fields.iter().enumerate() {
+                        let (sp, dp) = (self.field_pl(p, ret, 0, i)?, self.field_pl(dst, ret, 0, i)?);
+                        let a = self.addr(sp);
+                        let rty = self.cx.tcx().mk(tk::REF, ft, 0);
+                        let cv = self.call_def(method, vec![ft], vec![(V::Sc(a, TY_PTR), rty)], ft)?;
+                        let ftl = self.tl(ft)?;
+                        self.store_v(dp, cv, &ftl);
+                    }
+                }
                 Ok(self.load_v(dst, &tl))
             }
             // `FnPtr::addr` of a fn pointer (by value): the pointer itself, as `*const ()`.
@@ -541,6 +581,8 @@ impl Fx<'_, '_, '_> {
                         let a = self.cx.list(e[2]);
                         self.call_def(e[1], a, avals, ret)
                     }
+                    // The closure moves (or is copied) into its by-move future.
+                    tk::CLOSURE if self.is_by_move(ret) => self.by_move_value(ret, spl, st, &avals),
                     tk::CLOSURE => {
                         let cl = self.cx.list(e[2]);
                         let key = Key { kind: kind::CLOSURE, def: e[1], args: cl[..cl.len() - 3].to_vec() };

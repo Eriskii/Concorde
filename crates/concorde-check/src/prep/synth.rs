@@ -132,7 +132,15 @@ pub(super) fn bound_rows(
                 .then(|| dump.children(seg).into_iter().last().and_then(|c| dump.out_of(c)))
                 .flatten()
                 .unwrap_or(ty::UNIT);
-            let al = tcx.alias(fn_once_output, &args);
+            // `AsyncFn*(A) -> R` binds `AsyncFnOnce::Output`.
+            use concorde_ty::solve_cpu::consts::lk;
+            let out = match w.lk(tr) {
+                lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE => {
+                    w.lang_def[lk::ASYNC_FN_ONCE_OUTPUT as usize - 1]
+                }
+                _ => fn_once_output,
+            };
+            let al = tcx.alias(out, &args);
             rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: ret });
         } else if dump.flags(seg) & k::F_ANGLE != 0 {
             for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {

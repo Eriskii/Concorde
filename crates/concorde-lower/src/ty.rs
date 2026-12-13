@@ -10,6 +10,7 @@ use concorde_layout::tycx::Kind;
 use concorde_ty::consts::{CONST_TAG, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::goal::Status;
+use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
 /// A concrete type with its layout.
@@ -174,10 +175,103 @@ impl Cx<'_> {
         let sol = self.lc.tcx.solver.normalize(s, 0);
         match sol.ans.status {
             Status::Ok | Status::Rigid if sol.ans.term != u32::MAX && sol.ans.term != 0 => {
-                Ok(self.lc.tcx.solver.term(&sol))
+                // A projection may name an opaque type (`<{fn f} as AsyncFnOnce<()>>::CallOnceFuture` of an `async
+                // fn` is its future): revealed too.
+                let t = self.lc.tcx.solver.term(&sol);
+                if t != s && t & CONST_TAG == 0 && self.tcx().arg_flags(t) & tf::HAS_OPAQUE != 0 {
+                    return self.norm(t);
+                }
+                Ok(t)
             }
             st => Err(format!("cannot normalize {}: {st:?}", self.show(s))),
         }
+    }
+
+    /// `std::any::type_name::<t>()`: `show` with fn items as their paths and closures, coroutines and `async` blocks
+    /// as rustc names them (`krate::f<u8>::{{closure}}`, one level per enclosing closure-like expression; the by-move
+    /// future of an `async` closure that is not `FnOnce` adds `::{{call_once}}`).
+    pub fn type_name(&mut self, t: u32) -> String {
+        self.type_name_at(t, 0)
+    }
+
+    /// `type_name` within `depth` owners' names (a closure's owner names its arguments).
+    fn type_name_at(&mut self, t: u32, depth: u32) -> String {
+        let mut info: FxMap<u32, (String, u32, bool)> = FxMap::default();
+        let mut stack = vec![t];
+        let mut kids = vec![];
+        let mut seen = 0;
+        while let Some(x) = stack.pop() {
+            seen += 1;
+            if x == 0 || x & CONST_TAG != 0 || seen > 4096 || info.contains_key(&x) {
+                continue;
+            }
+            if self.tkind(x) == tk::CLOSURE {
+                let def = self.ent(x)[1];
+                if let Some(&(owner, node)) = self.sess.closures.get(&def)
+                    && let Ok(tb) = self.body_of(owner)
+                {
+                    let b = &tb.body;
+                    let mut levels = 1;
+                    let mut p = b.parent[node as usize];
+                    while p != concorde_check::ast::NONE {
+                        levels += concorde_check::coroutine::is_closure_like(b, p) as u32;
+                        p = b.parent[p as usize];
+                    }
+                    let once = self.tcx().coro_of(x).is_some_and(|c| c.cl == concorde_ty::consts::coro::CL_MOVE)
+                        && self.coro_upvars(x).first().is_some_and(|&c| {
+                            let l = self.ent(c)[2];
+                            let a = self.list(l);
+                            a.len() >= 3 && a[a.len() - 3] != ty::INT0 + 2
+                        });
+                    let l = self.ent(x)[2];
+                    let a = self.list(l);
+                    let args = a[..a.len().saturating_sub(3)].to_vec();
+                    let name = self.owner_name(owner, &args, depth);
+                    info.insert(x, (name, levels, once));
+                }
+            }
+            kids.clear();
+            self.tcx().kids(x, &mut kids);
+            stack.extend(kids.iter().copied());
+        }
+        let f = self.f;
+        let view = self.lc.tcx.solver.tcx.view();
+        let names = |id: u32| info.get(&id).cloned();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            concorde_ty::print::Printer::new(view, f).rust_names(&names).ty(t)
+        }))
+        .unwrap_or_else(|_| format!("type#{t}"))
+    }
+
+    /// rustc's `type_name` path of fn `def` with its arguments `args` (parents first): `krate::f<u8>`, an inherent
+    /// method `krate::S<u8>::m`, a trait impl's `<krate::S as krate::T>::m`.
+    fn owner_name(&mut self, def: u32, args: &[u32], depth: u32) -> String {
+        if depth > 8 {
+            return self.path(def);
+        }
+        let arg_names = |cx: &mut Self, l: &[u32]| -> String {
+            let v: Vec<String> = l.iter().map(|&a| cx.type_name_at(a, depth + 1)).collect();
+            if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) }
+        };
+        let parent = self.w.parent(def);
+        let imp = (parent != concorde_ty::consts::UNSET && self.w.kind(parent) == concorde_resolve::consts::dk::IMPL)
+            .then(|| self.w.impls.iter().find(|r| r.def == parent).map(|r| (r.self_ty, r.trait_def, r.tref)))
+            .flatten();
+        let Some((self_ty, trait_def, tref)) = imp else {
+            let own = arg_names(self, args);
+            return format!("{}{own}", self.path(def));
+        };
+        let np = (self.w.gen_total[parent as usize] as usize).min(args.len());
+        let st = self.tcx().subst(self_ty, &args[..np]);
+        let mut head = self.type_name_at(st, depth + 1);
+        if trait_def != concorde_ty::consts::NONE && tref != 0 {
+            let tl = self.tcx().list(tref).to_vec();
+            let ta = self.tcx().subst_all(&tl, &args[..np]);
+            let targs = arg_names(self, ta.get(1..).unwrap_or(&[]));
+            head = format!("<{head} as {}{targs}>", self.path(trait_def));
+        }
+        let own = arg_names(self, &args[np..]);
+        format!("{head}::{}{own}", self.name_of(def))
     }
 
     pub fn show(&mut self, t: u32) -> String {
@@ -257,6 +351,12 @@ impl Cx<'_> {
 
     pub fn kind_of(&mut self, t: u32) -> Kind<u32> {
         self.lc.tcx.kind(t)
+    }
+
+    /// Whether `t` is `Copy`.
+    pub fn is_copy(&mut self, t: u32) -> bool {
+        let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
+        self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok
     }
 
     /// Does dropping a value of `t` run any code?

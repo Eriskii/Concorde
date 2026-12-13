@@ -32,13 +32,14 @@ impl<'w> Chk<'w> {
             .iter()
             .filter_map(|(d, p)| Some((*d, *self.closure_path.iter().find(|(_, q)| *q == p)?.0)))
             .collect();
-        let traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
+        let [afn, afn_mut, afn_once] = self.lang.async_fns;
+        let traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, afn, afn_mut, afn_once];
         for i in 0..self.pend.len() {
             let p = self.pend[i];
             if p.kind != crate::cx::pk::OBLIG {
                 continue;
             }
-            let Some(kd) = traits.iter().position(|&t| t == p.a) else { continue };
+            let Some(kd) = traits.iter().position(|&t| t == p.a).map(|x| x % 3) else { continue };
             let Some(&s) = self.list(p.b).first() else { continue };
             let s = self.resolve(s);
             if self.kind(s) != tk::CLOSURE {
@@ -46,10 +47,27 @@ impl<'w> Chk<'w> {
             }
             let def = self.ent(s)[1];
             if let Some(&(_, g)) = by_def.iter().find(|x| x.0 == def) {
+                if !self.expected_kind_applies(g) {
+                    continue;
+                }
                 let e = self.cl_expected.entry(g).or_insert(2);
                 *e = (*e).min(kd as u8);
             }
         }
+    }
+
+    /// rustc takes a closure's kind from the type expected at the closure expression. An `async` closure's is taken
+    /// only from a call it is an argument of: `let c = async || ..; once(c)` keeps the kind its body gives (its
+    /// `FnOnce` call then returns the by-move future, `{{call_once}}`).
+    fn expected_kind_applies(&self, g: u32) -> bool {
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let n = g - self.bi[bi].base;
+        if b.kind[n as usize] != k::E_CLOSURE || b.fl(n) & k::F_ASYNC == 0 {
+            return true;
+        }
+        let p = b.parent[n as usize];
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.kids(p).first() != Some(&n)
     }
 
     pub fn analyze_captures(&mut self) {
@@ -68,6 +86,25 @@ impl<'w> Chk<'w> {
     }
 
     fn analyze_closure(&mut self, bi: usize, n: u32) {
+        self.analyze_closure_with(bi, n, &[]);
+        // A `FnOnce` `async` closure (it moves out of a capture, or an `AsyncFnOnce` bound wants it) is consumed by
+        // its call: its future takes the closure's by-value captures it would borrow by value instead (rustc's
+        // coroutine captures of a `FnOnce` coroutine-closure), so they live as long as the future.
+        let b = self.bodies[bi];
+        let g = self.bi[bi].base + n;
+        if b.kind[n as usize] != k::E_CLOSURE || b.fl(n) & k::F_ASYNC == 0 || self.cl_info[&g].kind != 2 {
+            return;
+        }
+        let Some(&body) = b.kids(n).last().filter(|&&c| crate::coroutine::is_closure_like(b, c)) else { return };
+        let owned: Vec<Place> =
+            self.cl_info[&g].caps.iter().filter(|c| c.kind == VALUE).map(|c| c.place.clone()).collect();
+        if !owned.is_empty() {
+            self.analyze_closure_with(bi, body, &owned);
+        }
+    }
+
+    /// `analyze_closure`; a use of a place inside one of `owned` (not through a dereference after it) is by value.
+    fn analyze_closure_with(&mut self, bi: usize, n: u32, owned: &[Place]) {
         let b = self.bodies[bi];
         let kids = b.kid_list(n);
         let body = match kids.last() {
@@ -94,7 +131,7 @@ impl<'w> Chk<'w> {
             evs.retain(|(p, _)| !inner.contains(&p.var));
             evs.splice(0..0, moves);
         }
-        let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
+        let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs, owned);
         let g = self.bi[bi].base + n;
         if let Some(&e) = self.cl_expected.get(&g) {
             info.kind = e;
@@ -164,7 +201,7 @@ impl<'w> Chk<'w> {
         }
     }
 
-    fn finish_closure(&mut self, bi: usize, is_move: bool, evs: Vec<(Place, u8)>) -> ClosureInfo {
+    fn finish_closure(&mut self, bi: usize, is_move: bool, evs: Vec<(Place, u8)>, owned: &[Place]) -> ClosureInfo {
         if crate::dbg::on(crate::dbg::CAP) {
             for (p, k) in &evs {
                 eprintln!("  cap event {} kind {k}", self.place_text(p));
@@ -184,11 +221,15 @@ impl<'w> Chk<'w> {
                 _ => 0,
             });
             let first_deref = pl.projs.iter().position(|x| x.k == PK::Deref);
-            if is_move || kd == VALUE {
+            let moved = is_move
+                || owned
+                    .iter()
+                    .any(|q| q.is_prefix_of(&pl) && !pl.projs[q.projs.len()..].iter().any(|x| x.k == PK::Deref));
+            if moved || kd == VALUE {
                 if let Some(i) = first_deref {
                     self.truncate_place(&mut pl, &mut kd, i);
                 }
-                if is_move {
+                if moved {
                     kd = VALUE;
                 }
             }
@@ -273,8 +314,15 @@ impl<'w> Chk<'w> {
         let vars: Vec<u32> = args.iter().map(|_| self.fresh()).collect();
         let tup = self.tuple(&vars);
         let env = self.bi[bi].env;
+        let [afn, afn_mut, afn_once] = self.lang.async_fns;
         for (i, tr) in [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].into_iter().enumerate() {
             if matches!(self.s.eval(tr, &[t, tup], env).ans.status, Status::Ok | Status::Ambig) {
+                return i as u8;
+            }
+        }
+        // A call through `AsyncFn*` (`f(x).await` with `f: impl AsyncFnMut(u32)`).
+        for (i, tr) in [afn, afn_mut, afn_once].into_iter().enumerate() {
+            if tr != NONE && matches!(self.s.eval(tr, &[t, tup], env).ans.status, Status::Ok | Status::Ambig) {
                 return i as u8;
             }
         }

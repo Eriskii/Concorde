@@ -88,7 +88,9 @@ impl What {
         match self.kind {
             u8::MAX => String::new(),
             kind::DROP => format!("drop glue #{}", self.def),
-            kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM if self.owner != u32::MAX => {
+            kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM
+                if self.owner != u32::MAX =>
+            {
                 format!("closure #{} in {}", self.def, path(self.owner))
             }
             kind::CLOSURE | kind::REIFY => format!("closure #{}", self.def),
@@ -168,7 +170,7 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
-        kind::CLOSURE | kind::CORO => match cx.sess.closures.get(&key.def) {
+        kind::CLOSURE | kind::CORO | kind::CORO_MOVE => match cx.sess.closures.get(&key.def) {
             Some(&(owner, _)) => owner,
             None => return false,
         },
@@ -565,7 +567,7 @@ impl Stats {
 /// What the instance `key` is (`What`).
 pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
     let owner = match key.kind {
-        kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM => {
+        kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM => {
             cx.sess.closures.get(&key.def).map_or(u32::MAX, |&(owner, _)| owner)
         }
         _ => u32::MAX,

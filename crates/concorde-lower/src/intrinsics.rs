@@ -413,7 +413,7 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Sc(self.b.bin_new(OP_AND, TY_I8, e0, e1), TY_I8))
             }
             "type_name" => {
-                let name = self.cx.show(targs[0]);
+                let name = self.cx.type_name(targs[0]);
                 let off = self.cx.rodata(self.b.m, name.as_bytes());
                 let p = self.tmp(TY_PTR);
                 self.b.global_addr(p, true, off);

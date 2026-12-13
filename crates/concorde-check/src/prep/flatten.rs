@@ -272,7 +272,22 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
+        // An `async` closure whose body is not a block (`async |x| x + 1`): the body is the tail of an `async` block,
+        // as a block body is one (`mark_async_closures`).
+        let wrap = (kd == k::E_CLOSURE && a.flags(i) & k::F_ASYNC != 0)
+            .then(|| a.children(i).filter(|&c| a.kind(c) != k::ATTR).last())
+            .flatten()
+            .filter(|&c| a.kind(c) != k::E_BLOCK);
         for c in a.children(i) {
+            if Some(c) == wrap {
+                let sp = self.span(c);
+                let blk = self.b.push(k::E_BLOCK, k::F_ASYNC, NONE, me, sp);
+                let st = self.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+                self.emit(c, st);
+                self.b.size[st as usize] = self.b.len() as u32 - st;
+                self.b.size[blk as usize] = self.b.len() as u32 - blk;
+                continue;
+            }
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;

@@ -335,8 +335,22 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **Parameters**: an `async fn` (or `async` closure) binds a parameter with a pattern inside the future: the outer fn
   keeps the whole argument as a local of its `PARAM` node (`bind_whole`), the future captures it, and its body binds
   the pattern from the capture (`own_captures`) before anything else.
-- **Not done**: `async gen` blocks, `AsyncFn*` bounds and calls through them, async closures with a body that is not a
-  block, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future).
+- **By-move futures** (agent "async2"): an `FnOnce` / `AsyncFnOnce` call of an `async` closure (or an `Fn*` call
+  through a generic bound) returns its by-move future (`TYPES.md` rule 142): the call (`call_callable`, the
+  `closure_once` shim) moves the closure in (an `Fn*` call copies it: such a closure has no captures its future would
+  borrow) with the arguments (`by_move_value`). Its body (`kind::CORO_MOVE`, `lower_coro_move`; poll
+  `CORO_MOVE_SHIM`) calls the closure's body on the stored closure (by value if it is `FnOnce`) and awaits the future
+  that returns (`coro_await_value`); it drops the closure after that future; unresumed, the arguments, then the
+  closure (rustc's order). An `async` closure body's parameters drop before the captures it took by value, last first.
+- **`type_name`** (`Cx::type_name`): closures and coroutines as rustc names them, `krate::f<u8>::{{closure}}` (one
+  level per enclosing closure-like expression; an inherent method's owner is `krate::S::m`, a trait impl's `<krate::S
+  as krate::T>::m`), a by-move future of a closure that is not `FnOnce` adds `::{{call_once}}`; fn items as their
+  paths.
+- **Also**: `Clone::clone` of a tuple or closure that is not `Copy` clones its fields (it was a bitwise copy: a
+  closure capturing a `String` was freed twice); a `FnOnce` closure called as a temporary (`make()()`) is moved
+  (`note_move_at`), not dropped again; a projection that normalizes to an opaque type is revealed (`norm`).
+- **Not done**: `async gen` blocks, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
+  `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future).
 - **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
 
 ### What is implemented (2026-12-10)

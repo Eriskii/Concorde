@@ -72,3 +72,26 @@ fn closures_agree() {
         let _ = Bits::reflexive(&g);
     }
 }
+
+#[test]
+fn sme_boolean_product_equals_twin() {
+    let mut rng = Rng(8);
+    for n in [1usize, 16, 31, 32, 33, 64, 100, 129, 257] {
+        let mut g = Cfg { n, succ: vec![vec![]; n] };
+        for i in 0..n {
+            for _ in 0..rng.below(4) {
+                g.succ[i].push(rng.below(n as u64) as u32);
+            }
+            g.succ[i].sort_unstable();
+            g.succ[i].dedup();
+        }
+        let r = Bits::reflexive(&g);
+        let p = concorde_hw::bitmat::product(
+            &concorde_hw::bitmat::Panels::of(&r),
+            &concorde_hw::bitmat::Panels::of(&concorde_hw::bitmat::transpose(&r)),
+        );
+        assert_eq!(p, r.square(), "one product, n={n}");
+        let k = squarings_for(n);
+        assert_eq!(concorde_hw::bitmat::squarings(&r, k), closure_scc(&g), "closure, n={n}");
+    }
+}

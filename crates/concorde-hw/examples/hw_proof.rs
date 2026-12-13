@@ -69,6 +69,32 @@ fn main() {
     if want("gpu") {
         gpu(&gs, &big);
     }
+    if want("sme") {
+        sme(&gs, &big);
+    }
+}
+
+/// The same functions on SME2's one-bit outer products (`bitmat`), one thread.
+fn sme(gs: &[concorde_hw::cfg::Cfg], big: &[usize]) {
+    concorde_hw::util::Qos::Interactive.set();
+    let mut runs = vec![];
+    let mut bad = 0;
+    for r in 0..3 {
+        let t = Instant::now();
+        for &i in big {
+            let g = &gs[i];
+            let got = concorde_hw::bitmat::squarings(&Bits::reflexive(g), squarings_for(g.n));
+            if r == 0 && got != closure_scc(g) {
+                bad += 1;
+            }
+        }
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "SME2 bmopa squarings (with C^T beside C, NEON thresholds): {} functions of 65-2048 blocks: {:.1} ms (median of 3, one thread); {bad} differ",
+        big.len(),
+        median(&runs)
+    );
 }
 
 /// One thread, every function: the three CPU ways, and whether they agree.

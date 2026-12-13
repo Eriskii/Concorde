@@ -19,9 +19,9 @@ ranges where runs disagreed. Estimates are marked as such.
    block, 76% of functions at most 8 blocks). Their all-pairs reachability, computed by components on one CPU core,
    takes 19.5 ms for every function; for the 628 functions of 65-2048 blocks it takes 3-4 ms, while the same closures
    as dense boolean squarings take 137 ms of GPU tensor time, 505 ms of Neural Engine time plus 279 ms of CPU packing,
-   and at least 26 ms of SME2 instructions alone. The two built are exact (equal to the CPU on every function); all
-   three lose, from 9x (SME2's lower bound) to 120x (the engine; 190x with its packing), because a dense product does
-   n^3 work where the sparse algorithm does (n + m) n / 64.
+   and 973 ms on SME2 (its instructions alone at least 26 ms). All three are exact (equal to the CPU on every
+   function); all three lose, from 9x (SME2's instructions alone) to 120-280x (the engine with its packing, SME2 as
+   built), because a dense product does n^3 work where the sparse algorithm does (n + m) n / 64.
 2. **The Neural Engine is reachable from Rust with no entitlement**, through the private in-memory MIL route
    (`concorde-hw` `ane.rs`, objc2 only): a program compiles in 10-45 ms (1.2-1.4 s for a 2048^2 chain, cold), the
    `aned` daemon keeps it across processes, a process loads it in 15-17 ms, and a call costs 58-90 us. Exact boolean
@@ -261,10 +261,11 @@ and a liveness pass of every use. The closures are 48.6% dense (46.4M of 95.5M p
 | components, one core | the 628 of 65-2,048 blocks | 3.0-4.2 ms | yes |
 | GPU tensor ops: int8 squarings + threshold, dependent dispatches | the 628 | 137 ms GPU, 294 ms wall | yes, all 628 |
 | Neural Engine: fp16 squarings + `clip`, one program per size (128-2048) | the 628 | 505 ms of engine calls + 279 ms of CPU packing and copies; 1.8 s to compile the 5 programs the first time | yes, all 628 |
-| SME2 `bmopa` squarings | the 628 | at least 26 ms (the instructions alone at the measured rate: 9.95e7 of them) | not built |
+| SME2 `bmopa` squarings (`bitmat.rs`: C and C^T each squaring, counts thresholded with NEON), one thread | the 628 | 973-975 ms (load 31: the gates ran beside); the instructions alone at least 26 ms (9.95e7 of them, 52 with C^T) | yes, all 628 |
 
-Result: the move works (exact on every function on two new units), and it loses: 9x for SME2's lower bound, 40x for
-the GPU's tensor units, 120x (190x with packing) for the Neural Engine. The CPU's sparse algorithm is the right one;
+Result: the move works (exact on every function on three new units), and it loses: 40x for the GPU's tensor units,
+120x (190x with packing) for the Neural Engine, 280x for SME2 as built (9x for its instructions alone: the 4 KiB of
+counts each 32 x 32 block sends back to the core, and their thresholds there, are what it spends). The CPU's sparse algorithm is the right one;
 it is also 9x faster than today's way of walking graphs, which matters to the borrow checker (task 8).
 
 ### 2. Newlines on NEON (the win)
@@ -313,7 +314,8 @@ Agent-sized, with the files each touches:
   a quiet machine's.
 - Power draw: not measured (`powermetrics` needs root). The all-at-once runs lasted 15-36 s; longer runs might
   throttle.
-- SME2's boolean product was not built end to end; its proof row is the instructions' lower bound. The streaming-mode
+- SME2's boolean product thresholds its counts on the core (NEON); a version that thresholds in streaming mode and
+  sends back bits would close part of the gap to the 26-52 ms lower bound, not the 9x to the CPU. The streaming-mode
   numbers are for the instructions measured, not for every SME2 instruction (multi-vector `fmla`/`fdot` into ZA
   vectors were not timed).
 - The Neural Engine's int8 path (W8A8, `constexpr_affine_dequantize`) was not run; its batched products did not
@@ -332,6 +334,6 @@ time, `ls "${TMPDIR}concorde-gpu.tripped"` before and after:
 - `CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-hw --example hw_gpu [-- cold]`;
 - `CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-hw --example hw_all [-- SECONDS]`;
 - `CONCORDE_DUMP_MODULE=hello.mod target/release/concorde build hello.rs -o hello`, then
-  `cargo run --release -p concorde-hw --example hw_proof -- hello.mod [cpu|ane|gpu]`;
+  `cargo run --release -p concorde-hw --example hw_proof -- hello.mod [cpu|ane|gpu|sme]`;
 - `cargo run --release -p concorde-hw --example hw_newlines`;
 - tests: `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-hw -- --test-threads=1`.

@@ -1856,6 +1856,23 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     which the field's own syntax (a path) cannot pair with an `ARRAY_LEN` (sha2: "array lengths of field state do not
     match its type"). M4 `f62_alias_array_fields`.
 
+571. **References to arrays of different lengths as `if` / `match` arms wait for the expression's expectation**
+    (`fire_basic.rs`, `ref_arm_lub`): rustc's `CoerceMany` coerces them to the expected type (without one they are a
+    mismatch). They wait through phase 0 and the first half of phase 1, where the consumer (an argument's coercion
+    site, `writer.write_all(if first { b"\n" } else { b",\n" })`) decides the `if`'s type; unified with the first arm,
+    `b",\n"` was a `&[u8; 1]` and serde_json's pretty printer lost its newlines. M4 `f62_array_ref_arms_expected`.
+572. **A cast of a fn item to a fn pointer type with holes fills them from the item's signature** (`fire_basic.rs`,
+    `fire_cast`): `field_i as fn(_) -> _` (serde_derive's `deserialize_seq`) left the output a variable when the
+    item was not generic. M4 `f62_fn_pointer_cast_holes`.
+573. **`?` on a `Result` whose error type is unknown, in a fn whose error type is known, registers `F: From<E>`**
+    (`fire_basic.rs`, `fire_try`; rustc's `FromResidual` impl for `Result`): its selection decides `E` when one impl
+    applies (`impl<T> From<T> for T` for a rigid `M::Error`; the reservation impl `From<!>` is no candidate).
+    serde's derived `visit_map` writes `missing_field("x")?`. M4 `f62_question_mark_from_selection`.
+574. **A solver binding that is a projection without parameters is normalized before it is applied** (`sig.rs`,
+    `norm_open_aliases`): the trait argument of `impl<A: Arr> Extend<A::Item> for TinyVec<A>` binds `<[u8; 4] as
+    Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
+    and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
+
 
 ## T5: const eval
 

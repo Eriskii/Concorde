@@ -95,6 +95,23 @@ impl Chk<'_> {
         if srcs.len() < 2 || srcs.iter().any(|&s| !matches!(self.kind(s), tk::REF | tk::REF_MUT)) {
             return Ok(None);
         }
+        // References to arrays of different lengths meet only in what the `if` is expected to be (rustc's
+        // `CoerceMany` towards the expectation; without one, they are a mismatch): it waits through phase 0 and the
+        // first half of phase 1 for the expression's consumer to decide it (serde_json's
+        // `writer.write_all(if first { b"\n" } else { b",\n" })` against `&[u8]` wrote one byte of `",\n"`).
+        let lens: Vec<Option<u64>> = srcs
+            .iter()
+            .map(|&s| {
+                let pt = self.shallow(self.ent(s)[1]);
+                self.array_len_of(pt)
+            })
+            .collect();
+        if lens.iter().all(|l| l.is_some())
+            && lens.windows(2).any(|w| w[0] != w[1])
+            && (self.phase == 0 || self.pat_hold)
+        {
+            return Err(());
+        }
         let mut prev = srcs[0];
         for &new in &srcs[1..] {
             if !self.ref_coerces(bi, new, prev) && self.ref_coerces(bi, prev, new) {
@@ -878,10 +895,14 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
+        // the pointer's holes are the item's (`field_i as fn(_) -> _`, serde_derive's `deserialize_seq`).
         if self.kind(target) == tk::FN_PTR {
             let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
-            if self.kind(from) == tk::FN_DEF && self.s.tcx.arg_flags(from) & concorde_ty::consts::tf::HAS_INFER != 0 {
+            let infer = concorde_ty::consts::tf::HAS_INFER;
+            if self.kind(from) == tk::FN_DEF
+                && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
+            {
                 let e = self.ent(from);
                 let args = self.list(e[2]);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
@@ -986,9 +1007,38 @@ impl Chk<'_> {
                 let ev = self.shallow(ra[1]);
                 if self.is_infer(ev) {
                     self.unify(ev, args[1]);
+                } else if self.is_unresolved_var(args[1]) {
+                    // The operand's error type unknown, the function's known: `?` converts through `F: From<E>`
+                    // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
+                    // (serde's `missing_field(..)?` in a derived `visit_map`: `E` is `__A::Error` through `impl<T>
+                    // From<T> for T`).
+                    let from = self.f.lookup("core::convert::From");
+                    if from != u32::MAX {
+                        let l = self.s.tcx.intern_list(&[ev, args[1]]);
+                        self.push(crate::cx::Pending {
+                            kind: pk::OBLIG,
+                            body: bi as u32,
+                            node: NONE,
+                            a: from,
+                            b: l,
+                            c: 0,
+                            seen: 0,
+                            alive: true,
+                        });
+                        self.stats.created[pk::OBLIG as usize] += 1;
+                    }
                 }
             }
         }
         Fire::Done
+    }
+
+    /// The length of an array type whose length is a known value.
+    fn array_len_of(&self, t: u32) -> Option<u64> {
+        if self.kind(t) != tk::ARRAY {
+            return None;
+        }
+        let c = self.s.tcx.list(self.ent(t)[2] & !concorde_ty::consts::CONST_TAG);
+        (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
     }
 }

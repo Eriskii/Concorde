@@ -1480,6 +1480,11 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     ADT) does not implement `Index` for the index's own type (or `usize` for an integer literal), the selection with a
     fresh variable decides it from the one impl and the index is coerced to it, as rustc's `try_index_step`: `f[1]`
     with only `impl Index<isize> for Foo`, `S[bar]` (a fn item reified) with `impl Index<fn()> for S`.
+322. **A tuple argument or field value has an expectation** (`genr.rs`, `tuple_expected`): the elements of a tuple
+    that is an argument of a call or method call, or the value of a field in a struct literal, are coercion sites to
+    the expected element types, as for `return` and annotated `let`s (rustc's `check_argument_types` and
+    `check_expr_struct_fields` check them against the formal type): `call((Box::new(|_| ()),))` against
+    `(Box<dyn Fn(i32)>,)` unsizes the box instead of making `Box::new` take the object type.
 
 ## T5: const eval
 

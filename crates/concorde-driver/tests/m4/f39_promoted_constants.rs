@@ -22,6 +22,14 @@ const ORIGIN: Point = Point { x: 0, y: 0 };
 const TABLE: [u16; 5] = [10, 20, 30, 40, 50];
 const NAMES: [&str; 3] = ["zero", "one", "two"];
 
+struct Counted(i32);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        println!("drop Counted({})", self.0);
+    }
+}
+const COUNTED: Counted = Counted(456);
+
 fn double(x: i32) -> i32 {
     x * 2
 }
@@ -73,4 +81,9 @@ fn main() {
     let get = || -> &'static [i32; 4] { &[1, 2, 3, 4] };
     println!("closure: {:?} {}", get(), same(get(), get()));
     println!("{}", (&5u64).show());
+    // A field of a const that needs drop is not promoted: the temporary is dropped at the end of the statement.
+    let r: &i32 = &COUNTED.0;
+    println!("field {r}");
+    assert_eq!(&COUNTED.0, &456);
+    println!("end");
 }

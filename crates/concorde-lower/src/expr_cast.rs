@@ -177,7 +177,20 @@ impl Fx<'_, '_, '_> {
             return Ok(false);
         }
         let t = self.nty(n)?;
-        Ok(!self.cx.needs_drop(t) && self.freeze(t))
+        if self.cx.needs_drop(t) || !self.freeze(t) {
+            return Ok(false);
+        }
+        // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
+        // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
+        let mut b = n;
+        while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+            b = self.kids(b)[0];
+            let bt = self.nty(b)?;
+            if self.cx.needs_drop(bt) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn promotable_expr(&self, n: u32) -> bool {

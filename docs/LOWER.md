@@ -903,7 +903,9 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
   after the operand's adjustments), evaluated like a const block and placed as a `CONTENT` item (`Cx::install`), which
   the merge keeps once per content: `&0u8` twice is one address, as in rustc (`mir_raw_fat_ptr`), and taking the
   reference stores nothing. A value placed earlier in the module logs its functions and statics again at each use
-  (`log_targets`: what `main` reaches). Not in const and static initializers (their promoteds are stored where they are
+  (`log_targets`: what `main` reaches). Nothing whose base needs drop is promoted (`&BAR.0` of a `const BAR: A` with a
+  destructor makes a temporary `A`, dropped at the end of the statement: `dropck/issue-34053`). Not in const and static
+  initializers (their promoteds are stored where they are
   made, as before), not for zero-sized values (their alignment), and where the evaluation fails (the value is computed
   and stored where it stands, as before). Std hello: about 200 promoteds, lowering time unchanged within noise, 887 ops
   fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares

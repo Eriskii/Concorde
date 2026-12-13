@@ -515,7 +515,19 @@ impl Fb<'_, '_, '_> {
             return Ok(false);
         }
         let t = self.nty(n)?;
-        Ok(!self.cx.needs_drop(t) && self.freeze(t))
+        if self.cx.needs_drop(t) || !self.freeze(t) {
+            return Ok(false);
+        }
+        // `Fx::promotable`: nor through a field of a value that needs drop.
+        let mut b = n;
+        while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+            b = self.kid(b, 0)?;
+            let bt = self.nty(b)?;
+            if self.cx.needs_drop(bt) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn promotable_expr(&self, n: u32) -> bool {

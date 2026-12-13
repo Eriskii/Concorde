@@ -26,8 +26,6 @@ pub const R_BOUND: u32 = R | 0xFFFF;
 pub const MAX_ENTRIES: usize = 12;
 pub const MAX_STEPS: usize = 10;
 pub const OVERFLOW: u32 = u32::MAX;
-/// The longest list (words).
-pub const MAX_WORDS: usize = MAX_ENTRIES * (1 + MAX_STEPS);
 
 /// Loop budgets (steps of one loop; the walk ends a loop past it and the signature counts as overflowing).
 pub const BUDGET: u32 = 1 << 16;
@@ -152,27 +150,22 @@ impl<S: Syntax> Walk<'_, S> {
 
     /// The last child of `p` of a type kind (NONE if none).
     fn last_type_child(&mut self, p: u32) -> u32 {
-        let (mut x, end, mut last, mut f) = (p + 1, p + self.sx.size(p), NONE, 0);
-        while x < end {
-            if !self.m.step(&mut f) {
-                return NONE;
-            }
-            if is_ty(self.sx.kind(x)) {
-                last = x;
-            }
-            x += self.sx.size(x);
-        }
-        last
+        self.last_child_where(p, is_ty)
     }
 
     /// The last child of kind `kind` (NONE if none).
     fn last_child_of(&mut self, p: u32, kind: u16) -> u32 {
+        self.last_child_where(p, |k| k == kind)
+    }
+
+    /// The last child of `p` whose kind satisfies `pred` (NONE if none, or if the walk runs out of fuel).
+    fn last_child_where(&mut self, p: u32, pred: impl Fn(u16) -> bool) -> u32 {
         let (mut x, end, mut last, mut f) = (p + 1, p + self.sx.size(p), NONE, 0);
         while x < end {
             if !self.m.step(&mut f) {
                 return NONE;
             }
-            if self.sx.kind(x) == kind {
+            if pred(self.sx.kind(x)) {
                 last = x;
             }
             x += self.sx.size(x);

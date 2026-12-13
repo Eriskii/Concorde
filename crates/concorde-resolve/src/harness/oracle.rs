@@ -3,7 +3,6 @@
 
 use super::Corpus;
 use crate::consts::{NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, pf, res, seg, slot};
-use crate::output::Def;
 use crate::query::Query;
 use crate::tables::Resolved;
 use concorde_gpu::MetalContext;
@@ -52,12 +51,6 @@ pub fn canon_res(s: &str) -> String {
     if s.starts_with("local:") {
         return "local".into();
     }
-    s.to_string()
-}
-
-/// The same for our `res_text` output (`kind def::path`), whose paths use `{impl#N}` with arena nodes: only the
-/// kinds and named paths are compared.
-pub fn canon_ours(s: &str) -> String {
     s.to_string()
 }
 
@@ -447,6 +440,3 @@ impl Compare<'_> {
 pub fn shown(v: &[String]) -> impl Iterator<Item = &String> {
     v.iter().filter(|s| !s.is_empty())
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Def) {}

@@ -5,9 +5,10 @@ The type foundation of the middle (`docs/TYPES.md`, build-order step 1): the glo
 GPU-resident counts. Regions are erased everywhere. Source: `src/` (host), `shaders/` (MSL). Tests: `tests/`.
 
 ```
-lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in 6 command buffers of at most 50 ms each (plus 4
-                                              more per batch if the lowering rounds have not converged; "Fuel");
+lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in command buffers of at most 50 ms each (two on
+                                              the std graph, more if the lowering rounds have not converged; "Fuel");
                                               retries with doubled capacities
+lower_headers_reserved(ctx, &TyInput, Reserve) the same with its tables made ahead (`reserve.rs`)
 lower_headers_begin(ctx, &TyInput, Reserve)   its first batch of command buffers committed back to back, not waited
   -> LowerBegun; LowerBegun::finish           for (nothing in them is read back first: the resolver's counts are read
                                               on the GPU), so it can be queued behind the resolver's; finish does the
@@ -16,7 +17,7 @@ Interner::{encode_types, encode_lists}        one interning round over request p
                                               a command buffer begun with `Interner::begin_buffer`)
 Interner::view() -> TyView                    host reader of entries and lists;  print::Printer: canonical syntax
 dump::{Dump, compare, erase_regions}          host dump in the oracle's `sigs` format and the comparison with it
-harness::World                                std graph + resolve + lower (stand-in for concorde-load / concorde-expand)
+harness::World                                crates on disk + resolve + lower, without the front (tests)
 ```
 
 ## Interner (`interner.rs`, `shaders/intern.metal`)
@@ -151,13 +152,13 @@ consistently), predicates are not compared, equal headers are ordered by "has `d
 
 ## Fuel (GPU safety rule 0; `fuel.rs`, `shaders/fuel.metal`, `tests/fuel.rs`, `tests/fuel_bound.rs`)
 
-**Steps.** Every loop of every kernel is a *site* (`fuel::SITES`, 77 of them) that counts its steps (`FUEL_STEP`)
+**Steps.** Every loop of every kernel is a *site* (`fuel::SITES`, 87 of them) that counts its steps (`FUEL_STEP`)
 against the budget of its class and leaves the loop when the budget is spent; loops bounded by a compile-time constant
 (or by a thread-local count that is) are marked `// fuel: bounded` instead, and `tests/fuel.rs` checks that every loop
 is one or the other.
 
 **Time.** A site budget ends one loop, but loops nest and call helpers that loop, so alone the budgets bound a thread
-only by their product (up to 2^92 steps). So every thread of the 20 kernels that loop (`fuel::KERNELS`) starts one
+only by their product (up to 2^92 steps). So every thread of the 21 kernels that loop (`fuel::KERNELS`) starts one
 `TyFuel` (`ty_fuel_begin`: concorde-gpu's `GpuFuel` with the kernel's cap in this run, no free steps, runs doubling up
 to `TY_CHUNK` = 4) and hands it to its helpers as `thread TyFuel* fu`; every `FUEL_STEP` of every loop the thread runs
 also takes a step from it (`fuel_take`), so a thread takes at most its kernel's cap in all its loops together. Every
@@ -169,41 +170,43 @@ is its looping dispatches' caps in a row plus its pool, in the conservative clas
 `safety::branchy_buffer_ms`); `Interner::end_buffer` refuses to commit one over `safety::TARGET_MS` (50 ms).
 Non-looping kernels (scans, sorts, fills) are not in the bound.
 
-**Caps** (`fuel::KERNELS`, 2026-12-12): tight ones, about 4x the most steps one thread of each kernel took on the std
+**Caps** (`fuel::KERNELS`): tight ones, about 4x the most steps one thread of each kernel took on the std
 graph with every body (`CONCORDE_TY_FUEL_STATS=1`, `fuel::report`; from 64 for `ty_insert` to 4,096 for the predicate
 kernels and `ix_spec`), which the host writes into each command buffer's region (`W_CAPS`); and wide ones (`FLAT` 4,096,
 `NESTED` 16,384, `WALK` 65,536 for the walks to the root of `ty_classify`, `ty_pred_flag` and `ix_flag`), the shader's
 `TY_CAP_<kernel>`, for a run after one that ran out (`Limits::wide`).
 
 **Pools.** The dispatches come in groups (`fuel::GROUPS`, cut where no scratch buffer is alive): the preparation, the W
-nodes and kids, each instance round, the generics stage, four lowering rounds, the predicate sources, the predicates,
-the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on the std graph (measured
-with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's nodes; a wide run's shares
-are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
+nodes and kids, each instance round, the binder signatures, the generics stage, four lowering rounds, the predicate
+sources, the predicates, the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on
+the std graph (measured with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's
+nodes; a wide run's shares are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
 
 **Command buffers** (`pipeline.rs`, `submit.rs`): `Submit::fit` starts a new one when the next group would take the
-current one over the target. On the std graph two: the preparation, the W nodes and the instance rounds (49.5 ms,
-10.7M of 43.6M taken), then the generics, the lowering rounds, the predicates and the impl index (43.3 ms, 4.1M of
-22.6M); `CONCORDE_TY_BUFFERS=1` prints them. A further batch of rounds (if the first 16 did not converge) packs the same
-way. Each buffer is committed while the ones before it may still run (they share tracked buffers, so the GPU runs them
-in order); the host waits for all of them after each batch, to decide whether the rounds have converged. Retries with
-doubled tables (`lower`) change only thread counts, which the bounds do not depend on. A run whose threads run out of
-fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools (the 6,000-term chain of
-`concorde-front/tests/deep_nesting.rs`: 12 command buffers); only a wide run that runs out fails.
+current one over the target. On std hello two: the preparation, the W nodes and the instance rounds (49.7 ms worst case,
+10.8M of a pool of 43.8M taken), then the binder signatures, the generics, the lowering rounds, the predicates and the
+impl index (44.4 ms, 4.2M of 22.7M); `CONCORDE_TY_BUFFERS=1` prints them, and why a run is repeated. A further batch of
+rounds (if the first 16 did not converge) packs the same way. Each buffer is committed while the ones before it may
+still run (they share tracked buffers, so the GPU runs them in order); the host waits for all of them after each batch,
+to decide whether the rounds have converged. Retries with doubled tables (`lower`) change only thread counts, which the
+bounds do not depend on. A run whose threads run out of fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools
+(the 6,000-term chain of `concorde-front/tests/deep_nesting.rs`: 12 command buffers); only a wide run that runs out
+fails.
 
 **The fuel buffer** (`Interner::fuel`) has a region of `fuel::REGION` words per command buffer (`fuel::REGIONS` = 64,
 command buffer `k` of a run uses region `k % 64`), bound at buffer 30 of every looping kernel at the region's offset
 (`Interner::bind_fuel`, which also counts the kernel's cap toward the buffer's bound): loop exits that ran out (word
 0), the largest site + 1 that did (1), the pool (2), the pool it started with (3), whether it started empty (4), the
 pool the host gave it (5), with stats the per-site maxima (from 8) and per-kernel maxima (from `fuel::W_KSTATS`), and
-the run's caps (from `fuel::W_CAPS`). Every command buffer that runs a
-looping kernel of this crate, the interning rounds of a later stage included, begins with `Interner::begin_buffer`.
-`lower_headers` fails (`fuel::check`) when any loop ran out or any started pool is empty, naming the last site and the
-first command buffer whose pool ran out; it never retries, and its tables are never used. A GPU error after running out
-(an early return can leave a table unwritten) is reported after the fuel error.
+the run's caps (from `fuel::W_CAPS`). Every command buffer that runs a looping kernel of this crate, the interning
+rounds of a later stage included, begins with `Interner::begin_buffer`. A run in which any loop ran out or any started
+pool is empty (`fuel::check`, naming the last site and the first command buffer whose pool ran out) is never used: it is
+redone with the wide caps, and a wide run that runs out fails `lower_headers`. A GPU error after running out (an early
+return can leave a table unwritten) is reported after the fuel error.
 
 **Measured** (site budgets), against the maxima measured on the std graph with every body in the arena (`front_timing
---bodies`, 2026-12-10; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7, `INST_SCAN` 3, `INST_COPY` 7):
+--bodies` with `CONCORDE_TY_FUEL_STATS=1`; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7, `INST_SCAN`
+3, `INST_COPY` 7):
 
 | class | budget | measured max (site) | what one step is |
 | --- | --- | --- | --- |
@@ -215,13 +218,13 @@ first command buffer whose pool ran out; it never retries, and its tables are ne
 | `Bytes` | 65,536 | 4 (`LIT_BYTES`) | a byte of one integer literal |
 | `Probe` | 4,096 | 3 (`TY_PROBE`) | a probe of one interner insert, failed weak CAS retries included (tables are at most half full) |
 | `Bin` | 40 | 19 (`INST_BIN`) | a binary search step (a 32-bit range needs 33) |
-| `Assoc` | 1,024 | 39 (`ASSOC_SEARCH`; was a silent cap of 96) | a supertrait bound visited by one associated type search |
-| `Supers` | 1,024 | 41 (`SUPERS`; was a silent cap of 64) | a supertrait bound of one trait |
-| `Match` | 4,096 | 5 (`MATCH`; was a silent cap of 512) | a step of one impl header comparison |
+| `Assoc` | 1,024 | 39 (`ASSOC_SEARCH`) | a supertrait bound visited by one associated type search |
+| `Supers` | 1,024 | 41 (`SUPERS`) | a supertrait bound of one trait |
+| `Match` | 4,096 | 5 (`MATCH`) | a step of one impl header comparison |
 | `Impls` | 262,144 | 363 (`SPEC_IMPLS`) | an impl of one trait in the specialization search |
 
-The former silent caps (`find_assoc`, `trait_self_sizedness`, `header_ge` returned "not found" when they ran out) now
-fail the stage; the std graph stays well below them, so the outputs are unchanged.
+A search that runs out of its budget (`find_assoc`, `trait_self_sizedness`, `header_ge`) fails the stage like any
+other loop; it never answers "not found".
 
 ## The oracle comparison (`dump/`, `tests/oracle.rs`)
 
@@ -236,15 +239,14 @@ something macro-made: `{error}`), `wrong`; oracle-only records are classified `m
 
 ## Not done yet
 
-`dyn` types (principal, bindings, auto traits) and arg-position `impl Trait` (synthetic parameters named by their
-bounds) are `ERROR(reason)` leaves; return-position `impl Trait` (opaque types) and `async fn`; const evaluation
-(array lengths and const arguments that are not literals or parameters; enum discriminants are literals only, others
-print `{unsupported:const-expr}`); `where` clauses on lifetimes, `T: 'a` (regions are erased); `{host-effect}` clauses;
-associated bounds `Name: Bound` inside a bound; `#[cfg_attr(.., repr(..))]`; instances of alias bodies with nested
-parameter uses other than bare parameters (they map to an unsupported error); in a qualified path `<T as Tr>::X` the
-defaults of missing trait arguments are not instantiated (a default that mentions a parameter other than as plain
-`Self` keeps the trait's own parameter). Specialization parents ignore
-predicates. Items inside bodies are not seen (bodies are not parsed in the header-only arena).
+`impl Trait` in argument and return position is an `ERROR(IMPL_TRAIT)` leaf, the output of an `async fn` an
+`ERROR(ASYNC)`; a trait object whose kids do not fit its row is `ERROR(DYN)`. Const evaluation: array lengths and const
+arguments that are not literals or parameters; the dump prints enum discriminants that are not literals as
+`{unsupported:const-expr}` (`const_expr.rs` evaluates them for the later stages). `where` clauses on lifetimes, `T: 'a`
+(regions are erased); `{host-effect}` clauses; associated bounds `Name: Bound` inside a bound; instances of alias bodies
+with nested parameter uses other than bare parameters (they map to an unsupported error); in a qualified path `<T as
+Tr>::X` the defaults of missing trait arguments are not instantiated (a default that mentions a parameter other than as
+plain `Self` keeps the trait's own parameter). Specialization parents ignore predicates.
 
 ## Requests to the other crates
 
@@ -259,7 +261,8 @@ predicates. Items inside bodies are not seen (bodies are not parsed in the heade
 
 ## T3: the CPU solver (`src/solve_cpu/`)
 
-Rust twin of the trait solver, written before any kernel (`docs/ARCHITECTURE.md`, "GPU safety"). It uses the T1 / T2
+The trait solver of the type checker (T4, concorde-check), in Rust; the first GPU solver's kernels wait in
+`quarantine/` until a bounded one is built from this one's measurements (`quarantine/README.md`). It uses the T1 / T2
 results only as data (`World::build(&Dump)`: per-def facts, predicate rows, impl records, sorted impl entries,
 assoc items, lang items) and a mutable CPU copy of the interner (`Tcx::from_view`, ids of GPU-made types unchanged).
 No GPU work, no recursion: root goals run on an explicit stack of goal ids with a hard step budget and a depth limit.
@@ -269,21 +272,34 @@ No GPU work, no recursion: root goals run on an explicit stack of goal ids with 
   `PROJ`, `NORM`, `SPEC` (impl `a` specializes impl `b`: header covers, `b`'s predicates follow from `a`'s). Keys are
   4 words `(op | def, list or type, env, extra)`; inference variables are canonicalized by first occurrence
   (`Tcx::canonicalize`), so equal questions share one cache entry. The cache is global per `Solver`.
-* **Answers**: `Status` (`Ok`, `Ambig`, `No`, `Err(Why)`, `Rigid`), the candidate (`Impl` record, `Env` clause, `Builtin`,
-  `Object`, `Auto` assumed), `args` (the impl's full argument list), `term` (normalized type) and `binds` (a list over
-  the goal's canonical variables: the types the selection bound, `UNSET` otherwise). `Solver::bindings` maps them back
-  to the caller's variables. This is the interface T4 uses: `select`, `eval`, `project`, `normalize`, `env_of_def`.
+* **Answers**: `Status` (`Ok`, `Ambig`, `No`, `Err` with a `Why`, `Rigid`), the candidate (`Impl` record, `Env` clause,
+  `Builtin`, `Object`, `Auto` assumed), `args` (the impl's full argument list), `term` (normalized type) and `binds` (a
+  list over the goal's canonical variables: the types the selection bound, `UNSET` otherwise). `Solver::bindings` maps
+  them back to the caller's variables. This is the interface T4 uses: `select`, `eval`, `project`, `normalize`,
+  `env_of_def`.
 * **Candidates**: impls (simplified-type lookup, header unification), blanket impls, param-env clauses (elaborated
   supertraits), builtin impls (`Sized` family, `Copy`/`Clone` of fn items, fn pointers, tuples and closures, `Fn*`,
-  `Tuple`, `Pointee`, `DiscriminantKind`, `Destruct`, `Unsize`), object candidates with supertraits, auto traits
-  (assumed, flagged `AUTO_ASSUMED`). Winnowing: static rules, evaluation of the survivors, negative and reservation
-  impls, specialization.
+  `Tuple`, `Pointee`, `DiscriminantKind`, `Destruct`, `Unsize`, coroutines and the futures of `async` fns and
+  closures), object candidates with supertraits, auto traits (assumed, flagged `AUTO_ASSUMED`), and for a goal that
+  mentions an opaque type its bounds as where-clauses (`opaque.rs`). Winnowing: static rules, evaluation of the
+  survivors, negative and reservation impls, specialization.
 * **Codegen**: `resolve_instance(item, args, env) -> Instance` (`Item`, `Virtual` with rustc's vtable slot numbering,
   `Shim`, `Unresolved`).
 * **Measured** (`Stats`): steps, queue depth and rounds (longest dependency chain) per root: the budgets of a future
   kernel derive from them.
 
-Gaps: items made by macros (derives, `impl_*!`, assoc items in impls) are not in the header arena; closures and user
-crate types exist only in the oracle comparison (closures as stand-in defs from the oracle's `closure` records);
-`T: Trait<Assoc: Bound>` bounds are not lowered by T1, so impls that need them leave parameters unbound
-(`Why::Unbound`); `async`, coroutines and opaque types are not handled; discriminant types ignore `repr`.
+Gaps: `T: Trait<Assoc: Bound>` bounds are not lowered by T1, so impls that need them leave parameters unbound
+(`Why::Unbound`). The oracle comparison (`solve_cpu::oracle`, `tests/solve_cpu.rs`) runs on the harness, whose arena
+has no macro-made items; closures there are stand-in defs from the oracle's `closure` records.
+
+## Tests
+
+`cargo test --release -p concorde-ty -- --test-threads=1` (first runs of a changed kernel with `CONCORDE_GPU_MAX_MS=100`
+on the tiny crates): `interner`, `determinism` (every table equal across runs and contexts), `index` (T2 against a host
+recomputation), `defaults`, `binder`, `shorthand`, `bare_dyn` (kernels against their CPU twins on tiny crates; binder
+and shorthand on the std graph with `--include-ignored`; gates.sh runs the three), `fuel` (every loop has fuel, every
+looping kernel a cap, every buffer fits its time, running out fails), `fuel_bound` (the std graph with caps of one
+step is `--ignored`), `compile_time` (each library < 1 s cold; it fails under heavy machine load), `solve_cpu` (the
+solver's unit goals and budgets; the comparison with rustc's `instances` records when `target/oracle/inst` exists),
+`oracle` (core against `concorde-oracle --sigs`, alloc/std with `CONCORDE_ORACLE_DUMPS`; skipped when the oracle is not
+built). The twins of `inst.rs` and `classify.rs` are checked in concorde-front (`inst_twin.rs`, `pattern_types.rs`).

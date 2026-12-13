@@ -1,31 +1,10 @@
-//! Test harness: the std crate graph (or any crates on disk) loaded with concorde-resolve's stand-in for concorde-load,
-//! resolved and lowered. It goes away when concorde-load and concorde-expand feed the type stages directly.
+//! Test harness: the std crate graph (or any crates on disk) loaded with concorde-resolve's harness, resolved and
+//! lowered, without the front (no macro expansion).
 
 use crate::input::{TokenView, TyInput, TyWellKnown};
 use crate::tables::Lowered;
 use concorde_resolve::harness::{Corpus, CrateSpec, Stack, stdgraph};
 use concorde_resolve::{ArenaView, Resolved, resolve_headers};
-
-pub const STD_CRATES: [&str; 18] = [
-    "core",
-    "compiler_builtins",
-    "alloc",
-    "libc",
-    "unwind",
-    "cfg_if",
-    "hashbrown",
-    "std_detect",
-    "rustc_demangle",
-    "adler2",
-    "miniz_oxide",
-    "memchr",
-    "gimli",
-    "object",
-    "addr2line",
-    "panic_abort",
-    "panic_unwind",
-    "std",
-];
 
 pub struct World {
     pub stack: Stack,
@@ -55,7 +34,7 @@ impl World {
     }
 
     pub fn std_all() -> Result<World, String> {
-        World::std(&STD_CRATES)
+        World::new(stdgraph::std_graph(None))
     }
 
     pub fn input(&self) -> TyInput<'_> {

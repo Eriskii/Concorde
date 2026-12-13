@@ -408,7 +408,6 @@ impl Solver<'_> {
                         _ => BiProj::Term(ty::UNIT),
                     }
                 }
-                tk::FOREIGN => BiProj::Term(ty::UNIT),
                 _ => BiProj::Term(ty::UNIT),
             },
             _ => BiProj::Unsupported,

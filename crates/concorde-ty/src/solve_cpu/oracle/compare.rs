@@ -35,7 +35,7 @@ impl Harness<'_> {
     fn parse_inst(&self, text: &str, ast: &mut Ast) -> Result<(Option<u32>, Vec<usize>), String> {
         let mut p = Parser::new(text, &self.paths, ast);
         let path = p.path()?;
-        let args = p.args_pub()?;
+        let args = p.args()?;
         Ok((self.paths.def(&path), args))
     }
 

@@ -69,16 +69,10 @@ impl Solver<'_> {
                         }
                     }
                     pk::PROJ => {
-                        let al = self.tcx.ent(pr.a);
-                        if al[0] == tk::ALIAS_PROJ {
-                            let el = self.tcx.list(al[2]).to_vec();
-                            let sub = self.tcx.subst_all(&el, &args);
-                            let l = self.tcx.intern_list(&sub);
-                            let term = self.tcx.subst(pr.b, &args);
-                            let c = Clause::Proj { item: al[1], args: l, term };
-                            if !clauses.contains(&c) {
-                                clauses.push(c);
-                            }
+                        if let Some(c) = self.proj_clause(pr, &args)
+                            && !clauses.contains(&c)
+                        {
+                            clauses.push(c);
                         }
                     }
                     _ => {}

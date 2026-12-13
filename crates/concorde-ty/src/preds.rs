@@ -2,25 +2,10 @@
 //! lowering rounds in a command buffer of its own. See `shaders/preds.metal` for the row format.
 
 use crate::consts::NONE;
-use crate::gpu::{Launch, TG};
+use crate::gpu::{Launch, PrepParams, thr};
 use crate::input::TyInput;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, Len, MetalContext, compact, ops, scan};
-
-/// Mirrors `struct PrepParams` in `shaders/common.metal`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PrepParams {
-    has_dead: u32,
-    n_nodes: u32,
-    pad: [u32; 2],
-}
-
-fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl FnOnce(&CommandBatch)) {
-    b.bind_pipeline(ctx.pipeline(kernel));
-    bind(b);
-    b.dispatch_threads(n, TG);
-}
 
 pub(crate) fn encode_pred_flags(
     ctx: &MetalContext,
@@ -31,7 +16,7 @@ pub(crate) fn encode_pred_flags(
     let (a, n, ns) = (input.arena, l.n_nodes, l.lim.ns);
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
-    let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
+    let pp = PrepParams::new(input, n);
     ops::encode_fill_u32(ctx, b, &l.lang, 3usize, NONE)?;
     let tk = input.tokens;
     thr(ctx, b, "ty_lang_find", n, |bb| {

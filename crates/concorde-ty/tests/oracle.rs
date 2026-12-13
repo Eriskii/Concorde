@@ -29,10 +29,7 @@ fn check(name: &str, ag: &Agreement, floor: &[(&str, usize)]) {
 fn core_signatures_match_rustc() {
     let Some((sigs, items)) = common::oracle_core() else { return };
     let world = World::std_all().unwrap();
-    let (ag, lines) = common::agreement(&world, "core", &sigs, &items);
-    if let Ok(p) = std::env::var("CONCORDE_TY_DUMP") {
-        std::fs::write(p, lines.join("\n")).unwrap();
-    }
+    let ag = common::agreement(&world, "core", &sigs, &items);
     check(
         "core",
         &ag,
@@ -61,7 +58,7 @@ fn alloc_and_std_signatures_match_rustc() {
     ] {
         let sigs = std::fs::read_to_string(dir.join(krate).join("sigs.txt")).unwrap();
         let items = std::fs::read_to_string(dir.join(krate).join("items.txt")).unwrap();
-        let (ag, _) = common::agreement(&world, krate, &sigs, &items);
+        let ag = common::agreement(&world, krate, &sigs, &items);
         check(krate, &ag, &floor);
     }
 }

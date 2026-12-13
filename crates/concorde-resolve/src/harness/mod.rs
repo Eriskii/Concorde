@@ -1,7 +1,7 @@
-//! Test harness: a stand-in for `concorde-load` that builds a [`ResolveInput`] from crate sources on disk. It
-//! discovers modules with a small cfg evaluator, lexes and parses every file with the GPU stages, marks cfg-dead
-//! nodes, and ignores everything macros would generate. It exists only so the resolver can be tested and
-//! benchmarked before `concorde-load` and `concorde-expand` land; the real crates produce the same inputs.
+//! Test harness: builds a [`ResolveInput`] from crate sources on disk without the front. It discovers modules with a
+//! small cfg evaluator, lexes and parses every file with the GPU stages, marks cfg-dead nodes, and ignores everything
+//! macros would generate. The tests of this crate, of concorde-ty and of a few later stages use it to run the resolver
+//! (and the type stage) on their own; the compiler's inputs come from `concorde-load` and `concorde-front`.
 
 pub mod cfg;
 pub mod discover;
@@ -82,12 +82,7 @@ impl Corpus {
         }
         let parsed = stack.parse_files_opts(&all_files, bodies)?;
         let n = parsed.ast.n_nodes;
-        let (head, parent, size, tlo) = (
-            parsed.ast.head.as_slice(),
-            parsed.ast.parent.as_slice(),
-            parsed.ast.size.as_slice(),
-            parsed.ast.tok_lo.as_slice(),
-        );
+        let (head, size, tlo) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.tok_lo.as_slice());
         // Arena node of the FILE of every file.
         let mut file_node = vec![u32::MAX; all_files.len()];
         for i in 0..n {
@@ -141,7 +136,6 @@ impl Corpus {
                 c = c.saturating_add((size[c] as usize).max(1));
             }
         }
-        let _ = parent;
         let dead = stack.ctx.upload_slice(&dead)?;
         // Crates: arena ranges, names, extern preludes.
         let syms = parsed.symbol_map();

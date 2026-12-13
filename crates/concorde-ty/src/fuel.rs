@@ -181,7 +181,7 @@ pub fn site(name: &str) -> usize {
 /// Per-thread caps of the kernels that loop (`TY_K_<kernel>` is the index here): the steps of all the loops one thread
 /// runs, in the kernel and in every helper it calls, tight and wide (`TY_CAP_<kernel>`, the shader's limit). The tight
 /// cap is about 4x the most steps one thread took on the std graph with every body (`CONCORDE_TY_FUEL_STATS=1`,
-/// `report`, 2026-12-12; in brackets); the wide cap is what the loops of each kernel can take on legal input (the
+/// `report`; in the comments); the wide cap is what the loops of each kernel can take on legal input (the
 /// per-site budgets, their nesting: the walks to the root as deep as legal input nests). A cap costs its command buffer
 /// `cap * BRANCHY_STEP_NS` of worst-case latency. The host writes the run's caps into each command buffer's region of the
 /// fuel buffer (`W_CAPS`), and a thread takes the smaller of that and its kernel's `TY_CAP_<kernel>`.
@@ -229,7 +229,7 @@ pub const WALK: u32 = 1 << 16;
 /// The groups of dispatches a command buffer is cut between (`Submit::fit`; a group's scratch buffers live in one
 /// command buffer), their looping kernels in order, and the steps their threads took from the pool on the std graph
 /// with every body (`CONCORDE_TY_FUEL_STATS=1 CONCORDE_TY_SPLIT=1`: every group a command buffer of its own, prepaid in
-/// runs doubling up to `CHUNK`; 2026-12-12).
+/// runs doubling up to `CHUNK`).
 pub struct Group {
     pub name: &'static str,
     pub kernels: &'static [&'static str],
@@ -250,7 +250,7 @@ pub const INST: Group =
 pub const INST_LATER: Group =
     Group { name: "a later instance round", kernels: &["ty_inst_size", "ty_inst_copy"], steps: 1_029_187 / 4 };
 /// The binder signatures (`binder.rs`): two passes of `ty_binder` over the holder W nodes and their lists' interning
-/// round (2026-12-13).
+/// round.
 pub const BINDERS: Group =
     Group { name: "binder signatures", kernels: &["ty_binder", "ty_binder", "ls_insert", "ls_assign"], steps: 11_126 };
 pub const GENERICS: Group = Group {
@@ -333,11 +333,9 @@ impl Group {
 pub const POOL_MAX: u64 = (1 << 30) - 1;
 /// The largest run of steps a thread prepays from the pool at a time (`TY_CHUNK`; runs double from 1 up to it, so a
 /// thread that takes s steps prepays fewer than 2s). Measured on the std graph with every body (`CONCORDE_TY_FUEL_STATS
-/// =1`, 2026-12-12): with chunks of 16 the preparation buffer took 33.6M of its pool, almost all of it prepaid and not
+/// =1`): with chunks of 16 the preparation buffer took 33.6M of its pool, almost all of it prepaid and not
 /// taken (millions of threads take a step or two); with 4, 12.1M; with runs doubling up to 4, 9.6M.
 pub const CHUNK: u32 = 4;
-/// The looping kernels of one lowering round (`rounds.rs`).
-pub const ROUND: &[&str] = &["ty_step_a", "ls_insert", "ls_assign", "ty_insert"];
 
 /// The index of looping kernel `name` in `KERNELS` (panics if it is not one).
 pub fn kernel(name: &str) -> usize {

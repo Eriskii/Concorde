@@ -87,7 +87,7 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
         if n < 2 {
             return err(n, pf::UNRESOLVED);
         }
-        let c2 = if ed_idx == 0 { cr } else { t.ext_lookup_pub(cr, sw[1]) };
+        let c2 = if ed_idx == 0 { cr } else { t.ext_find(cr, sw[1]) };
         if c2 == NONE || sw[1] >= seg::SPECIAL {
             return err(n - 1, pf::UNRESOLVED);
         }

@@ -6,10 +6,6 @@ use crate::solve_cpu::Tcx;
 use std::collections::HashMap;
 
 impl Ast {
-    pub fn is_unsupported(&self, i: usize) -> Option<&'static str> {
-        self.nodes.get(i).and_then(|n| if let Node::Unsupported(w) = n { Some(*w) } else { None })
-    }
-
     pub fn kids(&self, n: &Node) -> Vec<usize> {
         match n {
             Node::One(_, c) => vec![*c],

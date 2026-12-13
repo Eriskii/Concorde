@@ -351,7 +351,6 @@ impl Folder for Subst<'_> {
 /// Renumbers inference variables by first occurrence; `vars` receives the original ids in canonical order.
 pub struct Canon {
     pub vars: Vec<u32>,
-    pub classes: Vec<u32>,
 }
 
 impl Folder for Canon {
@@ -365,7 +364,6 @@ impl Folder for Canon {
                 Some(k) => k,
                 None => {
                     self.vars.push(v);
-                    self.classes.push(class);
                     self.vars.len() - 1
                 }
             };
@@ -429,7 +427,7 @@ impl Tcx {
         if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
             return (elems.to_vec(), Vec::new());
         }
-        let mut c = Canon { vars: Vec::new(), classes: Vec::new() };
+        let mut c = Canon { vars: Vec::new() };
         let out = elems.iter().map(|&e| self.fold(e, &mut c)).collect();
         (out, c.vars)
     }

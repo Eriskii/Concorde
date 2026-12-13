@@ -237,7 +237,7 @@ pub mod fuel {
     /// Steps up the parent chain of one arena node (measured: 56, the deepest node of the std graph). A chain is as long
     /// as the program nests, and legal input nests deep: a left-associative `a + b + ...` of N terms is N binary nodes
     /// deep, and an item in a block at its bottom walks all of them (`concorde-front/tests/deep_nesting.rs`, 6,000
-    /// terms). Was 1,024, which such input hit.
+    /// terms).
     pub const UP: u32 = 1 << 16;
     /// Children of one node walked with `c += size[c]`, or the nodes of a small subtree (a `use` item, a parameter
     /// list) (measured: 3,668 children of one node, 128 in one loop of the body walk).
@@ -275,12 +275,10 @@ pub mod fuel {
 /// `Limits::wide`): as many steps as the loops' own budgets let a thread of legal input take (a walk to the root of
 /// `fuel::UP`), each such dispatch in a command buffer of its own.
 pub mod cap {
-    /// The largest run a thread prepays from the pool at a time (runs double from 1 up to it, `FUEL_MSL`). From
-    /// 2026-12-12 (caps2) to the same evening (resfix) the resolver prepaid whole runs of it: with doubling runs
-    /// `res_paths` flagged a `read::private::Sealed` path of the std graph PRIVATE in about 1 run of 25. The runs
-    /// were not the cause, only what changed the code around it: the out-of-line helpers wrote the thread's fuel
-    /// through `thread` references, which on this GPU makes values come back wrong now and then (`common.metal`,
-    /// docs/GPU-SAFETY.md "Out-of-line calls"). They take and return it by value now; `tests/determinism.rs`.
+    /// The largest run a thread prepays from the pool at a time (runs double from 1 up to it, `FUEL_MSL`). The
+    /// out-of-line helpers take the thread's fuel by value and return it: written through `thread` references it came
+    /// back wrong now and then on this GPU (`common.metal`, docs/GPU-SAFETY.md "Out-of-line calls"; `res_paths` then
+    /// flagged a std path PRIVATE in about 1 run of 25, which `tests/determinism.rs` catches).
     pub const CHUNK: u32 = 16;
     /// Four walks to the root per thread, only with dead nodes (the front has none: 0 steps); with them 56 deep on
     /// std's harness arena.

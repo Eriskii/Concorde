@@ -222,17 +222,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // this thread); `=0` makes the tables wait for them (`prepare_world_early`).
     let late_mode = std::env::var("CONCORDE_RECORDS_LATE").unwrap_or_default();
     let records_late = late_mode != "0";
-    // The body sources (the parsers and the item nodes by token), made on this thread once every body's paths are
-    // fetched, while the tables' thread is still at work; without the records' leaf index, which the body preparation
-    // makes beside itself.
+    // The body sources (the parsers and the item nodes by token), made on this thread before it fetches every body's
+    // paths (the GPU's share is still running then), while the tables' thread is at work; without the records' leaf
+    // index, which the body preparation makes beside itself.
     let mut made_src = None;
     let mut items = Some(items);
     let mut tables = if records_late && late_mode != "wait" {
         let fetch = || {
-            let r = world.body_paths();
-            let _s = trace::span("tables: BodySrc (beside the tables)");
+            let s = trace::span("tables: BodySrc (beside the tables)");
             made_src = Some(BodySrc::with_items(&world, items.take()));
-            r
+            drop(s);
+            world.body_paths()
         };
         let (tables, bodies) = prepare_world_tables_beside(&world, &dump, &strips, cfg.threads, fetch, &early, pick);
         if let Some(b) = bodies? {

@@ -280,35 +280,55 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
     let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: def paths (beside)");
             DefPaths::build(dump.0)
         });
         let scopes = sc.spawn(move || {
             let (w, dump) = (wr, dr);
+            let _s = span("prepare_world: scopes (beside)");
             let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
             let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes(dump.0));
             let uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
             let exported = uses.as_ref().map(|u| ix.exported(&globbed(u)));
             (scopes, ix, uses, exported)
         });
-        let tcx = sc.spawn(move || Tcx::from_view(view, pool_words));
+        let tcx = sc.spawn(move || {
+            let _s = span("prepare_world: interner copy (beside)");
+            Tcx::from_view(view, pool_words)
+        });
         let syms = sc.spawn(move || {
             let w = wr;
+            let _s = span("prepare_world: symbol texts (beside)");
             facts_build::sym_texts(&w.0.corpus)
         });
         let fm = sc.spawn(move || {
             let w = wr;
             file_map(w.0, strips)
         });
-        let sites = sc.spawn(move || {
+        // The three site scans on threads of their own (one after the other they ended after the facts, 4.7 ms).
+        let impl_sites = sc.spawn(move || {
             let dump = dr;
-            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0), tait::tait_sites(dump.0))
+            let _s = span("prepare_world: impl Trait sites (beside)");
+            synth::impl_trait_sites(dump.0)
+        });
+        let bound_sites = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: assoc bound sites (beside)");
+            synth::assoc_bound_sites(dump.0)
+        });
+        let tait_sites = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: tait sites (beside)");
+            tait::tait_sites(dump.0)
         });
         let facts = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: facts (beside)");
             facts_build::facts(dump.0)
         });
         let stability = sc.spawn(move || {
             let dump = dr;
+            let _s = span("prepare_world: stability (beside)");
             facts_build::stability(dump.0)
         });
         let methods = sc.spawn(move || {
@@ -347,7 +367,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let mut tcx = tcx.join().unwrap();
             drop(sp);
             let sp = span("prepare_world tail: join sites");
-            let sites = sites.join().unwrap();
+            let sites = (impl_sites.join().unwrap(), bound_sites.join().unwrap(), tait_sites.join().unwrap());
             drop(sp);
             // Before the constructor signatures, which read the field types.
             let sp = span("prepare_world tail: type alias impl Trait");

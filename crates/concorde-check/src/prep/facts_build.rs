@@ -36,8 +36,8 @@ pub fn facts(d: &Dump<'_>) -> Facts {
     }
     f.krate = d.defs.iter().map(|x| x.krate).collect();
     f.ctor = vec![0; n];
-    f.has_self = vec![false; n];
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+    f.has_self = has_self_all(d, head, size);
     let mut pos_in: FxMap<u32, u32> = FxMap::default();
     for def in &d.defs {
         let id = def.id;
@@ -53,7 +53,6 @@ pub fn facts(d: &Dump<'_>) -> Facts {
                     0
                 };
             }
-            dk::ASSOC_FN | dk::FN if def.node != NONE => f.has_self[id as usize] = has_self_param(head, size, def.node),
             dk::FIELD if def.parent != NONE => f.fields.entry(def.parent).or_default().push(id),
             _ => {}
         }
@@ -383,21 +382,54 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     let ix = &d.l.index;
     let n_impls = ix.n_impls.as_slice()[0] as usize;
     let (r0, r1) = (&ix.irec0.as_slice()[..n_impls], &ix.irec1.as_slice()[..n_impls]);
-    let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0]));
-    let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
-    for def in &d.defs {
-        if def.parent == NONE {
-            continue;
+    let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+    // In shards by parent on threads of their own (one thread took 4 ms: the map and the walks to the params): a key
+    // of the associated items is (parent, name), so each shard's map is the whole map's part for its parents.
+    const SHARDS: u32 = 4;
+    // The shards read the dump's def list and arrays only (`super::Ro`).
+    let dr = super::Ro(d);
+    let shard = move |s: u32| -> MethodIndices {
+        // The whole wrapper moves in (a closure would capture only the field it names).
+        let dump = dr;
+        let d = dump.0;
+        let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+        for def in &d.defs {
+            if def.parent == NONE || def.parent % SHARDS != s {
+                continue;
+            }
+            let pk = d.defs[def.parent as usize].kind;
+            if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk == dk::TRAIT || pk == dk::IMPL)
+            {
+                let ns = if def.kind == dk::ASSOC_TY { W_NS_TYPE } else { NS_VALUE };
+                assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
+            }
         }
-        let pk = d.defs[def.parent as usize].kind;
-        if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk == dk::TRAIT || pk == dk::IMPL) {
-            let ns = if def.kind == dk::ASSOC_TY { W_NS_TYPE } else { NS_VALUE };
-            assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
+        let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0])).filter(|i| i.0 % SHARDS == s);
+        let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
+        method_indices_of(impls, assoc.into_iter(), |x| d.defs[x as usize].kind, has_self)
+    };
+    let parts: Vec<MethodIndices> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..SHARDS).map(|s| sc.spawn(move || shard(s))).collect();
+        let first = shard(0);
+        std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
+    });
+    // The shards' lists of one key together, sorted as `method_indices_of` sorts them.
+    let (mut by_name, mut inherent): MethodIndices = Default::default();
+    for (b, i) in parts {
+        for (k, v) in b {
+            by_name.entry(k).or_default().extend(v);
+        }
+        for (k, v) in i {
+            inherent.entry(k).or_default().extend(v);
         }
     }
-    let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
-    let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
-    method_indices_of(impls, assoc.into_iter(), |x| d.defs[x as usize].kind, has_self)
+    for v in by_name.values_mut() {
+        v.sort_unstable();
+    }
+    for v in inherent.values_mut() {
+        v.sort_unstable();
+    }
+    (by_name, inherent)
 }
 
 /// The method indices from the impl records (def, trait, simplified self type) and the associated items.
@@ -432,6 +464,42 @@ fn method_indices_of(
         v.sort_unstable();
     }
     (by_name, inherent)
+}
+
+/// `Facts::has_self` of every def, in pieces on threads (a walk to the params of each of the 80k fns, random reads of
+/// the arena; a def's slot is its id, which is its index, else on this thread).
+fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32]) -> Vec<bool> {
+    const PIECES: usize = 4;
+    let n = d.defs.len();
+    let mut out = vec![false; n];
+    let one = |def: &concorde_resolve::output::Def| {
+        matches!(def.kind, dk::ASSOC_FN | dk::FN) && def.node != NONE && has_self_param(head, size, def.node)
+    };
+    if !d.defs.iter().enumerate().all(|(k, x)| x.id as usize == k) {
+        for def in &d.defs {
+            out[def.id as usize] = one(def);
+        }
+        return out;
+    }
+    let per = n.div_ceil(PIECES).max(1);
+    let one = &one;
+    std::thread::scope(|sc| {
+        let mut jobs = out.chunks_mut(per).zip(d.defs.chunks(per)).map(|(chunk, defs)| {
+            move || {
+                for (slot, def) in chunk.iter_mut().zip(defs) {
+                    *slot = one(def);
+                }
+            }
+        });
+        let first = jobs.next();
+        for job in jobs {
+            sc.spawn(job);
+        }
+        if let Some(mut job) = first {
+            job();
+        }
+    });
+    out
 }
 
 /// Whether the fn whose item node is `node` takes `self` (`Facts::has_self`): its params' first child.

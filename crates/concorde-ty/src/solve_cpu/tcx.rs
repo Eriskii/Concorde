@@ -41,12 +41,15 @@ impl Hasher for Fx {
     }
 }
 
-pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+/// The interner's maps (and every map of the solver) hash with `concorde_cpu::Fx` (CRC32C). `Fx` above stays the
+/// 64-bit multiply hash for the fingerprints lowering keys by hash alone (`form_hash`, `path_key`, data items).
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<concorde_cpu::Fx>>;
 
-/// The key of a list in the interner's list map: its length and elements, a word at a time.
+/// The key of a list in the interner's list map: its length and elements, a word at a time (equal keys are compared:
+/// `lmore`).
 #[inline]
 fn list_hash(elems: &[u32]) -> u64 {
-    let mut h = Fx::default();
+    let mut h = concorde_cpu::Fx::default();
     h.write_usize(elems.len());
     for &e in elems {
         h.write_u32(e);

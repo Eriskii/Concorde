@@ -39,6 +39,12 @@ impl Chk<'_> {
         }
     }
 
+    /// rustc's reborrow of a reference: a builtin deref, then a borrow of the target's mutability.
+    fn record_reborrow(&mut self, node: u32, mutable: bool) {
+        self.record_adj(node, Adj::Deref { overloaded: false });
+        self.record_adj(node, Adj::Borrow { mutable });
+    }
+
     /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
     /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
     /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
@@ -662,8 +668,7 @@ impl Chk<'_> {
         }
         if self.is_struct_unsize(sa, sb) {
             self.struct_unsize_unify(bi, sa, sb);
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             self.record_adj(p.node, Adj::Unsize);
             return Fire::Done;
         }
@@ -684,16 +689,14 @@ impl Chk<'_> {
             }
         }
         if self.is_upcast(sa, sb) {
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             self.record_adj(p.node, Adj::Unsize);
             return Fire::Done;
         }
         // `&(dyn Tr + Send)` to `&dyn Tr` (`&S<dyn Tr + Send>` to `&S<dyn Tr>`): the same pointer and vtable,
         // a reborrow.
         if self.drops_autos(sa, sb) || (self.kind(sa) == tk::ADT && self.adt_drops_autos(sa, sb)) {
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             return Fire::Done;
         }
         let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
@@ -710,23 +713,20 @@ impl Chk<'_> {
             } else {
                 self.unify(a, b);
             }
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             return Fire::Done;
         }
         // Unsize: `&[T; N]` to `&[T]`, `&T` to `&dyn Trait`.
         if arr_slice {
             let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
             self.unify(ea, eb);
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             self.record_adj(p.node, Adj::Unsize);
             return Fire::Done;
         }
         if self.kind(sb) == tk::DYN {
             self.unsize_hint(bi, sa, sb);
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: m });
+            self.record_reborrow(p.node, m);
             self.record_adj(p.node, Adj::Unsize);
             return Fire::Done;
         }
@@ -784,8 +784,7 @@ impl Chk<'_> {
         if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
             let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
             self.unify(ea, eb);
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+            self.record_reborrow(p.node, fk == tk::REF_MUT);
             self.record_adj(p.node, Adj::Unsize);
         } else if self.kind(sb) == tk::DYN
             && ((self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa))) || self.is_upcast(sa, sb))
@@ -795,14 +794,12 @@ impl Chk<'_> {
             if self.kind(sa) != tk::DYN {
                 self.unsize_hint(bi, sa, sb);
             }
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+            self.record_reborrow(p.node, fk == tk::REF_MUT);
             self.record_adj(p.node, Adj::Unsize);
         } else if self.is_struct_unsize(sa, sb) {
             // `&S<A>` to `*const S<dyn Tr>`.
             self.struct_unsize_unify(bi, sa, sb);
-            self.record_adj(p.node, Adj::Deref { overloaded: false });
-            self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+            self.record_reborrow(p.node, fk == tk::REF_MUT);
             self.record_adj(p.node, Adj::Unsize);
         } else {
             self.unify(a, b);

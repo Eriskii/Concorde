@@ -44,7 +44,26 @@ pub fn on(i: usize) -> bool {
             STATE[i].store(1 + v as u8, Ordering::Relaxed);
             v
         }
-        s => s == 2,
+        s => s == 2 && BODY_OK.with(|c| c.get()),
+    }
+}
+
+thread_local! {
+    /// Whether the body being checked matches `ECHK_BODY` (always, without it).
+    static BODY_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// `ECHK_BODY=<part of a def path>`: the switches print only while a matching body's items fire or its constraints
+/// are generated.
+pub fn body_filter() -> Option<&'static str> {
+    static F: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("ECHK_BODY").ok()).as_deref()
+}
+
+/// Marks whether the body now being checked is the one `ECHK_BODY` names.
+pub fn set_body(path: Option<&str>) {
+    if let Some(f) = body_filter() {
+        BODY_OK.with(|c| c.set(path.is_some_and(|p| p.contains(f))));
     }
 }
 

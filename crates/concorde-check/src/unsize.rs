@@ -7,6 +7,7 @@ use crate::ast::NONE;
 use crate::cx::{Chk, Pending, pk};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
+use concorde_ty::solve_cpu::Status;
 use concorde_ty::solve_cpu::tcx::dyn_parts;
 
 /// How deep nested struct tails are followed (`S<S<S<dyn Tr>>>`); deeper ones are not unsizings here.
@@ -47,6 +48,48 @@ impl Chk<'_> {
         let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
         let none = |p: u32| p == 0 || p == u32::MAX;
         !none(la[0]) && !none(lb[0]) && la[0] != lb[0]
+    }
+
+    /// `dyn Tr + Send` to `dyn Tr` (rustc's unsizing that drops auto traits; the vtable is the same): both object types
+    /// with the same principal, the target's auto traits among the source's. The arguments and the bindings' terms
+    /// of the two are unified.
+    pub fn drops_autos(&mut self, from: u32, to: u32) -> bool {
+        let (a, b) = (self.shallow(from), self.shallow(to));
+        if self.kind(a) != tk::DYN || self.kind(b) != tk::DYN || a == b {
+            return false;
+        }
+        let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
+        let (pa, pb) = (dyn_parts(&la), dyn_parts(&lb));
+        let (aa, ab) = (&la[pa.autos.clone()], &lb[pb.autos.clone()]);
+        // (Dropping the principal too, `dyn Any + Send` to `dyn Send`, keeps the pointer: rustc allows it.)
+        let no_principal = |p: u32| p == 0 || p == u32::MAX;
+        if (pa.principal != pb.principal && !no_principal(pb.principal)) || (aa == ab && pa.principal == pb.principal) {
+            return false;
+        }
+        if !no_principal(pa.principal) && no_principal(pb.principal) {
+            // The principal dropped: each of the target's auto traits is one of the source's or a supertrait of its
+            // principal (`dyn Bar` to `dyn Send + Sync` with `trait Bar: Send + Sync`, rustc's elaborated set). The
+            // principal's arguments and bindings go with it.
+            let (ab, aa) = (ab.to_vec(), aa.to_vec());
+            let bi = self.inf.cur_body;
+            return ab.iter().all(|&t| {
+                aa.contains(&t) || (bi != UNSET && self.solve_trait(bi as usize, t, &[a], false) == Status::Ok)
+            });
+        }
+        if !ab.iter().all(|t| aa.contains(t)) || pa.args.len() != pb.args.len() || pa.binds.len() != pb.binds.len() {
+            return false;
+        }
+        let (ba, bb) = (&la[pa.binds.clone()], &lb[pb.binds.clone()]);
+        if ba.iter().step_by(2).ne(bb.iter().step_by(2)) {
+            return false;
+        }
+        for (&x, &y) in la[pa.args].iter().zip(&lb[pb.args]) {
+            self.unify(x, y);
+        }
+        for (&x, &y) in ba.iter().skip(1).step_by(2).zip(bb.iter().skip(1).step_by(2)) {
+            self.unify(x, y);
+        }
+        true
     }
 
     /// Is `t` dynamically sized through its tail (a slice, `str`, `dyn`)?
@@ -166,9 +209,20 @@ impl Chk<'_> {
             self.push_proj(bi, alias, term);
         }
         // The object's own arguments may be what is still open (`Box::new(F)` as `Box<dyn X<?T>>`, with `impl X<isize>
-        // for F`): the obligation decides them too.
-        let open_args = l[parts.args.clone()].to_vec().into_iter().any(|a| a & CONST_TAG == 0 && self.has_vars(a));
+        // for F`): the obligation decides them too, const arguments included (`&true` as `&dyn Traitor<?N>` with `impl
+        // Traitor<2> for bool` makes `N` 2).
+        let open_args = l[parts.args.clone()]
+            .iter()
+            .any(|&a| if a & CONST_TAG == 0 { self.has_vars(a) } else { self.const_is_var(a) });
         if !self.has_vars(from) && !open_args {
+            // Everything known: the source must implement the object's trait (`Box<dyn Display>` from a type that is
+            // not `Display` is rustc's E0277).
+            let mut args = vec![from];
+            args.extend_from_slice(&l[parts.args]);
+            if self.solve_trait(bi, parts.principal, &args, false) == concorde_ty::solve_cpu::Status::No {
+                let li = self.s.tcx.intern_list(&args);
+                self.type_err_here(bi, crate::errors::ek::OBLIG, parts.principal, li);
+            }
             return;
         }
         let mut args = vec![from];
@@ -189,7 +243,7 @@ impl Chk<'_> {
 
     /// Does `t` (resolved) still contain an inference variable? A walk of at most 256 type nodes; a larger type
     /// counts as having one.
-    fn has_vars(&mut self, t: u32) -> bool {
+    pub(crate) fn has_vars(&mut self, t: u32) -> bool {
         let mut todo = vec![self.resolve(t)];
         let mut kids = vec![];
         for _ in 0..256 {

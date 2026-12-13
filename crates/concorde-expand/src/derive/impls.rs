@@ -379,6 +379,41 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                 construct(v, n, false, |_| "value".to_string())
             )
         }
+        // `derive(Reborrow)` / `derive(CoerceShared)` (`reborrow`): marker impls with the item's own generics and no
+        // added bounds; `CoerceShared`'s target is the `#[coerce_shared(Target)]` helper attribute's.
+        "Reborrow" => format!("{} {{}}", h.header_with(&format!("{C}::marker::Reborrow"), None)),
+        "CoerceShared" => {
+            let target = i.coerce_shared.as_deref()?;
+            format!("{} {{}}", h.header_with(&format!("{C}::marker::CoerceShared<{target}>"), None))
+        }
+        // `derive(CoercePointee)` (`derive_coerce_pointee`): `CoerceUnsized` and `DispatchFromDyn` from `Name<.., T,
+        // ..>` to `Name<.., __S, ..>` for `T: Unsize<__S>`, `T` the `#[pointee]` parameter (or the only one).
+        "CoercePointee" => {
+            let t = i.pointee.clone().or_else(|| (i.type_params.len() == 1).then(|| i.type_params[0].clone()))?;
+            let params: Vec<String> = i
+                .params
+                .iter()
+                .map(|p| {
+                    let pname = p.split([':', ' ']).next().unwrap_or("");
+                    if pname != t {
+                        p.clone()
+                    } else if p.contains(':') {
+                        format!("{p} + {C}::marker::Unsize<__S>")
+                    } else {
+                        format!("{p}: {C}::marker::Unsize<__S>")
+                    }
+                })
+                .chain(std::iter::once("__S: ?Sized".to_string()))
+                .collect();
+            let to: Vec<String> = i.args.iter().map(|a| if *a == t { "__S".to_string() } else { a.clone() }).collect();
+            let wh =
+                if i.where_preds.is_empty() { String::new() } else { format!(" where {}", i.where_preds.join(", ")) };
+            let (g, from, to) = (params.join(", "), generic_args(i), format!("<{}>", to.join(", ")));
+            format!(
+                "impl<{g}> {C}::ops::CoerceUnsized<{n}{to}> for {n}{from}{wh} {{}} \
+                 impl<{g}> {C}::ops::DispatchFromDyn<{n}{to}> for {n}{from}{wh} {{}}"
+            )
+        }
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
             let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));

@@ -97,6 +97,9 @@ impl Chk<'_> {
     fn gen_body(&mut self, bi: usize) {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
+        if crate::dbg::body_filter().is_some() {
+            crate::dbg::set_body(self.f.paths.get(self.bi[bi].def as usize).map(String::as_str));
+        }
         // Parameters and the body block.
         let params = self.bi[bi].params.clone();
         let mut pi = 0;
@@ -115,6 +118,7 @@ impl Chk<'_> {
                 };
                 pi += 1;
                 let g = base + c;
+                self.inf.cur_node = g;
                 self.unify(self.ty[g as usize], pt);
                 if b.kind[c as usize] == k::SELF_PARAM {
                     self.unify(self.pexp[g as usize], pt);
@@ -129,12 +133,15 @@ impl Chk<'_> {
         if let Some(body) = b.children(0).find(|&c| b.kind[c as usize] == k::E_BLOCK) {
             // The body's expected type is the return type: its tail is coerced to it, the block has that type.
             let bt = self.ty[(base + body) as usize];
+            self.inf.cur_node = base + body;
             self.unify(bt, ret);
             self.tail_coerce[(base + body) as usize] = true;
         }
         for n in 0..b.len() as u32 {
+            self.inf.cur_node = base + n;
             self.gen_node(bi, n);
         }
+        self.inf.cur_node = NONE;
     }
 
     /// Whether the expression `n` is surely checked without an expected type (rustc's `NoExpectation`): the
@@ -239,8 +246,9 @@ impl Chk<'_> {
                 // The operand of a borrow has the expected referent (rustc's `check_expr_addr_of`: `&[(1, &[7, 8])]`
                 // against `&[(u64, &[u8])]` checks the array, then the tuples, against it).
                 k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => c = p,
-                // An element of a tuple that has an expected type (rustc's `check_expr_tup`).
+                // An element of a tuple that has an expected type (rustc's `check_expr_tup`), a repeat's element.
                 k::E_TUPLE => c = p,
+                k::E_REPEAT if b.kids(p).first() == Some(&c) => c = p,
                 // The initializer of a const or static has the declared type.
                 _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
@@ -422,7 +430,22 @@ impl Chk<'_> {
                 self.unify(t, at)
             }
             k::E_REPEAT => {
-                let e = tk_(self, kids[0]);
+                // The element is a coercion site to the element type, which waits for an expected one like an array
+                // element's (rustc's `check_expr_repeat` coerces it to the expectation: `[r; 2]` against `[&dyn Foo;
+                // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
+                let ct = tk_(self, kids[0]);
+                let e = self.fresh();
+                self.push(Pending {
+                    kind: pk::COERCE,
+                    body: bi as u32,
+                    node: self.g(bi, kids[0]),
+                    a: ct,
+                    b: e,
+                    c: 1,
+                    seen: 0,
+                    alive: true,
+                });
+                self.stats.created[pk::COERCE as usize] += 1;
                 let mut len = self.len_const(bi, kids[1]);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {

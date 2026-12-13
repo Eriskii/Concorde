@@ -495,9 +495,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
         let ovf = std::mem::replace(&mut cx.ovf, true);
         cx.ovf = cx.overflow_checks(&key);
+        let ctx = cx.inherit_ctx(&key);
+        let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
         let dkey = frame_log().map(|_| key.clone());
         let r = Self::lower_key_dispatch(cx, m, key, fid);
         cx.ovf = ovf;
+        cx.inh_ctx = inh;
         if let (Some(min), Some(k), true) = (frame_log(), dkey, r.is_ok() && cx.const_active.is_empty()) {
             let fsz = m.ops.as_slice()[m.func_first_op.as_slice()[fid.0 as usize] as usize].a;
             if fsz >= min {

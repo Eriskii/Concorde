@@ -321,7 +321,8 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
 /// forms).
 pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec<u32>> {
     let mut w = W { tcx, o, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
-    w.push(key.kind as u32)?;
+    // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
+    w.push(key.kind as u32 | (key.inh as u32) << 8)?;
     match key.kind {
         kind::ITEM
         | kind::CLOSURE
@@ -414,8 +415,8 @@ mod tests {
         let dy = x.mk(tk::DYN, dl, 0);
         let keys = [
             Key::item(12, vec![fp, dy, 3]),
-            Key { kind: kind::DROP, def: dy, args: vec![] },
-            Key { kind: kind::CLOSURE, def: 5, args: vec![tup, CONST_TAG | len] },
+            Key::new(kind::DROP, dy, vec![]),
+            Key::new(kind::CLOSURE, 5, vec![tup, CONST_TAG | len]),
             Key::item(13, vec![]),
         ];
         for k in &keys {

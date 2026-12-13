@@ -140,6 +140,7 @@ impl<'w> Chk<'w> {
                 params,
                 def,
                 unsupported: unsup,
+                unsupported_node: UNSET,
                 scope_traits,
                 bound_traits,
                 next_closure: 0,
@@ -176,6 +177,8 @@ impl<'w> Chk<'w> {
             pexp: vec![UNSET; nn],
             bm: vec![255; nn],
             pend: vec![],
+            by_body: vec![],
+            pend_org: vec![],
             callee: FxMap::default(),
             adj: FxMap::default(),
             n_nodes: nn,
@@ -209,11 +212,13 @@ impl<'w> Chk<'w> {
             cl_upvars: FxMap::default(),
             never_to: FxMap::default(),
             diverging: vec![],
+            never_scrut: FxMap::default(),
             coerce_to: FxMap::default(),
             expect_at: FxMap::default(),
             opaque_vars: vec![],
             census: None,
             ents0,
+            errs: vec![],
         }
     }
 
@@ -288,7 +293,9 @@ impl<'w> Chk<'w> {
     /// Normalizes the alias pairs the drains deferred and queues the equalities (the next drain applies them).
     pub(crate) fn deferred_unify(&mut self) {
         let d = std::mem::take(&mut self.inf.deferred);
-        for (a, b) in d {
+        let orgs = std::mem::take(&mut self.inf.deferred_org);
+        let orgs = if orgs.len() == d.len() { orgs } else { vec![UNSET; d.len()] };
+        for ((a, b), o) in d.into_iter().zip(orgs) {
             let ra = self.resolve(a);
             let sol = {
                 let _p = prof::span(sp::NORMALIZE);
@@ -297,7 +304,7 @@ impl<'w> Chk<'w> {
             if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {
                 let t = self.s.term(&sol);
                 if t != ra {
-                    self.unify(t, b);
+                    self.inf.push_org(t, b, o);
                 }
             }
         }
@@ -370,6 +377,7 @@ impl<'w> Chk<'w> {
                 self.stats.stuck[p.kind as usize] += 1;
             }
         }
+        self.collect_errs();
         if crate::dbg::on(crate::dbg::STUCK) {
             for i in 0..self.pend.len() {
                 let p = self.pend[i];

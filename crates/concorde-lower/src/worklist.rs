@@ -231,6 +231,7 @@ pub fn lower_all<'a>(
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
         ovf: true,
+        inh_ctx: false,
         exported: None,
         panic_handler: None,
         tc: FxMap::default(),

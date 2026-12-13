@@ -386,7 +386,10 @@ impl Fx<'_, '_, '_> {
         };
         // A const of a type other than a word (`adt_const_params`: `&'static str`) is evaluated here (`kept_const`).
         if l.len() == 4 && l[0] == concorde_ty::consts::ck::UNEVAL {
-            let cv = self.cx.kept_const(c & !concorde_ty::consts::CONST_TAG, t)?;
+            let mut cv = self.cx.kept_const(c & !concorde_ty::consts::CONST_TAG, t)?;
+            if !self.cx.optimize() {
+                cv = self.cx.valtree_copy(&cv, 0)?;
+            }
             return self
                 .cval_value(&cv, t)?
                 .ok_or_else(|| format!("const parameter {} of another size", self.cx.path(d)));

@@ -346,14 +346,12 @@ impl Chk<'_> {
                 if matches!(loop_kind, k::E_LOOP | k::E_BLOCK) {
                     let tt = self.ty[tg as usize];
                     match val {
+                        // The values of a loop's `break`s merge like arms (`lub.rs`).
                         Some(v) => {
                             let vt = self.ty[self.g(bi, v) as usize];
-                            self.coerce_site(bi, self.g(bi, v), vt, tt);
-                            // A labeled block in an expected position (rules 780, 781): its `break` values wait for
-                            // its type as its tail does (`&{ 'l: { if c { break 'l gbox(s) } .. } }`).
-                            if self.ref_expect.contains_key(&tg) {
-                                self.pend.last_mut().unwrap().c = 7;
-                            }
+                            self.coerce_arm(bi, self.g(bi, v), vt, tt);
+                            // (A labeled block in an expected position, rules 780, 781: its `break` values wait for its
+                            // type, `arm_of_ref_operand`.)
                         }
                         None => self.unify(tt, ty::UNIT),
                     }

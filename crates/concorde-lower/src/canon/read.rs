@@ -233,7 +233,12 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
 /// `decanon` with the form's old ids and defs read by `m` (`prior.rs`: a form of another world's lowering).
 pub(crate) fn decanon_with<M: OldsIn>(tcx: &mut Tcx, form: &[u32], m: &mut M) -> Option<Key> {
     let mut r = Rd { tcx, f: form, i: 0, m };
-    let kind = u8::try_from(r.word()?).ok()?;
+    // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
+    let word = r.word()?;
+    let (kind, inh) = (u8::try_from(word & 0xFF).ok()?, word >> 8 == 1);
+    if word >> 8 > 1 {
+        return None;
+    }
     let def = match kind {
         kind::ITEM
         | kind::CLOSURE
@@ -258,5 +263,5 @@ pub(crate) fn decanon_with<M: OldsIn>(tcx: &mut Tcx, form: &[u32], m: &mut M) ->
     for _ in 0..n {
         args.push(r.arg(0)?);
     }
-    (r.i == form.len()).then_some(Key { kind, def, args })
+    (r.i == form.len()).then_some(Key { kind, def, args, inh })
 }

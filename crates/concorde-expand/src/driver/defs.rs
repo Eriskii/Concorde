@@ -212,6 +212,20 @@ impl Expander {
             if self.opts.strip_inert_attrs {
                 flags |= crate::compile::CF_STRIP_INERT;
             }
+            // The edition of the definition's tokens: the crate of the macro that wrote them, else the defining
+            // crate's.
+            let lo = match d.rules {
+                Rules::Body { lo, .. } => lo,
+                Rules::Single { args, .. } => args.0,
+            };
+            let ctx = self.toks.ctx.get(lo).copied().unwrap_or(0);
+            let cr = match self.hyg.dollar_crate_macro(ctx) {
+                Some(m) if (m as usize) < self.macros.len() => self.macros[m as usize].crate_id,
+                _ => d.crate_id,
+            };
+            if self.crates.get(cr as usize).is_some_and(|c| c.edition < 2021) {
+                flags |= crate::compile::CF_PAT_PARAM;
+            }
             compile_macro(&env, &mut prog, d.rules.clone(), flags)?;
         }
         Ok(prog)

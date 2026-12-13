@@ -1137,8 +1137,8 @@ Regression programs `tests/m4/f39`-`f43`, `tests/m7/d32`, `d33`.
   are two instances even when their values are equal (rustc's valtrees make them one). A generic argument's anonymous
   const is its value after its adjustments (`lower_anon_const`: `ety`; a const block's stays before them). A program's
   own `#[rustc_intrinsic] simd_shuffle_const_generic::<T, U, I>` is `simd_shuffle` with the indices of `I`
-  (`call.rs` `shuffle_const_generic`). `slice-const-param` still fails one line: the checker types `{ &[0x41, 0x41,
-  0x41, 0x41] }` as `&[i32; 4]` without the parameter's expected `&'static [u8]`.
+  (`call.rs` `shuffle_const_generic`). `slice-const-param` failed one line: the checker typed `{ &[0x41, 0x41,
+  0x41, 0x41] }` as `&[i32; 4]` without the parameter's expected `&'static [u8]` (done: `TYPES.md` rule 626).
 - **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
   the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
   room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the
@@ -1789,3 +1789,25 @@ copied into a temporary and its parts dropped, so a value with `Drop` was droppe
 `parenthesized!` writes `_ = $content;`). An assignee that assigns some parts from a place (`(a, _) = t`) still
 moves the whole place into a temporary and drops the rest at the statement, where rustc leaves the rest in `t`.
 
+
+### Const arguments and per-crate overflow checks (agent "constgen", 2026-12-13)
+
+Regression programs `tests/m4/f75`-`f78`, `tests/m10/c13`; checker rules 620-626 in `TYPES.md`.
+
+- **A reference in a const argument points at a copy** (`ceval.rs` `valtree_copy`, `place_expr.rs`
+  `const_param_value`): rustc turns a const argument into a valtree and back, so what it borrows from a static is a
+  fresh allocation (interned by content, as a const's memory): `foo::<BAR>()` with `const BAR: &usize = &FOO` gives
+  `X != &FOO` at `-C opt-level=0`. With optimizations LLVM merges that copy with the static again, so a build with
+  `opt-level` above 0 (`LibKrate::optimize`, from the driver's `Cfg::optimize`) keeps the value as evaluated
+  (tests/ui `statics/const_generics.rs`, both revisions).
+- **Overflow checks of the instantiating crate** (`inst.rs` `Key::inh`; `cx.rs` `inherit_ctx`, `takes_inh_ctx`,
+  `func_id`, `overflow_checks`): std's `#[rustc_inherit_overflow_checks]` code (`RangeFromIter::next`,
+  `Step::forward`, the integers' `Add::add`, the closures of `Sum`) checks as the crate whose codegen holds the
+  instance does. A non-generic fn of the user crate or a library lowers for its own crate; any other instance for the
+  crate that requested it. When that crate's `-C overflow-checks` is not the user crate's (a library built with the
+  other setting), the generic and inheriting std instances it requests are keys of their own (`inh`, in the
+  canonical form's first word and a `.inh` suffix of the symbol), lowered with that setting; their own requests carry
+  it on. A build whose crates agree has no such key, so nothing changes there. A binary operator on a generic operand
+  (`a + b` with `T: Add`, `T = u8` in the instance) is rustc's call of `<u8 as Add>::add`, so its arithmetic takes
+  the instantiating crate's checks, not the defining crate's (`expr_ops.rs` `binary`). The flat walk stops at such
+  instances and operators. tests/ui `iterators/rangefrom-overflow-2crates.rs`.

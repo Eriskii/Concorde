@@ -119,7 +119,7 @@ impl Cx<'_> {
             kind::CORO_SHIM if by_move => kind::CORO_MOVE_SHIM,
             k => k,
         };
-        Key { kind, def: e[1], args: cargs[..cargs.len() - 3].to_vec() }
+        Key::new(kind, e[1], cargs[..cargs.len() - 3].to_vec())
     }
 
     /// The upvar types of coroutine type `t` (its last argument, a tuple).
@@ -261,7 +261,7 @@ impl Fx<'_, '_, '_> {
             let l = fx.cx.ent(sig)[1];
             *fx.cx.list(l).last().ok_or("by-move future of a closure without a signature")?
         };
-        let f = fx.cx.func_id(fx.b.m, Key { kind: kind::CLOSURE, def: e[1], args: cargs[..cargs.len() - 3].to_vec() });
+        let f = fx.cx.func_id(fx.b.m, Key::new(kind::CLOSURE, e[1], cargs[..cargs.len() - 3].to_vec()));
         let ca = fx.addr(cpl);
         let mut vals = vec![(V::Sc(ca, TY_PTR), fx.cx.tcx().mk(tk::PTR_MUT, clo_ty, 0))];
         for (i, ft) in fx.field_tys(args_ty, 0)?.into_iter().enumerate() {

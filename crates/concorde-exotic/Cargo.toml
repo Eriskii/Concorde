@@ -12,6 +12,7 @@ concorde-codegen = { path = "../concorde-codegen" }
 concorde-gpu.workspace = true
 concorde-hw = { path = "../concorde-hw" }
 concorde-mk = { path = "../concorde-mk" }
+concorde-silicon = { path = "../concorde-silicon" }
 libc = "0.2"
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSData", "NSString", "NSError", "NSValue"] }

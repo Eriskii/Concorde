@@ -77,6 +77,7 @@ dependencies = [
  "concorde-gpu",
  "concorde-hw",
  "concorde-mk",
+ "concorde-silicon",
  "libc",
  "objc2",
  "objc2-foundation",

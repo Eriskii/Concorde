@@ -308,7 +308,12 @@ impl Cx<'_> {
             }
         }
         // A delegated fn is an `FN` (`deleg.rs`).
-        let (head, payload) = deleg::as_fn(ex, old).unwrap_or((a.head[i], a.payload[i]));
+        let (mut head, payload) = deleg::as_fn(ex, old).unwrap_or((a.head[i], a.payload[i]));
+        // A `mod name;` a macro wrote, whose file the expander parsed (`Expander::mod_root`): an inline module here.
+        let mod_file = if kd == k::MOD { ex.mod_root.get(&old).copied() } else { None };
+        if mod_file.is_some() {
+            head |= concorde_syntax::ast::F_INLINE << 16;
+        }
         let (ri, new) = self.push([head, parent, 0, a.tok_lo[i], a.tok_hi[i], payload, old, 0, 1]);
         if let Some(b) = base {
             self.item(b, new, queue);
@@ -328,6 +333,12 @@ impl Cx<'_> {
             self.body(root, new);
         } else {
             self.children(a.children(i), new);
+        }
+        if let Some(root) = mod_file {
+            let r = root as usize;
+            let (li, list) = self.push([k::ITEM_LIST as u32, new, 0, a.tok_lo[r], a.tok_hi[r], NONE, root, 0, 1]);
+            self.children(a.children(r), list);
+            self.rows[li][2] = self.n - list;
         }
         // A glob delegation: an `FN` per fn of its trait (`deleg.rs`), after its own children.
         if deleg::is_glob(ex, i) {

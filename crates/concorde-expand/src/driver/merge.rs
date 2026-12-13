@@ -232,7 +232,16 @@ impl Expander {
                 kills.push((i as u32, (i + self.arena.size[i] as usize) as u32));
                 continue;
             }
-            if self.arena.payload[i] != self.names.cfg {
+            let p = self.arena.payload[i];
+            if (p == concorde_lex::sym::S_TEST || p == self.names.bench) && self.test_attr_strips(i) {
+                // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`
+                // returns nothing unless the crate is built with `--test`): num-bigint's `#[test] fn test_u32_u128`
+                // calls a fn that only `cfg(test)` declares.
+                let item = self.arena.parent[i];
+                kills.push((item, self.arena.end(item as usize) as u32));
+                continue;
+            }
+            if p != self.names.cfg {
                 continue;
             }
             let (clo, chi) = self.attr_content(i);

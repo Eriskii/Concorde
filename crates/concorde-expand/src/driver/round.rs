@@ -415,8 +415,10 @@ impl Expander {
         derive_still.append(&mut self.derive_pending);
         self.derive_pending = derive_still;
         if outs.is_empty() {
+            // The files of `mod name;` declarations the last round's outputs made: another round expands them.
+            let loaded = self.load_macro_mods(syn)?;
             self.stats.push(st.clone());
-            return Ok(None);
+            return Ok(loaded.then_some(st));
         }
         outs.sort_by_key(|o| o.lo);
         let starts: Vec<u32> = outs.iter().map(|o| o.lo).collect();

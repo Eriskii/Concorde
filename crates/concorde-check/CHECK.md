@@ -117,7 +117,7 @@ const generics beyond the above (const expressions are compared unevaluated; gen
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
 `async gen` blocks, async closures, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
-`impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
+`impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested return-position `impl Trait` (argument position: TYPES.md rule 564), drop-related
 adjustments, dyn upcasting, the binder signatures of fn items' late-bound regions and of closures (`docs/TYPES.md` rules
 441-444: fn pointer and trait object types have theirs), `do yeet` inside a `try` block, a const variable bound only
 through a selection (`Foo::new().0 == [0; 10]` with `Foo<?N, [u8; ?N]>`: the solver does not bind the checker's const

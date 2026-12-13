@@ -93,6 +93,11 @@ impl Chk<'_> {
     }
 
     fn trait_applicable(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> bool {
+        self.trait_applies(bi, tr, pbind).is_some()
+    }
+
+    /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
+    fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
         let ng = self.w.gen_total[tr as usize] as usize;
         let mut args = vec![];
         for i in 0..ng {
@@ -115,7 +120,11 @@ impl Chk<'_> {
         if crate::dbg::on(crate::dbg::DEBUG) {
             eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
         }
-        matches!(st, Status::Ok | Status::Ambig)
+        match st {
+            Status::Ok => Some(true),
+            Status::Ambig => Some(false),
+            _ => None,
+        }
     }
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
@@ -172,12 +181,26 @@ impl Chk<'_> {
         let mut inh_all: Vec<(u32, u32)> = vec![];
         let mut assembly: Vec<u32> = steps.iter().map(|&(s, _)| s).collect();
         assembly.extend(self.receiver_steps(bi, &steps));
-        for s in assembly {
+        // So are the methods of the where-clauses on a type parameter of the chain (rustc's
+        // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
+        // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
+        // gives every `TypedValueParser` (clap's `AnyValueParser`).
+        let mut param_cands: Vec<(u32, u32, u32)> = vec![];
+        for &s in &assembly {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
             for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
                 if !inh_all.contains(&c) {
                     inh_all.push(c);
+                }
+            }
+            if self.kind(ss) == tk::PARAM {
+                for tr in self.param_bound_traits(bi, ss) {
+                    for &(t, item) in self.f.methods_by_name.get(&name).into_iter().flatten() {
+                        if t == tr && !param_cands.contains(&(t, item, ss)) {
+                            param_cands.push((t, item, ss));
+                        }
+                    }
                 }
             }
         }
@@ -244,6 +267,16 @@ impl Chk<'_> {
                     }
                     return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                 }
+                // (Their `Self` is that parameter: `self.endian()` on `&mut Self` is not `<&mut Self as Reader>`.)
+                for &(tr, item, param) in &param_cands {
+                    if self
+                        .xform_matches(item, adj)
+                        .is_some_and(|pb| pb.first().is_some_and(|&x| self.shallow(x) == param))
+                    {
+                        let pbind = vec![];
+                        return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps, pbind });
+                    }
+                }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
                 // candidate of an array before 2021, nor of a boxed slice before 2024: `array.into_iter()` iterates by
                 // reference there (the autoref'd `&[T; N]` impl).
@@ -252,14 +285,18 @@ impl Chk<'_> {
                     (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
                 };
                 let mut hits: Vec<(u32, u32)> = vec![];
+                let mut unproven = vec![];
                 for &(tr, item) in &tcands {
                     if skip_into_iter && tr == self.lang.into_iterator {
                         continue;
                     }
                     if let Some(pb) = self.xform_matches(item, adj)
-                        && self.trait_applicable(bi, tr, &pb)
+                        && let Some(proven) = self.trait_applies(bi, tr, &pb)
                     {
                         hits.push((tr, item));
+                        if !proven {
+                            unproven.push(tr);
+                        }
                     }
                 }
                 self.shadow_supertraits(&mut hits);
@@ -287,6 +324,19 @@ impl Chk<'_> {
                     if hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.phase < 1
+                    {
+                        self.probe_ambiguous = true;
+                        return None;
+                    }
+                    // A trait whose impl only the receiver's unknowns may make apply, while another trait in scope
+                    // has a method of this name: which one applies is not known yet (rustc has checked the receiver
+                    // by then). quote's `x.quote_into_iter()` on `RepInterp<?X>` took `RepIteratorExt` by value
+                    // through `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was the `&[u8; 2]` that only
+                    // `RepAsIteratorExt` takes (nested repetitions).
+                    if unproven.contains(&tr)
+                        && self.phase < 1
+                        && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                        && tcands.iter().any(|&(t2, _)| t2 != tr)
                     {
                         self.probe_ambiguous = true;
                         return None;

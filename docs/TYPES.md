@@ -1818,6 +1818,44 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     variable, which waits through phase 0 when the body is a reference) comes before a pattern of an unknown type
     takes its own type, as rustc checks a scrutinee before its patterns. `match it.next() { Some(E::A(_)) .. }` on
     `iter().map(|f| &f.m)` made the closure return `E`. M4 `f62_pattern_under_peeled_reference`.
+564. **An argument-position `impl Trait` in an associated-type binding of another is a synthetic parameter of its own**
+    (`prep/synth.rs`, `synth_params`): `items: impl IntoIterator<Item = impl Into<OsString>>` (clap_lex's `insert`) has
+    two, the inner after the outer ones; the outer's projection row names the inner parameter (rustc's nested universal
+    `impl Trait`). The inner one stayed an error type ("layout of [{unsupported:impl-trait}; 1]"). M4
+    `f62_nested_impl_trait_args`.
+565. **A type-relative path on a type parameter looks at the traits of its where-clauses first** (`fire_path.rs`,
+    `pathrel_on`, `param_bound_traits`; rustc's inherent candidates from the param env): `T::from(32u8)` with `T:
+    PrimInt` is `NumCast::from`, not the prelude's `From::from` that `impl<T> From<T> for T` also offers (num-bigint's
+    `biguint_shl`: "method not found: .unwrap on T"). M4 `f62_param_bound_items_first`.
+566. **So does a method call on a receiver whose autoderef chain holds a type parameter** (`probe.rs`, `param_cands`):
+    the methods of the parameter's where-clauses (elaborated) are candidates before the traits in scope, with `Self`
+    that parameter (`self.endian()` on `&mut Self` is `<Self as Reader>`, not `<&mut Self as Reader>`). In
+    `TypedValueParser::parse_ref_`'s default body, `self.parse_ref(..)` took `AnyValueParser::parse_ref`, the method of
+    a trait in scope that clap's blanket `impl<P: TypedValueParser<Value = T>> AnyValueParser for P` gives every
+    parser: the default method returned an `AnyValue` where its callers read a `u8` (SIGTRAP). M4
+    `f62_default_method_own_trait`.
+567. **A trait method whose impl only the receiver's unknowns may make apply waits while another trait in scope has a
+    method of that name** (`probe.rs`, `trait_applies`): in phase 0, a pick whose `trait: Ambig` evaluation is not
+    proven, on a receiver with variables, is ambiguous when `tcands` holds another trait. The nested repetition of
+    `quote!` (`$($($a)*)*`) called `quote_into_iter` on `RepInterp<?X>` and took `RepIteratorExt` by value through
+    `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was `&[u8; 2]`, which only `RepAsIteratorExt` takes
+    (tests/ui `proc-macro/quote/basic.rs`; M12 `p19_quote_nested_repetition`).
+568. **An argument whose formal type is a method parameter its obligations name as a trait argument waits for their
+    selection** (`fire_method.rs`, `args_wait_for_selection`; `fire_basic.rs`, `c = 3`): `fn join<S>(&self, sep: S)
+    where Self: Join<S>` with `sep: &String` waits in phase 0 and the first half of phase 1 (rule 563) for `[String]:
+    Join<?S>` to select `Join<&str>`, then deref-coerces (rustc selects pending obligations before it checks the
+    arguments). Unified at once, `?S = &String` made `Output` a `Vec<String>` (clap's `spec_vals`; "Display::fmt for
+    Vec<String>"). M4 `f62_argument_waits_for_selection`.
+569. **From phase 1 on, a reference coercion with an unknown source pointee decides it at once** (`fire_basic.rs`,
+    `unify_now`): the drain takes the last pair first, so of `m.fill(&mut g); m.take(&g)` (`&mut Vec<Id>`, `&[Id]`;
+    both waited through phase 0 for `g = Default::default()`) the later site decided `g` (`[Id]`, clap's
+    `_do_parse`). Now the first site in order does, as rustc checks them. M4 `f62_source_decided_in_order`.
+570. **A non-generic type alias in a field's or signature's type takes the alias's own rewritten type** (`prep/anon.rs`,
+    `Rw::walk`; aliases first, up to four rounds for aliases of aliases): the header lowering expands the alias, so
+    `state: consts::State512` with `type State512 = [u64; STATE_LEN]` had the error const of the alias's length,
+    which the field's own syntax (a path) cannot pair with an `ARRAY_LEN` (sha2: "array lengths of field state do not
+    match its type"). M4 `f62_alias_array_fields`.
+
 
 ## T5: const eval
 

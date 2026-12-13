@@ -126,6 +126,15 @@ A builtin called by a path among `concat!`'s arguments (`$crate::__private::stri
 bare name was recognized. A bare macro name looks for `#[macro_export]` macros in the crate's dependencies, not for
 their `macro` (2.0) items, except core's, alloc's and std's (`driver/scope.rs`, `exported`): proc_macro's builtin
 `quote` hid the `quote` crate's `quote!` from the proc-macro crates that import it.
+Outside `cfg(test)` (every crate but the one built with `--test`), a bare outer `#[test]` or `#[bench]` removes its fn
+(`merge.rs`, `cfg_chunk`; rustc's `expand_test_or_bench` returns nothing then): num-bigint's and clap's `#[test]` fns
+call items that only `cfg(test)` declares. A bare macro name that nothing else resolves is looked up through the
+crate's glob imports as `path::name` (`scope.rs`, after the renames and plain `use`s of the name): proc_macro's `macro
+quote` through `use proc_macro::*;` (tests/ui `proc-macro/quote/basic.rs`, `macro-quote-cond.rs`). A `mod name;`
+that a macro writes (libc's `prelude!()` declares `mod types;`) is no file the loader's module walk saw: once the rounds
+have nothing left, `load_macro_mods` reads `dir/name.rs` or `dir/name/mod.rs` (`dir` the directory of the module the
+declaration is in), lexes and parses it, links it under the declaration (`Expander::mod_root`) and the rounds go on;
+the front's splice emits its items as the `ITEM_LIST` of an inline module.
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may

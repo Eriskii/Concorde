@@ -313,8 +313,11 @@ impl Chk<'_> {
             let may_coerce =
                 matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
-            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
-            if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
+            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
+            // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
+            // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
+            // (`vec!["p", "q"].join(&dash)`: the array's element type is decided there, then `Join<&str>`).
+            if (p.c == 1 || p.c == 3) && (self.phase == 0 || (p.c == 3 && self.pat_hold)) && may_coerce {
                 return Fire::Wait;
             }
             // About to take the source's type for an unknown target: rustc has unified everything checked before
@@ -387,9 +390,11 @@ impl Chk<'_> {
                 // the object's trait decides it (`unsize_hint`) or the fallback does.
                 let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
                 if self.heads_compatible(sa, sb) && !arr_slice && !lit_to_dyn {
-                    if self.is_infer(sb) {
-                        // The target pointee is decided here: the next sites of this round see it, as rustc checks
-                        // arguments in order.
+                    if self.is_infer(sb) || self.is_infer(sa) {
+                        // The target pointee (or, from phase 1 on, the source's) is decided here: the next sites of
+                        // this round see it, as rustc checks arguments in order (the drain takes the last pair first:
+                        // `let mut g = Default::default(); m.fill(&mut g); m.take(&g)` made `g` the `[Id]` of `take`'s
+                        // `&[Id]`, not `fill`'s `Vec<Id>`; clap's `_do_parse`).
                         self.unify_now(a, b);
                     } else {
                         self.unify(a, b);

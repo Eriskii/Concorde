@@ -464,9 +464,8 @@ impl Fx<'_, '_, '_> {
     /// `_` leaves are dropped after the assignments.
     fn destructure_assign(&mut self, lhs: u32, rhs: u32) -> R<V> {
         // `_ = place;`, `(_, ..) = place;`: rustc's `let _ = place;` moves nothing out of a place (a wildcard binds
-        // nothing), so the place is evaluated (an index still checks its bounds) and stays as it is. syn's
-        // `parenthesized!` writes `_ = $content;` after taking the group's buffer: it was moved into a temporary and
-        // dropped, so every group of a syn parse reported "unexpected token".
+        // nothing), so the place is evaluated (an index still checks its bounds) and stays as it is (syn's
+        // `parenthesized!` writes `_ = $content;` and goes on using the group's buffer).
         if self.is_place(rhs) && self.tb.adj.get(&rhs).is_none_or(|a| a.is_empty()) && self.assigns_nothing(lhs) {
             self.place_raw(rhs)?;
             return Ok(V::Zst);

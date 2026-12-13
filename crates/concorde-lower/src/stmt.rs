@@ -456,7 +456,7 @@ impl Fx<'_, '_, '_> {
     /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.
     /// rustc's desugaring is `{ let result = match into_iter(head) { mut iter => loop { .. } }; result }`: the head's
     /// temporaries are dropped when the loop ends, by that `let`, also when the loop is a block's tail before edition
-    /// 2024 (they were dropped after the block's locals, as a tail's are).
+    /// 2024 (not after the block's locals, as a tail's are).
     #[allow(clippy::too_many_arguments)]
     pub fn for_loop(
         &mut self,

@@ -449,7 +449,7 @@ impl Fx<'_, '_, '_> {
         let (pl0, t0) = (pl, t);
         // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
         // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
-        // the reference itself (peeling it reached `Drain`, which has none: `[T; N]::map` was a stub).
+        // the reference itself (peeled, it would reach `Drain`, which has none: `[T; N]::map`).
         let own_ref_impl = match self.tb.callee.get(&n).cloned() {
             Some((_, a)) if !a.is_empty() && matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) => {
                 let s = self.mono(a[0])?;

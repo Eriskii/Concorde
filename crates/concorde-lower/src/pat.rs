@@ -129,8 +129,7 @@ impl Fx<'_, '_, '_> {
 
     /// The origin of a scrutinee place `p` (of type `t`) in the contents of a temporary box (`match *gbox(Some(d))
     /// { Some(x) => .. }`): a binding moves its part under the box's own flag (`BOX_STEP` paths, as for a local box), so
-    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it. The
-    /// contents' moved part was dropped again with the box before.
+    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it.
     fn box_temp_origin(&mut self, p: Pl, t: u32) -> Option<Origin> {
         let &(_, bpl, sz) = self.box_temps.iter().rev().find(|&&(b, _, _)| b == p.b)?;
         let whole = p.off == 0 && self.tl(t).is_ok_and(|tl| tl.size == sz);
@@ -258,9 +257,8 @@ impl Fx<'_, '_, '_> {
     pub fn test_variant(&mut self, pl: Pl, ty: u32, vi: usize, fail: Block) -> R<()> {
         let tl = self.tl(ty)?;
         // One variant laid out: the others are absent (uninhabited, `Err(_)` of a `Result<(), Infallible>`), and a
-        // pattern naming one of them never matches (the comparison of two constants below). It used to match always,
-        // so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first arm and trapped (`array::from_fn`'s
-        // `ControlFlow<NeverShortCircuitResidual, ()>`).
+        // pattern naming one of them never matches (the comparison of two constants below): `match r { Err(e) => match
+        // e {}, Ok(()) => .. }` takes the second arm (`array::from_fn`'s `ControlFlow<NeverShortCircuitResidual, ()>`).
         match tl.l.variants {
             concorde_layout::data::Variants::Single { index } if index == vi => return Ok(()),
             concorde_layout::data::Variants::Single { .. } | concorde_layout::data::Variants::Multiple { .. } => {}

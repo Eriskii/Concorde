@@ -117,8 +117,14 @@ type the oracle's mono items use. Add it.
   - ZST arguments are dropped from the signature. This is our own ABI, and it only has to be consistent with
     itself.
 - **`extern "C"`** (calls into libSystem, and std's `extern "C"` functions) follows AAPCS64 via the IR's
-  `Arg`/`ArgS`/`ArgF`/`ParamF`/`RetValF`. Homogeneous float aggregates and small structs are classified per AAPCS64
-  when they occur.
+  `Arg`/`ArgS`/`ArgF`/`ParamF`/`RetValF`. Aggregates by value in calls of foreign fns (`cabi.rs`, 2026-12-12
+  "sweep2"): a homogeneous float aggregate (one to four `f32`s or `f64`s, nesting flattened) in that many SIMD&FP
+  registers (`VLd` / `VSt`), any other one of at most 16 bytes as one or two words of its memory image in general
+  registers, a larger one by pointer to a caller-made copy; results back from `x0:x1` / `v0..v3`, or through memory
+  the caller gives in `x8` (`Insn` `mov x8, xN`); zero-sized ones are not passed. Every argument is made ready before
+  the first register is set. Not done: Rust `extern "C"` fns called from C with aggregates (they take the internal
+  ABI), an aggregate that no longer fits the remaining registers (an error), foreign statics of other libraries and
+  fn pointers to C-variadic foreign fns (`no body`; other foreign fns as values call through `lower_foreign_shim`).
 
 ## Expressions, places and drops
 
@@ -766,6 +772,88 @@ Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-c
   rigid), deref patterns, track_caller closures. `let b: Box<dyn Tr> = v.clone();` (a method call coerced) unifies the
   method's return variable with the target in the checker's phase 1, before the probe decides it (trait-upcasting
   `struct.rs`, `lifetime.rs`; checker).
+
+### M4 sweep of 2026-12-12, evening ("sweep2")
+
+- **Round 1** (main e719106, after front4's first merge; 20:04-20:34, with complete4's full sweep running beside it,
+  so two builds at a time shared the GPU lock): **2,880 pass of 3,411 counted (84.43%)**, 152 skipped, 3,259
+  attempted (88.37%). Build errors 248, wrong exit 83, wrong stdout 16, crashes 15, stubs reached 15, run timeouts 2.
+  Build wall time median 510 ms (under that load). Against lower2's full sweep (2,848): 35 more pass, 3 fewer, all
+  three front4's deliberate `unsupported:` errors (a `for await`, a fn delegation and a pin-ergonomics case had passed
+  by compiling the program without the construct). Results: `corpus/results/sweep2-r1.*`.
+- **The 531 cases that did not pass in round 1, by root cause and owner** (379 failing, 152 skipped; "fixed" counts
+  the ones that pass after this agent's fixes, from the reruns of round 2):
+
+  | cases | fixed | owner | root cause |
+  | ----- | ----- | ----- | ---------- |
+  | 188 | 0 | complete4 | checker / solver / expander: method probes (arbitrary self types, privacy, supertrait shadowing), `dyn` bindings (`Box<dyn DoubleEndedIterator<Item = isize>>` from an integer `vec!` left the literals `i32`), `for<'a>` binders (`BINDER`, `subtyping-impacts-selection`), unresolved paths, inference variables left at lowering, specialization (`ZipImpl`), splat, unexpanded macros and `STMT_MACRO`, metavariable expressions, hygiene, macro fragments (`deref!` patterns, `field_of!`), derives (`From`, packed `PartialEq`), CoerceMany of closures and fn items |
+  | 44 | 0 | lower3 | consts at compile time: generic const expressions, const parameters out of range, const heap, statics read by consts, discriminant expressions |
+  | 8 | 2 | lower3 | drop order leftovers (`drop/`, `let-else-drop-order`, `drop-trait-enum` timeout) |
+  | 8 | 0 | lower3 | SIMD (gather/scatter, reductions, `simd_shuffle` const indices) |
+  | 4 / 4 | 0 | lower3 | `try_as_dyn` soundness (lifetimes) / `ThinBox` |
+  | 29 | 0 | deleg | fn delegation 25, `for await` 2, pin ergonomics 2 |
+  | 59 | 52 | unowned | optimized builds (`-O`, `-C debug-assertions`, `-C overflow-checks`): skipped |
+  | 37 | 33 | unowned | `rust_test_helpers` (a C library): skipped |
+  | 36 | 0 | unowned | the libtest harness (`--test`): skipped |
+  | 20 | 0 | unowned | other flags and C libraries (frameworks, missing libraries, Windows, `-Z fmt-debug`, `--env-set`, `--extern`): skipped |
+  | 55 | 12 | unowned | lowering one-offs and wrong results (below) |
+  | 12 | 0 | unowned | async drop (`AsyncDrop` glue: `Foo::drop()` where `Foo::async drop()` is due) |
+  | 7 | 0 | unowned | coroutine and future layouts (`size_of_val` of futures, niches, overlapping locals) |
+  | 5 / 5 | 0 | unowned | backtraces (symbolication) / inline `asm!` |
+  | 3 | 2 | unowned | foreign fns the program defines itself (`#[no_mangle]`) |
+
+- **Fixed** (regression programs `tests/m4/f35`-`f43`, rule 200 in `TYPES.md`):
+  - **Optimized builds** (f35): the driver takes `-O`, `-C opt-level`, `-C debug-assertions`, `-C overflow-checks`
+    and `-Z ub-checks` with rustc's defaults; they set the user crate's `debug_assertions`, `overflow_checks` and
+    `ub_checks` cfgs, and without overflow checks (`Cx::overflow_checks`, per instance) the arithmetic of the user
+    crate's functions and closures and of std's `#[rustc_inherit_overflow_checks]` fns and closures (`Add::add`,
+    `Step::forward`, the closures of `Sum` / `Product`; a closure's attribute is the leaf before it in its parent)
+    wraps, shifts take their amount modulo the width, and `intrinsics::overflow_checks()` is false. std's other
+    functions still check, as in a debug build (rustc's std, built without overflow checks, wraps there: a difference
+    only for std code that overflows). The flat walk stops at functions without checks. The sweep passes the flags
+    instead of skipping 59 cases; 52 pass.
+  - **Native libraries** (f36): `-L` / `-l` and the user crate's `#[link(name = "..")]` (frameworks and `raw-dylib`
+    aside): `libNAME.dylib` from the `-L` directories (else `/usr/lib`, the shared cache's) is loaded by the
+    executable (`LC_LOAD_DYLIB`, bind ordinals 2..: `ModuleBuf::dylibs`, `import_lib`), and the imports libSystem
+    lacks bind to it; a library on disk is not loaded by the compiler, its exports are read from its export trie
+    (`concorde-driver` `native.rs`). Static archives are not linked. The sweep builds
+    `tests/auxiliary/rust_test_helpers.c` with clang as a dylib once (`corpus/work/native`) and passes `-L` to every
+    case, as compiletest does; a foreign fn the user crate defines itself (`#[no_mangle]`, `#[export_name]`) is called
+    directly (`Cx::exported_fn`).
+  - **C aggregates** (f41, `cabi.rs`, "Calling convention" above): 15 of the helper cases pass a struct by value.
+  - **Expected types of `if` / `match` / `loop` / blocks** (f37, rule 200): the arms coerced into the expression's
+    own variable, which the first arm decided, so `let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }`
+    unsized one arm only: std's `Debug for process::Output` printed a `&str` with `Vec<u8>`'s vtable (`stdout: []`),
+    a thin pointer read as a fat one crashed, `break &[17u32]` read three elements.
+  - **Or-patterns with guards** (f42): a failing guard retries the arm with the next combination of alternatives.
+  - **Compound assignments** (f43): builtin only where the checker saw scalars (generic `T: AddAssign` with `T = i32`
+    calls `add_assign`); an overloaded one borrows the left place before the right operand runs.
+  - **Literals and layout** (f38-f40): `f32` literals round once from their text (`9007199791611905.0`); `1f16` /
+    `2f128` are floats; `f16` / `f128` constants in patterns compare with `==`; `repr(align(0x10000))` (hex, octal,
+    binary, `_`); `derive(Hash)` of a one-variant enum hashes no discriminant.
+  - Testkit: compiletest's `rustc-env` / `unset-rustc-env` reach the build (`option_env!`).
+- **Round 2** (reruns of the 99 newly attempted cases and of every failing case, with the fixes through d9753d2):
+  **2,981 pass (87.39%)**, 56 skipped, 3,355 attempted (88.85%).
+- **Round 3** (full sweep at 4509bf1, 21:17-21:51, other agents' sweeps beside it): **2,986 pass of 3,411 counted
+  (87.54%; round 1: 2,880, +106, none fewer)**, 56 skipped, 3,355 attempted (89.00%). Build errors 250, wrong exit 70,
+  stubs reached 16, crashes 17, wrong stdout 14, run timeouts 2. Build wall time median 634 ms (under load). 32 cases
+  first failed because another agent's sweep of the same case removed the shared output directory mid-build
+  (`corpus/work/sweep-<key>`, now per process: `sweep-<key>-<pid>`) and were rerun; one build of
+  `macros/concat-rpass.rs` crashed the compiler (SIGSEGV on a worker thread) and passed when rerun: a
+  nondeterministic crash, not reproduced. Results: `corpus/results/sweep2-r3.*`.
+- **After round 3** (f44): a foreign fn used as a value (`indirect_call(get_x, s)`, `abs as unsafe extern "C" fn`)
+  is a function of the internal convention that calls it (`Fx::lower_foreign_shim`; not C-variadic ones);
+  `foreign-fn-with-byval` passes.
+- **Left, unowned** (by size): the libtest harness (`--test`, 36 skipped: `#[test]` fns become `TestDescAndFn`
+  consts and a generated `main` calls `test::test_main_static`; an expansion feature), async drop (12), coroutine
+  and future layouts (7), backtraces (5), `asm!` (5), huge stack frames (`huge-stacks`, `init-large-type`,
+  `issue-28950`: stack overflows rustc's optimizer avoids), foreign statics of other libraries and fn pointers to
+  C-variadic or `#[track_caller]` foreign fns (`static-mut-foreign`, `variadic-ffi`, `track-caller-ffi`), and one-offs: `type_name` of nested and verbose
+  types (3), `#[track_caller]` closures and async fns (3), `alloc_error_hook` (2), promoted constants of equal value
+  sharing an address (`mir_raw_fat_ptr`), `cast-rfc0401` (`&*p` of a dangling pointer read through), `unsized3-rpass`
+  (SIGBUS), `fn pointer to Virtual` (2), offset_of of tuples and slices (3), lowerer index panics (3), `many-closures`
+  (a stub per closure), `no_std` allocation (`__rdl_alloc`, 2), C-variadic definitions (`VaList`, 5), CRLF in
+  string literals.
 
 ## Intrinsics, shims and runtime pieces
 

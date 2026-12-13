@@ -12,10 +12,12 @@
 //!
 //! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros, C
 //! libraries other than libSystem and compiletest's `rust_test_helpers` (built with clang as a dylib the driver links:
-//! `test_helpers_dir`), the libtest harness (`--test`), and flags that change behavior in ways the driver
-//! has no option for. Optimized builds go to the driver's `-O` / `-C opt-level`, `-C debug-assertions` and
-//! `-C overflow-checks`. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
-//! debug info, lints, the next solver, ...) are ignored.
+//! `test_helpers_dir`), and flags that change behavior in ways the driver has no option for. `--test` goes to the
+//! driver (libtest's harness); the run gets the case's `run-flags` and one libtest thread, as the reference's does,
+//! and is compared the same way (libtest's `finished in` time masked). Optimized builds go to the driver's `-O` /
+//! `-C opt-level`, `-C debug-assertions` and `-C overflow-checks`. Unwinding (`needs-unwind`, `catch_unwind`) is
+//! attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR
+//! optimization levels, codegen units, LTO, debug info, lints, the next solver, ...) are ignored.
 //!
 //! Before every build the GPU tripwire (`$TMPDIR/concorde-gpu.tripped`, docs/ARCHITECTURE.md "GPU safety") is checked;
 //! once it exists no further build starts and the remaining cases are recorded as `not-run`.
@@ -355,7 +357,7 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
             args.push("-O".to_string());
         } else if f == "-g" || f == "--verbose" {
         } else if f == "--test" {
-            return Err("flag: --test (libtest harness)".into());
+            args.push("--test".to_string());
         } else if let Some(v) = value("-C") {
             let (name, val) = match v.split_once('=') {
                 Some((n, v)) => (n.replace('_', "-"), Some(v.to_string())),
@@ -385,6 +387,11 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
             };
             match name.as_str() {
                 n if Z_IGNORED.contains(&n) => {}
+                // The driver takes `-Z panic-abort-tests` (with `-C panic=abort`: each test in a child process).
+                "panic-abort-tests" => {
+                    args.push("-Z".to_string());
+                    args.push(name.clone());
+                }
                 // The driver takes `-Z ub-checks` (the user crate's `ub_checks` cfg).
                 "ub-checks" => {
                     args.push("-Z".to_string());
@@ -814,7 +821,11 @@ mod tests {
             ["--edition", "2015", "-C", "debug-assertions=no"]
         );
         assert_eq!(plan_of(&["-Copt-level=0"], "").unwrap(), ["--edition", "2015", "-C", "opt-level=0"]);
-        assert_eq!(plan_of(&["--test"], "").unwrap_err(), "flag: --test (libtest harness)");
+        assert_eq!(plan_of(&["--test"], "").unwrap(), ["--edition", "2015", "--test"]);
+        assert_eq!(
+            plan_of(&["--test", "-Zpanic-abort-tests"], "").unwrap(),
+            ["--edition", "2015", "--test", "-Z", "panic-abort-tests"]
+        );
         assert_eq!(plan_of(&["-Zfmt-debug=none"], "").unwrap_err(), "flag: -Z fmt-debug");
         assert!(plan_of(&[], "use std::panic::catch_unwind;").is_ok());
         assert!(plan_of(&["-C", "panic=unwind"], "").is_ok());

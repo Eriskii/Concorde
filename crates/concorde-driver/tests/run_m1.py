@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9|m11] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
@@ -11,7 +11,10 @@ panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace 
 drop-order programs (stderr compared as for m6). m8 (std) holds the coroutine and async programs (stderr compared as
 for m6). m9 (std) holds programs that print backtraces: they run with `RUST_BACKTRACE=1` and stderr is compared with the
 frames' names (thread ids taken out, as for m6), but not their `at file:line` lines (std's line tables come from
-DWARF, which our executables do not have). A program names its edition with `//@ edition: N` (default 2021), or
+DWARF, which our executables do not have). m11 (std) holds test programs: both compilers build them with `--test` (the
+libtest harness) and they run with `--test-threads=1` and their `//@ run-flags: ..`; stdout is compared with libtest's
+`finished in` time and the thread ids of captured panic messages taken out. A program names its edition with
+`//@ edition: N` (default 2021), or
 several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`;
 `//@ compile-flags: ..` are given to both compilers (`-C panic=abort`).
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
@@ -49,6 +52,12 @@ def norm_bt(b):
     s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
     return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
 
+def norm_test(b):
+    """libtest's stdout (m11) without the run time (`finished in 0.00s`) and the thread ids of the panic messages it
+    captured."""
+    s = re.sub(rb"finished in \d+\.\d+s", b"finished in $TIME", b)
+    return re.sub(rb"(thread '[^']*') \(\d+\)", rb"\1", s)
+
 def main():
     args = sys.argv[1:]
     out = None
@@ -80,10 +89,17 @@ def main():
         name = p[:-3] + ("@" + edition if several else "")
         src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7", "m8", "m9") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        std_sets = ("m3", "m4", "m5", "m6", "m7", "m8", "m9", "m11")
+        flags = [] if pset in std_sets else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `//@ compile-flags: -C panic=abort`: flags both compilers get.
         m = re.search(r"^//@ compile-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
         extra = m.group(1).split() if m else []
+        # m11: test programs, built with `--test` and run single-threaded with their `//@ run-flags`.
+        run_args = []
+        if pset == "m11":
+            extra = ["--test"] + extra
+            m = re.search(r"^//@ run-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
+            run_args = ["--test-threads=1"] + (m.group(1).split() if m else [])
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
@@ -93,9 +109,11 @@ def main():
                 break
         if rc != 0:
             fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
-        # m9: backtraces printed (`RUST_BACKTRACE=1`).
+        # m9: backtraces printed (`RUST_BACKTRACE=1`); m11: libtest's unstable options allowed (`RUSTC_BOOTSTRAP=1`).
         penv = dict(os.environ, RUST_BACKTRACE="1") if pset == "m9" else None
-        rrc, rout, rerr = run([ref], env=penv)
+        if pset == "m11":
+            penv = dict(os.environ, RUSTC_BOOTSTRAP="1")
+        rrc, rout, rerr = run([ref] + run_args, env=penv)
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
             fails.append((name, "rustc's build timed out")); continue
@@ -114,7 +132,9 @@ def main():
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
             fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue
-        mrc, mout, merr = run([mine], env=penv)
+        mrc, mout, merr = run([mine] + run_args, env=penv)
+        if pset == "m11":
+            rout, mout = norm_test(rout), norm_test(mout)
         stages = {}
         for l in cerr.splitlines():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)

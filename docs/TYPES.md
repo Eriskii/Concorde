@@ -1585,6 +1585,13 @@ lifetimes), and fn items of an impl or declared inside an impl's fn through the 
 parameters (`Bar<_>::foo::f`, `<S<_> as Tr>::f`). Not done: `for<'a> fn(&'a u32)` prints `fn(&u32)` (higher-ranked fn
 pointers are not types of their own here).
 
+Further items of check7's (rule numbers 320-339 being used up):
+
+- **`derive(PartialEq)` of a `#[repr(packed)]` struct** (`concorde-expand` `derive/impls.rs`; `ItemInfo::packed`
+  from the `repr` attribute) matches `(*self, *other)` and compares the fields by value, rustc's `{ self.0 } == {
+  other.0 }` (it compared references into the packed struct, which can be misaligned: tests/ui
+  `deriving-with-repr-packed-3`).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

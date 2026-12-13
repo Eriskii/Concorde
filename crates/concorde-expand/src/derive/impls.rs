@@ -198,8 +198,11 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                         .iter()
                         .filter(|v| !v.fields.is_empty())
                         .map(|v| {
+                            // A packed struct's fields are compared by value (rustc's `{ self.0 } == { other.0 }`):
+                            // a reference to one may be misaligned.
+                            let star = if i.packed { "" } else { "*" };
                             let conds: Vec<String> =
-                                (0..v.fields.len()).map(|k| format!("*__self_{k} == *__arg1_{k}")).collect();
+                                (0..v.fields.len()).map(|k| format!("{star}__self_{k} == {star}__arg1_{k}")).collect();
                             format!(
                                 "({}, {}) => {}",
                                 pat(v, n, e, "__self_"),
@@ -210,6 +213,8 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                         .collect();
                     let m = if arms.is_empty() {
                         "true".to_string()
+                    } else if i.packed && !e {
+                        format!("match (*self, *other) {{ {} }}", arms.join(", "))
                     } else if i.variants.iter().all(|v| !v.fields.is_empty()) && !e {
                         format!("match (self, other) {{ {} }}", arms.join(", "))
                     } else {

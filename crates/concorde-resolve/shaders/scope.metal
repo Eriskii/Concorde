@@ -58,6 +58,35 @@ inline uint block_item(
     return 0u;
 }
 
+// The crate an `extern crate x [as y];` declared directly in block `blk` binds under `name` (its alias, else its
+// crate name) in the type namespace: that crate's root (`self`: the body's crate `cr`). Twin: `twin::scope`.
+inline uint block_extern_crate(
+    thread const Tab& t, thread const Arena& a, uint blk, uint name, uint cr, thread RFuel& ovf
+) {
+    uint end = blk + a.size[blk];
+    uint f = 0u;
+    uint r = 0u;
+    bool out = false;
+    for (uint c = blk + 1u; c < end && !out; c += a.size[c]) {
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
+        if (kind_of(a.head[c]) != K_EXTERN_CRATE) continue;
+        // The alias (a `NAME` child), else the crate's name.
+        uint own = a.payload[c];
+        uint end2 = c + a.size[c];
+        for (uint g = c + 1u; g < end2; g += a.size[g]) {
+            if (!rtake(ovf, ++f > FUEL_KIDS)) { out = true; break; }
+            if (kind_of(a.head[g]) == K_NAME) own = a.payload[g];
+        }
+        if (out) break;
+        if (own != name) continue;
+        uint src = a.payload[c];
+        uint target = (src == SYM_SELF_LOWER) ? cr : ext_find(t, cr, src, ovf);
+        if (target != NONE) r = res_make(RC_DEF, t.croot_def[target]);
+        break;
+    }
+    return r;
+}
+
 // Whether block `blk` declares an item or a `use` (every child is looked at).
 inline bool block_has_scope_items(thread const Arena& a, uint blk, thread RFuel& ovf) {
     uint end = blk + a.size[blk];
@@ -248,6 +277,7 @@ __attribute__((noinline)) FirstF scope_first_ool(
     uint fl = 0u;
     for (uint r = nb; r > 0u && first == 0u; r--) {   // at most BODY_BLOCKS
         first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
+        if (first == 0u && ns0 == NS_TYPE) first = block_extern_crate(t, a, blocks[r - 1u], w0, cr, ovf);
         if (first == 0u)
             first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, false, d, m, cr, ed, tok_ctx, ctx_crate, hy,
                               ovf);

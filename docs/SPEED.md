@@ -1702,6 +1702,27 @@ process ends before it is used; a later change could skip the boot for library b
 The std hello is unchanged: 222.3 ms on main (3d787a7) against 221.5 ms here (total - ctx, medians of 15 interleaved
 builds, load 20), and the two executables are byte-identical.
 
+## Cargo (2026-12-13, agent "cargo", measured only)
+
+`RUSTC=concorde cargo build` (docs/ARCHITECTURE.md, "Cargo") runs one Concorde process per crate: each library writes
+its manifest and dep-info and compiles nothing (no GPU boot: about 5 ms, of which the dep-info's module walk is 2-3 ms
+for regex-syntax's 30 files, process start 2.4 ms), and the program's process compiles everything (the std graph, the
+libraries, the program) as `concorde build` does. A build script is a program too: one more full build before the
+crates that use it. The corpus (`crates/concorde-driver/tests/cargo/`, `tools/cargo_corpus.py --runs 3`, medians of
+three interleaved clean builds per compiler, load average 14-16, other agents' GPU jobs sharing the lock):
+
+| | rustc (prebuilt std) | Concorde (std from source every build) |
+| --- | --- | --- |
+| clean `cargo build`, programs with 1-3 dependencies | 221-712 ms | 474-745 ms |
+| hashbrown 0.17 (23,768 lines) | 712 ms | 548 ms |
+| a build script (two full builds: the script, then the program) | 386 ms | 1,341 ms |
+| no-op rebuild (Cargo's freshness check only) | 16-30 ms | 15-20 ms |
+
+rustc's clean builds compile only the dependencies (std is prebuilt), and their time grows with the dependencies'
+size; Concorde's are its std hello plus the libraries' code, about 0.5 s whatever the dependencies, so a program with
+heavier dependencies (hashbrown) is already faster to build. Every library invocation is cheap, so Cargo's parallelism
+does not matter; the program's one process is the whole cost (`RESULTS.md` there has the per-program table).
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

@@ -1,0 +1,12 @@
+[package]
+name = "c14_strsim_heck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+strsim = "=0.11.1"
+heck = "=0.5.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

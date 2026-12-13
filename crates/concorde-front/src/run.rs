@@ -348,10 +348,10 @@ pub fn run_with<R: Send>(
     let mut harness_crate = None;
     if let Some(abort) = opts.harness {
         let _span = trace::span("front: test harness");
-        // The crate under test is the user crate (an empty root file has no nodes, so no crate: rustc's harness would
-        // still run its zero tests).
+        // The crate under test is the user crate, the last one loaded (the libraries before it are user crates too;
+        // an empty root file has no nodes, so no crate: rustc's harness would still run its zero tests).
         let user =
-            ld.crates.iter().position(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
+            ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
         let krate = user.ok_or("--test: the crate under test is empty (no tokens), which is not supported")? as u16;
         ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate, abort })?;
         harness_crate = Some(krate);

@@ -57,6 +57,8 @@ pub struct Cfg {
     /// default, makes `file!` and panic locations show the remapped path).
     pub remap: Vec<(String, String)>,
     pub remap_scope: Option<String>,
+    /// `-C metadata`: the user crate's disambiguator in symbols (`libs::disambiguator`).
+    pub metadata: Vec<String>,
     pub threads: usize,
 }
 
@@ -133,7 +135,8 @@ fn free_world() -> bool {
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
+/// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
+pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
@@ -159,7 +162,7 @@ fn check_on_gpu() -> bool {
     std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
 }
 
-fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
+fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
     if check_on_gpu() {
         // The type checker's kernels compile on the boot threads while the front half runs.
         concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
@@ -277,18 +280,32 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let user = user_crate(&dump)?;
     // The library crates' indices among the loaded crates (the front leaves out crates that were not loaded).
     let lib_ids = lib_crates(&world.ld, graph.libs.len());
+    // The files of the user crate (the loader's last crate): what its dep-info lists.
+    let user_files = {
+        let last = world.ld.crates.len().saturating_sub(1);
+        let files = world.ld.files.iter().filter(|f| f.crate_id as usize == last).map(|f| f.path.clone());
+        let data = world
+            .ld
+            .data
+            .iter()
+            .filter(|d| world.ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
+        files.chain(data.map(|d| d.path.clone())).collect()
+    };
     // The user crate's entry first (its `Location` paths), then the libraries'.
+    let name = opts.user.as_ref().map_or("", |u| u.name.as_str());
     let user_entry = concorde_lower::inst::LibKrate {
         krate: user,
         file: shown.clone(),
         root: abs.clone(),
         overflow_checks: cfg.overflow_checks,
+        disambiguator: crate::libs::disambiguator(name, &cfg.metadata),
     };
     let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
         .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
             let krate = (*id)?;
             let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
-            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks })
+            let disambiguator = crate::libs::disambiguator(&m.name, &m.metadata);
+            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator })
         }))
         .collect();
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
@@ -815,7 +832,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
     std::mem::forget((m, p.facts, p.sworld, gpu));
-    Ok(())
+    Ok(user_files)
 }
 
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed

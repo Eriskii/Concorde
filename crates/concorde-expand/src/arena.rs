@@ -54,6 +54,8 @@ pub mod k {
     /// `Expander::formats`). Not produced by the parser.
     pub const E_FORMAT_ARGS: u16 = 150;
     pub const E_FIELD_INIT: u16 = 142;
+    pub const ARM: u16 = 133;
+    pub const E_USE: u16 = 151;
 }
 
 pub const NONE: u32 = u32::MAX;

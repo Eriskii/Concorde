@@ -1,0 +1,11 @@
+[package]
+name = "b03_num_traits"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+num-traits = "=0.2.19"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -3,8 +3,8 @@
 #
 #   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
 #
-# Builds the driver, check and front examples, then runs M1-M8, M10 (several crates) and M11 (test programs built with
-# `--test`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
+# Builds the driver, check and front examples, then runs M1-M8, M10 (several crates), M11 (test programs built with
+# `--test`) and the Cargo corpus's gate set (real crates, `cargo build` with Concorde as `$RUSTC`), the std hello (two builds byte-identical, the program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
 # set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
 set -uo pipefail
 
@@ -40,6 +40,14 @@ for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do
     echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')"
     echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 done
+
+tripped
+# Real crates through Cargo, Concorde as `$RUSTC`, against rustc's builds of the same programs (`tools/cargo_corpus.py`;
+# the `gate` set, its target directories removed after each program).
+python3 crates/concorde-driver/tools/cargo_corpus.py --set gate --out "$OUT/cargo" >"$OUT/cargo.log" 2>&1
+line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/cargo.log" | tail -1)
+echo "cargo: ${line:-no summary line (see $OUT/cargo.log)} $(grep -E '^  FAIL' "$OUT/cargo.log" | awk '{print $2}' | tr '\n' ' ')"
+echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 
 tripped
 hello="$ROOT/examples/hello_m3.rs"

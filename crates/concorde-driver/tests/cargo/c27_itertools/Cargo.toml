@@ -1,0 +1,11 @@
+[package]
+name = "c27_itertools"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+itertools = "=0.14.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -1,0 +1,12 @@
+[package]
+name = "c35_slab_lru"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+slab = "=0.4.12"
+lru = "=0.19.2"
+
+# Not a member of the Concorde workspace.
+[workspace]

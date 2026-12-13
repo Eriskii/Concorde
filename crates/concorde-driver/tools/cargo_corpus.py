@@ -21,8 +21,12 @@ CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
 # The programs gates.sh builds (`--set gate`): small, and between them libraries named like std-graph crates (`memchr`,
 # `hashbrown`: the crate disambiguator), macros across crates, `#[cfg]` on call arguments (ryu), `expr` fragments
-# without separators (hex), and a build script with generated code, cfgs and env.
-GATE = ["b01_build_script", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags", "c10_hashbrown", "c12_hex_base64"]
+# without separators (hex), and a build script with generated code, cfgs and env; and (agent "corpus") a 2015 build
+# script dependency with a `let` struct pattern (memoffset), a static's length naming a const of its fn (crossbeam),
+# arrays without an expectation (either), an 8064-element static (unicode-ident), `Lazy<T, F>`'s deref obligation
+# (once_cell), and a `Log` impl (log).
+GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags",
+        "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log"]
 
 
 def cargo_path():

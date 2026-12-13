@@ -156,15 +156,6 @@ pub fn out(rig: &Rig) -> Result<concorde_gpu::GpuBuffer<u32>, String> {
     rig.buffer(Mem::Shared, 4)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_names_are_distinct() {
-        let names: std::collections::HashSet<_> = super::How::ALL.iter().map(|h| h.name()).collect();
-        assert_eq!(names.len(), 4);
-    }
-}
-
 /// Keeps a one-thread lease (`mk_count` of variant 0: 10,000 steps, 10 ms by construction, about 4 ms in practice)
 /// running back to back on a queue of its own, two in flight, until dropped: is a round trip faster when the GPU
 /// is never idle?
@@ -225,5 +216,14 @@ impl Drop for Awake {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_names_are_distinct() {
+        let names: std::collections::HashSet<_> = super::How::ALL.iter().map(|h| h.name()).collect();
+        assert_eq!(names.len(), 4);
     }
 }

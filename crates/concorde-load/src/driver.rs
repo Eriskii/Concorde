@@ -195,7 +195,7 @@ impl Loader {
                 Err(crate::stream::StreamError::Fail(e)) => return Err(e),
                 Err(crate::stream::StreamError::Mismatch(why)) => {
                     // Token discovery and the arena disagree: do it the slow, exact way.
-                    if std::env::var_os("CONCORDE_LOAD_TRACE").is_some() {
+                    if concorde_cpu::trace::front("") {
                         eprintln!("concorde-load: streaming load dropped: {why}");
                     }
                     let mut o = ld.st.opts.clone();

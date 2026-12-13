@@ -120,6 +120,73 @@ fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
     assert!(!g.recs.iter().any(|r| text(r[0]) == "Spec" && r[0] > nodes[nodes.len() - 1]), "h's local type");
 }
 
+/// A module declared in a body (syn's `custom_keyword!` in thiserror's `mod kw` inside a fn): the headers of its items
+/// resolve in it, not in the blocks around it; kernels equal the twin, records equal the full pass's (the first, tiny
+/// GPU run of the changed kernel, GPU safety rule 0).
+#[test]
+fn header_pass_in_a_module_declared_in_a_body() {
+    let src = format!(
+        "{PRELUDE} pub struct Tp; fn f() {{
+            struct Outer;
+            mod kw {{
+                pub struct Tp(pub u8);
+                pub fn mk(x: Tp) -> self::Tp {{ x }}
+                pub fn bad() -> Outer {{ loop {{}} }}
+                pub mod deeper {{ pub fn up() -> super::Tp {{ loop {{}} }} }}
+                const _: () = {{ impl Tp {{ pub fn get(&self) -> Tp {{ Tp(self.0) }} }} }};
+            }}
+            fn g() -> Tp {{ Tp }}
+        }}"
+    );
+    let stack = Stack::new().unwrap();
+    let dir = tmp_dir("heads-mod");
+    let corpus =
+        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+    let nodes = corpus.body_nodes();
+    let input = corpus.input();
+    let a = &corpus.parsed.ast;
+    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
+    let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
+    let fbuf = stack.ctx.upload_slice(&flags).unwrap();
+    let ta = twin::arena(&input.arena, input.hygiene);
+    let g = r.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
+    let tw = twin::resolve_heads(&r, &ta, &flags, &nodes, 1);
+    assert_eq!(g.off, tw.off);
+    assert_eq!(g.recs, tw.recs);
+    assert_eq!(g.status, tw.status);
+    let full = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
+    for rec in &g.recs {
+        assert!(full.recs.contains(rec), "header record {rec:?} is not the full pass's");
+    }
+    let text = |n: u32| {
+        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
+        (lo..hi).map(|t| corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
+    };
+    // The struct `kw::Tp` and the crate root's `Tp` are told apart by their defs' nodes: the module's is later.
+    let tp_kw = g.recs.iter().filter(|r| text(r[0]) == "self::Tp").map(|r| r[1]).next().expect("self::Tp");
+    let got: Vec<(String, bool)> = g
+        .recs
+        .iter()
+        .filter(|r| ["Tp", "self::Tp", "super::Tp", "Outer"].contains(&text(r[0]).as_str()))
+        .map(|r| (text(r[0]), r[1] == tp_kw))
+        .collect();
+    eprintln!("header records: {got:?}");
+    let want = [
+        ("Tp", true),
+        ("self::Tp", true),
+        ("Outer", false),
+        ("super::Tp", true),
+        ("Tp", false),
+        ("Tp", true),
+        ("Tp", true),
+    ];
+    let want: Vec<(String, bool)> = want.iter().map(|(a, b)| (a.to_string(), *b)).collect();
+    assert_eq!(got, want);
+    let outer = g.recs.iter().find(|r| text(r[0]) == "Outer").unwrap();
+    assert!(outer[1] == 0 || concorde_resolve::consts::res::class(outer[1]) == concorde_resolve::consts::res::ERR);
+}
+
 /// The header pass in one command buffer committed right behind the resolver's first (`body_heads_begin`, as
 /// `concorde-front`'s chain does) gives the records, status words and merged header path table of the two-buffer pass
 /// after a finished resolution.

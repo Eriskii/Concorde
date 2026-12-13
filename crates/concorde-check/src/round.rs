@@ -183,6 +183,7 @@ impl<'w> Chk<'w> {
             target: vec![NONE; nn],
             has_break: vec![false; nn],
             phase: 0,
+            pat_hold: false,
             const_seen: false,
             const_vars: vec![],
             closure_count: FxMap::default(),
@@ -349,6 +350,9 @@ impl<'w> Chk<'w> {
         self.stats.rounds = r0;
         let mut total = r0;
         self.phase = 1;
+        self.pat_hold = true;
+        total += self.rounds();
+        self.pat_hold = false;
         total += self.rounds();
         self.fallback();
         self.phase = 2;

@@ -1792,6 +1792,33 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
     M4 `f54_borrowed_tuple_arrays`.
 
+### Real crates, continued (agent "corpus2", 2026-12-13; rules 560-579 are corpus2's)
+
+560. **An array pattern without `..` fixes an array length that is not a value** (`fire_pat.rs`, `PAT_SLICE`; rustc's
+    `check_array_pat_len`, which equates the pattern's array type with the expected one): `tokens.last_chunk()`
+    against `Some([TokenTree::Punct(p), TokenTree::Punct(q)])` (thiserror-impl's `follows_path_sep`) left the callee's
+    `const N` a const variable ("array length of [u8; {const-error}] is not a value"). M4
+    `f62_bool_const_args_slice_pattern_len`. (Const generics are agent "constgen"'s from here on.)
+561. **`true` / `false` as a const argument are `bool` values on both sides** (`lower_ty.rs`, `len_const`; concorde-lower
+    `ceval.rs`, `eval_consts`): the header lowering writes them `[VALUE, bool, 0/1]` (`const_leaf`), a body path's
+    `HasIterator::<false>` (also `{ false }`, braces peeled as the header does) was an anonymous const that unifies
+    with anything, so `HasIterator<false> | HasIterator<true>` matched all four of quote's `BitOr` impls and every
+    `quote!` repetition's `has_iter` stayed a variable ("layout of _" in thiserror's `to_tokens`, `impl_enum`,
+    `fields_pat`). Lowering's value of a `bool` const item or anonymous const is `bool`-typed too (it was `usize`, so
+    `impl Check<true> for Has<true>` did not match `Has<F>`). A const item as the argument is still not evaluated by
+    the checker (`Has::<F> | Has::<T>` stays ambiguous).
+562. **A pattern under a peeled reference waits for the type it matches** (`fire_pat.rs`): rustc resolves the
+    expected type structurally at every peel, so after peeling a known `&` an unknown inner type makes the pattern
+    wait (phase 0 and the first half of phase 1), as deref patterns already did. `match it.peek() { Some(E::A(_)) .. }`
+    on `fields.iter().map(|f| &f.member).peekable()` unified the closure's return variable with `E` (the `Item` under
+    `peek`'s `&`), so the scrutinee was `Option<&E>`, not `Option<&&E>`: the match read a pointer as the discriminant
+    (thiserror-impl's `fields_pat` took the `Named` arm for a tuple variant; the macro host died with SIGBUS).
+563. **Phase 1 runs twice, patterns of an unknown type held in the first** (`round.rs`, `Chk::pat_hold`; the GPU
+    driver's `Stepper` the same): what phase 1 decides about expressions (a closure body's coercion to its return
+    variable, which waits through phase 0 when the body is a reference) comes before a pattern of an unknown type
+    takes its own type, as rustc checks a scrutinee before its patterns. `match it.next() { Some(E::A(_)) .. }` on
+    `iter().map(|f| &f.m)` made the closure return `E`. M4 `f62_pattern_under_peeled_reference`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

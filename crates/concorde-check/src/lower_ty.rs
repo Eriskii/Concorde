@@ -184,10 +184,28 @@ impl Chk<'_> {
     /// by lowering), else the error const (no const evaluation here).
     pub fn len_const(&mut self, bi: usize, l: u32) -> u32 {
         let b = self.bodies[bi];
-        let e = if matches!(b.kind[l as usize], k::ARRAY_LEN | k::CONST_ARG) { b.children(l).next() } else { Some(l) };
+        let mut e =
+            if matches!(b.kind[l as usize], k::ARRAY_LEN | k::CONST_ARG) { b.children(l).next() } else { Some(l) };
+        // `{ 4 }`, `{ false }`: one pair of braces around a literal, as the header lowering strips them.
+        if let Some(x) = e
+            && b.kind[x as usize] == k::E_BLOCK
+            && b.fl(x) == 0
+            && let [s] = b.kid_list(x)[..]
+            && b.kind[s as usize] == k::STMT_EXPR
+            && let [c] = b.kid_list(s)[..]
+            && b.kind[c as usize] == k::E_LIT
+        {
+            e = Some(c);
+        }
         if let Some(e) = e {
             if let Some(n) = self.lit_len(bi, e) {
                 return self.const_usize(n);
+            }
+            // `true` / `false` as the header lowering writes them (`const_leaf`): impls told apart by a bool argument
+            // (quote's `HasIterator<false> | HasIterator<true>`) select by it.
+            if b.kind[e as usize] == k::E_LIT && b.lit[e as usize] == crate::ast::lit::BOOL {
+                let v = self.bodies[bi].litval[e as usize] as u32;
+                return self.s.tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::BOOL, v, 0]);
             }
             if matches!(b.kind[e as usize], k::E_PATH | k::TY_PATH) && self.is_const_path(bi, e) {
                 return self.const_of_def(res::payload(b.res[e as usize]));

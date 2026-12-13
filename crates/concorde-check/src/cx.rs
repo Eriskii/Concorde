@@ -249,6 +249,10 @@ pub struct Chk<'w> {
     pub has_break: Vec<bool>,
     /// 0 normal rounds; 1.. fallback phases (see `round`).
     pub phase: u8,
+    /// Phase 1 runs twice: first with patterns of an unknown type still waiting (`true`), so that what phase 1
+    /// decides about the expressions they match (a closure's return type, a coercion's) comes first, as rustc checks a
+    /// scrutinee before its patterns; then with them released.
+    pub pat_hold: bool,
     pub const_seen: bool,
     /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
     pub const_vars: Vec<u32>,

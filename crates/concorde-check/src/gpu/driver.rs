@@ -308,7 +308,9 @@ impl Stepper {
             0 => {
                 chk.stats.rounds = self.r;
                 chk.phase = 1;
+                chk.pat_hold = true;
             }
+            1 if chk.pat_hold => chk.pat_hold = false,
             1 => {
                 chk.fallback();
                 chk.phase = 2;

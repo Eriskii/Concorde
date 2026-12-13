@@ -133,7 +133,7 @@ impl Chk<'_> {
         let t = self.s.tcx.subst(t, args);
         let l = self.list(self.ent(t)[1]);
         let n = l.len();
-        let ins: Vec<u32> = l[1..n - 1].to_vec().into_iter().map(|x| self.norm_aliases(bi, x)).collect();
+        let ins: Vec<u32> = l[1..n - 1].iter().map(|&x| self.norm_aliases(bi, x)).collect();
         let out = self.norm_aliases(bi, l[n - 1]);
         Some((ins, out))
     }

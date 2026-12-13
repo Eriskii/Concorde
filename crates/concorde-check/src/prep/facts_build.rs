@@ -24,10 +24,12 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 /// caller computes on other threads and after the solver world.
 pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
-    let mut f = Facts::default();
-    f.parents = d.defs.iter().map(|x| x.parent).collect();
-    f.names = d.defs.iter().map(|x| x.name).collect();
-    f.module_of = d.defs.iter().map(|x| x.module).collect();
+    let mut f = Facts {
+        parents: d.defs.iter().map(|x| x.parent).collect(),
+        names: d.defs.iter().map(|x| x.name).collect(),
+        module_of: d.defs.iter().map(|x| x.module).collect(),
+        ..Default::default()
+    };
     let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
     let in_impl = |x: &concorde_resolve::output::Def| {
         matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)

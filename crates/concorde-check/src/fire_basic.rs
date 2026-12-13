@@ -491,7 +491,7 @@ impl Chk<'_> {
             self.unify(p.a, p.b);
             return Fire::Done;
         }
-        return Fire::Wait;
+        Fire::Wait
     }
 
     /// `fire_coerce` with the source known and the target still a variable.
@@ -578,7 +578,7 @@ impl Chk<'_> {
             }
         }
         self.unify(from, to);
-        return Fire::Done;
+        Fire::Done
     }
 
     /// `fire_coerce` from a reference to a reference.

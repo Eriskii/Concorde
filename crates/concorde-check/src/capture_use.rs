@@ -227,10 +227,8 @@ impl<'a, 'w> Vis<'a, 'w> {
                     let ot = self.ty(op);
                     let p = self.cat(op);
                     let builtin = self.c.builtin_deref(ot).is_some();
-                    if !builtin {
-                        if let Some(p) = p {
-                            self.borrow(&p, if mc { MUT } else { IMM });
-                        }
+                    if !builtin && let Some(p) = p {
+                        self.borrow(&p, if mc { MUT } else { IMM });
                     }
                     self.walk(op, builtin && mc);
                 } else {
@@ -241,10 +239,10 @@ impl<'a, 'w> Vis<'a, 'w> {
             k::E_INDEX => {
                 let bt = self.cat(kids[0]);
                 let it = self.ty(kids[1]);
-                if let Some(p) = bt {
-                    if !(matches!(self.c.kind(p.ty()), tk::ARRAY | tk::SLICE) && self.c.kind(it) == tk::UINT) {
-                        self.borrow(&p, if mc { MUT } else { IMM });
-                    }
+                if let Some(p) = bt
+                    && !(matches!(self.c.kind(p.ty()), tk::ARRAY | tk::SLICE) && self.c.kind(it) == tk::UINT)
+                {
+                    self.borrow(&p, if mc { MUT } else { IMM });
                 }
                 self.walk(kids[0], mc);
                 self.consume(kids[1]);

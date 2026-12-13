@@ -72,7 +72,7 @@ fn real_main() {
             if prog.is_some() && n != "core" && n != "alloc" && n != "std" { strips[1].clone() } else { strip.clone() };
         items.push((n.as_str(), it, st));
     }
-    let items: Vec<(&str, String, String)> = items.into_iter().map(|(n, i, s)| (n, i, s)).collect();
+    let items: Vec<(&str, String, String)> = items.into_iter().collect();
     let mut sel = oracle::select(&typeck, max_nodes);
     sel.retain(|x| !x.0.starts_with("core::core_arch::") && !x.0.starts_with("core::simd::"));
     sel.sort();

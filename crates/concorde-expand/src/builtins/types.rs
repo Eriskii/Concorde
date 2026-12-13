@@ -1,4 +1,5 @@
-//! Type-position builtins: `pattern_type!(T is PAT)`, `view_type!(T.{ fields })`, `field_of!(T, field)`.
+//! Type-position builtins: `pattern_type!(T is PAT)`, `view_type!(T.{ fields })`, `field_of!(T, field)`, and
+//! `type_ascribe!(e, T)` (an expression, whose type is written).
 //!
 //! A pattern type has no syntax of its own in the arena: the expansion is the base type `T` (the tokens before the
 //! depth-0 `is`, copied with their contexts), parsed as a type under the `TY_MACRO` node. The pattern stays in the
@@ -56,6 +57,31 @@ pub fn field_of(ex: &Expander, p: &mut BuiltinPlan, call: &Call) -> Result<(), S
     let (lo, hi) = call.args;
     let end = container_end(ex, lo, hi).ok_or("field_of!: expected `TYPE, FIELD`")?;
     super::emit::copy_plain(p, lo, end);
+    Ok(())
+}
+
+/// `type_ascribe!(e, T)` (type_ascription; core's `macro type_ascribe`, whose body is builtin syntax): `(e) as T`,
+/// which `concorde-check`'s flattener makes a parenthesized `e` of type `T` (an `E_PAREN` with `F_ASCRIBE`: `e` must
+/// have type `T`, and stays a place if it is one, `type_ascribe!(v, Vec<u8>) = ..`).
+pub fn type_ascribe(ex: &Expander, p: &mut BuiltinPlan, m: u32, call: &Call) -> Result<(), String> {
+    let (lo, hi) = call.args;
+    let t = &ex.toks;
+    let comma = |i: usize| i < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32;
+    let r = crate::frag::Rec { v: t.view(), end: hi };
+    let e = crate::frag::expr::skip_expr(&r, lo) as usize;
+    if e == NONE as usize || !comma(e) {
+        return Err("type_ascribe!: expected `EXPR, TYPE`".into());
+    }
+    let ty_hi = if hi > e + 1 && comma(hi - 1) { hi - 1 } else { hi };
+    if ty_hi <= e + 1 {
+        return Err("type_ascribe!: expected a type".into());
+    }
+    let mut out = super::emit::Emit::new(ex, p, call, m);
+    out.open('(');
+    out.copy(lo, e);
+    out.close(')');
+    out.ident("as");
+    out.copy(e + 1, ty_hi);
     Ok(())
 }
 

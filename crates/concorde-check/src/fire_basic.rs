@@ -354,6 +354,12 @@ impl Chk<'_> {
             self.unify(from, to);
             return Fire::Done;
         }
+        // pin_ergonomics: `&mut T` / `&T` to `Pin<&mut T>` / `Pin<&T>` and back, `Pin<&mut T>` to `Pin<&T>` (the same
+        // pointer: no adjustment).
+        if let Some((a, b)) = self.pin_coerce(from, to) {
+            self.unify(a, b);
+            return Fire::Done;
+        }
         match (fk, tk_) {
             (tk::REF | tk::REF_MUT, tk::REF | tk::REF_MUT) => {
                 // rustc reborrows: `deref(builtin)` of the reference, then the autoref (`borrow`) of the target's mutability.
@@ -666,10 +672,34 @@ impl Chk<'_> {
         }
     }
 
+    /// A pin coercion (pin_ergonomics) from `from` to `to`, each a reference or a `Pin` of one, at least one a `Pin`,
+    /// not both of the same form: the pointees `(T, U)` to unify.
+    fn pin_coerce(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
+        let pin = self.lang.pin;
+        if pin == crate::ast::NONE || !matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::ADT) {
+            return None;
+        }
+        // (pointee, pinned, mutable) of a reference or a `Pin` of a reference.
+        let parts = |s: &mut Self, t: u32| -> Option<(u32, bool, bool)> {
+            let e = s.ent(t);
+            let (r, pinned) = if e[0] == tk::ADT && e[1] == pin {
+                let r = *s.list(e[2]).first()?;
+                (s.shallow(r), true)
+            } else {
+                (t, false)
+            };
+            let k = s.kind(r);
+            matches!(k, tk::REF | tk::REF_MUT).then(|| (s.ent(r)[1], pinned, k == tk::REF_MUT))
+        };
+        let (a, pa, ma) = parts(self, from)?;
+        let (b, pb, mb) = parts(self, to)?;
+        ((pa || pb) && (pa, ma) != (pb, mb)).then_some((a, b))
+    }
+
     /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
     fn pin_unsize(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
         let (ef, et) = (self.ent(from), self.ent(to));
-        let pin = self.f.lookup("core::pin::Pin");
+        let pin = self.lang.pin;
         if ef[1] != et[1] || ef[1] != pin || pin == crate::ast::NONE {
             return None;
         }

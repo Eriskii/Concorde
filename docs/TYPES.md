@@ -1576,6 +1576,15 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     from the pointer's); the lowering's cast then has equal types (it failed with "cast source": tests/ui
     `issue-51185`).
 
+`std::any::type_name` (lowering `ty.rs`, `type_name`; `concorde_ty::print`, `rust_args`, `rust_fn_sugar`; agent
+"check7", not a typing rule): spelled as rustc's printer does: trailing arguments equal to their defaults left out
+(`Vec<u32>` was `Vec<u32, Global>`, `HashMap<u8, String>`; only defaults without parameters are compared, `Names::
+param_default`), a `'_` per lifetime parameter of an ADT or trait (`Cow<'_, str>`, `dyn Tr<'_>`; `Facts::lifetimes`
+from the generics), `dyn Fn(A) -> R` sugar (`-> ()` left out) with `&'_` references inside (the object's bound
+lifetimes), and fn items of an impl or declared inside an impl's fn through the impl's self type with `_` for its
+parameters (`Bar<_>::foo::f`, `<S<_> as Tr>::f`). Not done: `for<'a> fn(&'a u32)` prints `fn(&u32)` (higher-ranked fn
+pointers are not types of their own here).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

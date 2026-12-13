@@ -63,6 +63,26 @@ pub fn facts(d: &Dump<'_>) -> Facts {
         if def.kind == dk::VARIANT && def.parent != NONE {
             f.variants.entry(def.parent).or_default().push(id);
         }
+        // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
+        if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE {
+            let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+            while ch < end {
+                if concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS {
+                    let (mut g, gend) = (ch + 1, ch + size[ch as usize]);
+                    let mut n = 0u8;
+                    while g < gend {
+                        n += (concorde_syntax::ast::kind_of(head[g as usize]) == concorde_syntax::ast::LIFETIME_PARAM)
+                            as u8;
+                        g += size[g as usize].max(1);
+                    }
+                    if n > 0 {
+                        f.lifetimes.insert(id, n);
+                    }
+                    break;
+                }
+                ch += size[ch as usize].max(1);
+            }
+        }
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
             let p = def.parent;
             let pos = pos_in.entry(p).or_insert(0);

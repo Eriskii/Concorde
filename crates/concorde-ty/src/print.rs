@@ -16,6 +16,15 @@ pub trait Names {
     fn parent_def(&self, def: u32) -> u32;
     /// Total number of generic arguments of a def (parent's included; `Self` counts for traits).
     fn generics_count(&self, def: u32) -> usize;
+    /// The default of the type parameter at index `i` of `def`'s argument list, if it has one (`type_name` leaves
+    /// out trailing arguments equal to their defaults).
+    fn param_default(&self, _def: u32, _i: usize) -> Option<u32> {
+        None
+    }
+    /// The number of lifetime parameters `def` declares (`type_name` prints each as `'_`).
+    fn lifetimes(&self, _def: u32) -> usize {
+        0
+    }
 }
 
 /// A closure type's name for `std::any::type_name` (`Printer::rust_names`): the fn it is in (with its generic
@@ -30,6 +39,9 @@ pub struct Printer<'a> {
     depth: std::cell::Cell<u32>,
     /// `std::any::type_name`'s spelling of fn items and closures (rustc's `type_name` printer).
     rust: Option<ClosureName<'a>>,
+    /// Inside the sugar of a `dyn Fn*` (`rust_fn_sugar`): references print `&'_ T`, their elided lifetimes being the
+    /// object's bound ones (`dyn FnMut(&'_ str)`).
+    bound_refs: std::cell::Cell<bool>,
 }
 
 /// Bounds of one printed type: its text and its nesting. A type that shares subterms (a DAG) prints in exponential
@@ -39,7 +51,7 @@ const MAX_DEPTH: u32 = 256;
 
 impl<'a> Printer<'a> {
     pub fn new(view: TyView<'a>, names: &'a dyn Names) -> Self {
-        Printer { view, names, depth: std::cell::Cell::new(0), rust: None }
+        Printer { view, names, depth: std::cell::Cell::new(0), rust: None, bound_refs: std::cell::Cell::new(false) }
     }
 
     /// `std::any::type_name`'s spelling: fn items as their paths, closures as `owner::{{closure}}`.
@@ -149,8 +161,17 @@ impl<'a> Printer<'a> {
                 self.ty_into(e.a, out);
             }
             tk::REF | tk::REF_MUT => {
-                out.push_str(if e.kind == tk::REF_MUT { "&mut " } else { "&" });
+                out.push_str(match (e.kind == tk::REF_MUT, self.bound_refs.get()) {
+                    (true, false) => "&mut ",
+                    (false, false) => "&",
+                    (true, true) => "&'_ mut ",
+                    (false, true) => "&'_ ",
+                });
                 self.ty_into(e.a, out);
+            }
+            // (A fn item the caller names, `rust_names`: one in an impl is `krate::S<_>::f`.)
+            tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
+                out.push_str(&self.rust.unwrap()(id).unwrap().0)
             }
             tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
             tk::FN_DEF => {
@@ -177,6 +198,7 @@ impl<'a> Printer<'a> {
                 self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
             }
+            tk::ADT if self.rust.is_some() => self.rust_args(e.a, self.view.list(e.b), 0, out),
             tk::ADT => self.def_args(e.a, e.b, out),
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
             tk::DYN => self.dyn_ty(e.a, out),
@@ -234,6 +256,65 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `type_name`'s `Path<'_, .., A, B>` of `def` with `args` (after `skip` leading ones that are not printed, a
+    /// trait object's `Self`): a `'_` per lifetime parameter, trailing arguments equal to their defaults (without
+    /// parameters: `Global`, `RandomState`) left out, as rustc's `generic_args_to_print`.
+    fn rust_args(&self, def: u32, args: &[u32], skip: usize, out: &mut String) {
+        out.push_str(&self.names.def_path(def));
+        let mut n = args.len();
+        while n > skip {
+            let a = args[n - 1];
+            match self.names.param_default(def, n - 1) {
+                Some(d) if d == a && a & CONST_TAG == 0 && self.view.flags(d) & tf::HAS_PARAM == 0 => n -= 1,
+                _ => break,
+            }
+        }
+        let lts = self.names.lifetimes(def);
+        if lts == 0 && n <= skip {
+            return;
+        }
+        out.push('<');
+        for i in 0..lts {
+            out.push_str(if i > 0 { ", '_" } else { "'_" });
+        }
+        for (i, &a) in args[skip.min(n)..n].iter().enumerate() {
+            if i > 0 || lts > 0 {
+                out.push_str(", ");
+            }
+            self.arg(a, out);
+        }
+        out.push('>');
+    }
+
+    /// `type_name`'s sugar of a `dyn Fn*` principal: `Fn(A, B) -> R` (`-> ()` left out), when its one argument is the
+    /// inputs' tuple and its only binding is `Output`.
+    fn rust_fn_sugar(&self, principal: u32, args: &[u32], binds: &[u32], out: &mut String) -> bool {
+        let path = self.names.def_path(principal);
+        let sugar = matches!(
+            path.as_str(),
+            "core::ops::function::Fn" | "core::ops::function::FnMut" | "core::ops::function::FnOnce"
+        );
+        if !sugar || args.len() != 1 || args[0] & CONST_TAG != 0 || self.view.ty(args[0]).kind != tk::TUPLE {
+            return false;
+        }
+        let out_ty = match binds {
+            [] => None,
+            [item, term] if self.names.def_name(*item) == "Output" && term & CONST_TAG == 0 => Some(*term),
+            _ => return false,
+        };
+        out.push_str(&path);
+        out.push('(');
+        let outer = self.bound_refs.replace(true);
+        self.arg_list(self.view.list(self.view.ty(args[0]).a), "", "", out);
+        out.push(')');
+        if let Some(r) = out_ty.filter(|&r| r != ty::UNIT) {
+            out.push_str(" -> ");
+            self.ty_into(r, out);
+        }
+        self.bound_refs.set(outer);
+        true
+    }
+
     /// `dyn Principal<Args, Assoc = T> + Auto1 + Auto2` of a dyn list `[principal | NONE, #autos, autos.., #args, args..,
     /// #bindings, (item, term)..]`: bindings sorted by their text, autos by path.
     fn dyn_ty(&self, list: u32, out: &mut String) {
@@ -245,8 +326,16 @@ impl<'a> Printer<'a> {
         let nargs = rest[0] as usize;
         let (args, rest) = (&rest[1..1 + nargs], &rest[1 + nargs..]);
         let nb = rest[0] as usize;
-        if l[0] != u32::MAX {
+        if l[0] != u32::MAX && self.rust.is_some() && self.rust_fn_sugar(l[0], args, &rest[1..1 + 2 * nb], out) {
+            first = false;
+        } else if l[0] != u32::MAX {
             out.push_str(&self.names.def_path(l[0]));
+            if self.rust.is_some() {
+                for i in 0..self.names.lifetimes(l[0]) {
+                    out.push_str(if i > 0 { ", '_" } else { "<'_" });
+                }
+            }
+            let lts = if self.rust.is_some() { self.names.lifetimes(l[0]) } else { 0 };
             let mut items: Vec<String> = args
                 .iter()
                 .map(|&a| {
@@ -264,8 +353,11 @@ impl<'a> Printer<'a> {
                 .collect();
             binds.sort();
             items.extend(binds);
-            if !items.is_empty() {
-                out.push_str(&format!("<{}>", items.join(", ")));
+            match (lts, items.is_empty()) {
+                (0, false) => out.push_str(&format!("<{}>", items.join(", "))),
+                (0, true) => {}
+                (_, false) => out.push_str(&format!(", {}>", items.join(", "))),
+                (_, true) => out.push('>'),
             }
             first = false;
         }

@@ -346,6 +346,15 @@ impl Cx<'_> {
                     info.insert(x, (name, levels, once));
                 }
             }
+            // A fn item of an impl or inside one is named through the impl's self type (`krate::Bar<_>::foo::f`).
+            if self.tkind(x) == tk::FN_DEF {
+                let e = self.ent(x);
+                let args = self.list(e[2]);
+                if self.impl_ancestor(e[1]).is_some() {
+                    let name = self.owner_name(e[1], &args, depth);
+                    info.insert(x, (name, 0, false));
+                }
+            }
             kids.clear();
             self.tcx().kids(x, &mut kids);
             stack.extend(kids.iter().copied());
@@ -375,7 +384,10 @@ impl Cx<'_> {
             .flatten();
         let Some((self_ty, trait_def, tref)) = imp else {
             let own = arg_names(self, args);
-            return format!("{}{own}", self.path(def));
+            return match self.impl_nested_path(def, depth) {
+                Some(p) => format!("{p}{own}"),
+                None => format!("{}{own}", self.path(def)),
+            };
         };
         let np = (self.w.gen_total[parent as usize] as usize).min(args.len());
         let st = self.tcx().subst(self_ty, &args[..np]);
@@ -388,6 +400,45 @@ impl Cx<'_> {
         }
         let own = arg_names(self, &args[np..]);
         format!("{head}::{}{own}", self.name_of(def))
+    }
+
+    /// The nearest impl among the ancestors of `def` (its parent included).
+    fn impl_ancestor(&self, def: u32) -> Option<u32> {
+        let mut a = self.w.parent(def);
+        for _ in 0..32 {
+            if a == concorde_ty::consts::UNSET || a == concorde_ty::consts::NONE {
+                return None;
+            }
+            if self.w.kind(a) == concorde_resolve::consts::dk::IMPL {
+                return Some(a);
+            }
+            a = self.w.parent(a);
+        }
+        None
+    }
+
+    /// rustc's `type_name` path of an item declared inside an impl's fn (`fn f` in `impl<M> Bar<M> { fn foo() { fn f()
+    /// {} } }` is `krate::Bar<_>::foo::f`): the impl's segment is its self type with `_` for the impl's parameters
+    /// (`<S<_> as Trait>` for a trait impl). `None` without such an impl.
+    fn impl_nested_path(&mut self, def: u32, depth: u32) -> Option<String> {
+        let imp = self.impl_ancestor(def)?;
+        let (p_def, p_imp) = (self.path(def), self.path(imp));
+        let suffix = p_def.strip_prefix(p_imp.as_str())?.to_string();
+        let (self_ty, trait_def, tref) =
+            self.w.impls.iter().find(|r| r.def == imp).map(|r| (r.self_ty, r.trait_def, r.tref))?;
+        let n = self.w.gen_total[imp as usize] as usize;
+        let hole = self.tcx().mk(tk::INFER, 0, 0);
+        let holes = vec![hole; n];
+        let st = self.tcx().subst(self_ty, &holes);
+        let mut head = self.type_name_at(st, depth + 1);
+        if trait_def != concorde_ty::consts::NONE && tref != 0 {
+            let tl = self.tcx().list(tref).to_vec();
+            let ta = self.tcx().subst_all(&tl, &holes);
+            let v: Vec<String> = ta.get(1..).unwrap_or(&[]).iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+            let targs = if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) };
+            head = format!("<{head} as {}{targs}>", self.path(trait_def));
+        }
+        Some(format!("{head}{suffix}"))
     }
 
     pub fn show(&mut self, t: u32) -> String {

@@ -1,8 +1,11 @@
 //! GPU safety rule 0 for the body resolver: runs the front with every body in the arena (`Options::bodies`), then the
 //! CPU twin of `res_body_count` / `res_body_paths` (`concorde_resolve::twin`) over every body leaf, and prints the
 //! per-loop step maxima the fuel budgets come from, the per-body totals, the status words, and arena-wide maxima for
-//! the header kernels' walks (depth, children per node, def and module chains). No body kernel runs.
-//! `cargo run --release -p concorde-front --example body_twin [-- --lazy] [--threads N]`
+//! the header kernels' walks (depth, children per node, def and module chains). With `CONCORDE_FRONT_BODY_PATHS=0` no
+//! body kernel runs (the first runs of a changed one).
+//!
+//! `cargo run --release -p concorde-front --example body_twin [-- --lazy] [--threads N] [--unresolved N] [--dump FILE]`
+//! (`--unresolved N`: the N most common texts of the body paths left unresolved; `--dump FILE`: every record).
 
 use concorde_front::{Options, run};
 use concorde_resolve::consts::{NONE, slot};
@@ -239,9 +242,9 @@ fn main() {
             traits,
             globs
         );
-        // `TWIN_UNRESOLVED=N`: the N most common texts of the paths (expression, type, pattern, bound) left unresolved, and
+        // `--unresolved N`: the N most common texts of the paths (expression, type, pattern, bound) left unresolved, and
         // their number.
-        if let Some(top) = std::env::var("TWIN_UNRESOLVED").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(top) = args.iter().position(|a| a == "--unresolved").and_then(|i| args.get(i + 1)?.parse().ok()) {
             let (tok_lo, tok_hi) = (s.tok_lo.as_slice(), s.tok_hi.as_slice());
             let text = |nd: usize| {
                 let (a, b) = (tok_lo[nd] as usize, tok_hi[nd] as usize);
@@ -269,7 +272,7 @@ fn main() {
                 println!("  unresolved {c:>5} {t}");
             }
         }
-        if let Ok(path) = std::env::var("TWIN_DUMP") {
+        if let Some(path) = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1)) {
             let txt: Vec<String> = out.recs.iter().map(|x| format!("{} {} {}", x[0], x[1], x[2])).collect();
             std::fs::write(path, txt.join("\n")).unwrap();
         }

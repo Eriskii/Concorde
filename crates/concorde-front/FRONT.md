@@ -135,8 +135,8 @@ header paths 7.2, collect 6.2 ms; the front 110 ms of a 213 ms build. On the std
   later stages read (gates.sh hashes its lines: `de4134c4cbfafdc5`); a refactor must leave it unchanged. `--repeat N`
   counts the distinct digests of N fronts in one process (gates.sh's determinism line).
 - `--example expand_timing [-- --runs N]`: the load and the item rounds alone on the CPU, on the driver's allocator.
-- `--example body_twin [-- --lazy] [--threads N]`: the body resolver's twin over every body, with the loop maxima the
-  fuel budgets come from. `--example resolve_fuel`, `--example cpu_replay <file.rs>` (no GPU work), `--example
+- `--example body_twin [-- --lazy] [--threads N] [--unresolved N] [--dump FILE]`: the body resolver's twin over every
+  body, with the loop maxima the fuel budgets come from. `--example resolve_fuel`, `--example cpu_replay <file.rs>` (no GPU work), `--example
   parse_cache FILE` (the tokens in `cpu_bench`'s cache format, `docs/SPEED.md`).
 - Tests: `cargo test --release -p concorde-front -- --test-threads=1` (the std graph through the front; the oracle tests
   need `CONCORDE_ORACLE_DUMPS`, a directory with `{core,alloc,std}/{resolve,sigs,items}.txt` from `concorde-oracle`).

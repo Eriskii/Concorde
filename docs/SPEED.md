@@ -76,7 +76,7 @@ The process allocator (`concorde_cpu::mem`): blocks of at most 32 KiB come from 
 classes over 8 MiB chunks (3-5 ns per allocation); blocks of at least 256 KiB get a mapping of their own reserved 8x
 larger, so `realloc` grows them in place, and freed ones are reused. The loader's columns are handed to the expander
 without a copy (`Loaded::take_columns`). Interner copies (every check worker, lowering shard and env worker copies the
-interner) are two flat tables.
+interner) copy two flat tables (about 2 MB) and share the hash maps, frozen in layers (`concorde-ty` FORMAT.md, "T3").
 
 A build touches about 2.2 GB. At its end about 1.3 GB is resident: Metal buffers about 470 MB (the module's 512 MB
 ops buffer is 38 MB touched), small-block chunks about 400 MB (live to the end: the world, the typed results, the
@@ -292,8 +292,8 @@ The big items, ranked, are FLOOR.md's ("The gaps, ranked", "The speed wave"). Sm
 
 - Lowering's serial tail (about 6 ms at 1-3 cores): the merge's data layout (1.3-1.8 ms on one thread while 16 copy
   threads wait), the claims' order and rodata, the places, the strip plan, the symbols of what the executable keeps.
-- The interner copies: every shard, check worker and env worker copies a 10+ MB interner at its start; a layered
-  interner (a shared base, only what is added copied) would take them off every parallel stage's start.
+- The interner copies: every shard, check worker and env worker still copies the type and list tables (about 2 MB) at
+  its start (the hash maps are shared); a copy-on-write mapping of them would take that off too.
 - Lowering's start (1.5-1.7 ms: the thread-locals' first const evaluation is most of it) and the check's import of its
   last chunks (0.5-0.7 ms).
 - Making the profile-guided build the default (a profile in the repository, retrained after large merges) is the

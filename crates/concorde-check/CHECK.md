@@ -12,7 +12,7 @@ is the front's (parse, expand, resolve, collect) and the batched body parse of p
 | --- | --- |
 | `prep/` | the tables and the prepared bodies. `bodies` (the batch: parse + expand, flatten, resolve), `flatten` (the expander's body arena with macro expansions spliced in -> flat `Body`; cfg-removed nodes left out; `Body::old` is the expander node of each node; statements an attribute macro or derive on an item in a body made, in the item's place or after it; a `field_of!` stays a `TY_MACRO` with its field path in `payload` / `litval`), `preflat` (every body flattened beside the front's last stages), `records` (the front's GPU body path records onto the flat bodies), `locals` (scopes) and batched `Resolved::query` (bodies without records), `facts_build` (fields, variants, params, methods by name, traits in scope), `synth` (argument-position `impl Trait` as synthetic type parameters, return-position `impl Trait` as an opaque type), `deleg` / `deleg_body` (fn delegation, rules 180-188), `for_await` (rule 189), `anon`, `tait`, `pin_sig`. Produces `Prepared` (owned data). |
 | `ast`, `facts` | the flat body (`kind / flags / payload / size / parent / span / res / rest / lit`) and the owned tables. |
-| `cx` | `Chk`: one **wave** = flat per-node arrays over all bodies of a chunk (`ty`, `pexp`, `bm`, targets), the variable table, the pending items (`Chk::push`), the solver. |
+| `cx` | `Chk`: one **wave** = flat per-node arrays over all bodies of a chunk (`ty`, `pexp`, `bm`, targets), the variable table, the pending items (`Chk::push`), the solver; the coercion site codes (`cm`). |
 | `infer` | the variable table, union-find by min id with path compression, structural decomposition into `eqs`, counters. |
 | `genr*`, `gen_pat`, `gen_misc`, `closure`, `coroutine` | constraint generation per node (reads the node's children only). |
 | `expect` | expectations: where a node's expected type comes from, a call's expected inputs (rule 720) and the waits for an expected type that comes later (rules 780-782); see its module doc. |
@@ -136,8 +136,9 @@ left unsupported (nested `impl Trait`, `impl Trait` type aliases, defaults with 
 delegation, a trait alias's where-clauses (rule 501), `ref_pat_eat_one_layer_2024` reference patterns (rule 502), and
 the groups of rules 253-254.
 
-Parallelism is across chunks (one wave per worker, its own solver and interner copy); within a round the firing is
-sequential because the solver and interner are single-threaded.
+Parallelism is across chunks (one wave per worker, its own solver and interner copy, which shares the base's hash
+maps: `concorde-ty` FORMAT.md, "T3"); within a round the firing is sequential because the solver and interner are
+single-threaded.
 
 ## Batch API for the driver (`prep::prepare_batch`, `exec::run_typed`, `merge`, `session`)
 
@@ -198,7 +199,7 @@ Diagnostics (stderr):
   matching bodies.
 * `CONCORDE_DUMP_BODY=<def path part>`: the matching bodies as prepared, with their resolutions.
 * `CONCORDE_CHECK_PROF=1` (`=2` also times every `Tcx::mk` and `intern_list`): in-process spans and counters of the
-  check (`gpu::prof`).
+  check (`gpu::prof`), ending with the cost per body node of each span and its calls per node (`Prof::per_node`).
 * The oracle report of the check example: `ECHK_UNSUP` (every unsupported body), `ECHK_EX=N` (examples per mismatch
   category).
 * Driver: `CONCORDE_TYPE_ERRORS=<file>` lists every type error of every crate (`lenient <kind>` for the groups that are

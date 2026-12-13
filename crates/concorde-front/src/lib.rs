@@ -1,13 +1,13 @@
-//! The front half of Concorde v2 in one driver path:
+//! The front half of the compiler in one driver path:
 //!
 //! ```text
-//! concorde-load (CPU) -> adapt -> concorde-expand (item position, CPU) -> splice + cfg_attr -> concorde-resolve -> concorde-ty
-//!                                                                                      (headers, impl index) -> CPU solver world
+//! concorde-load (CPU) -> adapt -> concorde-expand (items, then every body; CPU, bodies parsed on the GPU)
+//!   -> splice + cfg_attr -> concorde-resolve -> concorde-ty (headers, impl index) -> the World
 //! ```
 //!
 //! Macro-made items (derives, `impl_*!`, items behind `cfg_if!`/`cfg_select!`, `include!`) are ordinary nodes of the
 //! arena every later stage reads. Each seam is a small adapter module (`adapt`, `splice`, `cfgattr`, `inputs`,
-//! `compat`); the stages themselves are unchanged. See `FRONT.md` for what each stage needed from the others.
+//! `compat`). See `FRONT.md` for what each stage needs from the others.
 
 pub mod adapt;
 pub mod bodies;

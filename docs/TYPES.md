@@ -1609,6 +1609,10 @@ Further items of check7's (rule numbers 320-339 being used up):
   `let` / `if let` initializer that a `ref mut` binding borrows (both called `Deref::deref`: tests/ui
   `overloaded-autoderef-count`, `overloaded_deref_with_ref_pattern`). Std hello now also instantiates the
   `deref_mut` of `ManuallyDrop` and `DropGuard` where its code borrows their fields mutably.
+- **A call's callee autoderefs through overloaded `Deref`** (`fire_call.rs`, `overloaded_call`, `own_fn_impl`): an
+  ADT without an `Fn*` impl of its own is dereferenced (`Arc<Box<closure>>`, `Rc<closure>`, `Arc<dyn Fn>`), and the
+  steps up to the last overloaded one are the callee's adjustments, which the lowering applies before peeling the
+  rest (tests/ui `autoderef-arc-boxed-closure-call`).
 
 ## T5: const eval
 

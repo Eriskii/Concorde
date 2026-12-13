@@ -2122,6 +2122,50 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     |i| (i, None)), ..])` left the closures' `None` as `Option<_>` and the macro host trapped. M4
     `f91_unsize_opaque_fn_output`; with rule 745, M4 `f91_opaque_env_canonical` (corpus3's `tup7.rs`).
 
+749. **`<P>::Name` in an item's type, `P` a type parameter or `Self`, is the projection through the bound that has
+    the item** (`prep/anon.rs`, `qself_shorthand`, `trait_item`): a qualified path without a trait (zerovec's `type
+    ULE = Tuple2ULE<<A>::ULE, <B>::ULE>;`, written so by a macro whose `$t:ty` cannot be followed by `::ULE`) was
+    left an error type by the header lowering, which plans `P::Name` but not `<P>::Name` ("layout of ZeroSlice<(..)>:
+    error type" in icu). A CPU post-pass over the collected types, as for the anonymous consts: the bounds of `P` among
+    the where-clauses of the def and its generics parents (and a trait's own `Self`), the first whose trait or a
+    supertrait has the associated type. M4 `f91_qself_shorthand_in_items`.
+750. **A projection whose self type is an alias rooted at a variable is undecided** (concorde-ty
+    `solve_cpu/step_proj.rs`, `step_norm`, `infer_rooted`): normalizing `<<?P as Deref>::Target as Future>::Output`
+    (the value of `<Pin<?P> as Future>::Output`) asked for the inner alias as a self type and failed; the checker
+    dropped the projection, and the futures `select!` poller's `__PrivResult<_, _>` stayed open. It is now `Ambig`
+    (the checker waits for `?P`). M4 `f91_projection_on_open_alias`.
+751. **`Pin<Box<[T; N]>>` coerces to `Pin<Box<[T]>>`, and a pinned source waits for a target an earlier argument
+    decides** (`fire_basic.rs`, `pin_unsize`, `fire_coerce`): `Pin`'s `CoerceUnsized` was modelled for objects only,
+    and `mem::replace(elems, Box::pin([]))` unified `T` with the source's array type before the destination decided it
+    (futures' `JoinAll::poll`). M4 `f91_pin_box_slice_unsize`.
+752. **A macro path into a crate is that crate's own macro, then what its `use`s bring in, then a dependency's
+    exported macro** (concorde-expand `driver/scope.rs`, `resolve_direct`, `resolve_path_in`): `krate::name!` and
+    `$crate::name!` went to the dependencies' exports (std first) before the crate's own `use`s, so `futures::join!`
+    (futures' `pub use futures_util::join;`) was core's `join!`, and futures-util's `$crate::join_internal!` (`pub use
+    futures_macro::join_internal;`) core's internal helper ("no rules expected this token"). M10
+    `c15_macro_reexport_before_deps`.
+
+753. **A header path with a leading `::` names an extern crate** (concorde-resolve `shaders/paths.metal`, `res_paths`;
+    `cpu/paths.rs`; `twin/steps.rs`): body paths prepended `SEG_ROOT` for a global path, header paths dropped it, so
+    `f: &mut ::core::fmt::Formatter<'_>` beside a module named `core` (miniz_oxide's `inflate`, which also has `use
+    self::core::*;`) found the module ("method not found: .write_str on &mut {error}" in flate2 and png). A qualified
+    path's trait segment count takes the root word in. Kernel and CPU version together; `tests/cpu_vs_gpu.rs`
+    `global_header_paths` (first run on that tiny input at `CONCORDE_GPU_MAX_MS=100`). M4 `f91_global_path_in_signature`.
+754. **`$x:pat` is `pat_param` in a macro of an edition-2015 or 2018 crate** (concorde-expand `compile/mod.rs`,
+    `CF_PAT_PARAM`; `driver/defs.rs`, `compile_decl`): a `pat` fragment took a top-level `|`, so httparse's
+    `($e:expr => $pat:pat |? $ret:expr)` never matched ("unexpanded macro"). The edition is the defining crate's.
+755. **`m!(..);` gives its expansion's last statement the semicolon, through nested statement macros** (`prep/flatten.rs`,
+    `semi_last`): a statement macro with `;` (`F_STMT_SEMI`) whose expansion is another statement macro and then a
+    `match` left that `match` a tail statement that must be `()` (httparse's `expect!(bytes.next() == b'\n' => ..);`:
+    "literal pattern of a non-scalar"), as rustc's `MacStmtStyle::Semicolon` applies to the last statement. With rule
+    754, M4 `f91_pat_param_and_stmt_semi`.
+756. **A macro path through an `extern crate .. as alias`, and macro path resolution with a bound** (concorde-expand
+    `driver/scope.rs`, `path_crate`, `extern_alias`, `resolve_path_in`): `_serde::__require_serde_not_serde_core!()`
+    after `extern crate serde as _serde;` (serde_derive's output) is serde's no-op, not serde_core's `compile_error!`
+    that the dependencies' exports (ron before serde) gave first. The `use` leaves a resolution follows are visited once
+    each and at most 256 in all: with rule 752 a crate's `use`s are followed at every level of a path, and a name
+    imported by many `use`s of a crate (postcard with heapless) made the search exponential (the build never ended).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

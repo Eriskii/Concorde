@@ -594,7 +594,12 @@ impl Chk<'_> {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
                 // rigid one (the alias itself) is the answer.
-                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1];
+                // The same item on other arguments is no answer yet (`<Filter<I, P> as Iterator>::Item` is `<I as
+                // Iterator>::Item`, which an item bound may normalize: gimli's `RegisterRuleMap::from_iter`).
+                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1] && {
+                    let targs = self.list(self.ent(term)[2]);
+                    self.resolved(&targs) == ra
+                };
                 let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
                 Fire::Done

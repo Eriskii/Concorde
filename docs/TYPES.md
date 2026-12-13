@@ -835,6 +835,18 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    AddAssign<&?T>` then decides `?T`). An unsizing to `dyn Trait<..>` whose object arguments are still open registers
    the principal obligation too (`Box::new(F)` as `Box<dyn X<?T>>` with `impl X<isize> for F`). With rules 88-89:
    12 of the 24 tests/ui cases that left a variable for lowering build and pass (from 1). M4 `f28_inference_leftovers`.
+91. **A field type without inference variables is normalized at once** (`fire_ops.rs`, the field firing, through
+   `norm_now`): `stack: ArrayVec<S::Stack>` with `S: UnwindContextStorage<T>` is `ArrayVec<<S as ..>::Stack>`, the
+   rigid projection itself, not a variable bound to it a round later; an index through `ArrayVec`'s `Deref` to
+   `[A::Item]` typed `<?X as ArrayLike>::Item` meanwhile and kept it, so the item bound `type Stack: ArrayLike<Item =
+   UnwindTableRow<T, Self>>` never applied (gimli's `UnwindContext::reset`, `save_initial_rules`, `get_initial_rule`).
+92. **A projection's answer of the same item on other arguments is normalized in turn** (`fire_basic.rs`,
+   `fire_proj`): rule 14 took any answer of the goal's own item for the rigid alias itself, so `<Filter<T::IntoIter,
+   P> as Iterator>::Item` stopped at `<T::IntoIter as Iterator>::Item` instead of `T::Item` through
+   `IntoIterator`'s item bound (a `for` over an adapter of `iter.into_iter()`: gimli's `RegisterRuleMap::from_iter`).
+   Std hello: 0 check failures (from 4 after rules 84-90: all of gimli's); its backtraces still print `<unknown>`
+   frames, as the executable has no symbol table (`nsyms 0`; rustc's frame names come from the Mach-O symbols and
+   DWARF), a codegen matter. M4 `f30_item_bound_projections`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

@@ -65,7 +65,15 @@ impl Chk<'_> {
                     fd.map(|f| {
                         let args = self.list(e[2]);
                         let t = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
-                        self.norm_aliases(bi, t)
+                        // A field type without inference variables is normalized now: a projection that stays rigid
+                        // (`ArrayVec<S::Stack>` with `S: UnwindContextStorage<T>`, gimli's `UnwindContext`) is the
+                        // field's type itself, not a variable bound to it a round later, after an index or a method
+                        // on it had typed `<?X as ArrayLike>::Item` and kept it unnormalized.
+                        if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
+                            self.norm_now(bi, t)
+                        } else {
+                            self.norm_aliases(bi, t)
+                        }
                     })
                 }
                 _ => None,

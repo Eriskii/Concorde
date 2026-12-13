@@ -263,6 +263,11 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
     }
 }
 
+/// The message of a caught panic (empty if its payload is not a string).
+fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [--test] [-O] [-C OPT[=VALUE]]... \
@@ -422,8 +427,7 @@ fn run(
             std::process::exit(1);
         }
         Err(p) => {
-            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-            error(&format!("internal error: {}", msg.unwrap_or_default()));
+            error(&format!("internal error: {}", panic_message(&p)));
             concorde_cpu::exit::report(101);
             std::process::exit(101);
         }

@@ -15,7 +15,7 @@
 
 use super::*;
 use crate::back::{Handed, Handoff, back};
-use crate::pipeline::{Crates, Side, front_options, side_job};
+use crate::pipeline::{Crates, Side, front_options, ms, side_job};
 use crate::score::Score;
 use concorde_check::exec::Verdict;
 use concorde_check::remap::{DefMap, LazyBodies, Remap};
@@ -123,20 +123,9 @@ pub fn build(
         return Ok(None);
     }
     let t = Instant::now();
-    let n = SCRATCH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("concorde-pm-{}-{n}", std::process::id()));
-    let scratch = Scratch(dir.clone());
-    std::fs::create_dir_all(dir.join("server")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (f, text) in SERVER {
-        write(&dir.join(f), text)?;
-    }
-    let root = dir.join("host.rs");
-    write(&root, &host_root(pms.len()))?;
+    let (scratch, root, mut host_cfg) = host_sources(cfg, graph, pms, None)?;
+    let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let exe = dir.join("host");
-    let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let ovf = pm_overflow_checks(graph, pms);
-    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), ovf, None);
     let host_graph = crate::libs::graph(&root, &host_cfg)?;
     // A host whose crates use proc macros needs a host of its own: the two worlds of `mod.rs` build it.
     if !used(&host_graph, true)?.is_empty() {
@@ -162,14 +151,7 @@ pub fn build(
         metadata: vec![],
     };
     let w = world(graph, pms, &host_graph, root_manifest, &dir)?;
-    let shared = Arc::new(Shared {
-        state: Mutex::new(State::Building),
-        ready: Condvar::new(),
-        host_ms: Mutex::new(0.0),
-        waited_us: Default::default(),
-        listed: Default::default(),
-        may_wait: false,
-    });
+    let shared = Arc::new(Shared::new(false));
     let host: Box<dyn PmHost> = Box::new(Pending(shared.clone()));
     let setup =
         PmSetup { host: Arc::new(Mutex::new(host)), crates: w.stubs.iter().map(|&(s, _)| (s, vec![])).collect() };
@@ -225,15 +207,7 @@ pub fn build(
                     let mut hsc = Score { threads, ..Default::default() };
                     let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None);
                     crate::codegen::join_unlinks();
-                    if host_cfg.timings {
-                        hsc.print(&host_cfg.file, out.as_ref().err());
-                    } else if hsc.reach_stubs > 0 {
-                        eprintln!(
-                            "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if \
-                             called",
-                            hsc.reach_stubs
-                        );
-                    }
+                    crate::pipeline::host_report(host_cfg, &hsc, out.as_ref().err());
                     // Handed over by now unless the back end ran whole (no split) or failed.
                     match out {
                         Ok(o) => {
@@ -251,13 +225,8 @@ pub fn build(
             let Handed { back: kept, typed } = match r {
                 Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}"))?,
                 Err(_) => {
-                    let msg = h.join().err().and_then(|p| {
-                        p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                    });
-                    return Err(format!(
-                        "building the proc-macro host: the compiler panicked: {}",
-                        msg.unwrap_or_default()
-                    ));
+                    let msg = h.join().err().map(|p| crate::panic_message(&p)).unwrap_or_default();
+                    return Err(format!("building the proc-macro host: the compiler panicked: {msg}"));
                 }
             };
             host_thread = Some(h);
@@ -319,10 +288,6 @@ struct HostJob(concorde_front::Front, Side);
 // its Metal context's `Rc`s (the front waits for the hand-over, `back::Handoff`, and gets the context back with it), and
 // Metal objects may be used from any thread.
 unsafe impl Send for HostJob {}
-
-fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}
 
 /// What the program's back end takes of the macro host's check (`take_typed`), in the program's interner, and of its
 /// lowering: the module the program's lowering starts from, with what finds the host's functions in it.

@@ -186,15 +186,42 @@ impl Score {
         *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
     }
 
-    /// What `take_lower` records, with the roots' kinds (`root_const`, by root in `Stats::root_fids` order), in a score
-    /// of its own (to be made beside codegen and taken with `take_lowering`).
+    /// What lowering's stats `ls` add to the scoreboard (with the roots' kinds, `root_const`, by root in
+    /// `Stats::root_fids` order), in a score of its own: made beside codegen, then merged with `take_lowering`.
     pub fn of_lowering(ls: &Stats, root_const: Vec<bool>) -> Score {
         let mut s = Score { root_kind: ls.root_fids.iter().copied().zip(root_const).collect(), ..Default::default() };
-        s.take_lower(ls);
+        s.ok = ls.ok;
+        s.stubbed = ls.stubbed;
+        s.reach_funcs = ls.reach_funcs;
+        s.reach_statics = ls.reach_statics;
+        s.all_statics = ls.all_statics;
+        s.data_statics = ls.data_statics;
+        for z in &ls.tls_zeroed {
+            s.reach_examples.push(format!("thread-local starts zeroed: {z}"));
+        }
+        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
+            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
+            fail_list(&v, false);
+        }
+        for st in &ls.stubs {
+            s.fail(3, st.reason.clone());
+            if let Some(&c) = s.root_kind.get(&st.fid) {
+                s.roots_stubbed[c as usize] += 1;
+            }
+            if st.reachable {
+                s.reach_stubs += 1;
+                if s.reach_examples.len() < 8 {
+                    s.reach_examples.push(format!("{}: {}", st.name, st.reason));
+                }
+            }
+            if st.user {
+                s.user_stubs += 1;
+            }
+        }
         s
     }
 
-    /// Takes what `of_lowering` recorded (before `take_rejected`, as `take_lower` would have been called).
+    /// Takes what `of_lowering` recorded (before `take_rejected`).
     pub fn take_lowering(&mut self, l: Score) {
         self.root_kind = l.root_kind;
         self.ok = l.ok;
@@ -213,37 +240,6 @@ impl Score {
         self.reach_stubs += l.reach_stubs;
         self.reach_examples.extend(l.reach_examples);
         self.user_stubs += l.user_stubs;
-    }
-
-    pub fn take_lower(&mut self, ls: &Stats) {
-        self.ok = ls.ok;
-        self.stubbed = ls.stubbed;
-        self.reach_funcs = ls.reach_funcs;
-        self.reach_statics = ls.reach_statics;
-        self.all_statics = ls.all_statics;
-        self.data_statics = ls.data_statics;
-        for z in &ls.tls_zeroed {
-            self.reach_examples.push(format!("thread-local starts zeroed: {z}"));
-        }
-        if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
-            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
-            fail_list(&v, false);
-        }
-        for s in &ls.stubs {
-            self.fail(3, s.reason.clone());
-            if let Some(&c) = self.root_kind.get(&s.fid) {
-                self.roots_stubbed[c as usize] += 1;
-            }
-            if s.reachable {
-                self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 {
-                    self.reach_examples.push(format!("{}: {}", s.name, s.reason));
-                }
-            }
-            if s.user {
-                self.user_stubs += 1;
-            }
-        }
     }
 
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.

@@ -108,15 +108,21 @@ pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, Str
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
+    host_report(cfg, &sc, r.as_ref().err());
+    r
+}
+
+/// The end of a macro host's build: its scoreboard (`CONCORDE_PM_TIMINGS`), else a warning when some of the functions
+/// it reaches failed to compile.
+pub(crate) fn host_report(cfg: &Cfg, sc: &Score, err: Option<&String>) {
     if cfg.timings {
-        sc.print(&cfg.file, r.as_ref().err());
+        sc.print(&cfg.file, err);
     } else if sc.reach_stubs > 0 {
         eprintln!(
             "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
             sc.reach_stubs
         );
     }
-    r
 }
 
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).

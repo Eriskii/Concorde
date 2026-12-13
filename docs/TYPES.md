@@ -817,6 +817,24 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    Self)` / `fn h(self: Rc<*const Self>)` are found. A `*mut T` step also tries `*const T` after the autorefs (mode 3,
    rustc's `ToConstPtr`, recorded as `MutToConst`). 5 of the 6 tests/ui `self/arbitrary_self_types_*` cases pass (the
    sixth needs `pin_ergonomics`' `Pin<&mut T>` to `Pin<&T>` reborrow). M4 `f27_closure_lub_receivers`.
+88. **Blocks with an expected `()`** (`genr.rs`, `loop_body_unit`; `genr_ctl.rs`; `fire_basic.rs`, `fire_try`): a
+   `loop` / `while` / `for` body with a tail is checked against `()` like a fn body against its return type (rustc's
+   `check_block_no_value`), through nested blocks: `for _ in 0..3 { unsafe { mem::zeroed() } }` makes `zeroed`'s `T`
+   the unit type. A `try` block without a tail gives its `()` / `!` to its output, not to the block's `R` (it made `R`
+   `()`). The output of `?` is a diverging variable (rustc's `?` is a `match` whose `Break` arm returns), so `Err(())?;`
+   falls back to `()`.
+89. **Paths and casts** (`fire_pat.rs`, `pat_path_args`; `fire_basic.rs`, `fire_cast`): generic arguments written in a
+   pattern's path hold for the matched type (`let Foo::<i32>(a, b) = Default::default()`, `None::<u8>`, a variant's
+   from its own segment or the enum's). Casts that coerce, as rustc's cast check coerces first (after everything else,
+   so a cast whose target is still a variable waits through phase 1, when the tail's coercion to the return type
+   decides it): `test as fn(i32)` gives the generic item its signature, `&small as &[_]` the slice element the array's,
+   `NonNull::dangling().as_ptr() as _` into `*const T` the source's pointee the target's.
+90. **Operators and objects** (`fire_ops.rs`, `fire_binop`; `unsize.rs`, `unsize_hint`): a literal's variable against
+   a reference to a number takes that number type (`s2 += &i` with `i: u8`: the only impls are `u8: AddAssign<&u8>` and
+   the like), and against a reference to an unknown waits for the fallback (`sum += &i` over a `Vec::new()`: `i32:
+   AddAssign<&?T>` then decides `?T`). An unsizing to `dyn Trait<..>` whose object arguments are still open registers
+   the principal obligation too (`Box::new(F)` as `Box<dyn X<?T>>` with `impl X<isize> for F`). With rules 88-89:
+   12 of the 24 tests/ui cases that left a variable for lowering build and pass (from 1). M4 `f28_inference_leftovers`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

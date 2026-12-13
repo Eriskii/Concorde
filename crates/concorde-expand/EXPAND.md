@@ -50,6 +50,11 @@ starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output i
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
+`${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
+position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
+`tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
+two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
+gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`).
 Every builtin but the item-position ones (`cfg_select!`, `include!`, the `asm!`s: `items.rs`) only reads the expander
 and records what it does in a `BuiltinPlan` (`plan_builtin`, through `Emit`): its tokens (copies of argument ranges,
 or tokens whose symbol or source text is still to be made), the texts it interns or adds to the source in order, the

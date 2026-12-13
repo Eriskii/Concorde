@@ -585,6 +585,13 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
         // cwd at the corpus root and the path as given, like the reference: `file!()` and panic locations match.
         c.current_dir(&root).arg("build").arg(&case.path).arg("-o").arg(&exe).args(&args);
         c.env("CONCORDE_STUB_TRACE", "1");
+        // The test's `rustc-env` (what `env!` / `option_env!` read at compile time), as the reference got it.
+        for (k, v) in &o.rustc_env {
+            c.env(k, v);
+        }
+        for k in &o.unset_rustc_env {
+            c.env_remove(k);
+        }
         let b = proc::run(&mut c, cfg.build_timeout);
         tripwire();
         b

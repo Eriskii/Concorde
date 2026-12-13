@@ -169,6 +169,10 @@ pub struct Fx<'c, 'a, 'm> {
     /// Parts moved out of a temporary (by its drop flag): byte ranges (offset into the temporary, size). Its drop
     /// then drops the other fields only.
     pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
+    /// Boxes made temporaries by a deref adjustment (`Box::new(b).into_iter()` through the box): the base of their
+    /// contents' place, the box's place and the contents' size. A move of all of the contents frees the box without
+    /// dropping them (`note_temp_move`).
+    pub box_temps: Vec<(Base, Pl, u32)>,
     /// Per local, the paths the body may move out of (`moves.rs`, computed at the first declaration).
     pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
     /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
@@ -263,6 +267,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             fid,
             promote: false,
             temp_moved: FxMap::default(),
+            box_temps: Vec::new(),
             move_cands: None,
             part_flags: FxMap::default(),
             unwinds,

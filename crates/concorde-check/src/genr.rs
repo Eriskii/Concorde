@@ -175,6 +175,23 @@ impl Chk<'_> {
         false
     }
 
+    /// A loop's body is checked against `()` (rustc's `check_block_no_value`): a tail is coerced to it, through
+    /// nested blocks (`for _ in 0..3 { unsafe { mem::zeroed() } }` makes `zeroed`'s `T` the unit type). A body
+    /// without a tail stays `()` or `!` (`fire_block`).
+    fn loop_body_unit(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let Some(&body) = b.kid_list(n).last() else { return };
+        if b.kind[body as usize] != k::E_BLOCK {
+            return;
+        }
+        let has_tail = b.kid_list(body).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR);
+        if has_tail {
+            let gb = self.g(bi, body);
+            self.tail_coerce[gb as usize] = true;
+            self.unify(self.ty[gb as usize], ty::UNIT);
+        }
+    }
+
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
         self.stats.created[pk::COERCE as usize] += 1;
@@ -299,9 +316,13 @@ impl Chk<'_> {
                 if !self.has_break[g as usize] {
                     self.unify(t, ty::NEVER);
                 }
+                self.loop_body_unit(bi, n);
             }
             k::E_WHILE | k::E_FOR | k::E_ASSIGN | k::E_ASSIGN_OP => {
                 self.unify(t, ty::UNIT);
+                if kd != k::E_ASSIGN && kd != k::E_ASSIGN_OP {
+                    self.loop_body_unit(bi, n);
+                }
                 match kd {
                     k::E_WHILE => {
                         let c = kids[kids.len() - 2];

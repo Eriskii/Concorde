@@ -625,22 +625,69 @@ impl Chk<'_> {
             }
         }
         let target = self.shallow(p.a);
+        // `ptr.as_ptr() as _` in a tail: the target is the expectation's (rustc checks casts after everything else;
+        // the tail's coercion to the return type unifies it in phase 1).
+        if self.is_unresolved_var(target) && self.phase < 2 {
+            return Fire::Wait;
+        }
         // `&x as *const _`, `&mut data as *mut _`, `p as *const _`: a cast that is a coercion (reference to raw
-        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first.
+        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first;
+        // and the source's an unknown pointee the target's (`NonNull::dangling().as_ptr() as _` into `*const T`).
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
-            if self.is_unresolved_var(tp) {
-                let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
-                if self.is_unresolved_var(from) && self.phase == 0 {
-                    return Fire::Wait;
-                }
-                let coerces = matches!(
-                    (self.kind(from), self.kind(target)),
-                    (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
-                );
-                if coerces {
-                    let fp = self.ent(from)[1];
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.is_unresolved_var(tp) && self.is_unresolved_var(from) && self.phase == 0 {
+                return Fire::Wait;
+            }
+            let coerces = matches!(
+                (self.kind(from), self.kind(target)),
+                (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
+            );
+            if coerces {
+                let fp = self.shallow(self.ent(from)[1]);
+                if self.is_unresolved_var(tp) {
                     self.unify(tp, fp);
+                } else if self.is_unresolved_var(fp) {
+                    // Something else may still decide the source's pointee; the cast coerces last.
+                    if self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    self.unify(tp, fp);
+                }
+            }
+        }
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
+        if self.kind(target) == tk::FN_PTR {
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.kind(from) == tk::FN_DEF && self.s.tcx.arg_flags(from) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                let e = self.ent(from);
+                let args = self.list(e[2]);
+                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                let sig = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) };
+                let lt = self.list(self.ent(target)[1]);
+                if let Some((ins, out)) = sig
+                    && ins.len() + 2 == lt.len()
+                {
+                    for (&x, &y) in ins.iter().chain([out].iter()).zip(lt[1..].iter()) {
+                        self.unify(x, y);
+                    }
+                }
+            }
+        }
+        // `&small as &[_]`, `p as *const [_]`: an unsizing cast of an array pointer gives the slice's element type
+        // the array's (rustc coerces first: tests/ui `into-iter-on-arrays-lint` left `Iter<_>`).
+        if matches!(self.kind(target), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT) {
+            let tp = self.shallow(self.ent(target)[1]);
+            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            if self.kind(tp) == tk::SLICE
+                && matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+            {
+                let (te, fp) = (self.ent(tp)[1], self.shallow(self.ent(from)[1]));
+                if self.is_unresolved_var(te) && self.kind(fp) == tk::ARRAY {
+                    let fe = self.ent(fp)[1];
+                    self.unify(te, fe);
+                } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
+                    return Fire::Wait;
                 }
             }
         }
@@ -676,11 +723,17 @@ impl Chk<'_> {
             self.push_proj(bi, alias, out);
             let t = self.ty[p.node as usize];
             self.unify(t, out);
+            self.diverging.push(out);
             return Fire::Done;
         }
         let args = self.list(e[2]);
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
+        // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
+        // else decides (`Err(())?;`) falls back to `()`.
+        if self.is_unresolved_var(args[0]) {
+            self.diverging.push(args[0]);
+        }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);
             let r = self.shallow(ret);

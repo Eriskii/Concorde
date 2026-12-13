@@ -218,6 +218,14 @@ impl Chk<'_> {
                     }
                 }
                 let adt = self.adt_of(d);
+                // Arguments written in the path (`Foo::<i32>(a, b)`, `None::<u8>`, `Option::<u8>::None`) hold for
+                // the matched type.
+                let given = self.pat_path_args(bi, &kids, n, d);
+                if !given.is_empty() {
+                    let a = self.complete_args_infer(adt, &given);
+                    let at = self.adt(adt, &a);
+                    self.unify(pt, at);
+                }
                 let args = if self.kind(pt) == tk::ADT && self.ent(pt)[1] == adt {
                     self.list(self.ent(pt)[2])
                 } else {
@@ -387,6 +395,35 @@ impl Chk<'_> {
         let sr = self.resolve(st);
         let e = self.ent(sr);
         (e[0] == tk::ADT && self.w.kind(e[1]) == dk::STRUCT).then(|| (e[1], self.list(e[2])))
+    }
+}
+
+impl Chk<'_> {
+    /// The generic arguments written in the path of the pattern `n` naming `d`: a struct's from its last segment, a
+    /// variant's from the last segment or the enum's before it.
+    fn pat_path_args(&mut self, bi: usize, kids: &[u32], n: u32, d: u32) -> Vec<Option<u32>> {
+        let b = self.bodies[bi];
+        let pn = if matches!(b.kind[n as usize], k::PAT_PATH | k::PAT_IDENT) {
+            n
+        } else {
+            match kids.first().filter(|&&c| b.kind[c as usize] == k::PAT_PATH) {
+                Some(&c) => c,
+                None => return vec![],
+            }
+        };
+        let segs: Vec<u32> = b.children(pn).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let angled = |s: &u32| b.fl(*s) & k::F_ANGLE != 0;
+        let seg = match segs.len() {
+            0 => None,
+            l if self.w.kind(d) == dk::VARIANT => {
+                segs.last().filter(|s| angled(s)).or_else(|| segs.get(l.wrapping_sub(2)).filter(|s| angled(s)))
+            }
+            _ => segs.last().filter(|s| angled(s)),
+        };
+        match seg {
+            Some(&s) => self.seg_args(bi, s).unwrap_or_default(),
+            None => vec![],
+        }
     }
 }
 

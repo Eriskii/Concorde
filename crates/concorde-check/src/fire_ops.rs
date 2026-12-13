@@ -275,7 +275,29 @@ impl Chk<'_> {
             // A general variable on the left (another operator's output, its projection still pending) waits for the
             // last phase: rustc has its type by now (`(A ^ (B >> 1)) >> 1` on `F::Int`, where unifying took the
             // literal's `i32` for the `^`).
-            if self.phase < 1 || (self.phase < 2 && self.is_unresolved_var(l)) {
+            // A literal's variable against a reference to a number (`s += &x` with `x: u8`): the only impls are
+            // `u8: AddAssign<&u8>` and the like, so the literal is that type. Against a reference to an unknown
+            // (`sum += &i`, `i` of a `Vec::new()` nothing else types) it waits for the fallback: then `i32:
+            // AddAssign<&?T>` has one impl, which decides `?T`.
+            let sr_ = self.shallow(r);
+            let r_ref = matches!(self.kind(sr_), tk::REF | tk::REF_MUT);
+            if r_ref && self.is_lit_var(l) {
+                let inner = self.shallow(self.ent(sr_)[1]);
+                let sl_ = self.shallow(l);
+                let class = self.ent(sl_)[2];
+                let fits = match self.kind(inner) {
+                    tk::INT | tk::UINT => class == 1,
+                    tk::FLOAT => class == 2,
+                    _ => false,
+                };
+                if fits {
+                    self.unify_now(l, inner);
+                    if self.head(l).is_some() {
+                        return self.fire_binop(i);
+                    }
+                }
+            }
+            if self.phase < 1 || (self.phase < 2 && (self.is_unresolved_var(l) || (self.is_lit_var(l) && r_ref))) {
                 return Fire::Wait;
             }
             self.unify(l, r);

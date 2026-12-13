@@ -98,7 +98,9 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    requests (rows of `lsc`, `kids + 8` elements per node), results applied in a separate dispatch. `out[w]` is a type
    id, a tagged const, or (trait refs) a list `[Self, args..]` (0 = error). Defaults of missing generic arguments are the
    W nodes of the default types (`Rhs = Self` takes the self type); a hop through a supertrait maps the super bound's
-   parameters to the sub-trait's arguments.
+   parameters to the sub-trait's arguments. A shorthand path reads each argument of the ref the hops lead to by a walk
+   back through them (any count; CPU twin `shorthand.rs`), and its row has room for that ref (`shorthand_pad`: the
+   kids pass reserves kid entries nobody reads past `ROW_SLACK`).
 5. **Predicates** (`preds.rs`, `preds.metal`): one row per clause, built by measure / scan / emit over the sources
    (bounds, parameters, traits, assoc types of traits): trait clauses (negative flag), projection clauses (`Item = T`,
    `Fn(A) -> R`), const parameter types, the implicit `Sized` / `MetaSized` bounds with `?Sized` and explicit-bound

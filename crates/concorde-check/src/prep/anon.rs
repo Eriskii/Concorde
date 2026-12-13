@@ -59,16 +59,25 @@ struct Rw<'a, 'b> {
     facts: &'a crate::facts::Facts,
 }
 
-/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
-/// through `array_impl_default!`'s invisible groups, `{ 4 * 3 }`) and of the sizes and alignments of primitive types
-/// (`{ size_of::<u16>() }`, `mem::align_of::<u64>()`), from its tokens.
+/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
+/// `array_impl_default!`, `{ 4 * 3 }`) and of the sizes and alignments of primitive types (`{ size_of::<u16>() }`,
+/// `mem::align_of::<u64>()`), from its tokens.
 fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-    if t1 <= t0 || t1 - t0 > 256 {
+    if t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    let mut toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+    // An invisible group (an interpolated `expr` fragment: rand's `impl_fill_arrays!` writes `[T; $n - 1]` with `$n`
+    // one, 32 deep) has no text: it groups as parentheses.
+    let kind = p.lex.kind.as_slice();
+    let mut toks: Vec<String> = (t0..t1)
+        .map(|t| match kind[t] {
+            k if k == concorde_lex::TokenKind::OpenParen as u8 => "(".into(),
+            k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
+            _ => p.tok_text(t),
+        })
+        .collect();
     if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
         toks = toks[1..toks.len() - 1].to_vec();
     }

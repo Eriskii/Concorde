@@ -141,7 +141,10 @@ pub const SITES: &[(&str, Class)] = &[
     ("TUPLE", List),
     ("FN_INPUTS", List),
     ("TRAIT_ARGS", List),
+    ("PROJ_ENV", List),
     ("PROJ_HOPS", List),
+    ("PROJ_ARGS", List),
+    ("PROJ_BACK", List),
     ("PROJ_OWN_ARGS", List),
     ("ADT_DEFAULTS", List),
     ("ADT_ARGS", List),
@@ -154,6 +157,7 @@ pub const SITES: &[(&str, Class)] = &[
     ("PRED_WHERE_SELF", Kids),
     ("PRED_ARGS", Kids),
     ("PRED_TERM", Kids),
+    ("PRED_PROJ_ARGS", List),
     ("PRED_CONST_TY", Kids),
     // index.metal
     ("IMPL_KIDS", Kids),

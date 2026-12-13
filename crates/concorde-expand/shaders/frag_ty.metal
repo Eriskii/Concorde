@@ -245,11 +245,13 @@ __attribute__((noinline)) uint closure_params(thread const Rec& r, uint i) {
     return NONE;
 }
 
-// A literal, a lifetime, or a name or keyword other than `as`, `else` and `in`: right after a complete operand, it
-// starts another one, which ends the expression (`frag::expr::starts_operand`).
+// A literal, a lifetime, a name or keyword other than `as`, `else` and `in`, or an interpolated fragment (an invisible
+// group, never a call's parentheses): right after a complete operand, it starts another one, which ends the expression
+// (`frag::expr::starts_operand`).
 inline bool starts_operand(thread const Rec& r, uint i) {
     uint k = rk(r, i);
     if (k == K_LIFETIME) return true;
+    if (k == K_OPEN_PAREN) return (r.flags[i] & F_INVIS) != 0;
     if (k == K_IDENT) {
         uint a = r.aux[i];
         return (r.flags[i] & F_RAW) != 0 || !(a == SYM_AS || a == SYM_ELSE || a == SYM_IN);

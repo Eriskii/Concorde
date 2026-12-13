@@ -133,11 +133,6 @@ impl Funcs {
     pub fn holder(&self, o: u32) -> Option<usize> {
         self.starts.partition_point(|&s| s <= o).checked_sub(1)
     }
-
-    /// Whether the image keeps op `o` (ops before the first function are kept).
-    pub fn keeps_op(&self, o: u32) -> bool {
-        self.holder(o).is_none_or(|i| self.live[i])
-    }
 }
 
 /// Whether `ms` describes ops `lo..hi` of a module of `n` ops consistently (functions in order, filling the range).

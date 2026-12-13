@@ -3,7 +3,7 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::Fx;
-use concorde_check::ast::{NONE, k};
+use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
@@ -635,6 +635,3 @@ impl Fx<'_, '_, '_> {
         Ok(self.finish_result(dst, &tl))
     }
 }
-
-#[allow(dead_code)]
-const _N: u32 = NONE;

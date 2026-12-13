@@ -3,7 +3,7 @@
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
 use crate::ty::TL;
-use concorde_check::ast::{NONE, k};
+use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
@@ -603,11 +603,4 @@ impl Fx<'_, '_, '_> {
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }
     }
-
-    pub fn unit_v(&self) -> V {
-        V::Zst
-    }
 }
-
-#[allow(dead_code)]
-const _N: u32 = NONE;

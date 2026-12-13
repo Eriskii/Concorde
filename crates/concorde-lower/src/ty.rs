@@ -23,12 +23,6 @@ pub struct TL {
     pub sc: Option<u8>,
 }
 
-impl TL {
-    pub fn zst(&self) -> bool {
-        self.size == 0
-    }
-}
-
 pub fn prim_ir(p: Primitive) -> u8 {
     match p {
         Primitive::Int(i, _) => match i {

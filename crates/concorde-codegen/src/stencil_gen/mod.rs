@@ -1,7 +1,7 @@
 //! Build-time stencil generator: one machine-code template per (opcode, type, variant), with holes.
 //!
-//! Runs from `build.rs` (and from tests / the `dump_stencils` example). The output table is uploaded to the GPU,
-//! where the emit kernel copies a stencil per IR op and patches its holes.
+//! Runs from `build.rs` (and from its tests). The output table is uploaded to the GPU, where the emit kernel copies a
+//! stencil per IR op and patches its holes.
 
 pub mod asm;
 mod asm_atomic;

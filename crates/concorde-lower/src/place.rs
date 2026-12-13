@@ -25,10 +25,6 @@ impl Pl {
     pub fn at(self, off: u32) -> Pl {
         Pl { off: self.off + off, meta: None, ..self }
     }
-    pub fn unsized_(mut self, meta: Slot) -> Pl {
-        self.meta = Some(meta);
-        self
-    }
 }
 
 impl Fx<'_, '_, '_> {

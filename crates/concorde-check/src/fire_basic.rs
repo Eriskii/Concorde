@@ -24,24 +24,19 @@ impl Chk<'_> {
         }
     }
 
-    /// The other arms of the `if` / `match` whose arm `i` is (`c = 4` coercions of the same body into the same type).
+    /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
+    /// same type: arms, `break` values, array elements).
     fn arm_sources(&mut self, i: usize) -> Vec<u32> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
         let mut v = vec![];
         for j in 0..self.pend.len() {
             let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == 4 && q.body == p.body && self.shallow(q.b) == to {
+            if q.kind == pk::COERCE && q.c == p.c && q.body == p.body && self.shallow(q.b) == to {
                 v.push(self.shallow(q.a));
             }
         }
         v
-    }
-
-    /// Whether an arm's type is still unknown (`arm_lub` cannot decide yet).
-    fn arm_sources_pending(&mut self, i: usize) -> bool {
-        let srcs = self.arm_sources(i);
-        srcs.iter().any(|&s| self.is_infer(s))
     }
 
     /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a
@@ -50,7 +45,7 @@ impl Chk<'_> {
     /// Closures that mention no variable of an enclosing scope count too (rustc's `upvars_mentioned`: std's
     /// `thread_local!` const initializer is `if needs_drop::<T>() { |_| .. } else { |_| .. }`); the fn pointer then
     /// has the first closure's signature.
-    fn arm_lub(&mut self, i: usize) -> Option<u32> {
+    pub(crate) fn arm_lub(&mut self, i: usize) -> Option<u32> {
         let bi = self.pend[i].body as usize;
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
         if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR | tk::CLOSURE)) {
@@ -212,21 +207,24 @@ impl Chk<'_> {
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
-        if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::FN_DEF | tk::CLOSURE) {
-            // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
-            // items (or a fn item and a fn pointer) is a fn pointer (`if c { yes } else { no }`, in-place collect's
-            // `const { if .. { from_iter_in_place } else { SpecFromIterNested::from_iter } }`), so the arms' type is
-            // decided once every arm's type is known; unifying with the first made the second arm the first.
-            match self.arm_lub(i) {
-                Some(fp) => {
-                    self.unify_now(to, fp);
+        // An arm, a `break` value or (from phase 1, when no expected element type came) an array element whose source
+        // could coerce, the arms' type still unknown: the arms decide it together (`lub.rs`, rustc's `CoerceMany`; a
+        // fn pointer for different fn items, `&[T]` for `&v` then `&v[..]`, the expected type when there is one).
+        // Unifying with the first arm to fire made the others coerce to it, or not at all (`if c { &s() } else { "" }`
+        // typed the call `str`).
+        let pointer_like =
+            matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST);
+        if tk_ == tk::INFER && pointer_like && (p.c == 4 || (p.c == 1 && self.phase >= 1 && self.in_array(p.node))) {
+            match self.coerce_many(i) {
+                crate::lub::Many::Ty(m) => {
+                    self.unify_now(to, m);
                     let now = self.shallow(p.b);
                     if !self.is_infer(now) {
                         return self.fire_coerce(i);
                     }
                 }
-                None if self.phase == 0 && self.arm_sources_pending(i) => return Fire::Wait,
-                None => {}
+                crate::lub::Many::Wait => return Fire::Wait,
+                crate::lub::Many::Open => {}
             }
         }
         if tk_ == tk::INFER {

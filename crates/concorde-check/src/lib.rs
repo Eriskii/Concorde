@@ -30,6 +30,7 @@ pub mod gpu;
 pub mod infer;
 pub mod lower_dyn;
 pub mod lower_ty;
+pub mod lub;
 pub mod merge;
 pub mod opaque_body;
 pub mod oracle;

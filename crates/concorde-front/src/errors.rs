@@ -48,18 +48,25 @@ pub(crate) fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
     };
     let errs: Vec<_> = ld.diags.iter().filter(|d| !included(d)).collect();
     let Some(d) = errs.first() else { return Ok(()) };
-    let f = d.file as usize;
-    let path = ld.files.get(f).map_or_else(|| "<unknown file>".into(), |r| r.path.display().to_string());
-    let at = match (ld.lo().get(d.token as usize), ld.file_start.get(f)) {
-        (Some(&lo), Some(&start)) if start <= lo => {
-            let text = &ld.src()[start as usize..lo as usize];
-            let line = 1 + text.iter().filter(|&&b| b == b'\n').count();
-            let col = 1 + text.iter().rev().take_while(|&&b| b != b'\n').count();
-            format!("{path}:{line}:{col}")
+    let at = |d: &concorde_load::output::Diag| {
+        let f = d.file as usize;
+        let path = ld.files.get(f).map_or_else(|| "<unknown file>".into(), |r| r.path.display().to_string());
+        match (ld.lo().get(d.token as usize), ld.file_start.get(f)) {
+            (Some(&lo), Some(&start)) if start <= lo => {
+                let text = &ld.src()[start as usize..lo as usize];
+                let line = 1 + text.iter().filter(|&&b| b == b'\n').count();
+                let col = 1 + text.iter().rev().take_while(|&&b| b != b'\n').count();
+                format!("{path}:{line}:{col}")
+            }
+            _ => path,
         }
-        _ => path,
     };
-    Err(more(format!("parse error: {} at {at}", d.message), errs.len()))
+    if std::env::var_os("CONCORDE_SYNTAX_ERRORS").is_some() {
+        for d in &errs {
+            eprintln!("syntax error: {} at {}", d.message, at(d));
+        }
+    }
+    Err(more(format!("parse error: {} at {}", d.message, at(d)), errs.len()))
 }
 
 /// A unit that fails to parse (an expansion's output or a body) leaves nodes whose subtree sizes are not consistent:
@@ -81,6 +88,17 @@ pub(crate) fn syntax_errors(ex: &Expander) -> Result<(), String> {
         Some((path, line, col)) => format!(" at {}:{line}:{col}", path.display()),
         None => String::new(),
     };
+    // Every error, with where its own token came from (a macro output's token has its span's place).
+    if std::env::var_os("CONCORDE_SYNTAX_ERRORS").is_some() {
+        for e in &ex.syntax_errors {
+            let call = if e.call != concorde_expand::arena::NONE {
+                at(ex.arena.tok_lo[e.call as usize] as usize)
+            } else {
+                String::new()
+            };
+            eprintln!("syntax error: {}; token{}; call{call}", e.message, at(e.token as usize));
+        }
+    }
     let first = match e.call {
         // An output's tokens are the macro's: name the call.
         c if c != concorde_expand::arena::NONE => {

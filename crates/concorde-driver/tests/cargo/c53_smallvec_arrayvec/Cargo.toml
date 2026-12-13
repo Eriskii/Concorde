@@ -1,0 +1,12 @@
+[package]
+name = "c53_smallvec_arrayvec"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+smallvec = { version = "=1.16.6", features = ["union", "const_generics", "write"] }
+arrayvec = "=0.7.9"
+
+# Not a member of the Concorde workspace.
+[workspace]

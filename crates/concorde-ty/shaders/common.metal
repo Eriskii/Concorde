@@ -2,7 +2,7 @@
 
 #define TG 256u
 #define NO_REQ 0xFFFFFFFFu
-#define LK 32u  // width of a list row (mirrors `LK` in lib.rs)
+#define LK 32u  // width of a predicate list row; the identity lists' average room (mirrors `LK` in lib.rs)
 #define TOK_IDENT 0u
 #define TOK_LIT_INT 2u
 #define TOK_LIT_STR 6u

@@ -878,7 +878,8 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
 220. **`#[rustc_splat]`** (`feature(splat)`; `prep/synth.rs` `synth_splat`, `fire_call.rs` `call_args`, `lower_ty.rs`):
    a splatted input's index + 1 is in its signature's header (`fnh::SPLAT_SHIFT`, bits 2..8; the ABI stays at bit 8),
    so `fn(#[rustc_splat] (u32, i8))` and `fn((u32, i8))` are different types, as in rustc. `synth_splat` marks the fns
-   of the crates that enable the feature (the header kernel leaves parameter attributes alone); a fn pointer type in a
+   of the crates that enable the feature (the header kernel leaves parameter attributes alone; the attributes on inputs
+   are found by `prep/tail.rs` `input_attr_sites` beside the solver world's build); a fn pointer type in a
    body reads the attribute before a parameter's type. At a call (a fn item, a fn pointer, a method, a trait item called
    as a path) the arguments at the splatted input's place, as many as the other inputs leave, are checked against a
    tuple of fresh variables that the input unifies with, so `T: Tuple` is inferred from them (`foo.method(42,
@@ -1974,6 +1975,47 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     type. Likewise the tail of a closure body with a return type (`|| -> (&'static dyn H, u8) { (&X, 1) }`) and a `break`
     value, which has the expectation of the loop or labeled block it leaves (rustc's `check_expr_break`): both crashed
     the same way. M4 `f83_assign_tuple_expected`.
+
+### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
+
+700. **An evaluation that leaves impl parameters open is ambiguous while the goal has inference variables**
+    (concorde-ty `solve_cpu/step_trait.rs`, `step_cand.rs` `cand_answer`): a lone impl whose evaluation is ambiguous,
+    or holds with an impl parameter bound only to a variable of the candidate (a projection of the goal's variables,
+    `<?I as Stream>::Token`, normalized to one), was an error (`Why::Unbound`), which the method probe read as "not
+    applicable". With variables in the goal it is now `Ambig` with the candidate's bindings of the goal's variables
+    (rustc's ambiguous evaluation); without, it stays the error (T1 lowered something short). winnow's tuple impl
+    `Parser<I, (O1, O2), E> for (P1, P2)` with `P1` the opaque type of `opt(b"..")` or `opt(one_of(..))`: toml_edit's
+    `(..).void()` and `(..).take()` were "method not found". M4 `f90_ambiguous_open_impl_params`.
+701. **`?` waits for a closure's return type** (`fire_basic.rs`, `fire_try`): when the operand is a `Result` whose
+    error type is unknown and the target (the closure's return type) is still a variable, the item waits through
+    phase 0, then meets the target's error type (directly, or through `F: From<E>`, rule 573), as rustc's
+    `FromResidual` obligation waits for the return type. winnow's `dispatch!` closure (`let c = peek(any)
+    .parse_next(i)?; match c { .. }`, arms of `Result<_, ErrMode<ContextError>>`) left `Result<u8, _>`. M4
+    `f90_try_in_closure_waits`.
+702. **An opaque type's environment has its supertraits' bindings, and autoderef steps through its `Deref` bound**
+    (concorde-ty `solve_cpu/opaque.rs`, `env_with_opaques`, as `env.rs` elaborates where-clauses with `super_projs`;
+    `fire_basic.rs`, `deref_step`): zerocopy's `fn as_byte_slice(&self) -> &impl ByteSlice` with `trait ByteSlice:
+    Deref<Target = [u8]>`: `b.deref().as_ptr()` was "method not found: .cast on _" (rand_chacha through ppv-lite86,
+    zerocopy) and `b.len()` found nothing. M4 `f90_opaque_supertrait_binding`.
+703. **An impl header's array length that names a const item** (`prep/anon.rs`, `len_item`, `item_value`): the header
+    lowering leaves `impl From<Hash> for [u8; OUT_LEN]` an error const (the header resolver has no `Res` for the
+    tokens of an `ARRAY_LEN` leaf), so the impl took no part in selection and its items' `Self`, `&self` had no
+    layout (blake3: "layout of [u8; {unsupported:const-expr}]"). The leaf's one identifier is looked up as a value
+    entry of the impl's module (a `use`d name is one; glob imports and preludes are not looked at); the const's value
+    when its initializer is one of literals, else `[UNEVAL, item, 0, CONST_ITEM]`. Impls are rewritten before the
+    other defs, and `Self` paths and the self parameters of their items take the new self type. M4
+    `f90_impl_header_const_len`.
+704. **A reference coercion with an unknown source pointee waits through the first half of phase 1 too**
+    (`fire_basic.rs`, `fire_coerce`): the closure bodies that waited through phase 0 for their return types (a
+    reference body) decide them there first, and what depends on them is typed before the coercion takes the
+    target's pointee (rule 569 then decides in order in the second half). displaydoc's `display`: `let joined =
+    literals.map(|lit| ..).collect::<Option<Vec<_>>>()..join(" ")` over `attrs.iter().map(|attr| &..)` knew `joined`
+    only after the inner closure's body met its return type, and `LitStr::new(&joined, span)` made it a `str` ("fat
+    pointer value of type &str is Sc"; the macro host of every crate using displaydoc trapped). M4
+    `f90_ref_coercion_after_closures`.
+705. **A trait declared in a const's or static's body is in scope in the items beside it** (`prep/mod.rs`,
+    `body_traits`, as for a fn's body): displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
+    for E { .. a.__displaydoc_display() .. } }` was "method not found". M4 `f90_trait_in_const_body`.
 
 ## T5: const eval
 

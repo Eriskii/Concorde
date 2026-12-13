@@ -1,0 +1,11 @@
+[package]
+name = "c52_tempfile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tempfile = "=3.27.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

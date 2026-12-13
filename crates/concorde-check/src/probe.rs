@@ -167,10 +167,11 @@ impl Chk<'_> {
         }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         self.use_eval = true;
-        let st = self.solve_trait(bi, tr, &args, false);
+        let ans = self.solve_trait_ans(bi, tr, &args, false);
+        let st = ans.status;
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::DEBUG) {
-            eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
+            eprintln!("  applicable {} -> {st:?} ({:?})", self.f.paths[tr as usize], ans.why);
         }
         match st {
             Status::Ok => Some(true),

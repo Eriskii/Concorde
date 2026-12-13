@@ -257,8 +257,11 @@ impl Chk<'_> {
             }
             // A type parameter (or a rigid projection) whose where-clauses make it `Deref`: `<P as Deref>::Target`
             // (PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`; it was unified with the target,
-            // and `Pin::deref_mut` returned the address of the pointer).
-            tk::PARAM | tk::ALIAS_PROJ if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok => {
+            // and `Pin::deref_mut` returned the address of the pointer). So does an opaque type whose bounds do
+            // (zerocopy's `b.len()` on `b: &impl ByteSlice`, `trait ByteSlice: Deref<Target = [u8]>`).
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
+                if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
+            {
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
             _ => None,
@@ -414,8 +417,12 @@ impl Chk<'_> {
                 // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
                 // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
                 // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
-                // checked the source before it coerces.
-                if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
+                // checked the source before it coerces. Also through the first half of phase 1 (rule 704), where the
+                // closure bodies that waited for their return types decide them first: `let joined = lits.map(|lit|
+                // ..).collect::<Option<Vec<_>>>()..join(" ")` over `v.iter().map(|x| x)` (displaydoc's `display`)
+                // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
+                // a `str`.
+                if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
                     return Fire::Wait;
                 }
                 // rustc's expected inputs for the expected output: a call whose output is this input's pointee `?T`,
@@ -1122,6 +1129,15 @@ impl Chk<'_> {
         let args = self.list(e[2]);
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
+        // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
+        // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
+        // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
+        if e[1] == self.lang.result && self.phase == 0 && self.is_unresolved_var(args[1]) {
+            let ret = self.try_target_of(bi, n);
+            if self.is_unresolved_var(ret) {
+                return Fire::Wait;
+            }
+        }
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
         if self.is_unresolved_var(args[0]) {

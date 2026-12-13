@@ -53,22 +53,7 @@ pub fn facts(d: &Dump<'_>) -> Facts {
                     0
                 };
             }
-            dk::ASSOC_FN | dk::FN if def.node != NONE => {
-                let mut ch = def.node + 1;
-                let end = def.node + size[def.node as usize];
-                while ch < end {
-                    if concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS {
-                        let first = ch + 1;
-                        if first < ch + size[ch as usize]
-                            && concorde_syntax::ast::kind_of(head[first as usize]) == k::SELF_PARAM
-                        {
-                            f.has_self[id as usize] = true;
-                        }
-                        break;
-                    }
-                    ch += size[ch as usize].max(1);
-                }
-            }
+            dk::ASSOC_FN | dk::FN if def.node != NONE => f.has_self[id as usize] = has_self_param(head, size, def.node),
             dk::FIELD if def.parent != NONE => f.fields.entry(def.parent).or_default().push(id),
             _ => {}
         }
@@ -367,38 +352,103 @@ pub struct Stability {
     pub crate_edition: Vec<u16>,
 }
 
-/// The tables that need the solver world: generics counts, inherent impls and the method indices.
-pub fn facts_world(f: &mut Facts, w: &SWorld) {
+/// The tables that need the solver world: generics counts and inherent impls; and the method indices, made from the
+/// dump beside the solver world (`method_indices`), or here when `methods` is `None`.
+pub fn facts_world(f: &mut Facts, w: &SWorld, methods: Option<MethodIndices>) {
     f.gen_total = w.gen_total.clone();
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
         }
     }
-    // Method indices.
-    let mut inh_simp: FxMap<u32, u32> = FxMap::default();
-    for im in w.impls.iter() {
-        if im.trait_def == NONE && im.simp != u32::MAX && im.def != NONE {
-            inh_simp.insert(im.def, im.simp);
+    (f.methods_by_name, f.inherent_methods) = match methods {
+        Some(m) => m,
+        None => {
+            let impls = w.impls.iter().map(|im| (im.def, im.trait_def, im.simp));
+            let kind = |x: u32| w.kind(x);
+            method_indices_of(impls, w.assoc.iter().map(|(&k, &v)| (k, v)), kind, |x| f.has_self[x as usize])
+        }
+    };
+}
+
+/// `Facts::methods_by_name` and `Facts::inherent_methods`.
+pub type MethodIndices = (FxMap<u32, Vec<(u32, u32)>>, FxMap<(u32, u32), Vec<(u32, u32)>>);
+
+/// The method indices from the dump alone, as `facts_world` makes them from the solver world, whose impl records and
+/// associated items (`World::build`) come from the same rows: the index's impl records, and the associated items of
+/// traits and impls by (parent, namespace and name), the last def of a key winning. So they are made on a thread of
+/// their own beside the solver world (1 ms of the tables' serial tail before).
+pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
+    use concorde_ty::solve_cpu::world::{NS_TYPE as W_NS_TYPE, NS_VALUE};
+    let ix = &d.l.index;
+    let n_impls = ix.n_impls.as_slice()[0] as usize;
+    let (r0, r1) = (&ix.irec0.as_slice()[..n_impls], &ix.irec1.as_slice()[..n_impls]);
+    let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0]));
+    let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+    for def in &d.defs {
+        if def.parent == NONE {
+            continue;
+        }
+        let pk = d.defs[def.parent as usize].kind;
+        if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk == dk::TRAIT || pk == dk::IMPL) {
+            let ns = if def.kind == dk::ASSOC_TY { W_NS_TYPE } else { NS_VALUE };
+            assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
         }
     }
-    for (&(parent, key), &item) in w.assoc.iter() {
-        if w.kind(item) != dk::ASSOC_FN || !f.has_self[item as usize] {
+    let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+    let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
+    method_indices_of(impls, assoc.into_iter(), |x| d.defs[x as usize].kind, has_self)
+}
+
+/// The method indices from the impl records (def, trait, simplified self type) and the associated items.
+fn method_indices_of(
+    impls: impl Iterator<Item = (u32, u32, u32)>,
+    assoc: impl Iterator<Item = ((u32, u32), u32)>,
+    kind: impl Fn(u32) -> u32,
+    has_self: impl Fn(u32) -> bool,
+) -> MethodIndices {
+    let (mut by_name, mut inherent): MethodIndices = Default::default();
+    let mut inh_simp: FxMap<u32, u32> = FxMap::default();
+    for (def, trait_def, simp) in impls {
+        if trait_def == NONE && simp != u32::MAX && def != NONE {
+            inh_simp.insert(def, simp);
+        }
+    }
+    for ((parent, key), item) in assoc {
+        if kind(item) != dk::ASSOC_FN || !has_self(item) {
             continue;
         }
         let name = key & 0x7FFF_FFFF;
-        if w.kind(parent) == dk::TRAIT {
-            f.methods_by_name.entry(name).or_default().push((parent, item));
+        if kind(parent) == dk::TRAIT {
+            by_name.entry(name).or_default().push((parent, item));
         } else if let Some(&simp) = inh_simp.get(&parent) {
-            f.inherent_methods.entry((simp, name)).or_default().push((parent, item));
+            inherent.entry((simp, name)).or_default().push((parent, item));
         }
     }
-    for v in f.methods_by_name.values_mut() {
+    for v in by_name.values_mut() {
         v.sort_unstable();
     }
-    for v in f.inherent_methods.values_mut() {
+    for v in inherent.values_mut() {
         v.sort_unstable();
     }
+    (by_name, inherent)
+}
+
+/// Whether the fn whose item node is `node` takes `self` (`Facts::has_self`): its params' first child.
+fn has_self_param(head: &[u32], size: &[u32], node: u32) -> bool {
+    if node == NONE {
+        return false;
+    }
+    let (mut ch, end) = (node + 1, node + size[node as usize]);
+    while ch < end {
+        if concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS {
+            let first = ch + 1;
+            return first < ch + size[ch as usize]
+                && concorde_syntax::ast::kind_of(head[first as usize]) == k::SELF_PARAM;
+        }
+        ch += size[ch as usize].max(1);
+    }
+    false
 }
 
 /// The text of every symbol (`Facts::syms`).

@@ -311,6 +311,11 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let dump = dr;
             facts_build::stability(dump.0)
         });
+        let methods = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: method indices (beside)");
+            facts_build::method_indices(dump.0)
+        });
         // The solver world and the serial tail, on this thread, or beside `later`.
         let world = move || {
             // The whole wrappers move in (a closure would capture only the fields it names).
@@ -327,7 +332,14 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             drop(span_f);
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");
-            facts_build::facts_world(&mut facts, &sworld);
+            let methods = methods.join().unwrap();
+            if std::env::var_os("CONCORDE_METHODS_CHECK").is_some() {
+                let mut f2 = Facts { has_self: facts.has_self.clone(), ..Default::default() };
+                facts_build::facts_world(&mut f2, &sworld, None);
+                assert!(f2.methods_by_name == methods.0 && f2.inherent_methods == methods.1, "method indices differ");
+                eprintln!("method indices: same ({} names, {} inherent keys)", methods.0.len(), methods.1.len());
+            }
+            facts_build::facts_world(&mut facts, &sworld, Some(methods));
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();

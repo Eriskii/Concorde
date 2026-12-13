@@ -189,25 +189,7 @@ impl<'w> Solver<'w> {
     /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into
     /// a checker while its real solver (shared by several chunks of one worker) serves another chunk.
     pub fn stand_in(w: &'w World) -> Solver<'w> {
-        let tcx = Tcx::from_view(crate::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
-        Solver {
-            tcx,
-            w,
-            table: EnvTable { envs: &w.envs, env_of: &w.env_of },
-            cfg: Config::default(),
-            stats: Stats::default(),
-            nodes: Vec::new(),
-            cache: FxMap::default(),
-            raw: FxMap::default(),
-            envs: Vec::new(),
-            want: Vec::new(),
-            def_envs: FxMap::default(),
-            opaque_envs: FxMap::default(),
-            open_envs: FxMap::default(),
-            cur_root: 0,
-            last_taint: crate::consts::NONE,
-            probe: None,
-        }
+        Solver::new(w, Tcx::from_view(crate::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1))
     }
 
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
@@ -215,20 +197,11 @@ impl<'w> Solver<'w> {
         (self.table.envs.len() + self.envs.len()) as u32
     }
 
-    /// Every goal created so far with its answer (debugging).
-    pub fn goal_log(&self) -> Vec<(Key, Answer)> {
-        self.nodes.iter().map(|n| (n.key, n.ans)).collect()
-    }
-
     /// Forgets every goal (the interner keeps its types): the next root starts with a cold cache.
     pub fn cache_clear(&mut self) {
         self.nodes.clear();
         self.cache.clear();
         self.raw.clear();
-    }
-
-    pub fn n_goals(&self) -> usize {
-        self.nodes.len()
     }
 
     fn node_for(&mut self, key: Key) -> (u32, bool) {
@@ -354,8 +327,6 @@ impl<'w> Solver<'w> {
             steps += 1;
             self.nodes[g as usize].st = St::Active;
             self.want.clear();
-            let op = self.nodes[g as usize].key.op();
-            self.stats.ops[op as usize] += 1;
             if self.probe.is_some() {
                 let gk = self.nodes[g as usize].key;
                 self.mark_op(gk, key, root_trait);
@@ -394,8 +365,8 @@ impl<'w> Solver<'w> {
             }
         }
         let n = &self.nodes[root as usize];
-        self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before, key.op());
-        self.probe_end(key, root, self.nodes.len() - before);
+        self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before);
+        self.probe_end(key, root);
         root
     }
 

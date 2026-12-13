@@ -208,7 +208,7 @@ impl Solver<'_> {
                         Some(crate::consts::ty::UNIT)
                     }
                     BiProj::Rigid => return Step::Done(rigid),
-                    // An alias-bound selection (`assemble`, `alias_bound_holds`) of a trait that is not built in: the
+                    // An alias-bound selection (`assemble`, `alias_bound_args`) of a trait that is not built in: the
                     // projection on the alias is rigid.
                     BiProj::Unsupported if sel.rec == 0 && self.w.lk(trait_def) == 0 => {
                         match self.alias_bound_proj(item, &args) {

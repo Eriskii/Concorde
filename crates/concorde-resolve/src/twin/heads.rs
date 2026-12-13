@@ -7,13 +7,13 @@
 //! namespace), so it keeps none, and it leaves the owner fn's parameters out (patterns, no type paths).
 
 use super::Meter;
-use super::bodies::{Arena, is_def_kind, kk};
+use super::bodies::{Arena, BODY_BLOCKS, def_scope, emit, kk, outer_blocks, owner_node, starts_nested_item};
 use super::class;
 use super::locals::status_of;
 use super::look::Tab;
 use super::paths::def_of_node0;
 use super::scope::{NameCache, block_has_scope_items, def_site_retry, module_scope, node_words, resolve_words};
-use crate::consts::{NONE, bst, fuel, ovf, pf};
+use crate::consts::{NONE, bst, fuel, ovf};
 use concorde_syntax::ast as k;
 
 /// The splice's `NOT_HEADER` bit: a body node whose subtree holds no item.
@@ -64,67 +64,20 @@ pub fn head_paths(
     let first_out = out.len();
     let mut o = 0u32;
     let mut st = 0u32;
-    let mut up = a.parent[b as usize];
-    let mut f = 0;
-    while up != NONE && !is_def_kind(a.kind(up)) {
-        f += 1;
-        if f > fuel::UP {
-            o |= ovf::FUEL;
-            up = NONE;
-            break;
-        }
-        up = a.parent[up as usize];
-    }
-    m.note(class::UP, f);
+    let up = owner_node(a, b, &mut o, m);
     let d = if up == NONE { NONE } else { def_of_node0(d0, up, m) };
     let end = b.wrapping_add(a.size(b));
     if d == NONE {
         out.resize(first_out + cnt_max as usize, [0; 3]);
         return st | bst::OWNER | status_of(o);
     }
-    let mut mm = t.d1[d as usize][0];
-    let cr = t.d1[d as usize][2];
-    if mm == NONE {
-        mm = t.d1[d as usize][1];
-    }
-    let ed = crates[cr as usize][3] & 3;
-    let mut blocks = [0u32; super::bodies::BODY_BLOCKS];
-    let mut nb = 0usize;
+    let (mm, cr, ed) = def_scope(t, crates, d);
+    // Items and `use`s of the blocks around the owner, as in `body_paths`.
+    let mut blocks = [0u32; BODY_BLOCKS];
+    let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nc = NameCache::new();
-
-    // Items and `use`s of the blocks around the owner, as in `body_paths`.
-    {
-        let mut anc = [0u32; super::bodies::BODY_BLOCKS];
-        let mut na = 0usize;
-        let mut q = a.parent[up as usize];
-        let mut f = 0;
-        while q != NONE && na < super::bodies::BODY_BLOCKS {
-            f += 1;
-            if f > fuel::UP {
-                o |= ovf::FUEL;
-                break;
-            }
-            // A module declared in a body starts a new scope: the blocks around it are not.
-            if a.kind(q) == kk(k::MOD) {
-                break;
-            }
-            if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, m) {
-                anc[na] = q;
-                na += 1;
-            }
-            q = a.parent[q as usize];
-        }
-        m.note(class::UP, f);
-        if na == super::bodies::BODY_BLOCKS && q != NONE {
-            st |= bst::BLOCKS;
-        }
-        for r in (1..=na).rev() {
-            blocks[nb] = anc[r - 1];
-            nb += 1;
-        }
-    }
 
     let mut fw = 0u32;
     let mut i = b + 1;
@@ -142,13 +95,7 @@ pub fn head_paths(
         while nb > 0 && i >= blocks[nb - 1].wrapping_add(a.size(blocks[nb - 1])) {
             nb -= 1;
         }
-        if is_def_kind(x)
-            && x != kk(k::TYPE_PARAM)
-            && x != kk(k::CONST_PARAM)
-            && x != kk(k::FIELD)
-            && x != kk(k::VARIANT)
-            && x != kk(k::MACRO_RULES)
-        {
+        if starts_nested_item(x) {
             nested_until = nested_until.max(i.wrapping_add(a.size(i)));
             nested_def = def_of_node0(d0, i, m);
         }
@@ -156,7 +103,7 @@ pub fn head_paths(
         let dd = if nested && nested_def != NONE { nested_def } else { d };
         if x == kk(k::E_BLOCK) {
             if block_has_scope_items(a, i, &mut o, m) {
-                if nb < super::bodies::BODY_BLOCKS {
+                if nb < BODY_BLOCKS {
                     blocks[nb] = i;
                     nb += 1;
                 } else {
@@ -177,14 +124,7 @@ pub fn head_paths(
         };
         let mut p = resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nbd], d, dd, mmd, cr, ed, &mut o, m);
         p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
-        if p.rest > pf::REST_MASK {
-            p.rest = pf::REST_MASK;
-        }
-        if out.len() < first_out + cnt_max as usize {
-            out.push([i, p.res, p.flags | p.rest]);
-        } else {
-            st |= bst::OUT;
-        }
+        emit(out, first_out + cnt_max as usize, i, p, &mut st);
         i += 1;
     }
     m.note(class::WALK, fw);

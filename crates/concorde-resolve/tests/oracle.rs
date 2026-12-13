@@ -10,27 +10,6 @@ use concorde_resolve::harness::oracle::{Compare, OracleDump, shown};
 use concorde_resolve::harness::{Corpus, Stack, stdgraph};
 use std::path::PathBuf;
 
-const ALL: [&str; 18] = [
-    "core",
-    "compiler_builtins",
-    "alloc",
-    "libc",
-    "unwind",
-    "cfg_if",
-    "hashbrown",
-    "std_detect",
-    "rustc_demangle",
-    "adler2",
-    "miniz_oxide",
-    "memchr",
-    "gimli",
-    "object",
-    "addr2line",
-    "panic_abort",
-    "panic_unwind",
-    "std",
-];
-
 fn oracle_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/concorde-oracle")
 }
@@ -80,7 +59,7 @@ fn dump_core() -> Option<String> {
 fn check(krate: &str, text: &str, min_names: usize, min_paths: usize, max_missed: usize) {
     let dump = OracleDump::parse(text);
     let stack = Stack::new().unwrap();
-    let corpus = Corpus::build(&stack, stdgraph::std_graph(Some(&ALL))).unwrap();
+    let corpus = Corpus::build(&stack, stdgraph::std_graph(None)).unwrap();
     let r = concorde_resolve::resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let k = corpus.specs.iter().position(|c| c.name == krate).unwrap();
     let cmp = Compare { corpus: &corpus, r: &r, ctx: &stack.ctx, krate: k };

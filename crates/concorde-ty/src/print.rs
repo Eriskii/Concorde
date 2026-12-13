@@ -1,7 +1,7 @@
 //! The canonical type syntax of `crates/concorde-oracle/FORMAT.md`, regions erased, so dumps diff against
 //! `concorde-oracle --sigs` (after the same erasure of the oracle's text).
 
-use crate::consts::{ABI_NAMES, CONST_TAG, FLOAT_NAMES, INT_NAMES, UINT_NAMES, ck, err, fnh, tf, tk, ty};
+use crate::consts::{ABI_NAMES, CONST_TAG, FLOAT_NAMES, INT_NAMES, UINT_NAMES, ck, err, fnh, tk, ty};
 use crate::interner::TyView;
 
 /// Names the printer needs (implemented by the harness over the symbol table and the resolver's defs).
@@ -89,7 +89,8 @@ impl<'a> Printer<'a> {
         s
     }
 
-    fn arg_list(&self, elems: &[u32], open: &str, close: &str, out: &mut String) {
+    /// `open`, the elements separated by `, `, `close`; nothing for no elements.
+    pub(crate) fn arg_list(&self, elems: &[u32], open: &str, close: &str, out: &mut String) {
         self.kids_at(elems, 0, open, close, out, &[]);
     }
 
@@ -202,8 +203,13 @@ impl<'a> Printer<'a> {
                 out.push_str(&self.rust.unwrap()(id).unwrap().0)
             }
             tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
-            tk::FN_DEF => {
-                out.push_str("{fn ");
+            tk::FN_DEF | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                out.push_str(match e.kind {
+                    tk::FN_DEF => "{fn ",
+                    tk::ALIAS_OPAQUE => "{opaque ",
+                    tk::ALIAS_INHERENT => "{inherent ",
+                    _ => "{alias ",
+                });
                 self.def_args(e.a, e.b, out);
                 out.push('}');
             }
@@ -234,21 +240,6 @@ impl<'a> Printer<'a> {
             tk::DYN => self.dyn_ty(e.a, out, here),
             tk::PARAM => out.push_str(&self.names.sym(e.b)),
             tk::ALIAS_PROJ => self.projection(e.a, v.list(e.b), out),
-            tk::ALIAS_OPAQUE => {
-                out.push_str(&format!("{{opaque {}", self.names.def_path(e.a)));
-                self.arg_list(v.list(e.b), "<", ">", out);
-                out.push('}');
-            }
-            tk::ALIAS_INHERENT => {
-                out.push_str("{inherent ");
-                self.def_args(e.a, e.b, out);
-                out.push('}');
-            }
-            tk::ALIAS_FREE => {
-                out.push_str("{alias ");
-                self.def_args(e.a, e.b, out);
-                out.push('}');
-            }
             tk::INFER => out.push('_'),
             tk::ERROR => {
                 if e.a == 0 {
@@ -262,10 +253,6 @@ impl<'a> Printer<'a> {
     }
 
     /// `[unsafe ][extern "abi" ]fn(A, B[, ...]) -> R` of a `FN_PTR` list `[header, inputs.., output]`.
-    pub fn fn_sig(&self, list: u32, out: &mut String) {
-        self.fn_sig_at(list, out, &[]);
-    }
-
     fn fn_sig_at(&self, list: u32, out: &mut String, here: &[Vec<u32>]) {
         let l = self.view.list(list);
         let hdr = l[0];
@@ -449,10 +436,5 @@ impl<'a> Printer<'a> {
                 }
             }
         }
-    }
-
-    /// Whether the type contains a construct that was not lowered (`tf::HAS_UNSUPPORTED`).
-    pub fn unsupported(&self, id: u32) -> bool {
-        id != 0 && id & CONST_TAG == 0 && self.view.flags(id) & tf::HAS_UNSUPPORTED != 0
     }
 }

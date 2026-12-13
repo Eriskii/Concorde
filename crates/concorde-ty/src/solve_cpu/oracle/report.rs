@@ -24,14 +24,6 @@ impl Report {
         }
     }
 
-    pub fn exact_of(&self, tag: &str) -> usize {
-        self.exact.get(tag).copied().unwrap_or(0)
-    }
-
-    pub fn total_of(&self, tag: &str) -> usize {
-        self.total.get(tag).copied().unwrap_or(0)
-    }
-
     pub fn print(&self) -> String {
         let mut s = String::new();
         for (tag, n) in &self.total {

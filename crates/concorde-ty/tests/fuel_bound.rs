@@ -8,7 +8,7 @@
 
 use concorde_resolve::harness::{stdgraph, write_crate};
 use concorde_ty::fuel::{self, FuelOpts};
-use concorde_ty::harness::{STD_CRATES, World};
+use concorde_ty::harness::World;
 use concorde_ty::{Caps, Limits};
 use std::time::Instant;
 
@@ -81,7 +81,7 @@ fn tiny_crate_out_of_fuel_fails_fast() {
 #[ignore = "the std graph: run after the tiny case passes"]
 fn std_graph_out_of_fuel_fails_fast() {
     let opts = FuelOpts { kernel_cap: Some(1), ..Default::default() };
-    let w = World::new_with(stdgraph::std_graph(Some(&STD_CRATES)), &opts).unwrap();
+    let w = World::new_with(stdgraph::std_graph(None), &opts).unwrap();
     let (e, gpu, _) = out_of_fuel(&w, "std graph, caps of one step");
     assert!(e.contains("pool of command buffer 0"), "{e}");
     assert!(gpu.iter().all(|&g| g < 100.0), "command buffers {gpu:.1?} ms");

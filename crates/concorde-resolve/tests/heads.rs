@@ -4,8 +4,9 @@
 //! sets them. Run with `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-resolve --test heads -- --test-threads=1`.
 
 mod common;
-use common::tmp_dir;
-use concorde_resolve::harness::{Corpus, Stack, write_crate};
+use common::{corpus, node_text};
+use concorde_resolve::bodies::BodyRes;
+use concorde_resolve::harness::{Corpus, Stack};
 use concorde_resolve::{resolve_headers, resolve_headers_begin, twin};
 use concorde_syntax::ast as k;
 
@@ -80,35 +81,39 @@ fn head_cap(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u32]) -> usize 
         .count()
 }
 
+/// The header pass over the bodies of a crate of source `src`: its kernels' records, which equal the twin's (GPU safety
+/// rule 0) and the full pass's on the same nodes (the header pass has the nested items' type paths); with the corpus
+/// and the body leaves.
+fn header_pass(src: &str) -> (Corpus, Vec<u32>, BodyRes) {
+    let stack = Stack::new().unwrap();
+    let corpus = corpus(&stack, src, true);
+    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+    let nodes = corpus.body_nodes();
+    let g = {
+        let input = corpus.input();
+        let a = &corpus.parsed.ast;
+        let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
+        let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
+        let fbuf = stack.ctx.upload_slice(&flags).unwrap();
+        let g = r.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
+        let tw = twin::resolve_heads(&r, &twin::arena(&input.arena, input.hygiene), &flags, &nodes, 1);
+        assert_eq!(g.off, tw.off);
+        assert_eq!(g.recs, tw.recs);
+        assert_eq!(g.status, tw.status);
+        let full = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
+        for rec in &g.recs {
+            assert!(full.recs.contains(rec), "header record {rec:?} is not the full pass's");
+        }
+        g
+    };
+    (corpus, nodes, g)
+}
+
 #[test]
 fn header_pass_kernels_equal_the_twin_on_a_small_crate() {
     let src = small_crate_src();
-    let stack = Stack::new().unwrap();
-    let dir = tmp_dir("heads");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
-    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
-    let nodes = corpus.body_nodes();
-    let input = corpus.input();
-    let a = &corpus.parsed.ast;
-    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
-    let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
-    let fbuf = stack.ctx.upload_slice(&flags).unwrap();
-    let ta = twin::arena(&input.arena, input.hygiene);
-    let g = r.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
-    let tw = twin::resolve_heads(&r, &ta, &flags, &nodes, 1);
-    assert_eq!(g.off, tw.off);
-    assert_eq!(g.recs, tw.recs);
-    assert_eq!(g.status, tw.status);
-    // The full pass gives the same records to those nodes; the header pass has the nested items' type paths.
-    let full = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
-    for rec in &g.recs {
-        assert!(full.recs.contains(rec), "header record {rec:?} is not the full pass's");
-    }
-    let text = |n: u32| {
-        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
-        (lo..hi).map(|t| corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
-    };
+    let (corpus, nodes, g) = header_pass(&src);
+    let text = |n: u32| node_text(&corpus, n);
     let mut got: Vec<String> = g.recs.iter().map(|r| text(r[0])).collect();
     got.sort();
     // `Spec`, `Local` (impl header), `Local` (Deep's field, inside a nested body: its own leaf), `W` (bound), `Local`
@@ -138,31 +143,8 @@ fn header_pass_in_a_module_declared_in_a_body() {
             fn g() -> Tp {{ Tp }}
         }}"
     );
-    let stack = Stack::new().unwrap();
-    let dir = tmp_dir("heads-mod");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
-    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
-    let nodes = corpus.body_nodes();
-    let input = corpus.input();
-    let a = &corpus.parsed.ast;
-    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
-    let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
-    let fbuf = stack.ctx.upload_slice(&flags).unwrap();
-    let ta = twin::arena(&input.arena, input.hygiene);
-    let g = r.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
-    let tw = twin::resolve_heads(&r, &ta, &flags, &nodes, 1);
-    assert_eq!(g.off, tw.off);
-    assert_eq!(g.recs, tw.recs);
-    assert_eq!(g.status, tw.status);
-    let full = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
-    for rec in &g.recs {
-        assert!(full.recs.contains(rec), "header record {rec:?} is not the full pass's");
-    }
-    let text = |n: u32| {
-        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
-        (lo..hi).map(|t| corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
-    };
+    let (corpus, _, g) = header_pass(&src);
+    let text = |n: u32| node_text(&corpus, n);
     // The struct `kw::Tp` and the crate root's `Tp` are told apart by their defs' nodes: the module's is later.
     let tp_kw = g.recs.iter().filter(|r| text(r[0]) == "self::Tp").map(|r| r[1]).next().expect("self::Tp");
     let got: Vec<(String, bool)> = g
@@ -194,9 +176,7 @@ fn header_pass_in_a_module_declared_in_a_body() {
 fn the_chained_header_pass_equals_the_two_buffer_one() {
     let src = small_crate_src();
     let stack = Stack::new().unwrap();
-    let dir = tmp_dir("heads-chained");
-    let corpus =
-        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let corpus = corpus(&stack, &src, true);
     let nodes = corpus.body_nodes();
     let input = corpus.input();
     let a = &corpus.parsed.ast;

@@ -57,7 +57,7 @@ pub fn oracle_core() -> Option<(String, String)> {
 }
 
 /// Our records for crate `krate` of `world` compared with the oracle's `sigs` and `items` text.
-pub fn agreement(world: &World, krate: &str, sigs: &str, items: &str) -> (Agreement, Vec<String>) {
+pub fn agreement(world: &World, krate: &str, sigs: &str, items: &str) -> Agreement {
     let l = world.lower().unwrap();
     assert_eq!(l.status.as_slice()[0], 0, "lowering overflowed");
     let k = world.corpus.specs.iter().position(|c| c.name == krate).unwrap() as u32;
@@ -91,7 +91,5 @@ pub fn agreement(world: &World, krate: &str, sigs: &str, items: &str) -> (Agreem
         }
         "not among our defs (inside a body?)".into()
     };
-    let ag = compare(&ours, &oracle, &classify, 6);
-    let lines: Vec<String> = ours.iter().map(|r| r.line()).collect();
-    (ag, lines)
+    compare(&ours, &oracle, &classify, 6)
 }

@@ -1,6 +1,7 @@
 //! Field texts of the `sigs` records: visibilities, generic parameters, `repr`, associated item fields.
 
 use super::Dump;
+use crate::consts::{INT_NAMES, UINT_NAMES};
 use concorde_resolve::consts::{NONE, PUBLIC, dk};
 use concorde_syntax::ast;
 
@@ -130,23 +131,7 @@ impl Dump<'_> {
                         })
                     }
                     "align" => align = toks.get(i + 2).cloned(),
-                    t if matches!(
-                        t,
-                        "u8" | "u16"
-                            | "u32"
-                            | "u64"
-                            | "u128"
-                            | "usize"
-                            | "i8"
-                            | "i16"
-                            | "i32"
-                            | "i64"
-                            | "i128"
-                            | "isize"
-                    ) =>
-                    {
-                        int = Some(t.to_string())
-                    }
+                    t if INT_NAMES.contains(&t) || UINT_NAMES.contains(&t) => int = Some(t.to_string()),
                     _ => {}
                 }
                 i += 1;
@@ -212,14 +197,7 @@ impl Dump<'_> {
 
     /// Path of the trait item an impl item implements (found by name in the trait).
     pub(super) fn trait_item_of(&self, d: u32, impl_node: u32) -> String {
-        let Some(tp) = self.children(impl_node).into_iter().find(|&c| self.kind(c) == ast::TY_PATH) else {
-            return String::new();
-        };
-        let Some((_, res, _)) = self.r.paths().into_iter().find(|p| p.0 == tp) else { return String::new() };
-        if concorde_resolve::consts::res::class(res) != concorde_resolve::consts::res::DEF {
-            return String::new();
-        }
-        let tdef = concorde_resolve::consts::res::payload(res);
+        let Some(tdef) = self.impl_trait_def(impl_node) else { return String::new() };
         let cidx = self.defs[tdef as usize].cidx;
         if cidx == NONE {
             return String::new();

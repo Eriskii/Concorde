@@ -17,6 +17,8 @@ const F_GROUP: u32 = 2;
 pub struct Renames {
     upto: usize,
     map: HashMap<(u16, u32), Vec<u32>>,
+    /// The leaves that import a name as it is (`use proc_macro::{quote, ..}`), by `(crate, name)`.
+    plain: HashMap<(u16, u32), Vec<u32>>,
 }
 
 impl Expander {
@@ -83,7 +85,15 @@ impl Expander {
     /// Looks `name` up among the exported macros of crate `c` and, failing that, of its dependencies.
     fn exported(&self, c: u16, name: u32, depth: u32) -> Option<u32> {
         if let Some(&m) = self.exports.get(&(c, name)) {
-            return Some(m);
+            // A `macro` (2.0) item is no `#[macro_export]`: a crate that depends on its crate reaches it by path or
+            // through a `use`, not by its bare name, except for the preludes core and std give (`derive`, `test`).
+            // proc_macro's builtin `quote` hid the `quote` crate's `quote!` from proc-macro crates that import it.
+            let dep = depth < 4 && !self.macros[m as usize].opaque
+                || depth == 4
+                || matches!(self.crates[c as usize].name.as_str(), "core" | "std" | "alloc");
+            if dep {
+                return Some(m);
+            }
         }
         if depth == 0 {
             return None;
@@ -129,7 +139,11 @@ impl Expander {
             return None;
         }
         let last = segs.last()?.0;
-        for t in self.renamed(self.crate_of(at), last) {
+        let (renamed, plain) = self.renamed(self.crate_of(at), last);
+        // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
+        // a dependency: `exported`), after the renames.
+        let plain = if segs.len() == 1 && !global { plain } else { vec![] };
+        for t in renamed.into_iter().chain(plain) {
             let (path, glob) = self.use_path(t);
             if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1) {
                 return Some(m);
@@ -138,26 +152,28 @@ impl Expander {
         None
     }
 
-    /// The `USE_TREE` leaves of crate `c` that rename something to `name`, the arena scanned as far as it grew.
-    fn renamed(&self, c: u16, name: u32) -> Vec<u32> {
+    /// The `USE_TREE` leaves of crate `c` that rename something to `name`, and those that import `name` as it is,
+    /// the arena scanned as far as it grew.
+    fn renamed(&self, c: u16, name: u32) -> (Vec<u32>, Vec<u32>) {
         let mut r = self.renames.lock().unwrap_or_else(|e| e.into_inner());
         let a = &self.arena;
         let n = a.len().min(self.dead.len());
         for i in r.upto..n {
-            if a.kind(i) != USE_TREE
-                || self.is_dead(i)
-                || a.payload[i] == NONE
-                || a.payload[i] == concorde_lex::sym::UNDERSCORE
-            {
+            if a.kind(i) != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
                 continue;
             }
             if a.flags(i) & (F_GLOB | F_GROUP) != 0 {
                 continue;
             }
-            r.map.entry((self.crate_of(i as u32), a.payload[i])).or_default().push(i as u32);
+            let cr = self.crate_of(i as u32);
+            if a.payload[i] != NONE {
+                r.map.entry((cr, a.payload[i])).or_default().push(i as u32);
+            } else if let Some(seg) = a.children(i).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
+                r.plain.entry((cr, a.payload[seg])).or_default().push(i as u32);
+            }
         }
         r.upto = r.upto.max(n);
-        r.map.get(&(c, name)).cloned().unwrap_or_default()
+        (r.map.get(&(c, name)).cloned().unwrap_or_default(), r.plain.get(&(c, name)).cloned().unwrap_or_default())
     }
 
     /// The full path of a `USE_TREE` leaf: the segments of the trees it is nested in, then its own; and whether it

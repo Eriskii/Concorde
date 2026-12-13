@@ -1791,6 +1791,11 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     node split off was never written, so every `BTreeMap` whose internal node split (89 sequential keys) crashed, and
     so did `Command`'s environment map under Cargo (build scripts of anyhow, thiserror, proc-macro2). The oracle's
     semantic mismatches went from 127 to 117.
+466. **An object's projection takes the bindings of its trait's supertrait bounds** (concorde-ty
+    `solve_cpu/step_proj.rs`, `object_super_binding`): `<dyn IterTrait<'a, T> as Iterator>::Item` with `trait
+    IterTrait<'a, T>: Iterator<Item = &'a T>` is `&'a T` (rustc elaborates them into the object's projection bounds);
+    without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
+    `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
 
 (Rules 420-439: agent "lower5".)
 

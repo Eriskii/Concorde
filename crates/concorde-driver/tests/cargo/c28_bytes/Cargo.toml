@@ -1,0 +1,11 @@
+[package]
+name = "c28_bytes"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bytes = "=1.12.2"
+
+# Not a member of the Concorde workspace.
+[workspace]

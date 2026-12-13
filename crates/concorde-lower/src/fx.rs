@@ -123,6 +123,8 @@ pub struct CoroFx {
     pub keeps: Vec<Vec<u32>>,
     /// A `super let` is being lowered: its bindings' storage does not end with their block.
     pub super_let: bool,
+    /// Drops emitted now are synchronous even in an `async` body (landing pads, drop paths: `async_drop.rs`).
+    pub sync_drops: bool,
     /// The resume argument (over its parameter) and its type.
     pub arg: Pl,
     pub arg_ty: u32,

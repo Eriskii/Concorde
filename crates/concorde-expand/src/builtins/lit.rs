@@ -56,14 +56,16 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
     if hi == lo + 2 && t.kind[lo] == kind::PUNCT && t.aux[lo] == b'-' as u32 {
         return Ok(format!("-{}", arg_string(ex, call, lo + 1, hi)?));
     }
-    // A nested builtin call: `name ! ( .. )`.
-    if t.kind[lo] == kind::IDENT
-        && t.kind[lo + 1] == kind::PUNCT
-        && t.aux[lo + 1] == b'!' as u32
-        && kind::is_open(t.kind[lo + 2])
-    {
-        let name = ex.sym_text(t.aux[lo]);
-        let (a, b) = (lo + 3, hi - 1);
+    // A nested builtin call: `path ! ( .. )` (`stringify!(..)`, `$crate::__private::stringify!(..)` as syn's
+    // `custom_keyword!` writes it, `::core::concat!(..)`), named by what its path resolves to.
+    if let Some((segs, global, open)) = call_path(ex, lo, hi) {
+        let m = if call.node == NONE { None } else { ex.resolve_path(call.node, &segs, global) };
+        let name = match m {
+            Some(m) if ex.macros[m as usize].builtin != 0 => super::builtin_name(ex.macros[m as usize].builtin).into(),
+            Some(_) => return Err(format!("{EAGER}expected a literal, found a macro call")),
+            None => ex.sym_text(segs.last().map_or(0, |s| s.0)),
+        };
+        let (a, b) = (open + 1, hi - 1);
         return match name.as_str() {
             "stringify" => Ok(crate::print::tts_to_string(&ex.toks, &ex.src, &ex.syms, a, b)),
             "concat" => concat_string(ex, call, a, b),
@@ -74,6 +76,34 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
         };
     }
     Err("expected a literal".into())
+}
+
+/// A call's path segments `(name, token)`, whether it starts with `::`, and its opening delimiter.
+type CallPath = (Vec<(u32, u32)>, bool, usize);
+
+/// The call `[::] seg (:: seg)* ! (..)` that tokens `lo..hi` are: its path's `(name, token)` segments (`$crate`
+/// included), whether it starts with `::`, and its opening delimiter.
+fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath> {
+    let t = &ex.toks;
+    let colons =
+        |i: usize| i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.aux[i + 1] == b':' as u32;
+    let global = colons(lo);
+    let mut i = if global { lo + 2 } else { lo };
+    let mut segs = vec![];
+    while i < hi && t.kind[i] == kind::IDENT {
+        segs.push((t.aux[i], i as u32));
+        i += 1;
+        if colons(i) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if segs.is_empty() || i + 2 >= hi || t.kind[i] != kind::PUNCT || t.aux[i] != b'!' as u32 {
+        return None;
+    }
+    let open = i + 1;
+    (kind::is_open(t.kind[open]) && group_end(&t.view(), open, hi) == hi - 1).then_some((segs, global, open))
 }
 
 /// The bytes `concat_bytes!` makes of one argument: a byte or byte string literal, an array of byte and integer

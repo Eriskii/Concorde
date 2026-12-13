@@ -575,7 +575,9 @@ impl Fx<'_, '_, '_> {
             self.b.jmp_nz(f, skip);
         }
         let deeper = parts.iter().any(|(p, _)| p.len() > prefix.len() && p.starts_with(prefix));
-        if !deeper {
+        if !deeper && self.async_drops() && self.cx.needs_async_drop(t) {
+            self.async_drop_value(pl, t)?;
+        } else if !deeper {
             self.drop_value(pl, t)?;
         } else if let Some(inner) = self.cx.box_inner(t) {
             // The contents (minus their moved parts), then the box's own drop, which frees it.

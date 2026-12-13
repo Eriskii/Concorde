@@ -376,8 +376,18 @@ layouts as rustc's" below); the bullets here describe the body before that chang
 - **`async gen`**: the body returns `Poll<Option<Y>>`: `yield v` is `Ready(Some(v))`, a pending `.await` `Pending`,
   the end (and any resume after it: fused) `Ready(None)`; resumed after a panic,
   `panic_const_async_gen_fn_resumed_panic`.
-- **Not done**: async drop (`async_drop_in_place`), a `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns
-  the body's future).
+- **Not done**: a `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future); async drop
+  of a coroutine (below).
+- **Async drop** ("lower5"; `async_drop.rs`, m8 `a14_async_drop`): in an `async` body a value whose type needs async
+  drop (`Cx::needs_async_drop`: it implements `AsyncDrop`, or a field, element or box's contents does) is dropped where
+  it goes out of scope (`drop_ent`, also the parts a partial move leaves, `moves.rs`) by awaiting its glue, emitted
+  inline in the body: `<T as AsyncDrop>::drop(Pin<&mut T>)` awaited in place of `Drop::drop` (rustc runs one of them),
+  then its fields in order, those that need async drop awaited the same way and the others dropped; an array's elements
+  in a loop; a box's contents, then the allocation. Landing pads and the drop paths of a dropped future
+  (`CoroFx::sync_drops`) and all sync code drop synchronously. `async_drop_in_place::<T>(ptr)`'s future runs the glue
+  on `*ptr` (`lower_coro`). Not done: a coroutine's own async drop (dropping a suspended future asynchronously runs its
+  locals' async destructors in rustc: `async-drop-middle-drop`; here they are dropped synchronously), and rustc's sizes
+  of the async drop futures (`async-drop-initial`).
 - **Sizes as rustc's (agent "async2"'s design; built by "lower5", below)**: rustc's layout is the upvars, a tag (`u8` up to 256 states:
   `fit_unsigned(3 + suspend points - 1)`), the saved locals live in more than one variant ("promoted", in the
   prefix), then per suspend point a variant of the locals live only there, overlapping; no niche
@@ -1547,3 +1557,12 @@ make it win:
 
 Each milestone is measured against rustc by running the program (concorde-testkit's differential runner), and
 timed end to end.
+
+### Destructuring assignment from a place (agent "corpus", 2026-12-13)
+
+`_ = place;`, `(_, ..) = place;` and other assignees that assign no place (`expr_ops.rs`, `assigns_nothing`) evaluate
+the place (an index still checks its bounds) and move nothing: rustc's desugaring is `let _ = place;`. The place was
+copied into a temporary and its parts dropped, so a value with `Drop` was dropped while still in use (syn's
+`parenthesized!` writes `_ = $content;`). An assignee that assigns some parts from a place (`(a, _) = t`) still
+moves the whole place into a temporary and drops the rest at the statement, where rustc leaves the rest in `t`.
+

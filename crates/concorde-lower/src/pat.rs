@@ -399,6 +399,8 @@ impl Fx<'_, '_, '_> {
                             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
                             self.b.jmp_z(eq, fail);
                         } else {
+                            // A raw pointer compares as the integer of its address.
+                            let sty = if sty == TY_PTR { TY_I64 } else { sty };
                             self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
                         }
                         Ok(())

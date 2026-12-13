@@ -468,7 +468,8 @@ impl Fx<'_, '_, '_> {
     /// Calls lowered in place. `core::mem::zeroed::<T>()` (`#[inline(always)]`: `MaybeUninit::zeroed().assume_init()`)
     /// zeroes the result's place (`sret_dst` when the caller gives one): unoptimized, the call holds two copies of
     /// the value on the stack (`init-large-type`, a `[u8; 1 << 20]` in a thread of 2 MiB; `vec![zeroed::<[u8; N]>()]`
-    /// on a smaller stack than the array). `assert_zero_valid` panics nowhere here (`intrinsic`).
+    /// on a smaller stack than the array). Its body's `assert_zero_valid::<T>()` runs first, as there (`init_check`:
+    /// rustc's panic for a type zeroes do not make valid, `mem::zeroed::<&i32>()`).
     pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
         if !vals.is_empty() || args.len() != 1 || self.in_coro() || !crate::expr::dest_on() {
             return Ok(None);
@@ -480,6 +481,7 @@ impl Fx<'_, '_, '_> {
         if Some(def) != zeroed {
             return Ok(None);
         }
+        self.init_check("assert_zero_valid", ret)?;
         let tl = self.tl(ret)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));

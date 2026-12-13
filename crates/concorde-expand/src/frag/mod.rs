@@ -80,11 +80,15 @@ pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
         FK_LITERAL => {
             let boolean =
                 |j: usize| j < r.end && r.k(j) == kind::IDENT && (r.v.aux[j] == KW_TRUE || r.v.aux[j] == KW_FALSE);
-            // rustc's literal fragment: a literal or `true`/`false`, with an optional `-` (`-true` included).
+            // rustc's literal fragment: a literal or `true`/`false`, with an optional `-` (`-true` included). An
+            // interpolated fragment (an invisible group) only when its first token can begin one (rustc's
+            // `can_begin_literal_maybe_minus` of the metavariable: `$e:expr` = `MyError { .. }` is no literal, so
+            // anyhow's `__anyhow!` takes its `$err:expr` arm, not `$msg:literal`).
+            let invis = |j: usize| r.k(j) == kind::OPEN_PAREN && r.v.flags[j] & F_INVIS != 0;
             r.lit(i)
                 || r.p(i, b'-') && (r.lit(i + 1) || boolean(i + 1))
                 || k == kind::IDENT && (a == KW_TRUE || a == KW_FALSE)
-                || k == kind::OPEN_PAREN && r.v.flags[i] & F_INVIS != 0
+                || invis(i) && (r.lit(i + 1) || r.p(i + 1, b'-') || boolean(i + 1) || invis(i + 1))
         }
         // rustc's `nonterminal_may_begin_with`: the follow set of `vis` (`,`, an identifier, which covers `priv` and
         // keywords) or a type. A repetition before `$v:vis` (`$(#[$m:meta])* $v:vis`) must not be ambiguous at `#`.

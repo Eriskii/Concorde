@@ -76,6 +76,32 @@ fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
     found
 }
 
+/// The `extern crate` items directly in the crate root `root` (an expansion's items are the root's children too, and
+/// what cfg removed is gone): `(the name it binds, the crate it names)`, the name an `as` gives (a `NAME` child), else
+/// the crate's own.
+fn root_extern_crates(c: &Cols, root: u32) -> Vec<(u32, u32)> {
+    let (head, size, payload) = (c.head.as_slice(), c.size.as_slice(), c.payload.as_slice());
+    let mut out = vec![];
+    let end = root + size[root as usize];
+    let mut n = root + 1;
+    while n < end {
+        if head[n as usize] & 0xFFFF == k::EXTERN_CRATE as u32 {
+            let src = payload[n as usize];
+            let mut alias = src;
+            let (mut g, end2) = (n + 1, n + size[n as usize]);
+            while g < end2 {
+                if head[g as usize] & 0xFFFF == concorde_syntax::ast::NAME as u32 {
+                    alias = payload[g as usize];
+                }
+                g += size[g as usize].max(1);
+            }
+            out.push((alias, src));
+        }
+        n += size[n as usize].max(1);
+    }
+    out
+}
+
 /// Symbol ids of the crate names and extern names (interning adds text to the sources, so it happens before the
 /// sources are copied).
 pub struct Names {
@@ -122,6 +148,23 @@ pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<Cr
             push(core_sym, core);
             if !no_std {
                 push(std_sym, std);
+            }
+        }
+        // The crate root's `extern crate x [as y];` items join its extern prelude (as in rustc), the target found among
+        // the dependencies above (serde_json's `extern crate serde_core as serde;`). The resolver adds them by itself
+        // too (`dyn_ext`), but that table holds at most 32 rows, which a world shared with a macro host's crates passes;
+        // a name the dependencies already have keeps its crate, as there.
+        for (alias, src) in root_extern_crates(cols, root) {
+            let target = if src == sym::KW_SELF_LOWER {
+                Some(c as u32)
+            } else {
+                dep_syms[c].iter().find(|d| d.0 == src).map(|d| d.1)
+            };
+            if let Some(t) = target
+                && alias != sym::UNDERSCORE
+                && !ext.iter().any(|e| e.0 == alias)
+            {
+                ext.push((alias, t));
             }
         }
         ext.sort_unstable();

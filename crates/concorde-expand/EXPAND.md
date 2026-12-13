@@ -21,7 +21,11 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   of ancestor chains**; macro scoping is computed from it.
 * **Hygiene** (`hygiene.rs`): a context is a chain of marks. An expansion allocates one context per context class
   of its macro's definition tokens (almost always one), `ctx_base + class`, so transcription needs no table lookup and
-  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque. A
+  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque, except a
+  `macro` with `#[rustc_macro_transparency = "semiopaque"]` (or `"transparent"`: std's `pin!`, `panic_2015!`,
+  `thread_local_inner!`, `ready!`, `addr_of!`), whose marks are semi-transparent like a `macro_rules!`'s (rustc's
+  mixed site; `driver/defs.rs`, `semiopaque`; the resolver's def-site fallback of opaque contexts then does not apply
+  to them). A
   metavariable is its name and the context of its token (`compile::Binding::ctx`, rustc's
   `MacroRulesNormalizedIdent`): a macro a macro makes may declare `$arg` twice from two expansions; a `$x` with no
   binding of its context takes the one of its name (rustc removes transparent marks first, which are not modelled).
@@ -55,7 +59,11 @@ whose identifiers alternate with `::`: `x as f32` is three identifiers, not a pa
 block, `unsafe`/`const`/labeled block, `loop`, `while`, `for`, `match`, `if` with its `else` chain: `plan::wrap`
 `block_like`, twin in `plan.metal`): rustc decides statement and match-arm boundaries looking through the invisible
 delimiters, so `{ $e |x| x }` with `$e` = `if c {}` is a statement and a closure, which the parser decides the same
-without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`.
+without them (elsewhere such an expression delimits itself); `ty` fragments before `::` become `<T>::`, and before
+`<` keep an invisible group (`VF_LT_AFTER`: in rand's `1 as $u_scalar << precision` the `<<` opened generic arguments
+of the type). A `literal` fragment matches an interpolated fragment (an invisible group) only when its first token can
+begin a literal (`-`, a literal, `true` / `false`: rustc's `can_begin_literal_maybe_minus` of the metavariable), so
+anyhow's `__anyhow!` takes its `$err:expr` arm for `bail!(MyError { .. })` (`frag::may_begin`, twin in `frag.metal`).
 
 ## Builtins and derives
 
@@ -69,14 +77,18 @@ restricts borrows), `pattern_type!(T is P)` (its output is
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs), `field_of!(T, f)`
 (core's `macro field_of`, whose body is builtin syntax, is this builtin by its name and crate: its output is the
 container type `T`; the `TY_MACRO` stays over it in bodies, the field path in the call's tokens, `field_of_path`, and
-the checker makes the field representing type, `docs/TYPES.md` rules 520-521). `matches!` and `cfg_if!` are ordinary
+the checker makes the field representing type, `docs/TYPES.md` rules 520-521), `type_ascribe!(e, T)` (core's `macro
+type_ascribe` by its name and crate, as `field_of`: its output is `(e) as T`, which `concorde-check`'s flattener makes
+a parenthesized `e` of type `T`, `docs/TYPES.md` rule 642). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `${count($x, d)}` is rustc's `count_repetitions`: depth 0 counts `$x`'s innermost repetitions below the current
 position (summed over the levels between), each depth one level further out (`Bindings::count`, `t_count` in
 `tables.metal`; it counted at the current level before, 2026-12-12, so `${count($l)}` inside one repetition level of
 two gave the outer count: tests/ui `macros/metavar-expressions`). `env!` reads the compiler's environment; the sweep
-gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). `cfg(version("1.50"))` compares with
+gives the build a test's `rustc-env` now (`concorde-testkit`, `sweep_one`). A literal's value reads a `\r\n` line ending as `\n`, raw or not, and `\` before one continues the line (rustc
+normalizes the line endings of source files: `emit::unquote` here, `concorde-check` `prep/flatten.rs` for the literals of
+bodies); `include_str!` and `include_bytes!` keep the file's bytes. `cfg(version("1.50"))` compares with
 1.99.1 (or `RUSTC_OVERRIDE_VERSION_STRING`, as rustc). A raw identifier (`r#struct`) can begin an `expr`, `ty`,
 `pat` or item fragment (`Rec::raw`: it is never a keyword), and derives write fields and variants named by keywords
 raw (`derive::ident_text`; Debug prints the plain name). `CONCORDE_EXPAND_DIAGS=1` makes the driver print every
@@ -88,11 +100,21 @@ macro allowed `edition_panic`, `debug_assert!` say, is looked through to its own
 Before 2021 `assert!(c, msg..)` passes its message to the `panic!` in scope at the call (a `panic` identifier in the
 call's context: std's or core's), so `assert!(c, "{}",)` panics with `{}`, and `unreachable!(msg)` is
 `unreachable_display(&msg)`.
+Under `#![feature(generic_assert)]` of the calling crate, `assert!(cond)` without a message is rustc's
+`assert/context.rs` (`builtins/asserting.rs`): the message is "Assertion failed: {cond}\nWith captures:\n  x = {:?}\n"
+over the condition's single-segment paths, each captured once through `core::asserting` (`__local_bindN = &x`, read as
+`(*__local_bindN)`; `Wrapper(..).try_capture(&mut __captureN)` where it stands when an operator that consumes its
+operands holds it, after the test failed otherwise; the checker picks the printable or the generic capture by rule
+640 of `docs/TYPES.md`). Which subexpressions rustc visits (not callees, method receivers, field bases, closures,
+blocks, macro calls) and which operators consume (arithmetic, bit and logic ones, `-`, `!`, `&mut`) come from a small
+precedence parser over the condition's tokens (`assert_tree.rs`); a condition it cannot follow gets the message without
+captures. The condition in both messages is printed as rustc's AST printer does an expression (`print_expr.rs`:
+`-a`, `&a`, `|x: u8| ..`, `S { x: a, ..b }`, `Vec::<u8>::new()`, `(f)(a)`; not done: the comma rustc prints after a `match`'s last arm).
 `stringify!` prints as rustc's `tts_to_string` (`print.rs`, through rustc's pretty printer `pp.rs`, which breaks lines
 at 78 columns): a space after a token tree only when its spacing is `Alone` (whitespace, a comment or the end of the
 file followed it in its source; a token of a macro's template, which is in an expansion's context, unless it is a
 delimiter; `F_ALONE`) and rustc's `space_between` allows it; braces spaced inside as their open brace was. The
-messages of `assert!` and derives' text keep the older printer (`tokens_to_string`, an AST printer's spacing).
+text of derives keeps the older printer (`tokens_to_string`, an AST printer's spacing).
 `iter!(CLOSURE)` (`builtins/iter.rs`) is the closure with its body in a `gen` block (`gen move` for a `move` closure),
 the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and the lowerer read as a coroutine-closure:
 its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's
@@ -244,8 +266,9 @@ output made): the output is a statement list (`Out::stmts`), parsed with `ENTRY_
 outputs of one kind with one call: items with `parse_items`, statements with `parse_fragments`), its roots hanging off
 the item (`Exp::root` is the first). `concorde-front`'s splice (`splice/body.rs`) and `concorde-check`'s flattener put
 an attribute's statements in the item's place and a derive's after the item. So `#[attr] struct S;` in `fn main` may
-expand to `println!(..);`, for proc-macro attributes too. Not done: the order of a `#[derive]` written before an
-attribute macro (rustc expands the derive first, with the attribute still on the item); attribute macros on
+expand to `println!(..);`, for proc-macro attributes too. A `#[derive]` written before the attribute macro expands first (rustc's order), on the item with the attribute
+still on it: the derives' output, then the attribute's, is the item's expansion, and the attribute's input lacks them
+(`derives_before`, `derive_first`; the derived bodies are not deferred). Not done: attribute macros on
 statements and expressions (agent "pm2").
 
 ## Test harness (`--test`)

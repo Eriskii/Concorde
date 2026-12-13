@@ -65,6 +65,10 @@ failed expansion of the front (a dev aid).
 `panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
 `panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
 `panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+`iter!(CLOSURE)` (`builtins/iter.rs`) is the closure with its body in a `gen` block (`gen move` for a `move` closure),
+the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and the lowerer read as a coroutine-closure:
+its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's
+coroutine borrows what it captured, so the closure can be called twice.
 The macro-use prelude looks in `std` before a crate's other dependencies (`driver/scope.rs`, `exported`), so a std
 program's `panic!` is std's (it was core's: the same in 2021, but core's `panic_2015` takes only `&str`). A captured
 `format_args!` argument named by a keyword is written raw (`format!("{type}")`, `Emit::user_ident_in`).

@@ -9,6 +9,11 @@ pub(super) struct Out {
     st: Stats,
     /// Names and user flags of the shard's new functions, by shard function id.
     names: Names,
+    /// The shard's interner and naming cache, kept to name the functions the executable keeps (`Namer`), and the
+    /// instances it lowered (shard function id, key).
+    tcx: Tcx,
+    mangle: crate::mangle::Cache,
+    keys: Vec<(u32, Key)>,
     refs: Refs,
     /// Each static the shard referenced, with the shard's function id of its initializer.
     inits: Vec<(u32, u32)>,
@@ -21,13 +26,12 @@ pub(super) struct Out {
     flat_check: Option<crate::flat::CheckStats>,
 }
 
-/// The large owned parts of a finished shard's context, freed on a thread of their own after the merge: its interner
-/// copy and its const evaluator's scratch (8 MiB interpreter stacks, scratch modules). The rest of the context is left
-/// to the process's end. Freeing these before the exit takes them out of the kernel's teardown (docs/SPEED.md, "Exit").
-/// Held only to be freed.
+/// The large owned parts of a finished shard's context, freed on a thread of their own: its const evaluator's scratch
+/// (8 MiB interpreter stacks, scratch modules) after the merge, its interner copy once its functions are named
+/// (`Namer`). The rest of the context is left to the process's end. Freeing these before the exit takes them out of the
+/// kernel's teardown (docs/SPEED.md, "Exit"). Held only to be freed.
 #[allow(dead_code)]
 struct Grave {
-    tcx: Tcx,
     ceval: crate::ceval::Scratch,
 }
 
@@ -40,7 +44,7 @@ struct Dead(Vec<Grave>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, 
 // copied what it needed from the modules, and the graves were taken out of contexts that are never used again.
 unsafe impl Send for Dead {}
 
-// SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
+// SAFETY: as for `Job`: the module, the context and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
 impl Shard<'_> {
@@ -65,7 +69,7 @@ impl Shard<'_> {
         // for want of a canonical form.
         let owners = cx.owners.map(|o| o.0);
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
-        let (mut names, mut decl) = (vec![], vec![]);
+        let (mut names, mut decl, mut keys) = (vec![], vec![], vec![]);
         for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
             let id = match (self.of.get(&f.0), root) {
@@ -76,10 +80,12 @@ impl Shard<'_> {
             ident[f.0 as usize - base.funcs] = id;
             if lowered[f.0 as usize] {
                 names.push((f.0, what_of(cx, k), is_user(cx, k)));
+                keys.push((f.0, k.clone()));
             } else {
                 decl.push((f.0, id));
             }
         }
+        let m = &self.m;
         let funcs: Vec<FnRec> = st
             .spans
             .iter()
@@ -112,14 +118,15 @@ impl Shard<'_> {
         let (ms, counts, base_roots) = (self.ms, self.counts, std::mem::take(&mut self.base_roots));
         let Shard { mut cx, m, .. } = self;
         let items = std::mem::take(&mut cx.items);
+        let grave = Grave { ceval: std::mem::take(&mut cx.ceval) };
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
-        let grave =
-            Grave { tcx: std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare), ceval: std::mem::take(&mut cx.ceval) };
+        let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
+        let mangle = std::mem::take(&mut cx.mangle);
         // The process ends soon: freeing the rest of the shard's caches would only cost time.
         std::mem::forget(cx);
         let prep = crate::merge_data::prepare(&m, &base, &items)?;
         let app = Appendix { m, funcs, decl, items, prep };
-        Ok(Out { app, st, names, refs, inits, base_roots, ms, counts, grave, flat_check })
+        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, base_roots, ms, counts, grave, flat_check })
     }
 
     /// Points the records of the shard's flat functions at where the emitter put them (`placed`, in the order the shard
@@ -183,9 +190,11 @@ pub(super) fn merged(
     let mut apps = vec![];
     let mut rest = vec![];
     let mut graves = vec![];
+    let mut named = vec![];
     for o in outs {
         apps.push(o.app);
         graves.push(o.grave);
+        named.push((o.tcx, o.mangle, o.keys));
         rest.push((o.st, o.names, o.refs, o.inits, o.ms, o.counts));
     }
     // The claims in order on one thread, the rodata strings merged on this one.
@@ -316,7 +325,90 @@ pub(super) fn merged(
     } else {
         std::mem::forget(dead);
     }
-    Ok(Lowered { names, inits })
+    // Each shard's instances by merged id, for naming the ones the executable keeps.
+    let namer = Namer {
+        shards: named
+            .into_iter()
+            .zip(&shifts)
+            .map(|((tcx, mangle, keys), sh)| (tcx, mangle, keys.into_iter().map(|(f, k)| (sh.func(f), k)).collect()))
+            .collect(),
+    };
+    Ok(Lowered { names, inits, namer })
+}
+
+/// The shards' interners with the instances each lowered (merged function id, key): the symbols of those the
+/// executable keeps are made with the interner that has their arguments (`mangle.rs`).
+pub(crate) struct Namer {
+    shards: Vec<NamerShard>,
+}
+
+/// A shard's interner, its naming cache, the instances it lowered (merged id, key).
+type NamerShard = (Tcx, crate::mangle::Cache, Vec<(u32, Key)>);
+
+/// What a naming thread reads of the lowering context (the facts, world, sessions and expander, which nothing writes
+/// meanwhile).
+struct SendCx<'c, 'a>(&'c Cx<'a>);
+// SAFETY: the threads only read these tables while the context's owner waits for them.
+unsafe impl Send for SendCx<'_, '_> {}
+unsafe impl Sync for SendCx<'_, '_> {}
+
+impl<'c, 'a> SendCx<'c, 'a> {
+    /// The context (a method, so that a closure captures the whole wrapper, not its field).
+    fn get(&self) -> &'c Cx<'a> {
+        self.0
+    }
+}
+
+impl Namer {
+    /// Sets `names[f]` for every function `f` that `kept` marks, one thread per shard (with its interner; `cx`, the
+    /// lowering context, gives the tables they share), then frees the interners on a thread of their own.
+    pub(crate) fn name(self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
+        let _span = trace::span("lower: symbols of what the executable keeps");
+        let shared = SendCx(cx);
+        type Job = (NamerShard, Vec<(u32, Box<str>)>);
+        let shards: Vec<Mutex<Job>> = self.shards.into_iter().map(|x| Mutex::new((x, vec![]))).collect();
+        // On the pool's threads, each shard's interner on one of them at a time.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        concorde_cpu::shared_pool().run(&|_| {
+            let cx = shared.get();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(sh) = shards.get(i) else { break };
+                let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
+                let ((tcx, mangle, keys), out) = &mut *g;
+                let mut sc = crate::mangle::SymCx {
+                    tcx,
+                    mangle,
+                    f: cx.f,
+                    w: cx.w,
+                    prov: cx.prov,
+                    closures: &cx.sess.closures,
+                    typed: &cx.sess.typed,
+                    fn_once: cx.sess.lang.fn_once,
+                    panic_handler: cx.panic_handler,
+                    user_krate: cx.user_krate,
+                };
+                for (f, k) in keys.iter().filter(|(f, _)| kept.get(*f as usize) == Some(&true)) {
+                    out.push((*f, sc.symbol(k)));
+                }
+            }
+        });
+        let mut tcxs = Vec::with_capacity(shards.len());
+        for sh in shards {
+            let ((tcx, ..), out) = sh.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (f, n) in out {
+                if let Some(x) = names.get_mut(f as usize) {
+                    *x = n;
+                }
+            }
+            tcxs.push(tcx);
+        }
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            let _s = trace::span("lower: free the shards' interners");
+            drop(tcxs)
+        });
+    }
 }
 
 /// The claims in the order of their canonical forms (by kind and def first: the instances of one generic function

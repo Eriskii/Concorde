@@ -44,7 +44,9 @@ use std::time::Instant;
 
 mod claim;
 mod done;
+
 use claim::Pool;
+pub(crate) use done::Namer;
 use done::Out;
 
 /// The starting state, which every shard copies (in its own thread).
@@ -155,6 +157,7 @@ fn start_cx<'a>(
         user_krate: ph.user_krate,
         small_reserve: 0,
         coro: Default::default(),
+        mangle: Default::default(),
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
         panic_handler: ph.panic_handler,
@@ -252,6 +255,7 @@ impl<'a> Shard<'a> {
 pub(crate) struct Lowered {
     pub names: Names,
     pub inits: Vec<(FuncId, u32, u32)>,
+    pub namer: done::Namer,
 }
 
 /// The flat output once emitted, with its batches, GPU and thread time and `gpucheck` differences.

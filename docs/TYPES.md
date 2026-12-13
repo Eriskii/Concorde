@@ -873,6 +873,26 @@ stays equal to the CPU path. Cost: about 1-2% more CPU work in a single-thread p
 pair. Per-body scheduling on the CPU does not pay with today's per-chunk costs: 1 body per chunk 253 ms against 45
 for 64 (std hello, load 12), 16 and 128 no better than 64.
 
+From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
+
+220. **`#[rustc_splat]`** (`feature(splat)`; `prep/synth.rs` `synth_splat`, `fire_call.rs` `call_args`, `lower_ty.rs`):
+   a splatted input's index + 1 is in its signature's header (`fnh::SPLAT_SHIFT`, bits 2..8; the ABI stays at bit 8),
+   so `fn(#[rustc_splat] (u32, i8))` and `fn((u32, i8))` are different types, as in rustc. `synth_splat` marks the fns
+   of the crates that enable the feature (the header kernel leaves parameter attributes alone); a fn pointer type in a
+   body reads the attribute before a parameter's type. At a call (a fn item, a fn pointer, a method, a trait item called
+   as a path) the arguments at the splatted input's place, as many as the other inputs leave, are checked against a
+   tuple of fresh variables that the input unifies with, so `T: Tuple` is inferred from them (`foo.method(42,
+   "x".to_owned())` makes `T = (i32, String)`, `show()` `T = ()`). A method call's splatted `self` is the receiver
+   itself. Lowering builds the tuple from those arguments (`Fx::splat_args`; the flat walk stops at such calls). Not
+   done: fn pointer types with the attribute in item signatures (the header kernel's types; `fn f(g: fn(#[rustc_splat]
+   (u32,)))`). tests/ui `splat`: 20 of 20 attempted run-pass cases (7 before). M4 `f35_splat`.
+
+221. **A C-variadic definition's `args: ...` is a `VaList`** (`genr.rs`, `gen_body`): the parameter past the
+   signature's inputs of a fn whose header is C-variadic gets `core::ffi::va_list::VaList` (its lifetime erased), so
+   `ap.next_arg::<i32>()`, `ap.clone()` and passing it on check (it was the error type: "method not found: .next_arg
+   on {error}"). Lowering: `LOWER.md`, "C-variadic definitions". tests/ui `c-variadic`: 5 of 5, and
+   `consts/const-eval/c-variadic` (const evaluation runs the same code). M4 `f36_c_variadic`.
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

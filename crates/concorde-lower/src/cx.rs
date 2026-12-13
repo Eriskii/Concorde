@@ -83,6 +83,8 @@ pub struct Cx<'a> {
     /// Coroutine layouts (`coro.rs`): types scanned for coroutines, coroutines being measured, the body area the last
     /// lowered coroutine body measured.
     pub coro: crate::coro::CoroCx,
+    /// What naming the instances looks up more than once (`mangle.rs`).
+    pub mangle: crate::mangle::Cache,
 }
 
 /// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.

@@ -201,7 +201,10 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.trait_info_of(def, &args, &argn, ret)? {
                 return Ok(v);
             }
-            let vals = self.eval_args(&argn)?;
+            let mut vals = self.eval_args(&argn)?;
+            if let Some(sig) = self.splat_sig(def, &args)? {
+                self.splat_args(sig, &mut vals, true)?;
+            }
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
@@ -229,17 +232,86 @@ impl Fx<'_, '_, '_> {
                 }
                 let rest: Vec<u32> =
                     argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
-                let vals = self.eval_args(&rest)?;
+                let mut vals = self.eval_args(&rest)?;
+                if let Some(sig) = self.splat_sig(e[1], &args)? {
+                    self.splat_args(sig, &mut vals, false)?;
+                }
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let (cv, _) = self.expr_t(callee)?;
                 let p = self.sc(cv, TY_PTR)?;
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                self.splat_args(ct, &mut vals, false)?;
+                // A call through `F: Fn*` that `F = fn(..)` makes (the checked callee is not a fn pointer itself):
+                // rustc's `FnPtrShim`, a function of its own (`<fn() as FnOnce<()>>::call_once` in backtraces), the
+                // vtable entry's shim given the pointer's place (`lower_once_shim`).
+                let raw = self.tb.ty[callee as usize];
+                if self.cx.tkind(raw) != tk::FN_PTR
+                    && let Some((def, a)) = self.tb.callee.get(&n).cloned()
+                    && a.len() == 2
+                    && matches!(self.cx.name_of(def).as_str(), "call" | "call_mut" | "call_once")
+                {
+                    let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                    if args[0] == ct {
+                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def, args });
+                        let pl = self.obj(8, 8);
+                        self.st(pl, TY_PTR, p);
+                        let pp = self.addr(pl);
+                        vals.insert(0, (V::Sc(pp, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ct, 0)));
+                        return self.emit_call(Target::Direct(f), &vals, ret);
+                    }
+                }
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             _ => self.call_callable(n, callee, argn, ret),
         }
+    }
+
+    /// `#[rustc_splat]` (`fnh::SPLAT_SHIFT` in the callee's signature `sig`, a `FN_PTR` type): the arguments at the
+    /// splatted input's place, one per element of its tuple, become that tuple, which the callee takes. A method call's
+    /// splatted `self` is its receiver itself (`method`).
+    /// The signature of fn `def` with `args` when it has a `#[rustc_splat]` input (`None`, without substituting, for
+    /// the others).
+    fn splat_sig(&mut self, def: u32, args: &[u32]) -> R<Option<u32>> {
+        let t = self.cx.w.ty_of.get(def as usize).copied().unwrap_or(0);
+        if t == 0 || self.cx.tkind(t) != tk::FN_PTR {
+            return Ok(None);
+        }
+        let lid = self.cx.ent(t)[1];
+        if concorde_ty::consts::fnh::splat(self.cx.tcx().list(lid)[0]).is_none() {
+            return Ok(None);
+        }
+        self.cx.mono(t, args).map(Some)
+    }
+
+    fn splat_args(&mut self, sig: u32, vals: &mut Vec<(V, u32)>, method: bool) -> R<()> {
+        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            return Ok(());
+        }
+        let lid = self.cx.ent(sig)[1];
+        let Some(k) = concorde_ty::consts::fnh::splat(self.cx.tcx().list(lid)[0]) else { return Ok(()) };
+        let l = self.cx.list(lid);
+        let ins = &l[1..l.len() - 1];
+        if (method && k == 0) || k >= ins.len() || vals.len() + 1 < ins.len() {
+            return Ok(());
+        }
+        let n = vals.len() + 1 - ins.len();
+        let tt = ins[k];
+        let tl = self.tl(tt)?;
+        let p = self.obj(tl.size, tl.align);
+        let fts = self.field_tys(tt, 0)?;
+        if fts.len() != n {
+            return Err(format!("splatted tuple {} for {n} arguments", self.cx.show(tt)));
+        }
+        for (i, ((v, _), ft)) in vals.drain(k..k + n).zip(fts).enumerate() {
+            let fp = self.field_pl(p, tt, 0, i)?;
+            let ftl = self.tl(ft)?;
+            self.store_v(fp, v, &ftl);
+        }
+        let tv = self.load_v(p, &tl);
+        vals.insert(k, (tv, tt));
+        Ok(())
     }
 
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
@@ -318,12 +390,16 @@ impl Fx<'_, '_, '_> {
             tk::FN_DEF => {
                 let e = self.cx.ent(t);
                 let args = self.cx.list(e[2]);
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                if let Some(sig) = self.splat_sig(e[1], &args)? {
+                    self.splat_args(sig, &mut vals, false)?;
+                }
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let p = self.ld(pl, TY_PTR);
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                self.splat_args(t, &mut vals, false)?;
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             tk::DYN => {
@@ -515,6 +591,17 @@ impl Fx<'_, '_, '_> {
             self.drop_value(Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)?;
             return Ok(V::Zst);
         }
+        // A C-variadic fn of the program (`unsafe extern "C" fn f(x: i32, args: ...)`): the variadic arguments go
+        // where its `VaList` reads them, after the named ones' stack words; it takes the named ones.
+        let mut vals = vals;
+        if let Some(n) = self.variadic_fixed(def)
+            && vals.len() > n
+        {
+            let tys: Vec<u32> = vals[..n].iter().map(|v| v.1).collect();
+            let stk = self.named_stack_bytes(&tys, ret)?;
+            self.variadic_args(&vals[n..], stk)?;
+            vals.truncate(n);
+        }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {
             Instance::Item { def: d, args: a } => {
@@ -643,9 +730,13 @@ impl Fx<'_, '_, '_> {
                 };
                 let e = self.cx.ent(st);
                 match self.cx.tkind(st) {
+                    // rustc's `FnPtrShim`: a function of its own (`<fn() as FnOnce<()>>::call_once`, a frame in
+                    // backtraces), the vtable entry's shim (`lower_once_shim`), given the pointer's place.
                     tk::FN_PTR => {
-                        let f = self.ld(spl, TY_PTR);
-                        self.emit_call(Target::Indirect(f), &avals, ret)
+                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def: method, args: args.to_vec() });
+                        let p = self.addr(spl);
+                        avals.insert(0, (V::Sc(p, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
+                        self.emit_call(Target::Direct(f), &avals, ret)
                     }
                     tk::FN_DEF => {
                         let a = self.cx.list(e[2]);
@@ -820,6 +911,57 @@ impl Fx<'_, '_, '_> {
         (l[0] & concorde_ty::consts::fnh::VARIADIC != 0).then(|| l.len() - 2)
     }
 
+    /// The variadic arguments of a C-variadic call, on the stack from byte `stk` of the outgoing area, 8 bytes per
+    /// argument (16, aligned, for `I128`) after C's default promotions (`f32` to `f64`, narrow integers to `int`): how
+    /// Apple arm64 passes them, and where a C-variadic definition's `VaList` reads them (`va_list_param`).
+    fn variadic_args(&mut self, vals: &[(V, u32)], mut stk: u32) -> R<()> {
+        for &(v, t) in vals {
+            let tl = self.tl(t)?;
+            let ty = tl.sc.ok_or("C-variadic argument of an aggregate type")?;
+            let s = self.sc(v, ty)?;
+            let (ty, s) = match ty {
+                TY_F32 => {
+                    let d = self.tmp(TY_F64);
+                    self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
+                    (TY_F64, d)
+                }
+                TY_I8 | TY_I16 => {
+                    let signed = self.cx.tkind(t) == tk::INT;
+                    (TY_I32, self.int_conv(s, ty, TY_I32, signed))
+                }
+                _ => (ty, s),
+            };
+            if ty == TY_I128 {
+                stk = (stk + 15) & !15;
+            }
+            let size = if ty == TY_I128 { 16 } else { 8 };
+            if stk + size > crate::fx::OUT_ARGS {
+                return Err("C-variadic call with more stack arguments than reserved".into());
+            }
+            self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
+            stk += size;
+        }
+        Ok(())
+    }
+
+    /// Bytes of the outgoing stack area the named arguments of types `tys` take in the internal convention (after an
+    /// sret pointer for `ret`): where a C-variadic call's variadic part starts.
+    pub fn named_stack_bytes(&mut self, tys: &[u32], ret: u32) -> R<u32> {
+        let mut irtys = vec![];
+        if self.abi_of_ty(ret)? == Abi::Ind {
+            irtys.push(TY_PTR);
+        }
+        for &t in tys {
+            match self.abi_of_ty(t)? {
+                Abi::Zst => {}
+                Abi::W8 => irtys.push(TY_I64),
+                Abi::W16 => irtys.push(TY_I128),
+                Abi::Ind => irtys.push(TY_PTR),
+            }
+        }
+        Ok(concorde_codegen::builder_ext::arg_places(&irtys).1)
+    }
+
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
         let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
@@ -828,33 +970,12 @@ impl Fx<'_, '_, '_> {
         // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
         // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`).
         let fixed = self.variadic_fixed(def);
-        let mut stk = 0u32;
+        if let Some(n) = fixed {
+            self.variadic_args(&vals[n.min(vals.len())..], 0)?;
+        }
         for (i, &(v, t)) in vals.iter().enumerate() {
             let tl = self.tl(t)?;
             if fixed.is_some_and(|n| i >= n) {
-                let ty = tl.sc.ok_or("C-variadic argument of an aggregate type")?;
-                let s = self.sc(v, ty)?;
-                let (ty, s) = match ty {
-                    TY_F32 => {
-                        let d = self.tmp(TY_F64);
-                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
-                        (TY_F64, d)
-                    }
-                    TY_I8 | TY_I16 => {
-                        let signed = self.cx.tkind(t) == tk::INT;
-                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
-                    }
-                    _ => (ty, s),
-                };
-                if ty == TY_I128 {
-                    stk = (stk + 15) & !15;
-                }
-                let size = if ty == TY_I128 { 16 } else { 8 };
-                if stk + size > crate::fx::OUT_ARGS {
-                    return Err("C-variadic call with more stack arguments than reserved".into());
-                }
-                self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
-                stk += size;
                 continue;
             }
             let Some(ty) = tl.sc else {

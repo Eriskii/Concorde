@@ -350,6 +350,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
             synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx);
+            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);

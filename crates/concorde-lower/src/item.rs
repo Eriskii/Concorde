@@ -88,6 +88,23 @@ impl Fx<'_, '_, '_> {
         Ok(Abi::of(&tl))
     }
 
+    /// The `VaList` of a C-variadic definition whose named parameters have types `pts`: the address of its variadic
+    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`).
+    pub fn va_list_param(&mut self, pts: &[u32], ret: u32) -> R<(Pl, u32)> {
+        let stk = self.named_stack_bytes(pts, ret)?;
+        let d = self.cx.f.def("core::ffi::va_list::VaList").ok_or("no VaList")?;
+        let t = self.cx.tcx().adt(d, &[]);
+        let tl = self.tl(t)?;
+        if tl.size != 8 {
+            return Err(format!("a VaList of {} bytes", tl.size));
+        }
+        let pl = self.obj(tl.size, tl.align);
+        let a = self.tmp(TY_PTR);
+        self.b.param_addr(a, 16 + stk);
+        self.st(pl, TY_PTR, a);
+        Ok((pl, t))
+    }
+
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
         let rabi = self.abi_of_ty(ret)?;
@@ -163,6 +180,13 @@ impl Fx<'_, '_, '_> {
             .is_some_and(|b| fx.fl(b) & (k::F_ASYNC | k::F_GEN) != 0);
         if let Some(pn) = params_node {
             for c in body.kids(pn) {
+                // A C-variadic definition's `args: ...`, past the signature's inputs.
+                if idx >= pls.len() {
+                    let (pl, t) = fx.va_list_param(&pts, ret)?;
+                    let pat = fx.kids(c).first().copied().ok_or("a C-variadic parameter without a pattern")?;
+                    fx.bind_param(pat, pl, t)?;
+                    continue;
+                }
                 let (pl, t) = (pls[idx], pts[idx]);
                 idx += 1;
                 if fx.nk(c) == k::SELF_PARAM {

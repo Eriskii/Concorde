@@ -81,8 +81,12 @@ det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p conco
 # The codegen kernels against their CPU twin (rule 0), random IR and the unwind tables included.
 cg=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-codegen --test cpu_twin --test unwind -- --test-threads=1 2>&1 |
     grep -E '^test result' | tr '\n' ' ')
-echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN}"
-case "$gpu_tests$det$cg" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
+# The parser kernels against their CPU ports (std's files, bodies, errors), and the reminder that a changed shader is
+# ported (`cpu_sync`: the shaders' hashes; three agents changed shaders and ported them, but nobody ran these).
+syn=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-syntax --test cpu_sync --test cpu_exact \
+    --test cpu_bodies --test cpu_errors -- --test-threads=1 2>&1 | grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN} | codegen twin ${cg:-FAILED TO RUN} | parser twin ${syn:-FAILED TO RUN}"
+case "$gpu_tests$det$cg$syn" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1

@@ -67,9 +67,6 @@ fn lower_from(
         let l = run_in(ctx, input, lim, caps, &mut al).and_then(|l| verdict(&l, lim).map(|fits| (l, fits)));
         match l {
             Ok((mut l, fits)) => {
-                if let TyAlloc::Reserved { misses, .. } = al {
-                    l.stats.reserve_misses = misses;
-                }
                 l.stats.retries = retry;
                 if fits {
                     return Ok(l);
@@ -139,11 +136,7 @@ pub struct LowerBegun {
 /// Allocates the tables from `reserve`, encodes the first batch of command buffers and commits them.
 pub fn lower_headers_begin(ctx: &MetalContext, input: &TyInput, reserve: Reserve) -> Result<LowerBegun, String> {
     let (lim, caps) = (Limits::for_nodes(input.n_nodes), Caps::for_nodes(input.n_nodes));
-    let mut al = reserve.into_alloc(ctx);
-    let (mut l, run) = begin_run(ctx, input, lim, caps, &mut al)?;
-    if let TyAlloc::Reserved { misses, .. } = al {
-        l.stats.reserve_misses = misses;
-    }
+    let (l, run) = begin_run(ctx, input, lim, caps, &mut reserve.into_alloc(ctx))?;
     Ok(LowerBegun { l, run, lim, caps })
 }
 
@@ -216,6 +209,9 @@ fn begin_run(
     let t_enc = Instant::now();
     let n = input.n_nodes;
     let mut l = crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?;
+    if let TyAlloc::Reserved { misses, .. } = al {
+        l.stats.reserve_misses = *misses;
+    }
     let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
     let dummy = ctx.alloc_zeroed::<u32>(4)?;

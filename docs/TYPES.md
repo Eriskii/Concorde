@@ -1829,8 +1829,12 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `Pin` is a transparent wrapper of the pointer, so lowering keeps the value. The `Unpin` requirement is not checked
     (rustc rejects such programs). A method probe of a crate with the feature tries `Pin<&T>` for a `Pin<&mut T>`
     step after the autorefs (rustc's `ReborrowPin`; no adjustment either), so `fn o(self: Pin<&SmartPtr2<Self>>)` is
-    found on a `Pin<&mut SmartPtr2<A>>` (tests/ui `self/arbitrary_self_types_niche_deshadowing.rs`). Not done: `&pin`
-    in a signature (the header kernels lower it as a plain reference; the splice fails such a build), `&pin mut self`.
+    found on a `Pin<&mut SmartPtr2<A>>` (tests/ui `self/arbitrary_self_types_niche_deshadowing.rs`). In a fn's
+    parameter and return types the header kernels lower `&pin` as the plain reference (`OP_REF` reads only the
+    mutability); `prep/pin_sig.rs` rebuilds those signature types with `Pin<..>` around each pinned reference reached
+    through references and parentheses (tests/ui `pin-ergonomics/pin-coercion.rs`). Not done (the splice's
+    `header_pin` fails the build): `&pin` in a field, an alias, a generic argument or an `fn` pointer type, and `&pin
+    mut self`.
 642. **Type ascription** (`type_ascribe!(e, T)`; `concorde-expand` `builtins/types.rs`, `prep/flatten.rs`, `genr.rs`):
     the expansion `(e) as T` becomes an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`; its type is `T`, unified
     with `e`'s (rustc's `check_expr_with_hint` and `demand_eqtype`, not a coercion), and lowering reads it as the

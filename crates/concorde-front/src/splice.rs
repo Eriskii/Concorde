@@ -642,14 +642,18 @@ fn unsupported(head: u32) -> Option<&'static str> {
     }
 }
 
-/// `&pin mut T` / `&pin const T` outside a body (`concorde-check` makes it `Pin<&mut T>` in bodies; the header
-/// stage on the GPU does not): `at` and `parent` are local to a file placed at `base`.
+/// `&pin mut T` / `&pin const T` where no stage makes it `Pin<&mut T>`: `concorde-check` does in bodies and, through
+/// references and parentheses only, in a fn's parameter and return types (`prep/pin_sig.rs`); the header kernels lower
+/// it as the plain reference elsewhere (a field, an alias, a generic argument). `at` and `parent` are local to a file
+/// placed at `base`.
 fn header_pin(head: &[u32], parent: &[u32], base: usize, at: usize) -> bool {
     use concorde_syntax::ast as k;
     if k::kind_of(head[at]) != k::TY_REF || k::flags_of(head[at]) & k::F_TY_PIN == 0 {
         return false;
     }
     let mut i = at;
+    // Whether only references and parentheses lie between the pinned reference and the node reached.
+    let mut plain = true;
     // Up to the item or the statement / expression the type is in (bounded by the arena's depth).
     for _ in 0..head.len() {
         let p = parent[i];
@@ -659,8 +663,21 @@ fn header_pin(head: &[u32], parent: &[u32], base: usize, at: usize) -> bool {
         i = p as usize - base;
         match k::kind_of(head[i]) {
             k::FN_BODY | k::CONST_INIT | k::STMT_LET..=k::E_USE => return false,
+            k::TY_REF | k::TY_PAREN => {}
+            // A parameter's type (`PARAM` under `PARAMS` under the `FN`), or the return type (a child of the `FN`).
+            k::PARAM => {
+                let params = (parent[i] as usize).checked_sub(base).filter(|&x| x < head.len());
+                let fn_ = params.and_then(|x| (parent[x] as usize).checked_sub(base)).filter(|&x| x < head.len());
+                if params.is_some_and(|x| k::kind_of(head[x]) == k::PARAMS)
+                    && fn_.is_some_and(|x| k::kind_of(head[x]) == k::FN)
+                {
+                    return !plain;
+                }
+                // A closure's parameter: the walk reaches the closure (a body).
+            }
+            k::FN => return !plain,
             kd if kd <= k::MACRO2 || kd == k::REUSE => return true,
-            _ => {}
+            _ => plain = false,
         }
     }
     true

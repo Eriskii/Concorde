@@ -3,7 +3,8 @@
 // .rs`): `&pin mut T` / `&pin const T` are `Pin<&mut T>` / `Pin<&T>`, `&pin mut x` borrows `x` pinned, references
 // and pinned references coerce into each other (the same pointer), and a `Pin<&mut T>` receiver reaches `fn f(self:
 // Pin<&Self>)` by a reborrow after the autorefs (rustc's `ReborrowPin`); a `Drop` impl may give `pin_drop` instead
-// of `drop`. Failed before at the splice ("unsupported: pin ergonomics"). Not here: `&pin` in a signature.
+// of `drop`; `&pin` in a fn's parameter and return types (`prep/pin_sig.rs`). Failed before at the splice
+// ("unsupported: pin ergonomics").
 #![feature(pin_ergonomics)]
 #![allow(incomplete_features)]
 
@@ -54,7 +55,26 @@ fn takes_pin(p: Pin<&mut String>) {
     p.get_mut().push('!');
 }
 
+fn pin_mut<T: Unpin>(x: &mut T) -> &pin mut T {
+    x
+}
+
+fn unpin_ref<T: Unpin>(x: &pin const T) -> &T {
+    x
+}
+
+fn len_of(s: &pin const String, extra: &(&pin mut u8)) -> usize {
+    s.len() + **extra as usize
+}
+
 fn main() {
+    let mut v = vec![1u8];
+    let pv = pin_mut(&mut v);
+    pv.get_mut().push(2);
+    let mut e = 3u8;
+    let pe: &pin mut u8 = &mut e;
+    let total = len_of(&String::from("abcd"), &pe);
+    println!("{:?} {} {}", unpin_ref(&v), total, (|p: &pin mut u8| *p + 1)(&pin mut e));
     let mut s = String::from("a");
     let p: &pin mut String = &mut s;
     takes_pin(p);

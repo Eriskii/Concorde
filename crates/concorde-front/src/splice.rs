@@ -515,7 +515,9 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
                         bad.fetch_min(b as usize + at, Ordering::Relaxed);
                         return;
                     }
-                    if let Some(at) = head.iter().position(|&h| unsupported(h).is_some()) {
+                    let unsupported_at =
+                        |(at, &h): (usize, &u32)| unsupported(h).is_some() || header_pin(head, parent, b as usize, at);
+                    if let Some(at) = head.iter().enumerate().position(unsupported_at) {
                         unsup.fetch_min(b as usize + at, Ordering::Relaxed);
                     }
                     head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
@@ -536,7 +538,8 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> Res
     let unsup = unsup.into_inner();
     if unsup != usize::MAX {
         let o = old[unsup] as usize;
-        let what = unsupported(ex.arena.head[o]).unwrap_or("syntax");
+        let what =
+            unsupported(ex.arena.head[o]).unwrap_or("pin ergonomics (`&pin mut T` / `&pin const T` in a signature)");
         let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
         return Err(format!("unsupported: {what}{at}"));
@@ -634,11 +637,33 @@ fn unsupported(head: u32) -> Option<&'static str> {
     use concorde_syntax::ast as k;
     let (kind, flags) = (k::kind_of(head), k::flags_of(head));
     match kind {
-        k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
-        k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
         k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),
         _ => None,
     }
+}
+
+/// `&pin mut T` / `&pin const T` outside a body (`concorde-check` makes it `Pin<&mut T>` in bodies; the header
+/// stage on the GPU does not): `at` and `parent` are local to a file placed at `base`.
+fn header_pin(head: &[u32], parent: &[u32], base: usize, at: usize) -> bool {
+    use concorde_syntax::ast as k;
+    if k::kind_of(head[at]) != k::TY_REF || k::flags_of(head[at]) & k::F_TY_PIN == 0 {
+        return false;
+    }
+    let mut i = at;
+    // Up to the item or the statement / expression the type is in (bounded by the arena's depth).
+    for _ in 0..head.len() {
+        let p = parent[i];
+        if p == u32::MAX || (p as usize) < base || p as usize - base >= head.len() {
+            return true;
+        }
+        i = p as usize - base;
+        match k::kind_of(head[i]) {
+            k::FN_BODY | k::CONST_INIT | k::STMT_LET..=k::E_USE => return false,
+            kd if kd <= k::MACRO2 || kd == k::REUSE => return true,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

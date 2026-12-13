@@ -338,6 +338,13 @@ impl<'w> Chk<'w> {
     pub fn ref_(&mut self, t: u32, m: bool) -> u32 {
         self.s.tcx.mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
     }
+    /// `Pin<r>`: `&pin mut T` is `Pin<&mut T>`, `&pin const T` `Pin<&T>` (pin_ergonomics).
+    pub fn pin_(&mut self, r: u32) -> u32 {
+        match self.f.lookup("core::pin::Pin") {
+            u32::MAX => r,
+            pin => self.adt(pin, &[r]),
+        }
+    }
     pub fn tuple(&mut self, e: &[u32]) -> u32 {
         self.s.tcx.tuple(e)
     }

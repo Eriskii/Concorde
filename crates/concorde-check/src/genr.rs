@@ -370,7 +370,11 @@ impl Chk<'_> {
                     let tt = self.mk(if b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }, c, 0);
                     self.unify(t, tt);
                 } else {
-                    let tt = self.ref_(c, b.fl(n) & k::F_REF_MUT != 0);
+                    let mut tt = self.ref_(c, b.fl(n) & k::F_REF_MUT != 0);
+                    // `&pin mut x`: `Pin<&mut X>` (the same pointer; lowering borrows as for `&mut x`).
+                    if b.fl(n) & k::F_REF_PIN != 0 {
+                        tt = self.pin_(tt);
+                    }
                     self.unify(t, tt);
                 }
             }

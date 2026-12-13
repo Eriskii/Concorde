@@ -215,11 +215,6 @@ impl<'w> Solver<'w> {
         (self.table.envs.len() + self.envs.len()) as u32
     }
 
-    /// Every goal created so far with its answer (debugging).
-    pub fn goal_log(&self) -> Vec<(Key, Answer)> {
-        self.nodes.iter().map(|n| (n.key, n.ans)).collect()
-    }
-
     /// Forgets every goal (the interner keeps its types): the next root starts with a cold cache.
     pub fn cache_clear(&mut self) {
         self.nodes.clear();

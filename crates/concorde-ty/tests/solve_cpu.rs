@@ -137,80 +137,16 @@ fn budget_reports_overflow_instead_of_looping() {
     assert_eq!(s.stats.overflows, 1);
 }
 
-struct NoClosure<'a>(&'a Dump<'a>);
-
-impl concorde_ty::print::Names for NoClosure<'_> {
-    fn sym(&self, s: u32) -> String {
-        self.0.sym(s)
-    }
-    fn def_path(&self, d: u32) -> String {
-        if (d as usize) < self.0.defs.len() { self.0.path(d) } else { format!("{{closure#{d}}}") }
-    }
-    fn def_name(&self, d: u32) -> String {
-        self.def_path(d)
-    }
-    fn parent_def(&self, d: u32) -> u32 {
-        d
-    }
-    fn generics_count(&self, _: u32) -> usize {
-        0
-    }
-}
-
-fn print_log(fx: &Fx, s: &Solver) {
-    let nc = NoClosure(&fx.d);
-    let p = concorde_ty::print::Printer::new(s.tcx.view(), &nc);
-    for (i, (k, a)) in s.goal_log().into_iter().enumerate() {
-        let list = |l: u32| s.tcx.list(l).iter().map(|&e| p.ty(e)).collect::<Vec<_>>().join(", ");
-        let txt = match k.op() {
-            3 => {
-                let c = concorde_ty::solve_cpu::goal::Cand::unpack(k.0[2]);
-                let at = if c.kind == concorde_ty::solve_cpu::CandKind::Impl {
-                    fx.d.path(fx.w.impls[c.id as usize].def)
-                } else {
-                    String::new()
-                };
-                format!("cand {:?}#{} {} of goal {}", c.kind, c.id, at, k.0[1])
-            }
-            5 => p.ty(k.0[1]),
-            6 => format!("impl#{} vs impl#{}", k.0[1], k.0[2]),
-            _ => format!(
-                "{} [{}]",
-                if (k.def() as usize) < fx.w.defs.len() { fx.d.path(k.def()) } else { "?".into() },
-                list(k.0[1])
-            ),
-        };
-        println!(
-            "  #{i} {} {} env{} => {:?} {:?} {:?}",
-            concorde_ty::solve_cpu::goal::op::NAMES[k.op() as usize],
-            txt,
-            k.0[2],
-            a.status,
-            a.cand,
-            a.why
-        );
-    }
-}
-
 fn records() -> Vec<Rec> {
-    let only: Option<Vec<String>> =
-        std::env::var("CONCORDE_INST_ONLY").ok().map(|v| v.split(',').map(String::from).collect());
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut dirs: Vec<_> =
         std::fs::read_dir(inst_dir()).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     dirs.sort();
     for d in dirs {
-        let name = d.file_name().unwrap().to_string_lossy().to_string();
-        if only.as_ref().is_some_and(|o| !o.contains(&name)) {
-            continue;
-        }
         if let Ok(t) = std::fs::read_to_string(d.join("instances.txt")) {
             for r in parse_records(&t) {
-                let grep = std::env::var("CONCORDE_INST_GREP").ok();
-                if (r.tag == "closure" || grep.as_ref().is_none_or(|g| r.key.contains(g.as_str())))
-                    && seen.insert(r.clone())
-                {
+                if seen.insert(r.clone()) {
                     out.push(r);
                 }
             }
@@ -232,9 +168,6 @@ fn solver_agrees_with_rustc() {
     let (rep, timing) = h.run(&recs).unwrap();
     println!("{} distinct records, {:.2} s ({timing:?})\n{}", recs.len(), t0.elapsed().as_secs_f64(), rep.print());
     println!("{}", h.s.stats.report());
-    if std::env::var_os("CONCORDE_TRACE").is_some() {
-        print_log(fx, &h.s);
-    }
     let mut miss: Vec<_> = h.missing.iter().collect();
     miss.sort_by(|a, b| b.1.cmp(a.1));
     println!("unresolved adt paths ({}):", miss.len());

@@ -1,0 +1,11 @@
+[package]
+name = "c45_blake3"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+blake3 = { version = "=1.8.7", features = ["pure"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

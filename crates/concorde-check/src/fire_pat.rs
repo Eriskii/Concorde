@@ -96,8 +96,20 @@ impl Chk<'_> {
         // (rustc's `peel_off_references`; `docs/TYPES.md`, rule 260).
         let dp = self.deref_patterns(bi);
         let str_lit = kd == k::PAT_LIT && matches!(b.lit[n as usize], lit::STR | lit::BYTESTR);
+        // A type-relative path is resolved first: one that names an associated const (`i32::CONST_REF` of type
+        // `&[u8; 3]`) matches the type as it is, as a const path does (rustc's `AdjustMode::Pass`), a variant peels.
+        let rel = kd == k::PAT_PATH && b.rest[n as usize] & 0xFF != 0 && path_def_of(b, &kids, n).is_none();
+        if rel && !self.callee.contains_key(&g) {
+            match self.pathrel(bi, g, None) {
+                Fire::Done => {}
+                f => return f,
+            }
+        }
         let no_peel = match kd {
             k::PAT_LIT => str_lit && !dp,
+            k::PAT_PATH if rel => {
+                self.callee.get(&g).is_some_and(|c| matches!(self.w.kind(c.def), dk::CONST | dk::ASSOC_CONST))
+            }
             k::PAT_PATH => {
                 path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
             }
@@ -178,7 +190,7 @@ impl Chk<'_> {
                     // A type-relative path: an associated const (`Self::EXPONENT_MASK`) or a unit variant through an
                     // alias, typed and recorded (`callee`) like the expression.
                     None if kd == k::PAT_PATH && b.rest[n as usize] & 0xFF != 0 => {
-                        let f = self.pathrel(bi, g, None);
+                        let f = if self.callee.contains_key(&g) { Fire::Done } else { self.pathrel(bi, g, None) };
                         if matches!(f, Fire::Done) {
                             let tg = self.ty[g as usize];
                             self.unify(pt, tg);

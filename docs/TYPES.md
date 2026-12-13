@@ -913,6 +913,17 @@ From agent "complete6" (2026-12-12; rules 260-279 are this agent's range):
    before). Not done: the lockstep GPU rules (`gpu/rules_pat.rs`) treat `deref!` as `box`. tests/ui
    `pattern/deref-patterns`: 9 of 9 run-pass cases (0 before). M4 `f45_deref_patterns`.
 
+261. **Casts coerce after the fallback, inner casts first** (`fire_basic.rs`, `fire_cast`): a pointer cast whose
+   target pointee is a variable waits until phase 2 before it gives it the source's pointee, so the context decides it
+   first (rustc checks casts after the fallback), and a cast whose source is a cast still pending with a pointee
+   variable waits for it (rustc checks deferred casts in order, inner first). `&mut p as *mut _ as *mut _` passed as a
+   `*mut Byte` unified the two casts' variables, so `p` became a `Byte` (tests/ui `consts/const-eval/ptr_fragments`);
+   std's `&mut data as *mut _ as *mut u8` (sip's `load_int_le!`) typed the inner cast `*mut u8`. Oracle: 10,300 bodies
+   fully exact (10,288), 99.45% (99.44%), semantic 130 (138). M4 `f47_cast_order_const_ref_pats`.
+262. **A type-relative path pattern is resolved before peeling** (`fire_pat.rs`): one naming an associated const
+   (`i32::CONST_REF` of type `&[u8; 3]`) matches the type as it is, like a const path (rustc's `AdjustMode::Pass`); it
+   peeled the matched reference first and never matched (tests/ui `rfc-2005-default-binding-mode/constref`).
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

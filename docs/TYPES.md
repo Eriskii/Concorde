@@ -1522,6 +1522,13 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
     `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
 
+(Rules 420-439: agent "lower5".)
+
+420. **A call's argument and a struct literal's field give a tuple an expected type** (`genr.rs`, `tuple_expected`;
+    rustc's `check_argument_types`, `check_expr_struct_fields`), and so does an enclosing such tuple: each element is a
+    coercion site (rule 30). `take((0u8, &[7, 8]))` against `(u8, &[u32])` was a `(u8, &[u32; 2])` read as the other
+    (a crash); `v.push((0, &["x"]))` too. M4 `f50_promoted_ref_arrays`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

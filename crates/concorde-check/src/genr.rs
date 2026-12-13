@@ -170,6 +170,12 @@ impl Chk<'_> {
                 // has the array's expectation.
                 k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
                 k::E_ARRAY => c = p,
+                // A call's argument and a struct literal's field are coercion sites to their declared types (rustc's
+                // `check_argument_types`, `check_expr_struct_fields`): `take((0u8, &[x, 8]))` against `(u8, &[u32])`
+                // unsizes the element. An element of such a tuple is one too.
+                k::E_CALL | k::E_METHOD if b.kids(p).first() != Some(&c) => return true,
+                k::E_FIELD_INIT if b.kid_list(p).last() == Some(&c) => return true,
+                k::E_TUPLE => c = p,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
                 k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
                 k::ARM if b.kid_list(p).last() == Some(&c) => {

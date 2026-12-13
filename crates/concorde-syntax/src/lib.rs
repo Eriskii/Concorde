@@ -1,7 +1,12 @@
 //! GPU syntax stage: token classes, token trees, the AST arena and the header parser.
 //!
-//! See `docs/ARCHITECTURE.md` ("Syntax") and `AST.md`. Everything here is a Metal kernel or host orchestration of
-//! kernels; shaders live in `shaders/` and are registered by `register`.
+//! See `docs/ARCHITECTURE.md` ("Syntax") and `AST.md`. The GPU path is Metal kernels (`shaders/`, registered by
+//! `register`) and their host orchestration; `cpu` is its CPU twin, with byte-identical output.
+//!
+//! Diagnostics: `CONCORDE_SYN_FUEL=1` prints what every command buffer of a GPU parse took of its path budget and pool
+//! (docs/GPU-SAFETY.md); `CONCORDE_CPU_MARKS=1` prints the CPU parser's phase marks per call, and
+//! `CONCORDE_PARSE_CAPTURE=DIR` writes every CPU parser call's input to `DIR` for `examples/cpu_calls.rs`
+//! (docs/SPEED.md). Tests lower the token limit of a deep batch on the GPU with `CONCORDE_DEEP_MAX_TOKENS`.
 
 pub mod ast;
 pub mod bodies;

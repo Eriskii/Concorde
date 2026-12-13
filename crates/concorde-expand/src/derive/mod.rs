@@ -17,6 +17,8 @@ use crate::tok::*;
 /// One field of a struct or variant.
 pub struct FieldInfo {
     pub name: Option<String>,
+    /// The field's type as written (its last child's tokens).
+    pub ty: String,
 }
 
 pub struct VariantInfo {
@@ -136,7 +138,15 @@ fn fields_of(ex: &Expander, f: usize) -> Vec<FieldInfo> {
     let a = &ex.arena;
     a.children(f)
         .filter(|&c| a.kind(c) == k::FIELD && !ex.is_dead(c))
-        .map(|c| FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])) })
+        .map(|c| {
+            let ty = a
+                .children(c)
+                .filter(|&x| a.kind(x) != k::ATTR)
+                .last()
+                .map(|t| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[t] as usize, a.tok_hi[t] as usize))
+                .unwrap_or_default();
+            FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])), ty }
+        })
         .collect()
 }
 

@@ -1560,6 +1560,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     whose trait where-clauses hold is the ancestor. (The index's parents are by header only: `impl<F> Pattern for F
     where F: FnMut(char) -> bool` is recorded above `impl Pattern for MultiCharEqPattern<C>`, whose missing items are
     the trait's defaults; a recorded parent whose header binds everything is left to `leaf_impl`, as before.)
+337. **`derive(From)`** (`concorde-expand` `derive/impls.rs`; `FieldInfo::ty`, the field type's tokens): a struct
+    with one field gets `impl<..> From<field type> for S<..> { fn from(value) -> Self { S(value) } }` with its own
+    generics and no added bounds (rustc's `derive_from`); it expanded to nothing, and `a.into()` reached the blanket
+    `Into` impl's unresolved `from`.
 
 ## T5: const eval
 

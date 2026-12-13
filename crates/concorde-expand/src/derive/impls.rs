@@ -363,6 +363,17 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                 bd.fmt(body)
             )
         }
+        // `derive(From)` (`derive_from`) of a struct with one field: `From<field type>`, no bounds added.
+        "From" => {
+            let v = i.variants.first().filter(|v| !e && !i.is_union && i.variants.len() == 1 && v.fields.len() == 1)?;
+            let ty = &v.fields[0].ty;
+            format!(
+                "{} {{ #[inline] fn from(value: {ty}) -> {n}{} {{ {} }} }}",
+                h.header_with(&format!("{C}::convert::From<{ty}>"), None),
+                generic_args(i),
+                construct(v, n, false, |_| "value".to_string())
+            )
+        }
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
             let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));

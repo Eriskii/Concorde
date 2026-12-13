@@ -64,11 +64,25 @@ impl Expander {
     /// The nodes a false `#[cfg]` at `ATTR` node `i` removes: its parent's subtree (an item, a statement, an arm, a
     /// field; for an inner attribute of an item list, the item that owns the list), or, for an attribute written before
     /// an expression that is not a statement (a call or method argument, an array or tuple element, an operand: a
-    /// sibling `ATTR` just before that expression, AST.md), the attribute and that expression only.
+    /// sibling `ATTR` just before that expression, AST.md), the attribute and that expression only. An attribute that
+    /// an expression macro's expansion starts with (`m!(..)` expanding to `#[cfg(..)] { .. }`, bitflags'
+    /// `__bitflags_expr_safe_attrs!`) removes the call where it stands, as rustc's optional expressions do (an array
+    /// element, an argument): the expansion is attached after the arena's other nodes with the call as its parent,
+    /// so the call's own subtree does not hold it; a call that is all of an outer call's expansion goes with it.
     pub(super) fn cfg_target(&self, i: usize) -> (usize, usize) {
         let a = &self.arena;
         let mut target = a.parent[i] as usize;
         let pk = a.kind(target);
+        if pk == k::E_MACRO && i >= a.end(target) {
+            let mut call = target;
+            loop {
+                let p = a.parent[call];
+                if p == NONE || a.kind(p as usize) != k::E_MACRO || call < a.end(p as usize) {
+                    return (call, a.end(call));
+                }
+                call = p as usize;
+            }
+        }
         let next = i + a.size[i].max(1) as usize;
         let sibling_style = a.flags(i) & 1 == 0
             && (k::E_LIT..=k::E_USE).contains(&pk)

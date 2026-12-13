@@ -241,7 +241,8 @@ impl Solver<'_> {
         let ok = |term| Answer { status: Status::Ok, term, binds: sel.binds, ..Default::default() };
         if term & CONST_TAG == 0 && self.tcx.flags(term) & tf::HAS_PROJ != 0 {
             let (canon, vars) = self.tcx.canonicalize(&[term]);
-            match self.child(g, Key([op::NORM << 24, canon[0], env, 0]), &mut pw.last[1]) {
+            let cenv = self.child_env(env, &canon);
+            match self.child(g, Key([op::NORM << 24, canon[0], cenv, 0]), &mut pw.last[1]) {
                 None => {
                     self.nodes[g as usize].work = Work::Proj(pw);
                     return Step::Wait;
@@ -361,9 +362,19 @@ impl Solver<'_> {
                 nw.idx += 1;
                 continue;
             }
+            // A self type that is an alias left as it is because its own self type is a variable
+            // (`<<?P as Deref>::Target as Future>::Output`, the value of `<Pin<?P> as Future>::Output`): undecided until
+            // the variable is known, not failed (the futures `select!` poller's `poll_unpin(&mut f, cx)` before `f`).
+            if self.infer_rooted(elems[0]) {
+                nw.undecided.get_or_insert(Answer::of(Status::Ambig));
+                nw.map.insert(a, a2);
+                nw.idx += 1;
+                continue;
+            }
             let (canon, vars) = self.tcx.canonicalize(&elems);
             let l = self.tcx.intern_list(&canon);
-            match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, env, 0]), &mut nw.last) {
+            let cenv = self.child_env(env, &canon);
+            match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, cenv, 0]), &mut nw.last) {
                 None => {
                     self.nodes[g as usize].work = Work::Norm(nw);
                     return Step::Wait;
@@ -408,6 +419,21 @@ impl Solver<'_> {
 }
 
 impl Solver<'_> {
+    /// Whether `t` is a projection whose self type is, through projections, an inference variable.
+    fn infer_rooted(&self, t: u32) -> bool {
+        let mut x = t;
+        for _ in 0..8 {
+            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.tcx.kind(x) != tk::ALIAS_PROJ {
+                return false;
+            }
+            x = self.tcx.list(self.tcx.ent(x)[2]).first().copied().unwrap_or(0);
+            if x != 0 && x & CONST_TAG == 0 && self.tcx.kind(x) == tk::INFER {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Does the environment contain `ty: Sized`?
     pub(crate) fn env_has_sized(&self, env: u32, ty: u32) -> bool {
         let sized = self.w.lang_def[super::consts::lk::SIZED as usize - 1];

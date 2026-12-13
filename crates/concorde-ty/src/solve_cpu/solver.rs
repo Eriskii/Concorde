@@ -129,6 +129,10 @@ pub struct Solver<'w> {
     /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first).
     pub(crate) def_envs: FxMap<u32, u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
+    /// Opaque envs whose opaque types hold (canonical) variables, to the env they extend: their clauses are in the
+    /// variable numbering of the goal they were made for, so a child goal canonicalized anew gets its own
+    /// (`child_env`).
+    pub(crate) open_envs: FxMap<u32, u32>,
     cur_root: u32,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
@@ -162,6 +166,7 @@ impl<'w> Solver<'w> {
             want: Vec::new(),
             def_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
+            open_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
             probe: None,
@@ -198,6 +203,7 @@ impl<'w> Solver<'w> {
             want: Vec::new(),
             def_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
+            open_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
             probe: None,
@@ -435,17 +441,19 @@ impl<'w> Solver<'w> {
             return s;
         }
         let env0 = env;
-        let env = {
-            let _s = span::span(span::k::OPAQUE_ENV);
-            self.env_with_opaques(env, elems)
-        };
-        if env != env0 {
-            self.mark_next_root(super::probe::rf::OPAQUE);
-        }
         let (canon, vars) = {
             let _s = span::span(span::k::CANON);
             self.tcx.canonicalize(elems)
         };
+        // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
+        // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, &canon)
+        };
+        if env != env0 {
+            self.mark_next_root(super::probe::rf::OPAQUE);
+        }
         let _s = span::span(span::k::KEY);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
@@ -477,13 +485,13 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let env = {
-            let _s = span::span(span::k::OPAQUE_ENV);
-            self.env_with_opaques(env, &[ty])
-        };
         let (canon, vars) = {
             let _s = span::span(span::k::CANON);
             self.tcx.canonicalize(&[ty])
+        };
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, &canon)
         };
         let _s = span::span(span::k::KEY);
         let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));

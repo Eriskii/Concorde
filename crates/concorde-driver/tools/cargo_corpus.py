@@ -30,12 +30,14 @@ CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 # with serde and serde_json), clap's builder, num-bigint and tinyvec; and (agent "corpus3") nom's 44-parameter tuple impls,
 # rayon's thread pool, rand_chacha (zerocopy's opaque `&impl ByteSlice`), blake3 (an impl header's const length),
 # petgraph with ordered-float (derive defaults with bindings, `self.0.$method`), smallvec's unions with arrayvec, and
-# env_logger.
+# env_logger; and (agent "corpus4") futures (`select!`'s projection on an open alias, `Pin<Box<[T]>>`, `join!` through
+# the crate's own `use`s), http with httparse (2018 `pat` fragments, nested statement macros) and flate2 with
+# miniz_oxide (`::core::..` in a signature beside an `inflate::core` module).
 GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags",
         "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log",
         "p01_proc_macro", "p01_thiserror", "p02_serde_derive", "c30_serde_json", "c33_clap", "c31_num_bigint",
         "c18_tinyvec", "c25_nom", "c37_rayon", "c43_rand_chacha", "c45_blake3", "c55_petgraph_ordered_float",
-        "c53_smallvec_arrayvec", "c48_env_logger",
+        "c53_smallvec_arrayvec", "c48_env_logger", "c40_futures", "c56_http_httparse", "c57_flate2_miniz",
         # (Guards of agent mc1's memory-corrupting miscompiles: a moved receiver part dropped again, a tuple stored
         # short of its expected type's size.)
         "c21_aho_corasick", "c38_crossbeam_channel"]

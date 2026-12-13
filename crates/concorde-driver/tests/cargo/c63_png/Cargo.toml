@@ -1,0 +1,11 @@
+[package]
+name = "c63_png"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+png = "=0.18.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

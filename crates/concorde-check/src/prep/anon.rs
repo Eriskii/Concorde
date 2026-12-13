@@ -56,10 +56,12 @@ struct Rw<'a, 'b> {
     args: u32,
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
     impl_self: &'a std::collections::HashMap<u32, (u32, u32)>,
+    facts: &'a crate::facts::Facts,
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
-/// `array_impl_default!`, `{ 4 * 3 }`), from its tokens.
+/// `array_impl_default!`, `{ 4 * 3 }`) and of the sizes and alignments of primitive types (`{ size_of::<u16>() }`,
+/// `mem::align_of::<u64>()`), from its tokens.
 fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
@@ -79,8 +81,57 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
         toks = toks[1..toks.len() - 1].to_vec();
     }
-    let v = concorde_ty::const_expr::eval(&toks)?;
+    let v = concorde_ty::const_expr::eval(&fold_prim_layout(&toks))?;
     u64::try_from(v).ok()
+}
+
+/// Size and alignment of a primitive type on this target (aarch64-apple-darwin; `u128` is 16-aligned).
+fn prim_layout(name: &str) -> Option<(u64, u64)> {
+    let s = match name {
+        "u8" | "i8" | "bool" => 1,
+        "u16" | "i16" | "f16" => 2,
+        "u32" | "i32" | "f32" | "char" => 4,
+        "u64" | "i64" | "f64" | "usize" | "isize" => 8,
+        "u128" | "i128" | "f128" => 16,
+        _ => return None,
+    };
+    Some((s, s))
+}
+
+/// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (also as `mem::`, `core::mem::`,
+/// `std::mem::`, with a leading `::`, and `T` in a group) replaced by its value: zerovec's
+/// `impl RawBytesULE<{ size_of::<$unsigned>() }>`, a header that has no body to evaluate an anonymous const in.
+fn fold_prim_layout(toks: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let f = toks[i].as_str();
+        if matches!(f, "size_of" | "align_of") {
+            let rest: Vec<&str> = toks[i + 1..].iter().take(9).map(|s| s.as_str()).collect();
+            let (ty, len) = match rest.as_slice() {
+                [":", ":", "<", t, ">", "(", ")", ..] => (*t, 7),
+                [":", ":", "<", "(", t, ")", ">", "(", ")", ..] => (*t, 9),
+                _ => ("", 0),
+            };
+            if let Some((size, align)) = prim_layout(ty) {
+                // The path before the name: `mem::`, `core::mem::`, `::std::mem::`.
+                while out.len() >= 2 && out[out.len() - 1] == ":" && out[out.len() - 2] == ":" {
+                    out.truncate(out.len() - 2);
+                    if out.last().is_some_and(|s| matches!(s.as_str(), "mem" | "core" | "std")) {
+                        out.pop();
+                    } else {
+                        break;
+                    }
+                }
+                out.push((if f == "size_of" { size } else { align }).to_string());
+                i += 1 + len;
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// The value of const item `it` of an integer type whose initializer is an expression of literals (`4`, `1 << 3`),
@@ -188,7 +239,8 @@ impl Rw<'_, '_> {
             return None;
         }
         match self.d.kind(n) {
-            k::ARRAY_LEN | k::CONST_ARG if self.d.kind(n) == k::ARRAY_LEN && literal_len(self.d, n).is_some() => {
+            // A const argument's value is a `usize` one, as the header lowering writes a literal argument.
+            k::ARRAY_LEN | k::CONST_ARG if literal_len(self.d, n).is_some() => {
                 Some(usize_value(tcx, literal_len(self.d, n).unwrap_or(0)))
             }
             // (A const item needs no body of its own: also in an impl's header. A braced one there, `{ L }`, is not
@@ -210,6 +262,63 @@ impl Rw<'_, '_> {
         }
     }
 
+    /// `<P>::Name` (a qualified path without a trait, `P` a type parameter or `Self`: zerovec's `type ULE =
+    /// Tuple2ULE<<A>::ULE, <B>::ULE>`), which the header lowering leaves an error type: the projection `<P as
+    /// Tr>::Name` of the bound of `P` whose trait (or a supertrait) has the associated type, as for `P::Name`.
+    fn qself_shorthand(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
+        let d = self.d;
+        if d.kind(n) != k::TY_PATH || d.flags(n) & k::F_QSELF == 0 || d.payload(n) != 0 {
+            return None;
+        }
+        let kids = d.children(n);
+        let (&q, segs) = kids.split_first()?;
+        let [seg] = segs else { return None };
+        if d.kind(*seg) != k::PATH_SEG || !d.children(*seg).is_empty() || d.kind(q) != k::TY_PATH {
+            return None;
+        }
+        let rs = self.paths.get(q)?;
+        let base = match res::class(rs) {
+            res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
+            res::DEF if self.w.kind(res::payload(rs)) == dk::TY_PARAM => {
+                let p = res::payload(rs);
+                tcx.mk(tk::PARAM, *self.facts.param_index.get(&p)?, self.w.defs[p as usize].name)
+            }
+            _ => return None,
+        };
+        let name = d.payload(*seg);
+        let mut owners = vec![];
+        let mut o = self.def;
+        while o != u32::MAX && owners.len() < 6 {
+            owners.push(o);
+            o = self.w.generics_parent(o);
+        }
+        let mut cands: Vec<(u32, Vec<u32>)> = vec![];
+        for &o in &owners {
+            if self.w.kind(o) == dk::TRAIT && base == concorde_ty::consts::ty::SELF_PARAM {
+                let mut a: Vec<u32> = (0..self.w.gen_total[o as usize]).map(|i| tcx.mk(tk::PARAM, i, 0)).collect();
+                if let Some(s) = a.first_mut() {
+                    *s = base;
+                }
+                cands.push((o, a));
+            }
+            for pr in self.w.preds_of(o) {
+                if pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 && !pr.neg {
+                    let l = tcx.list(pr.a).to_vec();
+                    if l.first() == Some(&base) {
+                        cands.push((pr.b, l));
+                    }
+                }
+            }
+        }
+        // The first bound whose trait or a supertrait has the item (rustc reports two as ambiguous).
+        for (tr, a) in cands {
+            if let Some((item, targs)) = trait_item(self.w, tcx, tr, &a, name, 0) {
+                return Some(tcx.alias(item, &targs));
+            }
+        }
+        None
+    }
+
     /// `t` rewritten in step with its syntax node `n`: an array's length with its `ARRAY_LEN`, an ADT's (or alias's)
     /// generic arguments with the last path segment's arguments in order (lifetimes and associated bindings
     /// skipped), tuples, references, pointers and slices with their parts. Where the shapes differ (a type alias the
@@ -223,6 +332,11 @@ impl Rw<'_, '_> {
         while d.kind(n) == k::TY_PAREN {
             let Some(c) = d.children(n).into_iter().next() else { break };
             n = c;
+        }
+        if tcx.kind(t) == tk::ERROR
+            && let Some(p) = self.qself_shorthand(tcx, n)
+        {
+            return p;
         }
         // `Self` of an impl whose self type was rewritten (`fn from(hash: Hash) -> Self` in `impl From<Hash> for [u8;
         // OUT_LEN]`): the header lowering wrote the impl's type before.
@@ -296,6 +410,28 @@ impl Rw<'_, '_> {
         }
         if new == kids { t } else { tcx.rebuild(t, &new) }
     }
+}
+
+/// The associated type `name` of trait `tr` (arguments `targs`) or of one of its supertraits: the item and its trait's
+/// arguments.
+fn trait_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32, depth: u32) -> Option<(u32, Vec<u32>)> {
+    use concorde_ty::solve_cpu::world::NS_TYPE;
+    if let Some(&i) = w.assoc.get(&(tr, NS_TYPE | (name & 0x7FFF_FFFF))) {
+        return Some((i, targs.to_vec()));
+    }
+    if depth > 6 {
+        return None;
+    }
+    for pr in w.preds_of(tr) {
+        if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 && pr.a != 0 {
+            let el = tcx.list(pr.a).to_vec();
+            let sa = tcx.subst_all(&el, targs);
+            if let Some(x) = trait_item(w, tcx, pr.b, &sa, name, depth + 1) {
+                return Some(x);
+            }
+        }
+    }
+    None
 }
 
 impl Rw<'_, '_> {
@@ -438,8 +574,17 @@ pub fn anon_consts(
             _ => 0,
         };
         let values_only = def.kind == dk::IMPL;
-        let mut rw =
-            Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only, args, impl_self: &impl_self };
+        let mut rw = Rw {
+            d: dump,
+            paths: &paths,
+            w,
+            def: def.id,
+            sites: vec![],
+            values_only,
+            args,
+            impl_self: &impl_self,
+            facts,
+        };
         // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
         let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
         let mut new_parts = vec![];
@@ -498,6 +643,10 @@ pub fn anon_consts(
                         if l.iter().all(|&x| x & CONST_TAG != 0 || !has_candidate(tcx, x)) {
                             rec.flags &= !concorde_ty::index::iflag::ERROR;
                         }
+                    } else if !has_candidate(tcx, nt) {
+                        // An inherent impl's header without errors (`impl RawBytesULE<{ size_of::<u16>() }>`): no
+                        // error left for the user crate's header check (`errors::of_headers`).
+                        rec.flags &= !concorde_ty::index::iflag::ERROR;
                     }
                 }
             }
@@ -566,8 +715,17 @@ fn opaque_bound_consts(
         let bounds: Vec<u32> = dump.children(node).into_iter().filter(|&c| dump.kind(c) == k::TRAIT_BOUND).collect();
         // (No impl's `Self` in a fn's opaque bounds.)
         let no_impls = std::collections::HashMap::new();
-        let mut rw =
-            Rw { d: dump, paths, w: &*w, def: fd, sites: vec![], values_only: false, args, impl_self: &no_impls };
+        let mut rw = Rw {
+            d: dump,
+            paths,
+            w: &*w,
+            facts,
+            def: fd,
+            sites: vec![],
+            values_only: false,
+            args,
+            impl_self: &no_impls,
+        };
         let mut new_rows = vec![];
         for i in first..first + n {
             let p = rw.w.preds[i];

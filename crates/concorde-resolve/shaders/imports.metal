@@ -38,7 +38,12 @@ __attribute__((noinline)) ImportF process_import_ool(
     uint off = i1.x, nseg = i1.y, ebase = i1.z, cr = i1.w;
     bool glob = (fl & IMP_GLOB) != 0u;
     bool is2015 = (fl & IMP_EDITION_2015) != 0u;
-    uint plen = glob ? nseg : (nseg == 0u ? 0u : nseg - 1u);
+    // `use crate as name;`, `use super as name;` (`pub use crate as properties;` in icu's baked data): the whole path
+    // names a module.
+    uint lw = (glob || nseg == 0u) ? 0u : segw[off + nseg - 1u];
+    bool modpath = !glob && nseg > 0u
+        && (lw == SEG_CRATE || lw == SEG_SUPER || lw == SEG_SELF_MOD || (lw & 0xFF000000u) == SEG_DOLLAR);
+    uint plen = (glob || modpath) ? nseg : (nseg == 0u ? 0u : nseg - 1u);
     uint gp = (glob && (fl & IMP_PRELUDE) == 0u) ? gp_of_imp[ik] : NONE;
     uint3 own = uint3(NONE, NONE, NONE);
     if (!glob) for (uint ns = 0; ns < 3u; ns++) own[ns] = epos[ebase + ns];
@@ -78,7 +83,9 @@ __attribute__((noinline)) ImportF process_import_ool(
         if (cur != 0u) { if (cur != ABSENT) found = true; continue; }
         Look r;
         if (nm >= SEG_SPECIAL) {
-            r = look_make(LK_ABSENT, 0u, 0u, 0u);
+            r = (modpath && ns == NS_TYPE && w.cont != NONE)
+                ? look_make(LK_FOUND, res_make(RC_DEF, t.cinfo[w.cont].x), PUBLIC, 0u)
+                : look_make(LK_ABSENT, 0u, 0u, 0u);
         } else if (w.cont == NONE) {
             r = first_seg_lookup(t, m, cr, is2015, ns, nm, NONE, own, ovf);
         } else {

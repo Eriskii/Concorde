@@ -2406,6 +2406,114 @@ is rule 257's `Src: Tr` checks and the waits of rules 507/660 and strict2's `Coe
     `body_traits`, as for a fn's body): displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
     for E { .. a.__displaydoc_display() .. } }` was "method not found". M4 `f90_trait_in_const_body`.
 
+### Real crates, fourth round (agent "corpus4", 2026-12-13; rules 740-759 are corpus4's)
+
+740. **An impl header match is no match when its bindings are cyclic through the impl's parameters** (concorde-ty
+    `solve_cpu/unify.rs`, `header_cycle`, called by `match_impl`): the header is a pattern whose parameters bind to
+    goal types (`pbind`) while goal variables bind to header types (`ivar`, `ipat`), and the occurs check of one
+    binding cannot see a cycle through a parameter. Against `&?0: Mul<&?0>` (`&base * &base` with `base` still
+    unknown), num-rational's `impl<'a, T> Mul<T> for &'a Ratio<T>` gave `?0 = Ratio<T>`, `T = &?0`; resolving the
+    candidate's first obligation built `Ratio<&Ratio<&..>>` without end, and the check of num-bigint's `plain_modpow`
+    passed 10 GB in every build with `num` (c54). Now the impl does not apply, as rustc's occurs check decides; the
+    one candidate left binds `?0`. A depth-first search over the variables and parameters the bindings name. M4
+    `f91_impl_header_cycle`.
+741. (Rule 722, found again in rustix's `Weak::get`: a raw pointer constant pattern compares the pointer's word. The
+    fix landed twice; the merge keeps tail2's.)
+742. **A false `#[cfg]` that an expression macro's expansion starts with removes the call** (concorde-expand
+    `driver/defs.rs`, `cfg_target`): bitflags' `__bitflags_expr_safe_attrs!` expands to `#[cfg(..)] { .. }` as an
+    element of its `FLAGS` array; the expansion hangs off the `E_MACRO` node after the arena's other nodes, so the
+    sibling rule (an attribute and the expression after it) took the call's own end as the range's end, which ran
+    backwards (an internal error, "slice index starts at .. but ends at .."; once clamped the element stayed). The call
+    goes, with every call whose whole expansion it is, as rustc removes an optional expression. M4
+    `f91_cfg_in_expr_expansion`.
+743. **A macro path through a `pub use .. as ..` of the crate it names** (concorde-expand `driver/scope.rs`,
+    `resolve_path_in`, `path_crate`): `icu_locale_core::subtags::script!("Zzzz")` is that crate's `pub use
+    subtags_script as script;` of a `#[macro_export]` macro a macro defined; the renames were looked for in the calling
+    crate only, and the call stayed unexpanded ("associated item not found" for icu_properties' `SINGLETON`s). A
+    path of several segments that starts at a crate (`krate::`, `$crate::`, `crate::`) looks at that crate's renames.
+    M10 `c14_macro_path_reexport`.
+744. **Const arguments of item types that are integer arithmetic over the sizes of primitive types are values**
+    (`prep/anon.rs`, `literal_len`, `fold_prim_layout`): `{ size_of::<u16>() }` (also through `mem::`, `core::mem::`,
+    `std::mem::`, a leading `::`, and `align_of`) is the type's size on this target, in an impl header (zerovec's
+    `impl RawBytesULE<{ size_of::<$unsigned>() }>`, which has no body to evaluate an anonymous const in) and in other
+    item types (`type ULE = RawBytesULE<{ size_of::<$type>() }>;`), as a `usize` value like a literal argument. They
+    were the error const, which matches every length, so the three inherent impls were all candidates for
+    `as_unsigned_int` ("layout of {error}" in icu_provider). A const argument of other literals (`{ 2 * 3 }`) is a
+    value too now (was an anonymous const that lowering evaluated). M4 `f91_impl_header_size_of`.
+745. **Opaque environments are made over the canonical goal, and a child goal canonicalized anew gets its own**
+    (concorde-ty `solve_cpu/opaque.rs`, `env_with_opaques`, `child_env`; `solver.rs`, `root_goal`): the bounds of an
+    opaque type whose arguments hold inference variables (`opt(one(b'+'))`, its `I` the caller's variable) were added
+    to the env with the checker's raw variables while the goal was canonicalized, so they named other variables than
+    the goal (or none), and an opaque bound could not bind the goal's. Now the env is computed from the canonical
+    arguments; such an env (`open_envs`) is in that goal's numbering, so the nested goals a candidate canonicalizes
+    again (`step_cand.rs`, `step_proj.rs`) get the env of their own canonical arguments, made from the same base env.
+
+746. **An import whose whole path names a module** (concorde-resolve `shaders/imports.metal`, `cpu/imports.rs`,
+    `process_import`): `use crate as name;`, `use super as name;`, `use crate::{self as name}`, `use $crate as ..`.
+    The last segment, a keyword, was looked up as a name and never found; now the walk takes the whole path and the
+    binding (type namespace) is that module's def. icu's baked data declares `pub mod icu { pub use crate as
+    properties; }` in a `const _` block and its macros write `icu::properties::provider::..` ("unresolved path"). Kernel
+    and CPU version together; `tests/cpu_vs_gpu.rs` `imports_naming_modules` (first run on that tiny input at
+    `CONCORDE_GPU_MAX_MS=100`). M4 `f91_use_module_itself`.
+747. **A `macro_rules!` defined in a block is visible in that block only** (concorde-expand `driver/scope.rs`,
+    `scope_boundary`): the textual scope climbed to the enclosing module, so url's `check_invariants`, which defines an
+    `assert!` returning an `Err`, gave it to every method after it ("layout of Result<_, String>: inference
+    variable" in `restore_already_parsed_fragment`). M4 `f91_block_macro_scope`.
+748. **A `dyn` binding of a supertrait with parameters of its own decides the source's projection** (`unsize.rs`,
+    `unsize_hint`): `&mut impl FnMut(&str) -> Option<O>` unsized to `&mut dyn FnMut(&str) -> Option<T>` registers
+    `<Src as FnOnce<(&str,)>>::Output == Option<T>`, the supertrait's arguments from elaborating the principal
+    (bindings of supertraits with parameters were skipped). derive_more's format parser `alt(&mut [&mut map(str("{{"),
+    |i| (i, None)), ..])` left the closures' `None` as `Option<_>` and the macro host trapped. M4
+    `f91_unsize_opaque_fn_output`; with rule 745, M4 `f91_opaque_env_canonical` (corpus3's `tup7.rs`).
+
+749. **`<P>::Name` in an item's type, `P` a type parameter or `Self`, is the projection through the bound that has
+    the item** (`prep/anon.rs`, `qself_shorthand`, `trait_item`): a qualified path without a trait (zerovec's `type
+    ULE = Tuple2ULE<<A>::ULE, <B>::ULE>;`, written so by a macro whose `$t:ty` cannot be followed by `::ULE`) was
+    left an error type by the header lowering, which plans `P::Name` but not `<P>::Name` ("layout of ZeroSlice<(..)>:
+    error type" in icu). A CPU post-pass over the collected types, as for the anonymous consts: the bounds of `P` among
+    the where-clauses of the def and its generics parents (and a trait's own `Self`), the first whose trait or a
+    supertrait has the associated type. M4 `f91_qself_shorthand_in_items`.
+750. **A projection whose self type is an alias rooted at a variable is undecided** (concorde-ty
+    `solve_cpu/step_proj.rs`, `step_norm`, `infer_rooted`): normalizing `<<?P as Deref>::Target as Future>::Output`
+    (the value of `<Pin<?P> as Future>::Output`) asked for the inner alias as a self type and failed; the checker
+    dropped the projection, and the futures `select!` poller's `__PrivResult<_, _>` stayed open. It is now `Ambig`
+    (the checker waits for `?P`). M4 `f91_projection_on_open_alias`.
+751. **`Pin<Box<[T; N]>>` coerces to `Pin<Box<[T]>>`, and a pinned source waits for a target an earlier argument
+    decides** (`fire_basic.rs`, `pin_unsize`, `fire_coerce`): `Pin`'s `CoerceUnsized` was modelled for objects only,
+    and `mem::replace(elems, Box::pin([]))` unified `T` with the source's array type before the destination decided it
+    (futures' `JoinAll::poll`). M4 `f91_pin_box_slice_unsize`.
+752. **A macro path into a crate is that crate's own macro, then what its `use`s bring in, then a dependency's
+    exported macro** (concorde-expand `driver/scope.rs`, `resolve_direct`, `resolve_path_in`): `krate::name!` and
+    `$crate::name!` went to the dependencies' exports (std first) before the crate's own `use`s, so `futures::join!`
+    (futures' `pub use futures_util::join;`) was core's `join!`, and futures-util's `$crate::join_internal!` (`pub use
+    futures_macro::join_internal;`) core's internal helper ("no rules expected this token"). M10
+    `c15_macro_reexport_before_deps`.
+
+753. **A header path with a leading `::` names an extern crate** (concorde-resolve `shaders/paths.metal`, `res_paths`;
+    `cpu/paths.rs`; `twin/steps.rs`): body paths prepended `SEG_ROOT` for a global path, header paths dropped it, so
+    `f: &mut ::core::fmt::Formatter<'_>` beside a module named `core` (miniz_oxide's `inflate`, which also has `use
+    self::core::*;`) found the module ("method not found: .write_str on &mut {error}" in flate2 and png). A qualified
+    path's trait segment count takes the root word in. Kernel and CPU version together; `tests/cpu_vs_gpu.rs`
+    `global_header_paths` (first run on that tiny input at `CONCORDE_GPU_MAX_MS=100`). M4 `f91_global_path_in_signature`.
+754. **`$x:pat` is `pat_param` in a macro of an edition-2015 or 2018 crate**: found independently by agent strict3
+    (rule 506, whose version, the edition of the crate whose macro wrote the definition, the merge kept): httparse's
+    `($e:expr => $pat:pat |? $ret:expr)` never matched ("unexpanded macro").
+755. **`m!(..);` gives its expansion's last statement the semicolon, through nested statement macros** (`prep/flatten.rs`,
+    `semi_last`; strict3 made the same change, kept once in the merge): a statement macro with `;` (`F_STMT_SEMI`) whose expansion is another statement macro and then a
+    `match` left that `match` a tail statement that must be `()` (httparse's `expect!(bytes.next() == b'\n' => ..);`:
+    "literal pattern of a non-scalar"), as rustc's `MacStmtStyle::Semicolon` applies to the last statement. With rule
+    754, M4 `f91_pat_param_and_stmt_semi`.
+756. **A macro path through an `extern crate .. as alias`, and macro path resolution with a bound** (concorde-expand
+    `driver/scope.rs`, `path_crate`, `extern_alias`, `resolve_path_in`): `_serde::__require_serde_not_serde_core!()`
+    after `extern crate serde as _serde;` (serde_derive's output) is serde's no-op, not serde_core's `compile_error!`
+    that the dependencies' exports (ron before serde) gave first. The `use` leaves a resolution follows are visited once
+    each and at most 256 in all: with rule 752 a crate's `use`s are followed at every level of a path, and a name
+    imported by many `use`s of a crate (postcard with heapless) made the search exponential (the build never ended).
+757. **An inherent impl whose header the post-pass completes is no longer an error impl** (`prep/anon.rs`): the
+    header lowering flags `impl RawBytesULE<{ size_of::<u16>() }>` `ERROR` (an error const); the post-pass writes the
+    value but cleared the flag only for trait impls, so strict3's header check (`errors::of_headers`) rejected the
+    program ("cannot find a type or trait in this impl's header"). M4 `f91_impl_header_size_of`.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

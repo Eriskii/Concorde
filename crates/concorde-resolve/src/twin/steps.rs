@@ -318,6 +318,11 @@ pub fn header_steps(r: &Resolved, input: &ResolveInput, a: &Arena<'_>) -> Vec<(&
         }
         let mut sw = [0u32; PATH_MAX_SEGS];
         let mut n = 0;
+        let global = a.flags(node) & k::F_GLOBAL != 0;
+        if global {
+            sw[0] = crate::consts::seg::ROOT;
+            n = 1;
+        }
         let (end, mut c) = (node + a.size(node), node + 1);
         while c < end {
             x += 1;
@@ -331,7 +336,7 @@ pub fn header_steps(r: &Resolved, input: &ResolveInput, a: &Arena<'_>) -> Vec<(&
         let mut o = 0;
         let qself = h.kind(node) == kk(k::TY_PATH) && a.flags(node) & k::F_QSELF != 0;
         if qself {
-            let nt = a.payload[node as usize];
+            let nt = a.payload[node as usize] + global as u32;
             resolve_qself(&t, a, h.d0, d, mm, cr, &sw, n as u32, nt, NS_TYPE, ed, &mut o, &mut m);
         } else {
             resolve_segs(&t, a, h.d0, d, mm, cr, &sw, n as u32, NS_TYPE, ed, &mut o, &mut m);

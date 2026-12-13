@@ -144,6 +144,7 @@ impl<'a> Work<'a> {
                 file_tok: &[0, n as u32],
                 file_node_end: &[0],
                 sets: &[self.set],
+                broken: &[false],
                 cfg_errors: &self.cfg_errors,
             };
             sites = passes::include_sites(&cx, &cands, &|_| self.job.path.clone());

@@ -42,7 +42,9 @@ impl Work<'_> {
                 mark: atomic_u8(self.buf.mark, m),
             }
         };
-        let ends = passes::file_node_ends(&a, &[0, n as u32]);
+        // A file whose parse failed has a partial arena (its error is reported): no passes over it, no walk.
+        let broken = [parsed.error.is_some()];
+        let ends = passes::file_node_ends(&a, &[0, n as u32], &broken);
         let cx = PassCx {
             t: self.t,
             a,
@@ -51,6 +53,7 @@ impl Work<'_> {
             file_tok: &[0, n as u32],
             file_node_end: &ends,
             sets: &[self.set],
+            broken: &broken,
             cfg_errors: &self.cfg_errors,
         };
         // The `cfg` attributes of a big file on several workers (each node is looked at on its own; marks are
@@ -74,7 +77,7 @@ impl Work<'_> {
         let wf = WalkFile { lv: &lv, crate_id: job.crate_id, set: self.set };
         let mut found2 = Found::default();
         let root = ends[0] > 0;
-        if root && !a.is_dead(0) {
+        if root && !broken[0] && !a.is_dead(0) {
             wf.items(0, &self.cur, &mut found2);
         }
         // SAFETY: the classes hold `n` entries and are not written any more.

@@ -36,7 +36,8 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
 
 Instructions are `[w0, a, b, c]`. Matcher ops are a Thompson NFA over *glued tokens* (`tok::glue_len`: `=>` is one
 token as in rustc) run in lockstep like rustc's macro parser: `M_TOKI/TOKL/TOKLT/TOKP/OPEN/CLOSE`, `M_FRAG`
-(binding, fragment kind), `M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END`. Threads share a persistent capture
+(binding, fragment kind; a `pat` of a macro defined in an edition-2015 or 2018 crate compiles as `pat_param`),
+`M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END`. Threads share a persistent capture
 log (`[prev, tag|id, lo, hi]`), so forking costs one word. A fragment is parsed only when it is the single pending
 thread (ambiguity is a failed arm). Whether a fragment may begin at a token follows rustc's
 `nonterminal_may_begin_with` (`vis`: `,`, an identifier or a type, so `$(#[$m:meta])* $v:vis` is not ambiguous at
@@ -185,8 +186,11 @@ field's own `Clone` does not run; a 64-variant enum no longer matches every vari
 chunks of nodes evaluate `#[cfg]` (stripped subtrees are collected), then classify (macro definitions, invocations,
 derives, `mod` declarations); the events are applied in node order, and macro definitions compile in parallel into
 programs of their own that `Program::append` relocates. `round` resolves each queued call (textual `macro_rules!`
-scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a module path by its last segment in the
-crate and then among the dependencies' exported macros (`io::const_error!`); `resolve_path` is the one function
+scope, a block's own macros in that block only, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a module path by its last segment in the
+crate and then among the dependencies' exported macros (`io::const_error!`), and a name a `use .. as ..` renames, in
+the crate a path names (`icu_locale_core::subtags::script!`) or else the caller's; a path into a crate (`krate::m!`,
+`$crate::m!`, an `extern crate krate as alias;`'s `alias::m!`) is that crate's own macro, then what its `use`s bring in,
+then a dependency's export (std first), each `use` leaf followed once; `resolve_path` is the one function
 `concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
 (`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
 rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there). No build path does: the

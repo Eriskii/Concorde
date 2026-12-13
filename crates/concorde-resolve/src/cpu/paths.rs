@@ -242,6 +242,11 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
         let mut sw = Vec::with_capacity(4);
         let end = node + a.size[node as usize];
         let mut c = node + 1;
+        // A leading `::`, as in a body (`shaders/paths.metal`, `res_paths`).
+        let global = (a.head[node as usize] >> 16) & k::F_GLOBAL != 0;
+        if global {
+            sw.push(seg::ROOT);
+        }
         while c < end {
             if a.kind(c) == k::PATH_SEG as u32 && sw.len() < 16 {
                 sw.push(seg_word(a, &t.wk, c, cr));
@@ -253,7 +258,7 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
         let ed = ((t.editions[cr as usize].max(2015) - 2015) / 3).min(3);
         let mut o;
         if qself {
-            let nt = a.payload[node as usize] as usize;
+            let nt = a.payload[node as usize] as usize + global as usize;
             if nt == 0 || nt > sw.len() {
                 o = Out { res: 0, rest: sw.len() as u32, flags: 0 };
             } else {

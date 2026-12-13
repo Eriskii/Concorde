@@ -273,7 +273,8 @@ impl Solver<'_> {
             return Some(t);
         }
         let (canon, vars) = self.tcx.canonicalize(&[t]);
-        let key = Key([op::NORM << 24, canon[0], w.env, 0]);
+        let env = self.child_env(w.env, &canon);
+        let key = Key([op::NORM << 24, canon[0], env, 0]);
         match self.child(g, key, &mut w.last[i][1])? {
             (_, a) if matches!(a.status, Status::Ok | Status::Rigid) => Some(self.tcx.uncanon(a.term, &vars)),
             _ => Some(t),
@@ -327,7 +328,8 @@ impl Solver<'_> {
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
                 let list = self.tcx.intern_list(&canon);
-                let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, w.env, 0]);
+                let env = self.child_env(w.env, &canon);
+                let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, env, 0]);
                 match self.child(g, key, &mut w.last[i][0]) {
                     None => OblRes::Wait,
                     Some((_, a)) => match a.status {
@@ -383,7 +385,8 @@ impl Solver<'_> {
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
                 let list = self.tcx.intern_list(&canon);
-                let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, w.env, 0]);
+                let env = self.child_env(w.env, &canon);
+                let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, env, 0]);
                 match self.child(g, key, &mut w.last[i][0]) {
                     None => OblRes::Wait,
                     Some((_, a)) => match a.status {
@@ -409,7 +412,8 @@ impl Solver<'_> {
                     side[s] = self.resolved(w, side[s]);
                     if side[s] & CONST_TAG == 0 && self.tcx.flags(side[s]) & tf::HAS_PROJ != 0 {
                         let (canon, vars) = self.tcx.canonicalize(&[side[s]]);
-                        let key = Key([op::NORM << 24, canon[0], w.env, 0]);
+                        let env = self.child_env(w.env, &canon);
+                        let key = Key([op::NORM << 24, canon[0], env, 0]);
                         match self.child(g, key, &mut w.last[i][s]) {
                             None => return OblRes::Wait,
                             Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {

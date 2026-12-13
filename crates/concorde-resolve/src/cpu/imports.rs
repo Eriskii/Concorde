@@ -9,7 +9,11 @@ impl Tables {
         let glob = im.flags & imp::GLOB != 0;
         let is2015 = im.flags & imp::EDITION_2015 != 0;
         let nseg = im.segs.len();
-        let plen = if glob { nseg } else { nseg.saturating_sub(1) };
+        // `use crate as name;`, `use super as name;` (`pub use crate as properties;` in icu's baked data): the whole
+        // path names a module.
+        let module_path = !glob && nseg > 0 && matches!(im.segs[nseg - 1], seg::CRATE | seg::SUPER | seg::SELF_MOD)
+            || !glob && nseg > 0 && im.segs[nseg - 1] & 0xFF00_0000 == seg::DOLLAR;
+        let plen = if glob || module_path { nseg } else { nseg.saturating_sub(1) };
         let gp = if glob && im.flags & imp::PRELUDE == 0 { im.gp } else { NONE };
         let mut own = [NONE; 3];
         if !glob {
@@ -66,7 +70,11 @@ impl Tables {
                 continue;
             }
             let r = if nm >= seg::SPECIAL {
-                ABS
+                if module_path && ns == NS_TYPE && cont != NONE {
+                    Look { st: St::Found, res: res::def(self.conts[cont as usize]), vis: PUBLIC, ambig: false }
+                } else {
+                    ABS
+                }
             } else if cont == NONE {
                 if is2015 {
                     let root = self.croot[im.krate as usize];

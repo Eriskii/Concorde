@@ -340,9 +340,11 @@ impl Chk<'_> {
         if tk_ == tk::INFER {
             // A site that waits for its target (a closure body, a borrowed tuple element) waits only when the source
             // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), a box.
+            // A pinned pointer coerces as its pointer does (`mem::replace(elems, Box::pin([]))` into a
+            // `Pin<Box<[T]>>`: futures' `JoinAll::poll`).
             let may_coerce =
                 matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
-                    || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
+                    || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.ent(from)[1] == self.lang.pin));
             // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
             // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
             // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
@@ -677,7 +679,12 @@ impl Chk<'_> {
                 if self.is_infer(sx) {
                     return if self.phase == 0 { Fire::Wait } else { self.unify_coerce(from, to) };
                 }
-                self.unsize_hint(bi, sx, sy);
+                if self.kind(sy) == tk::SLICE {
+                    let (ex, ey) = (self.ent(sx)[1], self.ent(sy)[1]);
+                    self.unify(ex, ey);
+                } else {
+                    self.unsize_hint(bi, sx, sy);
+                }
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
@@ -795,7 +802,10 @@ impl Chk<'_> {
         }
         let (px, py) = (*self.list(ex[2]).first()?, *self.list(ey[2]).first()?);
         let (px, py) = (self.shallow(px), self.shallow(py));
-        (self.kind(py) == tk::DYN && self.kind(px) != tk::DYN).then_some((px, py))
+        let to_dyn = self.kind(py) == tk::DYN && self.kind(px) != tk::DYN;
+        // `Pin<Box<[T; N]>>` to `Pin<Box<[T]>>` (futures' `Box::pin([])` into a pinned boxed slice).
+        let to_slice = self.kind(py) == tk::SLICE && (self.kind(px) == tk::ARRAY || self.is_infer(px));
+        (to_dyn || to_slice).then_some((px, py))
     }
 
     /// Two different instances of one `CoerceUnsized` ADT without unknowns, `from: CoerceUnsized<to>` proven (by a

@@ -5,7 +5,7 @@
 //! inference variables bind; `PARAM`s are rigid. Aliases that block a decision are recorded in `deferred` and
 //! assumed equal for now (the caller normalizes them and compares).
 
-use super::tcx::{Tcx, dyn_parts};
+use super::tcx::{FxMap, Tcx, dyn_parts};
 use crate::consts::{CONST_TAG, UNSET, ck, tf, tk};
 
 #[derive(Clone, Default, Debug)]
@@ -113,6 +113,93 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
         stack.push((pat[i], tgt[i], if rigid { Mode::Tgt } else { Mode::Pat }));
     }
     run(tcx, &mut stack, st)
+}
+
+/// Whether the bindings a header match made (`unify_args` in `Pat` mode) are cyclic through the impl's parameters:
+/// a goal variable bound to a header type over a parameter that is bound to a goal type over that variable. Against
+/// `&?0: Mul<&?0>`, num-rational's `impl<'a, T> Mul<T> for &'a Ratio<T>` gives `?0 = Ratio<T>` and `T = &?0`, so
+/// `?0 = Ratio<&?0>`: rustc's occurs check rejects the impl, and resolving the bindings never ended (the check
+/// stage of any build with num-rational ran past 10 GB). The occurs check of a single binding cannot see this: the
+/// header's types hold parameters, not variables.
+pub fn header_cycle(tcx: &Tcx, st: &UState) -> bool {
+    let (nv, np) = (st.ivar.len(), st.pbind.len());
+    // Graph nodes: variables `0..nv`, then parameters. An edge to every variable (and, for a variable bound to a
+    // header type, every parameter) its binding names.
+    if !(0..nv).any(|v| st.ivar[v] != UNSET && st.is_pat(v)) {
+        return false;
+    }
+    let mut edges: Vec<Vec<u32>> = vec![Vec::new(); nv + np];
+    for (v, e) in edges[..nv].iter_mut().enumerate() {
+        if st.ivar[v] != UNSET {
+            *e = names(tcx, st.ivar[v], st.is_pat(v), nv, np);
+        }
+    }
+    for (p, e) in edges[nv..].iter_mut().enumerate() {
+        if st.pbind[p] != UNSET {
+            *e = names(tcx, st.pbind[p], false, nv, np);
+        }
+    }
+    // Depth first with colours (0 new, 1 on the path, 2 done), an explicit stack of (node, next edge).
+    let mut colour = vec![0u8; nv + np];
+    for s in 0..nv + np {
+        if colour[s] != 0 {
+            continue;
+        }
+        let mut stack = vec![(s, 0usize)];
+        colour[s] = 1;
+        while let Some(&mut (n, ref mut k)) = stack.last_mut() {
+            if *k < edges[n].len() {
+                let m = edges[n][*k] as usize;
+                *k += 1;
+                match colour[m] {
+                    0 => {
+                        colour[m] = 1;
+                        stack.push((m, 0));
+                    }
+                    1 => return true,
+                    _ => {}
+                }
+            } else {
+                colour[n] = 2;
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// The graph nodes `t` names for `header_cycle`: its inference variables, and with `params` (a header type) its
+/// parameters as `nv + index` (of the `np`). Constants are not looked into.
+fn names(tcx: &Tcx, t: u32, params: bool, nv: usize, np: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack = vec![t];
+    let mut kids = Vec::new();
+    let mut seen: FxMap<u32, ()> = FxMap::default();
+    while let Some(x) = stack.pop() {
+        if x == UNSET || x == 0 || x & CONST_TAG != 0 || seen.insert(x, ()).is_some() {
+            continue;
+        }
+        let e = tcx.ent(x);
+        if e[0] == tk::INFER {
+            if (e[1] as usize) < nv {
+                out.push(e[1]);
+            }
+            continue;
+        }
+        if params && e[0] == tk::PARAM {
+            if (e[1] as usize) < np {
+                out.push((nv + e[1] as usize) as u32);
+            }
+            continue;
+        }
+        if tcx.flags(x) & (tf::HAS_INFER | tf::HAS_PARAM) == 0 {
+            continue;
+        }
+        kids.clear();
+        tcx.kids(x, &mut kids);
+        stack.extend_from_slice(&kids);
+    }
+    out
 }
 
 /// A where-clause against a goal (`unify_args`, rigid). Of the alias pairs the unification left (assumed equal), a

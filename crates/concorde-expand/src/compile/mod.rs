@@ -108,7 +108,6 @@ impl Cx<'_> {
 /// change nothing about the program, and make 35% of the tokens of the std expansions. The output then differs from
 /// rustc's by exactly those attributes.
 pub const CF_STRIP_INERT: u32 = 1 << 16;
-
 /// Compile-time flag in `kind_flags` of `compile_macro` (not stored): the definition's tokens are of an edition before
 /// 2021, where a `pat` fragment is `pat_param`, which stops at a top-level `|` (rustc reads the edition off the
 /// fragment specifier's span).

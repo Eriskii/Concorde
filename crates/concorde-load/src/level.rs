@@ -164,7 +164,12 @@ impl Loaded {
             };
             let known = Known::scan(src, lex.sym_lo(), lex.sym_hi());
             let strip = &self.cols.strip.atomic()[tok_base..tok_base + st.tokens];
-            let ends = passes::file_node_ends(&a, &file_tok);
+            // A file whose parse failed has a partial arena: its error is reported, and its nodes are left alone.
+            let mut broken = vec![false; n_files];
+            for e in parsed.errors() {
+                broken[e.file] = true;
+            }
+            let ends = passes::file_node_ends(&a, &file_tok, &broken);
             let sets: Vec<&crate::cfgset::CfgSet> =
                 self.files[base..].iter().map(|f| &self.st.crate_cfg[f.crate_id as usize]).collect();
             let cfg_errors = AtomicU32::new(0);
@@ -176,6 +181,7 @@ impl Loaded {
                 file_tok: &file_tok,
                 file_node_end: &ends,
                 sets: &sets,
+                broken: &broken,
                 cfg_errors: &cfg_errors,
             };
             let lv = Level {
@@ -203,7 +209,7 @@ impl Loaded {
                     }
                     let root = if f == 0 { 0 } else { ends[f - 1] as usize };
                     let mut out = Found::default();
-                    if (ends[f] as usize) > root && !lv.a.is_dead(root) {
+                    if (ends[f] as usize) > root && !broken[f] && !lv.a.is_dead(root) {
                         let wf = WalkFile { lv: &lv, crate_id: files[f].crate_id, set: sets[f] };
                         let cur = Cur {
                             parent: Parent::Module(files[f].module),

@@ -5,7 +5,7 @@ use super::consts::dyf;
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::dyn_parts;
-use super::unify::{UState, clause_matches, unify_args};
+use super::unify::{UState, clause_matches, header_cycle, unify_args};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
 use std::collections::HashSet;
@@ -73,7 +73,7 @@ impl Solver<'_> {
     }
 
     /// The trait ref `args[0]: tr<..>` and all its supertraits (a worklist, no recursion).
-    pub(crate) fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    pub fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
         let mut out: Vec<(u32, Vec<u32>)> = vec![(tr, args.to_vec())];
         let mut seen: HashSet<(u32, Vec<u32>)> = HashSet::new();
         seen.insert(out[0].clone());
@@ -98,7 +98,8 @@ impl Solver<'_> {
     pub(crate) fn match_impl(&self, rec: u32, goal: &[u32]) -> Option<UState> {
         let im = self.w.impls[rec as usize];
         let mut st = UState::new(self.w.gen_total[im.def as usize] as usize);
-        unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false).then_some(st)
+        (unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false) && !header_cycle(&self.tcx, &st))
+            .then_some(st)
     }
 
     /// Whether a declared bound of the associated type that `goal[0]` projects (elaborated with its supertraits) is

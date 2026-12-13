@@ -54,6 +54,13 @@ impl Solver<'_> {
                             if !clauses.contains(&c) {
                                 clauses.push(c);
                             }
+                            // The bindings of the supertrait bounds, as for a where-clause (`env.rs`): `-> &impl
+                            // ByteSlice` with `trait ByteSlice: Deref<Target = [u8]>` derefs to `[u8]` (zerocopy).
+                            for c in self.super_projs(t, &a2) {
+                                if !clauses.contains(&c) {
+                                    clauses.push(c);
+                                }
+                            }
                         }
                     }
                     pk::PROJ => {

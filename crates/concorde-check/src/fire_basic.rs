@@ -212,8 +212,11 @@ impl Chk<'_> {
             }
             // A type parameter (or a rigid projection) whose where-clauses make it `Deref`: `<P as Deref>::Target`
             // (PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`; it was unified with the target,
-            // and `Pin::deref_mut` returned the address of the pointer).
-            tk::PARAM | tk::ALIAS_PROJ if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok => {
+            // and `Pin::deref_mut` returned the address of the pointer). So does an opaque type whose bounds do
+            // (zerocopy's `b.len()` on `b: &impl ByteSlice`, `trait ByteSlice: Deref<Target = [u8]>`).
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
+                if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
+            {
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
             _ => None,

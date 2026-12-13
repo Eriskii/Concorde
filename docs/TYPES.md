@@ -328,7 +328,7 @@ nodes with impl, env or builtin candidates, no cycle, at most 32 steps / 32 goal
 of solved roots, the most work of one 655 units, almost all env clause scans (the starting fuel budgets). **Not built:**
 all solved roots' `drive` time is about 147 ms of 889 ms of worker time and the `Deref::Target` roots' about 8 ms, so v1
 could save about 1 ms of wall. The work log that measured it (`CONCORDE_T3_PROBE`, `gpu::t3probe`, over
-`concorde_ty::solve_cpu::probe`) was removed in 5c62d7b7; 3492d4bf has it.
+`concorde_ty::solve_cpu::probe`) was removed in 5c62d7b7, the solver's hooks for it later; 3492d4bf has it.
 
 **The lead's conditions** for any GPU solver: (1) v1 scope (`Deref::Target` projections and their TRAIT/EVAL subgoals,
 impl/env/builtin candidates) until it is merged, measured and pays; (2) one total fuel counter per thread taken by every

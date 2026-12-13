@@ -16,7 +16,6 @@ pub mod fold;
 pub mod goal;
 mod opaque;
 pub mod oracle;
-pub mod probe;
 mod resolve;
 pub mod solver;
 pub mod span;

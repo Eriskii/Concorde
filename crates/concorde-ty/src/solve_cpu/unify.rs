@@ -257,9 +257,7 @@ pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
 
 fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
     let mut fuel = 200_000u32;
-    let r = run_fuel(tcx, stack, st, &mut fuel);
-    super::probe::count_unify(200_000 - fuel);
-    r
+    run_fuel(tcx, stack, st, &mut fuel)
 }
 
 fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel: &mut u32) -> bool {

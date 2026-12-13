@@ -107,7 +107,6 @@ impl Solver<'_> {
                 // An auto trait is assumed to hold, except for a type parameter: it holds for one only through a
                 // where-clause (specialization asks whether `T: FreezeMarker` follows from an impl's bounds).
                 if self.is_auto(tr) && self.tcx.kind(me) != tk::PARAM {
-                    self.mark(super::probe::rf::AUTO);
                     return Step::Done(Answer {
                         status: Status::Ok,
                         cand: CandKind::Auto,
@@ -120,12 +119,10 @@ impl Solver<'_> {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
                 if asm.cands.len() == 1 {
-                    self.tick(super::probe::unit::CAND, 1);
                     if let Some(a) = self.lone(tr, &goal, asm.cands[0], env) {
                         return Step::Done(a);
                     }
                 }
-                self.mark(super::probe::rf::MULTI);
                 Box::new(TraitWork {
                     last: vec![None; asm.cands.len()],
                     cands: asm.cands,

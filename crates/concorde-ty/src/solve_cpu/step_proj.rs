@@ -151,16 +151,13 @@ impl Solver<'_> {
                     let own = args[ntr..].to_vec();
                     match self.leaf_impl(sel.rec, sel.args, item) {
                         Some((r, mut a)) => {
-                            if r != sel.rec {
-                                self.mark(super::probe::rf::SPEC_CHAIN);
-                            }
+                            if r != sel.rec {}
                             let leaf = self.w.assoc_like(self.w.impls[r as usize].def, item).unwrap();
                             a.extend_from_slice(&own);
                             let t = self.w.ty_of[leaf as usize];
                             if t == 0 { None } else { Some(self.tcx.subst(t, &a)) }
                         }
                         None => {
-                            self.mark(super::probe::rf::SPEC_CHAIN);
                             let t = self.w.ty_of[item as usize];
                             if self.w.flags(item) & dyf::HAS_VALUE == 0 || t == 0 {
                                 None
@@ -171,9 +168,6 @@ impl Solver<'_> {
                     }
                 }
                 CandKind::Env => {
-                    self.mark(super::probe::rf::ENV_CAND);
-                    let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
-                    self.tick(super::probe::unit::ENV, n_env);
                     // A clause that fits exactly wins over one that fits only by taking an unnormalized projection
                     // for the goal's (`clause_matches` assumes such pairs equal): the item bounds of `&'a I1:
                     // IntoIterator` and `&'b I2: IntoIterator` both fit `<<&I1 as IntoIterator>::IntoIter as

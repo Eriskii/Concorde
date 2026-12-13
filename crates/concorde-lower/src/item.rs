@@ -235,18 +235,21 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A function returning the value of an anonymous const: expression `args[0]` of the owner's body, or (with
-    /// `SIG_BIT`) the array length at that header node of its signature.
+    /// `SIG_BIT`) the array length at that header node of its signature, or (with `PROMOTED_BIT`) the operand of a
+    /// promoted `&` after its adjustments.
     pub fn lower_anon_const(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        let (tb, node) = if key.args[0] & crate::ceval::SIG_BIT != 0 {
-            let tb = cx.sig_const_body(key.def, key.args[0] & !crate::ceval::SIG_BIT)?;
+        use crate::ceval::{PROMOTED_BIT, SIG_BIT};
+        let promoted = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_BIT != 0;
+        let (tb, node) = if key.args[0] & SIG_BIT != 0 {
+            let tb = cx.sig_const_body(key.def, key.args[0] & !SIG_BIT)?;
             let blk = tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK);
             (tb.clone(), blk.ok_or("signature const without a body")?)
         } else {
-            (cx.body_of(key.def)?, key.args[0])
+            (cx.body_of(key.def)?, key.args[0] & !PROMOTED_BIT)
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
         fx.promote = true;
-        let ret = fx.nty(node)?;
+        let ret = if promoted { fx.ety(node)? } else { fx.nty(node)? };
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
         fx.begin_body();

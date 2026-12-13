@@ -450,6 +450,12 @@ impl Fb<'_, '_, '_> {
         if !promoted && self.nk(e) == k::E_INDEX {
             return Err(bail!());
         }
+        if promoted {
+            let t = self.ety(opn)?;
+            if let Some(pl) = self.promoted_const(opn, t)? {
+                return self.ins(op::BORROW, &[pl.i], 72);
+            }
+        }
         let st = self.adjusted(opn)?;
         let pl = match st {
             Sv { place: false, .. } if self.promote || promoted => self.promoted_place(st)?,
@@ -461,6 +467,31 @@ impl Fb<'_, '_, '_> {
             st => self.make_place(st)?,
         };
         self.ins(op::BORROW, &[pl.i], 72)
+    }
+
+    /// `Fx::promoted_const`: the value evaluated at compile time, placed in the data image once per content.
+    fn promoted_const(&mut self, opn: u32, t: u32) -> B<Option<Sv>> {
+        if self.promote || self.cx.ceval.mode {
+            return Ok(None);
+        }
+        let l = self.tl(t)?;
+        if l.size == 0 {
+            return Ok(None);
+        }
+        let args = self.args.to_vec();
+        let Ok(cv) = self.cx.eval_promoted(self.tb.def, opn, &args, t) else { return Ok(None) };
+        if cv.bytes.len() != l.size as usize {
+            return Ok(None);
+        }
+        // (A value with pointers: placing it declares functions and statics, which a walk that stops cannot take
+        // back: not covered.)
+        if !cv.ptrs.is_empty() {
+            return Err(bail!());
+        }
+        let off = self.cx.install(self.m, &cv).map_err(|_| bail!())?;
+        let p = self.ins(op::GADDR, &[off, 0], 16)?;
+        let pl = self.ins(op::DEREF, &[p, 0], 0)?;
+        Ok(Some(Sv { i: pl, t, place: true }))
     }
 
     /// `Fx::promoted_place`: room in the data image, the value stored there.

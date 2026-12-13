@@ -34,6 +34,9 @@ pub const ANON: u32 = 2;
 pub const SIG_ANON: u32 = 3;
 /// `args[0]` of an `ANON_CONST` instance with this bit names a signature const (a header node), else a body node.
 pub const SIG_BIT: u32 = 1 << 31;
+/// `args[0]` of an `ANON_CONST` instance with this bit names the operand of a promoted `&` in a body (rustc's promoted
+/// constant): its value after its adjustments (`Fx::promoted_const`).
+pub const PROMOTED_BIT: u32 = 1 << 30;
 
 /// What const evaluation keeps in a `Cx` from one evaluation to the next. A new scratch module (Metal buffers) and
 /// interpreter stack (8 MiB) per evaluation cost more than most evaluations: the kernel's VM work behind allocating
@@ -159,6 +162,26 @@ impl Cx<'_> {
             return Ok(Rc::new(CVal { bytes: n.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }));
         }
         let mut a = vec![node];
+        if !args.is_empty() {
+            let generic = match self.ceval.generic.get(&(owner, node)) {
+                Some(&g) => g,
+                None => {
+                    let g = self.anon_is_generic(owner, node);
+                    self.ceval.generic.insert((owner, node), g);
+                    g
+                }
+            };
+            if generic {
+                a.extend_from_slice(args);
+            }
+        }
+        self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+    }
+
+    /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after its adjustments), with the
+    /// owner's `args` (dropped when it does not use them): rustc's promoted constant, evaluated at compile time.
+    pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        let mut a = vec![PROMOTED_BIT | node];
         if !args.is_empty() {
             let generic = match self.ceval.generic.get(&(owner, node)) {
                 Some(&g) => g,
@@ -418,6 +441,8 @@ impl Cx<'_> {
     pub fn install(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>) -> R<u32> {
         let id = Rc::as_ptr(v) as usize;
         if let Some(&(_, o)) = self.ceval.installed.get(&id) {
+            // What placing it referred to, this use refers to as well (what `main` reaches, `refs.rs`).
+            self.log_targets(m, v)?;
             return Ok(o);
         }
         let align = v.align.max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
@@ -428,6 +453,30 @@ impl Cx<'_> {
         self.ceval.installed.insert(id, (v.clone(), off));
         self.relocate(m, off, v)?;
         Ok(off)
+    }
+
+    /// Logs the functions and statics `v` points at, directly or through memory of its own, as `relocate` does when it
+    /// places them (each is known by now: these are cache hits).
+    fn log_targets(&mut self, m: &mut ModuleBuf, v: &CVal) -> R<()> {
+        for (_, t, _) in &v.ptrs {
+            match t {
+                CTarget::Func(k) => {
+                    self.func_id(m, k.clone());
+                }
+                CTarget::Ro(_) => {}
+                CTarget::Static(d) => {
+                    let t = self.static_ty(*d)?;
+                    self.static_data(m, *d, t)?;
+                }
+                CTarget::Mem(c) => self.log_targets(m, c)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the values placed at data offsets from `data` on (a flat walk that stopped took them out again).
+    pub fn forget_installed(&mut self, data: usize) {
+        self.ceval.installed.retain(|_, (_, o)| (*o as usize) < data);
     }
 
     /// Writes `v` over the room at data offset `off` of `m` (a static of a scratch module), with its pointers.

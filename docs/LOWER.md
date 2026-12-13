@@ -891,6 +891,23 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
   impls that differ only in a const argument (`impl Foo<true>` and `impl Foo<false>`: the checker picks the first);
   static initializers still run before `main` rather than being data.
 
+### Promoted constants, statics as data ("lower4", 2026-12-12)
+
+Regression programs `tests/m4/f39`-.
+
+- **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
+  `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
+  array of `&CONST[i]`) is an anonymous const of the body (`ANON_CONST` with `PROMOTED_BIT` on its node: its value
+  after the operand's adjustments), evaluated like a const block and placed as a `CONTENT` item (`Cx::install`), which
+  the merge keeps once per content: `&0u8` twice is one address, as in rustc (`mir_raw_fat_ptr`), and taking the
+  reference stores nothing. A value placed earlier in the module logs its functions and statics again at each use
+  (`log_targets`: what `main` reaches). Not in const and static initializers (their promoteds are stored where they are
+  made, as before), not for zero-sized values (their alignment), and where the evaluation fails (the value is computed
+  and stored where it stands, as before). Std hello: about 200 promoteds, lowering time unchanged within noise, 887 ops
+  fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares
+  functions and statics, which a walk that stops cannot take back); a walk that stops forgets what it placed
+  (`forget_installed`).
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

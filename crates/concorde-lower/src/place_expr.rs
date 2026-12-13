@@ -214,10 +214,18 @@ impl Fx<'_, '_, '_> {
     fn index_place(&mut self, n: u32) -> R<(Pl, u32)> {
         let kids = self.kids(n);
         let promote = std::mem::take(&mut self.promote_base);
-        let st = self.adjusted(kids[0])?;
-        let (bp, bt) = match st {
-            St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
-            st => self.into_place(st)?,
+        let pc = if promote {
+            let t = self.ety(kids[0])?;
+            self.promoted_const(kids[0], t)?.map(|pl| (pl, t))
+        } else {
+            None
+        };
+        let (bp, bt) = match pc {
+            Some(x) => x,
+            None => match self.adjusted(kids[0])? {
+                St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
+                st => self.into_place(st)?,
+            },
         };
         let it = self.ety(kids[1])?;
         let usize_idx = self.cx.tkind(it) == tk::UINT && self.cx.ent(it)[1] == 5;

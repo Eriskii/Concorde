@@ -18,8 +18,9 @@ impl Cx<'_> {
         self.mono(t, &[])
     }
 
-    /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet), or `TLV | i`
-    /// for a thread-local static (`thread_locals`: TLV `i`).
+    /// The data-image offset of static `def`, or `TLV | i` for a thread-local static (`thread_locals`: TLV `i`). Its
+    /// room holds its value, evaluated at compile time (`static_value`), or zeros until its initializer runs before
+    /// `main`.
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
         // An implemented EII declaration is its implementation (one address).
         let def = self.eii_impl(def).unwrap_or(def);
@@ -35,6 +36,9 @@ impl Cx<'_> {
         self.statics.insert(def, o);
         self.static_list.push((def, o, t));
         self.log_static(def);
+        if self.static_vals.is_some() {
+            self.static_value(m, def, t, o);
+        }
         Ok(o)
     }
 }

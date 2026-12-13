@@ -59,6 +59,7 @@ struct Phase<'a> {
     vtables: &'a FxMap<(u32, u32), u32>,
     statics: &'a FxMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
+    static_vals: &'a Option<FxMap<u32, ()>>,
     user_krate: u32,
     user_file: &'a str,
     panic_abort: bool,
@@ -182,6 +183,7 @@ fn start_cx<'a>(
         items: vec![],
         cur_fn: u32::MAX,
         static_refs: vec![],
+        static_vals: ph.static_vals.clone(),
     }
 }
 
@@ -295,6 +297,7 @@ pub(crate) fn run<'a>(
         vtables: &cx.vtables,
         statics: &cx.statics,
         static_list: &cx.static_list,
+        static_vals: &cx.static_vals,
         user_krate: cx.user_krate,
         user_file: &cx.user_file,
         panic_abort: cx.panic_abort,

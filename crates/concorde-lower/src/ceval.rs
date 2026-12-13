@@ -93,8 +93,12 @@ pub enum CTarget {
     Ro(Rc<Vec<u8>>),
     /// A static's room (its def).
     Static(u32),
-    /// Memory of its own: a promoted constant, a const heap allocation, a vtable or `Location`.
+    /// Memory of its own that is immutable data wherever the value is placed: a vtable, a `Location`, a const's value.
     Mem(Rc<CVal>),
+    /// Memory the evaluation made: the referent of a `&rvalue` of the initializer (a promoted constant of a const, the
+    /// `&mut [..]` or `&AtomicU8::new(0)` of a static), a const heap allocation. Shared by content in a const's value
+    /// (immutable), but each static's own (`Cx::static_value`).
+    Own(Rc<CVal>),
 }
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
@@ -126,6 +130,7 @@ struct ModState {
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
     installed: FxMap<usize, (Rc<CVal>, u32)>,
+    static_vals: Option<FxMap<u32, ()>>,
 }
 
 impl Cx<'_> {
@@ -140,6 +145,7 @@ impl Cx<'_> {
         std::mem::swap(&mut self.locs, &mut st.locs);
         std::mem::swap(&mut self.ext_funcs, &mut st.ext_funcs);
         std::mem::swap(&mut self.items, &mut st.items);
+        std::mem::swap(&mut self.static_vals, &mut st.static_vals);
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
@@ -388,14 +394,15 @@ impl Cx<'_> {
         } else {
             None
         };
-        let r = self.run(m, &mut st, abi, ret, n, tl.align);
+        let r = self.run(m, &mut st, abi, ret, tl);
         self.ceval.stacks.push(st.take_stack());
         r
     }
 
     /// Runs the evaluation in `st` to its end, lowering what it calls; `ret` is the result's place when it returns by
-    /// pointer, `n` its size and `align` its alignment.
-    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, n: usize, align: u32) -> R<CVal> {
+    /// pointer, `tl` its layout.
+    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, tl: &crate::ty::TL) -> R<CVal> {
+        let (n, align) = (tl.size as usize, tl.align);
         let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut statics = 0;
         loop {
@@ -418,6 +425,9 @@ impl Cx<'_> {
                     lowered.insert(g);
                 }
                 Outcome::Done(x0, x1) => {
+                    // Which bytes are padding and where pointers may be, by the type (else by the words' values).
+                    let mut mask = vec![PAD; n];
+                    let mask = self.value_mask(tl.ty, 0, &mut mask, 0).is_ok().then_some(mask);
                     let ready = |g: u32| lowered.contains(&g);
                     let mut it = Interp::new(m, st, &ready);
                     let bytes = match (abi, ret) {
@@ -431,7 +441,7 @@ impl Cx<'_> {
                         }
                     };
                     let mut ex = Extract { items: &self.items, queue: &self.queue, memo: FxMap::default() };
-                    return ex.value(&mut it, bytes, align);
+                    return ex.value(&mut it, bytes, align, mask.as_deref());
                 }
             }
         }
@@ -468,8 +478,101 @@ impl Cx<'_> {
                     let t = self.static_ty(*d)?;
                     self.static_data(m, *d, t)?;
                 }
-                CTarget::Mem(c) => self.log_targets(m, c)?,
+                CTarget::Mem(c) | CTarget::Own(c) => self.log_targets(m, c)?,
             }
+        }
+        Ok(())
+    }
+
+    /// Gives static `def` (of type `t`, whose room at data offset `off` is the last data item made) its value as rustc
+    /// has it: its initializer evaluated at compile time, so nothing runs before `main` for it. The memory the
+    /// evaluation made (`CTarget::Own`) follows the value in the static's item, a copy of its own (`static mut A: &mut
+    /// [u8] = &mut [1]` and `B`'s must not share; nor two statics' `&AtomicU8::new(0)`), placed with the static once by
+    /// the merge; immutable memory (vtables, `Location`s, consts' values) is placed once per content, other statics are
+    /// their rooms. When the evaluation fails, or the value points at a thread-local, the room stays zero and the
+    /// initializer runs before `main` (`static_list`).
+    pub(crate) fn static_value(&mut self, m: &mut ModuleBuf, def: u32, t: u32, off: u32) {
+        let Ok(v) = self.eval_key(Key::item(def, vec![]), t) else { return };
+        let Ok(tl) = self.tl(t) else { return };
+        let item = self.items.len() - 1;
+        let it = self.items[item];
+        if it.off != off || it.kind != crate::merge::ik::STATIC || m.data.len() != (off + it.len) as usize {
+            return;
+        }
+        if v.bytes.len() != tl.size as usize || !self.placeable(&v) {
+            return;
+        }
+        let o = off as usize;
+        m.data[o..o + v.bytes.len()].copy_from_slice(&v.bytes);
+        let mut later = vec![];
+        let mut placed = FxMap::default();
+        if self.place_own(m, off, &v, &mut later, &mut placed).is_err() {
+            return;
+        }
+        self.items[item].len = m.data.len() as u32 - off;
+        for (at, target, add) in later {
+            let r = match target {
+                CTarget::Static(d) => self.static_ty(*d).and_then(|t| self.static_data(m, *d, t)),
+                CTarget::Mem(c) => self.install(m, c),
+                _ => Err("not shared".into()),
+            };
+            let Ok(to) = r.and_then(|o| if o & crate::item::TLV == 0 { Ok(o) } else { Err("a thread-local".into()) })
+            else {
+                return;
+            };
+            m.add_reloc(at, concorde_codegen::ir::RelocTarget::Data(to), add);
+        }
+        if let Some(s) = self.static_vals.as_mut() {
+            s.insert(def, ());
+        }
+    }
+
+    /// Whether `v` can be a static's value: it points at no thread-local (whose address is the thread's; every one has
+    /// its variable by now, `thread_locals`).
+    fn placeable(&self, v: &CVal) -> bool {
+        v.ptrs.iter().all(|(_, t, _)| match t {
+            CTarget::Static(d) => !self.statics.get(d).is_some_and(|&o| o & crate::item::TLV != 0),
+            CTarget::Mem(c) | CTarget::Own(c) => self.placeable(c),
+            _ => true,
+        })
+    }
+
+    /// The pointers of `v` (at data offset `base`) that point at functions, rodata strings and the evaluation's own
+    /// memory, which goes at the end of the data image (once per allocation: `placed`); the others (statics, shared
+    /// memory) are left to `later`, after the static's item is closed.
+    fn place_own<'v>(
+        &mut self,
+        m: &mut ModuleBuf,
+        base: u32,
+        v: &'v CVal,
+        later: &mut Vec<(u32, &'v CTarget, u32)>,
+        placed: &mut FxMap<usize, u32>,
+    ) -> R<()> {
+        use concorde_codegen::ir::RelocTarget;
+        for (at, t, add) in &v.ptrs {
+            let target = match t {
+                CTarget::Func(k) => RelocTarget::Func(self.func_id(m, k.clone())),
+                CTarget::Ro(b) => RelocTarget::Rodata(self.rodata(m, b)),
+                CTarget::Own(c) => {
+                    let id = Rc::as_ptr(c) as usize;
+                    let o = match placed.get(&id) {
+                        Some(&o) => o,
+                        None => {
+                            let align = c.align.max(if c.ptrs.is_empty() { 1 } else { 8 }) as usize;
+                            let o = m.add_data(if c.bytes.is_empty() { &[0] } else { &c.bytes }, align);
+                            placed.insert(id, o);
+                            self.place_own(m, o, c, later, placed)?;
+                            o
+                        }
+                    };
+                    RelocTarget::Data(o)
+                }
+                CTarget::Static(_) | CTarget::Mem(_) => {
+                    later.push((base + at, t, *add));
+                    continue;
+                }
+            };
+            m.add_reloc(base + at, target, *add);
         }
         Ok(())
     }
@@ -507,7 +610,7 @@ impl Cx<'_> {
                     }
                     RelocTarget::Data(o)
                 }
-                CTarget::Mem(c) => RelocTarget::Data(self.install(m, c)?),
+                CTarget::Mem(c) | CTarget::Own(c) => RelocTarget::Data(self.install(m, c)?),
             };
             if tdata {
                 m.add_tdata_reloc(off + at, target, *add);
@@ -683,6 +786,95 @@ impl Cx<'_> {
     }
 }
 
+/// Byte classes of a value (`Cx::value_mask`): padding, a byte of a field, the first byte of a word that may be a
+/// pointer.
+const PAD: u8 = 0;
+const DATA: u8 = 1;
+const PTR: u8 = 2;
+
+impl Cx<'_> {
+    /// Classes the bytes of a value of type `t` at `base` of `mask` (`PAD`, `DATA`, `PTR`): references, raw and fn
+    /// pointers are pointers (both words of a fat one), the fields of every variant of an enum are fields (with its
+    /// tag), and the bytes of a union, a coroutine or a type without a layout here may be anything.
+    fn value_mask(&mut self, t: u32, base: usize, mask: &mut [u8], depth: u32) -> R<()> {
+        use concorde_layout::data::{FieldsShape, Variants};
+        use concorde_layout::tycx::{AdtKind, Kind};
+        // (A pattern-typed field, `u32 is 1..`, is a layout engine id past every interned type: its base type's bytes.)
+        let t = self.lc.tcx.unpat(t);
+        let tl = self.tl(t)?;
+        let size = tl.size as usize;
+        let span = mask.get_mut(base..base + size).ok_or("a field outside its value")?;
+        let any = |span: &mut [u8]| {
+            span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+            for i in (0..span.len().saturating_sub(7)).filter(|i| (base + i).is_multiple_of(8)) {
+                span[i] = PTR;
+            }
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        if depth > 64 {
+            any(span);
+            return Ok(());
+        }
+        let fields = |tl: &crate::ty::TL| match &tl.l.fields {
+            FieldsShape::Arbitrary { offsets, .. } => offsets.clone(),
+            _ => vec![],
+        };
+        match self.kind_of(t) {
+            Kind::Bool | Kind::Char | Kind::Int(..) | Kind::Float(_) | Kind::Pat(..) => {
+                span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+            }
+            Kind::FnPtr | Kind::Ref(_) | Kind::RawPtr(_) => {
+                span.iter_mut().for_each(|b| *b = (*b).max(DATA));
+                for i in (0..size).step_by(8).filter(|i| i + 8 <= size) {
+                    span[i] = PTR;
+                }
+            }
+            Kind::Array(e, _) => {
+                let FieldsShape::Array { stride, count } = tl.l.fields else { return Err("array layout".into()) };
+                let stride = stride as usize;
+                if count == 0 || stride == 0 {
+                    return Ok(());
+                }
+                // One element's classes, repeated.
+                let mut one = vec![PAD; stride];
+                self.value_mask(e, 0, &mut one, depth + 1)?;
+                for (i, b) in mask[base..base + size].iter_mut().enumerate() {
+                    *b = (*b).max(one[i % stride]);
+                }
+            }
+            Kind::Tuple(v) | Kind::Closure(v) => {
+                let offs = fields(&tl);
+                for (f, o) in v.into_iter().zip(offs) {
+                    self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                }
+            }
+            Kind::Adt(a) if a.kind != AdtKind::Union => match &tl.l.variants {
+                Variants::Multiple { tag, variants, .. } => {
+                    let toff = *fields(&tl).first().ok_or("an enum without its tag")? as usize;
+                    let tag_bytes = mask.get_mut(base + toff..base + toff + tag.size() as usize).ok_or("tag")?;
+                    tag_bytes.iter_mut().for_each(|b| *b = (*b).max(DATA));
+                    for (vl, fs) in variants.iter().zip(&a.variants) {
+                        for (&f, &o) in fs.iter().zip(&vl.field_offsets) {
+                            self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                        }
+                    }
+                }
+                Variants::Single { index } => {
+                    let offs = fields(&tl);
+                    for (&f, o) in a.variants.get(*index).into_iter().flatten().zip(offs) {
+                        self.value_mask(f, base + o as usize, mask, depth + 1)?;
+                    }
+                }
+                Variants::Empty => {}
+            },
+            _ => any(span),
+        }
+        Ok(())
+    }
+}
+
 /// Whether `t` has a const (array length or generic argument) that is not a value yet.
 fn unevaluated(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
     if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
@@ -763,12 +955,22 @@ struct Extract<'a> {
 }
 
 impl Extract<'_> {
-    fn value(&mut self, it: &mut Interp, mut bytes: Vec<u8>, align: u32) -> R<CVal> {
+    /// The value `bytes`; `mask` (`Cx::value_mask`), when its type is known, tells padding (zeroed: it may hold what
+    /// the evaluation left there) and where pointers may be; else every aligned word that holds a fake address is one.
+    fn value(&mut self, it: &mut Interp, mut bytes: Vec<u8>, align: u32, mask: Option<&[u8]>) -> R<CVal> {
         use crate::interp::Word;
         let mut ptrs = vec![];
-        for at in (0..bytes.len() / 8).map(|i| i * 8) {
+        let places: Vec<usize> = match mask {
+            Some(mk) => (0..bytes.len().saturating_sub(7)).filter(|&i| mk[i] == PTR).collect(),
+            None => (0..bytes.len() / 8).map(|i| i * 8).collect(),
+        };
+        for at in places {
             let w = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            let (t, add) = match Word::of(w) {
+            let word = Word::of(w);
+            if at % 8 != 0 && !matches!(word, Word::Int(_)) {
+                return Err("the value has a pointer at an unaligned offset".into());
+            }
+            let (t, add) = match word {
                 Word::Int(_) => continue,
                 Word::Zst(a) => {
                     bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
@@ -786,19 +988,31 @@ impl Extract<'_> {
                 }
                 Word::Data(o) => {
                     let i = self.item(o, false).ok_or("the value points into data outside every item")?;
-                    if i.kind == crate::merge::ik::STATIC {
-                        (CTarget::Static(i.who), o - i.off)
-                    } else {
-                        let base = crate::interp::data_addr(i.off);
-                        (CTarget::Mem(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
+                    let base = crate::interp::data_addr(i.off);
+                    match i.kind {
+                        crate::merge::ik::STATIC => (CTarget::Static(i.who), o - i.off),
+                        crate::merge::ik::OWNED => {
+                            (CTarget::Own(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
+                        }
+                        _ => (CTarget::Mem(self.mem(it, base, i.len as usize, i.align)?), o - i.off),
                     }
                 }
                 Word::Heap(h, o) => {
                     let (n, a) = it.heap_info(h).ok_or("the value points at a freed or unknown allocation")?;
-                    (CTarget::Mem(self.mem(it, crate::interp::heap_addr(h), n, a)?), o)
+                    (CTarget::Own(self.mem(it, crate::interp::heap_addr(h), n, a)?), o)
                 }
             };
+            // (The word is a relocation's: its bytes are the target's address in the image, whatever they are here.
+            // Zero, so that equal values are equal bytes, whichever evaluation made them.)
+            bytes[at..at + 8].fill(0);
             ptrs.push((at as u32, t, add));
+        }
+        if let Some(mk) = mask {
+            for (b, &k) in bytes.iter_mut().zip(mk) {
+                if k == PAD {
+                    *b = 0;
+                }
+            }
         }
         Ok(CVal { bytes, align, ptrs })
     }
@@ -821,7 +1035,7 @@ impl Extract<'_> {
         }
         self.memo.insert(base, None);
         let bytes = it.bytes(base, n)?;
-        let v = Rc::new(self.value(it, bytes, align)?);
+        let v = Rc::new(self.value(it, bytes, align, None)?);
         self.memo.insert(base, Some(v.clone()));
         Ok(v)
     }

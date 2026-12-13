@@ -1468,7 +1468,8 @@ evaluated at compile time (`concorde-lower` `ceval.rs`, `LOWER.md`, "lower3"): t
 ordinary lowering into a scratch module and run by the IR interpreter (`interp.rs`), lazily lowering what it calls;
 `const_eval_select` takes its const arm there, `const_allocate` allocates on a const heap, `ptr_guaranteed_cmp`
 answers as rustc's evaluator. The value comes back with its pointers (`CVal`) and is placed as data where it is used.
-Static initializers still run before `main` (their values are evaluated at compile time only when a const reads them).
+A static's value is evaluated the same way and placed in its room as data (`LOWER.md`, "lower4"); only a static whose
+evaluation fails has its initializer run before `main`.
 
 ## Layout (feeds concorde-mir)
 

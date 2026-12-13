@@ -304,6 +304,12 @@ impl<'m> Interp<'m> {
                     if self.s.sp < STACK_BASE {
                         return Err("const eval: stack overflow".into());
                     }
+                    // A frame starts zeroed: what an earlier call left there must not show in the padding of a value
+                    // built in it (a stray old pointer next to a `bool` would read as a pointer in the result,
+                    // `ceval.rs` `Extract`, whose relocation would then overwrite the `bool`).
+                    let lo = (self.s.sp - STACK_BASE) as usize;
+                    self.s.mem[lo..lo + a as usize].fill(0);
+                    self.s.low = self.s.low.min(self.s.sp);
                 }
                 OP_CONST => self.wr(ty, d, a as u128 | (b as u128) << 32)?,
                 OP_COPY => {

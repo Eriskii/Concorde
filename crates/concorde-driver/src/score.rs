@@ -46,6 +46,8 @@ pub struct Score {
     pub reach_funcs: usize,
     pub reach_statics: usize,
     pub all_statics: usize,
+    /// Of the statics `main` reaches, those whose value is data (no initializer runs before `main`).
+    pub data_statics: usize,
     /// Failure reasons per stage (normalized), with counts.
     pub fails: [HashMap<String, usize>; 4],
     pub reach_examples: Vec<String>,
@@ -170,6 +172,7 @@ impl Score {
         self.reach_funcs = l.reach_funcs;
         self.reach_statics = l.reach_statics;
         self.all_statics = l.all_statics;
+        self.data_statics = l.data_statics;
         let [.., lf] = l.fails;
         for (k, v) in lf {
             *self.fails[3].entry(k).or_insert(0) += v;
@@ -188,6 +191,7 @@ impl Score {
         self.reach_funcs = ls.reach_funcs;
         self.reach_statics = ls.reach_statics;
         self.all_statics = ls.all_statics;
+        self.data_statics = ls.data_statics;
         for z in &ls.tls_zeroed {
             self.reach_examples.push(format!("thread-local starts zeroed: {z}"));
         }
@@ -300,8 +304,12 @@ impl Score {
         }
         e(format!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs));
         e(format!(
-            "    main reaches {} functions; {} of {} statics are initialized before main",
-            self.reach_funcs, self.reach_statics, self.all_statics
+            "    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main",
+            self.reach_funcs,
+            self.reach_statics,
+            self.all_statics,
+            self.data_statics,
+            self.reach_statics - self.data_statics
         ));
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();

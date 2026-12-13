@@ -30,8 +30,9 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `std::rt::lang_start`, the lang items codegen needs and the allocator shims (below). Lowering an instance emits
    calls as (callee def, concrete generic args); each goes through the solver's `resolve_instance` (impl method,
    provided default, virtual call or shim), then into a dedup table keyed by (def, interned args), which assigns a
-   function id. Statics referenced along the way get their initializers lowered too; exactly these statics (the ones
-   `main` reaches) are initialized before `main`, in the order they were first referenced. Serially
+   function id. Statics referenced along the way get their initializers lowered too. A static's value is data,
+   evaluated at compile time ("lower4" below); of the statics `main` reaches, those whose evaluation fails are
+   initialized before `main`, in the order they were first referenced. Serially
    (`CONCORDE_LOWER_SHARDS=1`) this is phase A, a worklist walk from the entry, before phase B lowers every other root
    and the instances they need.
 2. **Everything, once, without rounds** (`concorde-lower/src/shards.rs`, `shards/claim.rs`, `Opts::shards` = 16 in
@@ -893,7 +894,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
 
 ### Promoted constants, statics as data ("lower4", 2026-12-12)
 
-Regression programs `tests/m4/f39`-.
+Regression programs `tests/m4/f39`, `f40`.
 
 - **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
   `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
@@ -907,6 +908,27 @@ Regression programs `tests/m4/f39`-.
   fewer. The flat walk does the same for values without pointers and stops at the others (placing those declares
   functions and statics, which a walk that stops cannot take back); a walk that stops forgets what it placed
   (`forget_installed`).
+- **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
+  the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
+  room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the
+  same way), immutable memory (vtables, `Location`s, consts' values) placed once per content. Memory the evaluation made
+  (`CTarget::Own`: the referent of a `&rvalue` of the initializer, a const heap allocation) follows the value in the
+  static's own item, so two statics never share it (`static mut A: &mut [i32] = &mut [1, 2]` and `B`'s); the merge
+  keeps one copy of the item per def and writes its relocations to other new items once every item is placed
+  (`merge_data::layout`, `pending`). Such a static's initializer is lowered (a root) but not run: the replay still walks
+  its references (what the value points at), and `inits` leaves it out when every shard that gave it room has its value
+  there (`done.rs`; evaluation is deterministic, so they all do). An evaluation that fails (statics that read each other
+  while being evaluated: `static A: Node = Node { next: &B }` with `B` pointing back; extern statics) leaves the room
+  zero and the initializer running before `main`, as before; so does a value that points at a thread-local.
+  `CONCORDE_STATIC_DATA=0` turns it off. Std hello: all 33 statics `main` reaches are data, none is initialized before
+  `main` (it was 31 initializers).
+- **What the evaluator gives back is cleaner** (`interp.rs`, `ceval.rs` `value_mask`): a frame starts zeroed, and the
+  top-level value's padding is zeroed by its type, which also says where pointers may be (references, raw and fn
+  pointers, unions and types without a layout here); every other word is an integer whatever it holds. Before, a
+  padding word with a stale stack address (`Mutex<Vec<u32>>`: the poison flag and seven bytes left by an earlier call)
+  failed the evaluation, and one with a stale data address would have become a relocation over the flag. Pointer words
+  of a value are zero in its bytes (their relocations say what they hold), so equal values from different evaluations
+  are equal bytes and are placed once.
 
 ## Intrinsics, shims and runtime pieces
 

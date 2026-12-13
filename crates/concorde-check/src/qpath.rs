@@ -2,7 +2,7 @@
 //! in types (the trait of a type-relative `T::Assoc` is found among the bounds of the owner).
 
 use crate::ast::{NONE, k};
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE};
@@ -51,17 +51,7 @@ impl Chk<'_> {
         let self_ty = self.lower_ty(bi, ty_node);
         let last = segs[nt];
         if nt == 0 {
-            self.push(Pending {
-                kind: pk::PATHREL,
-                body: bi as u32,
-                node: g,
-                a: self_ty,
-                b: 1,
-                c: NONE,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[pk::PATHREL as usize] += 1;
+            self.push(pk::PATHREL, bi, g, self_ty, 1, NONE);
             return;
         }
         let r = b.res[n as usize];
@@ -105,8 +95,7 @@ impl Chk<'_> {
         let iargs = self.gat_args(bi, aitem, iargs, segs[nt]);
         let alias = self.s.tcx.alias(aitem, &iargs);
         let at = self.norm_aliases(bi, alias);
-        self.push(Pending { kind: pk::PATHREL, body: bi as u32, node: g, a: at, b: 1, c: NONE, seen: 0, alive: true });
-        self.stats.created[pk::PATHREL as usize] += 1;
+        self.push(pk::PATHREL, bi, g, at, 1, NONE);
     }
 
     /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.

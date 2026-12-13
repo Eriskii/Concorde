@@ -1,7 +1,7 @@
 //! Generation for literals, blocks, `let`, `if`, `match` and jumps.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, Pending, is_pat_kind, pk};
+use crate::cx::{Chk, is_pat_kind, pk};
 use concorde_ty::consts::ty;
 
 impl Chk<'_> {
@@ -147,17 +147,7 @@ impl Chk<'_> {
                             let bv = self.fresh();
                             self.pend.last_mut().unwrap().a = bv;
                             let ge = self.g(bi, e);
-                            self.push(Pending {
-                                kind: pk::COERCE,
-                                body: bi as u32,
-                                node: ge,
-                                a: bv,
-                                b: t,
-                                c: 1,
-                                seen: 0,
-                                alive: true,
-                            });
-                            self.stats.created[pk::COERCE as usize] += 1;
+                            self.push(pk::COERCE, bi, ge, bv, t, 1);
                         }
                         None => self.pend.last_mut().unwrap().a = t,
                     }
@@ -180,8 +170,7 @@ impl Chk<'_> {
         let v = self.fresh();
         let tr = self.f.lookup("core::ops::try_trait::Try");
         let l = self.s.tcx.intern_list(&[r]);
-        self.push(Pending { kind: pk::OBLIG, body: bi as u32, node: NONE, a: tr, b: l, c: 0, seen: 0, alive: true });
-        self.stats.created[pk::OBLIG as usize] += 1;
+        self.push(pk::OBLIG, bi, NONE, tr, l, 0);
         let alias = self.mk_alias(self.f.lookup("core::ops::try_trait::Try::Output"), &[r]);
         self.push_proj(bi, alias, v);
         v

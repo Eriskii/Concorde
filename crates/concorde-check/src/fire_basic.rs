@@ -1383,17 +1383,7 @@ impl Chk<'_> {
                     let from = self.f.lookup("core::convert::From");
                     if from != u32::MAX {
                         let l = self.s.tcx.intern_list(&[ev, args[1]]);
-                        self.push(crate::cx::Pending {
-                            kind: pk::OBLIG,
-                            body: bi as u32,
-                            node: NONE,
-                            a: from,
-                            b: l,
-                            c: 0,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::OBLIG as usize] += 1;
+                        self.push(pk::OBLIG, bi, NONE, from, l, 0);
                     }
                 }
             }

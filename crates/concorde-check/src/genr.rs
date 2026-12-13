@@ -2,7 +2,7 @@
 //! processed independently). Output: equalities on `inf.eqs`, pending items, per-node facts.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, Pending, is_pat_kind, pk};
+use crate::cx::{Chk, is_pat_kind, pk};
 use concorde_ty::consts::{ck, tk, ty};
 
 impl Chk<'_> {
@@ -317,8 +317,7 @@ impl Chk<'_> {
     }
 
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
-        self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
-        self.stats.created[pk::COERCE as usize] += 1;
+        self.push(pk::COERCE, bi, node, from, to, 0);
         self.expect_at.entry(node).or_insert((to, false));
     }
 
@@ -335,8 +334,7 @@ impl Chk<'_> {
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {
-        self.push(Pending { kind, body: bi as u32, node, a: NONE, b: NONE, c: NONE, seen: 0, alive: true });
-        self.stats.created[kind as usize] += 1;
+        self.push(kind, bi, node, NONE, NONE, NONE);
     }
 
     pub fn gen_node(&mut self, bi: usize, n: u32) {
@@ -385,17 +383,7 @@ impl Chk<'_> {
                     let ct = tk_(self, c);
                     if expected && b.kind[c as usize] != k::E_LIT {
                         let e = self.fresh();
-                        self.push(Pending {
-                            kind: pk::COERCE,
-                            body: bi as u32,
-                            node: self.g(bi, c),
-                            a: ct,
-                            b: e,
-                            c: 1,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::COERCE as usize] += 1;
+                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, 1);
                         es.push(e);
                     } else {
                         es.push(ct);
@@ -413,17 +401,7 @@ impl Chk<'_> {
                 let c_mode = if self.surely_unexpected(bi, n) { 4 } else { 1 };
                 for &c in &kids {
                     let ct = tk_(self, c);
-                    self.push(Pending {
-                        kind: pk::COERCE,
-                        body: bi as u32,
-                        node: self.g(bi, c),
-                        a: ct,
-                        b: e,
-                        c: c_mode,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::COERCE as usize] += 1;
+                    self.push(pk::COERCE, bi, self.g(bi, c), ct, e, c_mode);
                 }
                 let len = self.const_usize(kids.len() as u64);
                 let at = self.mk(tk::ARRAY, e, len);
@@ -435,17 +413,7 @@ impl Chk<'_> {
                 // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
                 let ct = tk_(self, kids[0]);
                 let e = self.fresh();
-                self.push(Pending {
-                    kind: pk::COERCE,
-                    body: bi as u32,
-                    node: self.g(bi, kids[0]),
-                    a: ct,
-                    b: e,
-                    c: 1,
-                    seen: 0,
-                    alive: true,
-                });
-                self.stats.created[pk::COERCE as usize] += 1;
+                self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, 1);
                 let mut len = self.len_const(bi, kids[1]);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {
@@ -538,17 +506,7 @@ impl Chk<'_> {
                 if let Some(tc) = target {
                     let tt = self.lower_ty(bi, tc);
                     self.unify(t, tt);
-                    self.push(Pending {
-                        kind: pk::CAST,
-                        body: bi as u32,
-                        node: g,
-                        a: tt,
-                        b: NONE,
-                        c: NONE,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::CAST as usize] += 1;
+                    self.push(pk::CAST, bi, g, tt, NONE, NONE);
                 }
             }
             k::E_RANGE => {

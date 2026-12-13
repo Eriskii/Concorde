@@ -1,6 +1,6 @@
 //! Instantiating items: fresh arguments, signatures, alias normalization into pending projections, obligations.
 
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use crate::gpu::prof::{self, sp};
 use crate::infer::CLASS_ANY;
 use concorde_resolve::consts::dk;
@@ -119,17 +119,7 @@ impl Chk<'_> {
         let args: Vec<u32> = self.list(e[2]);
         let args: Vec<u32> = args.into_iter().map(|a| self.norm_aliases(bi, a)).collect();
         let alias = self.s.tcx.alias(e[1], &args);
-        self.push(Pending {
-            kind: pk::PROJ,
-            body: bi as u32,
-            node: NONE,
-            a: alias,
-            b: term,
-            c: 0,
-            seen: 0,
-            alive: true,
-        });
-        self.stats.created[pk::PROJ as usize] += 1;
+        self.push(pk::PROJ, bi, NONE, alias, term, 0);
     }
 
     /// `(inputs, output)` of the fn `def` with `args` substituted and projections normalized.
@@ -160,17 +150,7 @@ impl Chk<'_> {
                 let ng = self.w.gen_total[d as usize] as usize;
                 if ng <= args.len() && ng > 0 {
                     let l = self.s.tcx.intern_list(&args[..ng]);
-                    self.push(Pending {
-                        kind: pk::OBLIG,
-                        body: bi as u32,
-                        node: NONE,
-                        a: d,
-                        b: l,
-                        c: 0,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::OBLIG as usize] += 1;
+                    self.push(pk::OBLIG, bi, NONE, d, l, 0);
                 }
             }
             for pr in self.w.preds_of(d).to_vec() {
@@ -188,17 +168,7 @@ impl Chk<'_> {
                         let es: Vec<u32> = es.iter().map(|&e| self.s.tcx.subst(e, &own_args)).collect();
                         let es: Vec<u32> = es.into_iter().map(|e| self.norm_aliases(bi, e)).collect();
                         let l = self.s.tcx.intern_list(&es);
-                        self.push(Pending {
-                            kind: pk::OBLIG,
-                            body: bi as u32,
-                            node: NONE,
-                            a: pr.b,
-                            b: l,
-                            c: 0,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::OBLIG as usize] += 1;
+                        self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
                     }
                     ppk::PROJ => {
                         let alias = self.s.tcx.subst(pr.a, &own_args);

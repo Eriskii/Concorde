@@ -208,17 +208,7 @@ impl Chk<'_> {
                 continue;
             }
             let li = self.s.tcx.intern_list(&args);
-            self.push(crate::cx::Pending {
-                kind: crate::cx::pk::OBLIG,
-                body: bi as u32,
-                node: NONE,
-                a: tr,
-                b: li,
-                c: 0,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[crate::cx::pk::OBLIG as usize] += 1;
+            self.push(pk::OBLIG, bi, NONE, tr, li, 0);
         }
     }
 

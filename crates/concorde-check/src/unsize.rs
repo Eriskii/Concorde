@@ -4,7 +4,7 @@
 //! `RcInner` behind them.
 
 use crate::ast::NONE;
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
 use concorde_ty::solve_cpu::Status;
@@ -235,17 +235,7 @@ impl Chk<'_> {
         let mut args = vec![from];
         args.extend_from_slice(&l[parts.args]);
         let li = self.s.tcx.intern_list(&args);
-        self.push(Pending {
-            kind: pk::OBLIG,
-            body: bi as u32,
-            node: NONE,
-            a: parts.principal,
-            b: li,
-            c: 0,
-            seen: 0,
-            alive: true,
-        });
-        self.stats.created[pk::OBLIG as usize] += 1;
+        self.push(pk::OBLIG, bi, NONE, parts.principal, li, 0);
     }
 
     /// Does `t` (resolved) still contain an inference variable? A walk of at most 256 type nodes; a larger type

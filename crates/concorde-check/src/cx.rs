@@ -383,14 +383,15 @@ impl<'w> Chk<'w> {
     pub fn list(&self, l: u32) -> Vec<u32> {
         self.s.tcx.list(l).to_vec()
     }
-    pub fn push(&mut self, p: Pending) {
-        let b = p.body as usize;
-        if self.by_body.len() <= b {
-            self.by_body.resize_with(b + 1, Vec::new);
+    /// Queues a pending item of `kind` for body `bi` at global node `node` (`NONE`: none), with its operands.
+    pub fn push(&mut self, kind: u8, bi: usize, node: u32, a: u32, b: u32, c: u32) {
+        if self.by_body.len() <= bi {
+            self.by_body.resize_with(bi + 1, Vec::new);
         }
-        self.by_body[b].push(self.pend.len() as u32);
-        self.pend.push(Pending { alive: true, ..p });
+        self.by_body[bi].push(self.pend.len() as u32);
+        self.pend.push(Pending { kind, alive: true, body: bi as u32, node, a, b, c, seen: 0 });
         self.pend_org.push(self.inf.cur_node);
+        self.stats.created[kind as usize] += 1;
     }
 
     /// The node an error of pending item `i` is reported at: its own, else the node whose generation or item made it.

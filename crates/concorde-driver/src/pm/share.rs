@@ -4,9 +4,11 @@
 //! root), then the program's (its libraries and a stub crate per proc-macro crate, whose macros the front fills in
 //! from the host's list); the user crate is the program's. The host's world is every crate up to its root: the front
 //! hands it over once the host's crates are expanded and every body that cannot see a proc macro's output is parsed,
-//! and its back end (`back.rs`) builds the host, which is started; the front then expands the program's proc
-//! macros on it and returns the whole world, whose back end builds the program. A library both use is one crate of the
-//! host's part.
+//! and its back end (`back.rs`, on a thread of its own) builds the host, which is started; the front then expands the
+//! program's proc macros on it and returns the whole world, whose back end builds the program. The host's back end hands
+//! the front its context, loader output and expander once the host's executable is written (`back::Handoff`), and
+//! lowers the rest of the world beside the program's front for the program's lowering to start from. A library both
+//! use is one crate of the host's part.
 //!
 //! What it does not take (the caller builds the two worlds of `mod.rs` instead): a host whose crates use proc macros
 //! of their own (a host of the host), and `--test` builds. `CONCORDE_PM_SHARE=0` turns it off; `=front` shares the front
@@ -14,7 +16,7 @@
 //! from the host's, `concorde_lower::prior`).
 
 use super::*;
-use crate::back::back;
+use crate::back::{Handed, Handoff, back};
 use crate::pipeline::{Crates, Side, front_options, side_job};
 use crate::score::Score;
 use concorde_check::exec::Verdict;
@@ -187,6 +189,7 @@ pub fn build(
     opts.pm_host_crates = w.pms.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     opts.pm_decls = Some(tx);
+
     // `CONCORDE_PM_SHARE=front`: the program's check checks the std graph's bodies again (only the front is shared).
     let take_typed = std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "front");
     opts.share = Some(concorde_front::run::ShareOpts {
@@ -209,74 +212,134 @@ pub fn build(
     let mut host_typed = None;
     let check = std::env::var_os("CONCORDE_PM_SHARE_CHECK").is_some();
     let mut prefix = None;
-    let hook = |front: concorde_front::Front, side: Side| -> Result<concorde_front::run::HostBack, String> {
-        host_at.0 = ms(t);
-        if check {
-            prefix = Some(Prefix::of(&front));
-        }
-        let th = Instant::now();
-        let _span = trace::span("proc-macro host (build and start, in the shared world)");
-        let mut hsc = Score { threads: cfg.threads, ..Default::default() };
-        let out = back(&host_cfg, &mut hsc, &host_cr, front, side, true, None);
-        crate::codegen::join_unlinks();
-        if host_cfg.timings {
-            hsc.print(&host_cfg.file, out.as_ref().err());
-        } else if hsc.reach_stubs > 0 {
-            eprintln!(
-                "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
-                hsc.reach_stubs
+    let (host_cfg, host_cr) = (&host_cfg, &host_cr);
+    // The host's back end runs on a thread of its own: it hands the program's front what it goes on with once the
+    // host's executable is written (`back::Handoff`), and may lower on for the program's build meanwhile.
+    std::thread::scope(|s| {
+        let mut host_thread = None;
+        let hook = |front: concorde_front::Front, side: Side| -> Result<concorde_front::run::HostBack, String> {
+            host_at.0 = ms(t);
+            if check {
+                prefix = Some(Prefix::of(&front));
+            }
+            let th = Instant::now();
+            let _span = trace::span("proc-macro host (build and start, in the shared world)");
+            let (tx, handed) = std::sync::mpsc::channel();
+            let ho = Handoff::new(tx, take_typed && take_lowering());
+            let job = HostJob(front, side);
+            let threads = cfg.threads;
+            let h = std::thread::Builder::new()
+                .name("proc-macro host's back end".into())
+                .stack_size(1 << 30)
+                .spawn_scoped(s, move || {
+                    let job = job;
+                    let HostJob(front, side) = job;
+                    let _span = trace::span("proc-macro host's back end (in the shared world)");
+                    let mut hsc = Score { threads, ..Default::default() };
+                    let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None);
+                    crate::codegen::join_unlinks();
+                    if host_cfg.timings {
+                        hsc.print(&host_cfg.file, out.as_ref().err());
+                    } else if hsc.reach_stubs > 0 {
+                        eprintln!(
+                            "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if \
+                             called",
+                            hsc.reach_stubs
+                        );
+                    }
+                    // Handed over by now unless the back end ran whole (no split) or failed.
+                    match out {
+                        Ok(o) => {
+                            if let Some(back) = o.keep {
+                                ho.send(Ok(Handed { back, typed: o.typed }));
+                            }
+                        }
+                        Err(e) => {
+                            ho.send(Err(e));
+                        }
+                    }
+                })
+                .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
+            let r = handed.recv();
+            let Handed { back: kept, typed } = match r {
+                Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}"))?,
+                Err(_) => {
+                    let msg = h.join().err().and_then(|p| {
+                        p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                    });
+                    return Err(format!(
+                        "building the proc-macro host: the compiler panicked: {}",
+                        msg.unwrap_or_default()
+                    ));
+                }
+            };
+            host_thread = Some(h);
+            if take_typed {
+                host_typed = typed;
+            }
+            // The front listed the macros (`Options::pm_decls`) before it handed the host's world over.
+            let listed: Vec<(u32, u8, String)> = rx
+                .try_recv()
+                .map_err(|_| "proc-macro host: its macro list was not made")?
+                .into_iter()
+                .map(|(k, d)| (k, d.kind, d.name))
+                .collect();
+            // The GPU idled through the host's back end: its clocks climb again while the host starts and the
+            // program's proc macros run, before the program's world goes to the GPU (unless turned off, as in the
+            // front).
+            if std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
+                concorde_gpu::boot::pump_start();
+            }
+            let h = host::Host::start(&exe, &cfg.env_set)?;
+            let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
+            if has != listed {
+                return Err("the proc-macro host lists other macros than its build".into());
+            }
+            *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Ready(Box::new(h));
+            shared.ready.notify_all();
+            host_at.1 = ms(th);
+            Ok(kept)
+        };
+        let r = concorde_front::run::run_shared(&opts, t0, side_job(cfg.threads), hook);
+        drop(span);
+        let out = r.and_then(|(front, side)| {
+            if let Some(p) = &prefix {
+                eprintln!("[pm share] {}", p.compare(&front));
+            }
+            let total = ms(t);
+            sc.stage(
+                "front, the host's world (load..collect, one world: std graph, host, program) [cpu+gpu]",
+                host_at.0,
             );
-        }
-        let out = out.map_err(|e| format!("building the proc-macro host: {e}"))?;
-        let kept = out.keep;
-        if take_typed {
-            host_typed = out.typed;
-        }
-        // The front listed the macros (`Options::pm_decls`) before it handed the host's world over.
-        let listed: Vec<(u32, u8, String)> = rx
-            .try_recv()
-            .map_err(|_| "proc-macro host: its macro list was not made")?
-            .into_iter()
-            .map(|(k, d)| (k, d.kind, d.name))
-            .collect();
-        // The GPU idled through the host's back end: its clocks climb again while the host starts and the program's
-        // proc macros run, before the program's world goes to the GPU (unless turned off, as in the front).
-        if std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
-            concorde_gpu::boot::pump_start();
-        }
-        let h = host::Host::start(&exe, &cfg.env_set)?;
-        let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
-        if has != listed {
-            return Err("the proc-macro host lists other macros than its build".into());
-        }
-        *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Ready(Box::new(h));
-        shared.ready.notify_all();
-        host_at.1 = ms(th);
-        kept.ok_or_else(|| "proc-macro host: its world was not given back".into())
-    };
-    let r = concorde_front::run::run_shared(&opts, t0, side_job(cfg.threads), hook);
-    drop(span);
-    let (front, side) = match r {
-        Ok(x) => x,
-        Err(e) => {
+            sc.stage("proc-macro host: build (its back end) and start, in the shared world", host_at.1);
+            sc.stage("front, the program's world (its proc macros..collect) [cpu+gpu]", total - host_at.0 - host_at.1);
+            sc.stage_sub("the GPU lock's wait (another process held it)", concorde_gpu::lock_wait_ms());
+            back(cfg, sc, &program, front, side, None, host_typed)
+        });
+        if let Err(e) = &out {
             // An invocation that would wait for a host that never comes up fails instead.
             *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Failed(e.clone());
             shared.ready.notify_all();
-            return Err(e);
         }
-    };
-    if let Some(p) = &prefix {
-        eprintln!("[pm share] {}", p.compare(&front));
-    }
-    let total = ms(t);
-    sc.stage("front, the host's world (load..collect, one world: std graph, host, program) [cpu+gpu]", host_at.0);
-    sc.stage("proc-macro host: build (its back end) and start, in the shared world", host_at.1);
-    sc.stage("front, the program's world (its proc macros..collect) [cpu+gpu]", total - host_at.0 - host_at.1);
-    sc.stage_sub("the GPU lock's wait (another process held it)", concorde_gpu::lock_wait_ms());
-    let out = back(cfg, sc, &program, front, side, false, host_typed)?;
-    drop(scratch);
-    Ok(Some(out.user_files))
+        // The host's back end has ended by now (the program's lowering waited for its lowering), unless the program's
+        // build failed before: it is waited for here (its own error after the hand-off went to the program's build).
+        let joined = host_thread.map_or(Ok(()), |h| h.join());
+        let out = out?;
+        if joined.is_err() {
+            return Err("proc-macro host: its back end panicked after its executable was made".into());
+        }
+        drop(scratch);
+        Ok(Some(out.user_files))
+    })
 }
+
+/// The host's world on its way to its back end's thread (`build`).
+struct HostJob(concorde_front::Front, Side);
+
+// SAFETY: the front's world moves whole to the host's back end: the front's thread keeps no reference to it or clone of
+// its Metal context's `Rc`s (the front waits for the hand-over, `back::Handoff`, and gets the context back with it), and
+// Metal objects may be used from any thread.
+unsafe impl Send for HostJob {}
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -484,6 +547,8 @@ pub(crate) struct HostTyped {
     /// The host's lowering and its merged module as lowering left it (`codegen::Undo`), which the program's lowering
     /// starts from (`concorde_lower::prior`).
     pub lowered: Option<(Box<Prior>, ModuleBuf)>,
+    /// Or where it comes from, made beside the program's front (`back::Handoff::split`).
+    pub pending: Option<std::sync::mpsc::Receiver<Result<crate::back::HostLowered, String>>>,
 }
 
 /// Signature consts by (fn, header node), as the session holds them.
@@ -510,6 +575,7 @@ impl HostTyped {
             n_defs,
             synth,
             lowered: None,
+            pending: None,
         }
     }
 }
@@ -525,6 +591,16 @@ pub(crate) fn take_into(
     closures: &mut FxMap<u32, (u32, u32)>,
     sc: &mut Score,
 ) -> Result<HostTaken, String> {
+    let mut h = h;
+    // The host's lowering of everything, made beside the program's front and check.
+    if let Some(rx) = h.pending.take() {
+        let t = Instant::now();
+        let _span = trace::span("wait for the macro host's lowering");
+        let crate::back::HostLowered(prior, m) =
+            rx.recv().map_err(|_| "proc-macro host: its lowering did not finish")??;
+        h.lowered = Some((prior, m));
+        sc.stage("the macro host's lowering, waited for [made beside the front]", ms(t));
+    }
     let t = Instant::now();
     let _span = trace::span("the macro host's typed bodies");
     let mut st = take_typed(h, tcx, sw, n_real, defs)?;

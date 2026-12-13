@@ -2084,6 +2084,69 @@ payoff:
 - *The program's world* (about 37 ms of GPU stages): splice, resolve and collect are not incremental; the program's
   crates' items and imports into the host's tables would be.
 
+### The macro host's lowering in two parts (2026-12-13, agent "pmshare3")
+
+pmshare2's first item ("what is left" above): the host's lowering off the path to its start. The host's back end now
+runs on a thread of its own (`pm/share.rs`, `back::Handoff`) and lowers in two parts (docs/LOWER.md, "The host's own
+lowering in two parts"):
+
+- **Part A**, on the path: lowering with no roots, from the start's worklist (12,111 of the host's 66k functions, each
+  a claim of the shards), kept (`Opts::keep`). The host's executable is generated from that module (3 ms instead of 6:
+  less to measure and strip) and started; its module comes back as lowering left it (`codegen::Undo`). The Metal
+  context, the loader's output and the expander are handed to the program's front, which goes on.
+- **Part B**, beside the program's front: the roots and instances part A does not have, on top of part A
+  (`OnPrior::same_world`), on half the shards, with a context of its own (buffers only) and a copy of the expander
+  (`Expander::reading_copy`, 235 MB, made beside the host's check: nothing changes the expander after the signature
+  consts' preparation). Its kept lowering covers both (`prior::chain`); the program's back end waits for it where it
+  takes the host's typed bodies (`HostTyped::pending`), and it was always done by then in the traced builds.
+- **The whole world's buffers** (concorde-front `NextTail`): the splice's columns, the token buffers and the type
+  stage's tables of the program's world are allocated (an eighth more than the host's world), their pages faulted in
+  beside the host's back end, and made resident when the front gets its context back. Made after the host's world
+  (`Tail::fresh`), the program's splice faulted its columns in (15-18 ms against 8-10 for the host's world) and the type
+  stage's first command buffer waited 7 ms for the driver to make its tables resident.
+
+Tried and not kept (medians of 5-7 interleaved builds against main, load 8-16): part B lowering everything again (no
+prior: simplest, but 45% more CPU beside the front: the program's proc macros 8.5 -> 16-22 ms, its splice 10 -> 15,
+no gain at 16 shards, 10-20 ms at 8); part B at the utility class (no better than 8 shards at the default class); part
+B started only once the program's proc macros were expanded (the proc macros back at 9-10 ms, but 10 ms worse overall:
+part B then competes with the splice and the tables).
+
+Interleaved fresh builds of `speed/derived.rs`, `by_hand.rs` and std hello (pmshare's programs), main = 7508bbc, two
+samples of 9 rounds each, load 10-19, the GPU lock's waits (other agents' builds and gates, about 0.45 s a build) taken
+out:
+
+| build | main | this branch | main | this branch |
+| --- | ---: | ---: | ---: | ---: |
+| `#[derive(Describe)]` | 377.3 ms | 349.0 | 377.3 | 335.7 |
+| hand-written impls | 257.4 | 258.1 | 254.5 | 262.4 |
+| std hello | 266.5 | 262.4 | 267.3 | 252.5 |
+
+So 28-41 ms off the derive program (1.47x -> 1.28-1.35x the hand-written one, each binary against its own
+hand-written build); the hand-written program and std hello do not take this path (the same within the noise, which is
+large at this load). Earlier rounds at load 8-16 (medians of 5-7): main 325-358, this branch 304-324. The derive
+program's executable is byte-identical over runs and on 1, 4 and 16 threads (`tools/determinism.py --set m12 --pick 2
+--runs 4`: 10 programs, every stage's hash equal) and prints what main's does; its module differs from main's (part A's
+functions first, then part B's), as "Functionality, not bytes" allows.
+
+Where the derive program's time goes now (one traced build, load 15): the host's world handed over at +0, the host's
+back end and start 95-110 ms (tables 14-17, check 45-53, part A 21-28, code generation 3, start 5-6), the program's world
+50-56 ms (its proc macros 10-12, splice 10-11, resolve 5-11, header paths 4, collect 10), the program's back end 35-38 ms (tables 10, check 5.5, the host's typed bodies 7.5, lowering 6,
+code generation 6). Part B ends with the program's collect or before.
+
+**What is left between 1.3x and 1.2-1.3x**, by payoff:
+
+- *The host's check in two parts* (30-40 ms): part A of the host's lowering reaches 12k functions, whose bodies (and the
+  generic ones they instantiate) are a fraction of the 54k the check checks before it starts. Checking on demand what
+  part A's lowering reads (`Session::ensure`, which lowering already calls; the check's interner then grows while
+  lowering reads it: the shards' interner copies would take its new types as the check's import does) and the rest
+  beside the program's front would take most of the check off the host's start. Every body is still checked once.
+- *The whole world's splice from the host's* (8 ms): the host's world is the prefix of the whole world, node for node
+  (`CONCORDE_PM_SHARE_CHECK=1`); the splice could copy its columns (beside the host's back end) and splice only the
+  program's crates, extending `Merged`'s ranges, leaves and maps.
+- *The program's tables as an extension of the host's* (8 ms), *the remap of the host's types beside the program's
+  check* (6 ms), *a round's proc-macro invocations sent together* (about 0.3 ms each: two pipe round trips), and the
+  GPU stages of the program's world over its own crates only (20-25 ms; kernels: rule 0).
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

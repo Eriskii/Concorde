@@ -56,7 +56,7 @@ def edition_of(src):
 
 def first_error(err):
     lines = err.decode(errors="replace").splitlines()
-    errs = [l for l in lines if "error" in l.lower()]
+    errs = [l for l in lines if re.search(r"\berror(\[E\d+\])?:", l)] or [l for l in lines if "error" in l.lower()]
     return (errs[0] if errs else (lines[-1] if lines else "")).strip()[:300]
 
 

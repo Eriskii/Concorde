@@ -656,7 +656,7 @@ class Gen:
             # a binary operator's left operand has no expected type
             a = self.expr(t, d - 1, False)
             if c == 2:
-                return '(%s ^ %s)' % (a, self.expr(t, d - 1, True))
+                return '(%s ^ %s)' % (a, self.expr(t, d - 1, False))
             return '(%s %% %s)' % (a, str(r.randint(1, 9)) + ('' if typed else k))
         # a method receiver needs its type: no unsuffixed literal
         a = self.paren(self.expr(t, d - 1, False))
@@ -700,7 +700,7 @@ class Gen:
         c = r.randrange(6)
         if c == 0:
             it = (r.choice(INTS),)
-            return '(%s < %s)' % (self.expr(it, d - 1, False), self.expr(it, d - 1, True))
+            return '(%s < %s)' % (self.expr(it, d - 1, False), self.expr(it, d - 1, False))
         if c == 1:
             return '!%s' % self.paren(self.expr(('bool',), d - 1, False))
         if c == 2:
@@ -714,7 +714,7 @@ class Gen:
             return 'true'
         if c == 3:
             it = (r.choice(INTS),)
-            return '(%s == %s)' % (self.expr(it, d - 1, False), self.expr(it, d - 1, True))
+            return '(%s == %s)' % (self.expr(it, d - 1, False), self.expr(it, d - 1, False))
         if c == 4:
             return '(%s && %s)' % (self.expr(('bool',), d - 1), self.expr(('bool',), d - 1))
         return '(%s.len() %% 2 == 0)' % self.paren(self.expr(('String',), d - 1, False))
@@ -730,9 +730,9 @@ class Gen:
         c = r.randrange(10)
         a = self.paren(self.expr(('f64',), d - 1, False))
         if c == 0:
-            return '(%s + %s)' % (a, self.expr(('f64',), d - 1, True))
+            return '(%s + %s)' % (a, self.expr(('f64',), d - 1, False))
         if c == 1:
-            return '(%s * %s)' % (a, self.expr(('f64',), d - 1, True))
+            return '(%s * %s)' % (a, self.expr(('f64',), d - 1, False))
         if c == 2:
             return '%s.max(%s)' % (a, self.expr(('f64',), d - 1, True))
         if c == 3:
@@ -1415,7 +1415,7 @@ class Gen:
             ('early', 3 if self.fn_ret is not None and d < 4 else 0),
             ('try', 5 if self.fn_ret is not None and self.fn_ret[1] in ('opt', 'res') else 0),
             ('pattern', 6 if self.feat['patterns'] else 0), ('fnptr', 2 if self.feat['fnptr'] else 0),
-            ('method', 5),
+            ('method', 5), ('stdops', 8), ('collections', 3 if d < 3 else 0),
         ]
         names = [c for c, w in choices]
         weights = [w for c, w in choices]
@@ -2460,6 +2460,130 @@ class Gen:
         lines = ['match %s {' % scrut]
         for a in arms:
             lines += a
+        lines.append('}')
+        return lines
+
+    def any_place(self, pred, need):
+        """A usable place whose type satisfies `pred` (`find` over the types present)."""
+        tys = []
+        for v in self.visible():
+            if v.lock == 'mut':
+                continue
+            for path, pt, info in self.places(v):
+                if pred(pt) and pt not in tys:
+                    tys.append(pt)
+        self.r.shuffle(tys)
+        for t in tys[:4]:
+            got = self.find(t, need)
+            if got:
+                return got, t
+        return None, None
+
+    def s_stdops(self, d):
+        """Library operations on a place: iterator adaptors, slice and string methods, `Option` combinators."""
+        r = self.r
+        c = r.randrange(4)
+        lbl = self.obs_label()
+        if c == 0:
+            got, t = self.any_place(lambda t: t[0] == 'Vec', 'ref')
+            if not got:
+                return None
+            v, path, info = got
+            self.note_use(v, path, 'shr')
+            x = self.paren(self.render(v, path))
+            et = t[1]
+            ops = ['%s.iter().rev().take(2).collect::<Vec<_>>()', '%s.iter().enumerate().map(|(i, x)| (i, gshow(x))).collect::<Vec<_>>()',
+                   '%s.iter().zip(%s.iter().skip(1)).count()', '%s.windows(2).map(|w| w.len()).sum::<usize>()',
+                   '%s.chunks(2).map(|c| gshow(c)).collect::<Vec<_>>()', '%s.iter().position(|x| gshow(x).len() > 3)',
+                   '%s.iter().max_by_key(|x| gshow(x).len())', '%s.first().zip(%s.last())', '%s.split_first()',
+                   '%s.iter().step_by(2).collect::<Vec<_>>()', '%s.iter().min_by_key(|x| gshow(x))',
+                   '%s.iter().scan(0usize, |s, x| { *s += gshow(x).len(); Some(*s) }).collect::<Vec<_>>()',
+                   '%s.iter().flat_map(|x| gshow(x).into_bytes()).filter(|b| *b == 32).count()',
+                   '%s.iter().map(|x| gshow(x)).collect::<Vec<_>>().join("|")', '%s.iter().rev().skip_while(|x| gshow(x).len() < 4).count()',
+                   '%s.split_at(%s.len() / 2)', '%s.iter().take_while(|x| gshow(x).len() < 5).count()',
+                   '%s.iter().peekable().peek().map(|x| gshow(x))', '%s.concat_check()']
+            if et[0] in INTS:
+                k = et[0]
+                ops += ['%%s.iter().fold(0%s, |a, b| a.wrapping_add(*b))' % k, '%s.iter().copied().max()',
+                        '{ let mut w = %s.clone(); w.sort(); w }', '{ let mut w = %s.clone(); w.sort_unstable_by(|a, b| b.cmp(a)); w }',
+                        '%%s.contains(&%s)' % self.lit_int(k, False), '%s.iter().copied().filter(|x| x %% 2 == 0).collect::<Vec<_>>()',
+                        '{ let mut w = %%s.clone(); w.sort(); w.binary_search(&%s) }' % self.lit_int(k, False)]
+            op = r.choice(ops)
+            if op == '%s.concat_check()':
+                op = '%s.iter().map(|x| gshow(x)).collect::<String>()'
+            return ['println!("%s {:?}", %s);' % (lbl, op.replace('%s', x))]
+        if c == 1:
+            got, t = self.any_place(lambda t: t == ('String',), 'ref')
+            if not got:
+                return None
+            v, path, info = got
+            self.note_use(v, path, 'shr')
+            x = self.paren(self.render(v, path))
+            ops = ['%s.chars().rev().collect::<String>()', '%s.split(\'a\').collect::<Vec<_>>()', '%s.to_uppercase()',
+                   '%s.replace("z", "xy")', '%s.char_indices().filter(|(i, c)| i % 2 == 0 && *c != \'q\').count()',
+                   '%s.repeat(2)', '%s.trim_start_matches(\'h\')', '%s.find(\'l\')', '%s.bytes().map(|b| b as u32).sum::<u32>()',
+                   'format!("{:>9}|{:-<7}|{:^5}|", %s, %s, %s)', '%s.split_whitespace().count()', '%s.starts_with("he")',
+                   '%s.chars().filter(|c| c.is_alphabetic()).map(|c| c.to_ascii_uppercase()).collect::<String>()',
+                   '%s.len().checked_sub(3)', '%s.get(1..).unwrap_or("-")', '%s.as_bytes().iter().rev().copied().collect::<Vec<u8>>()']
+            return ['println!("%s {:?}", %s);' % (lbl, r.choice(ops).replace('%s', x))]
+        if c == 2:
+            mut = r.random() < 0.4
+            got, t = self.any_place(lambda t: t[0] == 'Opt', 'mutref' if mut else 'ref')
+            if not got:
+                return None
+            v, path, info = got
+            self.note_use(v, path, 'mut' if mut else 'shr')
+            x = self.paren(self.render(v, path))
+            et = t[1]
+            if mut:
+                e = self.expr(et, 1, True)
+                ops = ['%%s.get_or_insert_with(|| %s)' % e, '%%s.replace(%s)' % e, '%s.take()', '%s.as_mut().map(|x| gshow(x))',
+                       '%%s.insert(%s)' % e]
+                return ['println!("%s {:?}", %s);' % (lbl, r.choice(ops).replace('%s', x))]
+            ops = ['%s.as_ref().map(|x| gshow(x))', '%s.as_ref().map_or(0, |x| gshow(x).len())',
+                   '%s.as_ref().is_some_and(|x| gshow(x).len() > 2)', '%s.as_ref().filter(|x| gshow(x).len() > 3)',
+                   '%s.iter().count()', '%s.as_ref().and_then(|x| gshow(x).chars().next())', '%s.as_ref().ok_or("none")',
+                   '%s.as_ref().xor(None)', '%s.as_ref().zip(Some(3))']
+            return ['println!("%s {:?}", %s);' % (lbl, r.choice(ops).replace('%s', x))]
+        got, t = self.any_place(lambda t: t[0] == 'Vec', 'mutref')
+        if not got:
+            return None
+        v, path, info = got
+        self.note_use(v, path, 'mut')
+        x = self.paren(self.render(v, path))
+        ops = ['if !%s.is_empty() { %s.rotate_left(1); }', 'println!("%s {:?}", %s.drain(..%s.len() / 2).count());' % (lbl, '%s', '%s'),
+               'println!("%s {:?}", %s.split_off(%s.len() / 2));' % (lbl, '%s', '%s'), '%s.retain_mut(|x| gshow(x).len() % 3 != 1);',
+               'println!("%s {:?}", %s.iter_mut().rev().map(|x| gshow(x)).last());' % (lbl, '%s'),
+               '%s.sort_by_key(|x| gshow(x));', 'println!("%s {:?}", %s.pop());' % (lbl, '%s'),
+               'if %s.len() > 2 { %s.swap_remove(1); }', '%s.truncate(%s.len().min(2));']
+        return [r.choice(ops).replace('%s', x)]
+
+    def s_collections(self, d):
+        """A `BTreeMap` / `VecDeque` / `BinaryHeap` filled from expressions; dropped at the block's end."""
+        r = self.r
+        et = self.rtype(1)
+        n = self.fresh_var('m')
+        c = r.randrange(3)
+        lines = ['{']
+        if c == 0:
+            lines.append('    let mut %s = std::collections::BTreeMap::new();' % n)
+            for _ in range(r.randint(1, 4)):
+                lines.append('    println!("{:?}", %s.insert(%du32, %s));' % (n, r.randint(0, 3), self.expr(et, 2, False)))
+            lines.append('    println!("{:?} {:?}", %s.remove(&%du32), %s.first_key_value());' % (n, r.randint(0, 3), n))
+            lines.append('    println!("{:?}", %s.iter().map(|(k, v)| (k, gshow(v))).collect::<Vec<_>>());' % n)
+        elif c == 1:
+            lines.append('    let mut %s = std::collections::VecDeque::new();' % n)
+            for _ in range(r.randint(1, 4)):
+                lines.append('    %s.%s(%s);' % (n, r.choice(['push_back', 'push_front']), self.expr(et, 2, False)))
+            lines.append('    println!("{:?} {:?}", %s.pop_front(), %s.len());' % (n, n))
+            lines.append('    %s.rotate_left(%s.len() / 2);' % (n, n))
+            lines.append('    println!("{:?}", %s);' % n)
+        else:
+            lines.append('    let mut %s = std::collections::BinaryHeap::new();' % n)
+            for _ in range(r.randint(1, 5)):
+                lines.append('    %s.push((%du32, %s));' % (n, r.randint(0, 9), self.expr(('String',), 1, False)))
+            lines.append('    println!("{:?} {:?}", %s.pop(), %s.peek());' % (n, n))
+            lines.append('    println!("{:?}", %s.into_sorted_vec());' % n)
         lines.append('}')
         return lines
 

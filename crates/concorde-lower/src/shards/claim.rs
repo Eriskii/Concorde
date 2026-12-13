@@ -25,7 +25,7 @@ const ROOT_BLOCK: usize = 16;
 #[derive(Default)]
 pub(super) struct Claims {
     pub forms: Vec<Vec<u32>>,
-    by_hash: FxMap<u64, Vec<u32>>,
+    pub by_hash: FxMap<u64, Vec<u32>>,
 }
 
 impl Claims {
@@ -44,7 +44,7 @@ pub(super) struct Pool {
     block: usize,
     next_root: AtomicUsize,
     insts: Vec<Mutex<Claimed>>,
-    claims: Mutex<Claims>,
+    pub(super) claims: Mutex<Claims>,
     work: AtomicUsize,
     queued: AtomicUsize,
     done: AtomicBool,

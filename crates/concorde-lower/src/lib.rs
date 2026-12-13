@@ -53,6 +53,7 @@ pub mod pat;
 pub mod pat_bind;
 pub mod place;
 pub mod place_expr;
+pub mod prior;
 pub mod prof;
 pub mod quad;
 pub mod refs;

@@ -1943,6 +1943,25 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     `?T` as rule 17 has it. Only a plain type variable waits (an integer or float literal's variable never derefs).
     The hybrid checker sends every coercion to the CPU rule (`gpu::driver::STALE`), so its twin is unchanged. M4
     `f80_replace_through_box_field`.
+601. **A raw pointer coercion whose source and target pointees are both unknown waits in phase 0** (`fire_basic.rs`,
+    `fire_coerce`): rustc has checked the source before it coerces. anyhow's `object_ref` returns
+    `Ref::from_raw(NonNull::new_unchecked(addr_of!((*p)._object).cast_mut()))` as a `Ref<dyn StdError + ..>`; the
+    field's base is `Ref<<ErrorImpl<E> as CastTo>::Target>`, typed once the projection normalizes, so the coercion of
+    `*mut ?F` to `new_unchecked`'s `*mut ?U` came first and unified the pointees, and phase 1's `NonNull<?U>` to
+    `NonNull<dyn ..>` then made the field's type the object type: the thin `*mut E` was read as a fat pointer and
+    printing an `anyhow::Error` crashed (b05_anyhow). Now `?F` is `E` first, and the coercion unsizes it as rustc does.
+    Oracle unchanged (10,724 compared, 10,303 exact, semantic 117). M4 `f81_raw_pointer_unsize_source_first`.
+602. **A `let` annotation decides a call's `?T` when an input is `&?T` / `&mut ?T` and the output is `?T`, and the
+    argument only derefs to the annotation** (`fire_call.rs`, `call_args`, `c = 5`, or 6 with rule 17's sharing;
+    `fire_basic.rs`, `fire_coerce`, `let_expectation`): rustc's expected inputs for the expected output. `let b: Big =
+    mem::take(&mut n.left)` with `left: Box<Big>`, `let c: Big = Clone::clone(&boxed)`, `let v: Vec<String> =
+    mem::replace(&mut boxed_vec, ..)`: `?T` is the annotation's type and the argument deref-coerces to it. The checker
+    took `?T` from the argument (the box), the call's box was stored as a `Big`, and the program read garbage (a
+    mismatch the checker counts but does not report). Only a `let` with a type (through parentheses) is an expectation
+    here, and only when the argument's pointee has another head that its deref steps reach; a source still unknown
+    waits in phase 0. Not done: `Clone::clone(&rc)` with `rc: Rc<String>` into a `String` (an overloaded deref):
+    `Self` is the `Rc` before the argument's coercion fires (as before this rule; rustc clones the `String`). M4
+    `f82_let_expected_deref_input`.
 
 ## T5: const eval
 

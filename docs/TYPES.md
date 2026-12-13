@@ -1476,6 +1476,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     still unknown at the fallback becomes `()` in a body of edition 2015-2021 and `!` in a body of edition 2024
     (rustc's `diverging_fallback_behavior`): `print_return_type_of(|| panic!())` prints `!` in 2024. The std graph
     is edition 2024; the oracle is unchanged (no std body leaves such a variable to the fallback).
+321. **Overloaded indexing selects `Index<?I>` with a fresh `?I`** (`fire_ops.rs`, `fire_index`): when the base (an
+    ADT) does not implement `Index` for the index's own type (or `usize` for an integer literal), the selection with a
+    fresh variable decides it from the one impl and the index is coerced to it, as rustc's `try_index_step`: `f[1]`
+    with only `impl Index<isize> for Foo`, `S[bar]` (a fn item reified) with `impl Index<fn()> for S`.
 
 ## T5: const eval
 

@@ -149,13 +149,22 @@ impl Chk<'_> {
             if self.is_infer(is) && !idx_class_int && self.phase < 1 {
                 return Fire::Wait;
             }
-            let idx_ty = if idx_class_int && self.kind(s) == tk::ADT { Self::usize_ty() } else { it };
+            let mut idx_ty = if idx_class_int && self.kind(s) == tk::ADT { Self::usize_ty() } else { it };
             self.use_eval = true;
-            let st = self.solve_trait(bi, self.lang.index, &[s, idx_ty], true);
+            let mut st = self.solve_trait(bi, self.lang.index, &[s, idx_ty], true);
+            // rustc selects `Index<?I>` with a fresh `?I` and coerces the index to it: `Foo[1]` with only `impl
+            // Index<isize> for Foo`, `S[bar]` (a fn item) with `impl Index<fn()> for S`.
+            if !matches!(st, Status::Ok | Status::Ambig) && self.kind(s) == tk::ADT {
+                let v = self.fresh();
+                if self.solve_trait(bi, self.lang.index, &[s, v], true) == Status::Ok {
+                    self.coerce_site(bi, base + kids[1], it, v);
+                    (idx_ty, st) = (v, Status::Ok);
+                }
+            }
             self.use_eval = false;
             match st {
                 Status::Ok | Status::Ambig => {
-                    if idx_class_int {
+                    if idx_class_int && idx_ty == Self::usize_ty() {
                         self.unify(it, idx_ty);
                     }
                     let out = self.fresh();

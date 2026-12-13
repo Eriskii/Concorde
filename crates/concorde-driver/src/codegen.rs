@@ -54,9 +54,13 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
     for op in &mut m.ops.as_mut_slice()[first + 1..end] {
         *op = trap;
     }
-    // What lowering's merge measured of it no longer holds.
+    // What lowering's merge measured of it no longer holds (what lowering worked out the executable keeps does: a stub
+    // refers to less).
     if let Some(ms) = m.measured.as_deref_mut() {
         ms.forget(first as u32);
+    }
+    if let Some(p) = m.strip_plan.as_deref_mut() {
+        p.forget(first as u32);
     }
 }
 

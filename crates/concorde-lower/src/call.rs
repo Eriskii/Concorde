@@ -235,7 +235,26 @@ impl Fx<'_, '_, '_> {
             tk::FN_PTR => {
                 let (cv, _) = self.expr_t(callee)?;
                 let p = self.sc(cv, TY_PTR)?;
-                let vals = self.eval_args(argn)?;
+                let mut vals = self.eval_args(argn)?;
+                // A call through `F: Fn*` that `F = fn(..)` makes (the checked callee is not a fn pointer itself):
+                // rustc's `FnPtrShim`, a function of its own (`<fn() as FnOnce<()>>::call_once` in backtraces), the
+                // vtable entry's shim given the pointer's place (`lower_once_shim`).
+                let raw = self.tb.ty[callee as usize];
+                if self.cx.tkind(raw) != tk::FN_PTR
+                    && let Some((def, a)) = self.tb.callee.get(&n).cloned()
+                    && a.len() == 2
+                    && matches!(self.cx.name_of(def).as_str(), "call" | "call_mut" | "call_once")
+                {
+                    let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                    if args[0] == ct {
+                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def, args });
+                        let pl = self.obj(8, 8);
+                        self.st(pl, TY_PTR, p);
+                        let pp = self.addr(pl);
+                        vals.insert(0, (V::Sc(pp, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ct, 0)));
+                        return self.emit_call(Target::Direct(f), &vals, ret);
+                    }
+                }
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             _ => self.call_callable(n, callee, argn, ret),
@@ -643,9 +662,13 @@ impl Fx<'_, '_, '_> {
                 };
                 let e = self.cx.ent(st);
                 match self.cx.tkind(st) {
+                    // rustc's `FnPtrShim`: a function of its own (`<fn() as FnOnce<()>>::call_once`, a frame in
+                    // backtraces), the vtable entry's shim (`lower_once_shim`), given the pointer's place.
                     tk::FN_PTR => {
-                        let f = self.ld(spl, TY_PTR);
-                        self.emit_call(Target::Indirect(f), &avals, ret)
+                        let f = self.cx.func_id(self.b.m, Key { kind: kind::ONCE, def: method, args: args.to_vec() });
+                        let p = self.addr(spl);
+                        avals.insert(0, (V::Sc(p, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
+                        self.emit_call(Target::Direct(f), &avals, ret)
                     }
                     tk::FN_DEF => {
                         let a = self.cx.list(e[2]);

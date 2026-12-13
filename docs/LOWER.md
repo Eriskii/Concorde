@@ -773,6 +773,46 @@ Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-c
   method's return variable with the target in the checker's phase 1, before the probe decides it (trait-upcasting
   `struct.rs`, `lifetime.rs`; checker).
 
+## Symbols (agent "complete5", 2026-12-12)
+
+Our executables carry a symbol table (codegen `IR.md`, "Symbols"), so std's backtraces name their frames as they do in
+rustc's build. rustc 1.99 mangles with v0 on this target (`_R..`), and std's symbolizer demangles what it finds in
+`LC_SYMTAB`; we spell each function's symbol the same way (`mangle.rs`), so `RUST_BACKTRACE=1` prints the same names.
+
+- **What is named:** only what the executable keeps. At the end of lowering, `worklist::symbols` works out the dead-strip
+  plan (`Funcs::reachable`, which code generation then takes instead of walking again: `ModuleBuf::strip_plan`) and names
+  the kept functions, each with the interner that holds its arguments: the shards keep theirs past the merge
+  (`shards::done::Namer`, one shard per pool thread), the main context names the base's.
+- **The mangling** (`SymCx::symbol`, rustc's `rustc_symbol_mangling::v0`): crate roots, modules and items as `N` paths
+  (value namespace for fns, consts, statics), impls as `M` / `X` with their self type and trait ref substituted, a
+  trait's own items called on a type as `<T as Trait>::f` (`Y`), generic arguments as `I .. E` without the trailing
+  ones equal to their defaults (`Vec<u8>`, not `Vec<u8, Global>`), closure-like expressions as `{closure#N}` (N counts
+  the closure-like expressions with the same enclosing one, in source order, as rustc's def collector does),
+  backreferences for repeated paths and types. Per instance kind: drop glue is `core::ptr::drop_glue::<T>`, a
+  constructor its struct or variant, `#[track_caller]` reify shims `f::{shim:reify#0}`, a closure as a fn pointer
+  `<{closure} as FnOnce<A>>::call_once`, a closure's `call_once` in a vtable `..::{shim:vtable#0}`. Not mangled:
+  `#[no_mangle]` and `#[export_name]` fns, `#[rustc_std_internal_symbol]` ones (`__rustc::name`), the panic handler
+  (`__rustc::rust_begin_unwind`), the personality, the C `main` (`_main`).
+- **Shims as rustc has them:** a call through `F: Fn*` with `F` a fn pointer goes through its own function, rustc's
+  `FnPtrShim` (`<fn() as FnOnce<()>>::call_once`, the last frame of every main-thread backtrace), the vtable entry's
+  shim given the pointer's place. An instance of `std::panicking::catch_unwind` that the user crate instantiates is
+  named `___rust_try`: in rustc's build std's optimized MIR of `std::panic::catch_unwind` has it inlined, and the try
+  intrinsic is a function of its own in the user's code, at that frame's place.
+- **Compared** by `tests/m9` (`run_m9.py`: `RUST_BACKTRACE=1`, stderr without the `at file:line` lines): 4 of 5
+  programs print what rustc's builds print.
+- **What rustc prints that we do not yet:**
+  - `at file:line:col` under std's frames (rustc's std has DWARF line tables, found through the executable's `N_OSO`
+    entries; ours has no DWARF). The user crate's frames have none in rustc's build either (no `-g`).
+  - Frames of `#[inline(always)]` callees (`<Option<T>>::unwrap`, `Result::unwrap`): rustc inlines them even at `-O0`;
+    we print a frame for them (`b02_core_panics`). More generally, frames std's MIR inliner removed in rustc's build
+    (instances of std generics keep std's inlining) are frames in ours.
+  - Full backtraces (`RUST_BACKTRACE=full`, and the one a panic during a panic prints): crate hashes (`std[9bc5..]`),
+    addresses; ours also has `__concorde_entry` (the static initializers' wrapper) under `_main`, and lacks
+    `<&dyn Fn() as FnOnce<()>>::call_once` in `lang_start` (we call the object directly).
+  - Late-bound regions: `for<'a> fn(&'a u8)` prints as `fn(&u8)` (regions are erased).
+- **Cost on std hello** (medians under load): naming about 1.5 ms (9.8k names on the pool), the symbol table 0.7 ms in
+  the image template, 1.3 MB more executable (5.19 -> 6.50 MB); `CONCORDE_SYMBOLS=0` leaves the table out.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

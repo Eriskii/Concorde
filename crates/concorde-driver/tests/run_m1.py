@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
@@ -9,7 +9,9 @@ intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors du
 panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
 panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out. m7 (std) holds the
 drop-order programs (stderr compared as for m6). m8 (std) holds the coroutine and async programs (stderr compared as
-for m6). A program names its edition with `//@ edition: N` (default 2021), or
+for m6). m9 (std) holds programs that print backtraces: they run with `RUST_BACKTRACE=1` and stderr is compared with the
+frames' names (thread ids taken out, as for m6), but not their `at file:line` lines (std's line tables come from
+DWARF, which our executables do not have). A program names its edition with `//@ edition: N` (default 2021), or
 several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`;
 `//@ compile-flags: ..` are given to both compilers (`-C panic=abort`).
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
@@ -37,6 +39,13 @@ def run(cmd, timeout=20, env=None, cwd=None):
 def norm_err(b):
     """stderr without the OS thread ids of panic messages and without the frames of a backtrace (a panic during a panic
     prints one; addresses and symbol names are the build's own)."""
+    s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
+    return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
+
+def norm_bt(b):
+    """stderr (m9) without the OS thread ids of panic messages and the `at file:line` lines of backtrace frames, which
+    come from DWARF; the frames' names stay, but those of a full backtrace (a panic during a panic prints one), which
+    carry addresses and crate hashes, are left out."""
     s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
     return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
 
@@ -71,7 +80,7 @@ def main():
         name = p[:-3] + ("@" + edition if several else "")
         src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7", "m8") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7", "m8", "m9") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `//@ compile-flags: -C panic=abort`: flags both compilers get.
         m = re.search(r"^//@ compile-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
         extra = m.group(1).split() if m else []
@@ -84,7 +93,9 @@ def main():
                 break
         if rc != 0:
             fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
-        rrc, rout, rerr = run([ref])
+        # m9: backtraces printed (`RUST_BACKTRACE=1`).
+        penv = dict(os.environ, RUST_BACKTRACE="1") if pset == "m9" else None
+        rrc, rout, rerr = run([ref], env=penv)
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
             fails.append((name, "rustc's build timed out")); continue
@@ -103,20 +114,21 @@ def main():
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
             fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue
-        mrc, mout, merr = run([mine])
+        mrc, mout, merr = run([mine], env=penv)
         stages = {}
         for l in cerr.splitlines():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
-        same_err = pset not in ("m6", "m7", "m8") or norm_err(merr) == norm_err(rerr)
+        ne = norm_bt if pset == "m9" else norm_err
+        same_err = pset not in ("m6", "m7", "m8", "m9") or ne(merr) == ne(rerr)
         ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))
         else:
             why = "exit %s vs %s" % (mrc, rrc) if mrc != rrc else "stdout differs" if mout != rout else "stderr differs"
             if mout == rout and not same_err:
-                a, b = norm_err(merr).splitlines(), norm_err(rerr).splitlines()
+                a, b = ne(merr).splitlines(), ne(rerr).splitlines()
                 for i in range(max(len(a), len(b))):
                     x = a[i] if i < len(a) else "<none>"; y = b[i] if i < len(b) else "<none>"
                     if x != y:

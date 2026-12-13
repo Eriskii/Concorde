@@ -26,6 +26,8 @@ pub struct Cfg {
     pub overflow_checks: bool,
     /// `-Z ub-checks` (default: as debug assertions): the user crate's `ub_checks` cfg.
     pub ub_checks: bool,
+    /// `-C opt-level` above 0 (`-O`): what LLVM's optimizations make observable (`LibKrate::optimize`).
+    pub optimize: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.

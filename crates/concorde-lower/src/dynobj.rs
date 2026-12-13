@@ -26,7 +26,7 @@ impl Cx<'_> {
 
     /// The function key for the instance a resolved `Item` names (closure stand-in defs are closure bodies).
     pub fn item_key(&self, def: u32, args: Vec<u32>) -> Key {
-        if def as usize >= self.w.defs.len() { Key { kind: kind::CLOSURE, def, args } } else { Key::item(def, args) }
+        if def as usize >= self.w.defs.len() { Key::new(kind::CLOSURE, def, args) } else { Key::item(def, args) }
     }
 
     /// The vtable of `t` as `dynty` (drop glue, size, align, methods in rustc's slot order), in the data image.
@@ -66,7 +66,7 @@ impl Cx<'_> {
                     // A method that tracks where its trait declaration does not: the call through the vtable passes
                     // no location, so the slot is the shim that passes the definition's.
                     Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
-                        Some(Key { kind: kind::TRACK, def, args })
+                        Some(Key::new(kind::TRACK, def, args))
                     }
                     // A method that takes `self` by value (`unsized_fn_params`): the call passes a pointer to the
                     // object, the shim moves the value out of it.
@@ -74,12 +74,12 @@ impl Cx<'_> {
                     Instance::Item { def, args }
                         if (def as usize) < self.w.defs.len() && self.self_by_value(meth, &cargs) =>
                     {
-                        Some(Key { kind: kind::VSHIM, def, args })
+                        Some(Key::new(kind::VSHIM, def, args))
                     }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
                     // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
                     Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
-                        Some(Key { kind: kind::ONCE, def: method, args })
+                        Some(Key::new(kind::ONCE, method, args))
                     }
                     // A coroutine's `poll` / `next` / `resume`: its shim takes the value by pointer already.
                     Instance::Shim { args, builtin: "coroutine", .. } => Some(self.coro_key(args[0], kind::CORO_SHIM)),
@@ -108,7 +108,7 @@ impl Cx<'_> {
         self.log_item(off, bytes.len(), 8, crate::merge::ik::CONTENT, 0);
         self.vtable_making();
         if self.needs_drop(t) {
-            let f = self.func_id(m, Key { kind: kind::DROP, def: t, args: vec![] });
+            let f = self.func_id(m, Key::new(kind::DROP, t, vec![]));
             m.add_reloc(off, RelocTarget::Func(f), 0);
         }
         for (slot, key) in entries {

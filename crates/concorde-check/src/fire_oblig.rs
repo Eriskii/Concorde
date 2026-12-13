@@ -29,6 +29,10 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let args = self.list(p.b);
+        // A trait alias (`Thin = Pointee<Metadata = ()>`): the solver has no rules for one; not checked.
+        if self.w.kind(p.a) == concorde_resolve::consts::dk::TRAIT_ALIAS {
+            return Fire::Done;
+        }
         // A class variable (`{integer}`) is a good enough self type: only the integer impls can match.
         if self.is_unresolved_var(args[0]) {
             return Fire::Wait;
@@ -103,6 +107,20 @@ impl Chk<'_> {
             Status::Err if ans.why == Why::Unbound && self.has_open_var(&args) => {
                 self.pend[i].seen = fp;
                 Fire::Wait
+            }
+            // The solver cannot answer (a gap of its own: the body is not known to be well typed either).
+            Status::Err => {
+                let node = self.pend_node(i);
+                self.type_err(bi, crate::errors::ek::SOLVER, node, p.a, p.b);
+                Fire::Done
+            }
+            // The bound does not hold (rustc: E0277). Off by default (`CONCORDE_STRICT_ALL=1`): the solver also says
+            // `No` for bounds that hold (`i32: MetaSized`, `String: Default`, `Chars: DoubleEndedIterator` in m4
+            // programs that run right; docs/TYPES.md, rule 254).
+            Status::No => {
+                let node = self.pend_node(i);
+                self.type_err_off(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
+                Fire::Done
             }
             _ => Fire::Done,
         }

@@ -316,9 +316,10 @@ impl Chk<'_> {
                 if matches!(loop_kind, k::E_LOOP | k::E_BLOCK) {
                     let tt = self.ty[tg as usize];
                     match val {
+                        // The values of a loop's `break`s merge like arms (`lub.rs`).
                         Some(v) => {
                             let vt = self.ty[self.g(bi, v) as usize];
-                            self.coerce_site(bi, self.g(bi, v), vt, tt);
+                            self.coerce_arm(bi, self.g(bi, v), vt, tt);
                         }
                         None => self.unify(tt, ty::UNIT),
                     }

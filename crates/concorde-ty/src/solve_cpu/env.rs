@@ -129,6 +129,23 @@ impl Solver<'_> {
         false
     }
 
+    /// `rooted_at_param` through references as well (`<&'a I as IntoIterator>::IntoIter`).
+    pub(crate) fn rooted_at_param_ref(&self, t: u32) -> bool {
+        let mut s = t;
+        for _ in 0..16 {
+            if s == 0 || s & crate::consts::CONST_TAG != 0 {
+                return false;
+            }
+            match self.tcx.kind(s) {
+                crate::consts::tk::PARAM => return true,
+                crate::consts::tk::ALIAS_PROJ => s = self.tcx.list(self.tcx.ent(s)[2]).first().copied().unwrap_or(0),
+                crate::consts::tk::REF | crate::consts::tk::REF_MUT => s = self.tcx.ent(s)[1],
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The associated-type bindings of the supertrait bounds of `t` (`trait Int: BitAnd<Output = Self>`) for the trait
     /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
     pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {

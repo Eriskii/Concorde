@@ -139,6 +139,12 @@ impl Fb<'_, '_, '_> {
         if (k::B_EQ..=k::B_GE).contains(&opr) {
             return self.compare(opr, lt, l, r);
         }
+        // An operator on a generic operand without the instantiating crate's overflow checks wraps (`Fx::binary`):
+        // the lowerer's only.
+        let raw = self.tb.ty[a as usize];
+        if raw != 0 && !self.is_scalar_ty(raw) && self.cx.user_ovf == self.cx.inh_ctx {
+            return Err(bail!());
+        }
         self.arith(opr, lt, l, rt, r)
     }
 

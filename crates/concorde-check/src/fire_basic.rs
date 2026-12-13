@@ -855,12 +855,27 @@ impl Chk<'_> {
     /// an ADT coerces by unsizing what it points at. For any other (`ThinBox<?D>` to `ThinBox<dyn Error>`) the
     /// coercion is a unification, which decides the variable.
     fn adt_coerces(&self, def: u32) -> bool {
-        let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
-        let Some(&[a, _, e]) = self.w.tseg.get(tr as usize) else { return true };
-        (a..e).any(|i| {
-            let st = self.w.impls[self.w.tent[i as usize][2] as usize].self_ty;
-            self.s.tcx.kind(st) == tk::ADT && self.s.tcx.ent(st)[1] == def
-        })
+        match &self.coerce_adts {
+            Some(defs) => defs.contains(&def),
+            None => true,
+        }
+    }
+
+    /// The ADT defs with a `CoerceUnsized` impl (`adt_coerces`), `None` when the trait has no impl table.
+    pub(crate) fn coerce_unsized_adts(
+        w: &concorde_ty::solve_cpu::World,
+        tcx: &concorde_ty::solve_cpu::Tcx,
+    ) -> Option<Vec<u32>> {
+        let tr = w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
+        let &[a, _, e] = w.tseg.get(tr as usize)?;
+        let mut defs: Vec<u32> = (a..e)
+            .map(|i| w.impls[w.tent[i as usize][2] as usize].self_ty)
+            .filter(|&st| tcx.kind(st) == tk::ADT)
+            .map(|st| tcx.ent(st)[1])
+            .collect();
+        defs.sort_unstable();
+        defs.dedup();
+        Some(defs)
     }
 
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.

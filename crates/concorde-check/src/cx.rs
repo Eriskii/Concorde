@@ -352,6 +352,8 @@ pub struct Chk<'w> {
     pub ents0: u32,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
+    /// The ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), found once per chunk.
+    pub coerce_adts: Option<Vec<u32>>,
 }
 
 impl<'w> Chk<'w> {

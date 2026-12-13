@@ -164,6 +164,7 @@ impl<'w> Chk<'w> {
             inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, drains: 0 }));
         }
         let ents0 = s.tcx.ents.len() as u32;
+        let coerce_adts = Chk::coerce_unsized_adts(w, &s.tcx);
         Chk {
             f,
             w,
@@ -215,6 +216,7 @@ impl<'w> Chk<'w> {
             census: None,
             ents0,
             errs: vec![],
+            coerce_adts,
         }
     }
 

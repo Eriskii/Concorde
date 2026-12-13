@@ -129,7 +129,7 @@ impl Resolved {
     ) -> Result<BodiesBegun, String> {
         let t0 = Instant::now();
         let paths = self.paths_begin(ctx, arena, hyg, count, None, after);
-        Ok(BodiesBegun { paths, t0 })
+        Ok(BodiesBegun { paths, t0, split: None })
     }
 
     /// The counting pass of every body's paths, committed (for `body_paths_begin`); `None` if `bodies` is empty.
@@ -188,12 +188,26 @@ impl HeadsBegun {
 pub struct BodiesBegun {
     paths: Result<PathsBegun, String>,
     t0: Instant,
+    /// The bodies split between the GPU and the CPU twin (`with_split`).
+    split: Option<BodySplit>,
 }
 
 impl BodiesBegun {
+    /// The pass was committed for `split.gpu` only (`body_count_begin` of those): `finish` adds the CPU twin's
+    /// records of `split.cpu` (made by `BodySplit::run_twin`, or at the latest by `finish`).
+    pub fn with_split(mut self, split: BodySplit) -> BodiesBegun {
+        self.split = Some(split);
+        self
+    }
+
+    /// The split given to `with_split`, for `BodySplit::run_twin`.
+    pub fn split_mut(&mut self) -> Option<&mut BodySplit> {
+        self.split.as_mut()
+    }
+
     /// Waits; the records as `resolve_bodies` (without the merge) returns them for `bodies`, the leaves given to
-    /// `body_count_begin`, resolved by the CPU twin if the kernels ran out of fuel (on `r`'s tables, `arena`, `hyg`), or
-    /// the errors.
+    /// `body_count_begin` (with a split, the leaves the split was made of), resolved by the CPU twin if the kernels ran
+    /// out of fuel (on `r`'s tables, `arena`, `hyg`), or the errors.
     pub fn finish(
         self,
         r: &Resolved,
@@ -201,12 +215,17 @@ impl BodiesBegun {
         hyg: Option<Hygiene>,
         bodies: &[u32],
     ) -> Result<BodyRes, String> {
-        let gpu = self.paths.and_then(|p| {
-            assert_eq!(bodies.len(), p.nb, "body_paths_begin: other bodies");
-            p.wait(bodies)
+        let BodiesBegun { paths, t0, split } = self;
+        let gpu_bodies = split.as_ref().map_or(bodies, |s| &s.gpu[..]);
+        let gpu = paths.and_then(|p| {
+            assert_eq!(gpu_bodies.len(), p.nb, "body_paths_begin: other bodies");
+            p.wait(gpu_bodies)
         });
-        let mut out = r.or_twin(gpu, arena, hyg, bodies, None)?;
-        out.wall_ms = self.t0.elapsed().as_secs_f64() * 1e3;
+        let mut out = r.or_twin(gpu, arena, hyg, gpu_bodies, None)?;
+        if let Some(s) = split {
+            out = s.merge(r, arena, hyg, bodies, out)?;
+        }
+        out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         if bound::stats_on() {
             bound::print(&out.fuel);
             eprintln!("resolver: body paths, GPU ms of each command buffer {:.2?}", out.gpu_ms);
@@ -221,6 +240,141 @@ impl BodiesBegun {
         }
     }
 }
+
+/// Every body's paths in two shares (`concorde-front`'s chain): the largest bodies, holding about `percent` of all
+/// body nodes, resolved by the CPU twin (`run_twin`) while the GPU runs collect, and the rest by the kernels, queued
+/// behind collect. The GPU pass is one thread per body and takes as long as its longest walks (on the std graph about
+/// 21 ms of GPU time for every body, where the twin takes about 8 ms on 16 threads), so without its largest bodies it
+/// ends sooner; the twin runs where the CPU would idle. Both give the same records (`tests/fuel_bound.rs`, the
+/// `body_twin` example's `--gpu 0`), so the result is the GPU pass's over all bodies.
+pub struct BodySplit {
+    /// Per body (in the order given): whether the twin resolves it.
+    cpu_of: Vec<bool>,
+    /// The bodies of the GPU pass and of the twin, each in the order given.
+    pub gpu: Vec<u32>,
+    pub cpu: Vec<u32>,
+    twin: Option<crate::twin::TwinOut>,
+}
+
+impl BodySplit {
+    /// The bodies of size (arena nodes) at least that of the body at which the largest ones, taken in order of size,
+    /// first hold `percent` of all their nodes go to the twin (ties included); the others to the GPU. `None` when
+    /// either share would be empty.
+    pub fn by_size(arena: &ArenaView, bodies: &[u32], percent: u32) -> Option<BodySplit> {
+        let sizes = arena.size.as_slice();
+        let size = |b: u32| sizes.get(b as usize).copied().unwrap_or(0) as u64;
+        let mut sorted: Vec<u64> = bodies.iter().map(|&b| size(b)).collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let total: u64 = sorted.iter().sum();
+        let want = total * percent.min(100) as u64 / 100;
+        let (mut sum, mut at) = (0u64, None);
+        for &x in &sorted {
+            if sum >= want {
+                break;
+            }
+            sum += x;
+            at = Some(x);
+        }
+        let floor = at?;
+        let cpu_of: Vec<bool> = bodies.iter().map(|&b| size(b) >= floor).collect();
+        let (mut gpu, mut cpu) = (vec![], vec![]);
+        for (&b, &c) in bodies.iter().zip(&cpu_of) {
+            if c { cpu.push(b) } else { gpu.push(b) }
+        }
+        (!gpu.is_empty() && !cpu.is_empty()).then_some(BodySplit { cpu_of, gpu, cpu, twin: None })
+    }
+
+    /// The twin's records of the CPU share on `threads` threads (once the resolver's tables are final and the header
+    /// pass has merged its records: it reads what the GPU pass reads).
+    pub fn run_twin(&mut self, r: &Resolved, arena: &ArenaView, hyg: Option<Hygiene>, threads: usize) {
+        if self.twin.is_none() {
+            let ta = crate::twin::arena(arena, hyg);
+            self.twin = Some(crate::twin::resolve_bodies(r, &ta, &self.cpu, threads));
+        }
+    }
+
+    /// The records of all `bodies` (the order the split was made of): `gpu`'s (the GPU pass's records of `self.gpu`)
+    /// and the twin's, body by body, with the GPU pass's times and fuel rows. Fails as `or_twin` does if a twin loop
+    /// ran out of its budget.
+    fn merge(
+        mut self,
+        r: &Resolved,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        bodies: &[u32],
+        gpu: BodyRes,
+    ) -> Result<BodyRes, String> {
+        assert_eq!(bodies.len(), self.cpu_of.len(), "BodySplit: other bodies");
+        self.run_twin(r, arena, hyg, std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
+        let tw = self.twin.take().expect("the twin ran");
+        let cpu = BodyRes { recs: tw.recs, off: tw.off, status: tw.status, ..Default::default() };
+        cpu.check(tw.count_status).map_err(|e| format!("body paths, the CPU share: {e}"))?;
+        // Each body's source and index there, and its records' place; then the records copied on threads, each a run
+        // of bodies (on the critical path of the body preparation that waits for them: 0.7 -> 0.2 ms on std's 386k
+        // records).
+        let n = self.cpu_of.len();
+        let (mut from, mut off, mut status) = (Vec::with_capacity(n), Vec::with_capacity(n + 1), Vec::with_capacity(n));
+        let (mut g, mut c, mut at) = (0usize, 0usize, 0usize);
+        for &on_cpu in &self.cpu_of {
+            let (src, t) = if on_cpu {
+                c += 1;
+                (&cpu, c - 1)
+            } else {
+                g += 1;
+                (&gpu, g - 1)
+            };
+            off.push(at as u32);
+            at += src.of(t).len();
+            status.push(src.status[t]);
+            from.push((on_cpu, t));
+        }
+        off.push(at as u32);
+        let mut recs: Vec<[u32; 3]> = Vec::with_capacity(at);
+        {
+            let parts = MERGE_THREADS.min(n.div_ceil(MERGE_MIN).max(1));
+            let (from, off, src) = (&from, &off, |on_cpu: bool| if on_cpu { &cpu } else { &gpu });
+            let mut rest = &mut recs.spare_capacity_mut()[..at];
+            std::thread::scope(|sc| {
+                for k in 0..parts {
+                    let (lo, hi) = (n * k / parts, n * (k + 1) / parts);
+                    let (mine, tail) = std::mem::take(&mut rest).split_at_mut((off[hi] - off[lo]) as usize);
+                    rest = tail;
+                    let mut copy = move || {
+                        let mut w = 0;
+                        for &(on_cpu, t) in &from[lo..hi] {
+                            for r in src(on_cpu).of(t) {
+                                mine[w].write(*r);
+                                w += 1;
+                            }
+                        }
+                    };
+                    if k + 1 == parts {
+                        copy();
+                    } else {
+                        sc.spawn(copy);
+                    }
+                }
+            });
+        }
+        // SAFETY: the threads above wrote every one of the `at` records (each run its bodies' records, the runs
+        // covering `0..at`).
+        unsafe { recs.set_len(at) };
+        Ok(BodyRes {
+            bodies: bodies.to_vec(),
+            recs,
+            off,
+            status,
+            gpu_ms: gpu.gpu_ms.clone(),
+            wall_ms: 0.0,
+            fuel: gpu.fuel.clone(),
+            redone: gpu.redone,
+        })
+    }
+}
+
+/// Threads of `BodySplit::merge`'s copy, and the fewest bodies each takes.
+const MERGE_THREADS: usize = 8;
+const MERGE_MIN: usize = 2048;
 
 /// The status words a pass's pools live in start as the resolver's (its lookup tables read `st::DYN_EXT`).
 const _: () = assert!(st::ONE < st::POOL0);

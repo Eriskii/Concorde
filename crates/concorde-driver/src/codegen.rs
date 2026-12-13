@@ -261,7 +261,10 @@ pub fn compile(
                 continue;
             }
             let name = ls.name(f, paths);
-            if ls.user.get(f) == Some(&true) && !keep_going {
+            // (A function of the user crate the executable leaves out cannot be reached: it is stubbed and counted like
+            // the others. One the executable keeps fails the build: a const's initializer with a frame too big for the
+            // back end, `[42u8; 32 << 20]`, is evaluated at compile time and left out.)
+            if ls.user.get(f) == Some(&true) && !keep_going && !written {
                 let _ = std::fs::remove_file(out);
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }

@@ -4,7 +4,9 @@ use crate::R;
 use crate::expr::{St, V};
 use crate::expr_ops::bits;
 use crate::fx::{Fx, Pl};
+use crate::inst::Key;
 use concorde_check::ast::k;
+use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 use concorde_layout::data::Variants;
@@ -60,7 +62,12 @@ impl Fx<'_, '_, '_> {
         };
         let (pl, t) = match pc {
             Some(x) => x,
-            None => self.ref_operand(op, promoted)?,
+            None => {
+                let pe = std::mem::replace(&mut self.place_ext, true);
+                let r = self.ref_operand(op, promoted);
+                self.place_ext = pe;
+                r?
+            }
         };
         if self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) != 0 {
             self.reinit_variants(op);
@@ -113,6 +120,59 @@ impl Fx<'_, '_, '_> {
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
+    }
+
+    /// A const borrowed by its adjustments (`TEST_DATA.len()`, `CONST == x`: an autoref), as rustc promotes the borrow
+    /// of a constant: the place of its value in the data image (`Cx::install`, once per content), not a copy in the
+    /// frame (a 32 MiB array made the frame too big for the back end, tests/ui `mir/mir_heavy_promoted.rs`). `None`
+    /// where `promoted_const` places nothing, for a value that needs drop or has interior mutability (rustc promotes
+    /// neither), and when the evaluation fails.
+    pub(crate) fn promoted_borrowed_const(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
+        if self.promote || self.cx.ceval.mode || self.nk(n) != k::E_PATH {
+            return Ok(None);
+        }
+        let def = match self.tb.callee.get(&n) {
+            Some(&(d, _)) => d,
+            None => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) != res::DEF {
+                    return Ok(None);
+                }
+                res::payload(r)
+            }
+        };
+        if !matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST) {
+            return Ok(None);
+        }
+        let t = self.nty(n)?;
+        // (A `Deref` before the borrow is an array's step to its slice: of anything else, it leaves the value.)
+        let derefs = self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Deref { .. })));
+        if (derefs && self.cx.tkind(t) != tk::ARRAY)
+            || self.cx.needs_drop(t)
+            || !self.freeze(t)
+            || self.tl(t)?.size == 0
+        {
+            return Ok(None);
+        }
+        let args = match self.tb.callee.get(&n).cloned() {
+            Some((_, a)) => a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?,
+            None => vec![],
+        };
+        if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == dk::TRAIT {
+            return Ok(None);
+        }
+        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+            concorde_ty::solve_cpu::Instance::Item { def, args } => (def, args),
+            _ => return Ok(None),
+        };
+        let Ok(cv) = self.cx.eval_key(Key::item(d, a), t) else { return Ok(None) };
+        if cv.bytes.len() != self.tl(t)?.size as usize {
+            return Ok(None);
+        }
+        let off = self.cx.install(self.b.m, &cv)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok(Some((Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, t)))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
@@ -172,7 +232,7 @@ impl Fx<'_, '_, '_> {
     /// Whether `&n` is promoted to a static (rustc's promotion of constant expressions): literals, consts, unit and
     /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
     /// needs no drop and has no interior mutability.
-    fn promotable(&mut self, n: u32) -> R<bool> {
+    pub(crate) fn promotable(&mut self, n: u32) -> R<bool> {
         let mut nested = vec![];
         if !self.promotable_expr(n, &mut nested) {
             return Ok(false);
@@ -254,6 +314,11 @@ impl Fx<'_, '_, '_> {
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
+            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
+            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
+            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
+                false
+            }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
             k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
             k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
@@ -305,6 +370,11 @@ impl Fx<'_, '_, '_> {
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
         {
             let (fp, tp) = (self.cx.pointee(st).unwrap(), self.cx.pointee(tt).unwrap());
+            if matches!(sk, tk::REF | tk::REF_MUT)
+                && let Some(v) = self.deref_cast(v, st, fp, tp, tk_ == tk::REF_MUT)?
+            {
+                return Ok(v);
+            }
             if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) || self.cx.is_upcast(fp, tp) {
                 let (d, old) = self.ptr_parts(v, st)?;
                 let meta = self.unsize_meta(fp, tp, old)?;
@@ -338,6 +408,88 @@ impl Fx<'_, '_, '_> {
         self.scalar_cast(v, st, tt)
     }
 
+    /// `&x as &U` where the reference coerces by dereferencing its pointee (`&String as &str`, `&Box<[i32]> as &[_]`):
+    /// rustc's coercion autoderefs (through boxes, references and `Deref` impls) to `U`, or to what unsizes to it,
+    /// and reborrows; the checker leaves the steps out of the operand's adjustments (and `_` in the target). `None`
+    /// for the other pointer casts: an unsizing of the pointee itself (an array, a trait object, a struct's tail) or
+    /// of a pointee that is not a box, a reference or an ADT.
+    fn deref_cast(&mut self, v: V, st: u32, fp: u32, tp: u32, want_mut: bool) -> R<Option<V>> {
+        let first = self.cx.tkind(fp);
+        if self.fits_ty(fp, tp)
+            || self.cx.tkind(tp) == tk::DYN
+            || !matches!(first, tk::ADT | tk::REF | tk::REF_MUT)
+            || (first == tk::ADT && self.cx.tkind(tp) == tk::ADT && self.cx.ent(fp)[1] == self.cx.ent(tp)[1])
+        {
+            return Ok(None);
+        }
+        let (d, m) = self.ptr_parts(v, st)?;
+        let (mut pl, mut t) = (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, fp);
+        for _ in 0..8 {
+            if self.cx.box_inner(t).is_some() {
+                (pl, t) = self.box_deref(pl, t)?;
+            } else if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
+                let pt = self.cx.pointee(t).unwrap();
+                let tl = self.tl(t)?;
+                let pv = self.load_v(pl, &tl);
+                let (d, m) = self.ptr_parts(pv, t)?;
+                (pl, t) = (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt);
+            } else if self.cx.tkind(t) == tk::ADT {
+                let (target, p2) = self.overloaded_deref(pl, t, want_mut)?;
+                (pl, t) = (p2, target);
+            } else {
+                return Ok(None);
+            }
+            let a = self.addr(pl);
+            if self.fits_ty(t, tp) {
+                return Ok(Some(match pl.meta {
+                    Some(m) => self.fat_v(a, m),
+                    None => V::Sc(a, TY_PTR),
+                }));
+            }
+            // `[T; N]` reached for a `[T]` target.
+            if self.cx.tkind(t) == tk::ARRAY && self.cx.tkind(tp) == tk::SLICE {
+                let (et, n) = self.array_parts(t)?;
+                let te = self.cx.ent(tp)[1];
+                if self.fits_ty(et, te) {
+                    let m = self.konst(TY_I64, n);
+                    return Ok(Some(self.fat_v(a, m)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `t` is `want`, where `want` may hold `_` (anything there).
+    fn fits_ty(&mut self, t: u32, want: u32) -> bool {
+        use concorde_ty::consts::CONST_TAG;
+        if (t | want) & CONST_TAG != 0 {
+            return t == want;
+        }
+        if t == want || self.cx.tcx().same_mod_binders(t, want) || self.cx.tkind(want) == tk::INFER {
+            return true;
+        }
+        let k = self.cx.tkind(t);
+        if k != self.cx.tkind(want) {
+            return false;
+        }
+        match k {
+            tk::SLICE | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => {
+                let (a, b) = (self.cx.ent(t)[1], self.cx.ent(want)[1]);
+                self.fits_ty(a, b)
+            }
+            tk::ADT | tk::TUPLE => {
+                let (et, ew) = (self.cx.ent(t), self.cx.ent(want));
+                let i = if k == tk::ADT { 2 } else { 1 };
+                if k == tk::ADT && et[1] != ew[1] {
+                    return false;
+                }
+                let (la, lb) = (self.cx.list(et[i]), self.cx.list(ew[i]));
+                la.len() == lb.len() && la.iter().zip(&lb).all(|(&a, &b)| self.fits_ty(a, b))
+            }
+            _ => false,
+        }
+    }
+
     /// `v as tt` between integers and floats of any width.
     pub fn scalar_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
         if self.is_f128(st) || self.is_f128(tt) {
@@ -353,6 +505,13 @@ impl Fx<'_, '_, '_> {
     pub fn num_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
         if st == tt {
             return Ok(v);
+        }
+        // A wide pointer to an integer (no such cast in Rust: a `_` the checker made a slice, `&l as *const _ as
+        // usize`): its address, as the thin pointer rustc infers.
+        if self.cx.is_fat(st) && self.tint(tt).is_some() {
+            let (d, _) = self.ptr_parts(v, st)?;
+            let usize_t = concorde_ty::consts::ty::UINT0 + 5;
+            return self.num_cast(V::Sc(d, TY_PTR), usize_t, tt);
         }
         let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
         let sint = self.tint(st);
@@ -454,4 +613,11 @@ impl Fx<'_, '_, '_> {
         self.enter(done);
         Ok((res, ty))
     }
+}
+
+/// Whether the cast `n` of `op` (types `ty` per node) turns a pointer, reference or fn into an integer.
+pub(crate) fn exposes_address(tcx: &concorde_ty::solve_cpu::tcx::Tcx, ty: &[u32], n: u32, op: u32) -> bool {
+    let kind = |c: u32| tcx.kind(ty[c as usize]);
+    matches!(kind(n), tk::INT | tk::UINT)
+        && matches!(kind(op), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_PTR | tk::FN_DEF)
 }

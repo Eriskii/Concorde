@@ -272,6 +272,12 @@ impl Fx<'_, '_, '_> {
         let r = self.scrutinee(scr, false);
         self.extending = ext;
         let (pl, sty, origin) = r?;
+        // A scrutinee of type `!` (`match return () { () => .. }`) did not finish: the arms are unreachable.
+        if self.cx.tkind(sty) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(self.finish_result(dst, &tl));
+        }
         let end = self.b.new_block();
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {
@@ -333,7 +339,9 @@ impl Fx<'_, '_, '_> {
                 self.guard(pat, pl, sty, ak[1], fail)?;
             }
             let c0 = self.scopes.last().unwrap().len();
-            self.bind_pat(pat, pl, sty, origin.clone())?;
+            let r = self.bind_pat(pat, pl, sty, origin.clone());
+            self.guard_refs.clear();
+            r?;
             // The arm's bindings come before what an `if let` guard bound and kept (dropped after them).
             if c0 > g0 {
                 let s = self.scopes.last_mut().unwrap();

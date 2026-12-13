@@ -18,6 +18,9 @@ impl Fx<'_, '_, '_> {
         }
         let offs = match &tl.l.variants {
             Variants::Multiple { variants, .. } => &variants[vi].field_offsets,
+            // A variant other than the one a single-variant layout describes is uninhabited (`Some` of an
+            // `Option<!>`, `B(Empty)`): code naming its fields is unreachable, and rustc's `for_variant` puts them at 0.
+            Variants::Single { index } if *index != vi => return Ok(0),
             _ => match &tl.l.fields {
                 FieldsShape::Arbitrary { offsets, .. } => offsets,
                 FieldsShape::Union(_) => return Ok(0),

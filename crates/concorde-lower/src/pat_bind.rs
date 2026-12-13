@@ -338,6 +338,13 @@ impl Fx<'_, '_, '_> {
     /// The local of binding node `node` (declared here, or for a repeated or-pattern name, the first alternative's).
     fn binding_local(&mut self, node: u32, ty: u32) -> R<Pl> {
         let root = self.binding_root(node);
+        if self.guard_bind {
+            self.guard_refs.push(root);
+        } else if self.guard_refs.contains(&root)
+            && let Some(&(pl, _)) = self.locals.get(&root)
+        {
+            return Ok(pl);
+        }
         match self.locals.get(&root) {
             // (Within one or-pattern every alternative binds the same local, whichever binds first.)
             Some(&(pl, _)) if root != node || self.or_roots.as_ref().is_some_and(|r| r.contains(&root)) => Ok(pl),

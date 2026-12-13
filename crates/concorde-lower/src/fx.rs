@@ -164,6 +164,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub temps: Vec<DropEnt>,
     /// Temporaries are extended to the enclosing scope (a `let` initializer's `&rvalue`): to scope `extend_to`.
     pub extending: bool,
+    /// The place being computed is (part of) the operand of a `&` (`ref_expr`): its base's temporary is extended with
+    /// the borrow. A value expression clears it (`expr_raw`): a field read by value in an extending context
+    /// (`let v = (temp().1, 2);`) drops the temporary with the statement.
+    pub place_ext: bool,
     pub extend_to: usize,
     /// While a simple `let`'s initializer runs: (its scope, the index of its binding's entry there), where extended
     /// temporaries go (before the binding: rustc drops them after it).
@@ -180,6 +184,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub guard_bind: bool,
     pub guard_ptrs: FxMap<u32, Slot>,
     pub guard_aliased: Vec<u32>,
+    /// The by-reference bindings (roots) the guard bound: the arm keeps their locals (rustc binds them once, before
+    /// the guard: `&z` of a `ref mut z` is one address in both).
+    pub guard_refs: Vec<u32>,
     /// In a `FnOnce` closure body, its by-value captures of parts of variables: (variable, path, drop flag).
     pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
     /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
@@ -304,6 +311,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             lflag: FxMap::default(),
             temps: vec![],
             extending: false,
+            place_ext: false,
             extend_to: 0,
             ext_at: None,
             reg_temp_flag: 0,
@@ -312,6 +320,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             guard_bind: false,
             guard_ptrs: FxMap::default(),
             guard_aliased: vec![],
+            guard_refs: vec![],
             cap_ents: vec![],
             super_ext: false,
             hold_temps: false,
@@ -430,6 +439,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
             kind::TRACK => Fx::lower_track_shim(cx, m, key, fid),
             kind::VSHIM => Fx::lower_vtable_shim(cx, m, key, fid),
+            kind::VIRT => Fx::lower_virtual_shim(cx, m, key, fid),
             kind::CORO => Fx::lower_coro(cx, m, key, fid),
             kind::CORO_SHIM | kind::CORO_MOVE_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             kind::CORO_MOVE => Fx::lower_coro_move(cx, m, key, fid),

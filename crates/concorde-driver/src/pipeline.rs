@@ -260,12 +260,21 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     opts.libs_given = graph.libs.iter().map(|m| m.given.clone()).collect();
     opts.user_externs = graph.user.clone();
     // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
-    // it through libtest's harness) compiles it too.
+    // it through libtest's harness) compiles it too. The program's module files count (`extern crate test;` in a
+    // `#[path]` module of `numbers-arithmetic/saturating-float-casts.rs` left `test` unresolved).
+    let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
+    let mut in_user = |name: &str| {
+        names_extern_crate(&user_src, name)
+            || user_files
+                .get_or_insert_with(|| crate::modwalk::crate_files(&abs))
+                .iter()
+                .any(|f| names_extern_crate(&f.1, name))
+    };
     opts.test = cfg.test.is_some()
-        || names_extern_crate(&user_src, "test")
+        || in_user("test")
         || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
-    opts.proc_macro = names_extern_crate(&user_src, "proc_macro")
+    opts.proc_macro = in_user("proc_macro")
         || graph
             .libs
             .iter()

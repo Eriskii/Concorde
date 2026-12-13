@@ -168,6 +168,12 @@ impl<'a> HeaderCx<'a> {
                 let inner = self.solver.tcx.subst(last, &args);
                 self.may_be_unsized(inner, owner, depth + 1)
             }
+            // A projection that normalizes to an unsized type (`c: <[i32] as Mirror>::Assoc`, tests/ui
+            // `offset-of/offset-of-slice-normalized.rs`; rustc asks `is_sized` of the normalized type).
+            tk::ALIAS_PROJ | tk::ALIAS_INHERENT | tk::ALIAS_FREE => match self.normalize(t) {
+                Ok(n) if n != t => self.may_be_unsized(n, owner, depth + 1),
+                _ => false,
+            },
             _ => false,
         }
     }

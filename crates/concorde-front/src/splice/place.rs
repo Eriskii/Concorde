@@ -50,7 +50,7 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> Vec<AtomicU8> {
         }
     };
     if ex.pool.threads() > 1 {
-        ex.pool.run(&work);
+        ex.pool.run_claimed(&work);
     } else {
         work(0);
     }

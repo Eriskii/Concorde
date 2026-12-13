@@ -10,6 +10,10 @@
 //! - Workers run in `PoolConfig::qos` (utility by default). See [`crate::qos`] for why this matters while Metal
 //!   creates its device; [`Pool::set_qos`] raises it again once the GPU is up.
 //! - [`shared_pool`] is one process-wide pool, so the lexer and the parser do not each spin their own workers.
+//! - [`Pool::run_claimed`] is for jobs whose threads take their work from a shared queue: the calling thread does not
+//!   wait for workers that start after its own share is done (they skip the job). A broadcast waits for every worker,
+//!   and the last ones start 60-70 us after it on a quiet machine, much later under load; with many short jobs (the
+//!   front's expansion rounds) that wait was about 4 ms of the front.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -65,10 +69,24 @@ fn default_spin() -> Duration {
     })
 }
 
+/// `Shared::entry`: the job's generation (its low 31 bits) above `CLAIMED`, then `CLOSED`, then the count of workers
+/// inside a claimed job.
+const TAG_SHIFT: u32 = 33;
+const CLAIMED: u64 = 1 << 32;
+const CLOSED: u64 = 1 << 31;
+const ACTIVE: u64 = CLOSED - 1;
+
+fn tag(generation: u64) -> u64 {
+    (generation & ((1 << 31) - 1)) << TAG_SHIFT
+}
+
 struct Shared {
     n: usize,
     cfg: PoolConfig,
     generation: AtomicU64,
+    /// The current job's generation tag and kind and, for a claimed job (`run_claimed`), whether it is closed and how
+    /// many workers are inside it. Written before `generation` is bumped.
+    entry: AtomicU64,
     /// Points at a `&Job` on the broadcaster's stack while a job runs.
     job: AtomicPtr<&'static Job>,
     done: AtomicUsize,
@@ -102,6 +120,7 @@ impl Pool {
             n,
             cfg,
             generation: AtomicU64::new(0),
+            entry: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
             done: AtomicUsize::new(0),
             started: AtomicUsize::new(0),
@@ -153,14 +172,7 @@ impl Pool {
         let cell: &&'static Job = &erased;
         if s.n > 1 {
             s.job.store(cell as *const &'static Job as *mut &'static Job, Ordering::Relaxed);
-            s.generation.fetch_add(1, Ordering::SeqCst);
-            for id in 1..s.n {
-                if s.parked[id].load(Ordering::SeqCst)
-                    && let Some(t) = s.threads[id].get()
-                {
-                    t.unpark();
-                }
-            }
+            s.publish(0);
         }
         run_one(s, f, 0);
         let mut spins = 0u32;
@@ -169,8 +181,44 @@ impl Pool {
         }
         s.job.store(std::ptr::null_mut(), Ordering::Relaxed);
         std::hint::black_box(cell);
-        let panics = std::mem::take(&mut *s.panics.lock().unwrap_or_else(|e| e.into_inner()));
-        if panics.is_empty() { Ok(()) } else { Err(format!("CPU worker panicked: {}", panics.join("; "))) }
+        s.take_panics()
+    }
+
+    /// Runs `f(worker id)` on the calling thread (id 0) and on every worker that starts it before the calling thread's
+    /// `f` returns; workers that start later skip it, and the call returns once the workers that started it are done.
+    /// So `f` must take all its work from a shared queue that the calling thread drains too (any subset of the threads
+    /// that includes the caller then does all of it), must not call [`Pool::barrier`], and must not need every id to
+    /// run. Fails with the panic messages if any invocation panicked.
+    pub fn broadcast_claimed(&self, f: &(dyn Fn(usize) + Sync)) -> Result<(), String> {
+        let s = &*self.shared;
+        let _one_job_at_a_time = s.job_lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.abort.store(false, Ordering::Relaxed);
+        // SAFETY: as in `broadcast`: workers dereference the job only while counted in `entry`, and this function does
+        // not return before that count is zero with the job closed (no worker can enter it afterwards).
+        let erased: &'static Job = unsafe { std::mem::transmute::<JobRef<'_>, &'static Job>(f) };
+        let cell: &&'static Job = &erased;
+        if s.n > 1 {
+            s.job.store(cell as *const &'static Job as *mut &'static Job, Ordering::Relaxed);
+            s.publish(CLAIMED);
+        }
+        run_one(s, f, 0);
+        if s.n > 1 {
+            s.entry.fetch_or(CLOSED, Ordering::AcqRel);
+            let mut spins = 0u32;
+            while s.entry.load(Ordering::Acquire) & ACTIVE != 0 {
+                spin_or_yield(&mut spins);
+            }
+            s.job.store(std::ptr::null_mut(), Ordering::Relaxed);
+        }
+        std::hint::black_box(cell);
+        s.take_panics()
+    }
+
+    /// Like `broadcast_claimed`, but panics if any invocation panicked.
+    pub fn run_claimed(&self, f: &(dyn Fn(usize) + Sync)) {
+        if let Err(e) = self.broadcast_claimed(f) {
+            panic!("{e}");
+        }
     }
 
     /// Like `broadcast`, but panics if any invocation panicked.
@@ -192,6 +240,56 @@ impl Pool {
         let _ = self.broadcast(&|_| {
             qos.set_current();
         });
+    }
+
+}
+
+impl Shared {
+    /// Starts the job whose pointer is in `job`: its entry word (`kind`: 0 or `CLAIMED`), the generation, then the
+    /// parked workers are unparked.
+    fn publish(&self, kind: u64) {
+        let g = self.generation.load(Ordering::Relaxed) + 1;
+        self.entry.store(tag(g) | kind, Ordering::SeqCst);
+        self.generation.store(g, Ordering::SeqCst);
+        for id in 1..self.n {
+            if self.parked[id].load(Ordering::SeqCst)
+                && let Some(t) = self.threads[id].get()
+            {
+                t.unpark();
+            }
+        }
+    }
+
+    fn take_panics(&self) -> Result<(), String> {
+        let panics = std::mem::take(&mut *self.panics.lock().unwrap_or_else(|e| e.into_inner()));
+        if panics.is_empty() { Ok(()) } else { Err(format!("CPU worker panicked: {}", panics.join("; "))) }
+    }
+
+    /// A worker's part of generation `g`: a broadcast it runs and counts in `done`; a claimed job it runs only if it
+    /// can enter it (the job is still open).
+    fn run_generation(&self, g: u64, id: usize) {
+        let mut e = self.entry.load(Ordering::Acquire);
+        if e & CLAIMED == 0 && e & !(CLAIMED | CLOSED | ACTIVE) == tag(g) {
+            // SAFETY: see `broadcast`; `job` points at a live `&Job` until we bump `done`.
+            let f: &Job = unsafe { *self.job.load(Ordering::Relaxed) };
+            run_one(self, f, id);
+            self.done.fetch_add(1, Ordering::Release);
+            return;
+        }
+        // A claimed job: enter it unless it is closed (or over: a later job's entry is there).
+        loop {
+            if e & !(CLAIMED | CLOSED | ACTIVE) != tag(g) || e & CLOSED != 0 {
+                return;
+            }
+            match self.entry.compare_exchange_weak(e, e + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => e = now,
+            }
+        }
+        // SAFETY: see `broadcast_claimed`; counted in `entry`, so the job is live until we leave.
+        let f: &Job = unsafe { *self.job.load(Ordering::Relaxed) };
+        run_one(self, f, id);
+        self.entry.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -245,11 +343,7 @@ fn worker(s: Arc<Shared>, id: usize) {
         if g != seen {
             seen = g;
             drop(idle);
-            let job = s.job.load(Ordering::Relaxed);
-            // SAFETY: see `broadcast`; `job` points at a live `&Job` until we bump `done`.
-            let f: &Job = unsafe { *job };
-            run_one(&s, f, id);
-            s.done.fetch_add(1, Ordering::Release);
+            s.run_generation(g, id);
             idle_since = Instant::now();
             idle = crate::trace::Idle::pool(s.cfg.name);
             spins = 0;

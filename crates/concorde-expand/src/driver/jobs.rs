@@ -50,7 +50,7 @@ impl Expander {
     /// Runs `work(worker)` on every pool thread, or on this thread if `n` jobs are not worth waking the pool.
     pub(crate) fn par(&self, n: usize, work: &(dyn Fn(usize) + Sync)) {
         if n >= PAR_MIN && self.pool.threads() > 1 {
-            self.pool.run(work);
+            self.pool.run_claimed(work);
         } else {
             work(0);
         }

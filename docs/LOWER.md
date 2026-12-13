@@ -289,6 +289,15 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   capture whole variables, `array.into_iter()` iterates references before 2021 and a boxed slice's before 2024):
   m7's `d04` and `d18` run only the editions that match. Drop-flag decisions that rustc makes statically (open drops)
   are made at run time from flags. A guard on an or-pattern runs once.
+- **Panics in drops** (agent "async2", from `drop/dynamic-drop*.rs`): the open drop of a partially moved value
+  (`drop_parts`: fields, an array's elements and runs) is a drop ladder (`moves.rs`, `drop_ladder`): while one part is
+  dropped, the parts after it are temporaries (flag: not moved; their own moved parts as part flags), so a panic in
+  one drop still drops the rest. An assignment whose old value's drop panics still assigns the new value (rustc's
+  drop-and-replace): to a local, the old value is dropped in place with the new one a temporary of the statement
+  meanwhile; to a field or a place behind a pointer, the old value moves to a temporary, the new one is stored, then
+  the old one is dropped (`expr_ops.rs`, `assign`). A by-value `rest @ ..` of an array moves the elements it covers,
+  each its own move path, not the whole array (`moves.rs` `scan_pat`, `pat_bind.rs`): `let [_, rest @ ..] = arr;`
+  leaves `arr[0]` to the array's drop.
 
 ### Coroutines and async (2026-12-12, agent "async")
 
@@ -335,8 +344,38 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **Parameters**: an `async fn` (or `async` closure) binds a parameter with a pattern inside the future: the outer fn
   keeps the whole argument as a local of its `PARAM` node (`bind_whole`), the future captures it, and its body binds
   the pattern from the capture (`own_captures`) before anything else.
-- **Not done**: `async gen` blocks, `AsyncFn*` bounds and calls through them, async closures with a body that is not a
-  block, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future).
+- **By-move futures** (agent "async2"): an `FnOnce` / `AsyncFnOnce` call of an `async` closure (or an `Fn*` call
+  through a generic bound) returns its by-move future (`TYPES.md` rule 142): the call (`call_callable`, the
+  `closure_once` shim) moves the closure in (an `Fn*` call copies it: such a closure has no captures its future would
+  borrow) with the arguments (`by_move_value`). Its body (`kind::CORO_MOVE`, `lower_coro_move`; poll
+  `CORO_MOVE_SHIM`) calls the closure's body on the stored closure (by value if it is `FnOnce`) and awaits the future
+  that returns (`coro_await_value`); it drops the closure after that future; unresumed, the arguments, then the
+  closure (rustc's order). `measure_coros` measures inner coroutines first and measures a coroutine it saw while
+  measuring another one if it is still unmeasured (the by-move future's layout needs its body's coroutine's). An `async` closure body's parameters drop before the captures it took by value, last first.
+- **`type_name`** (`Cx::type_name`): closures and coroutines as rustc names them, `krate::f<u8>::{{closure}}` (one
+  level per enclosing closure-like expression; an inherent method's owner is `krate::S::m`, a trait impl's `<krate::S
+  as krate::T>::m`), a by-move future of a closure that is not `FnOnce` adds `::{{call_once}}`; fn items as their
+  paths.
+- **Also**: `Clone::clone` of a tuple or closure that is not `Copy` clones its fields (it was a bitwise copy: a
+  closure capturing a `String` was freed twice); a `FnOnce` closure called as a temporary (`make()()`) is moved
+  (`note_move_at`), not dropped again; a projection that normalizes to an opaque type is revealed (`norm`).
+- **`async gen`**: the body returns `Poll<Option<Y>>`: `yield v` is `Ready(Some(v))`, a pending `.await` `Pending`,
+  the end (and any resume after it: fused) `Ready(None)`; resumed after a panic,
+  `panic_const_async_gen_fn_resumed_panic`.
+- **Not done**: async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
+  `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future).
+- **Sizes as rustc's (not built; agent "async2")**: rustc's layout is the upvars, a tag (`u8` up to 256 states:
+  `fit_unsigned(3 + suspend points - 1)`), the saved locals live in more than one variant ("promoted", in the
+  prefix), then per suspend point a variant of the locals live only there, overlapping; no niche
+  (`largest_niche: None`, #63818). The saved locals are MIR locals that are storage-live and live (or borrowed) across
+  a suspension, so moved-out locals (`let b = a; yield;` saves only `b`) and drop flags count as rustc's MIR has them
+  (`async-fn-size-*`, `size-moved-locals`: 1025 vs 1026 for an extra `noop()` call). Here every object of the body
+  has its own place in the body area and a suspension saves the whole frame (`coro_snapshot`), so even a coroutine
+  with nothing live is tens of bytes. Matching needs (1) the frame slots live at each resume point (a liveness pass
+  over the body's IR, per suspend point), saved per variant instead of the whole frame, and (2) objects placed by the
+  suspend points their live ranges span (frame when none, a variant's region when one, the prefix when several):
+  `measure_coros` already lowers the body once before the layout, so the measuring lowering can record the ranges
+  and the real one place the objects; moves would have to end a local's range for rustc's numbers.
 - **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
 
 ### What is implemented (2026-12-10)

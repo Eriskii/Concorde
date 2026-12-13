@@ -71,7 +71,7 @@ pub(super) fn define_path_primary(a: &mut Asm, g: &G, x: &ExprSets, path: Label,
     let _ = x;
 }
 
-/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `(..)` calls and `[..]` indexing, in a loop.
+/// `postfix`: `?`, `.field`, `.method(..)`, `.await`, `.yield`, `(..)` calls and `[..]` indexing, in a loop.
 pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     let s = &g.s;
     let r = &g.r;

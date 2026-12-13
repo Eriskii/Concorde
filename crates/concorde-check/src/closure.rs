@@ -49,7 +49,7 @@ impl Chk<'_> {
             self.unify(self.ty[gc as usize], pt);
             ins.push(pt);
         }
-        let annotated = b.fl(n) & k::F_CL_RET != 0;
+        let mut annotated = b.fl(n) & k::F_CL_RET != 0;
         let ret = if annotated {
             let rt = kids
                 .iter()
@@ -64,6 +64,15 @@ impl Chk<'_> {
         } else {
             self.fresh()
         };
+        // An `async` closure's return type is its body's value type; the closure returns the body's coroutine.
+        let ret = if annotated && async_body && b.fl(n) & k::F_ASYNC != 0 {
+            annotated = false;
+            let gb = self.g(bi, body);
+            self.async_ret.insert(gb, ret);
+            self.fresh()
+        } else {
+            ret
+        };
         self.closure_ret.insert(g, ret);
         let marker = if coro {
             let resume = match ins.len() {
@@ -75,12 +84,15 @@ impl Chk<'_> {
                 }
             };
             ins = vec![resume];
-            Some(self.coro_marker(g, concorde_ty::consts::coro::PLAIN, resume))
+            Some(self.coro_marker(g, concorde_ty::consts::coro::PLAIN, resume, 0))
         } else {
             None
         };
         let bt = self.ty[self.g(bi, body) as usize];
-        if annotated {
+        if async_body && b.fl(n) & k::F_ASYNC != 0 {
+            // An `async` closure returns its body's coroutine.
+            self.unify(ret, bt);
+        } else if annotated {
             self.coerce_site(bi, self.g(bi, body), bt, ret);
         } else {
             // The body coerces to the return type the pending `Fn*` bound gives (rustc deduces the expected

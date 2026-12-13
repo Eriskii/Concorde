@@ -177,6 +177,23 @@ impl Chk<'_> {
         }
     }
 
+    /// Whether `t` is an `async` closure: its output is the coroutine of its body (`consts::coro::CL_BODY`).
+    pub fn is_async_closure(&mut self, t: u32) -> bool {
+        let t = self.shallow(t);
+        if self.kind(t) != tk::CLOSURE {
+            return false;
+        }
+        let a = self.list(self.ent(t)[2]);
+        let Some(&sig) = a.get(a.len().wrapping_sub(2)) else { return false };
+        let sig = self.shallow(sig);
+        if self.kind(sig) != tk::FN_PTR {
+            return false;
+        }
+        let out = *self.list(self.ent(sig)[1]).last().unwrap_or(&0);
+        let out = self.shallow(out);
+        self.s.tcx.coro_of(out).is_some_and(|c| c.cl == concorde_ty::consts::coro::CL_BODY)
+    }
+
     fn is_variadic(&self, def: u32) -> bool {
         let t = self.w.ty_of[def as usize];
         t != 0
@@ -221,15 +238,31 @@ impl Chk<'_> {
         let mut tup = self.tuple(&formals);
         let mut chosen = None;
         let mut bound_formals = true;
+        // The `Fn*` traits first, then `AsyncFn*` (a call through `F: AsyncFn(A) -> R` returns its future).
+        let [afn, afn_mut, afn_once] = self.lang.async_fns;
+        let (ref_fut, once_fut, fn_out) =
+            (self.lang.call_ref_future, self.lang.call_once_future, self.lang.fn_once_output);
+        let mut order = [
+            (self.lang.fn_, "function::Fn::call", fn_out),
+            (self.lang.fn_mut, "function::FnMut::call_mut", fn_out),
+            (self.lang.fn_once, "function::FnOnce::call_once", fn_out),
+            (afn, "async_function::AsyncFn::async_call", ref_fut),
+            (afn_mut, "async_function::AsyncFnMut::async_call_mut", ref_fut),
+            (afn_once, "async_function::AsyncFnOnce::async_call_once", once_fut),
+        ];
+        // An `async` closure prefers `AsyncFn*` (rustc's `try_overloaded_call_traits`): its `Fn*` calls return the
+        // by-move future.
+        if self.is_async_closure(callee_ty) {
+            order.rotate_left(3);
+        }
         for pass in 0..2 {
-            for (tr, name) in [
-                (self.lang.fn_, "Fn::call"),
-                (self.lang.fn_mut, "FnMut::call_mut"),
-                (self.lang.fn_once, "FnOnce::call_once"),
-            ] {
+            for (tr, name, out_item) in order {
+                if tr == NONE || out_item == NONE {
+                    continue;
+                }
                 let st = self.solve_trait(bi, tr, &[callee_ty, tup], true);
                 if st == Status::Ok {
-                    chosen = Some(name);
+                    chosen = Some((name, out_item));
                     break;
                 }
             }
@@ -239,7 +272,7 @@ impl Chk<'_> {
             bound_formals = false;
             tup = self.tuple(&ats);
         }
-        let Some(name) = chosen else {
+        let Some((name, out_item)) = chosen else {
             if self.phase >= 1 {
                 self.stats.mismatches += 1;
                 return Fire::Done;
@@ -253,11 +286,11 @@ impl Chk<'_> {
             }
         }
         let out = self.fresh();
-        let alias = self.mk_alias(self.lang.fn_once_output, &[callee_ty, tup]);
+        let alias = self.mk_alias(out_item, &[callee_ty, tup]);
         self.push_proj(bi, alias, out);
         let t = self.ty[p.node as usize];
         self.unify(t, out);
-        let tr_name = format!("core::ops::function::{name}");
+        let tr_name = format!("core::ops::{name}");
         let d = self.f.lookup(&tr_name);
         if d != NONE {
             self.callee.insert(p.node, Callee { def: d, args: vec![callee_ty, tup] });

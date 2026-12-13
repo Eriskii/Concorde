@@ -37,6 +37,10 @@ pub mod kind {
     /// slot of a method whose trait declaration does not track): calls it with the location of its definition, as
     /// rustc's `ReifyShim`.
     pub const TRACK: u8 = 9;
+    /// The by-move future of an `async` closure (`coro::CL_MOVE`; `def`, `args` as for its body's `CORO`): its body
+    /// (`coro.rs`, `lower_coro_move`), and its `Future::poll`.
+    pub const CORO_MOVE: u8 = 10;
+    pub const CORO_MOVE_SHIM: u8 = 11;
 }
 
 impl Key {

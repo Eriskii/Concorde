@@ -99,7 +99,16 @@ impl Chk<'_> {
                 if coro.is_some() {
                     // The block's own `()` or `!` coerces to the return type (a `return` may have decided it), at
                     // its last statement.
-                    let last = stmts.iter().rev().find(|&&s| b.kind[s as usize] != k::STMT_LET).map(|&s| b.kids(s)[0]);
+                    // (A `let` counts by its initializer: `let _x: (String, !) = (.., return v);` diverges.)
+                    let last = stmts.iter().rev().find_map(|&s| {
+                        if b.kind[s as usize] != k::STMT_LET {
+                            return Some(b.kids(s)[0]);
+                        }
+                        let kids = b.kid_list(s);
+                        let pi = kids.iter().position(|&c| is_pat_kind(b.kind[c as usize]))?;
+                        let ii = pi + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize;
+                        (b.fl(s) & k::F_LET_INIT != 0).then(|| kids.get(ii).copied()).flatten()
+                    });
                     match last {
                         Some(e) => {
                             let bv = self.fresh();

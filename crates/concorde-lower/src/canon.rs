@@ -252,7 +252,9 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
         | kind::ONCE
         | kind::CORO
         | kind::CORO_SHIM
-        | kind::TRACK => w.push(key.def)?,
+        | kind::TRACK
+        | kind::CORO_MOVE
+        | kind::CORO_MOVE_SHIM => w.push(key.def)?,
         kind::DROP => w.ty(key.def, 0)?,
         _ => return None,
     }
@@ -479,7 +481,9 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
         | kind::ONCE
         | kind::CORO
         | kind::CORO_SHIM
-        | kind::TRACK => r.word()?,
+        | kind::TRACK
+        | kind::CORO_MOVE
+        | kind::CORO_MOVE_SHIM => r.word()?,
         kind::DROP => r.ty(0)?,
         _ => return None,
     };

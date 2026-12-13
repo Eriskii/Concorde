@@ -159,11 +159,16 @@ pub mod ty {
 /// `(UINT0 + flavor, yield)` instead of a closure kind (`INT0 + 0..3`), and whose signature is `fn(resume) -> return`.
 /// They implement `Coroutine<resume>` (`PLAIN`), `Future` (`ASYNC`), `Iterator` (`GEN`) or `AsyncIterator`
 /// (`ASYNC_GEN`), never the `Fn*` traits, `Copy` or `Clone` (`Tcx::coro_of`).
+/// An `async` closure's body has the marker `(UINT0 + ASYNC, (), INT0 + CL_BODY)`; the future an `FnOnce` /
+/// `AsyncFnOnce` call of such a closure returns is `CL_MOVE` (the body's def and signature, upvars `(closure, args)`):
+/// it owns the closure and calls the body on it (rustc's by-move body).
 pub mod coro {
     pub const PLAIN: u32 = 0;
     pub const ASYNC: u32 = 1;
     pub const GEN: u32 = 2;
     pub const ASYNC_GEN: u32 = 3;
+    pub const CL_BODY: u32 = 1;
+    pub const CL_MOVE: u32 = 2;
 }
 
 /// Header word of a `FN_PTR` list: bit 0 `unsafe`, bit 1 C-variadic, bits 8.. ABI code (`abi::*`).

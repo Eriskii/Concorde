@@ -72,7 +72,9 @@ pub fn complete_closures(tcx: &mut Tcx, t: u32, map: &FxMap<u32, (u32, u32)>, me
     }
     let new: Vec<u32> = kids.iter().map(|&k| complete_closures(tcx, k, map, memo)).collect();
     let mut r = if new == kids { t } else { tcx.rebuild(t, &new) };
-    if r & CONST_TAG == 0 && tcx.kind(r) == tk::CLOSURE {
+    // The by-move future of an `async` closure (`coro::CL_MOVE`) shares its body's def, not its kind and upvars.
+    let by_move = |tcx: &Tcx, r: u32| tcx.coro_of(r).is_some_and(|c| c.cl == concorde_ty::consts::coro::CL_MOVE);
+    if r & CONST_TAG == 0 && tcx.kind(r) == tk::CLOSURE && !by_move(tcx, r) {
         let e = tcx.ent(r);
         if let Some(&(kind, ups)) = map.get(&e[1]) {
             let mut a = tcx.list(e[2]).to_vec();
@@ -258,7 +260,7 @@ impl Chk<'_> {
                     let y = self.resolve(c.yield_);
                     let y = self.norm_now(bi, y);
                     let y = complete_closures(&mut self.s.tcx, y, &map, &mut memo);
-                    self.s.tcx.tuple(&[ty::UINT0 + c.flavor, y])
+                    c.marker(&mut self.s.tcx, y)
                 }
                 None => ty::INT0 + info.kind as u32,
             };

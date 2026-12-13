@@ -9,7 +9,7 @@
 //! clears the part flags; an assignment to a part drops its old value only if it was not moved out.
 
 use crate::R;
-use crate::fx::{Fx, Pl};
+use crate::fx::{DropEnt, Fx, Pl};
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
@@ -357,6 +357,18 @@ impl Fx<'_, '_, '_> {
                 });
                 for (i, &p) in pats.iter().enumerate() {
                     if Some(i) == rest {
+                        // A by-value `rest @ ..` moves the elements it covers, each its own path.
+                        if self.nk(p) == k::PAT_IDENT && self.cx.needs_drop(et) {
+                            let m = n.saturating_sub(pats.len() as u64 - 1);
+                            let sub = self.nty(p).unwrap_or(0);
+                            if sub != 0 && self.binding_mode(p, sub).is_ok_and(|b| b == 0) {
+                                for j in i as u64..i as u64 + m {
+                                    path.push(j as u32);
+                                    out.push(path.clone());
+                                    path.pop();
+                                }
+                            }
+                        }
                         continue;
                     }
                     let ei = match rest {
@@ -532,24 +544,67 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                     items.push((start, n as u32, false));
-                    for (lo, hi, keep) in items.into_iter().rev() {
+                    let mut seq = vec![];
+                    for (lo, hi, _) in items.into_iter().rev() {
                         for i in lo..hi {
-                            if keep {
-                                prefix.push(i);
-                                let r = self.drop_parts(pl.at(i * size), e, prefix, parts);
-                                prefix.pop();
-                                r?;
-                            } else {
-                                self.drop_value(pl.at(i * size), e)?;
-                            }
+                            let mut path = prefix.clone();
+                            path.push(i);
+                            seq.push((pl.at(i * size), e, path));
                         }
                     }
+                    self.drop_ladder(seq, parts)?;
                     self.enter(end);
                 }
                 _ => {}
             }
         }
         self.enter(skip);
+        Ok(())
+    }
+
+    /// `drop_parts` of each of `seq` (place, type, path) in order, as rustc's drop ladder: while one is dropped, the
+    /// ones after it are entries (their moved parts left out), so a panic in one drop still drops the rest.
+    fn drop_ladder(&mut self, seq: Vec<(Pl, u32, Vec<u32>)>, parts: &[(Vec<u32>, Slot)]) -> R<()> {
+        let mut ladder: Vec<Option<DropEnt>> = vec![None; seq.len()];
+        if self.unwinds && seq.len() > 1 {
+            for (j, (p, t, path)) in seq.iter().enumerate().rev() {
+                if !self.cx.needs_drop(*t) {
+                    continue;
+                }
+                let flag = self.flag_slot();
+                match parts.iter().find(|(q, _)| q == path) {
+                    Some(&(_, moved)) => {
+                        let z = self.konst(TY_I8, 0);
+                        let c = self.b.cmp_new(OP_ICMP_EQ, TY_I8, moved, z);
+                        self.b.copy(TY_I8, flag, c);
+                    }
+                    None => {
+                        let one = self.konst(TY_I8, 1);
+                        self.b.copy(TY_I8, flag, one);
+                    }
+                }
+                let d = path.len();
+                let deeper: Vec<(Vec<u32>, Slot)> = parts
+                    .iter()
+                    .filter(|(q, _)| q.len() > d && q.starts_with(path))
+                    .map(|(q, f)| (q[d..].to_vec(), *f))
+                    .collect();
+                if !deeper.is_empty() {
+                    self.part_flags.insert(flag, deeper);
+                }
+                let e = self.new_ent(*p, *t, flag);
+                self.temps.push(e);
+                ladder[j] = Some(e);
+            }
+        }
+        for (j, (p, t, mut path)) in seq.into_iter().enumerate() {
+            if let Some(e) = ladder[j] {
+                let z = self.konst(TY_I8, 0);
+                self.b.copy(TY_I8, e.flag, z);
+                self.temps.retain(|x| x.seq != e.seq);
+            }
+            self.drop_parts(p, t, &mut path, parts)?;
+        }
         Ok(())
     }
 
@@ -560,21 +615,22 @@ impl Fx<'_, '_, '_> {
         t: u32,
         vi: usize,
         fs: &[u32],
-        prefix: &mut Vec<u32>,
+        prefix: &[u32],
         parts: &[(Vec<u32>, Slot)],
     ) -> R<()> {
         let pack = match self.cx.kind_of(t) {
             Kind::Adt(a) => a.repr.pack,
             _ => None,
         };
+        let mut seq = vec![];
         for (fi, &ft) in fs.iter().enumerate() {
             let fp = self.field_pl(pl, t, vi, fi)?;
             let fp = if self.cx.needs_drop(ft) { self.aligned_field(fp, ft, pack)? } else { fp };
-            prefix.push(fi as u32);
-            let r = self.drop_parts(fp, ft, prefix, parts);
-            prefix.pop();
-            r?;
+            let mut path = prefix.to_vec();
+            path.push(fi as u32);
+            seq.push((fp, ft, path));
         }
+        self.drop_ladder(seq, parts)?;
         Ok(())
     }
 }

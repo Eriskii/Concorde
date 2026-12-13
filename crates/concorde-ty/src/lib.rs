@@ -36,7 +36,8 @@ pub use pipeline::{
 pub use reserve::Reserve;
 pub use tables::{Limits, Lowered};
 
-/// Width of one list row in the lowering rounds (elements); mirrors `LK` in `shaders/common.metal`.
+/// Width of one list row of the predicates (elements), and the identity lists' average room per owner (a list is placed
+/// by a scan and may be longer); mirrors `LK` in `shaders/common.metal`.
 pub const LK: usize = 32;
 /// A W node's row of list elements holds its kid count plus this many; mirrors `ROW_SLACK` in `shaders/lower.metal`.
 pub const ROW_SLACK: usize = 8;
@@ -159,7 +160,7 @@ pub const LIBS: &[Lib] = &[
             ("common.metal", COMMON),
             ("generics.metal", include_str!("../shaders/generics.metal")),
         ],
-        kernels: &["ty_param_req", "ty_param_fin", "ty_ident_req", "ty_ident_fin"],
+        kernels: &["ty_param_req", "ty_param_fin", "ty_ident_len", "ty_ident_req", "ty_ident_fin"],
     },
     Lib {
         label: "concorde-ty/lower",

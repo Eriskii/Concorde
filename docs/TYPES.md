@@ -1733,16 +1733,65 @@ Further items of check7's (rule numbers 320-339 being used up):
     or array the pointee's autoderef chain reaches (`&boxed as &[_]` with `boxed: Box<[i32]>`, a `Vec<T>`): rustc's
     cast check coerces first (tests/ui `iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`). The lowerer makes
     the dereferences (`LOWER.md`, "lower6").
-541. **Closures are looked up by def or node, never by path** (`closure_node`: closure def -> its `E_CLOSURE` node;
-    `typed.rs`, `capture.rs`): two closures may have one def path (`fn f` declared in two blocks of one body, each with
-    a closure: `main::f::{closure#0}` twice), and the lookups by path gave the second the first's def and info, so a
-    closure type named a def no typed body listed ("unknown closure", tests/ui `closures/many-closures.rs`).
 
 Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
 recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
 object lifetime defaults from an ADT's `T: 'a` bounds, the late-bound regions of fn items (a fn item reified without a
 fn pointer type to coerce to, e.g. the least upper bound of two fn items, gets a pointer without bound regions), and
 closures' signatures; signatures longer than 12 positions of 10 steps are one `[OVERFLOW]` signature.
+
+### Real crates (agent "corpus", 2026-12-13; rules 460-479 are corpus's)
+
+460. **An array literal without an expectation coerces its elements in order** (`genr.rs`, `surely_unexpected`; the
+    elements' coercion sites take `c = 4`, the `if` arms' mode): the initializer of a `let` without a type, a method
+    receiver, the base of a field access or of indexing, a `for` iterator, a `match` scrutinee and an expression
+    statement (through parentheses and borrows) are checked by rustc with no expected type, so `check_expr_array`'s
+    `CoerceMany` meets the elements with a fresh variable in order: the first decides, a later `&String` deref-coerces
+    to a first `&str`, a first `&String` meets a later `&str` as `&str` (rule 327), fn items meet as a fn pointer.
+    The elements waited (phase 0) for an expected element type that never came, so a method call on an element
+    (`let s = &a[0]; s.len()`, `for s in a.iter() { s.len() }`) was probed in phase 1 on `&_` and took
+    `ExactSizeIterator::len` (cargo corpus c06_either, c09_semver; c17_indexmap's keys were garbage). Other array
+    literals keep waiting for their expectation (`let a: [&dyn T; 2] = [&x, &y]`, arguments, fields, returns).
+461. **An overloaded `*x` on a type with unknowns is an obligation; a selection's projection where-clauses are nested
+    obligations too** (`fire_ops.rs`, `fire_deref`; `fire.rs`, `nested_obligations`): `*x` through `Deref` registers
+    `T: Deref` as a pending obligation when `T` holds variables (it was selected once and forgotten), and the
+    projection predicates of a selected impl (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`) are queued like
+    its trait predicates when they hold variables. once_cell's `Lazy::new(|| 6 * 7)` (`Lazy<T, F = fn() -> T>`, the
+    default unused in an expression path) derefs through `impl<T, F: FnOnce() -> T> Deref`: `T` was never decided
+    ("layout of Lazy<_, {closure}>"; cargo corpus c16_once_cell_lazy_static).
+462. **A signature's anonymous const of an item declared in a body sees the items declared beside it**
+    (`prep/bodies.rs`, `block_item_paths`): the query sets resolve such a const (`static LOCKS: [L; LEN]` in a fn,
+    crossbeam-utils' `atomic_cell::lock`) in the module; a one-segment value path left unresolved is looked up among
+    the consts and statics whose parent is a body holding the item, the innermost first. By name, so an item of an
+    inner block shadowing one of an outer block of the same fn is not told apart (both have the fn as parent).
+463. **An undecided projection inside a normalization is not a failure** (concorde-ty `solve_cpu/step_proj.rs`,
+    `step_norm` and the projection's own normalization): a nested alias whose answer is ambiguous or an impl parameter
+    only the goal's variables determine (`Why::Unbound`) makes the whole answer that, not `Err(Child)`.
+    `<Map<{opaque}, ?F> as IntoIterator>::Item` before the closure meets `?F` failed, so the pending projection was
+    dropped as a mismatch and `Vec<u32>: Extend<?A>` stayed ambiguous (aho-corasick's `nfa::contiguous` `write`:
+    `dst.extend(nnfa.iter_matches(sid).map(|pid| pid.as_u32()))`).
+464. **Shallow resolution compresses variable chains** (`infer.rs`, `Infer::shallow`): every variable on the chain is
+    bound to its end. The roots are unification's, so nothing resolves differently; the element variable of an array
+    literal of thousands of literals (unicode-ident's `static LEAF: Align64<[u8; 8064]>`) was chained through every
+    element's, longer than `resolve_all` follows (4096 links), and the static's type kept `[_; 8064]`.
+465. **A by-value pick that only the receiver's unknowns make fit waits for them** (`probe.rs`, `other_mode_fits`):
+    in phase 0, when an inherent method fits the adjusted receiver by value while the receiver still holds variables
+    and another inherent candidate fits it autoref'd, the probe is ambiguous (rustc has checked the receiver before
+    the call, so its type is known there). alloc's `Handle<.., Internal, Edge>::insert` calls
+    `insertion_edge.insert_fit(key, val, edge)` on a `match` of two `Handle::new_edge(..)` arms and took the leaf
+    impl's `insert_fit(self, k, v)` over the internal impl's `insert_fit(&mut self, k, v, edge)`: the edge of the
+    node split off was never written, so every `BTreeMap` whose internal node split (89 sequential keys) crashed, and
+    so did `Command`'s environment map under Cargo (build scripts of anyhow, thiserror, proc-macro2). The oracle's
+    semantic mismatches went from 127 to 117.
+
+(Rules 420-439: agent "lower5".)
+
+420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**
+    (`genr.rs`, `tuple_expected`; rustc's `check_expr_addr_of`, `check_expr_tup`): in `&[(1, &[7, 8, 9]), (2, &[5])]`
+    against `&[(u64, &[u8])]` the first tuple (an array's first element has the array's expectation, rule 62) had none,
+    so its `&[7, 8, 9]` was a `&[i32; 3]`: the static's value had length 1 and 4-byte elements, a `&[u8]` before a `u8`
+    read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
+    M4 `f54_borrowed_tuple_arrays`.
 
 ## T5: const eval
 

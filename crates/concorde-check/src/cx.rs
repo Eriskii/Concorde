@@ -254,6 +254,9 @@ pub struct Chk<'w> {
     pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
     pub closure_path: FxMap<u32, String>,
+    /// Closure stand-in def -> its `E_CLOSURE` node (global): closures are found by it, not by their path, which two
+    /// crates of one name (two versions) share.
+    pub closure_g: FxMap<u32, u32>,
     pub probe_ambiguous: bool,
     /// `solve_trait` evaluates nested obligations too (index and operator goals).
     pub use_eval: bool,
@@ -267,9 +270,6 @@ pub struct Chk<'w> {
     /// The body block of an `async` closure with a return type (`async |x| -> T { .. }`) -> `T`, its value's type.
     pub async_ret: FxMap<u32, u32>,
     pub closures: Vec<(u32, String)>,
-    /// Closure def -> its `E_CLOSURE` node (global). Two closures may have one path (`fn f` declared in two blocks of
-    /// one fn, each with a closure): look closures up by def or node, never by path.
-    pub closure_node: FxMap<u32, u32>,
     /// Blocks whose tail is a coercion site to the block's (expected) type.
     pub tail_coerce: Vec<bool>,
     /// Per node: pattern adjustments (references peeled by default binding modes).

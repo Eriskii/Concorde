@@ -147,7 +147,7 @@ impl Fx<'_, '_, '_> {
                 // Lane `idx` (a `u32`, constant or not) read through the vector's address.
                 let idx = self.sc(vals[1].0, TY_I32)?;
                 let i64_ = self.int_conv(idx, TY_I32, TY_I64, false);
-                let base = self.addr(a);
+                let base = self.addr_as(a, crate::coro_live::EV_USE);
                 let p = self.scaled_ptr(base, i64_, esz);
                 let d = self.tmp(ety);
                 self.b.load(ety, d, p, 0);
@@ -159,7 +159,7 @@ impl Fx<'_, '_, '_> {
                 let out = self.obj(vtl.size, vtl.align);
                 self.copy(out, a, vtl.size);
                 let i64_ = self.int_conv(idx, TY_I32, TY_I64, false);
-                let base = self.addr(out);
+                let base = self.addr_as(out, crate::coro_live::EV_PART);
                 let p = self.scaled_ptr(base, i64_, esz);
                 self.b.store(ety, p, x, 0);
                 return Ok(Some(self.load_v(out, &vtl)));

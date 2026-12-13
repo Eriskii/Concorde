@@ -21,7 +21,18 @@ const MAX_NESTING: usize = 32;
 /// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
 /// macros are expanded and the splice emits the body in place of those children.
 pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
-    let roots: std::collections::HashSet<u32> = ex.crates.iter().map(|c| c.root).collect();
+    unparsed_leaves_but(ex, from, &[])
+}
+
+/// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id).
+fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
+    let roots: std::collections::HashSet<u32> = ex
+        .crates
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| !skip.get(*c).copied().unwrap_or(false))
+        .map(|c| c.1.root)
+        .collect();
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);
     let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
@@ -220,12 +231,26 @@ pub fn expand_all(
     early: Option<Early>,
     room: Option<(usize, usize)>,
 ) -> Result<BodyStats, String> {
+    expand_all_but(ex, syn, gpu, early, room, &[])
+}
+
+/// `expand_all` but the bodies of the crates `skip` marks (by expander crate id), which a later call does: a program's
+/// front parses and expands every body that cannot depend on its proc macros' outputs while its macro host is still
+/// being built (`run_with`).
+pub fn expand_all_but(
+    ex: &mut Expander,
+    syn: &mut Syn,
+    gpu: Option<Gpu>,
+    early: Option<Early>,
+    room: Option<(usize, usize)>,
+    skip: &[bool],
+) -> Result<BodyStats, String> {
     let (mut early, mut room) = (early, room);
     let mut total = BodyStats::default();
     let mut from = 0;
     for _ in 0..MAX_NESTING {
         let span = concorde_cpu::trace::span("bodies: find leaves");
-        let leaves = unparsed_leaves(ex, from);
+        let leaves = unparsed_leaves_but(ex, from, skip);
         drop(span);
         if leaves.is_empty() {
             break;

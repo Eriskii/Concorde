@@ -88,8 +88,9 @@ impl Fx<'_, '_, '_> {
         } else {
             // Doubling copies of what is filled so far (elements `[0, k)` to `[k, 2k)`, then `[0, 2k)` to `[2k, 4k)`,
             // ..): about log2(len) copies of sizes known here, where a loop copied one element per iteration (200M
-            // steps of const evaluation for `[42u8; 32 << 20]`, tests/ui `mir/mir_heavy_promoted.rs`).
-            let base = self.addr(p);
+            // steps of const evaluation for `[42u8; 32 << 20]`, tests/ui `mir/mir_heavy_promoted.rs`). (Filling the
+            // elements: a write, not a borrow.)
+            let base = self.addr_as(p, crate::coro_live::EV_PART);
             let from = crate::fx::Pl { b: crate::fx::Base::Ptr(base), off: 0, meta: None };
             let mut filled = 1u64;
             while filled < len {

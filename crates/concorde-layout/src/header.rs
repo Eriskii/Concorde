@@ -26,8 +26,8 @@ pub struct HeaderCx<'a> {
     pub shapes: FxMap<u32, Rc<Adt<u32>>>,
     pats: Vec<(u32, Option<u128>, u128)>,
     pub stats: Stats,
-    /// Coroutine types whose body area lowering has measured: type -> bytes (`Kind::Coroutine`).
-    pub coro_body: FxMap<u32, u64>,
+    /// Coroutine types whose body lowering has measured: type -> what it saves (`Kind::Coroutine`).
+    pub coro_body: FxMap<u32, std::rc::Rc<crate::calc_coro::CoroShape>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -280,7 +280,7 @@ impl TyCx for HeaderCx<'_> {
                     _ => vec![],
                 };
                 match self.coro_body.get(&t) {
-                    Some(&n) => Kind::Coroutine(ups, n),
+                    Some(n) => Kind::Coroutine(ups, n.clone()),
                     None => Kind::Bad("coroutine whose body has not been measured".into()),
                 }
             }

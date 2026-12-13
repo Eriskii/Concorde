@@ -346,9 +346,11 @@ impl Fx<'_, '_, '_> {
             }
             "discriminant_value" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
-                // Only an enum has one: any other type's discriminant is 0 (rustc; `mem::discriminant(&1)`).
-                let is_enum = self.cx.tkind(pt) == tk::ADT
-                    && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM;
+                // Only an enum and a coroutine (its state) have one: any other type's discriminant is 0 (rustc;
+                // `mem::discriminant(&1)`).
+                let is_enum = (self.cx.tkind(pt) == tk::ADT
+                    && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM)
+                    || self.cx.tcx().coro_of(pt).is_some();
                 if !is_enum {
                     let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
                     return Ok(V::Sc(self.konst(ty, 0), ty));

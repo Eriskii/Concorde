@@ -18,6 +18,10 @@ pub enum Base {
     /// An aggregate frame object at this offset into the function's far area, which `finish` puts above every slot
     /// (so narrow slots stay within the direct reach of their accesses, `IR.md` "Frame"); reached by `FrameAddr`.
     Far(u32),
+    /// An object of a coroutine body (`CoroFx::objs`): its upvars, its tag and every object it makes. Where it lives
+    /// (the coroutine, or the frame) is decided when the body is finished (`coro_live.rs`); every access computes its
+    /// address with an op `finish` patches.
+    Obj(u32),
 }
 
 /// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
@@ -63,19 +67,62 @@ pub struct CloEnv {
     pub offs: Vec<u32>,
 }
 
-/// The body of a coroutine being lowered (`coro.rs`): its objects live in the coroutine's body area, its frame is saved
-/// there while it is suspended.
+/// An object of a coroutine body (`Base::Obj`): its size, alignment and largest niche (a local's, at its offset 0).
+#[derive(Clone, Copy)]
+pub struct CoroObj {
+    pub size: u32,
+    pub align: u32,
+    pub niche: Option<concorde_layout::abi::Niche>,
+    /// The statement being lowered when it was made (`CoroFx::stmt_objs` depth; `u32::MAX`: none), and whether its
+    /// storage already ends somewhere (a local's scope, a statement, an extended temporary's scope).
+    pub stmt: u32,
+    pub scoped: bool,
+}
+
+/// The body of a coroutine being lowered (`coro.rs`): what it saves while suspended is what is live across each
+/// suspension point, laid out as rustc lays out coroutines (`coro_live.rs`).
 pub struct CoroFx {
     pub flavor: u32,
-    /// The coroutine (the first parameter), and a pointer to its body area (set again at every entry).
+    /// The coroutine (the first parameter).
     pub env: Slot,
-    pub stor: Slot,
-    pub state_off: u32,
-    pub stor_off: u32,
-    /// Bytes of the body area the body's objects take so far (`obj`), and whether one wanted more than 16-byte
-    /// alignment (an error at the end).
-    pub stor_size: u32,
+    /// Whether one object wanted more than 16-byte alignment (an error at the end).
     pub too_aligned: bool,
+    /// Borrows may live across a suspension (`static` coroutines, `async` bodies): a borrowed object is live until
+    /// its storage ends (rustc's `movable`).
+    pub immovable: bool,
+    /// The objects: the upvars (`0..n_up`), the tag (`n_up`), then what the body makes (`Fx::obj`).
+    pub objs: Vec<CoroObj>,
+    pub n_up: u32,
+    /// Ops that compute an object's address (`AddI` from the coroutine; `finish` makes it `FrameAddr` for an object
+    /// in the frame): (op index, object, offset into it).
+    pub addr_ops: Vec<(usize, u32, u32)>,
+    /// What the body does to its objects, by op (`coro_live::EV_*`): (op index, kind, object), in emission order.
+    pub events: Vec<(u32, u8, u32)>,
+    /// Stores of the tag (an `I32` value; `finish` gives the store the tag's type).
+    pub tag_ops: Vec<usize>,
+    /// Per suspension point: the block that saves what is live there (emitted by `finish`) and the one that returns
+    /// after it, the blocks that restore it before going on (resume) or dropping (drop mode), and the drop path's first
+    /// block.
+    pub saves: Vec<(Block, Block)>,
+    pub restores: Vec<(Block, Block)>,
+    pub drop_paths: Vec<Block>,
+    /// A slot that holds 0 on every entry (`finish` makes branches on drop flags whose value is known use it).
+    pub zero: Slot,
+    /// Objects whose storage ends when the scope at that depth ends (locals, awaited futures).
+    pub scoped: Vec<(u32, usize)>,
+    /// The drop flags (a saved one is a `bool`, as rustc's), when the body is finished.
+    pub flag_slots: Vec<Slot>,
+    /// The first captures that are the parameters of an `async fn` (or `async` closure) and the locals they move into
+    /// (`own_captures_in`); a use of such a capture names its local.
+    pub param_caps: usize,
+    pub cap_local: FxMap<usize, Pl>,
+    /// Per statement being lowered (innermost last), the borrowed temporaries made in it: their storage ends with it
+    /// (rustc's temporary scope), unless a `let` initializer extends them.
+    pub stmt_objs: Vec<Vec<u32>>,
+    /// The objects each `EV_DEADALL` keeps (`coro_dead_all_but`).
+    pub keeps: Vec<Vec<u32>>,
+    /// A `super let` is being lowered: its bindings' storage does not end with their block.
+    pub super_let: bool,
     /// The resume argument (over its parameter) and its type.
     pub arg: Pl,
     pub arg_ty: u32,
@@ -85,14 +132,9 @@ pub struct CoroFx {
     /// path).
     pub resumes: Vec<Block>,
     pub suspend_live: Vec<Vec<DropEnt>>,
-    /// The frame ranges saved while suspended: `[lo0, hi0)` below the parameters (the narrow-slot pool of a retry),
-    /// `[lo1, end)` above them.
-    pub snap: (u32, u32, u32),
-    /// Ops patched by `finish`: (op index, `coro::PATCH_*`).
-    pub patches: Vec<(usize, u8)>,
-    /// Slots every suspension and resumption reuses: the saved frame's address and the frame's, twice, and a state
-    /// constant (a coroutine with many suspend points would otherwise push narrow slots out of reach).
-    pub scratch: [Slot; 5],
+    /// Slots every suspension and resumption reuses: an address and a state constant (a coroutine with many suspend
+    /// points would otherwise push narrow slots out of reach).
+    pub scratch: [Slot; 2],
     /// The resume fn's result (`CoroutineState<Y, R>`, `Poll<R>`, `Option<Y>`), the yield and the return types.
     pub state_ty: u32,
     pub yield_ty: u32,
@@ -104,7 +146,7 @@ pub struct CoroFx {
     pub start_ents: Vec<DropEnt>,
     /// The coroutine node (the location of its resumed-after panics).
     pub node: u32,
-    /// The type being lowered (`body area` measured or checked against the layout).
+    /// The type being lowered (what it saves is measured, or checked against the measurement).
     pub cty: u32,
 }
 
@@ -185,6 +227,9 @@ pub struct Fx<'c, 'a, 'm> {
     /// Drop entries (by flag) that drop a value's fields without its `Drop::drop`: an enum's, guarding the call of
     /// its `Drop::drop` in its drop glue (`drop_fields`).
     pub fields_only: Vec<Slot>,
+    /// The entries being dropped (`drop_ent`, by `seq`): a call of their drop unwinds to the entries after them, as
+    /// rustc's drop of a place unwinds to the rest of its scope (their flags are cleared anyway).
+    pub dropping: Vec<u32>,
     /// Per local, the paths the body may move out of (`moves.rs`, computed at the first declaration).
     pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
     /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
@@ -298,6 +343,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             temp_moved: FxMap::default(),
             box_temps: Vec::new(),
             fields_only: vec![],
+            dropping: vec![],
             move_cands: None,
             part_flags: FxMap::default(),
             unwinds,
@@ -428,6 +474,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.emit_panics()?;
         self.emit_pads()?;
         self.b.place(self.init_blk);
+        if let Some(c) = self.coro.as_mut() {
+            c.flag_slots = self.flags.clone();
+        }
         for f in std::mem::take(&mut self.flags) {
             let z = self.b.konst_new(TY_I8, 0);
             self.b.copy(TY_I8, f, z);
@@ -441,7 +490,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             }
         }
         if self.coro.is_some() {
-            self.coro_patch()?;
+            self.coro_finish()?;
         }
         self.b.finish();
         Ok(())
@@ -481,17 +530,32 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// they are dropped, so a panic in one drop still drops the others (each drop clears its flag first).
     pub fn pop_scope(&mut self) -> R<()> {
         let ents = self.scopes.last().cloned().unwrap_or_default();
-        for e in ents.iter().rev() {
-            self.drop_ent(*e)?;
-        }
+        self.drop_in_order(ents.iter().rev().copied())?;
         self.pop_scope_quiet();
+        Ok(())
+    }
+
+    /// Drops `ents` in this order. Each stays an entry until it is dropped (a panic in one drop still drops the ones
+    /// after it), and is no entry of the landing pads of the drops after it (its flag is cleared anyway): rustc's drop
+    /// of a place unwinds to the drops that come after it.
+    pub fn drop_in_order(&mut self, ents: impl IntoIterator<Item = DropEnt>) -> R<()> {
+        let mark = self.dropping.len();
+        for e in ents {
+            self.drop_ent(e)?;
+            self.dropping.push(e.seq);
+        }
+        self.dropping.truncate(mark);
         Ok(())
     }
 
     /// Pops the innermost scope without dropping anything.
     pub fn pop_scope_quiet(&mut self) -> Vec<DropEnt> {
         self.tail_level = self.level_stack.pop().flatten();
-        self.scopes.pop().unwrap_or_default()
+        let ents = self.scopes.pop().unwrap_or_default();
+        if self.coro.is_some() {
+            self.coro_scope_end(self.scopes.len(), &ents);
+        }
+        ents
     }
 
     /// A loop (or labeled block) context starting now.

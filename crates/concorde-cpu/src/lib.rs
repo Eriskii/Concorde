@@ -35,7 +35,7 @@ pub use barrier::{Barrier, idle_spin, spin_or_yield};
 pub use fx::{Fx, FxMap, FxSet};
 pub use pages::{PageBuf, page_size, prefault, prefaulted_regions, round_up_page};
 pub use pool::{Pool, PoolConfig, shared_pool};
-pub use qos::{Qos, after_boot, boot_done, lower_current_thread_priority, note_boot_done};
+pub use qos::{Qos, after_boot, boot_done, lower_current_thread_priority, note_boot_done, set_beside};
 pub use queue::{Row, UnitQueue};
 pub use raw::{Owned, RawSlice};
 pub use recycle::{recycle_start, recycle_stop};

@@ -230,11 +230,12 @@ impl Chk<'_> {
         let mut memo: FxMap<u32, u32> = FxMap::default();
         let mut cl_caps: FxMap<u32, Vec<CapT>> = FxMap::default();
         let mut cl_def: FxMap<u32, u32> = FxMap::default();
-        let def_of: FxMap<u32, u32> = self.closure_node.iter().map(|(&d, &g)| (g, d)).collect();
         for &g in &gs {
             let bi = self.body_of(g);
             let info = self.cl_info[&g].clone();
-            let Some(&def) = def_of.get(&g) else { continue };
+            let Some(def) = self.closures.iter().find(|c| self.closure_g.get(&c.0) == Some(&g)).map(|c| c.0) else {
+                continue;
+            };
             let mut caps = vec![];
             let mut fields = vec![];
             for c in &info.caps {

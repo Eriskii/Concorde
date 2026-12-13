@@ -7,9 +7,10 @@ use crate::driver::Expander;
 use crate::tok::*;
 use concorde_lex::TokenFlags;
 
-/// The expander answering the host.
+/// The expander answering the host while the macro invoked at `node` runs.
 pub(crate) struct Services<'a> {
     pub ex: &'a mut Expander,
+    pub node: u32,
 }
 
 /// `text`'s tokens as `PmTok`s (spans `span`), or the lexer's complaint.
@@ -177,4 +178,146 @@ impl PmServices for Services<'_> {
         let v = lex_toks(self.ex, text, PmSpan::default()).ok()?;
         (v.len() == 1 && v[0].tag == tag::IDENT && !v[0].raw).then(|| text.to_string())
     }
+
+    fn expand_expr(&mut self, toks: &[PmTok]) -> Option<Vec<PmTok>> {
+        let ex = &mut *self.ex;
+        let krate = if self.node == crate::arena::NONE { 0 } else { ex.crate_of(self.node) };
+        // Scratch tokens, dropped before the answer: the invocation's own output must follow the tokens before it.
+        let scratch = ex.toks.len();
+        let r = expand_expr_in(ex, self.node, krate, toks);
+        ex.truncate_toks(scratch);
+        ex.last_format = None;
+        r
+    }
+
+    fn span_parent(&mut self, s: PmSpan) -> Option<PmSpan> {
+        let ex = &*self.ex;
+        let c = *ex.hyg.ctx.get(s.ctx as usize).filter(|_| s.ctx != 0)?;
+        let e = *ex.hyg.expn.get(c.expn as usize)?;
+        let lo = e.call_tok as usize;
+        if lo >= ex.toks.len() {
+            return None;
+        }
+        // rustc's call site is the whole invocation: `path!(..)` through its closing delimiter, else (an attribute's
+        // or a derive's path) the path token.
+        let a = ex.pm_span(lo);
+        let b = ex.pm_span(invocation_end(ex, lo));
+        let hi = if b.file == a.file && b.hi > a.hi { b.hi } else { a.hi };
+        Some(PmSpan { lo: a.lo, hi, ctx: e.call_ctx, file: a.file })
+    }
+}
+
+/// `Services::expand_expr` in the token buffer: `toks` appended, their macro calls expanded.
+fn expand_expr_in(ex: &mut Expander, node: u32, krate: u16, toks: &[PmTok]) -> Option<Vec<PmTok>> {
+    let (mut lo, mut hi) = ex.pm_append(toks, krate).ok()?;
+    // A macro call: expanded, and its output again while it is one (`concat!`, `stringify!`, `env!`, `line!`,
+    // `macro_rules!` macros; not proc macros, whose host is busy running the macro that asks).
+    for _ in 0..EXPAND_EXPR_DEPTH {
+        let Some(c) = call_in(ex, lo, hi) else { break };
+        let m = ex.resolve_path(node, &c.segs, c.global)?;
+        let builtin = ex.macros[m as usize].builtin;
+        if ex.pm_is(m) || (builtin != 0 && crate::builtins::is_item(builtin)) {
+            return None;
+        }
+        let start = ex.toks.len();
+        let call = crate::builtins::Call { node, args: c.args, path_tok: c.path_tok };
+        ex.expand_call(m, &call, None, false).ok()?;
+        (lo, hi) = (start, ex.toks.len());
+    }
+    // A literal, through invisible groups, or a negative number.
+    let mut out = ex.pm_tokens(&[super::input::Piece::Run(lo, hi)]);
+    while out.len() >= 2
+        && out[0].tag == tag::OPEN
+        && out[0].kind == delim::NONE
+        && out.last().is_some_and(|t| t.tag == tag::CLOSE)
+    {
+        out.pop();
+        out.remove(0);
+    }
+    // As rustc makes them: the literal `Alone`, a minus before it `JointHidden`.
+    match out.as_mut_slice() {
+        [t] if t.tag == tag::LIT => t.spacing = spacing::ALONE,
+        [m, t] if m.tag == tag::OP && m.text == "-" && t.tag == tag::LIT && (t.kind == 2 || t.kind == 3) => {
+            m.spacing = spacing::JOINT_HIDDEN;
+            t.spacing = spacing::ALONE;
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Expansions `expand_expr` follows at most (a macro whose output calls itself).
+const EXPAND_EXPR_DEPTH: usize = 128;
+
+/// A call `path ! (..)`: its path's segments (symbol, token), whether the path is global, its path token and its
+/// arguments' tokens.
+struct CallIn {
+    segs: Vec<(u32, u32)>,
+    global: bool,
+    path_tok: u32,
+    args: (usize, usize),
+}
+
+/// The call that tokens `lo..hi` are (through invisible groups).
+fn call_in(ex: &Expander, mut lo: usize, mut hi: usize) -> Option<CallIn> {
+    let t = &ex.toks;
+    while hi > lo + 1 && t.flags[lo] & F_INVIS != 0 && t.flags[hi - 1] & F_INVIS != 0 {
+        lo += 1;
+        hi -= 1;
+    }
+    let global = t.kind.get(lo) == Some(&kind::PUNCT) && t.aux[lo] == b':' as u32;
+    let mut i = if global { lo + 2 } else { lo };
+    let mut segs = vec![];
+    while i < hi && t.kind[i] == kind::IDENT {
+        segs.push((t.aux[i], i as u32));
+        i += 1;
+        if i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.aux[i + 1] == b':' as u32 {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if segs.is_empty() || i + 2 >= hi || t.kind[i] != kind::PUNCT || t.aux[i] != b'!' as u32 {
+        return None;
+    }
+    let open = i + 1;
+    let path_tok = segs[0].1;
+    (kind::is_open(t.kind[open]) && invocation_end(ex, path_tok as usize) == hi - 1).then_some(CallIn {
+        segs,
+        global,
+        path_tok,
+        args: (open + 1, hi - 1),
+    })
+}
+
+/// The last token of the invocation whose path starts at token `lo`: the closing delimiter of `path ! (..)`, else `lo`.
+fn invocation_end(ex: &Expander, lo: usize) -> usize {
+    let t = &ex.toks;
+    let n = t.len();
+    let mut i = lo;
+    // The path: `a::b::c`.
+    while i < n && t.kind[i] == kind::IDENT {
+        i += 1;
+        if i + 2 < n && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.aux[i + 1] == b':' as u32 {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if i + 1 >= n || t.kind[i] != kind::PUNCT || t.aux[i] != b'!' as u32 || !kind::is_open(t.kind[i + 1]) {
+        return lo;
+    }
+    // The group after `!`: its matching closing delimiter (bounded by the buffer).
+    let mut depth = 0usize;
+    for j in i + 1..n {
+        if kind::is_open(t.kind[j]) {
+            depth += 1;
+        } else if matches!(t.kind[j], kind::CLOSE_PAREN | kind::CLOSE_BRACKET | kind::CLOSE_BRACE) {
+            depth -= 1;
+            if depth == 0 {
+                return j;
+            }
+        }
+    }
+    lo
 }

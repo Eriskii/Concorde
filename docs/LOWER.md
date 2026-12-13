@@ -316,12 +316,12 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
 ### Coroutines and async (2026-12-12, agent "async")
 
 `coro.rs`; the checker's side is `TYPES.md` rules 63-70. rustc lowers a coroutine through MIR (saved locals by liveness,
-a state enum overlapping them per suspend point); there is no MIR here, so the design keeps what is observable (values,
-drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
+a state enum overlapping them per suspend point); there is no MIR here. Since "lower5" the layout is rustc's ("Coroutine
+layouts as rustc's" below); the bullets here describe the body before that change where they mention its body area.
 
-- **The value**: the captures, a `u32` state, a body area (`Kind::Coroutine`, `concorde-layout` FORMAT.md). States as
-  rustc numbers them: 0 unresumed, 1 returned, 2 poisoned, `3 + k` suspended at suspend point k (`discriminant_value`
-  reads it). Creating one is `closure_expr` (captures, state 0).
+- **The value**: the captures, a tag (the state) and the saved locals as rustc lays them out (`Kind::Coroutine`,
+  `concorde-layout` FORMAT.md). States as rustc numbers them: 0 unresumed, 1 returned, 2 poisoned, `3 + k` suspended at
+  suspend point k (`discriminant_value` reads it). Creating one is `closure_expr` (captures, state 0).
 - **The body** is one function (`kind::CORO`), `(self, resume argument, mode)` (and an sret pointer before them).
   Every object of the body (`Fx::obj`: locals, temporaries, awaited futures, result buffers) lives in the body area,
   addressed from a slot set at every entry, so a borrow of a local survives a suspension and the object may move
@@ -346,11 +346,11 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **Shims**: `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine call `kind::CORO_SHIM`, which calls
   the body in mode 0; vtables (`Box<dyn Future>`) use the shim too. Drop glue of a coroutine calls the body in mode 1.
   A virtual call through a `Pin<&mut dyn ..>` receiver unwraps the `Pin` first (`call.rs`, `unwrap_newtype`).
-- **Layout by measurement**: the body area's size is what the lowering of the body allocates, so the first time a
-  shard lays out a type that contains a coroutine (`Cx::tl`, `measure_coros`), it lowers that coroutine's body into a
-  scratch module (`Cx::scratch_lower`: const evaluation's isolation, with the program's personality so landing pads
-  take their slots) and records the size; the real lowering of the body must arrive at the same size (an error
-  otherwise). A coroutine that holds itself by value (a recursive `async fn` without a box around the call's value)
+- **Layout by measurement**: what the body saves (its `CoroShape`, "lower5") comes from the lowering of the body, so
+  the first time a shard lays out a type that contains a coroutine (`Cx::tl`, `measure_coros`), it lowers that
+  coroutine's body into a scratch module (`Cx::scratch_lower`: const evaluation's isolation, with the program's
+  personality so landing pads take their slots) and records it; the real lowering of the body must arrive at the same
+  shape (an error otherwise). A coroutine that holds itself by value (a recursive `async fn` without a box around the call's value)
   is an error.
 - **Also**: `&RawWakerVTable::new(clone::<W>, ..)` is promoted (a `#[rustc_promotable]` const fn of constant
   arguments; fn items reified to pointers are constants): `Waker::from(Arc<impl Wake>)` handed out a dangling vtable.
@@ -376,9 +376,9 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **`async gen`**: the body returns `Poll<Option<Y>>`: `yield v` is `Ready(Some(v))`, a pending `.await` `Pending`,
   the end (and any resume after it: fused) `Ready(None)`; resumed after a panic,
   `panic_const_async_gen_fn_resumed_panic`.
-- **Not done**: async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future), a
-  `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns the body's future).
-- **Sizes as rustc's (not built; agent "async2")**: rustc's layout is the upvars, a tag (`u8` up to 256 states:
+- **Not done**: async drop (`async_drop_in_place`), a `dyn FnOnce` vtable of an `async` closure (its `ONCE` shim returns
+  the body's future).
+- **Sizes as rustc's (agent "async2"'s design; built by "lower5", below)**: rustc's layout is the upvars, a tag (`u8` up to 256 states:
   `fit_unsigned(3 + suspend points - 1)`), the saved locals live in more than one variant ("promoted", in the
   prefix), then per suspend point a variant of the locals live only there, overlapping; no niche
   (`largest_niche: None`, #63818). The saved locals are MIR locals that are storage-live and live (or borrowed) across
@@ -1163,6 +1163,65 @@ Regression programs `tests/m4/f62`-`f68`, `tests/m6/u17`, `tests/m7/d34`.
   different address in each (`match/match-ref-mut-stability`).
 - **Libtest from a module file**: the driver looks for `extern crate test;` (and `proc_macro`) in the program's module
   files too, not only its root (`numbers-arithmetic/saturating-float-casts.rs`).
+
+### Coroutine layouts as rustc's ("lower5", 2026-12-13)
+
+`coro_live.rs`, `concorde-layout` `calc_coro.rs`; m8 `c06_sizes`. A coroutine (a `#[coroutine]` closure, an `async`
+body, a `gen` block) is laid out as rustc lays it out, so `size_of_val` of a future or coroutine is rustc's: the
+upvars, a tag of the smallest unsigned integer that holds `3 + suspension points - 1` states, the saved locals live
+across more than one suspension point (or in conflict with a local of another point) in that prefix, each suspension
+point's other saved locals overlapping the other points' after it, no niche (#63818). This replaces the body area that
+held every object of the body plus a snapshot of the whole frame (`coroutine/discriminant`, `niche-in-coroutine`,
+`overlap-locals`, `resume-arg-size`, `size-moved-locals`, `async-fn-size-moved-locals`, `async-fn-size-uninit-locals`
+pass; the sizes of every case in them equal rustc's).
+
+- **Objects** (`Base::Obj`): in a coroutine body every object `Fx::obj` makes, its upvars and its tag are numbered;
+  every access computes the address with an `AddI` that `finish` patches: from the coroutine for an object saved
+  somewhere, a `FrameAddr` of frame room for any other. The lowering records what it does to each object
+  (`CoroFx::events`): reads, whole and partial writes (`write_kind`), borrows (`addr`; `addr_as` names the internal
+  uses that are not: an sret buffer is a write, a by-pointer argument copy a read, an array fill a partial write), the
+  end of its storage (a local's scope, `coro_scope_end`; a borrowed temporary's statement, or the scope a `let` extends
+  it to, `coro_stmt_end`; a dropped temporary or entry when it is all of its object, `coro_temp_end`; a `super let`'s
+  binding never), a move of all of a local (`note_move`), where it is made (`EV_ALLOC`: what it held before is dead),
+  and `let _ = local` (rustc's `PlaceMention`: a use). A drop path or landing pad ends the storage of everything but
+  the entries it drops (`EV_DEADALL`), each after its drop, as rustc's drop and unwind trees end every local's storage
+  on the way; so does the terminate pad.
+- **Control flow**: `finish` rebuilds the blocks from the placements (`FuncBuilder::placed`, tracked in coroutine bodies
+  only) with each suspension point leading to where it resumes and to its drop path (rustc's `Yield` edges); the
+  physical save, return, dispatch and restore code is not part of it (the save and restore blocks are emitted after the
+  analysis).
+- **Analysis** (rustc's `locals_live_across_suspend_points`, `compute_storage_conflicts`): constant propagation of 1-byte
+  slots decides the branches on drop flags whose value is known (they are folded: the branch tests a slot that is 0 on
+  every entry, or becomes a `Nop`), as drop elaboration keeps a flag only where a drop is conditional; liveness of frame
+  bytes (cut at every access's ends) and of objects; objects that need storage (written or borrowed, until a move out
+  of an unborrowed one or the end of their storage: `MaybeRequiresStorage`); borrowed objects (`MaybeBorrowedLocals`,
+  which counts drops). A suspension point saves the objects live there (for `static` coroutines and `async` bodies also
+  the borrowed ones) that need storage, and the frame bytes live there (values in flight, drop flags) minus the
+  parameters. Two saved objects conflict when they need storage after the events of one op or at a block's end (as
+  rustc observes statements after their early effects, never a bare block entry); frame bytes conflict with everything
+  (rustc's drop flags are always live). A read of an object whose storage may have ended is refused (an error, never a
+  lost value). `CoroShape` (the saved locals' sizes, alignments and niches, the locals per suspension point, the
+  conflicts) is what the scratch lowering measures (`measure_coros`) and the real lowering checks.
+- **Layout** (`calc_coro.rs`, a port of `rustc_abi::layout::coroutine`): eligibility (a local in more than one variant,
+  or the one with more conflicts of a conflicting pair, goes to the prefix; with fewer than two variants in use,
+  everything), the prefix laid out by `univariant` (reordered), each variant `Prefixed` after it.
+- **Code**: each suspension sets the tag (its store's type is patched to the tag's) and jumps to its save block, which
+  stores the live frame bytes into the coroutine and returns; the dispatch restores them before going on or dropping.
+  `discriminant_value` of a coroutine reads its tag (it was 0).
+- **Which drop flags are kept** follows from which drops share code, as in rustc's drop trees: the drop paths share the
+  drop of an entry followed by the same rest (the coroutine drop tree; the rest keep their depths for the pads of
+  those drops); a value being dropped, and the entries dropped before it on the same exit, are no entries of the
+  landing pads of the drops after it (`Fx::dropping`, `drop_in_order`: rustc's drop of a place unwinds to the drops
+  after it), nor is a `let`'s binding while its initializer runs (rustc schedules its drop afterwards); and in a block's
+  tail before 2024 an `.await` leaves a marker entry at the enclosing depth for rustc's `into_future` temporary, whose
+  storage ends every later unwind chain below the block's locals (`joined` in `async-fn-size-moved-locals`).
+- **`async fn` arguments** move from their upvars into locals of the body (`own_captures_in`, `CoroFx::cap_local`), as
+  rustc's desugaring does: both have room in the layout.
+- Not as rustc: a temporary without drop glue that is never borrowed has no end of storage (liveness alone decides);
+  slots live across a suspension are always in the prefix; Concorde's own temporaries (a scalar in flight, a pointer to
+  a place) are saved where rustc saves a MIR temporary of the same size, mostly.
+- **Debugging**: `CONCORDE_CORO_DEBUG=1` prints each coroutine's layout, saved locals and conflicts, `=2` also its ops
+  with their events and folded branches (and on an analysis error), `=3` the conflict observations.
 
 ## Intrinsics, shims and runtime pieces
 

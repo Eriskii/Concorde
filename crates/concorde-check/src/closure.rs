@@ -145,8 +145,8 @@ impl Chk<'_> {
         let def = self.w.defs.len() as u32 + NEXT_CLOSURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = format!("{prefix}::{{closure#{idx}}}");
         self.closure_path.insert(g, path.clone());
+        self.closure_g.insert(def, g);
         self.closures.push((def, path));
-        self.closure_node.insert(def, g);
         let upvars = self.mentions_upvars(bi, n);
         self.cl_upvars.insert(def, upvars);
         let mut args = self.identity_args(owner);

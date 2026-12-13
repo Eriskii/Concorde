@@ -21,6 +21,7 @@ pub mod canon;
 pub mod ceval;
 pub mod closure;
 pub mod coro;
+pub mod coro_live;
 pub mod cx;
 pub mod drop;
 pub mod dynobj;

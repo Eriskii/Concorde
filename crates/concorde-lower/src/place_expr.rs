@@ -181,9 +181,15 @@ impl Fx<'_, '_, '_> {
         let Some(clo) = &self.clo else { return Ok(None) };
         let Some(i) = clo.info.caps.iter().position(|c| c.var == var && c.projs == projs) else { return Ok(None) };
         let (kind, place_ty, field_ty) = (clo.info.caps[i].kind, clo.info.caps[i].place_ty, clo.info.caps[i].field_ty);
-        let (env, off) = (clo.env_ptr, clo.offs[i]);
+        let (env, offs) = (clo.env_ptr, clo.offs.clone());
         let pt = self.mono(place_ty)?;
-        let field = Pl { b: Base::Ptr(env), off, meta: None };
+        // An `async fn`'s parameter lives in a local of the body (`own_captures_in`).
+        if kind == VALUE
+            && let Some(&local) = self.coro.as_ref().and_then(|c| c.cap_local.get(&i))
+        {
+            return Ok(Some((local, pt)));
+        }
+        let field = self.cap_field(env, &offs, i);
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {

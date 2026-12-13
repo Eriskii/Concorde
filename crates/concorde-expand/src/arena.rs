@@ -44,6 +44,9 @@ pub mod k {
     pub const STMT_MACRO: u16 = 103;
     pub const E_LIT: u16 = 110;
     pub const E_BINARY: u16 = 113;
+    pub const E_ASSIGN: u16 = 114;
+    pub const E_ASSIGN_OP: u16 = 115;
+    pub const E_CAST: u16 = 122;
     pub const E_CALL: u16 = 116;
     pub const E_METHOD: u16 = 117;
     pub const E_TUPLE_FIELD: u16 = 119;

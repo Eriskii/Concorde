@@ -149,6 +149,7 @@ impl Loader {
             branches: Vec::new(),
             data: Vec::new(),
             diags: Vec::new(),
+            missing_mods: Vec::new(),
             stats: LoadStats::default(),
             st: State {
                 opts,

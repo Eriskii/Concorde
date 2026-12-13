@@ -105,10 +105,18 @@ error starting `builtins::EAGER`, the callers expand it in place instead, and `e
 argument by its expansion (`eager_args`, again while it is a call; the scratch tokens are dropped after the output is
 written, `Toks::move_down`). `concat_bytes!` takes byte and byte string literals, arrays of byte and integer literals
 (`[68, b'E']`, `[73u8; 3]`) and nested `concat_bytes!` calls, and makes a byte string literal. `trace_macros!` and
-`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments: the matcher skips them; when no arm of
-a `macro_rules!` matches an invocation that has some, it is matched again on a copy with each written as rustc's
-matcher sees it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text
-needs; `driver/round.rs`, `desugar_docs`), so `($x:expr, #[$y:meta])` matches `1, /// text`.
+`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments (agent "corpus"): to a
+`macro_rules!` / `macro` macro, a doc comment in its input is the attribute rustc's `desugar_doc_comments` makes of
+it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text needs), for
+matching and transcription alike: `#[$m:meta]` and `$(#[$m:meta])*` capture it, `$t:tt` takes `#` and the bracket
+group (two trees), `$i:ident` does not skip it. The arguments of a call that hold doc comments are copied so
+(`driver/round.rs`, `docs_as_attrs` and `desugar_docs`) and the call takes the copy, made serially before the outputs
+of the round (an item round before its `round_lo`, a body pass before its `lo`), so no copy sits in a range that is
+parsed; deferred bodies re-match against it (`Exp::args`). A chained call (`driver/chain.rs`) whose arguments hold a
+doc comment is left to the next round. Builtins and proc macros keep the doc comments. syn's
+`define_delimiters! { Brace pub struct Brace /// `{`...`}` .. }` against `$($delim:ident pub struct $name:ident
+#[$doc:meta])*` defined nothing before (the matcher skipped the comment). `expand_call`, the serial path, still
+retries a call no arm matched with its doc comments written so (the calls it gets from the round paths hold none).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may
@@ -229,17 +237,35 @@ arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> S
 
 `docs/ARCHITECTURE.md`, "Proc macros", has the model. The expander's part: `Expander::pm_setup` (before `start`) takes
 the host (`PmHost`) and the macros of each stub crate; the scan queues items carrying an attribute that names an
-attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path); a round expands
-those first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro id, which the splice
-reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then derives: items with a
-proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names out) followed by each
-proc-macro derive's output, one `Out` per item. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
+attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path). Proc macros go
+last: a round expands them only when nothing else expanded in it (so their order, and the build's output, does not
+depend on when the host comes up), and with `pm_hold(true)` not at all (the front's rounds then stop where only proc
+macros are left, `concorde-front` `run_with`); nothing inside an item an attribute macro will consume (calls, derives)
+expands before it (`pm_held_items`, `pm_in_held`), as in rustc, where the outer attribute goes first. The proc-macro
+turn expands the attributes first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro
+id, which the splice reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then
+derives: items with a proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names
+out) followed by each proc-macro derive's output, one `Out` per item. `pm_dependent_crates` marks the crates that can
+see a proc macro's output (the stub crates and what depends on them): the front parses the other crates' bodies before
+the proc macros' turn. Attribute macros on statements and expressions in bodies: the scan finds the attribute's target
+(`pm_attr_target`: the `let` or macro statement it leads, an expression statement, or that statement's leftmost operand
+when it is a binary operator, an assignment or a cast, as rustc's parser attaches it; else the expression after it, the
+parser making an expression's attributes its siblings) and queues it with the body's macro calls (`body_targets`); the
+body round (`calls.rs`) runs it first (`pm_body_attr_run`: the target and an expression's attribute marked dead, the
+output parsed as statements or as an expression under the target), and holds back every call inside it and, in the
+item rounds of blocks, every item. The splice and the check's flattening put the output in the target's place.
+`Span::parent` asks `PmServices::span_parent` (the context's expansion's `call_tok`, through the call's closing
+delimiter); `TokenStream::expand_expr` asks `expand_expr`, which appends the expression, expands it while it is a macro
+call (`expand_call`) and drops those scratch tokens again before answering (the invocation's output must follow the
+tokens before it). Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
 call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
 invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
 Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the
-span's text is the token's, else added (with a space after an `Alone` token) and recorded with its span (`ext_span`,
-`site_of` for panic locations). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
-`expand_proc_macro_decls` (`decls.rs`) is the host build's side. `quote!` is `builtins/quote.rs`. Without a host
+span's text is the token's with the same spacing after it, else added (with a space after an `Alone` token) and recorded
+with its span (`ext_span`, `site_of` for panic locations): a later macro sees the spacing this one gave (a macro that
+collects its input again makes its tokens `Alone`, as in rustc). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
+`expand_proc_macro_decls` (`decls.rs`) is the host build's side; it returns the macro list, which the program's
+build starts from while the host is still being built. `quote!` is `builtins/quote.rs`. Without a host
 (`pm: None`, every build without proc macros) every hook is skipped.
 
 ## Tests and numbers

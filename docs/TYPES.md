@@ -1550,6 +1550,16 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     object's bindings on the source are registered when the source has inference variables too, not only when the
     binding has (`Box::new(vec![1, 2].into_iter())` as `Box<dyn DoubleEndedIterator<Item = isize>>` makes the literals
     `isize`; they fell back to `i32` and the iterator read 4-byte elements as 8-byte ones).
+336. **Specialization: translating arguments through where-clause projections** (`solve_cpu/resolve.rs`,
+    `leaf_impl_projected`, after `leaf_impl` fails): when the selected impl does not define the item, the defining
+    ancestor's header leaves parameters unbound, and its projection where-clauses bind them (each alias whose
+    parameters are bound is normalized with the caller's env and its term matched: `impl<T, U> Trait for T where T:
+    WithAssoc<Item = U>` above `impl Trait for u8 {}` gives `U = <u8 as WithAssoc>::Item`; `Item = &'a T` binds `T`),
+    as rustc's `translate_args`. Where the index recorded no specialization parent (an impl without `default` items
+    specialized by an empty one), the one other impl of the trait whose header matches, that defines the item and
+    whose trait where-clauses hold is the ancestor. (The index's parents are by header only: `impl<F> Pattern for F
+    where F: FnMut(char) -> bool` is recorded above `impl Pattern for MultiCharEqPattern<C>`, whose missing items are
+    the trait's defaults; a recorded parent whose header binds everything is left to `leaf_impl`, as before.)
 
 ## T5: const eval
 

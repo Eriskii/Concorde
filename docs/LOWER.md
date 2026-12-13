@@ -894,7 +894,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
 
 ### Promoted constants, statics as data ("lower4", 2026-12-12)
 
-Regression programs `tests/m4/f39`, `f40`, `tests/m7/d32`, `d33`.
+Regression programs `tests/m4/f39`-`f41`, `tests/m7/d32`, `d33`.
 
 - **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
   `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
@@ -942,6 +942,15 @@ Regression programs `tests/m4/f39`, `f40`, `tests/m7/d32`, `d33`.
   zero and the initializer running before `main`, as before; so does a value that points at a thread-local.
   `CONCORDE_STATIC_DATA=0` turns it off. Std hello: all 33 statics `main` reaches are data, none is initialized before
   `main` (it was 31 initializers).
+- **Const evaluation keeps an explicit stack** (`ceval.rs` `eval_key`, `const_deps`, `Scratch::need`): the outermost
+  evaluation first evaluates the consts and statics an initializer names by path that are not known yet (from its
+  stack, deepest first), so a chain `C_n = C_{n-1} + 1` is evaluated from its end with no nesting; a const needed
+  `NEST` (8) levels deep anyway (through a const fn, a generic argument) stops the evaluations under way (not a failure:
+  `NEEDED`), is evaluated by the outermost, and they run again. Before, nesting went 32 levels deep natively (each level
+  a scratch module and an 8 MiB interpreter stack), then fell back to calling the initializers, whose values were not
+  kept: 3,000 consts named last link first took 1.7 s of lowering (26 s of system time, the shards' scratch modules
+  contending), now 0.4 s; `consts/chained-constants-stackoverflow` (350 links) 69 -> 72 ms, std hello unchanged within
+  noise.
 - **What the evaluator gives back is cleaner** (`interp.rs`, `ceval.rs` `value_mask`): a frame starts zeroed, and the
   top-level value's padding is zeroed by its type, which also says where pointers may be (references, raw and fn
   pointers, unions and types without a layout here); every other word is an integer whatever it holds. Before, a

@@ -56,7 +56,14 @@ pub struct Scratch {
     failed: HashMap<(u32, u32, Vec<u32>), String>,
     /// Values placed in the current module (`install`), by the address of their `Rc`: their data offsets.
     installed: FxMap<usize, (Rc<CVal>, u32)>,
+    /// A const an evaluation `NEST` levels deep needed (with its type): the evaluations under way stop, and the
+    /// outermost evaluates it first (`eval_key`).
+    need: Option<(Key, u32)>,
 }
+
+/// How many const evaluations nest natively (lowering one evaluation's code needs another's value; each level holds a
+/// scratch module and an interpreter stack). A deeper one is evaluated from the outermost's explicit stack instead.
+const NEST: usize = 8;
 
 impl Scratch {
     /// Whether it holds no scratch module or stack.
@@ -100,6 +107,9 @@ pub enum CTarget {
     /// (immutable), but each static's own (`Cx::static_value`).
     Own(Rc<CVal>),
 }
+
+/// What an evaluation that stopped for a const evaluated first returns (`Scratch::need`).
+const NEEDED: &str = "const eval: stopped for a const evaluated first";
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
 fn recycle(mut m: ModuleBuf) -> ModuleBuf {
@@ -317,7 +327,85 @@ impl Cx<'_> {
         r.unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
 
+    /// The value of const instance `key` of type `t`. The outermost evaluation keeps an explicit stack: when a nested
+    /// one needs a const `NEST` levels deep (`ceval.need`), the evaluations under way stop (they are not failures), that
+    /// const is evaluated, then they are run again. A chain of consts of any length (`consts/chained-constants-
+    /// stackoverflow`, `C_n = C_{n-1} + 1`) takes `NEST` native levels at most, and each const is evaluated about twice;
+    /// before, a nest past 32 levels fell back to calling the initializers, whose values were not kept (quadratic).
     pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
+        if !self.const_active.is_empty() {
+            return self.eval_level(key, t);
+        }
+        let mut stack = vec![(key, t)];
+        let mut scanned: std::collections::HashSet<Key> = Default::default();
+        loop {
+            let (k, t) = stack.last().cloned().ok_or("const eval: empty stack")?;
+            // The consts and statics its initializer names go first (a chain is then evaluated from its end, each
+            // const finding the next one's value made: no nesting, nothing stopped).
+            if scanned.insert(k.clone()) {
+                let deps: Vec<(Key, u32)> =
+                    self.const_deps(&k).into_iter().filter(|d| !stack.iter().any(|s| s.0 == d.0)).collect();
+                if !deps.is_empty() && stack.len() < 1 << 20 {
+                    stack.extend(deps);
+                    continue;
+                }
+            }
+            let r = self.eval_level(k.clone(), t);
+            match self.ceval.need.take() {
+                Some(n) if !stack.iter().any(|(s, _)| *s == n.0) && stack.len() < 1 << 20 => stack.push(n),
+                need => {
+                    // (A need already on the stack is a cycle through it: this evaluation fails.)
+                    if need.is_some() {
+                        let e = format!("const evaluation cycle at {}", self.path(k.def));
+                        self.ceval.failed.insert((k.kind as u32, k.def, k.args.clone()), e);
+                    }
+                    stack.pop();
+                    if stack.is_empty() {
+                        return r;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The consts and statics (with their types) whose values the initializer of const or static item `k` names by
+    /// path and that are not known yet: those `eval_key` evaluates before it. (Lowering the initializer evaluates every
+    /// const it names, run or not, so this evaluates nothing more.)
+    fn const_deps(&mut self, k: &Key) -> Vec<(Key, u32)> {
+        if k.kind != crate::inst::kind::ITEM
+            || !k.args.is_empty()
+            || !matches!(self.w.kind(k.def), dk::CONST | dk::STATIC)
+        {
+            return vec![];
+        }
+        let Ok(tb) = self.body_of(k.def) else { return vec![] };
+        let b = &tb.body;
+        let mut out: Vec<(Key, u32)> = vec![];
+        for n in 0..b.kind.len() {
+            if b.kind[n] != k::E_PATH {
+                continue;
+            }
+            let d = match tb.callee.get(&(n as u32)) {
+                Some((d, a)) if a.is_empty() => *d,
+                Some(_) => continue,
+                None if res::class(b.res[n]) == res::DEF => res::payload(b.res[n]),
+                None => continue,
+            };
+            if !matches!(self.w.kind(d), dk::CONST | dk::STATIC) || out.iter().any(|(x, _)| x.def == d) {
+                continue;
+            }
+            let ck = (crate::inst::kind::ITEM as u32, d, vec![]);
+            if self.const_vals.contains_key(&ck) || self.ceval.failed.contains_key(&ck) {
+                continue;
+            }
+            let Ok(t) = self.mono(self.w.ty_of[d as usize], &[]) else { continue };
+            out.push((Key::item(d, vec![]), t));
+        }
+        out
+    }
+
+    /// One evaluation of `key` (`eval_key`), nested in those of `const_active`.
+    fn eval_level(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {
             return Ok(v.clone());
@@ -326,8 +414,15 @@ impl Cx<'_> {
             return Err(e.clone());
         }
         let def = key.def;
-        if self.const_active.contains(&ckey) || self.const_active.len() > 32 {
-            return Err(format!("const evaluation cycle (or nesting too deep) at {}", self.path(def)));
+        if self.ceval.need.is_some() {
+            return Err(NEEDED.into());
+        }
+        if self.const_active.contains(&ckey) {
+            return Err(format!("const evaluation cycle at {}", self.path(def)));
+        }
+        if self.const_active.len() >= NEST {
+            self.ceval.need = Some((key, t));
+            return Err(NEEDED.into());
         }
         let tl = self.tl(t)?;
         let mut m = match self.ceval.modules.pop() {
@@ -354,6 +449,10 @@ impl Cx<'_> {
         self.swap_state(&mut st);
         self.ceval.modules.push(recycle(m));
         let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
+        // (Stopped for a const evaluated first: not a failure.)
+        if self.ceval.need.is_some() {
+            return Err(NEEDED.into());
+        }
         let v = match r {
             Ok(v) => Rc::new(v),
             Err(e) => {
@@ -411,6 +510,9 @@ impl Cx<'_> {
                 let (def, off, t) = self.static_list[statics];
                 statics += 1;
                 let v = self.eval_key(Key::item(def, vec![]), t).map_err(|e| format!("reads a static: {e}"))?;
+                if self.ceval.need.is_some() {
+                    return Err(NEEDED.into());
+                }
                 self.install_at(m, off, &v)?;
             }
             st.statics =
@@ -422,6 +524,9 @@ impl Cx<'_> {
                     // Functions of the scratch module are declared in worklist order.
                     let k = self.queue.get(g as usize).cloned().ok_or("const eval: call of an undeclared function")?;
                     Fx::lower_key(self, m, k, concorde_codegen::ir::FuncId(g))?;
+                    if self.ceval.need.is_some() {
+                        return Err(NEEDED.into());
+                    }
                     lowered.insert(g);
                 }
                 Outcome::Done(x0, x1) => {

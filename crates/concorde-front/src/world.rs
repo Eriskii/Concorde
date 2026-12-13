@@ -182,8 +182,10 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     // (`World::body_paths`), and the front runs only the header pass here: the records of the type paths and trait
     // bounds outside item-free body subtrees (all collect reads of the bodies), merged; resolve, the header pass and
     // collect then run as one chain of command buffers (`chain.rs`). Without the deferral the header pass would only
-    // add its own time, so the full pass runs here, before collect.
-    let body_paths_deferred = opts.bodies && opts.defer_body_paths;
+    // add its own time, so the full pass runs here, before collect. `CONCORDE_FRONT_BODY_PATHS=0` leaves both out (the
+    // first runs of a changed body kernel on small inputs, GPU safety rule 0).
+    let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
+    let body_paths_deferred = body_on && opts.defer_body_paths;
     let (resolved, lowered, body_paths, body_paths_pending) = if body_paths_deferred {
         let reserves = (Some(resolve_reserve), reserve.take().unwrap());
         let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, &mut tm)?;
@@ -198,7 +200,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         tm.resolve = ms(t);
         trace_resolve(&ex, &merged, &resolved, tm.resolve);
         let mut body_paths = None;
-        if opts.bodies {
+        if body_on {
             let t = Instant::now();
             let _span = trace::span("front: body paths");
             let arena = staged.arena();

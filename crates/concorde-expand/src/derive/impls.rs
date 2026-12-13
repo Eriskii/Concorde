@@ -293,7 +293,8 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                         .iter()
                         .map(|v| format!("{} => {{ {} }}", pat(v, n, e, "__self_"), hashes(v)))
                         .collect();
-                    let discr = if e {
+                    // rustc hashes the discriminant only of an enum with more than one variant.
+                    let discr = if e && i.variants.len() > 1 {
                         format!(
                             "let __self_discr = {C}::intrinsics::discriminant_value(self); {C}::hash::Hash::hash(&__self_discr, state); "
                         )

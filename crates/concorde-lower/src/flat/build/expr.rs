@@ -357,7 +357,7 @@ impl Fb<'_, '_, '_> {
         let sc = l.sc;
         let bits = match class {
             lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
-                if sc == NO_SC || sc == TY_I128 as u32 {
+                if sc == NO_SC || sc == TY_I128 as u32 || self.is_half_or_quad(t) {
                     return Err(bail!());
                 }
                 if sc == TY_F32 as u32 || sc == TY_F64 as u32 {
@@ -373,7 +373,7 @@ impl Fb<'_, '_, '_> {
                     return Err(bail!());
                 }
                 let f = f64::from_bits(val);
-                if sc == TY_F32 as u32 { (f as f32).to_bits() as u64 } else { f.to_bits() }
+                if sc == TY_F32 as u32 { crate::aggr::lit_f32_bits(self.cx, self.tb, n, f) } else { f.to_bits() }
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);

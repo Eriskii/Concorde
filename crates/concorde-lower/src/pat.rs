@@ -317,7 +317,13 @@ impl Fx<'_, '_, '_> {
                     Some(sty) if !matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) => {
                         let c = self.sc(v, sty)?;
                         let a = self.ld(pl, sty);
-                        if sty == TY_F32 || sty == TY_F64 {
+                        // `f16` / `f128` (their bits): `==` too (`0.0` matches `-0.0`).
+                        if self.is_f16(ty) || self.is_f128(ty) {
+                            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
+                                return Err("comparison".into());
+                            };
+                            self.b.jmp_z(eq, fail);
+                        } else if sty == TY_F32 || sty == TY_F64 {
                             let eq = self.tmp(TY_I8);
                             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
                             self.b.jmp_z(eq, fail);
@@ -382,7 +388,12 @@ impl Fx<'_, '_, '_> {
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
         let c = self.lit_slot(pat, sty)?;
         let a = self.ld(pl, sty);
-        if sty == TY_F32 || sty == TY_F64 {
+        if self.is_f16(ty) || self.is_f128(ty) {
+            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
+                return Err("comparison".into());
+            };
+            self.b.jmp_z(eq, fail);
+        } else if sty == TY_F32 || sty == TY_F64 {
             let eq = self.tmp(TY_I8);
             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
             self.b.jmp_z(eq, fail);

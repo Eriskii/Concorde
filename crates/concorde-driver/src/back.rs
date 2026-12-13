@@ -111,10 +111,13 @@ pub(crate) fn back(
             let (sw, tcx, (_, defs)) = early.wait();
             let t = Instant::now();
             let _s = trace::span("param envs");
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                concorde_check::gpu::env::build_beside(sw, tcx, defs, threads)
+            // The table goes to the check as soon as it is made, from the thread that makes it; none if that fails.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &|t, e| {
+                    let _ = later.set(Some((t, e)));
+                })
             }));
-            let _ = later.set(r.ok());
+            let _ = later.set(None);
             ms(t)
         })
     });

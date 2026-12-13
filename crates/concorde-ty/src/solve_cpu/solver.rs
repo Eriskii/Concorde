@@ -97,7 +97,7 @@ pub struct Solution {
 pub struct Owned(
     #[allow(dead_code)]
     Box<(
-        Tcx,
+        Option<Tcx>,
         Vec<Node>,
         FxMap<Key, u32>,
         FxMap<[u32; 7], (u32, Vec<u32>)>,
@@ -172,7 +172,13 @@ impl<'w> Solver<'w> {
     /// another thread (a check worker's solvers, which the check would otherwise wait for at its end).
     pub fn into_owned(self) -> Owned {
         let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe, .. } = self;
-        Owned(Box::new((tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe)))
+        Owned(Box::new((Some(tcx), nodes, cache, raw, envs, want, def_envs, opaque_envs, probe)))
+    }
+
+    /// The interner, and the rest of what the solver owns (`into_owned`).
+    pub fn split_tcx(self) -> (Tcx, Owned) {
+        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe, .. } = self;
+        (tcx, Owned(Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs, probe))))
     }
 
     /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into

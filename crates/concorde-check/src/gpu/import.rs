@@ -18,7 +18,41 @@ pub struct Import<'a> {
     pub depth_max: u32,
 }
 
+/// What an import made (`Import::into_memo`), for `imported_*` lookups once it is over: it borrows no source.
+pub struct Memo {
+    n0: u32,
+    p0: u32,
+    tys: FxMap<u32, u32>,
+    lists: FxMap<(u32, u8), u32>,
+}
+
+impl Memo {
+    /// `Import::imported_arg`.
+    pub fn imported_arg(&self, e: u32) -> Option<u32> {
+        if e == UNSET || e == 0 {
+            Some(e)
+        } else if e & CONST_TAG != 0 {
+            let l = e & !CONST_TAG;
+            if l < self.p0 { Some(e) } else { self.lists.get(&(l, 1)).map(|&x| CONST_TAG | x) }
+        } else if e < self.n0 {
+            Some(e)
+        } else {
+            self.tys.get(&e).copied()
+        }
+    }
+
+    /// `Import::imported_args`.
+    pub fn imported_args(&self, l: u32) -> Option<u32> {
+        if l == 0 || l == UNSET || l < self.p0 { Some(l) } else { self.lists.get(&(l, 0)).copied() }
+    }
+}
+
 impl<'a> Import<'a> {
+    /// What the import made, for lookups without the source (`Memo`).
+    pub fn into_memo(self) -> Memo {
+        Memo { n0: self.n0, p0: self.p0, tys: self.tys, lists: self.lists }
+    }
+
     /// `src` was cloned from a base with `n0` entries and `p0` pool words.
     pub fn new(src: &'a Tcx, n0: usize, p0: usize) -> Import<'a> {
         Import { src, n0: n0 as u32, p0: p0 as u32, tys: FxMap::default(), lists: FxMap::default(), depth_max: 0 }

@@ -481,8 +481,19 @@ Not done: `include!` of a loaded file is read again by the expander, a second `c
 **Status (2026-12-13, agent "procmacro").** Proc macros (`docs/ARCHITECTURE.md`, "Proc macros"): `Options::proc_macro`
 loads `proc_macro` and `rustc_literal_escaper`, `Options::pm` hands the expander the running macro host and the stub
 crates' macros (`Expander::pm_setup`, after adapt), `Options::pm_host_crates` (a host build) gives the proc-macro crates
-their macro lists after the item rounds (`Expander::expand_proc_macro_decls`). The splice emits the output of an
-attribute macro in place of its item (an item-kind node whose expansion has a macro id; a derive's has none).
+their macro lists after the item rounds (`Expander::expand_proc_macro_decls`), sent to `Options::pm_decls` at once. The
+splice emits the output of an attribute macro in place of its item (an item-kind node whose expansion has a macro id; a
+derive's has none).
+
+**Proc macros beside the host (2026-12-13, agent "pm2").** A program's front (`Options::pm`) runs while its macro host is
+still being built: its item rounds hold the proc macros back (`Expander::pm_hold`) and stop where only they are left,
+then the bodies of every crate that cannot see their outputs are parsed and expanded (`bodies::expand_all_but`, the std
+graph and the libraries that do not use the proc-macro crates: the early batch goes to them), then the rounds go on with
+the proc macros (whose invocations wait for the host), then the remaining bodies (the program's crates, the items the
+macros made). The order is fixed, so the output does not depend on when the host comes up. Until the proc macros' turn
+the front's threads are `Utility` (`concorde_cpu::set_beside`) and the expander has a pool of its own (the shared pool
+runs one job at a time, and the host's build uses it), so the host's build, which the program waits for, keeps the
+cores it uses.
 
 `cargo run --release -p concorde-front --example front_timing [-- --lazy] [--bodies] [--digest]` prints the per-stage
 breakdown (the whole std graph; `--lazy` leaves `core_arch` and `core_simd` out, for comparisons only).

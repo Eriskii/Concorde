@@ -37,6 +37,9 @@ pub struct Options {
     pub pm: Option<concorde_expand::procmacro::PmSetup>,
     /// A macro host's build: the proc-macro crates among `libs` (indices), which get their macro lists.
     pub pm_host_crates: Vec<usize>,
+    /// A macro host's build: where its macro list goes as soon as the item rounds made it (`(position in
+    /// pm_host_crates, macro)`), so the program's build can start while the host is still being built.
+    pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
     /// `--test`: the user crate gets libtest's harness (`Expander::expand_test_harness`); `Some(abort)`, `abort` for
     /// `-C panic=abort` with `-Z panic-abort-tests` (libtest's `test_main_static_abort`).
     pub harness: Option<bool>,
@@ -72,6 +75,7 @@ impl Options {
             proc_macro: false,
             pm: None,
             pm_host_crates: vec![],
+            pm_decls: None,
             harness: None,
             lazy: false,
             bodies: false,
@@ -214,6 +218,12 @@ pub fn run_with<R: Send>(
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
     let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
+    // A program with proc macros runs its front beside its macro host's build, which it waits for: until its proc
+    // macros' turn its threads take the cores the host's build leaves (`Utility`, pools of its own).
+    let beside = opts.pm.is_some();
+    if beside {
+        concorde_cpu::set_beside(true);
+    }
 
     let t = Instant::now();
     let span = trace::span("front: load");
@@ -253,6 +263,11 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    if beside {
+        // Not the shared pool, which the host's build uses (one job at a time).
+        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
+        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
+    }
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
     // A library's `env!` reads the environment of its own build (its manifest), not this process's.
@@ -308,7 +323,9 @@ pub fn run_with<R: Send>(
     concorde_cpu::note_boot_done();
     if concorde_cpu::boot_done() {
         let q = concorde_cpu::after_boot();
-        concorde_cpu::shared_pool().set_qos_others(q);
+        if !beside {
+            concorde_cpu::shared_pool().set_qos_others(q);
+        }
         syn.set_qos(q);
     }
     drop(span);
@@ -345,6 +362,10 @@ pub fn run_with<R: Send>(
     if let Some(r) = room {
         r.join();
     }
+    // A program's proc macros are held back until the bodies that cannot depend on them are done (below): the
+    // program's front runs while its macro host is still being built.
+    let pm_split = opts.pm.is_some();
+    ex.pm_hold(pm_split);
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
     // From here to the end of the bodies, the CPU parser's dropped buffers are zeroed and kept for the next parse
@@ -360,8 +381,34 @@ pub fn run_with<R: Send>(
         concorde_gpu::boot::pump_start();
     }
     let span = trace::span("front: item expansion rounds 1..");
-    let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
+    let mut rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     drop(span);
+    let mut body_stats = None;
+    let mut early = early;
+    if pm_split {
+        // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
+        // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
+        // host) and what their outputs hold. The order is the same whenever the host comes up.
+        if opts.bodies {
+            let tb = Instant::now();
+            let _span = trace::span("front: bodies before the proc macros");
+            let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
+            let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
+                .is_none_or(|v| v != "0")
+                .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
+            let skip = ex.pm_dependent_crates();
+            body_stats = Some(crate::bodies::expand_all_but(&mut ex, &mut syn, gpu, early.take(), room, &skip)?);
+            tm.bodies = ms(tb);
+        }
+        let _span = trace::span("front: proc macros and the rounds after them");
+        // From here on the program's build is the one that matters.
+        concorde_cpu::set_beside(false);
+        let q = concorde_cpu::after_boot();
+        syn.set_qos(q);
+        ex.pool.set_qos_others(q);
+        ex.pm_hold(false);
+        rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
+    }
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
@@ -373,7 +420,10 @@ pub fn run_with<R: Send>(
             .iter()
             .filter_map(|&i| map.to_ex.get(n_std + i).filter(|&&c| c != u32::MAX).map(|&c| c as u16))
             .collect();
-        ex.expand_proc_macro_decls(&mut syn, &krates)?;
+        let decls = ex.expand_proc_macro_decls(&mut syn, &krates)?;
+        if let Some(tx) = &opts.pm_decls {
+            let _ = tx.send(decls);
+        }
     }
     let mut harness_crate = None;
     if let Some(abort) = opts.harness {
@@ -388,17 +438,21 @@ pub fn run_with<R: Send>(
     }
     syntax_errors(&ex)?;
     let unresolved_calls = ex.pending_calls();
-    tm.expand = ms(t);
-    let mut body_stats = None;
+    tm.expand = ms(t) - tm.bodies;
     if opts.bodies {
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
             .is_none_or(|v| v != "0")
-            .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
-        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
-        tm.bodies = ms(t);
+            .then_some((ld.n_tokens / 2, ld.n_nodes * 2))
+            .filter(|_| !pm_split);
+        let st = crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?;
+        match body_stats.as_mut() {
+            Some(b) => b.add(&st),
+            None => body_stats = Some(st),
+        }
+        tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }
     if let Some(krate) = harness_crate {

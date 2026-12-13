@@ -16,6 +16,70 @@ fn is_item_kind(kd: u16) -> bool {
 }
 
 impl Expander {
+    /// Holds every proc-macro invocation back (`hold`) or lets them go to the host. The rounds expand proc macros only
+    /// when nothing else is left to expand (`round_with`), so the order of the expansions, and the build's output, is
+    /// the same whenever the host comes up: a program's front runs while its host is still being built, and holds the
+    /// invocations until the bodies that cannot depend on them are done (`concorde-front` `run_with`).
+    pub fn pm_hold(&mut self, hold: bool) {
+        if let Some(pm) = self.pm.as_mut() {
+            pm.hold = hold;
+        }
+    }
+
+    /// By expander crate id: whether the crate can see a proc macro's output (it is a stub crate or depends on one,
+    /// directly or not). The other crates' bodies cannot depend on what the host makes.
+    pub fn pm_dependent_crates(&self) -> Vec<bool> {
+        let n = self.crates.len();
+        let mut dep = vec![false; n];
+        let Some(pm) = self.pm.as_ref() else { return dep };
+        for &c in pm.crates.keys() {
+            if let Some(d) = dep.get_mut(c as usize) {
+                *d = true;
+            }
+        }
+        // A fixpoint over the dependency edges: at most one round per crate.
+        for _ in 0..n {
+            let mut changed = false;
+            for c in 0..n {
+                if !dep[c] && self.crates[c].deps.iter().any(|d| dep.get(d.1 as usize).copied().unwrap_or(false)) {
+                    dep[c] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        dep
+    }
+
+    /// The items an attribute macro will consume (found by the scan, not expanded yet): nothing in them expands
+    /// before it does, as in rustc, where the outer attribute goes first.
+    pub(crate) fn pm_held_items(&self) -> std::collections::HashSet<u32> {
+        let Some(pm) = self.pm.as_ref() else { return Default::default() };
+        pm.attr_pending
+            .iter()
+            .copied()
+            .filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i))
+            .collect()
+    }
+
+    /// Whether `node` is one of `held` or inside one.
+    pub(crate) fn pm_in_held(&self, node: u32, held: &std::collections::HashSet<u32>) -> bool {
+        if held.is_empty() {
+            return false;
+        }
+        let (mut n, mut steps) = (node, 0);
+        while n != NO_NODE && steps <= self.arena.len() {
+            if held.contains(&n) {
+                return true;
+            }
+            n = self.arena.parent[n as usize];
+            steps += 1;
+        }
+        false
+    }
+
     /// The proc macro behind the stub macro `m`, if it is one.
     pub(crate) fn pm_decl(&self, m: u32) -> Option<PmDecl> {
         let pm = self.pm.as_ref()?;

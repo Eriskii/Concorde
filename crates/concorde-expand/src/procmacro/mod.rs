@@ -171,6 +171,8 @@ pub struct ProcMacros {
     pub(crate) attr_pending: Vec<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
+    /// No invocation goes to the host (`Expander::pm_hold`): the rounds stop where only proc macros are left.
+    pub hold: bool,
     /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
     /// keeps its span when it goes to another macro, and its place is its span's (`site_of`).
     pub ext_pos: Vec<(u32, u32, PmSpan)>,
@@ -225,6 +227,7 @@ impl crate::driver::Expander {
             derive_names,
             attr_pending: vec![],
             invocations: 0,
+            hold: false,
             ext_pos: vec![],
         }));
     }

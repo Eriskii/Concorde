@@ -1,9 +1,11 @@
 //! Proc macros in a program's build (docs/ARCHITECTURE.md, "Proc macros"). A build whose library graph holds
-//! proc-macro crates (manifests of `--crate-type proc-macro`) first builds the *macro host* from source: the std
-//! graph, `proc_macro`, the proc-macro crates with their own libraries, and a generated root (`host.rs`) whose
-//! `main` serves the macros (the server, `pm/server.rs`, compiled into it). It then starts the host and builds the
-//! program, in which each proc-macro crate is a stub crate naming its macros (`stub_N.rs`), so the expander finds
-//! them and sends their invocations to the host (`host.rs` here).
+//! proc-macro crates (manifests of `--crate-type proc-macro`) builds the *macro host* from source: the std graph,
+//! `proc_macro`, the proc-macro crates with their own libraries, and a generated root (`host.rs`) whose `main` serves
+//! the macros (the server, `pm/server.rs`, compiled into it). The host is built on a thread of its own and started; as
+//! soon as its build has listed the macros the program's build starts beside it, each proc-macro crate a stub crate
+//! naming its macros (`stub_N.rs`), so the expander finds them and sends their invocations to the host (`host.rs`
+//! here), which they wait for. A host's own build is built the same way when its crates use proc macros themselves (a
+//! proc-macro crate that derives with another, or uses a library that does): those get a host of their own.
 //!
 //! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), and as dev aids
 //! `CONCORDE_PM_LOG` (each invocation, its input, time and requests), `CONCORDE_PM_TIMINGS` (the host build's
@@ -14,9 +16,10 @@ pub mod host;
 
 use crate::libs::{Graph, Manifest};
 use crate::pipeline::Cfg;
-use concorde_expand::procmacro::{PmDecl, PmHost, PmSetup};
+use concorde_cpu::trace;
+use concorde_expand::procmacro::{PmDecl, PmHost, PmOut, PmServices, PmSetup, PmSpan, PmTok};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// The server's sources, written next to the host's root for every host build (compiled into the host).
@@ -47,25 +50,72 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The host's root: links every proc-macro crate and serves their macros.
-fn host_root(names: &[String]) -> String {
+/// The name the host's root links the `i`th proc-macro crate under (two of them may have one crate name: two versions).
+fn alias(i: usize) -> String {
+    format!("__concorde_pm_{i}")
+}
+
+/// The host's root: links every proc-macro crate (`n` of them, under `alias`) and serves their macros.
+fn host_root(n: usize) -> String {
     let mut s =
         String::from("#![feature(proc_macro_internals)]\n#![allow(warnings)]\nextern crate proc_macro;\nmod server;\n");
-    for n in names {
-        s.push_str(&format!("extern crate {n};\n"));
+    for i in 0..n {
+        s.push_str(&format!("extern crate {};\n", alias(i)));
     }
     // `CONCORDE_PM_DEBUG=1`: the host says how far it got (a dev aid).
     let debug = std::env::var_os("CONCORDE_PM_DEBUG").is_some();
     s.push_str("fn main() {\n    let mut decls = Vec::new();\n");
-    for (i, n) in names.iter().enumerate() {
-        s.push_str(&format!("    {n}::__concorde_proc_macros(&mut server::add(&mut decls, {i}));\n"));
+    for i in 0..n {
+        s.push_str(&format!("    {}::__concorde_proc_macros(&mut server::add(&mut decls, {i}));\n", alias(i)));
         if debug {
-            s.push_str(&format!("    eprintln!(\"[host] {n}: {{}} macros\", decls.len());\n"));
+            s.push_str(&format!("    eprintln!(\"[host] crate {i}: {{}} macros\", decls.len());\n"));
         }
     }
     s.push_str("    server::serve(decls);\n}\n");
     s
 }
+
+/// The proc-macro crates of `graph` whose macros the build's crates use: a proc-macro crate the build's root, a library
+/// or (in a host's build, `host`) a proc-macro crate the root serves depends on. A proc-macro crate's own dependencies
+/// are its host's business, so the walk does not go into the ones it finds. They get a host of their own. An error for a
+/// crate a host both serves and uses.
+pub fn used(graph: &Graph, host: bool) -> Result<Vec<usize>, String> {
+    let n = graph.libs.len();
+    let (mut used, mut seen) = (vec![false; n], vec![false; n]);
+    // The root's dependencies: used, or (a host's root) served, whose dependencies are walked.
+    let mut stack: Vec<usize> = vec![];
+    for d in &graph.user {
+        if is_pm(&graph.libs[d.1]) && !host {
+            used[d.1] = true;
+        } else {
+            stack.push(d.1);
+        }
+    }
+    // Each crate once: the graph has at most `n` of them.
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        for d in &graph.deps[i] {
+            if is_pm(&graph.libs[d.1]) {
+                used[d.1] = true;
+            } else {
+                stack.push(d.1);
+            }
+        }
+    }
+    if host && let Some(d) = graph.user.iter().find(|d| used[d.1]) {
+        return Err(format!(
+            "the proc-macro crate `{}` is served by a macro host and used by another proc-macro crate it serves, \
+             which is not supported",
+            graph.libs[d.1].name
+        ));
+    }
+    Ok((0..n).filter(|&i| used[i]).collect())
+}
+
+/// Scratch directories of this process's host builds (one per host: a host's build may need a host of its own).
+static SCRATCH_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The stub root of a proc-macro crate in the program's build: one exported `macro_rules!` per macro.
 fn stub_root(decls: &[PmDecl]) -> String {
@@ -76,35 +126,110 @@ fn stub_root(decls: &[PmDecl]) -> String {
     s
 }
 
-/// What `prepare` leaves for the program's build: the macros, the scratch directory, the host build's time.
+/// The macro host as the program's build sees it: being built (on a thread of its own), running, or failed.
+enum State {
+    Building,
+    Ready(Box<host::Host>),
+    Failed(String),
+}
+
+/// The host's state, shared by the thread that builds and starts it and the program's build.
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+    /// Wall ms of the host's build and start, once done.
+    host_ms: Mutex<f64>,
+    /// Microseconds the program's invocations waited for the host to run.
+    waited_us: std::sync::atomic::AtomicU64,
+    /// The macros as the host's build listed them (`(crate, kind, name)`), which the running host must list too.
+    listed: std::sync::OnceLock<Vec<(u32, u8, String)>>,
+}
+
+impl Shared {
+    /// Waits until the host is running or its build failed.
+    fn wait(&self) -> MutexGuard<'_, State> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready.wait_while(st, |s| matches!(s, State::Building)).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The program's `PmHost`: each invocation waits for the host to run (the program's front starts while the host is
+/// still being built), then goes to it.
+struct Pending(Arc<Shared>);
+
+impl PmHost for Pending {
+    fn expand(
+        &mut self,
+        index: u32,
+        g: [PmSpan; 3],
+        attr: Option<&[PmTok]>,
+        input: &[PmTok],
+        cx: &mut dyn PmServices,
+    ) -> Result<PmOut, String> {
+        let t = Instant::now();
+        let mut st = self.0.wait();
+        let waited = t.elapsed();
+        self.0.waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        // The GPU idled while the host's back end ran: its clocks climb again before the front's GPU stages (resolve
+        // measured 17-21 ms instead of 7-9 without this), unless that is turned off as in the front.
+        if waited.as_millis() > 0 && std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
+            concorde_gpu::boot::pump_start();
+        }
+        match &mut *st {
+            State::Ready(h) => h.expand(index, g, attr, input, cx),
+            State::Failed(e) => Err(e.clone()),
+            State::Building => unreachable!("waited for the host"),
+        }
+    }
+}
+
+/// What `prepare` leaves for the program's build: the macros, the host being built, the scratch directory.
 pub struct Prepared {
     pub setup: PmSetup,
+    shared: Arc<Shared>,
+    /// Wall ms from the start of `prepare` until the host's build listed its macros (the program's build starts then).
+    pub list_ms: f64,
     /// Held to the end of the build (dropping it removes the directory).
     #[allow(dead_code)]
     pub scratch: Scratch,
-    pub host_ms: f64,
 }
 
-/// Builds and starts the macro host of `graph`'s proc-macro crates, and turns `graph` into the program's: each
-/// proc-macro crate a stub crate, the libraries only they need left out.
-pub fn prepare(cfg: &Cfg, graph: &mut Graph, t0: Instant) -> Result<Prepared, String> {
+impl Prepared {
+    /// Waits for the host to be built and started (the program's front may have waited already, at its first
+    /// invocation): its error fails the build. Returns the host's build and start (wall ms) and how long this call
+    /// waited for it.
+    pub fn wait(&self) -> Result<(f64, f64), String> {
+        let t = Instant::now();
+        if let State::Failed(e) = &*self.shared.wait() {
+            return Err(e.clone());
+        }
+        let host_ms = *self.shared.host_ms.lock().unwrap_or_else(|e| e.into_inner());
+        Ok((host_ms, t.elapsed().as_secs_f64() * 1e3))
+    }
+
+    /// Wall ms the program's invocations waited for the host to run.
+    pub fn front_wait_ms(&self) -> f64 {
+        self.shared.waited_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3
+    }
+}
+
+/// Starts building the macro host of `graph`'s proc-macro crates `pms` (`used`) on a thread of its own (it is started
+/// when built), and turns `graph` into the build's own as soon as the host's build has listed the macros (after its
+/// item rounds): each of them a stub crate, the libraries only they need left out. The build then runs beside the
+/// host's; its invocations wait for the host (`Pending`).
+pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Result<Prepared, String> {
     let t = Instant::now();
-    let pms: Vec<usize> = (0..graph.libs.len()).filter(|&i| is_pm(&graph.libs[i])).collect();
-    let dir = std::env::temp_dir().join(format!("concorde-pm-{}", std::process::id()));
+    let n = SCRATCH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("concorde-pm-{}-{n}", std::process::id()));
     let scratch = Scratch(dir.clone());
     std::fs::create_dir_all(dir.join("server")).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (f, text) in SERVER {
         write(&dir.join(f), text)?;
     }
-    let names: Vec<String> = pms.iter().map(|&i| graph.libs[i].name.clone()).collect();
-    for (j, n) in names.iter().enumerate() {
-        if names[..j].contains(n) {
-            return Err(format!("two proc-macro crates named `{n}` in one build are not supported"));
-        }
-    }
     let root = dir.join("host.rs");
-    write(&root, &host_root(&names))?;
+    write(&root, &host_root(pms.len()))?;
     let exe = dir.join("host");
+    let (tx, rx) = std::sync::mpsc::channel();
     let host_cfg = Cfg {
         file: root.to_string_lossy().into_owned(),
         out: exe.to_string_lossy().into_owned(),
@@ -125,7 +250,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, t0: Instant) -> Result<Prepared, St
         libs: vec![],
         externs: pms
             .iter()
-            .map(|&i| (graph.libs[i].name.clone(), Some(graph.paths[i].to_string_lossy().into_owned())))
+            .enumerate()
+            .map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())))
             .collect(),
         crate_name: Some("concorde_pm_host".into()),
         crate_type: None,
@@ -136,14 +262,61 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, t0: Instant) -> Result<Prepared, St
         metadata: vec![],
         threads: cfg.threads,
         pm_host: true,
+        pm_decls: Some(tx),
     };
-    crate::pipeline::build_host(&host_cfg, t0).map_err(|e| format!("building the proc-macro host: {e}"))?;
-    let host = host::Host::start(&exe, &cfg.env_set)?;
-    // The program's graph: each proc-macro crate a stub, the libraries reachable through other crates kept.
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State::Building),
+        ready: Condvar::new(),
+        host_ms: Mutex::new(0.0),
+        waited_us: Default::default(),
+        listed: Default::default(),
+    });
+    let (sh, env) = (shared.clone(), cfg.env_set.clone());
+    // The host's build runs on a thread of its own, with the driver thread's stack (`main.rs`).
+    std::thread::Builder::new()
+        .name("proc-macro host build".into())
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let _span = trace::span("proc-macro host (build and start)");
+            let th = Instant::now();
+            let mut cfg = host_cfg;
+            let r = crate::pipeline::build_host(&cfg, t0)
+                .map_err(|e| format!("building the proc-macro host: {e}"))
+                .and_then(|_| host::Host::start(&exe, &env))
+                .and_then(|h| {
+                    let has: Vec<(u32, u8, String)> =
+                        h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
+                    match sh.listed.get() {
+                        Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),
+                        _ => Ok(h),
+                    }
+                });
+            // Nothing more is listed (a build that failed before its list ends the program's wait for it).
+            cfg.pm_decls = None;
+            *sh.host_ms.lock().unwrap_or_else(|e| e.into_inner()) = th.elapsed().as_secs_f64() * 1e3;
+            *sh.state.lock().unwrap_or_else(|e| e.into_inner()) = match r {
+                Ok(h) => State::Ready(Box::new(h)),
+                Err(e) => State::Failed(e),
+            };
+            sh.ready.notify_all();
+        })
+        .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
+    // The program's build starts from the host build's list of the macros.
+    let listed = match rx.recv() {
+        Ok(l) => l,
+        Err(_) => {
+            return match &*shared.wait() {
+                State::Failed(e) => Err(e.clone()),
+                _ => Err("building the proc-macro host: it listed no macros".into()),
+            };
+        }
+    };
+    let list_ms = t.elapsed().as_secs_f64() * 1e3;
+    let _ = shared.listed.set(listed.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect());
     let mut by_crate: Vec<Vec<PmDecl>> = vec![vec![]; pms.len()];
-    for (k, d) in &host.decls {
-        if let Some(v) = by_crate.get_mut(*k as usize) {
-            v.push(d.clone());
+    for (k, d) in listed {
+        if let Some(v) = by_crate.get_mut(k as usize) {
+            v.push(d);
         }
     }
     for (j, &i) in pms.iter().enumerate() {
@@ -158,9 +331,9 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, t0: Instant) -> Result<Prepared, St
     }
     let remap = prune(graph);
     let crates = pms.iter().zip(by_crate).filter_map(|(&i, d)| remap[i].map(|n| (n, d))).collect();
-    let host: Box<dyn PmHost> = Box::new(host);
+    let host: Box<dyn PmHost> = Box::new(Pending(shared.clone()));
     let setup = PmSetup { host: Arc::new(Mutex::new(host)), crates };
-    Ok(Prepared { setup, scratch, host_ms: t.elapsed().as_secs_f64() * 1e3 })
+    Ok(Prepared { setup, shared, list_ms, scratch })
 }
 
 /// Leaves out of `g` the libraries the user crate does not reach; returns each old library's new index.

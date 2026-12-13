@@ -1744,6 +1744,51 @@ through a reader thread, and the host's own work. Not yet done, by expected payo
 the two builds (most of the 230 ms), the program's load beside the host build (about 20 ms), a round's invocations
 sent together (round trips overlapped).
 
+### The program's front beside the host's build (2026-12-13, agent "pm2")
+
+The host's build sends its macro list after its item rounds (about 40 ms into it), and the program's build starts then
+on the driver thread while the host's goes on (`pm/mod.rs`, docs/ARCHITECTURE.md, "Proc macros"): load, item rounds
+with the proc macros held back, the bodies of every crate that cannot see their outputs (the std graph), all at the
+`Utility` class with a pool of its own; then the proc macros (the first waits for the host), the program crate's
+bodies, and the rest of the build. Interleaved A/B builds against main (f350c1c), medians of 5, the GPU lock's waits
+(other agents' builds, 0.4-8 s some runs) taken out:
+
+| load | build | main | this branch |
+| --- | --- | ---: | ---: |
+| 10-19 | hand-written impls | 205.0 ms | 204.9 ms |
+| 10-19 | `#[derive(Describe)]` | 423.6 | 382.9 |
+| 11-16 | hand-written impls | 239.4 | 235.3 |
+| 11-16 | `#[derive(Describe)]` | 486.1 | 451.3 |
+
+So 35-41 ms (8-10%) off, the hand-written build the same. The host's build got 14 ms slower (211 -> 225 ms) from the
+program's front beside it. Tried and not kept (single runs, so only indicative): the program's front at the default
+class (the host's build 40 ms slower, no gain); starting it only when the host's front is done (the same as starting
+at the list; under load the front at `Utility` then did not finish before the host was up). The GPU's clocks drop
+while the program waits for the host's back end: the pump restarts when an invocation waited (resolve 17-21 -> 14-16
+ms).
+
+**Why not more.** A std build is about 2.1 s of CPU (std hello: 1.62 s user + 0.45 s system in 0.21 s), and this machine
+had 6-19 of its 18 cores busy with other agents' work: two builds' 4.2 s of CPU cannot overlap into much less than
+twice one build's wall. What remains after the host is up is the program's whole build but its load, item rounds and
+std bodies: splice, resolve, collect, tables, the check (31 ms), lowering (39 ms), codegen, about 140 ms. The target of
+20-30% over the hand-written build needs the std graph compiled once for both, which no stage supports yet:
+
+- *Front.* One world for the std graph, the host's crates and the program's: the program's proc-macro invocations
+  held (as now), the host built from the world without the program's crates, then the program's crates expanded and the
+  splice, resolve and collect run again over the grown world. The ids of everything before the program's crates must
+  come out the same (the program's crates spliced last: node order, DefIds, the types collect interns by first
+  occurrence).
+- *Check.* The check's interner grows while it checks (std hello: 59k types and lists): the program's check needs the
+  host's final interner with the program's new collect types interned on top, and the program's facts and tables in
+  those ids, so that std's typed bodies are reused and only the program's crates are checked.
+- *Lowering.* Std's non-generic functions lowered for the host, taken by the program by symbol (v0 symbols do not
+  depend on the world), only the program's functions and the instances the host did not need lowered: a module merge
+  by symbol, with statics, vtables and data by content as the shard merge does.
+
+A smaller step the user would have to allow: the host lowers and generates only what its macros reach (the std graph is
+still compiled in full, for the program); it would take most of the host's lowering (47 ms) off the critical path, but
+it is "compiling less" for the host.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

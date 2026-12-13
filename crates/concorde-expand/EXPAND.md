@@ -206,17 +206,24 @@ arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> S
 
 `docs/ARCHITECTURE.md`, "Proc macros", has the model. The expander's part: `Expander::pm_setup` (before `start`) takes
 the host (`PmHost`) and the macros of each stub crate; the scan queues items carrying an attribute that names an
-attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path); a round expands
-those first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro id, which the splice
-reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then derives: items with a
-proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names out) followed by each
-proc-macro derive's output, one `Out` per item. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
+attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path). Proc macros go
+last: a round expands them only when nothing else expanded in it (so their order, and the build's output, does not
+depend on when the host comes up), and with `pm_hold(true)` not at all (the front's rounds then stop where only proc
+macros are left, `concorde-front` `run_with`); nothing inside an item an attribute macro will consume (calls, derives)
+expands before it (`pm_held_items`, `pm_in_held`), as in rustc, where the outer attribute goes first. The proc-macro
+turn expands the attributes first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro
+id, which the splice reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then
+derives: items with a proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names
+out) followed by each proc-macro derive's output, one `Out` per item. `pm_dependent_crates` marks the crates that can
+see a proc macro's output (the stub crates and what depends on them): the front parses the other crates' bodies before
+the proc macros' turn. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
 call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
 invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
 Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the
 span's text is the token's, else added (with a space after an `Alone` token) and recorded with its span (`ext_span`,
 `site_of` for panic locations). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
-`expand_proc_macro_decls` (`decls.rs`) is the host build's side. `quote!` is `builtins/quote.rs`. Without a host
+`expand_proc_macro_decls` (`decls.rs`) is the host build's side; it returns the macro list, which the program's
+build starts from while the host is still being built. `quote!` is `builtins/quote.rs`. Without a host
 (`pm: None`, every build without proc macros) every hook is skipped.
 
 ## Tests and numbers

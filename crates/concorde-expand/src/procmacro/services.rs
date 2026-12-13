@@ -234,11 +234,16 @@ fn expand_expr_in(ex: &mut Expander, node: u32, krate: u16, toks: &[PmTok]) -> O
         out.pop();
         out.remove(0);
     }
-    match out.as_slice() {
-        [t] if t.tag == tag::LIT => Some(out),
-        [m, t] if m.tag == tag::OP && m.text == "-" && t.tag == tag::LIT && (t.kind == 2 || t.kind == 3) => Some(out),
-        _ => None,
+    // As rustc makes them: the literal `Alone`, a minus before it `JointHidden`.
+    match out.as_mut_slice() {
+        [t] if t.tag == tag::LIT => t.spacing = spacing::ALONE,
+        [m, t] if m.tag == tag::OP && m.text == "-" && t.tag == tag::LIT && (t.kind == 2 || t.kind == 3) => {
+            m.spacing = spacing::JOINT_HIDDEN;
+            t.spacing = spacing::ALONE;
+        }
+        _ => return None,
     }
+    Some(out)
 }
 
 /// Expansions `expand_expr` follows at most (a macro whose output calls itself).

@@ -230,8 +230,9 @@ tokens before it). Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a pr
 call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
 invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
 Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the
-span's text is the token's, else added (with a space after an `Alone` token) and recorded with its span (`ext_span`,
-`site_of` for panic locations). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
+span's text is the token's with the same spacing after it, else added (with a space after an `Alone` token) and recorded
+with its span (`ext_span`, `site_of` for panic locations): a later macro sees the spacing this one gave (a macro that
+collects its input again makes its tokens `Alone`, as in rustc). The host's requests (`services.rs`): lexing with `lexer_for`, span positions.
 `expand_proc_macro_decls` (`decls.rs`) is the host build's side; it returns the macro list, which the program's
 build starts from while the host is still being built. `quote!` is `builtins/quote.rs`. Without a host
 (`pm: None`, every build without proc macros) every hook is skipped.

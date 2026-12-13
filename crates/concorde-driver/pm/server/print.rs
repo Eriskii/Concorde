@@ -353,6 +353,12 @@ fn space_between(a: &Tree, b: &Tree) -> bool {
             return false;
         }
     }
+    // IDENT + `!`: `println!()`, but `if !x` keeps its space.
+    if let Tree::Token(Tok::Ident { sym, raw }, _, _) = a {
+        if op_is(b, "!") && (!is_reserved(sym) || *raw) {
+            return false;
+        }
+    }
     if op_is(a, "#") {
         if let Tree::Group { delim: BRACKET, .. } = b {
             return false;

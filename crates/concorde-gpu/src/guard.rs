@@ -125,12 +125,14 @@ fn start_watchdog() {
     });
 }
 
-/// Registers a wait with the watchdog; dropping the returned token ends the watch.
-pub(crate) struct WaitWatch(u64);
+/// Registers a wait with the watchdog; dropping the returned token ends the watch. Public for command buffers made
+/// outside `CommandBatch` (`concorde-mk`'s raw Metal and Metal 4 probes): hold one across every wait on such a buffer.
+pub struct WaitWatch(u64);
 
 impl WaitWatch {
-    /// Watches a wait on the command buffer `flight` (its `flight::register` id).
-    pub(crate) fn start(flight: u64) -> Self {
+    /// Watches a wait on the command buffer `flight` (its `flight::register` id, or 0 for one not registered): past
+    /// `CONCORDE_GPU_ABORT_MS` the watchdog writes the tripwire and aborts the process, as for any wait.
+    pub fn start(flight: u64) -> Self {
         static ABORT_MS: OnceLock<u64> = OnceLock::new();
         let abort_ms = *ABORT_MS.get_or_init(|| env_ms("CONCORDE_GPU_ABORT_MS", 60_000));
         start_watchdog();

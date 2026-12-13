@@ -281,7 +281,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         sc.stage_sub("of which this build waited for it after its front", waited);
         sc.stage_sub("the GPU lock's wait (another process held it), in both", concorde_gpu::lock_wait_ms());
     }
-    back(cfg, sc, &cr, front, side, false, None).map(|b| b.user_files)
+    back(cfg, sc, &cr, front, side, None, None).map(|b| b.user_files)
 }
 
 /// What the front's side job makes (`side_job`): the bodies flattened ahead, and the item nodes by token.

@@ -1565,6 +1565,8 @@ Four crates cost 6 ms (2%) more than one, within the run-to-run spread of these 
 +1.4 ms, lower +2.5). A library's own build (`concorde build lib.rs --crate-type lib`, which writes its manifest and
 compiles nothing) takes 5 ms with `CONCORDE_BOOT=0` (6 ms without: the boot constructor starts the device, which the
 process ends before it is used; a later change could skip the boot for library builds in the constructor itself).
+The std hello is unchanged: 222.3 ms on main (3d787a7) against 221.5 ms here (total - ctx, medians of 15 interleaved
+builds, load 20), and the two executables are byte-identical.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

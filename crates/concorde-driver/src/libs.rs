@@ -249,7 +249,10 @@ impl Walk<'_> {
         for d in search {
             for ext in ["rlib", "rmeta", "dylib"] {
                 let p = Path::new(d).join(format!("lib{name}.{ext}"));
-                if std::fs::read(&p).is_ok_and(|b| b.starts_with(MAGIC.as_bytes())) {
+                // Only its first bytes: a directory may hold rustc's own (large) libraries too.
+                let mut head = [0u8; MAGIC.len()];
+                let ok = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+                if ok.is_ok() && head == *MAGIC.as_bytes() {
                     return Some(p);
                 }
             }

@@ -1953,6 +1953,18 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     resolve From::from <NonNull<dyn Display>, &u32>". The instance shows: `show(Box::new(5u32))` against `Box<dyn
     Display>` is `show::<Box<dyn Display>>` as with rustc (was `show::<Box<u32>>`, then the result unsized). Oracle:
     semantic 117 -> 115. M4 `f80_expected_inputs`, cargo b05_anyhow.
+721. **An impl header's array length through invisible groups evaluates** (`prep/anon.rs`, `literal_len`): an
+    interpolated `expr` fragment is an invisible group, a token without text, which the literal evaluation read as an
+    empty word; it is a parenthesis now (by its token kind). rand's `impl<T> Fill for [T; $n]` (without
+    `min_const_gen`: `impl_fill_arrays!($n - 1, ..)`, 32 deep, and `$n / 2` from 4096) kept the error const, every
+    impl matched `[u8; 8]`, and `rng.fill(&mut buf)` failed with "cannot resolve rand::rng::Fill::try_fill <[u8; 8],
+    StdRng>". The macro's `!div` arms needed the expander's fix too (`concorde-expand/EXPAND.md`: an interpolated `expr`
+    after a complete operand starts another expression). M4 `f91_impl_array_len_chains`,
+    `f91_invisible_group_ends_expr`, cargo c29_rand.
+722. **A raw pointer constant pattern compares the pointer's word** (`concorde-lower` `pat.rs`; lowering): getrandom's
+    `match self.addr.load(..) { Self::UNINIT => .., addr => .. }` with `const UNINIT: *mut c_void = 1 as *mut c_void`
+    asked the back end for a compare-and-jump of pointers, which has no code for it ("no stencil for op code 71 type
+    7"); it is the 64-bit compare. M4 `f91_pointer_const_pattern`.
 
 ### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
 

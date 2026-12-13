@@ -110,7 +110,7 @@ impl Fx<'_, '_, '_> {
             }
             let (ty, _) = self.tint(t).ok_or("neg of a non-number")?;
             let a = self.sc(v, ty)?;
-            if ty != TY_I128 {
+            if ty != TY_I128 && self.cx.ovf {
                 let mn = self.konst(ty, Self::min_value(ty));
                 let pb = self.panic_block("panic_const::panic_const_neg_overflow", &[]);
                 self.b.jmp_cmp(OP_JMP_EQ, ty, a, mn, pb);
@@ -188,6 +188,15 @@ impl Fx<'_, '_, '_> {
         }
         let d = self.tmp(ty);
         match op {
+            // Without overflow checks (`Cx::ovf`): wrapping.
+            k::B_ADD | k::B_SUB | k::B_MUL if ty != TY_I128 && !self.cx.ovf => {
+                let code = match op {
+                    k::B_ADD => OP_ADD,
+                    k::B_SUB => OP_SUB,
+                    _ => OP_MUL,
+                };
+                self.b.bin(code, ty, d, l, r);
+            }
             k::B_ADD | k::B_SUB | k::B_MUL if ty != TY_I128 => {
                 let code = match (op, signed) {
                     (k::B_ADD, false) => OP_ADDOVF_U,
@@ -239,7 +248,21 @@ impl Fx<'_, '_, '_> {
             }
             k::B_SHL | k::B_SHR => {
                 let (rty, _) = self.tint(rt).ok_or("shift amount")?;
-                if rty != TY_I128 {
+                // Without overflow checks (`Cx::ovf`) the amount is taken modulo the width (rustc's `Shl`/`Shr`).
+                let r = if self.cx.ovf {
+                    r
+                } else if rty == TY_I128 {
+                    let lo = self.tmp(TY_I64);
+                    self.b.copy(TY_I64, lo, r);
+                    let m = self.konst(TY_I64, (bits(ty) - 1) as u64);
+                    let d = self.konst128(0);
+                    self.b.bin(OP_AND, TY_I64, d, lo, m);
+                    d
+                } else {
+                    let m = self.konst(rty, (bits(ty) - 1) as u64);
+                    self.b.bin_new(OP_AND, rty, r, m)
+                };
+                if rty != TY_I128 && self.cx.ovf {
                     let lim = self.konst(rty, (bits(ty) - 1) as u64);
                     let lang = if op == k::B_SHL {
                         "panic_const::panic_const_shl_overflow"
@@ -604,7 +627,11 @@ impl Fx<'_, '_, '_> {
         let kids = self.kids(n);
         let lt = self.ety(kids[0])?;
         let rt = self.ety(kids[1])?;
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+        // Builtin only where the checker saw scalars: rustc decides at type-check time, so `x += y` on a
+        // `T: AddAssign` is `AddAssign::add_assign` (left operand first) even in the instance where `T` is `i32`
+        // (a builtin compound assignment evaluates the right one first).
+        let (raw_l, raw_r) = (self.tb.ty[kids[0] as usize], self.tb.ty[kids[1] as usize]);
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt) && self.is_scalar_ty(raw_l) && self.is_scalar_ty(raw_r)) {
             return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
         }
         let (rv, _) = self.expr_t(kids[1])?;

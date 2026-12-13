@@ -399,9 +399,10 @@ impl Fx<'_, '_, '_> {
         let idx = op as usize;
         let f = self.cx.trait_fn(lang.ops_assign[idx], &name)?;
         let mref = self.ref_ty(lt, true);
-        let (rv, _) = self.expr_t(r)?;
+        // The left place is borrowed first, then the right operand runs (rustc's method call `lhs.add_assign(rhs)`).
         let (lp, _) = self.place_adj(l)?;
         let a = self.ptr_v(lp);
+        let (rv, _) = self.expr_t(r)?;
         self.call_def(f, vec![lt, rt], vec![(a, mref), (rv, rt)], concorde_ty::consts::ty::UNIT)
     }
 }

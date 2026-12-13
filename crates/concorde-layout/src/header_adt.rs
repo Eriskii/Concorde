@@ -53,8 +53,20 @@ fn int_type_of(name: &str) -> Option<IntegerType> {
 }
 
 /// Applies the tokens of one `repr(..)` list to `r`.
+/// An integer literal as `repr(align(..))` / `repr(packed(..))` take it: decimal, `0x`, `0o` or `0b`, with `_`s.
+fn int_lit(s: &str) -> Option<u64> {
+    let s = s.replace('_', "");
+    let (digits, radix) = match s.get(..2) {
+        Some("0x") => (&s[2..], 16),
+        Some("0o") => (&s[2..], 8),
+        Some("0b") => (&s[2..], 2),
+        _ => (&s[..], 10),
+    };
+    u64::from_str_radix(digits, radix).ok()
+}
+
 fn apply_repr(toks: &[String], r: &mut Repr) {
-    let num = |i: usize| toks.get(i + 2).and_then(|s| s.parse::<u64>().ok());
+    let num = |i: usize| toks.get(i + 2).and_then(|s| int_lit(s));
     for (i, t) in toks.iter().enumerate() {
         match t.as_str() {
             "C" => r.c = true,

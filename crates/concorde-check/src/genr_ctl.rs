@@ -176,6 +176,7 @@ impl Chk<'_> {
             (Some(a), Some(i)) => {
                 let at = self.lower_ty(bi, a);
                 self.unify(pe, at);
+                self.expect_has_type(bi, i, at);
                 let it = self.ty[self.g(bi, i) as usize];
                 self.coerce_site(bi, self.g(bi, i), it, at);
             }
@@ -188,6 +189,39 @@ impl Chk<'_> {
                 self.unify(pe, it)
             }
             _ => {}
+        }
+    }
+
+    /// Expression `e` is checked against the known type `t` (rustc's `ExpectHasType`: an annotated `let`'s initializer,
+    /// a `return` operand; rule 200). An `if` with `else`, a `match`, a `loop` with a `break` or a block there has that
+    /// type: the arms of an `if` / `match` and the `break` values coerce to it (its `CoerceMany` target), not to the
+    /// first one's type (`let d: &dyn Debug = match r { Ok(ref s) => s, Err(_) => v }` unsizes both arms), and a block's
+    /// tail coerces to it, as for a fn body's tail.
+    fn expect_has_type(&mut self, bi: usize, e: u32, t: u32) {
+        let b = self.bodies[bi];
+        let mut e = e;
+        while b.kind[e as usize] == k::E_PAREN {
+            e = b.kid_list(e)[0];
+        }
+        let ge = self.g(bi, e);
+        let has_arms = match b.kind[e as usize] {
+            k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
+            k::E_MATCH => b.kid_list(e).len() > 1,
+            // Without a `break` a `loop` is `!`, which coerces to anything.
+            k::E_LOOP => self.has_break[ge as usize],
+            // A plain or labeled block (not a coroutine, `try` or `const` one): a labeled one coerces its tail anyway.
+            k::E_BLOCK => {
+                if b.fl(e) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b, e).is_some() {
+                    return;
+                }
+                self.tail_coerce[ge as usize] = true;
+                true
+            }
+            _ => false,
+        };
+        if has_arms {
+            let et = self.ty[ge as usize];
+            self.unify(et, t);
         }
     }
 
@@ -259,6 +293,7 @@ impl Chk<'_> {
                     None => ty::UNIT,
                 };
                 if let Some(v) = val {
+                    self.expect_has_type(bi, v, ret);
                     self.coerce_site(bi, self.g(bi, v), vt, ret);
                 } else {
                     self.unify(ret, ty::UNIT);

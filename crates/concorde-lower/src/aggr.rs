@@ -8,6 +8,20 @@ use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
+/// The source text of the literal token of node `n` of `tb`.
+pub(crate) fn lit_text_of(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::TypedBody, n: u32) -> Option<String> {
+    let ex = cx.prov.ex;
+    let tok = *tb.body.tok.get(n as usize)? as usize;
+    Some(String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).into_owned())
+}
+
+/// The bits of an `f32` float literal (node `n`, its value as the flat body keeps it `f`): rounded once from its text,
+/// as rustc does (`9007199791611905.0` through an `f64` rounds twice, to `9007199000000000`).
+pub(crate) fn lit_f32_bits(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::TypedBody, n: u32, f: f64) -> u64 {
+    let b = lit_text_of(cx, tb, n).and_then(|s| crate::quad::float_bits(&s, 23, 8));
+    b.map_or((f as f32).to_bits() as u64, |b| b as u64)
+}
+
 impl Fx<'_, '_, '_> {
     pub fn tuple_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
@@ -228,12 +242,9 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
-    /// The value of the integer literal at node `n`, from its token text (`0x_FFFF_u128`).
     /// The source text of the literal token of node `n`.
     pub fn lit_text(&self, n: u32) -> Option<String> {
-        let ex = self.cx.prov.ex;
-        let tok = *self.tb.body.tok.get(n as usize)? as usize;
-        Some(String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).into_owned())
+        lit_text_of(self.cx, &self.tb, n)
     }
 
     pub fn lit128(&self, n: u32) -> Option<u128> {
@@ -296,7 +307,8 @@ impl Fx<'_, '_, '_> {
                     let b = b.ok_or("f128 literal")?;
                     return Ok(V::Sc(self.konst128(b), TY_I128));
                 }
-                Ok(V::Sc(self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }), ty))
+                let bits = if ty == TY_F32 { lit_f32_bits(self.cx, &self.tb, n, f) } else { f.to_bits() };
+                Ok(V::Sc(self.konst(ty, bits), ty))
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);

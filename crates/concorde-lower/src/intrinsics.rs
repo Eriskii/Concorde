@@ -171,7 +171,9 @@ impl Fx<'_, '_, '_> {
                 let ty = self.tl(vals[0].1)?.sc.ok_or("int")?;
                 Ok(V::Sc(self.b.bin_new(OP_OR, ty, a, b), ty))
             }
-            "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
+            // The setting of the function it is lowered into (`Cx::overflow_checks`): std's inheriting ones follow
+            // `-C overflow-checks`.
+            "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, self.cx.ovf as u64), TY_I8)),
             // alloc's `write_box_via_move(b, x)` (`vec![..]`): writes `x` into the box and returns it.
             "write_box_via_move" => {
                 let (bv, bt) = vals[0];

@@ -279,6 +279,26 @@ impl Fx<'_, '_, '_> {
                 let sel = self.pat_binds(pat).then(|| self.b.slot(TY_I64));
                 let alts = self.kids(pat);
                 let ok = self.b.new_block();
+                // A guarded arm being retried (`match_expr`): only the alternative in `f` is tested.
+                if let Some(&f) = self.or_force.get(&pat) {
+                    for (i, &a) in alts.iter().enumerate() {
+                        let skip = self.b.new_block();
+                        let iv = self.konst(TY_I64, i as u64);
+                        self.b.jmp_cmp(OP_JMP_NE, TY_I64, f, iv, skip);
+                        self.test_pat(a, pl, ty, fail)?;
+                        if let Some(s) = sel {
+                            self.b.konst(TY_I64, s, i as u64);
+                        }
+                        self.goto(ok);
+                        self.b.place(skip);
+                    }
+                    self.goto(fail);
+                    self.enter(ok);
+                    if let Some(s) = sel {
+                        self.or_sel.insert(pat, s);
+                    }
+                    return Ok(());
+                }
                 for (i, &a) in alts.iter().enumerate() {
                     let last = i + 1 == alts.len();
                     let next = if last { fail } else { self.b.new_block() };
@@ -317,7 +337,13 @@ impl Fx<'_, '_, '_> {
                     Some(sty) if !matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) => {
                         let c = self.sc(v, sty)?;
                         let a = self.ld(pl, sty);
-                        if sty == TY_F32 || sty == TY_F64 {
+                        // `f16` / `f128` (their bits): `==` too (`0.0` matches `-0.0`).
+                        if self.is_f16(ty) || self.is_f128(ty) {
+                            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
+                                return Err("comparison".into());
+                            };
+                            self.b.jmp_z(eq, fail);
+                        } else if sty == TY_F32 || sty == TY_F64 {
                             let eq = self.tmp(TY_I8);
                             self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
                             self.b.jmp_z(eq, fail);

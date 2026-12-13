@@ -240,10 +240,13 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<Unw
     let n_dsect =
         (!m.data.is_empty()) as u32 + (d.tvars_size > 0) as u32 + (d.tdata_size > 0) as u32 + (d.tbss_size > 0) as u32;
     let got = (8 * m.imports.len()) as u64;
-    let ncmds = 14u32;
+    let ncmds = 14u32 + m.dylibs.len() as u32;
     let dylib_len = 56u32;
+    // `LC_LOAD_DYLIB` of each further library: the command, then its install name padded to 8 bytes.
+    let extra_len = |p: &String| 24 + (p.len() as u32 + 1).next_multiple_of(8);
+    let extra: u32 = m.dylibs.iter().map(extra_len).sum();
     let nsect = 1 + ro as u32 + n_usect + (got > 0) as u32 + n_dsect;
-    let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + 16;
+    let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra + 16;
     w.u32(0xFEED_FACF);
     w.u32(0x0100_000C);
     w.u32(0);
@@ -357,6 +360,16 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<Unw
     w.u32(1356 << 16);
     w.u32(1 << 16);
     w.cstr_padded("/usr/lib/libSystem.B.dylib", (dylib_len - 24) as usize);
+    for p in &m.dylibs {
+        let len = extra_len(p);
+        w.u32(0xC); // LC_LOAD_DYLIB
+        w.u32(len);
+        w.u32(24);
+        w.u32(2);
+        w.u32(1 << 16);
+        w.u32(1 << 16);
+        w.cstr_padded(p, (len - 24) as usize);
+    }
     w.u32(0x1D); // LC_CODE_SIGNATURE
     w.u32(16);
     w.p32(LF_SIG_OFF);
@@ -426,8 +439,10 @@ fn fixups(m: &ModuleBuf, d: &DataPlan, it: &ImportTable, w: &mut W) {
         w.pad_to(8);
     }
     assert_eq!(w.buf.len() as u32, imports);
-    for &o in &offs {
-        w.u32(1 | (o << 9)); // lib ordinal 1 (libSystem), name offset
+    for (&o, s) in offs.iter().zip(&it.names) {
+        // Lib ordinal (1: libSystem; 2..: `ModuleBuf::dylibs`), name offset.
+        let lib = m.import_lib.get(*s).copied().unwrap_or(1) as u32;
+        w.u32(lib | (o << 9));
     }
     w.buf.extend_from_slice(&syms);
     w.pad_to(8);

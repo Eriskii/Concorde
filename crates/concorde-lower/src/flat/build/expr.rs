@@ -374,7 +374,7 @@ impl Fb<'_, '_, '_> {
                     return Err(bail!());
                 }
                 let f = f64::from_bits(val);
-                if sc == TY_F32 as u32 { (f as f32).to_bits() as u64 } else { f.to_bits() }
+                if sc == TY_F32 as u32 { crate::aggr::lit_f32_bits(self.cx, self.tb, n, f) } else { f.to_bits() }
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);

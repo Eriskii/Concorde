@@ -59,6 +59,9 @@ pub struct Env<'a> {
     pub user_file: String,
     /// `-C panic=abort`: a panic starts in `panic_abort` (which aborts) instead of `panic_unwind`.
     pub panic_abort: bool,
+    /// `-C overflow-checks`: the arithmetic of the user crate's functions and closures and of std's
+    /// `#[rustc_inherit_overflow_checks]` ones checks for overflow (`Cx::ovf`).
+    pub overflow_checks: bool,
     /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
     /// `AdtTable::build(dump, sworld)` done ahead (while the bodies are checked, say); `None` builds it here.

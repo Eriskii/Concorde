@@ -270,6 +270,10 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
             return Err(bail!());
         }
+        // Arithmetic without overflow checks (`-C overflow-checks=off`: `Cx::overflow_checks`) is the lowerer's only.
+        if !cx.overflow_checks(key) {
+            return Err(bail!());
+        }
         // A fn whose ABI cannot unwind gives every call the terminate landing pad (`Fx::lower_item`), when the program
         // unwinds.
         if m.personality.is_some() && cx.cannot_unwind(key.def) {

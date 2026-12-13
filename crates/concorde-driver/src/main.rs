@@ -1,7 +1,10 @@
-//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]...`: the whole crate graph the
-//! program links, compiled on every run (front half over the full std graph, every body parsed, resolved and
-//! type-checked, every non-generic function and every generic instance they need lowered, CPU code generator), ending
-//! in a signed Mach-O executable.
+//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]... [-O] [-C OPT[=VALUE]]...`: the
+//! whole crate graph the program links, compiled on every run (front half over the full std graph, every body parsed,
+//! resolved and type-checked, every non-generic function and every generic instance they need lowered, CPU code
+//! generator), ending in a signed Mach-O executable. Of rustc's codegen options, `panic=abort`, `opt-level` (`-O`),
+//! `debug-assertions` and `overflow-checks` change what is built (the last three: the user crate's
+//! `debug_assertions`, `overflow_checks` and `ub_checks` cfgs and its arithmetic's overflow checks); the others are
+//! accepted and ignored.
 //!
 //! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
@@ -9,6 +12,7 @@
 
 mod bodies;
 mod codegen;
+mod native;
 mod pipeline;
 mod rss;
 mod score;
@@ -50,9 +54,91 @@ fn default_threads() -> usize {
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
+/// The values of a rustc flag given as `-X value` or `-Xvalue`, in order; for `-L` and `-l` without a `KIND=` prefix
+/// (`-L native=dir`, `-l static=name`) or a `:rename` suffix (`-l name:other`).
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut v = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == flag {
+            i += 1;
+            args.get(i).cloned()
+        } else {
+            args[i].strip_prefix(flag).filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        if let Some(val) = val {
+            let val = match flag {
+                "-L" => val.split_once('=').map_or(val.as_str(), |(_, x)| x),
+                "-l" => {
+                    let v = val.split_once('=').map_or(val.as_str(), |(_, x)| x);
+                    v.split(':').next().unwrap_or(v)
+                }
+                _ => val.as_str(),
+            };
+            v.push(val.to_string());
+        }
+        i += 1;
+    }
+    v
+}
+
+/// rustc's codegen options as given (`-C name[=value]`, `-Cname[=value]`, `-O` as `opt-level=3`), in order, names with
+/// `_` as `-`.
+struct CodegenOpts(Vec<(String, Option<String>)>);
+
+fn codegen_opts(args: &[String]) -> CodegenOpts {
+    let mut v = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let opt = match args[i].as_str() {
+            "-O" => Some("opt-level=3".to_string()),
+            "-C" => {
+                i += 1;
+                args.get(i).cloned()
+            }
+            a => a.strip_prefix("-C").map(str::to_string),
+        };
+        if let Some(o) = opt {
+            let (k, val) = match o.split_once('=') {
+                Some((k, val)) => (k, Some(val.to_string())),
+                None => (o.as_str(), None),
+            };
+            v.push((k.replace('_', "-"), val));
+        }
+        i += 1;
+    }
+    CodegenOpts(v)
+}
+
+impl CodegenOpts {
+    fn iter(&self) -> impl Iterator<Item = &(String, Option<String>)> {
+        self.0.iter()
+    }
+
+    /// The last value given for `name`.
+    fn last(&self, name: &str) -> Option<Option<&str>> {
+        self.0.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_deref())
+    }
+
+    /// A boolean option's value: no value, `y`, `yes`, `on` or `true` is on.
+    fn flag(&self, name: &str) -> Option<bool> {
+        self.last(name).map(|v| !matches!(v, Some("n" | "no" | "off" | "false")))
+    }
+
+    /// rustc's default: debug assertions on at `opt-level=0` (the default level), off at any other.
+    fn debug_assertions(&self) -> bool {
+        self.flag("debug-assertions").unwrap_or_else(|| matches!(self.last("opt-level"), None | Some(Some("0"))))
+    }
+
+    /// rustc's default: overflow checks follow debug assertions.
+    fn overflow_checks(&self) -> bool {
+        self.flag("overflow-checks").unwrap_or_else(|| self.debug_assertions())
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... | concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... [-O] [-C OPT[=VALUE]]... | concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
@@ -185,17 +271,31 @@ fn main() {
             None => w[1].clone(),
         })
         .collect();
+    let cg = codegen_opts(&args);
+    // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
+    let ub_checks = flag_values(&args, "-Z")
+        .iter()
+        .rev()
+        .find_map(|z| {
+            let (k, v) = z.split_once('=').unwrap_or((z.as_str(), "yes"));
+            (k.replace('_', "-") == "ub-checks").then(|| !matches!(v, "n" | "no" | "off" | "false"))
+        })
+        .unwrap_or_else(|| cg.debug_assertions());
     let mut cfg = pipeline::Cfg {
         file: String::new(),
         out: String::new(),
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
         // rustc's `-C panic=abort` (`-Cpanic=abort`).
-        panic_abort: args.iter().any(|a| a == "-Cpanic=abort")
-            || args.windows(2).any(|w| w[0] == "-C" && w[1] == "panic=abort"),
+        panic_abort: cg.iter().any(|(k, v)| k == "panic" && v.as_deref() == Some("abort")),
+        debug_assertions: cg.debug_assertions(),
+        ub_checks,
+        overflow_checks: cg.overflow_checks(),
         keep_going: false,
         edition,
         cfgs,
+        lib_dirs: flag_values(&args, "-L"),
+        libs: flag_values(&args, "-l"),
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
     };
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).

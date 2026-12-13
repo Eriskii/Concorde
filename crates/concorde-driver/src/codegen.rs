@@ -84,13 +84,15 @@ pub fn missing_of(names: &[String]) -> Vec<bool> {
     })
 }
 
-/// Stubs every function that calls an import libSystem lacks, and binds those imports to `abort`.
+/// Binds the imports libSystem lacks to the native library `libs` that exports them (`ModuleBuf::import_lib`), stubs
+/// every function that calls one none of them has, and binds those to `abort`.
 pub fn check_imports(
     m: &mut ModuleBuf,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
     asked: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
+    libs: &crate::native::NativeLibs,
 ) -> Result<Vec<Rejected>, String> {
     let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
     // The answer lowering asked for beside its merge (with where the module's `CallExt` ops are), if the imports have
@@ -99,6 +101,16 @@ pub fn check_imports(
         Some((v, calls, upto)) if v.len() == m.imports.len() && upto <= m.n_ops => (v, Some((calls, upto))),
         _ => (missing_of(&m.imports), None),
     };
+    let mut miss = miss;
+    if !libs.is_empty() {
+        m.dylibs = libs.paths.clone();
+        for (i, x) in miss.iter_mut().enumerate() {
+            if *x && let Some(o) = libs.ordinal_of(&m.imports[i]) {
+                m.import_lib.insert(m.imports[i].clone(), o);
+                *x = false;
+            }
+        }
+    }
     if !miss.iter().any(|&x| x) {
         return Ok(vec![]);
     }
@@ -123,7 +135,8 @@ pub fn check_imports(
             }
             let name = m.imports[m.ops()[n as usize].a as usize].clone();
             if ls.user.get(f) == Some(&true) && !keep_going {
-                return Err(format!("{} calls `{name}`, which libSystem does not define", ls.name(f, paths)));
+                let also = if libs.is_empty() { String::new() } else { format!(" (nor {})", libs.paths.join(", ")) };
+                return Err(format!("{} calls `{name}`, which libSystem does not define{also}", ls.name(f, paths)));
             }
             stub_in_place(m, f, end);
             out.push(Rejected { func: f, reason: format!("calls `{name}`, which libSystem does not define") });

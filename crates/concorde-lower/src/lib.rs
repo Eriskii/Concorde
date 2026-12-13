@@ -14,6 +14,7 @@ pub mod abi;
 pub mod adt;
 pub mod aggr;
 pub mod arch_table;
+pub mod cabi;
 pub mod call;
 pub mod caller;
 pub mod canon;

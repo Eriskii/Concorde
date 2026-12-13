@@ -37,7 +37,10 @@ for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
-    echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')"
+    # Builds retried after dying at launch (`run_m1.py`): rare since the boot race was fixed (race, 2026-12-13), so
+    # shown: a retried crash could hide a real one.
+    retried=$(grep -c 'died at launch' "$OUT/$set.log")
+    echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')$([ "$retried" -gt 0 ] && echo "($retried launch retries)")"
     echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 done
 

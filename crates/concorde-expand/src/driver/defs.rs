@@ -49,6 +49,18 @@ impl Expander {
         }
     }
 
+    /// Whether the attribute at `ATTR` node `i` is a bare outer `#[test]` / `#[bench]` on a fn of a crate without
+    /// `cfg(test)`.
+    pub(super) fn test_attr_strips(&self, i: usize) -> bool {
+        let a = &self.arena;
+        let item = a.parent[i];
+        if a.flags(i) & 1 != 0 || item == NONE || a.kind(item as usize) != k::FN {
+            return false;
+        }
+        let (lo, hi) = self.attr_content(i);
+        hi == lo + 1 && !self.crates[self.crate_of(i as u32) as usize].cfg.has("test")
+    }
+
     /// The nodes a false `#[cfg]` at `ATTR` node `i` removes: its parent's subtree (an item, a statement, an arm, a
     /// field; for an inner attribute of an item list, the item that owns the list), or, for an attribute written before
     /// an expression that is not a statement (a call or method argument, an array or tuple element, an operand: a
@@ -302,6 +314,90 @@ impl Expander {
         {
             self.arena.parent[file_root as usize] = node as u32;
             self.linked.push(file_root);
+        } else if found.is_none() && node >= self.n_loaded {
+            // A macro wrote it: the loader's module walk never saw it (`load_macro_mods`).
+            self.unlinked.push(node as u32);
         }
+    }
+
+    /// The files of the `mod name;` declarations macros wrote since the last call (libc's `prelude!()` declares `mod
+    /// types;`), read, lexed and parsed now and linked like the loaded module files: `dir/name.rs`, else
+    /// `dir/name/mod.rs`, with `dir` the directory of the module the declaration is in (rustc resolves a macro's
+    /// `mod name;` at its expansion site). Returns whether any file was added.
+    pub(crate) fn load_macro_mods(&mut self, syn: &mut dyn crate::parse::FragParser) -> Result<bool, String> {
+        let mut any = false;
+        for node in std::mem::take(&mut self.unlinked) {
+            if self.dead[node as usize] != 0
+                || self.arena.children(node as usize).any(|c| self.arena.kind(c) == k::FILE)
+            {
+                continue;
+            }
+            let Some(dir) = self.module_dir(node) else { continue };
+            let name = self.sym_text(self.arena.payload[node as usize]);
+            let name = name.trim_start_matches("r#");
+            let path =
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")].into_iter().find(|p| p.is_file());
+            let Some(path) = path else {
+                self.diags
+                    .push(Diag { node, msg: format!("file not found for module `{name}` (in {})", dir.display()) });
+                continue;
+            };
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (lo, hi) = self.add_source(path, bytes)?;
+            if lo == hi {
+                continue;
+            }
+            let edition = self.crates[self.crate_of(node) as usize].edition;
+            let t = &mut self.toks;
+            concorde_lex::mark_edition(&t.kind[lo..hi], &mut t.flags[lo..hi], &t.aux[lo..hi], edition);
+            let parsed = syn.parse_items(&self.toks, lo, hi, &[lo as u32])?;
+            for e in &parsed.errors {
+                self.syntax_errors.push(SyntaxError {
+                    token: e.token + lo as u32,
+                    call: node,
+                    message: e.message.clone(),
+                });
+                self.diags.push(Diag { node, msg: format!("parse error in module file: {}", e.message) });
+            }
+            let base = self.append_parsed(parsed.arena.seg(), lo as u32, node);
+            self.mod_root.insert(node, base as u32);
+            self.kill_scan(vec![(base, self.arena.len())]);
+            any = true;
+        }
+        Ok(any)
+    }
+
+    /// The directory the `mod name;` files of the module holding `node` are in: the directory of its file for a crate
+    /// root or a `mod.rs`, else that of the file with the file's stem appended, then the inline modules in between.
+    fn module_dir(&self, node: u32) -> Option<std::path::PathBuf> {
+        let a = &self.arena;
+        let mut inline = vec![];
+        let mut n = a.parent[node as usize];
+        // Bounded by the arena size (parent links form a forest).
+        for _ in 0..a.len() {
+            if n == NONE {
+                return None;
+            }
+            // A file's root (a crate root, or linked to its `mod name;`), not the `FILE` root of a macro's output.
+            let p = a.parent[n as usize];
+            if a.kind(n as usize) == k::FILE && (p == NONE || a.kind(p as usize) == k::MOD) {
+                let f = self.file_of_tok(a.tok_lo[n as usize] as usize)?;
+                let path = &self.files[f].path;
+                let mut dir = path.parent()?.to_path_buf();
+                let stem = path.file_stem()?.to_string_lossy().to_string();
+                if !self.root_crate.contains_key(&n) && stem != "mod" {
+                    dir.push(stem);
+                }
+                for m in inline.iter().rev() {
+                    dir.push(m);
+                }
+                return Some(dir);
+            }
+            if a.kind(n as usize) == k::MOD && a.children(n as usize).any(|c| a.kind(c) == k::ITEM_LIST) {
+                inline.push(self.sym_text(a.payload[n as usize]).trim_start_matches("r#").to_string());
+            }
+            n = a.parent[n as usize];
+        }
+        None
     }
 }

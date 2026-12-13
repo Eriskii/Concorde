@@ -23,9 +23,12 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Whether proc-macro programs share their world with their host (`CONCORDE_PM_SHARE` is not `0`).
+/// Whether proc-macro programs share their world with their host: off by default for now (`CONCORDE_PM_SHARE=1` turns
+/// it on, `=front` shares the front only), since serde_derive + serde_json (cargo corpus p02) fails in the shared path:
+/// "method not found: .serialize on T" in `serde_json::value::to_value`, a library body checked without what the
+/// two-world path gives it; it passes with two worlds. Agent pmshare2 fixes it and turns it back on.
 pub fn enabled() -> bool {
-    std::env::var_os("CONCORDE_PM_SHARE").is_none_or(|v| v != "0")
+    std::env::var_os("CONCORDE_PM_SHARE").is_some_and(|v| v != "0")
 }
 
 /// A stub crate's root as loaded: a placeholder item (a root without an item is not loaded as a crate); its macros

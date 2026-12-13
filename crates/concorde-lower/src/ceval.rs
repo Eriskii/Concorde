@@ -755,12 +755,20 @@ impl Cx<'_> {
             // A const of a type other than an integer, `bool`, `char` or float (`adt_const_params`: `&'static str`,
             // `&'static [u8]`) stays unevaluated, with the arguments it is evaluated with, and is evaluated where its
             // parameter is used (`Fx::const_param_value`): its value is not a word.
+            // The value's type word: `usize` for integers (the header lowering's literals are), `bool` for a bool
+            // (the header's `true` / `false`: `impl BitOr<HasIterator<true>> for HasIterator<false>` must match).
+            let mut vty = ty::UINT0 + 5;
             let value = if l.len() == 4 && l[0] == ck::UNEVAL && l[3] == CONST_ITEM {
                 let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
                 let ct = self.w.ty_of[l[1] as usize];
                 match self.mono(ct, &cargs) {
                     Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
-                    _ => Some(self.eval_const(l[1], &cargs)?),
+                    r => {
+                        if matches!(r, Ok(ty::BOOL)) {
+                            vty = ty::BOOL;
+                        }
+                        Some(self.eval_const(l[1], &cargs)?)
+                    }
                 }
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON && l[2] != 0 && l[2] != UNSET {
                 // (Kept with its arguments, below.)
@@ -774,7 +782,12 @@ impl Cx<'_> {
                         self.evald.insert((t, al), kept);
                         return Ok(kept);
                     }
-                    _ => Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?),
+                    ct => {
+                        if matches!(ct, Some(ty::BOOL)) {
+                            vty = ty::BOOL;
+                        }
+                        Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
+                    }
                 }
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
                 // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
@@ -799,7 +812,7 @@ impl Cx<'_> {
                 let k = v.len().min(8);
                 b[..k].copy_from_slice(&v[..k]);
                 let n = u64::from_le_bytes(b);
-                CONST_TAG | self.tcx().intern_list(&[ck::VALUE, ty::UINT0 + 5, n as u32, (n >> 32) as u32])
+                CONST_TAG | self.tcx().intern_list(&[ck::VALUE, vty, n as u32, (n >> 32) as u32])
             } else {
                 t
             }

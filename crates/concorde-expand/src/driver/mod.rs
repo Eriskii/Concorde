@@ -61,6 +61,7 @@ pub struct Names {
     pub builtin_macro: u32,
     pub path: u32,
     pub doc: u32,
+    pub bench: u32,
 }
 
 pub struct MacroInfo {
@@ -202,6 +203,13 @@ pub struct Expander {
     pub mod_resolver: Option<ModResolver>,
     scanned: usize,
     linked: Vec<u32>,
+    /// `mod name;` declarations a macro wrote that no preloaded file matches, for `load_macro_mods`; and the arena
+    /// length as loaded (the nodes after it are macro outputs).
+    unlinked: Vec<u32>,
+    n_loaded: usize,
+    /// Such a `mod name;` node -> the root `FILE` node of its file as `load_macro_mods` parsed it (the splice emits
+    /// its items as an inline module's).
+    pub mod_root: concorde_cpu::FxMap<u32, u32>,
     /// For derive text and `include!`: created on first use; `lexer1` (one thread, no pool job) for small texts.
     pub(crate) lexer: Option<concorde_lex::cpu::CpuLexer>,
     pub(crate) lexer1: Option<concorde_lex::cpu::CpuLexer>,
@@ -240,6 +248,7 @@ impl Expander {
             builtin_macro: find("rustc_builtin_macro"),
             path: find("path"),
             doc: find("doc"),
+            bench: find("bench"),
         };
         let root_crate = crates.iter().enumerate().map(|(i, c)| (c.root, i as u16)).collect();
         let n = arena.len();
@@ -283,6 +292,9 @@ impl Expander {
             mod_resolver: None,
             scanned: 0,
             linked: vec![],
+            unlinked: vec![],
+            n_loaded: n,
+            mod_root: Default::default(),
             lexer: None,
             lexer1: None,
             pm: None,

@@ -421,6 +421,19 @@ the splice, and the splice checks per file that every node nests in its parent (
   class its throughput side would be 4x: not checked.
 - **gated** (`CONCORDE_GPU_UNBOUNDED=1`): the GPU lexer, expander and checker, as listed above.
 
+### concorde-check gpu2 (the GPU-first checker's proofs: off the build path)
+
+`examples/gpu2_bench.rs --gpu` and `tests/gpu2.rs` only (docs/GPU-FIRST.md). Every loop step of every thread is charged
+to one `GpuFuel` with no free steps, from a pool per command buffer, and each buffer's worst case is checked in the
+conservative class before its commit (at most 45 ms, else the twin runs instead):
+
+| kernel | loops and bounds | worst case |
+| --- | --- | --- |
+| `g2i_base`, `g2i_resolve`, `g2i_insert`, `g2i_emit` (bulk interning) | hash, probe and compare loops, cap `intern_metal::CAP` = 128 steps a thread (std: at most 11 probe and compare steps plus 10 words), probes at most 64, words at most 64; pool twice an over-estimate from the input (std: 9.3M of 23.8M taken) | checked: caps of every dispatch in a row (2 + 2 x levels) at 500 ns, the pool derated 4x, two scans in the load class; std hello 28.7 ms |
+| `g2i_fill`, `g2i_canon`, `g2i_mark`, `g2i_ids` | none | in the above |
+| `g2i_plan` (one thread) | the levels, at most 64 | in the above |
+| `g2p_probe` (method probing) | chain (10), binary searches, candidates (64 each), matcher (512 a test, stack 48), all charged; cap `probe_metal::CAP` = 2,048 (std: at most 321), pool 256 a call (std: 3.3M of 11.0M) | checked per buffer of calls; std hello one buffer, 12.5 ms |
+
 ### concorde-mk (megakernel probes and the hybrid runtime prototype: off the build path)
 
 Every loop is fueled by the host, a polling step charged 1 us (`budget::POLL_STEP_NS`, twice the branchy class; the

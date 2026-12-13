@@ -446,6 +446,14 @@ pub(crate) fn back(
                 }
                 None => {
                     check_repeat(&p.facts, &p.sworld, &p.tcx, &bodies, cfg.threads);
+                    concorde_check::gpu2::dump::maybe_write(
+                        &p.facts,
+                        &p.sworld,
+                        &p.tcx,
+                        &bodies,
+                        cfg.threads,
+                        crate::check::wave_sizes(),
+                    );
                     let ((tr, shared, new), adts) =
                         check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
                     let old = std::mem::replace(&mut p.tcx, new);

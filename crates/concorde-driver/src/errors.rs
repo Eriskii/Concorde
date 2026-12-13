@@ -29,6 +29,13 @@ fn place(ex: &Expander, tok: u32, user_file: &str) -> Option<String> {
     Some(format!("{}:{line}:{col}", shown(&path, user_file)))
 }
 
+/// The location of arena node `node` (a def's `World::defs[..].node`): its first token, through `merged_old`.
+pub fn arena_place(ex: &Expander, merged_old: &[u32], node: u32, user_file: &str) -> Option<String> {
+    let old = *merged_old.get(node as usize)?;
+    let tok = *ex.arena.tok_lo.get(old as usize)?;
+    place(ex, tok, user_file)
+}
+
 /// `path` as rustc names it: the root file as given on the command line, the crate's other files relative to its
 /// directory the same way.
 fn shown(path: &Path, user_file: &str) -> String {
@@ -136,4 +143,54 @@ pub fn list(found: &[(u32, Found)], f: &Facts, crate_names: &[String]) {
         let at = e.at.as_deref().unwrap_or("-");
         let _ = writeln!(out, "{cr}\t{kind}\t{item}\t{at}\t{}\t#{} {}", e.msg, e.node as i32, e.node_kind);
     }
+}
+
+/// The user crate's item headers that do not lower: a type that names nothing (`struct S { x: NoSuch }`, `fn f() ->
+/// NoSuch`), a bound on a trait that resolves to nothing, an impl of one. rustc rejects them whether or not a body
+/// uses the item; the checker only sees what bodies use.
+pub fn of_headers(
+    sw: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    f: &Facts,
+    user: u32,
+    at: &dyn Fn(u32) -> Option<String>,
+) -> Vec<Found> {
+    use concorde_ty::consts::tf;
+    let mut out = vec![];
+    let bad = |t: u32| {
+        t != 0
+            && t != u32::MAX
+            && t & concorde_ty::consts::CONST_TAG == 0
+            && tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0
+    };
+    let mut push = |d: u32, msg: String| {
+        let node = sw.defs.get(d as usize).map_or(NONE, |x| x.node);
+        out.push(Found { def: d, kind: ek::ERROR_TYPE, msg, at: at(node), node: NONE, node_kind: "-" });
+    };
+    for d in 0..sw.defs.len() as u32 {
+        if f.krate.get(d as usize) != Some(&user) {
+            continue;
+        }
+        let t = sw.ty_of.get(d as usize).copied().unwrap_or(0);
+        if bad(t) {
+            push(d, "cannot find a type in this item's signature (an error type)".into());
+        }
+        for pr in sw.preds_of(d) {
+            let args_bad =
+                pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 && tcx.list(pr.a).iter().any(|&x| bad(x));
+            if args_bad || (pr.kind == concorde_ty::consts::pk::TRAIT && pr.b == NONE) {
+                push(d, "cannot find a type or trait in this item's bounds".into());
+                break;
+            }
+        }
+    }
+    for im in &sw.impls {
+        let no_trait = im.flags & concorde_ty::index::iflag::TRAIT != 0 && im.trait_def == NONE;
+        if f.krate.get(im.def as usize) == Some(&user)
+            && (im.flags & concorde_ty::index::iflag::ERROR != 0 || no_trait || bad(im.self_ty))
+        {
+            push(im.def, "cannot find a type or trait in this impl's header".into());
+        }
+    }
+    out
 }

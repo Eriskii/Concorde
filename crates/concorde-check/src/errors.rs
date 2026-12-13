@@ -35,7 +35,9 @@ pub mod ek {
     pub const ERROR_TYPE: u8 = 10;
     /// A node still has an inference variable.
     pub const INFER_LEFT: u8 = 11;
-    pub const N: usize = 12;
+    /// The solver cannot answer `T: Trait` (overflow, an unsupported type, a builtin it lacks).
+    pub const SOLVER: u8 = 12;
+    pub const N: usize = 13;
     pub const NAMES: [&str; N] = [
         "?",
         "mismatched types",
@@ -49,6 +51,7 @@ pub mod ek {
         "unsupported",
         "error type",
         "inference variable left",
+        "solver gave up",
     ];
 }
 
@@ -114,7 +117,8 @@ impl Chk<'_> {
                     self.use_eval = false;
                     match st {
                         Status::Ok => continue,
-                        Status::Err => self.type_err(p.body as usize, ek::OBLIG, node, p.a, p.b),
+                        Status::No => self.type_err(p.body as usize, ek::OBLIG, node, p.a, p.b),
+                        Status::Err => self.type_err(p.body as usize, ek::SOLVER, node, p.a, p.b),
                         _ => self.type_err(p.body as usize, ek::STUCK, node, p.kind as u32, p.a),
                     }
                     continue;
@@ -205,14 +209,19 @@ impl Chk<'_> {
         match e.kind {
             ek::MISMATCH => format!("mismatched types: `{}` and `{}`", ty(self, e.a), ty(self, e.b)),
             ek::ARGS => format!("this call takes {} arguments but {} were supplied", e.b, e.a),
-            ek::OBLIG => {
+            ek::OBLIG | ek::SOLVER => {
                 let args = self.list(e.b);
                 let tys: Vec<String> = args.iter().map(|&t| ty(self, t)).collect();
                 let tr = path(self, e.a);
-                match tys.split_first() {
-                    Some((s, [])) => format!("the trait bound `{s}: {tr}` is not satisfied"),
-                    Some((s, rest)) => format!("the trait bound `{s}: {tr}<{}>` is not satisfied", rest.join(", ")),
-                    None => format!("the trait bound `{tr}` is not satisfied"),
+                let bound = match tys.split_first() {
+                    Some((s, [])) => format!("`{s}: {tr}`"),
+                    Some((s, rest)) => format!("`{s}: {tr}<{}>`", rest.join(", ")),
+                    None => format!("`{tr}`"),
+                };
+                if e.kind == ek::OBLIG {
+                    format!("the trait bound {bound} is not satisfied")
+                } else {
+                    format!("the checker could not decide whether {bound} holds")
                 }
             }
             ek::PROJ => format!("cannot normalize `{}`", ty(self, e.a)),

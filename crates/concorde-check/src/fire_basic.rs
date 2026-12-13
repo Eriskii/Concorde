@@ -123,6 +123,11 @@ impl Chk<'_> {
                 }
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
+            // A type parameter (or an alias) bounded by `Deref` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`,
+            // `Pin::as_ref`'s `&*self.pointer`): `<P as Deref>::Target` from the environment.
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
+                self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
+            }
             _ => None,
         }
     }

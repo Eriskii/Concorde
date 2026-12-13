@@ -198,6 +198,14 @@ impl Chk<'_> {
         // for F`): the obligation decides them too.
         let open_args = l[parts.args.clone()].to_vec().into_iter().any(|a| a & CONST_TAG == 0 && self.has_vars(a));
         if !self.has_vars(from) && !open_args {
+            // Everything known: the source must implement the object's trait (`Box<dyn Display>` from a type that is
+            // not `Display` is rustc's E0277).
+            let mut args = vec![from];
+            args.extend_from_slice(&l[parts.args]);
+            if self.solve_trait(bi, parts.principal, &args, false) == concorde_ty::solve_cpu::Status::No {
+                let li = self.s.tcx.intern_list(&args);
+                self.type_err_here(bi, crate::errors::ek::OBLIG, parts.principal, li);
+            }
             return;
         }
         let mut args = vec![from];

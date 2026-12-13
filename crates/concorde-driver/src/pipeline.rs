@@ -542,6 +542,11 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 }
             }
         }
+        let at = |n: u32| crate::errors::arena_place(&world.ex, &world.merged_old, n, &cfg.file);
+        for e in crate::errors::of_headers(&p.sworld, &p.tcx, &p.facts, user, &at) {
+            user_found.push(e.clone());
+            listed.push((user, e));
+        }
         if all {
             let names: Vec<String> = world.corpus.specs.iter().map(|s| s.name.clone()).collect();
             crate::errors::list(&listed, &p.facts, &names);

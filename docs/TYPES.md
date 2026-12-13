@@ -1471,6 +1471,22 @@ lowered anyway (a user fn failed only when lowering itself failed on it; a gener
    rest (`(a, .., b) = t`, `[c, ..] = a`): the checker types the left side as an expression (the `..` a
    `RangeFull`); the lowering destructures by the right side's type, so the programs run right (m4
    `f30_patterns_assignees`).
+254. **A bound the solver answers `No` for is off by default too** (`fire_oblig`; `CONCORDE_STRICT_ALL=1`): the solver
+   also says `No` for bounds that hold (`i32: MetaSized`, `String: Default`, `Chars: DoubleEndedIterator`,
+   `dyn Debug: TryAsDynCompatible` in m4/m8 programs that run right). With the flag, `need_copy(String::new())` is
+   rejected; without it, it builds as before. An `Err` (the solver cannot answer) is reported (`ek::SOLVER`), and so is
+   a `No` when a stuck obligation is asked again on the final types.
+255. **A deref of a type parameter or alias goes through `<P as Deref>::Target`** (`deref_step`; was only ADTs):
+   `fn f<P: Deref<Target = u32>>(p: P) -> u32 { *p }` had no deref (the result was the node's variable, unified later
+   by luck), as `Pin::as_ref`'s `&*self.pointer`.
+256. **An obligation on a trait alias is not checked** (`fire_oblig`; the solver has no rules for one: `T: Thin` was
+   `No` everywhere `ptr::null::<T>()` is called).
+257. **An unsizing to `dyn Tr` with a known source checks `Src: Tr`** (`unsize_hint`; it was registered only when the
+   source still had variables): `let b: Box<dyn Display> = Box::new(NotDisplay)` is rejected.
+258. **Item headers of the user crate that name nothing** (driver `errors::of_headers`): a field, fn signature, const,
+   static or type alias whose type has an error (`struct S { x: NoSuch }` with no body using it), a bound with an
+   error type, an impl of a trait that resolved to nothing. Not seen: a bound on a trait that resolved to nothing
+   (the collector drops it: `where T: NoSuchTrait` builds).
 
 ## T5: const eval
 

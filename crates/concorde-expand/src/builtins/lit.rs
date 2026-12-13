@@ -4,7 +4,6 @@
 use super::emit::*;
 use super::*;
 use crate::cfg::CfgCx;
-use crate::print::tokens_to_string;
 
 fn strip_invis(ex: &Expander, mut lo: usize, mut hi: usize) -> (usize, usize) {
     while hi > lo + 1 && ex.toks.flags[lo] & F_INVIS != 0 && ex.toks.flags[hi - 1] & F_INVIS != 0 {
@@ -66,7 +65,7 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
         let name = ex.sym_text(t.aux[lo]);
         let (a, b) = (lo + 3, hi - 1);
         return match name.as_str() {
-            "stringify" => Ok(tokens_to_string(&ex.toks, &ex.src, &ex.syms, a, b)),
+            "stringify" => Ok(crate::print::tts_to_string(&ex.toks, &ex.src, &ex.syms, a, b)),
             "concat" => concat_string(ex, call, a, b),
             "line" | "column" | "file" => position(ex, call, &name),
             "module_path" => Ok(ex.module_path(call.node)),
@@ -195,7 +194,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
     let (lo, hi) = call.args;
     match id {
         BI_STRINGIFY => {
-            let s = tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi);
+            let s = crate::print::tts_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi);
             Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_CONCAT => {

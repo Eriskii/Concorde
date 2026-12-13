@@ -11,7 +11,9 @@ interpreter, builtins, derives, hygiene, item-position rounds over the std graph
   marks the parens (and the `<` `>`) the expander inserts around an interpolated `expr`/`ty` (consumers treat them as
   transparent), and `aux == DOLLAR_CRATE` (`0xFFFF_FFF0`) is the identifier `$crate`, whose context names the crate.
   Synthesized literal text (`stringify!`, `concat!`, `${index()}`) lives in `Source::ext`, addressed at or above
-  `EXT_BASE` (`0x8000_0000`).
+  `EXT_BASE` (`0x8000_0000`). Flag `F_ALONE` (bit 6) gives a token rustc's `Spacing::Alone` for `stringify!`: the
+  transcriber sets it on the last token of a substituted fragment of any kind but `tt` that no invisible parentheses
+  wrap (`PF_ALONE` on its plan op), which is rustc's `NtIdent` / `NtLifetime` or the invisible group around a fragment.
 * **Arena** (`arena.rs`): the layout of `concorde-syntax/AST.md`. Expansion output is *segments appended to the arena*:
   the parsed output of an expansion is a root `FILE` node whose `parent` is the expanded node (the `MACRO_CALL`, the
   struct carrying `#[derive]`, a body macro node). `exp_of[node]` finds the `Exp` (`macro_id`, output tokens, root).
@@ -65,6 +67,11 @@ failed expansion of the front (a dev aid).
 `panic!` before edition 2021 (the edition of the crate whose macro wrote the call's path, else the calling crate's) is
 `panic_2015` (`builtins/panics.rs`): one argument is the payload (std: `rt::begin_panic(x)`, core:
 `panicking::panic(lit)` / `panic_str_2015(x)`), `("{}", x)` is `panic_display(&x)`, the rest is formatted as in 2021.
+`stringify!` prints as rustc's `tts_to_string` (`print.rs`, through rustc's pretty printer `pp.rs`, which breaks lines
+at 78 columns): a space after a token tree only when its spacing is `Alone` (whitespace, a comment or the end of the
+file followed it in its source; a token of a macro's template, which is in an expansion's context, unless it is a
+delimiter; `F_ALONE`) and rustc's `space_between` allows it; braces spaced inside as their open brace was. The
+messages of `assert!` and derives' text keep the older printer (`tokens_to_string`, an AST printer's spacing).
 `iter!(CLOSURE)` (`builtins/iter.rs`) is the closure with its body in a `gen` block (`gen move` for a `move` closure),
 the closure flagged `F_GEN` after parsing (`calls.rs`), which the checker and the lowerer read as a coroutine-closure:
 its parameters are moved into the block (`concorde-check` `coroutine::params_owner`), and a non-`move` closure's

@@ -1,7 +1,7 @@
-//! Token streams as text: for `stringify!`, error messages, and the tests' comparisons.
-//!
-//! Spacing follows rustc's `tts_to_string` closely enough for `stringify!` (a space between two tokens unless one of
-//! the rules in `space_between` says otherwise). Invisible groups print without their parens, like rustc's.
+//! Token streams as text: for `stringify!` (`tts_to_string`, rustc's token-stream printer), the messages of
+//! `assert!` and derives' text (`tokens_to_string`, an approximation of rustc's AST printer: a space between two tokens
+//! unless one of the rules in `space_between` says otherwise), and the tests' comparisons. Invisible groups print
+//! without their parens, like rustc's.
 
 use crate::tok::*;
 
@@ -145,4 +145,204 @@ pub fn normalized(t: &Toks, src: &Source, syms: &Symbols, lo: usize, hi: usize) 
         push_token(&mut s, t, src, syms, i);
     }
     s
+}
+
+/// One token tree of rustc's view of a token stream: a token (a run of punctuation glued into one operator, as rustc
+/// lexes `::` or `=>`), or a delimited group (`lo` the open delimiter, `hi - 1` the close one).
+#[derive(Clone, Copy)]
+struct Tt {
+    lo: usize,
+    hi: usize,
+    group: bool,
+}
+
+/// The token-tree printer of `stringify!`: rustc's `tts_to_string` (`print_tts`, through its pretty printer `pp`, so
+/// a line over 78 columns breaks at a space as rustc's does). A space goes between two token trees when the first one's
+/// spacing is `Alone` and `rustc_space_between` allows it. Spacing is what rustc's lexer gives a token: `Alone` when
+/// whitespace, a comment or the end of the file follows it in its source, else joint. The transcriber of a macro gives
+/// the tokens it copies from the definition `Alone` (rustc's `mbe::TokenTree::Token` keeps no spacing), but delimiters
+/// keep theirs; so a token in a context other than the root's is `Alone` unless it is a delimiter. A brace group
+/// prints a space inside each brace when its open brace is `Alone` and it is not empty; other delimiters never get one.
+pub fn tts_to_string(t: &Toks, src: &Source, syms: &Symbols, lo: usize, hi: usize) -> String {
+    let mut p = crate::pp::Printer::default();
+    print_seq(&mut p, t, src, syms, lo, hi.min(t.len()));
+    p.eof()
+}
+
+/// The token trees of `lo..hi`, in order (invisible `<` `>` puncts left out).
+fn trees(t: &Toks, lo: usize, hi: usize) -> Vec<Tt> {
+    let v = t.view();
+    let mut out = vec![];
+    let mut i = lo;
+    while i < hi {
+        let k = t.kind[i];
+        if kind::is_open(k) {
+            let e = group_end(&v, i, hi);
+            out.push(Tt { lo: i, hi: (e + 1).min(hi), group: true });
+            i = e + 1;
+        } else if kind::is_close(k) || (k == kind::PUNCT && t.flags[i] & F_INVIS != 0) {
+            i += 1;
+        } else {
+            let n = if k == kind::PUNCT { glue_len(&v, i, hi) } else { 1 };
+            out.push(Tt { lo: i, hi: i + n, group: false });
+            i += n;
+        }
+    }
+    out
+}
+
+fn print_seq(p: &mut crate::pp::Printer, t: &Toks, src: &Source, syms: &Symbols, lo: usize, hi: usize) {
+    let tts = trees(t, lo, hi);
+    for (n, tt) in tts.iter().enumerate() {
+        let alone = print_tt(p, t, src, syms, tt);
+        if let Some(next) = tts.get(n + 1)
+            && alone
+            && rustc_space_between(t, tt, next)
+        {
+            p.space();
+        }
+    }
+}
+
+/// Prints one token tree (`print_tt`, `print_mac_common`); returns whether its spacing is `Alone`.
+fn print_tt(p: &mut crate::pp::Printer, t: &Toks, src: &Source, syms: &Symbols, tt: &Tt) -> bool {
+    if !tt.group {
+        let mut w = String::new();
+        for i in tt.lo..tt.hi {
+            if t.kind[i] == kind::DOC {
+                push_doc(&mut w, t, src, i);
+            } else {
+                push_token(&mut w, t, src, syms, i);
+            }
+        }
+        p.word(w);
+        return spacing_alone(t, src, tt.hi - 1);
+    }
+    let (open, close) = (tt.lo, tt.hi - 1);
+    let closed = close > open && kind::is_close(t.kind[close]);
+    let inner_hi = if closed { close } else { tt.hi };
+    let ch = |i: usize| (t.aux[i] as u8 as char).to_string();
+    if t.flags[open] & F_INVIS != 0 {
+        // rustc prints an invisible delimiter as an empty word.
+        p.word(String::new());
+        p.ibox(0);
+        print_seq(p, t, src, syms, open + 1, inner_hi);
+        p.end();
+        p.word(String::new());
+        return true;
+    }
+    if t.kind[open] == kind::OPEN_BRACE {
+        let space = inner_hi > open + 1 && spacing_alone(t, src, open);
+        p.cbox(crate::pp::INDENT_UNIT);
+        p.word("{".into());
+        if space {
+            p.space();
+        }
+        p.ibox(0);
+        print_seq(p, t, src, syms, open + 1, inner_hi);
+        p.end();
+        // The same spacing before the closing brace (rustc's `bclose`).
+        if space {
+            p.break_offset_if_not_bol(1, -crate::pp::INDENT_UNIT);
+        }
+        p.word("}".into());
+        p.end();
+    } else {
+        p.word(ch(open));
+        p.ibox(0);
+        print_seq(p, t, src, syms, open + 1, inner_hi);
+        p.end();
+        if closed {
+            p.word(ch(close));
+        }
+    }
+    !closed || spacing_alone(t, src, close)
+}
+
+/// A doc comment as the attribute rustc's macro input holds: `#[doc = r" text"]` (`#![doc = ..]` for an inner one).
+fn push_doc(s: &mut String, t: &Toks, src: &Source, i: usize) {
+    let text = String::from_utf8_lossy(src.text(t.lo[i], t.hi[i])).to_string();
+    let inner = text.as_bytes().get(2) == Some(&b'!');
+    let block = text.as_bytes().get(1) == Some(&b'*');
+    let data = if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
+    let (mut hashes, mut run) = (0usize, 0usize);
+    for c in data.bytes() {
+        run = match c {
+            b'"' => 1,
+            b'#' if run > 0 => run + 1,
+            _ => 0,
+        };
+        hashes = hashes.max(run);
+    }
+    let h = "#".repeat(hashes);
+    s.push_str(if inner { "#![doc = r" } else { "#[doc = r" });
+    s.push_str(&format!("{h}\"{data}\"{h}]"));
+}
+
+/// Whether token `i` has rustc's `Spacing::Alone` (see `tts_to_string`).
+fn spacing_alone(t: &Toks, src: &Source, i: usize) -> bool {
+    let k = t.kind[i];
+    if t.flags[i] & F_ALONE != 0 || k == kind::DOC {
+        return true;
+    }
+    if t.ctx[i] != 0 && !kind::is_open(k) && !kind::is_close(k) {
+        return true;
+    }
+    let hi = t.hi[i] as usize;
+    if t.hi[i] >= EXT_BASE || hi >= src.base.len() {
+        return true;
+    }
+    match src.base[hi] {
+        b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => true,
+        b'/' => matches!(src.base.get(hi + 1), Some(b'/' | b'*')),
+        _ => false,
+    }
+}
+
+/// rustc's `space_between` (rustc_ast_pretty): whether two adjacent token trees may have a space between them.
+fn rustc_space_between(t: &Toks, a: &Tt, b: &Tt) -> bool {
+    let single =
+        |tt: &Tt, c: u8| !tt.group && tt.hi == tt.lo + 1 && t.kind[tt.lo] == kind::PUNCT && t.aux[tt.lo] == c as u32;
+    let punct = |tt: &Tt| !tt.group && t.kind[tt.lo] == kind::PUNCT;
+    let delim = |tt: &Tt, k: u8| tt.group && t.kind[tt.lo] == k && t.flags[tt.lo] & F_INVIS == 0;
+    // A plain identifier (not one substituted for `$x:ident`, which rustc keeps as `NtIdent`).
+    let ident = !a.group && t.kind[a.lo] == kind::IDENT && t.flags[a.lo] & F_ALONE == 0;
+    let raw = ident && t.flags[a.lo] & F_RAW != 0;
+    let reserved = ident && !raw && {
+        let s = t.aux[a.lo];
+        s == DOLLAR_CRATE
+            || (s <= concorde_lex::sym::UNDERSCORE && t.flags[a.lo] & concorde_lex::token::TokenFlags::WEAK == 0)
+    };
+    // `.` + NON-PUNCT: `x.y`, `tup.0`.
+    if single(a, b'.') && !punct(b) {
+        return false;
+    }
+    // NON-PUNCT + `,` `;` `.`: `foo,`, `x = 3;`, `x.y`.
+    if !punct(a) && (single(b, b',') || single(b, b';') || single(b, b'.')) {
+        return false;
+    }
+    // IDENT + `!`: `println!()`, but `if !x { .. }` keeps its space.
+    if ident && single(b, b'!') && !reserved {
+        return false;
+    }
+    // IDENT|`fn`|`Self`|`pub` + `(`: `f(3)`, `fn(x: u8)`, `Self()`, `pub(crate)`, but `let (a, b)`.
+    if ident && delim(b, kind::OPEN_PAREN) {
+        let s = t.aux[a.lo];
+        if !reserved
+            || s == concorde_lex::sym::KW_FN
+            || s == concorde_lex::sym::KW_SELF_UPPER
+            || s == concorde_lex::sym::KW_PUB
+        {
+            return false;
+        }
+    }
+    // `#` + `[`: `#[attr]`.
+    if single(a, b'#') && delim(b, kind::OPEN_BRACKET) {
+        return false;
+    }
+    // `$` + IDENT: `$x`.
+    if single(a, b'$') && !b.group && t.kind[b.lo] == kind::IDENT {
+        return false;
+    }
+    true
 }

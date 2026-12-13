@@ -10,6 +10,12 @@ use concorde_syntax::isa::*;
 
 /// Parses every `(text, entry)` as one unit and returns, per unit, the kinds of its root nodes and the errors.
 fn parse(frags: &[(&str, u32)]) -> (Vec<Vec<u16>>, usize) {
+    let (roots, _, errors) = parse_edition(frags, 2024);
+    (roots, errors)
+}
+
+/// `parse` in an edition (`concorde_lex::mark_edition`); also every node's kind, in arena order.
+fn parse_edition(frags: &[(&str, u32)], edition: u16) -> (Vec<Vec<u16>>, Vec<u16>, usize) {
     let mut bytes = vec![];
     let mut fs = vec![0u32];
     for (t, _) in frags {
@@ -20,8 +26,9 @@ fn parse(frags: &[(&str, u32)]) -> (Vec<Vec<u16>>, usize) {
     let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
     let n = out.token_count();
     let iota: Vec<u32> = (0..n as u32).collect();
-    let toks =
-        Tokens { kind: out.kind(), flags: out.flags(), lo: &iota, aux: out.aux(), file_start: &out.file_token_start };
+    let mut flags = out.flags().to_vec();
+    concorde_lex::mark_edition(out.kind(), &mut flags, out.aux(), edition);
+    let toks = Tokens { kind: out.kind(), flags: &flags, lo: &iota, aux: out.aux(), file_start: &out.file_token_start };
     let program = grammar::build().unwrap();
     let parser = CpuParser::new(&program).unwrap();
     let opts = CpuOptions { file_entry: frags.iter().map(|f| f.1).collect(), ..CpuOptions::exact() };
@@ -34,7 +41,8 @@ fn parse(frags: &[(&str, u32)]) -> (Vec<Vec<u16>>, usize) {
         roots[f].push((a.head.as_slice()[i] & 0xFFFF) as u16);
         i += a.size.as_slice()[i] as usize;
     }
-    (roots, r.errors.len())
+    let all = (0..a.n_nodes).map(|i| (a.head.as_slice()[i] & 0xFFFF) as u16).collect();
+    (roots, all, r.errors.len())
 }
 
 #[test]
@@ -147,4 +155,38 @@ fn postfix_yield_and_unsafe_extern_static() {
     assert_eq!(errors, 0);
     assert_eq!(roots[0], vec![E_YIELD]);
     assert_eq!(roots[1], vec![FILE]);
+}
+
+/// Editions: in 2015 `async`, `await`, `dyn` and `try` are identifiers (`try!` is a macro, `x.await` a field) and
+/// `dyn` starts a trait object in a type only when a bound follows (`dyn::f`, `dyn<T>` are paths); before 2024 `gen`
+/// is an identifier. In 2024 the same `x.await` is an await and `try { }` a block.
+#[test]
+fn edition_keywords() {
+    let frags = [
+        (
+            "{ let try = 1; let async = 2; let await = 3; let dyn = 4; try!(x); s.await; r#try!(y); try + dyn }",
+            ENTRY_EXPR,
+        ),
+        ("fn try() {} fn async(dyn: u8) -> u8 { dyn } struct await;", ENTRY_FILE),
+        ("&(dyn Tr + 'static)", ENTRY_TYPE),
+        ("Box<dyn Fn(u8) -> u8 + Send>", ENTRY_TYPE),
+        ("dyn::m::T", ENTRY_TYPE),
+        ("f(a as &dyn Tr<A, B>, dyn::g(), dyn)", ENTRY_EXPR),
+        ("{ let gen = 1; gen + 1 }", ENTRY_EXPR),
+    ];
+    let (roots, all, errors) = parse_edition(&frags, 2015);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_BLOCK]);
+    assert!(!all.contains(&E_AWAIT) && !all.contains(&E_TRY));
+    assert_eq!(roots[2], vec![TY_REF]);
+    assert_eq!(all.iter().filter(|&&k| k == TY_DYN).count(), 3);
+    assert_eq!(roots[4], vec![TY_PATH]);
+    let (_, all18, errors18) = parse_edition(&frags[6..], 2018);
+    assert_eq!(errors18, 0);
+    assert!(all18.contains(&E_BINARY));
+    let (roots24, all24, errors24) =
+        parse_edition(&[("{ s.await; try { 1 } }", ENTRY_EXPR), ("&dyn Tr", ENTRY_TYPE)], 2024);
+    assert_eq!(errors24, 0);
+    assert!(all24.contains(&E_AWAIT));
+    assert_eq!(roots24[1], vec![TY_REF]);
 }

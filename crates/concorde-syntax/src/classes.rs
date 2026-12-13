@@ -1,7 +1,8 @@
 //! Terminal classes: the alphabet the parser machine works on. One `u8` per token, computed by `syn_classify`.
 //!
 //! Classes 0..60 are the pre-seeded symbol ids of `concorde_lex::sym` (keywords, `_`, `union`, ...), so a plain
-//! identifier token with a pre-seeded symbol is its own class. Everything else is numbered here. Punctuation is
+//! identifier token with a pre-seeded symbol is its own class, unless it is flagged `TokenFlags::WEAK` (a keyword of
+//! a later edition written in an older one: `IDENT`, or `DYN_2015` for `dyn`). Everything else is numbered here. Punctuation is
 //! single-character in the token contract; the classifier glues the few multi-character terminals the item grammar
 //! needs (`::`, `->`, `=>`, `..`, `..=`, `...`) and marks the trailing tokens of a glued group `GLUE2` so no rule
 //! can match them by accident. Mirrored for shaders by `msl_defs`.
@@ -26,6 +27,9 @@ classes! {
     QUESTION = 96, TILDE = 97, PUNCT_OTHER = 98,
     GLUE2 = 99,
     COLONCOLON = 100, ARROW = 101, FATARROW = 102, DOTDOT = 103, DOTDOTEQ = 104, ELLIPSIS = 105,
+    // `dyn` in a 2015 crate (`TokenFlags::WEAK`): an identifier, and in a type the start of a trait object when a
+    // bound follows (`ty`, rustc's `can_begin_dyn_bound_in_edition_2015`).
+    DYN_2015 = 106,
     EOF = 127,
 }
 

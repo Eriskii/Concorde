@@ -129,7 +129,7 @@ pub fn classify_scalar(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
     let mut prev_joint = lo > 0 && t.kind[lo - 1] == punct_kind as u8 && t.flags[lo - 1] & joint_flag != 0;
     for i in lo..hi {
         let (k, f, a) = (t.kind[i].min(31) as usize, t.flags[i], t.aux[i]);
-        let ident = if a < c::IDENT as u32 && f & TokenFlags::RAW == 0 { a as u8 } else { c::IDENT };
+        let ident = ident_class(a, f);
         let punct = if a < 256 { PUNCT[a as usize] } else { c::PUNCT_OTHER };
         let doc = if f & TokenFlags::DOC_INNER != 0 { c::DOC_INNER } else { c::DOC_OUTER };
         let mut cl = class_of[k];
@@ -143,6 +143,21 @@ pub fn classify_scalar(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
         }
         out[i - lo] = cl;
         prev_joint = is_joint;
+    }
+}
+
+/// The class of an identifier token with symbol `a` and flags `f`: its own class for a pre-seeded symbol, unless it
+/// is raw or an older edition's identifier (`WEAK`: `IDENT`, `dyn` is `DYN_2015`).
+#[inline(always)]
+pub(super) fn ident_class(a: u32, f: u8) -> u8 {
+    if a >= c::IDENT as u32 || f & TokenFlags::RAW != 0 {
+        c::IDENT
+    } else if f & TokenFlags::WEAK == 0 {
+        a as u8
+    } else if a == concorde_lex::sym::KW_DYN {
+        c::DYN_2015
+    } else {
+        c::IDENT
     }
 }
 

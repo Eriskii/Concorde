@@ -18,6 +18,11 @@ inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threa
         if (!fuel_take(gf)) return p;
         uint c = cls_at(cls, p, end);
         if (c == C_AMP || c == C_STAR || c == C_KW_MUT || c == C_KW_CONST || c == C_LIFETIME || c == C_KW_DYN) { p++; continue; }
+        if (c == C_DYN_2015) {
+            // `dyn` in 2015: a trait object when a bound follows (`dyn_2015_bound` in cpu/split.rs).
+            uint n = cls_at(cls, p + 1, end);
+            if (in_set(sets, SETID_PATHSEG, n) || n == C_LIFETIME || n == C_QUESTION || n == C_KW_FOR || n == C_LPAREN) { p++; continue; }
+        }
         break;
     }
     uint c = cls_at(cls, p, end);

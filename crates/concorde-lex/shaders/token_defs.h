@@ -33,6 +33,7 @@
 #define TF_RAW       2u  // raw identifier r#foo or raw lifetime 'r#foo
 #define TF_DOC_INNER 4u  // doc comment is inner (//! or /*!)
 #define TF_DOC_BLOCK 8u  // doc comment is a block comment
+#define TF_WEAK      32u // async/await/dyn/try in 2015, gen before 2024: an identifier (bit 4 is the expander's)
 
 // `aux` of a literal without a suffix.
 #define NO_SYM 0xFFFFFFFFu

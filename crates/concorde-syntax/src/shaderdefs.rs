@@ -37,7 +37,7 @@ pub fn header() -> String {
         s.push_str(&format!("#define TK_{name} {}u\n", k as u8));
     }
     s.push_str(&format!("#define TF_JOINT {}u\n#define TF_RAW {}u\n", TokenFlags::JOINT, TokenFlags::RAW));
-    s.push_str(&format!("#define TF_DOC_INNER {}u\n", TokenFlags::DOC_INNER));
+    s.push_str(&format!("#define TF_DOC_INNER {}u\n#define TF_WEAK {}u\n", TokenFlags::DOC_INNER, TokenFlags::WEAK));
     s.push_str(&classes::msl_defs());
     s
 }

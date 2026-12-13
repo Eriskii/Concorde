@@ -57,7 +57,11 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             let rel = lit::arg_string(ex, call, parts[0].0, parts[0].1)?;
             let (path, bytes) = ex.read_relative(call.path_tok as usize, &rel)?;
             let (a, b) = ex.add_source(path, bytes)?;
-            let _ = (a, b);
+            // The included text is in the including crate's edition.
+            let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+            let edition = ex.crates[cr].edition;
+            let t = &mut ex.toks;
+            concorde_lex::mark_edition(&t.kind[a..b], &mut t.flags[a..b], &t.aux[a..b], edition);
             Ok(())
         }
         // Recorded by the driver, no output.

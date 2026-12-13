@@ -50,9 +50,12 @@ pub fn classify_range(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
             let ge256 = narrow(vcgeq_u32(a0, c256), vcgeq_u32(a1, c256), vcgeq_u32(a2, c256), vcgeq_u32(a3, c256));
             // Constant classes by kind (kinds >= 32 are errors).
             let mut cls = vbslq_u8(vcgeq_u8(k, v(32)), v(c::ERROR), vqtbl2q_u8(class_tab, k));
-            // Identifiers.
+            // Identifiers (an older edition's keyword, `WEAK`, is `IDENT`, its `dyn` `DYN_2015`).
             let ident_ok = vandq_u8(lt60, vceqzq_u8(vandq_u8(f, v(TokenFlags::RAW))));
-            cls = vbslq_u8(vceqzq_u8(k), vbslq_u8(ident_ok, alo, v(c::IDENT)), cls);
+            let weak = vtstq_u8(f, v(TokenFlags::WEAK));
+            let weak_cls = vbslq_u8(vceqq_u8(alo, v(concorde_lex::sym::KW_DYN as u8)), v(c::DYN_2015), v(c::IDENT));
+            let kw = vbslq_u8(weak, weak_cls, alo);
+            cls = vbslq_u8(vceqzq_u8(k), vbslq_u8(ident_ok, kw, v(c::IDENT)), cls);
             // Punctuation.
             let p = vorrq_u8(vqtbl4q_u8(pt0, alo), vqtbl4q_u8(pt1, vsubq_u8(alo, v(64))));
             let p = vbslq_u8(vorrq_u8(vceqzq_u8(p), ge256), v(c::PUNCT_OTHER), p);
@@ -112,7 +115,7 @@ mod tests {
                 let r = rng.next();
                 // Mostly valid kinds, a few invalid ones; puncts biased to the gluing characters.
                 kind[i] = if r.is_multiple_of(50) { 21 + (r >> 8) as u8 % 20 } else { ((r >> 3) % 21) as u8 };
-                flags[i] = ((r >> 16) & 0xF) as u8 | if r.is_multiple_of(3) { TokenFlags::JOINT } else { 0 };
+                flags[i] = ((r >> 16) & 0x2F) as u8 | if r.is_multiple_of(3) { TokenFlags::JOINT } else { 0 };
                 aux[i] = match (r >> 24) % 6 {
                     0 => (r >> 32) as u32 % 80,
                     1 => (r >> 32) as u32,

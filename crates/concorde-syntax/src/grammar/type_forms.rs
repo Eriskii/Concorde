@@ -137,9 +137,15 @@ pub fn define(a: &mut Asm, g: &G) {
             (&[c::LT], qpath_l),
             (&[c::KW_TYPEOF], typeof_l),
             (&path_cls, path),
+            (&[c::DYN_2015], ls[15]),
         ],
         err,
     );
+    // `dyn` in 2015: a trait object when a bound follows, else a path segment.
+    a.bind(ls[15]);
+    let (dyn15, bound15) = (a.s(&[c::DYN_2015]), a.s(&crate::program::dyn_2015_bound_classes()));
+    a.if_((dyn15, bound15), dynl);
+    a.jmp(path);
     a.bind(paren);
     ty_tuple(a, g);
     a.ret();

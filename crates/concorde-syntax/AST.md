@@ -302,6 +302,19 @@ const equality, C-variadic `...`, raw identifiers. Phase 2 adds `const` / `async
 binders, `let` chains, `super let`, `become`, `do yeet`, `builtin #`, `&raw const`/`&raw mut`, inline `const { }` in
 expressions and patterns, labeled blocks with `break 'a value`.
 
+## Editions
+
+The edition is a property of each token, as in rustc (where it is the edition of the token's span): the loader sets
+`TokenFlags::WEAK` on the keywords of later editions written in an older crate (`concorde_lex::mark_edition`: `async`,
+`await`, `dyn`, `try` in 2015, `gen` before 2024; also on `include!`d text, in the including crate's edition), and
+macro expansion copies the flag with the token, so a macro's output keeps the edition of the tokens it came from. The
+classifier turns a flagged keyword into `IDENT`, and a flagged `dyn` into `DYN_2015`: an identifier everywhere, and in
+`ty` the start of a trait object when a bound follows (a path segment other than `::` or `<`, a lifetime, `?`, `for`
+or `(`: rustc's `can_begin_dyn_bound_in_edition_2015`; `dyn::m::T` and `dyn<T>` stay paths). So in 2015 `try!(..)` is
+a macro call, `x.await` a field and `let async = 1` a binding; before 2024 `gen` blocks and `gen fn` do not exist.
+Text the expander lexes itself (derives, builtins) is 2024 text. No parser parameter is involved: the classes come
+from the tokens alone, on the CPU (`cpu/classify.rs`, NEON) and the GPU (`syn_classify`) alike.
+
 ## Reading the arena
 
 * Children of `i`: `c = i + 1; while c < i + size[i] { ..; c += size[c] }`.

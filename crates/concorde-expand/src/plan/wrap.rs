@@ -22,7 +22,8 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
             // row are not a path, `x as f32` is a cast that `&$e` must not split).
             let atomic = n <= 1
                 || (kind::is_open(t.kind[lo]) && t.kind[lo] != kind::OPEN_BRACE && group_end(&v, lo, hi) == hi - 1)
-                || ((lo..hi).all(|i| t.kind[i] == kind::IDENT || (t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32))
+                || ((lo..hi)
+                    .all(|i| t.kind[i] == kind::IDENT || (t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32))
                     && (lo + 1..hi).all(|i| !(t.kind[i] == kind::IDENT && t.kind[i - 1] == kind::IDENT)));
             if atomic { Wrap::None } else { Wrap::Paren }
         }

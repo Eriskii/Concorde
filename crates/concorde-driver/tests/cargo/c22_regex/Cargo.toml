@@ -1,0 +1,11 @@
+[package]
+name = "c22_regex"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+regex = "=1.13.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

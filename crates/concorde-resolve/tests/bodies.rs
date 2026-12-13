@@ -13,9 +13,14 @@ struct Bodies {
 }
 
 fn bodies(src: &str) -> Bodies {
-    let stack = Stack::new().unwrap();
     let dir = tmp_dir("bodies");
-    let corpus = Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", src)], 2021, &[])], true).unwrap();
+    bodies_of(vec![write_crate(&dir, "t", &[("lib.rs", src)], 2021, &[])])
+}
+
+/// The bodies of several crates (the last one is the one looked at).
+fn bodies_of(crates: Vec<concorde_resolve::harness::CrateSpec>) -> Bodies {
+    let stack = Stack::new().unwrap();
+    let corpus = Corpus::build_opts(&stack, crates, true).unwrap();
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let syms = corpus.symbols();
     let nodes = corpus.body_nodes();
@@ -343,6 +348,45 @@ fn body_kernels_equal_the_twin_on_a_small_crate() {
     let g = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
     let tw = concorde_resolve::twin::resolve_bodies(
         &r,
+        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
+        &nodes,
+        1,
+    );
+    assert_eq!(g.off, tw.off);
+    assert_eq!(g.recs, tw.recs);
+    assert_eq!(g.status, tw.status);
+}
+
+/// A block's `extern crate x as y;` binds `y` to that crate's root in the block (serde_derive's `const _: () = { extern
+/// crate serde as _serde; impl _serde::Serialize for .. }`), and `extern crate self as me;` to the own crate's; the
+/// kernels equal the twin (the first, tiny GPU run of the changed kernel, GPU safety rule 0).
+#[test]
+fn block_extern_crates_name_crate_roots() {
+    let dir = tmp_dir("bodies_extern");
+    let dep = write_crate(
+        &dir,
+        "dep",
+        &[("lib.rs", "pub fn twice(x: u32) -> u32 { x * 2 } pub mod m { pub struct S; }")],
+        2021,
+        &[],
+    );
+    let src = format!(
+        "{PRELUDE} const _: () = {{ extern crate dep as _dep; let _x: _dep::m::S; }};
+        fn f() {{ extern crate dep as d; d::twice(2); let _s: d::m::S; {{ extern crate self as me; me::m::free(); }} }}
+        fn not_here() {{ d::twice(3); }}"
+    );
+    let t = write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[("dep", 0)]);
+    let b = bodies_of(vec![dep, t]);
+    assert_eq!(b.get("_dep::m::S", 0), "struct dep::m::S");
+    assert_eq!(b.get("d::twice", 0), "fn dep::twice");
+    assert_eq!(b.get("d::m::S", 0), "struct dep::m::S");
+    assert_eq!(b.get("me::m::free", 0), "fn t::m::free");
+    assert!(!b.get("d::twice", 1).starts_with("fn "), "only in its block: {}", b.get("d::twice", 1));
+    let input = b.w.corpus.input();
+    let nodes = b.w.corpus.body_nodes();
+    let g = b.w.r.resolve_bodies(&b.w.stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
+    let tw = concorde_resolve::twin::resolve_bodies(
+        &b.w.r,
         &concorde_resolve::twin::arena(&input.arena, input.hygiene),
         &nodes,
         1,

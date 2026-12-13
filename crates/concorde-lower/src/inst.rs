@@ -56,6 +56,8 @@ pub struct LibKrate {
     pub root: std::path::PathBuf,
     /// Its `-C overflow-checks`.
     pub overflow_checks: bool,
+    /// Its disambiguator in symbols (from its `-C metadata`; 0: none).
+    pub disambiguator: u64,
 }
 
 impl Key {

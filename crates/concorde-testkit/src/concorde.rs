@@ -304,6 +304,9 @@ const Z_IGNORED: &[&str] = &[
     "trim-diagnostic-paths",
     "unleash-the-miri-inside-of-you",
     "unstable-options",
+    // How proc macros print spans and which file a remapped span names: compile-time output, not the program's.
+    "span-debug",
+    "translate-remapped-path-to-local-path",
     "validate-mir",
     "verbose-internals",
     "verify-llvm-ir",
@@ -315,10 +318,7 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
     if GPU_TRIPPED.contains(&case.path.as_str()) {
         return Err("tripped the GPU watchdog (not built again until fixed)".into());
     }
-    // Library aux crates are built (`aux::plan`, `sweep_one`); proc macros and aux binaries are not yet.
-    if !case.proc_macro.is_empty() {
-        return Err("proc macro".into());
-    }
+    // Library and proc-macro aux crates are built (`aux::plan`, `sweep_one`); aux binaries are not yet.
     if !case.aux_bin.is_empty() {
         return Err("aux-bin".into());
     }
@@ -429,6 +429,9 @@ pub fn translate_flags(flags: &[String], args: &mut Vec<String>, lib: bool) -> R
             args.extend(["--remap-path-prefix".to_string(), v]);
         } else if let Some(v) = value("--remap-path-scope") {
             args.extend(["--remap-path-scope".to_string(), v]);
+        } else if let Some(v) = value("--env-set") {
+            // What `env!` and proc macros' `tracked::env_var` read first.
+            args.extend(["--env-set".to_string(), v]);
         } else if let Some(v) = value("--crate-name") {
             args.extend(["--crate-name".to_string(), v]);
         } else if let Some(v) = value("--extern") {

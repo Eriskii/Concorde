@@ -1,0 +1,10 @@
+[package]
+name = "b01_build_script"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+# Not a member of the Concorde workspace.
+[workspace]

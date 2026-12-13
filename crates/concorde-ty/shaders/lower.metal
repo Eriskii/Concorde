@@ -328,6 +328,55 @@ kernel void ty_step_a(
             uint cls = res_class(res);
             uint pay = res_payload(res);
             uint mode = info.x >> 28;
+            if (info.z == 8u) {
+                // A bare trait object (`bare_trait_kids`): the DYN list of OP_DYN with this trait as the principal, no
+                // auto traits; kids = the trait's `info.y` arguments, then the binding terms.
+                uint nargs = info.y, nb = 0u, af = 0u;
+                uint bi[8], bt[8];
+                bool bad = nargs > nk;
+                for (uint i = nargs, f = 0u; i < nk && !bad; i++) {
+                    FUEL_STEP(fu, f, DYN_KIDS);
+                    uint ax = wkaux[kid0 + i], kd = ax >> 28;
+                    if (kd != 2u && kd != 3u) continue;
+                    if (nb == 8u) { bad = true; break; }
+                    bi[nb] = ax & 0x07FFFFFFu;
+                    bt[nb] = (kd == 3u) ? TY_UNIT : out[w + wkids[kid0 + i]];
+                    nb++;
+                }
+                for (uint i = 1u; i < nb; i++) {  // fuel: bounded (nb <= 8)
+                    uint vi = bi[i], vt = bt[i], j = i;
+                    while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) {  // fuel: bounded (j <= 8)
+                        bi[j] = bi[j - 1u];
+                        bt[j] = bt[j - 1u];
+                        j--;
+                    }
+                    bi[j] = vi; bt[j] = vt;
+                }
+                uint total = 4u + nargs + 2u * nb;
+                if (bad || total + 1u > nk + ROW_SLACK) { set_out(s, TY_ERR0 + ERR_DYN); break; }
+                // An auto trait alone (`Box<Send>`) is an object with no principal.
+                bool au = (flags_of(head[d0[pay].x]) & A_F_AUTO) != 0u;
+                uint q = 0u;
+                row[q++] = au ? NONE : pay;
+                row[q++] = au ? 1u : 0u;
+                if (au) { row[q++] = pay; total++; }
+                row[q++] = nargs;
+                for (uint i = 0u, f = 0u; i < nargs; i++) {
+                    FUEL_STEP(fu, f, DYN_PRINCIPAL_ARGS);
+                    uint v = out[w + wkids[kid0 + i]];
+                    row[q++] = v;
+                    af |= elem_flags(ents, pool, v);
+                }
+                row[q++] = nb;
+                for (uint i = 0u; i < nb; i++) {  // fuel: bounded (nb <= 8)
+                    row[q++] = bi[i];
+                    row[q++] = bt[i];
+                    af |= elem_flags(ents, pool, bt[i]);
+                }
+                treq[w] = uint4(TK_DYN, 0u, 0u, af);
+                req_list(s, total, 2u);
+                break;
+            }
             if (info.z == 7u) {
                 // An alias with parameters: the result of the copy of its body made for this use.
                 uint ir = winst[w].x;

@@ -143,7 +143,10 @@ root-relative `use` paths and `::a::b`); `core`/`std` preludes per crate and edi
 `#[non_exhaustive]` lowers it to the crate); trait items; `macro_rules` re-exported by `use name;`; cfg-dead items; `file`
 modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closure params, match arms, `for`, `if let`,
 `while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once, `self`,
-block-level items and `use`s (also for nested fns; every statement of a block is looked at), glob `use`s of blocks
+block-level items and `use`s (also for nested fns; every statement of a block is looked at), block-level `extern crate x
+[as y];` (the name, in the type namespace, is the root of crate `x` through the crate's extern prelude, or the own crate's
+for `self`: serde_derive's `const _: () = { extern crate serde as _serde; .. }`; a block `use` whose path starts with
+such a name is not resolved yet: block `use` paths start in the module scope), glob `use`s of blocks
 (after the block's explicit names, before the blocks around: `use E::*;` makes `A` in a pattern the variant), the items of `extern`
 blocks in blocks (`panic_impl` in `core::panicking::panic_fmt`, core_arch's LLVM intrinsics), def-site hygiene of
 `macro` (2.0) as a fallback (a path such a macro wrote that the call site leaves unresolved resolves in the module of

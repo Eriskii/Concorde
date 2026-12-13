@@ -34,11 +34,7 @@ impl Expander {
                         let cr = self.crate_of(i as u32) as usize;
                         match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
                             Ok(false) => {
-                                let mut target = self.arena.parent[i] as usize;
-                                if self.arena.flags(i) & 1 != 0 && self.arena.kind(target) == k::ITEM_LIST {
-                                    target = self.arena.parent[target] as usize;
-                                }
-                                let e = self.arena.end(target);
+                                let (target, e) = self.cfg_target(i);
                                 for d in &mut self.dead[target..e] {
                                     *d = 1;
                                 }
@@ -51,6 +47,34 @@ impl Expander {
             }
             i += 1;
         }
+    }
+
+    /// The nodes a false `#[cfg]` at `ATTR` node `i` removes: its parent's subtree (an item, a statement, an arm, a
+    /// field; for an inner attribute of an item list, the item that owns the list), or, for an attribute written before
+    /// an expression that is not a statement (a call or method argument, an array or tuple element, an operand: a
+    /// sibling `ATTR` just before that expression, AST.md), the attribute and that expression only.
+    pub(super) fn cfg_target(&self, i: usize) -> (usize, usize) {
+        let a = &self.arena;
+        let mut target = a.parent[i] as usize;
+        let pk = a.kind(target);
+        let next = i + a.size[i].max(1) as usize;
+        let sibling_style = a.flags(i) & 1 == 0
+            && (k::E_LIT..=k::E_USE).contains(&pk)
+            && !matches!(pk, k::ARM | k::E_FIELD_INIT)
+            && next < a.len()
+            && a.parent[next] as usize == target;
+        if sibling_style {
+            // The element's other attributes go with it (`f(a, #[cfg(false)] #[allow(x)] b)` is `f(a)`).
+            let (mut e, end) = (next, a.end(target));
+            while e < end && a.kind(e) == k::ATTR {
+                e = a.end(e);
+            }
+            return (i, if e < end { a.end(e).min(end) } else { end });
+        }
+        if a.flags(i) & 1 != 0 && pk == k::ITEM_LIST {
+            target = a.parent[target] as usize;
+        }
+        (target, a.end(target))
     }
 
     /// Attribute contents of `n` after resolving `cfg_attr`, as token ranges.
@@ -68,7 +92,7 @@ impl Expander {
         out
     }
 
-    fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+    pub(crate) fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
         if lo < hi && self.toks.kind[lo] == kind::IDENT && self.toks.aux[lo] == self.names.cfg_attr && lo + 1 < hi {
             // cfg_attr ( pred , attr , attr )
             let (a, b) = (lo + 2, hi - 1);

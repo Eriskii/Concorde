@@ -411,6 +411,7 @@ impl Namer {
                     fn_once: cx.sess.lang.fn_once,
                     panic_handler: cx.panic_handler,
                     user_krate: cx.user_krate,
+                    libs: &cx.libs,
                 };
                 for (f, k) in keys.iter().filter(|(f, _)| kept.get(*f as usize) == Some(&true)) {
                     out.push((*f, sc.symbol(k)));

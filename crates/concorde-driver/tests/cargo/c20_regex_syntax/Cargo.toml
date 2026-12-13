@@ -1,0 +1,11 @@
+[package]
+name = "c20_regex_syntax"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+regex-syntax = "=0.8.12"
+
+# Not a member of the Concorde workspace.
+[workspace]

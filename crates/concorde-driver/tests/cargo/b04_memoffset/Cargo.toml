@@ -1,0 +1,11 @@
+[package]
+name = "b04_memoffset"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+memoffset = "=0.9.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

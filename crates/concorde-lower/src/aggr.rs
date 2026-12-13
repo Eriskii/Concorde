@@ -198,8 +198,9 @@ impl Fx<'_, '_, '_> {
             for fi in (0..fields.len()).filter(|&fi| !given[fi]) {
                 let mut projs = chain.clone();
                 projs.push(PK::Field(fi as u32, 0));
+                // (Or through a capture of a prefix: `S { b, ..v.c }` in a closure that assigns all of `v`.)
                 let (fpl, _) =
-                    self.capture_place(var, &projs)?.ok_or("a struct update's base field that is not captured")?;
+                    self.capture_prefix(var, &projs)?.ok_or("a struct update's base field that is not captured")?;
                 let ftl = self.tl(ftys[fi])?;
                 let off = self.field_off(&tl, vi, fi)?;
                 self.copy(p.at(off), fpl, ftl.size);

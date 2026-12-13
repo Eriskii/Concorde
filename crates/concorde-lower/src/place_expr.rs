@@ -150,6 +150,11 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let Some((var, projs)) = self.chain_of_named(n) else { return Ok(None) };
+        self.capture_prefix(var, &projs)
+    }
+
+    /// The place `var` with `projs` through the enclosing closure's capture of it or of a prefix of it.
+    pub fn capture_prefix(&mut self, var: u32, projs: &[PK]) -> R<Option<(Pl, u32)>> {
         for k in (0..=projs.len()).rev() {
             let Some((mut pl, mut t)) = self.capture_place(var, &projs[..k])? else { continue };
             for p in &projs[k..] {

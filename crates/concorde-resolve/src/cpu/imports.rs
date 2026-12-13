@@ -78,19 +78,8 @@ impl Tables {
             } else if cont == NONE {
                 if is2015 {
                     let root = self.croot[im.krate as usize];
-                    let mut r = self.look_in(root, ns, nm, NONE, own, root);
-                    if r.st == St::Absent && ns == NS_TYPE {
-                        let c2 = self.ext_find(im.krate, nm);
-                        if c2 != NONE {
-                            r = Look {
-                                st: St::Found,
-                                res: res::def(self.croot_def[c2 as usize]),
-                                vis: PUBLIC,
-                                ambig: false,
-                            };
-                        }
-                    }
-                    r
+                    let r = self.look_in(root, ns, nm, NONE, own, root);
+                    if r.st == St::Absent && ns == NS_TYPE { self.ext_root(im.krate, nm).unwrap_or(r) } else { r }
                 } else {
                     self.lex_lookup(im.module, im.krate, ns, nm, NONE, own)
                 }

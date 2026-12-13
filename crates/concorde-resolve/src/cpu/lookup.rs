@@ -119,9 +119,8 @@ impl Tables {
         }
         let weak = r.st == St::Weak;
         if ns == NS_TYPE {
-            let c2 = self.ext_find(cr, name);
-            if c2 != NONE {
-                return Look { st: St::Found, res: res::def(self.croot_def[c2 as usize]), vis: PUBLIC, ambig: false };
+            if let Some(l) = self.ext_root(cr, name) {
+                return l;
             }
         }
         let pre = self.cprelude[cr as usize];
@@ -201,27 +200,11 @@ impl Tables {
             }
             let r = if cur == NONE {
                 if ext_only {
-                    let c2 = self.ext_find(cr, w);
-                    if c2 == NONE {
-                        ABS
-                    } else {
-                        Look { st: St::Found, res: res::def(self.croot_def[c2 as usize]), vis: PUBLIC, ambig: false }
-                    }
+                    self.ext_root(cr, w).unwrap_or(ABS)
                 } else if is2015 {
                     let root = self.croot[cr as usize];
-                    let mut r = self.look_in(root, NS_TYPE, w, ignore, own, root);
-                    if r.st == St::Absent {
-                        let c2 = self.ext_find(cr, w);
-                        if c2 != NONE {
-                            r = Look {
-                                st: St::Found,
-                                res: res::def(self.croot_def[c2 as usize]),
-                                vis: PUBLIC,
-                                ambig: false,
-                            };
-                        }
-                    }
-                    r
+                    let r = self.look_in(root, NS_TYPE, w, ignore, own, root);
+                    if r.st == St::Absent { self.ext_root(cr, w).unwrap_or(r) } else { r }
                 } else {
                     self.lex_lookup(m, cr, NS_TYPE, w, ignore, own)
                 }

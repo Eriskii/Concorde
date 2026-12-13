@@ -640,7 +640,7 @@ pub(crate) fn back(
     let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = lw.opts(roots, shards, Some(crate::codegen::missing_of), keep);
-    crate::repeat::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
+    crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     let missing = ls.missing_imports.take();

@@ -1,9 +1,16 @@
-//! Development aids of the build: hashes of the check's results (`CONCORDE_BODY_HASH`), repeated check runs
-//! (`CONCORDE_CHECK_REPEAT`), typed bodies printed (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`).
+//! Development aids of the build (docs/SPEED.md, "Knobs"): hashes of the stages' results (`CONCORDE_BODY_HASH`), the
+//! check and lowering timed alone (`CONCORDE_CHECK_REPEAT`, `CONCORDE_LOWER_REPEAT`), typed bodies printed
+//! (`CONCORDE_SHOW`), failed expansions (`CONCORDE_EXPAND_DIAGS`), the lowered module dumped (`CONCORDE_DUMP_MODULE`).
 
-use crate::check::{WAVE_BODIES, WAVE_NODES, cpu_ms};
-use crate::pipeline::ms;
+use crate::check::{WAVE_BODIES, WAVE_NODES};
+use crate::pipeline::{LOWER_CAPS, ms};
+use crate::rss::cpu_ms;
 use concorde_check::exec::{Verdict, run_typed_shared};
+use concorde_check::session::{Provider, Session};
+use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::ModuleBuf;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 /// Whether the build prints hashes of its stages' outputs (`CONCORDE_BODY_HASH=1`): `tools/determinism.py` compares
@@ -78,14 +85,13 @@ pub(crate) fn fingerprint<'a>(
     at: &str,
     tcx: &concorde_ty::solve_cpu::Tcx,
     w: &concorde_ty::solve_cpu::World,
-    typed: impl Iterator<Item = &'a concorde_check::typed::TypedBody>,
+    typed: impl Iterator<Item = &'a TypedBody>,
 ) {
-    use std::hash::{Hash, Hasher};
     if !body_hash() {
         return;
     }
-    let h = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
-        let mut s = std::collections::hash_map::DefaultHasher::new();
+    let h = |f: &dyn Fn(&mut DefaultHasher)| {
+        let mut s = DefaultHasher::new();
         f(&mut s);
         s.finish()
     };
@@ -94,17 +100,10 @@ pub(crate) fn fingerprint<'a>(
     let mut env_of: Vec<(u32, u32)> = w.env_of.iter().map(|(&k, &v)| (k, v)).collect();
     env_of.sort_unstable();
     let envs = h(&|s| (&w.envs, &env_of).hash(s));
-    let (mut n, mut s) = (0, std::collections::hash_map::DefaultHasher::new());
+    let (mut n, mut s) = (0, DefaultHasher::new());
     for tb in typed {
         n += 1;
-        // Messages name closure stand-in defs by a process-wide counter (timing-dependent): only their presence.
-        (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
-        let mut c: Vec<_> = tb.callee.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
-        let mut c: Vec<_> = tb.coerce_to.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
+        hash_typed(tb, &mut s);
     }
     let res = s.finish();
     solver_overflows(at);
@@ -115,6 +114,39 @@ pub(crate) fn fingerprint<'a>(
         w.envs.len(),
         n
     );
+}
+
+/// A typed body's types, callees and coercions into `s` (`fingerprint`; `results_hash` adds the rest). A message counts
+/// by its presence only: messages name closure stand-in defs by a process-wide counter (timing-dependent).
+fn hash_typed(tb: &TypedBody, s: &mut DefaultHasher) {
+    (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(s);
+    hash_sorted(tb.callee.iter(), s);
+    hash_sorted(tb.coerce_to.iter(), s);
+}
+
+/// The items of a map, in key order, into `s`.
+fn hash_sorted<T: Ord + Hash>(items: impl Iterator<Item = T>, s: &mut DefaultHasher) {
+    let mut v: Vec<T> = items.collect();
+    v.sort_unstable();
+    v.hash(s);
+}
+
+/// `N[,k..]` of a repeat knob `var`: N runs for each count k given, else for `default`.
+fn repeat_spec(var: &str, default: usize) -> Option<(usize, Vec<usize>)> {
+    let v = std::env::var(var).ok()?;
+    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
+    let n = it.next().unwrap_or(0);
+    let mut counts: Vec<usize> = it.filter(|&k| k > 0).collect();
+    if counts.is_empty() {
+        counts.push(default);
+    }
+    Some((n, counts))
+}
+
+/// The minimum, median and maximum of the times `v` (not empty).
+fn spread(v: &mut [f64]) -> (f64, f64, f64) {
+    v.sort_by(f64::total_cmp);
+    (v[0], v[v.len() / 2], v[v.len() - 1])
 }
 
 /// Development aid (`CONCORDE_CHECK_REPEAT=N[,threads..]` with `CONCORDE_ENV_TABLE=first`, so the check starts on the
@@ -128,13 +160,7 @@ pub(crate) fn check_repeat(
     bodies: &[concorde_check::ast::Body],
     threads: usize,
 ) {
-    let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
-    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
-    let n = it.next().unwrap_or(0);
-    let mut ts: Vec<usize> = it.filter(|&t| t > 0).collect();
-    if ts.is_empty() {
-        ts.push(threads);
-    }
+    let Some((n, ts)) = repeat_spec("CONCORDE_CHECK_REPEAT", threads) else { return };
     for &t in &ts {
         let (mut walls, mut cpus) = (vec![], vec![]);
         for i in 0..n {
@@ -160,17 +186,11 @@ pub(crate) fn check_repeat(
             // The check's own leftovers (the interner it replaced, the emptied bodies) are freed on threads of their own.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        cpus.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        if !walls.is_empty() {
+        if n > 0 {
+            let ((w0, wm, w1), (c0, cm, _)) = (spread(&mut walls), spread(&mut cpus));
             eprintln!(
-                "[repeat] threads {t}: wall min {:.2} median {:.2} max {:.2} ms, cpu min {:.1} median {:.1} ms, {} runs",
-                walls[0],
-                walls[walls.len() / 2],
-                walls[walls.len() - 1],
-                cpus[0],
-                cpus[cpus.len() / 2],
-                walls.len()
+                "[repeat] threads {t}: wall min {w0:.2} median {wm:.2} max {w1:.2} ms, cpu min {c0:.1} median {cm:.1} ms, \
+                 {n} runs"
             );
         }
     }
@@ -183,26 +203,13 @@ fn results_hash(
     sh: &concorde_check::exec::Shared,
     dst: &concorde_ty::solve_cpu::Tcx,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut s = std::collections::hash_map::DefaultHasher::new();
+    let mut s = DefaultHasher::new();
     (&dst.ents, &dst.pool).hash(&mut s);
     for tb in &sh.ordered {
-        (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
-        let mut c: Vec<_> = tb.callee.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
-        let mut c: Vec<_> = tb.coerce_to.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
-        let mut c: Vec<_> = tb.padj.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
-        let mut c: Vec<_> = tb.pderef.iter().collect();
-        c.sort_unstable();
-        c.hash(&mut s);
-        let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
-        c.sort_unstable();
-        c.hash(&mut s);
+        hash_typed(tb, &mut s);
+        hash_sorted(tb.padj.iter(), &mut s);
+        hash_sorted(tb.pderef.iter(), &mut s);
+        hash_sorted(tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))), &mut s);
         for cl in &tb.closures {
             (cl.def, cl.node, cl.kind, cl.ty, &cl.params, cl.ret).hash(&mut s);
             for cap in &cl.caps {
@@ -231,13 +238,7 @@ pub(crate) fn check_repeat_beside(
     threads: usize,
     later: &concorde_check::exec::EnvLater,
 ) {
-    let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
-    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
-    let n = it.next().unwrap_or(0);
-    let mut ts: Vec<usize> = it.filter(|&t| t > 0).collect();
-    if ts.is_empty() {
-        ts.push(threads);
-    }
+    let Some((n, ts)) = repeat_spec("CONCORDE_CHECK_REPEAT", threads) else { return };
     let Some((etcx, table)) = later.wait().as_ref() else {
         eprintln!("[repeat beside] no env table");
         return;
@@ -296,7 +297,7 @@ pub(crate) fn check_repeat_beside(
 pub(crate) fn show<'a>(
     f: &concorde_check::facts::Facts,
     tcx: &concorde_ty::solve_cpu::Tcx,
-    typed: impl Iterator<Item = &'a concorde_check::typed::TypedBody>,
+    typed: impl Iterator<Item = &'a TypedBody>,
     verdicts: &[Verdict],
     pat: &str,
 ) {
@@ -340,5 +341,83 @@ pub(crate) fn expand_diags(front: &concorde_front::Front) {
                 .unwrap_or_default();
             eprintln!("expand: crate {cr}: {}{text}", d.msg);
         }
+    }
+}
+
+/// Development aid (`CONCORDE_LOWER_REPEAT=N[,shards..]`): before the real lowering, lowers everything N times from
+/// copies of its inputs (N times per shard count given, else with the build's) and prints each run's wall and process
+/// CPU time, the shards' part of it, and a hash of the merged module's ops, so a change to lowering's machinery can be
+/// timed alone and shown to give the same module, for any shard count (which shard lowers what, and with what in its
+/// caches, depends on timing and on the count). Each run leaks what lowering leaves to the process's end (a few
+/// hundred MB).
+pub(crate) fn lower_repeat(
+    env: &concorde_lower::Env<'_>,
+    sess: &Session<'_>,
+    prov: Provider<'_>,
+    ctx: &concorde_gpu::MetalContext,
+    lo: &concorde_lower::Opts,
+) {
+    let Some((n, counts)) = repeat_spec("CONCORDE_LOWER_REPEAT", lo.shards) else { return };
+    let (mut walls, mut cpus) = (vec![], vec![]);
+    let mut seen: Vec<u64> = vec![];
+    for (i, shards) in counts.iter().flat_map(|&s| std::iter::repeat_n(s, n)).enumerate() {
+        let e = concorde_lower::Env {
+            facts: env.facts,
+            sworld: env.sworld,
+            dump: env.dump,
+            tcx: env.tcx.clone(),
+            user_krate: env.user_krate,
+            user_file: env.user_file.clone(),
+            libs: env.libs.clone(),
+            panic_abort: env.panic_abort,
+            overflow_checks: env.overflow_checks,
+            ctx: env.ctx,
+            adts: env.adts.clone(),
+            prior: None,
+            ahead: None,
+        };
+        let Ok(m) = ModuleBuf::new(ctx, LOWER_CAPS) else { return };
+        let o = concorde_lower::Opts {
+            roots: lo.roots.clone(),
+            keep_going: lo.keep_going,
+            shards,
+            threads: lo.threads,
+            import_check: lo.import_check,
+            keep: false,
+        };
+        let c0 = cpu_ms();
+        let t0 = Instant::now();
+        let r = concorde_lower::lower_all(e, sess.share(), prov, m, &o);
+        let wall = t0.elapsed().as_secs_f64() * 1e3;
+        let cpu = cpu_ms() - c0;
+        let Ok((m, ls)) = r else {
+            eprintln!("[lower repeat] run {i} failed");
+            return;
+        };
+        let shard = ls.stages.iter().find(|x| x.0.contains("shards")).map_or(0.0, |x| x.1);
+        let hash = module_hash(&m);
+        let new = !seen.contains(&hash);
+        if new {
+            seen.push(hash);
+        }
+        eprintln!(
+            "[lower repeat] run {i} ({shards} shards): {wall:.2} ms (shards {shard:.2}), cpu {cpu:.1} ms, {} ops, hash \
+             {hash:016x}{}",
+            m.n_ops,
+            if new && seen.len() > 1 { " DIFFERENT" } else { "" }
+        );
+        walls.push(wall);
+        cpus.push(cpu);
+        std::mem::forget(m);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    if !walls.is_empty() {
+        let ((w0, wm, _), (c0, cm, _)) = (spread(&mut walls), spread(&mut cpus));
+        eprintln!(
+            "[lower repeat] wall min {w0:.2} median {wm:.2} ms, cpu min {c0:.1} median {cm:.1} ms, {} runs, {} distinct \
+             hashes",
+            walls.len(),
+            seen.len()
+        );
     }
 }

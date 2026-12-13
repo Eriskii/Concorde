@@ -23,15 +23,6 @@ pub(crate) fn check_on_gpu() -> bool {
     std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
 }
 
-/// User and system time of the process so far (ms).
-pub(crate) fn cpu_ms() -> f64 {
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `getrusage` fills the struct it is given.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
-    tv(ru.ru_utime) + tv(ru.ru_stime)
-}
-
 /// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built
 /// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's results (shared,
 /// as the session takes them) and interner, and the ADT table with the time it took.

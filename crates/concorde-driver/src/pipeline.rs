@@ -210,16 +210,13 @@ pub(crate) fn front_options(
     // it through libtest's harness) compiles it too. The program's module files count (`extern crate test;` in a
     // `#[path]` module of `numbers-arithmetic/saturating-float-casts.rs` left `test` unresolved).
     let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
+    let names = |src: &str, name: &str| crate::libs::extern_crates(src).iter().any(|n| n == name);
     let mut in_user = |name: &str| {
-        names_extern_crate(user_src, name)
-            || user_files
-                .get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs))
-                .iter()
-                .any(|f| names_extern_crate(&f.1, name))
+        names(user_src, name)
+            || user_files.get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs)).iter().any(|f| names(&f.1, name))
     };
-    let lib_names = |name: &str| {
-        libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, name)))
-    };
+    let lib_names =
+        |name: &str| libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names(&s, name)));
     opts.test = cfg.test.is_some() || in_user("test") || lib_names("test");
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
     opts.proc_macro = in_user("proc_macro") || lib_names("proc_macro");
@@ -314,12 +311,6 @@ pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expa
 
 /// The capacity of the module lowering merges into.
 pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
-
-/// Whether `src` has `extern crate <name>` (any whitespace between the words).
-fn names_extern_crate(src: &str, name: &str) -> bool {
-    let words: Vec<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-    words.windows(3).any(|w| w == ["extern", "crate", name])
-}
 
 /// Lowering's module, and its shards' modules and const evaluation scratch (`concorde_lower::Ahead`), made on the
 /// driver thread (which holds the Metal context) while the check runs on its own. Empty when the check did not run

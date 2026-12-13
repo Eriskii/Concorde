@@ -1,14 +1,25 @@
-//! A memory guard: the process aborts when its memory passes `CONCORDE_MAX_RSS_MB` (default 10240), so a stage that
-//! blows up can't take the machine down with it. The measure is the larger of the peak resident set and the physical
-//! footprint: macOS compresses the pages of a growing process, which keeps its resident set under the limit while its
-//! footprint (what it costs the machine) goes on growing.
+//! The process's resource use, and a memory guard: the process aborts when its memory passes `CONCORDE_MAX_RSS_MB`
+//! (default 10240), so a stage that blows up can't take the machine down with it. The measure is the larger of the
+//! peak resident set and the physical footprint: macOS compresses the pages of a growing process, which keeps its
+//! resident set under the limit while its footprint (what it costs the machine) goes on growing.
 
-/// Peak resident set size of this process, in bytes.
-pub fn max_rss() -> u64 {
+fn rusage() -> libc::rusage {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage` fills the struct it is given.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    ru.ru_maxrss as u64
+    ru
+}
+
+/// Peak resident set size of this process, in bytes.
+pub fn max_rss() -> u64 {
+    rusage().ru_maxrss as u64
+}
+
+/// User and system time of the process so far (ms).
+pub fn cpu_ms() -> f64 {
+    let ru = rusage();
+    let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    tv(ru.ru_utime) + tv(ru.ru_stime)
 }
 
 /// Physical footprint of this process (resident plus compressed pages), in bytes; 0 when it can't be read.

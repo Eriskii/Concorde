@@ -32,7 +32,6 @@ mod modwalk;
 mod native;
 mod pipeline;
 mod pm;
-mod repeat;
 mod rss;
 mod rustc;
 mod score;

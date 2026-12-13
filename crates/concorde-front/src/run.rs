@@ -455,6 +455,7 @@ pub fn run_with<R: Send>(
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }
+    missing_modules(&ld, &ex)?;
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }
@@ -634,6 +635,34 @@ pub fn run_with<R: Send>(
         timings: tm,
     };
     Ok((front, side))
+}
+
+/// A `mod name;` whose file is not there (`Loaded::missing_mods`) fails the build if its declaration is still there after
+/// expansion: rustc loads the file when expansion reaches the declaration, which an attribute macro consuming the module
+/// around it (`#[attr] mod m { mod gone; }`) never lets happen.
+fn missing_modules(ld: &Loaded, ex: &Expander) -> Result<(), String> {
+    let live = |node: u32| {
+        let (mut n, mut steps) = (node, 0);
+        // Up the parents (a forest: bounded by the arena's size).
+        while n != concorde_expand::arena::NONE && (n as usize) < ex.arena.len() && steps <= ex.arena.len() {
+            if ex.dead[n as usize] != 0 {
+                return false;
+            }
+            n = ex.arena.parent[n as usize];
+            steps += 1;
+        }
+        true
+    };
+    let kept: Vec<&str> = ld
+        .missing_mods
+        .iter()
+        .filter(|(m, _)| ld.modules.get(*m as usize).is_none_or(|r| r.decl_node == u32::MAX || live(r.decl_node)))
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    match kept.is_empty() {
+        true => Ok(()),
+        false => Err(format!("{} file(s) not found: {}", kept.len(), kept.join("; "))),
+    }
 }
 
 /// A parse error in a loaded file (`Loaded::diags`, none on the std graph) fails the build, as rustc's does: the file's

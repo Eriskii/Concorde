@@ -320,6 +320,10 @@ pub struct Loaded {
     pub branches: Vec<BranchRow>,
     pub data: Vec<DataFile>,
     pub diags: Vec<Diag>,
+    /// `mod name;` declarations whose file is not there: `(module row, message)`. Not an error yet: rustc loads a
+    /// module's file when expansion reaches the declaration, so an attribute macro that consumes the module around it
+    /// (`#[attr] mod m { mod gone; }`) leaves it out; the front fails the build for each declaration expansion keeps.
+    pub missing_mods: Vec<(u32, String)>,
     pub stats: LoadStats,
     pub(crate) st: State,
 }

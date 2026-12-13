@@ -495,6 +495,12 @@ the front's threads are `Utility` (`concorde_cpu::set_beside`) and the expander 
 runs one job at a time, and the host's build uses it), so the host's build, which the program waits for, keeps the
 cores it uses.
 
+A `mod name;` whose file is not there does not fail the load (`Loaded::missing_mods`): rustc loads a module's file when
+expansion reaches its declaration, so an attribute macro that consumes the module around it (`#[attr] unsafe mod m { mod
+gone; }`, tests/ui `proc-macro/unsafe-mod.rs`) leaves it out. After the bodies, every recorded declaration that is still
+live fails the build with the loader's message (`missing_modules`). The splice puts an attribute macro's output in place
+of the statement or expression it stood on (`splice/body.rs`: any non-item body node with an expansion).
+
 `cargo run --release -p concorde-front --example front_timing [-- --lazy] [--bodies] [--digest]` prints the per-stage
 breakdown (the whole std graph; `--lazy` leaves `core_arch` and `core_simd` out, for comparisons only).
 `--example body_twin [-- --gpu N]` runs the body resolver's twin over every body and prints the loop maxima the fuel

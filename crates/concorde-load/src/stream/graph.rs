@@ -66,6 +66,8 @@ pub struct Graph {
     /// Files per level: `(count, bytes)`.
     pub level_sizes: Vec<(usize, usize)>,
     missing: Vec<String>,
+    /// Module files not found (`Loaded::missing_mods`).
+    pub missing_mods: Vec<(u32, String)>,
     pub error: Option<String>,
     /// Everything is consumed: no more files will appear.
     pub done: bool,
@@ -93,6 +95,7 @@ impl Graph {
             root_files: Vec::new(),
             level_sizes: Vec::new(),
             missing: Vec::new(),
+            missing_mods: Vec::new(),
             error: None,
             done: false,
         };
@@ -326,7 +329,7 @@ impl Graph {
             child.includer = NONE;
             if let Some(msg) = child.missing.take() {
                 let by = format!(" (declared in {})", self.files[gf as usize].path.display());
-                self.missing.push(format!("{msg}{by}"));
+                self.missing_mods.push((id, format!("{msg}{by}")));
                 continue;
             }
             self.levels[l + 1].slots.push(Slot { child: Some(child), idx: NONE, found: None });

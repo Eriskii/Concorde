@@ -187,6 +187,7 @@ impl<'w> Chk<'w> {
             const_vars: vec![],
             closure_count: FxMap::default(),
             closure_path: FxMap::default(),
+            closure_g: FxMap::default(),
             probe_ambiguous: false,
             use_eval: false,
             register_nested: false,

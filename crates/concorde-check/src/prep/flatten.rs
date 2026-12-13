@@ -227,6 +227,16 @@ impl<'a> Flattener<'a> {
             }
             return;
         }
+        // A statement or an expression an attribute macro replaced (`concorde_expand::procmacro`, as the splice has it):
+        // its output in its place.
+        if (is_stmt(kd) || (k::E_LIT..=k::E_USE).contains(&kd))
+            && let Some(roots) = self.exp_roots(i)
+        {
+            for r in roots {
+                self.emit(r, parent);
+            }
+            return;
+        }
         // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
         if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || kd == k::REUSE {
             // An attribute macro or custom derive on it that expanded to statements (`concorde-expand`

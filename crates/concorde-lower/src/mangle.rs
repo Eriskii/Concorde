@@ -326,6 +326,22 @@ struct Mangler<'m, 'c, 'a> {
     sc: Scratch,
     depth: u32,
     over: bool,
+    /// Bound regions below the type being written (`concorde_ty::binder`): `(variable, steps)` relative to it, the
+    /// variable numbered over every binder entered so far (outermost first); `nbound` of them are bound.
+    act: Vec<(u32, Vec<u32>)>,
+    nbound: u32,
+    /// The same for the arguments of the path being written (`path_with`).
+    pact: Vec<(u32, Vec<u32>)>,
+}
+
+/// The bound regions of kid `i` of a type whose bound regions are `here`.
+fn kid_steps(here: &[(u32, Vec<u32>)], i: u32) -> Vec<(u32, Vec<u32>)> {
+    here.iter().filter(|(_, s)| s.len() > 1 && s[0] == i).map(|(v, s)| (*v, s[1..].to_vec())).collect()
+}
+
+/// The variable bound at region slot `slot` of a type whose bound regions are `here`.
+fn slot_var(here: &[(u32, Vec<u32>)], slot: u32) -> Option<u32> {
+    here.iter().find(|(_, s)| s[..] == [slot]).map(|e| e.0)
 }
 
 /// The key of a path among those written: its def and a hash of its arguments (with their count).
@@ -341,7 +357,7 @@ fn path_key(def: u32, args: &[u32]) -> (u32, u32, u64) {
 impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     fn new(cx: &'m mut SymCx<'c, 'a>) -> Self {
         let sc = std::mem::take(&mut cx.mangle.scratch);
-        let mut m = Mangler { cx, sc, depth: 0, over: false };
+        let mut m = Mangler { cx, sc, depth: 0, over: false, act: vec![], nbound: 0, pact: vec![] };
         m.reset();
         m
     }
@@ -353,6 +369,31 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         self.sc.types.clear();
         self.depth = 0;
         self.over = false;
+        self.act.clear();
+        self.nbound = 0;
+        self.pact.clear();
+    }
+
+    /// `L <index>` of a bound region (variable `v`): rustc's v0 counts from the innermost bound lifetime, from 1.
+    fn lifetime(&mut self, v: Option<u32>) {
+        self.sc.out.push('L');
+        self.push_int62(v.map_or(0, |v| (self.nbound - v) as u64));
+    }
+
+    /// `G <count - 1>` of a binder with `count` lifetimes (none for 0).
+    fn binder(&mut self, count: u32) {
+        if count > 0 {
+            self.sc.out.push('G');
+            self.push_int62(count as u64 - 1);
+        }
+    }
+
+    /// Writes `f` with `act` set to kid `i`'s bound regions (of a type whose bound regions are `here`).
+    fn at_kid(&mut self, here: &[(u32, Vec<u32>)], i: u32, f: impl FnOnce(&mut Self)) {
+        let kid = if here.is_empty() { vec![] } else { kid_steps(here, i) };
+        self.act = kid;
+        f(self);
+        self.act.clear();
     }
 
     /// Gives the tables back to the context.
@@ -403,8 +444,9 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             }
             // A closure as a fn pointer: rustc's `ClosureOnceShim`, `<{closure} as FnOnce<(A,)>>::call_once`.
             kind::REIFY => self.reify(key),
-            // A `#[track_caller]` fn as a fn pointer or vtable slot: rustc's `ReifyShim`, `f::{shim:reify#0}`.
-            kind::TRACK => {
+            // A `#[track_caller]` fn as a fn pointer or vtable slot, or a `dyn Tr` method as a fn pointer: rustc's
+            // `ReifyShim`, `f::{shim:reify#0}`.
+            kind::TRACK | kind::VIRT => {
                 self.sc.out.push_str("NS");
                 self.path(key.def, &key.args);
                 self.ident(0, "reify");
@@ -518,6 +560,8 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     }
 
     fn path_uncached(&mut self, def: u32, args: &[u32]) {
+        // Bound regions in this path's arguments (`ty_bound`), for this path only.
+        let here = std::mem::take(&mut self.pact);
         let w = self.cx.w;
         if def as usize >= w.defs.len() {
             return self.closure_path(def, args);
@@ -545,11 +589,21 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         };
         let skip = np + (k == dk::TRAIT && !args.is_empty()) as usize;
         let own = self.own_args(def, args, skip);
-        if own > skip {
+        // Bound regions in the arguments or lifetime parameters of this path: every lifetime argument is written
+        // (erased ones as `L_`), as rustc does when one is not erased.
+        let lts = if here.iter().any(|(_, st)| st.len() == 1) {
+            self.cx.f.lifetimes.get(&def).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if own > skip || lts > 0 {
             self.sc.out.push('I');
             self.path(def, &args[..np]);
-            for &a in &args[skip..own] {
-                self.arg(a);
+            for i in 0..lts as u32 {
+                self.lifetime(slot_var(&here, concorde_ty::binder::R | i));
+            }
+            for (i, &a) in args.iter().enumerate().take(own).skip(skip) {
+                self.at_kid(&here, i as u32, |m| m.arg(a));
             }
             self.sc.out.push('E');
             return;
@@ -656,6 +710,23 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     fn ty(&mut self, t: u32) {
         let e = self.cx.ent(t);
         let k = e[0];
+        // The bound regions below `t`: the caller's, and those of its own binder (`binder.rs`), which `F` / `D` open.
+        let mut here = std::mem::take(&mut self.act);
+        let outer = self.nbound;
+        let mut count = 0;
+        if matches!(k, tk::FN_PTR | tk::DYN) && e[2] != 0 {
+            let words = self.cx.tcx.list(e[2]).to_vec();
+            for (v, st) in concorde_ty::binder::entries(&words) {
+                here.push((outer + v, st.to_vec()));
+                count = count.max(v + 1);
+            }
+        }
+        if !here.is_empty() {
+            // Not shared with a backreference: the same type elsewhere may bind other regions.
+            self.ty_bound(t, e, here, count);
+            self.nbound = outer;
+            return;
+        }
         let basic = match k {
             tk::BOOL => "b",
             tk::CHAR => "c",
@@ -727,6 +798,170 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
         self.depth -= 1;
         self.sc.types.insert(t, at);
+    }
+
+    /// `ty` of a type with bound regions below it (`here`; `count` of them its own binder's): written out, without
+    /// backreferences.
+    fn ty_bound(&mut self, t: u32, e: [u32; 4], here: Vec<(u32, Vec<u32>)>, count: u32) {
+        if self.bounded() {
+            self.sc.out.push('p');
+            return;
+        }
+        self.depth += 1;
+        let k = e[0];
+        match k {
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => {
+                self.sc.out.push(match k {
+                    tk::REF => 'R',
+                    tk::REF_MUT => 'Q',
+                    tk::PTR_CONST => 'P',
+                    _ => 'O',
+                });
+                if matches!(k, tk::REF | tk::REF_MUT)
+                    && let Some(v) = slot_var(&here, concorde_ty::binder::R)
+                {
+                    self.lifetime(Some(v));
+                }
+                self.at_kid(&here, 0, |m| m.ty(e[1]));
+            }
+            tk::ARRAY => {
+                self.sc.out.push('A');
+                self.at_kid(&here, 0, |m| m.ty(e[1]));
+                self.konst(e[2]);
+            }
+            tk::SLICE => {
+                self.sc.out.push('S');
+                self.at_kid(&here, 0, |m| m.ty(e[1]));
+            }
+            tk::TUPLE => {
+                self.sc.out.push('T');
+                let l = self.take_list(e[1]);
+                for (i, &x) in l.iter().enumerate() {
+                    self.at_kid(&here, i as u32, |m| m.ty(x));
+                }
+                self.give(l);
+                self.sc.out.push('E');
+            }
+            tk::ADT | tk::FN_DEF => {
+                let a = self.take_list(e[2]);
+                self.pact = here;
+                self.path_uncached(e[1], &a);
+                self.pact.clear();
+                self.give(a);
+            }
+            tk::FN_PTR => {
+                self.nbound += count;
+                self.fn_sig_bound(e[1], &here, count);
+            }
+            tk::DYN => {
+                self.nbound += count;
+                self.dyn_ty_bound(e[1], &here, count);
+            }
+            _ => {
+                // No region slot of these kinds is recorded: written as usual.
+                self.depth -= 1;
+                let _ = t;
+                return self.ty_plain(e);
+            }
+        }
+        self.depth -= 1;
+    }
+
+    /// `ty`'s writing of a type with nothing bound below it, without the backreference (`ty_bound`'s other kinds).
+    fn ty_plain(&mut self, e: [u32; 4]) {
+        match e[0] {
+            tk::CLOSURE => {
+                let a = self.take_list(e[2]);
+                self.closure_path(e[1], &a[..a.len().saturating_sub(3)]);
+                self.give(a);
+            }
+            tk::FOREIGN => self.path(e[1], &[]),
+            _ => self.sc.out.push('p'),
+        }
+    }
+
+    /// `fn_sig` with a binder: `F G<count - 1> ..`, the inputs and output with their bound regions.
+    fn fn_sig_bound(&mut self, list: u32, here: &[(u32, Vec<u32>)], count: u32) {
+        let l = self.take_list(list);
+        let hdr = l[0];
+        self.sc.out.push('F');
+        self.binder(count);
+        if hdr & fnh::UNSAFE != 0 {
+            self.sc.out.push('U');
+        }
+        let abi = ABI_NAMES.get((hdr >> fnh::ABI_SHIFT) as usize).copied().unwrap_or("Rust");
+        match abi {
+            "Rust" => {}
+            "C" => self.sc.out.push_str("KC"),
+            a => {
+                self.sc.out.push('K');
+                self.ident(0, &a.replace('-', "_"));
+            }
+        }
+        let n = l.len() - 1;
+        for (i, &x) in l[1..n].iter().enumerate() {
+            self.at_kid(here, i as u32, |m| m.ty(x));
+        }
+        if hdr & fnh::VARIADIC != 0 {
+            self.sc.out.push('v');
+        }
+        self.sc.out.push('E');
+        self.at_kid(here, (n - 1) as u32, |m| m.ty(l[n]));
+        self.give(l);
+    }
+
+    /// `dyn_ty` with a binder and bound regions: `D G<count - 1> <principal> .. E <region bound>`.
+    fn dyn_ty_bound(&mut self, list: u32, here: &[(u32, Vec<u32>)], count: u32) {
+        let l = self.take_list(list);
+        let p = dyn_parts(&l);
+        self.sc.out.push('D');
+        self.binder(count);
+        if p.principal != NONE && p.principal != 0 {
+            // The principal's arguments are the object's kids `0..`, its bindings' terms the kids after them.
+            let nargs = p.args.len() as u32;
+            let mut pargs = vec![ty::ERROR];
+            pargs.extend_from_slice(&l[p.args.clone()]);
+            // Kid i < nargs of the object is argument i + 1 of the principal's path (after `Self`); its lifetime slots
+            // are the path's; the binding terms (kids from nargs) and the region bound are written below.
+            let r = concorde_ty::binder::R;
+            let shifted: Vec<(u32, Vec<u32>)> = here
+                .iter()
+                .filter_map(|(v, st)| match st[0] {
+                    s0 if s0 & r == 0 && s0 < nargs => {
+                        let mut st = st.clone();
+                        st[0] += 1;
+                        Some((*v, st))
+                    }
+                    s0 if s0 & r != 0 && s0 != concorde_ty::binder::R_BOUND && st.len() == 1 => Some((*v, st.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.pact = shifted;
+            self.path_uncached(p.principal, &pargs);
+            self.pact.clear();
+            for (j, b) in l[p.binds.clone()].chunks(2).enumerate() {
+                self.sc.out.push('p');
+                let name = self.cx.def_name(b[0]);
+                self.ident(0, name);
+                let term = b[1];
+                self.at_kid(here, nargs + j as u32, |m| m.arg(term));
+            }
+        }
+        let mut autos: Vec<(usize, u32)> = l[p.autos.clone()]
+            .iter()
+            .map(|&d| {
+                let path = self.cx.f.paths.get(d as usize).map_or("", |s| s.as_str());
+                (AUTO_ORDER.iter().position(|&a| a == path).unwrap_or(AUTO_ORDER.len()), d)
+            })
+            .collect();
+        autos.sort_unstable();
+        for (_, d) in autos {
+            self.path(d, &[]);
+        }
+        self.give(l);
+        self.sc.out.push('E');
+        let rb = slot_var(here, concorde_ty::binder::R_BOUND);
+        self.lifetime(rb);
     }
 
     /// `F [U] [K <abi>] <inputs> [v] E <output>`.

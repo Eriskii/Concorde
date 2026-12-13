@@ -158,6 +158,7 @@ pub(super) fn tables(
     ld.modules = modules;
     ld.branches = branches;
     ld.diags = diags;
+    ld.missing_mods = g.missing_mods;
     ld.files = g.files;
     ld.file_start = g.file_start;
     ld.src_len = g.src_len as usize;

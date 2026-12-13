@@ -306,7 +306,8 @@ follows (rustc's `is_reuse_item`), `pin` makes a pinned reference when `mut` or 
 ## Nightly and recent syntax
 
 `const impl`, `const trait`, `impl const Trait for X` (`CONST` flag), `[const] Trait` / `~const Trait` / `const Trait`
-bounds, `pub impl(self|crate|in path) trait` (`IMPL_RESTRICT`), `auto trait`, `unsafe trait`/`unsafe impl`, `default fn`/
+bounds, `pub impl(self|crate|in path) trait` (`IMPL_RESTRICT`), `auto trait`, `unsafe trait`/`unsafe impl`, `unsafe mod` (a `MOD`
+with `UNSAFE`: rustc's parser takes it and rejects it after expansion, so an attribute macro may consume it), `default fn`/
 `default impl`/`default type`/`default const`, `final fn`, `unsafe extern "C" { safe fn .. }`, `safe static`, `gen fn`, `async gen
 fn`, `impl !Trait for X`, `macro name(..) {..}` (macro 2.0), trait aliases, `use<..>` precise capturing, GAT bindings, associated
 const equality, C-variadic `...`, raw identifiers. Phase 2 adds `const` / `async` / `gen` / `try` blocks, `async` / `static` / `const` closures and closure

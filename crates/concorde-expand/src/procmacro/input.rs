@@ -145,7 +145,11 @@ impl Expander {
     /// wherever a macro moves it): `Alone` before whitespace, a comment or the end, `Joint` before punctuation,
     /// `JointHidden` before anything else.
     fn pm_spacing(&self, i: usize) -> u8 {
-        let (lo, hi) = (self.toks.lo[i], self.toks.hi[i]);
+        self.spacing_after(self.toks.lo[i], self.toks.hi[i])
+    }
+
+    /// The spacing of a token whose text is `lo..hi` in the sources, from the text after it (`pm_spacing`).
+    pub(crate) fn spacing_after(&self, lo: u32, hi: u32) -> u8 {
         if lo >= hi {
             return spacing::ALONE;
         }

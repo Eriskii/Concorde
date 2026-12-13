@@ -26,8 +26,8 @@ pub struct HeaderCx<'a> {
     pub shapes: FxMap<u32, Rc<Adt<u32>>>,
     pats: Vec<(u32, Option<u128>, u128)>,
     pub stats: Stats,
-    /// Coroutine types whose body area lowering has measured: type -> bytes (`Kind::Coroutine`).
-    pub coro_body: FxMap<u32, u64>,
+    /// Coroutine types whose body lowering has measured: type -> what it saves (`Kind::Coroutine`).
+    pub coro_body: FxMap<u32, std::rc::Rc<crate::calc_coro::CoroShape>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -168,6 +168,12 @@ impl<'a> HeaderCx<'a> {
                 let inner = self.solver.tcx.subst(last, &args);
                 self.may_be_unsized(inner, owner, depth + 1)
             }
+            // A projection that normalizes to an unsized type (`c: <[i32] as Mirror>::Assoc`, tests/ui
+            // `offset-of/offset-of-slice-normalized.rs`; rustc asks `is_sized` of the normalized type).
+            tk::ALIAS_PROJ | tk::ALIAS_INHERENT | tk::ALIAS_FREE => match self.normalize(t) {
+                Ok(n) if n != t => self.may_be_unsized(n, owner, depth + 1),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -274,7 +280,7 @@ impl TyCx for HeaderCx<'_> {
                     _ => vec![],
                 };
                 match self.coro_body.get(&t) {
-                    Some(&n) => Kind::Coroutine(ups, n),
+                    Some(n) => Kind::Coroutine(ups, n.clone()),
                     None => Kind::Bad("coroutine whose body has not been measured".into()),
                 }
             }

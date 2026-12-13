@@ -1662,8 +1662,8 @@ references inside the `dyn Fn(A) -> R` sugar (the object's bound lifetimes; the 
 `Output`), and a closure in a fn declared inside an impl's fn named through the impl (`owner_name` goes through
 `impl_item_name`: `Bar<_>::foo::f::{{closure}}`). One implementation after the merge with complete6 and crates: the
 lowering's `own_args` counts the printed arguments of each ADT (a default that mentions parameters is compared after
-substitution), the printer's `rust_args` prints them after the lifetimes. Not done: `for<'a> fn(&'a u32)` prints
-`fn(&u32)` (higher-ranked fn pointers are not types of their own here).
+substitution), the printer's `rust_args` prints them after the lifetimes. (`for<'a> fn(&'a u32)` printed
+`fn(&u32)` until rule 443.)
 
 Further items of check7's (rule numbers 320-339 being used up):
 
@@ -1705,6 +1705,121 @@ Further items of check7's (rule numbers 320-339 being used up):
     -> Option<&error::Error>` lowered to `Option<&{error}>` (num-traits' build script failed). Not done: `Tr + Send`
     and `&(Tr + 'a)` without `dyn` are parse errors (the parser makes `+` after a path type a bound list only after
     `dyn`, `impl` and `for<..>`).
+
+441. **Higher-ranked fn pointers and trait objects are types of their own** (concorde-ty `binder.rs`, FORMAT.md
+    "Binder signatures"): the `b` word of a `FN_PTR` / `DYN` type lists the region positions its own binder binds
+    (`for<'a>` parameters, elided input lifetimes, output lifetimes elided onto them), as paths from the type, with
+    the variables numbered by first occurrence: rustc's binder after `erase_regions` (free regions and `'static`
+    erased, bound ones anonymized). `fn(&'static u8)`, `fn(T)` and `for<'a> fn(&'static u8)` have none (`b = 0`);
+    `fn(&u8)` = `for<'a> fn(&'a u8)`; `for<'a, 'b> fn(&'a u8, &'b u8)` = `for<'a, 'b> fn(&'b u8, &'a u8)`;
+    `for<'a> fn(fn(&'a u8))` (the outer binds a position inside the inner type) differs from `fn(for<'a> fn(&'a
+    u8))`; lifetime parameters of ADTs and of a trait object's principal are positions (`fn(&String) -> Foo` binds
+    `Foo<'_>`, `-> Foo<'static>` does not), and so is an object's region bound (by default the referring reference's
+    region). The same walk computes it for header types (the GPU kernel `binder.metal`, its twin) and body types
+    (`binder_body.rs` from `lower_ty.rs` and `lower_dyn.rs`), so a type means one id wherever it is written.
+442. **Body unification ignores binders; selection does not** (`infer.rs` compares `FN_PTR` / `DYN` lists and kids
+    only; `solve_cpu/unify.rs` also requires equal `b`): a `for<'a> fn(&'a u8)` value meets a `fn(&'static u8)` slot
+    as rustc's subtyping lets it, while an impl for one never matches the other (rustc's leak check in selection:
+    `impl Trait for for<'a> fn(&'a ())` beside `impl<'a> Trait for fn(&'a ())`, tests/ui
+    leak-check-in-selection-1; `Foo<fn(&'static u8)>` and `Foo<for<'a> fn(&'a u8)>` with different `GetInner`
+    impls, subtyping-impacts-selection-1, which crashed). A cast between two types that differ only in binders keeps
+    the value (`expr_cast.rs`, `Tcx::same_mod_binders`).
+443. **`TypeId`, `type_name` and symbols see binders**: `canon.rs` spells the binder list out in instance keys and
+    `type_hash` (`for<'a> fn(&'a isize)` and `fn(&'static isize)` hash apart: tests/ui type-id-higher-rank,
+    any-lifetime-escape-higher-rank); `type_name` prints a bound reference `&'_ T` (`for<'a> fn(&'a u32)` is
+    `fn(&'_ u32)`, `fn(&'static u32)` `fn(&u32)`; inside `dyn Fn(..)` sugar too, replacing check7's rule that every
+    reference there is `&'_`); the v0 mangler writes rustc's binders (`FG_RL0_iEu`, `DG0_..`, lifetime arguments
+    of ADTs), so instances that differ only in binders get distinct symbols.
+444. **`type_name` of a type declared in a method's body** names it through the impl (`krate::main::Wrap<&()>::get::
+    Info`, `<Wrap<u8> as Tr>::make::Made`), as fn items and closures there already were (lowering `ty.rs`,
+    `impl_item_name`).
+
+445. **A default that mentions a const parameter** (`struct Foo<const N: usize, T = [u8; N]>`, `const B: usize = A`;
+    concorde-ty `inst.metal` / `inst.rs`, `lower.metal`): a use site that leaves the argument out gets a copy of the
+    default like any other default that mentions a parameter, now also when the default has an array length or const
+    argument that is a literal or a path; in the copy a path naming a const parameter is the use site's argument for
+    it. `impl<const N: usize> Foo<N>` has the self type `Foo<N, [u8; N]>` (it was `Foo<N, {unsupported:
+    default-params}>`). Not done: tests/ui const-param-in-ty-defaults also needs `N` inferred from `Foo::new().0 ==
+    [0; 10]`, through the selection of `[u8; ?N]: PartialEq<[i32; 10]>`, and the solver does not bind the checker's
+    const variables.
+
+540. **`&x as &[_]` through a dereference** (`fire_basic.rs`, `fire_cast`): when the target's slice element is still
+    unknown and the operand is a reference whose pointee is not an array, the element is the one of the first slice
+    or array the pointee's autoderef chain reaches (`&boxed as &[_]` with `boxed: Box<[i32]>`, a `Vec<T>`): rustc's
+    cast check coerces first (tests/ui `iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`). The lowerer makes
+    the dereferences (`LOWER.md`, "lower6").
+541. **`PointeeSized` in a trait object is no bound** (`lower_dyn.rs`): rustc removes it before the solver, so `dyn
+    PointeeSized + Send` is `dyn Send` (one `TypeId`, tests/ui `dyn-compatibility/pointeesized.rs`). Types in
+    signatures (concorde-ty's lowering) keep it.
+542. **A reference coerced to a raw slice pointer waits for its source** (`fire_basic.rs`, `fire_coerce`, reference to
+    raw pointer): as for `*const dyn Tr`, a source pointee still unknown in the first phase (`&*p`, `&arr()`) waits
+    instead of being unified with the target's (`[u8]`); unified, `&*p` of a `*const [u8; 2]` was a `&[u8]` coerced by
+    `MutToConst` alone, and lowering read a length that was never there (a silent miscompile; tests/ui
+    `cast/cast-rfc0401.rs`, m4 `f70`).
+
+Not done (binders): positions inside type alias expansions (`for<'a> fn(Alias<'a>)` with `type Alias<'x> = &'x u8` is
+recorded as if the alias were erased; its lifetimes still count for output elision), lifetime arguments of projections,
+object lifetime defaults from an ADT's `T: 'a` bounds, the late-bound regions of fn items (a fn item reified without a
+fn pointer type to coerce to, e.g. the least upper bound of two fn items, gets a pointer without bound regions), and
+closures' signatures; signatures longer than 12 positions of 10 steps are one `[OVERFLOW]` signature.
+
+### Real crates (agent "corpus", 2026-12-13; rules 460-479 are corpus's)
+
+460. **An array literal without an expectation coerces its elements in order** (`genr.rs`, `surely_unexpected`; the
+    elements' coercion sites take `c = 4`, the `if` arms' mode): the initializer of a `let` without a type, a method
+    receiver, the base of a field access or of indexing, a `for` iterator, a `match` scrutinee and an expression
+    statement (through parentheses and borrows) are checked by rustc with no expected type, so `check_expr_array`'s
+    `CoerceMany` meets the elements with a fresh variable in order: the first decides, a later `&String` deref-coerces
+    to a first `&str`, a first `&String` meets a later `&str` as `&str` (rule 327), fn items meet as a fn pointer.
+    The elements waited (phase 0) for an expected element type that never came, so a method call on an element
+    (`let s = &a[0]; s.len()`, `for s in a.iter() { s.len() }`) was probed in phase 1 on `&_` and took
+    `ExactSizeIterator::len` (cargo corpus c06_either, c09_semver; c17_indexmap's keys were garbage). Other array
+    literals keep waiting for their expectation (`let a: [&dyn T; 2] = [&x, &y]`, arguments, fields, returns).
+461. **An overloaded `*x` on a type with unknowns is an obligation; a selection's projection where-clauses are nested
+    obligations too** (`fire_ops.rs`, `fire_deref`; `fire.rs`, `nested_obligations`): `*x` through `Deref` registers
+    `T: Deref` as a pending obligation when `T` holds variables (it was selected once and forgotten), and the
+    projection predicates of a selected impl (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`) are queued like
+    its trait predicates when they hold variables. once_cell's `Lazy::new(|| 6 * 7)` (`Lazy<T, F = fn() -> T>`, the
+    default unused in an expression path) derefs through `impl<T, F: FnOnce() -> T> Deref`: `T` was never decided
+    ("layout of Lazy<_, {closure}>"; cargo corpus c16_once_cell_lazy_static).
+462. **A signature's anonymous const of an item declared in a body sees the items declared beside it**
+    (`prep/bodies.rs`, `block_item_paths`): the query sets resolve such a const (`static LOCKS: [L; LEN]` in a fn,
+    crossbeam-utils' `atomic_cell::lock`) in the module; a one-segment value path left unresolved is looked up among
+    the consts and statics whose parent is a body holding the item, the innermost first. By name, so an item of an
+    inner block shadowing one of an outer block of the same fn is not told apart (both have the fn as parent).
+463. **An undecided projection inside a normalization is not a failure** (concorde-ty `solve_cpu/step_proj.rs`,
+    `step_norm` and the projection's own normalization): a nested alias whose answer is ambiguous or an impl parameter
+    only the goal's variables determine (`Why::Unbound`) makes the whole answer that, not `Err(Child)`.
+    `<Map<{opaque}, ?F> as IntoIterator>::Item` before the closure meets `?F` failed, so the pending projection was
+    dropped as a mismatch and `Vec<u32>: Extend<?A>` stayed ambiguous (aho-corasick's `nfa::contiguous` `write`:
+    `dst.extend(nnfa.iter_matches(sid).map(|pid| pid.as_u32()))`).
+464. **Shallow resolution compresses variable chains** (`infer.rs`, `Infer::shallow`): every variable on the chain is
+    bound to its end. The roots are unification's, so nothing resolves differently; the element variable of an array
+    literal of thousands of literals (unicode-ident's `static LEAF: Align64<[u8; 8064]>`) was chained through every
+    element's, longer than `resolve_all` follows (4096 links), and the static's type kept `[_; 8064]`.
+465. **A by-value pick that only the receiver's unknowns make fit waits for them** (`probe.rs`, `other_mode_fits`):
+    in phase 0, when an inherent method fits the adjusted receiver by value while the receiver still holds variables
+    and another inherent candidate fits it autoref'd, the probe is ambiguous (rustc has checked the receiver before
+    the call, so its type is known there). alloc's `Handle<.., Internal, Edge>::insert` calls
+    `insertion_edge.insert_fit(key, val, edge)` on a `match` of two `Handle::new_edge(..)` arms and took the leaf
+    impl's `insert_fit(self, k, v)` over the internal impl's `insert_fit(&mut self, k, v, edge)`: the edge of the
+    node split off was never written, so every `BTreeMap` whose internal node split (89 sequential keys) crashed, and
+    so did `Command`'s environment map under Cargo (build scripts of anyhow, thiserror, proc-macro2). The oracle's
+    semantic mismatches went from 127 to 117.
+466. **An object's projection takes the bindings of its trait's supertrait bounds** (concorde-ty
+    `solve_cpu/step_proj.rs`, `object_super_binding`): `<dyn IterTrait<'a, T> as Iterator>::Item` with `trait
+    IterTrait<'a, T>: Iterator<Item = &'a T>` is `&'a T` (rustc elaborates them into the object's projection bounds);
+    without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
+    `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
+
+(Rules 420-439: agent "lower5".)
+
+420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**
+    (`genr.rs`, `tuple_expected`; rustc's `check_expr_addr_of`, `check_expr_tup`): in `&[(1, &[7, 8, 9]), (2, &[5])]`
+    against `&[(u64, &[u8])]` the first tuple (an array's first element has the array's expectation, rule 62) had none,
+    so its `&[7, 8, 9]` was a `&[i32; 3]`: the static's value had length 1 and 4-byte elements, a `&[u8]` before a `u8`
+    read a pointer as the length (libc's build script: `const CHECK_CFG_EXTRA: &[(&str, &[&str])]`, then `join`).
+    M4 `f54_borrowed_tuple_arrays`.
 
 ## T5: const eval
 

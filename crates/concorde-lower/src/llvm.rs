@@ -261,7 +261,7 @@ impl Fx<'_, '_, '_> {
         let rtl = self.tl(rty)?;
         let out = (rtl.size > 0 && !matches!(rc.as_str(), "x" | "s" | "d" | "m16")).then(|| {
             let p = self.obj(rtl.size, rtl.align.max(16));
-            (p, self.addr(p))
+            (p, self.addr_as(p, crate::coro_live::EV_DEF))
         });
         let mut loads: Vec<(u8, u8, u8, Slot, u32)> = vec![];
         let (mut ngrn, mut nsrn, mut nprn) = (0u8, 0u8, 0u8);
@@ -284,7 +284,7 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     let p = self.v_place(v, &tl);
-                    let a = self.addr(p);
+                    let a = self.addr_as(p, crate::coro_live::EV_USE);
                     let (n, each) = match c.split_once('x') {
                         Some((_, n)) => {
                             (n.parse::<u8>().map_err(|_| "bad class")?, tl.size / n.parse::<u32>().unwrap())

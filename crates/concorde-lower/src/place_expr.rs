@@ -30,8 +30,7 @@ impl Fx<'_, '_, '_> {
                     return Ok(c);
                 }
                 let base = self.kids(n)[0];
-                let st = self.adjusted(base)?;
-                let (bp, bt) = self.into_place(st)?;
+                let (bp, bt) = self.base_place(base)?;
                 let ft = self.nty(n)?;
                 let fi = self.field_index(n, bt)?;
                 // (`field_pl`: a `dyn` tail's offset is rounded up to the vtable's alignment.)
@@ -182,9 +181,15 @@ impl Fx<'_, '_, '_> {
         let Some(clo) = &self.clo else { return Ok(None) };
         let Some(i) = clo.info.caps.iter().position(|c| c.var == var && c.projs == projs) else { return Ok(None) };
         let (kind, place_ty, field_ty) = (clo.info.caps[i].kind, clo.info.caps[i].place_ty, clo.info.caps[i].field_ty);
-        let (env, off) = (clo.env_ptr, clo.offs[i]);
+        let (env, offs) = (clo.env_ptr, clo.offs.clone());
         let pt = self.mono(place_ty)?;
-        let field = Pl { b: Base::Ptr(env), off, meta: None };
+        // An `async fn`'s parameter lives in a local of the body (`own_captures_in`).
+        if kind == VALUE
+            && let Some(&local) = self.coro.as_ref().and_then(|c| c.cap_local.get(&i))
+        {
+            return Ok(Some((local, pt)));
+        }
+        let field = self.cap_field(env, &offs, i);
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {
@@ -211,6 +216,18 @@ impl Fx<'_, '_, '_> {
         Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t))
     }
 
+    /// The place of a field's or index's base `base`, a temporary for a value: extended only when the place is under a
+    /// `&` of an extending context (`place_ext`: `let x = &temp().1`), not when it is read by value (`let v =
+    /// (temp().1, 77)` in a `let`-`else` kept `temp()` to the end of the block, tests/ui
+    /// `let-else/let-else-drop-order.rs`).
+    fn base_place(&mut self, base: u32) -> R<(Pl, u32)> {
+        let ext = self.extending;
+        self.extending = ext && self.place_ext;
+        let r = self.adjusted(base).and_then(|st| self.into_place(st));
+        self.extending = ext;
+        r
+    }
+
     fn index_place(&mut self, n: u32) -> R<(Pl, u32)> {
         let kids = self.kids(n);
         let promote = std::mem::take(&mut self.promote_base);
@@ -222,10 +239,11 @@ impl Fx<'_, '_, '_> {
         };
         let (bp, bt) = match pc {
             Some(x) => x,
-            None => match self.adjusted(kids[0])? {
-                St::Vl(v, t) if promote => (self.promoted_place(v, t)?, t),
+            None if promote => match self.adjusted(kids[0])? {
+                St::Vl(v, t) => (self.promoted_place(v, t)?, t),
                 st => self.into_place(st)?,
             },
+            None => self.base_place(kids[0])?,
         };
         let it = self.ety(kids[1])?;
         let usize_idx = self.cx.tkind(it) == tk::UINT && self.cx.ent(it)[1] == 5;

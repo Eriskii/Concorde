@@ -115,23 +115,38 @@ impl Expander {
         let all = [(0, self.arena.len())];
         let ranges = if names != self.attr_names_scanned { &all[..] } else { ranges };
         self.attr_names_scanned = names;
-        let mut found = vec![];
+        let (mut found, mut targets) = (vec![], vec![]);
         for &(lo, hi) in ranges {
             for n in lo..hi.min(self.arena.len()) {
-                if self.dead[n] != 0 || !is_item_kind(self.arena.kind(n)) {
+                if self.dead[n] != 0 {
                     continue;
                 }
-                if self.attr_macro_of(n).is_some() {
-                    found.push(n as u32);
+                let kd = self.arena.kind(n);
+                if is_item_kind(kd) {
+                    if self.attr_macro_of(n).is_some() {
+                        found.push(n as u32);
+                    }
+                } else if kd == k::ATTR
+                    && let Some(t) = self.pm_attr_target(n)
+                    && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
+                {
+                    // An attribute proc macro on a statement or an expression: the body rounds run it with the
+                    // macro calls, first (`calls.rs`).
+                    targets.push(t);
                 }
             }
         }
         self.attr_pending.extend(found);
+        if let Some(pm) = self.pm.as_mut() {
+            pm.body_targets.extend(targets.iter().copied());
+            self.body_pending.extend(targets);
+        }
     }
 
     /// The attribute macros queued by the scan, in node order: each item's output replaces it. An item whose
-    /// attribute names no macro yet (defined later) stays queued.
-    pub(crate) fn expand_attrs(&mut self, outs: &mut Vec<Out>, st: &mut RoundStats) {
+    /// attribute names no macro yet (defined later) stays queued, and so does one an attribute proc macro will
+    /// consume, unless this is the round's proc-macro turn (`pm_turn`: proc macros go last, `round_with`).
+    pub(crate) fn expand_attrs(&mut self, outs: &mut Vec<Out>, st: &mut RoundStats, pm_turn: bool) {
         if self.attr_pending.is_empty() {
             return;
         }
@@ -143,7 +158,8 @@ impl Expander {
             if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
                 continue;
             }
-            let Some((attr, m, content)) = self.attr_macro_of(n) else {
+            let Some((attr, m, content)) = self.attr_macro_of(n).filter(|x| pm_turn || matches!(x.1, Custom::Rules(_)))
+            else {
                 self.attr_pending.push(item);
                 continue;
             };
@@ -272,6 +288,11 @@ impl Expander {
             }
         }
         out
+    }
+
+    /// Whether one of `item`'s custom derives is a proc macro.
+    pub(crate) fn has_pm_derive(&self, item: u32) -> bool {
+        self.pm.is_some() && self.custom_derives_of(item as usize).iter().any(|d| matches!(d.1, Custom::Pm(_)))
     }
 
     /// The derives of a round split into the items with a custom derive and the others.

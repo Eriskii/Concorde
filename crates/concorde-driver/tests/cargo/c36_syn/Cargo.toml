@@ -1,0 +1,13 @@
+[package]
+name = "c36_syn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+syn = { version = "=3.0.10", default-features = false, features = ["derive", "parsing", "printing", "clone-impls", "extra-traits"] }
+proc-macro2 = { version = "=1.0.107", default-features = false }
+quote = { version = "=1.0.47", default-features = false }
+
+# Not a member of the Concorde workspace.
+[workspace]

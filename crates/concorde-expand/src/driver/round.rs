@@ -196,6 +196,25 @@ impl Expander {
         }
     }
 
+    /// Whether tokens `lo..hi` hold a doc comment.
+    pub(super) fn has_docs(&self, lo: usize, hi: usize) -> bool {
+        self.toks.kind[lo..hi].contains(&kind::DOC)
+    }
+
+    /// rustc's matcher sees a doc comment in the input of a `macro_rules!` or `macro` macro as the attribute it stands
+    /// for (`desugar_doc_comments`), and transcribes it so: when `m` is such a macro and the arguments of `call` hold
+    /// doc comments, `call` takes a copy of them with each written as `#[doc = r".."]` (`desugar_docs`). Serial (it
+    /// appends tokens and source text): the callers do it before the outputs of their round. Builtins and proc
+    /// macros keep the doc comments.
+    pub(super) fn docs_as_attrs(&mut self, m: u32, call: &mut Call) {
+        if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
+            return;
+        }
+        if let Some(args) = self.desugar_docs(call.args.0, call.args.1) {
+            call.args = args;
+        }
+    }
+
     /// The tokens `lo..hi` with each doc comment written as the attribute it stands for (`/// x` as `#[doc = r" x"]`,
     /// `//! x` as `#![doc = r" x"]`, the raw string with as many `#` as its text needs), appended to the token buffer;
     /// `None` when there is no doc comment. rustc's macro matcher sees doc comments so (`desugar_doc_comments`); the
@@ -269,29 +288,56 @@ impl Expander {
         let calls = std::mem::take(&mut self.pending);
         let derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
+        // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
+        // round's outputs, so no copy sits in the range parsed below.
+        let mut doc_args: std::collections::HashMap<u32, (usize, usize)> = Default::default();
+        for &node in &calls {
+            let Some(call) = self.call_of(node) else { continue };
+            if self.dead[node as usize] != 0 || !self.has_docs(call.args.0, call.args.1) {
+                continue;
+            }
+            let Some(m) = self.resolve_call(node) else { continue };
+            let mut c = call;
+            self.docs_as_attrs(m, &mut c);
+            if c.args != call.args {
+                doc_args.insert(node, c.args);
+            }
+        }
         let round_lo = self.toks.len();
         let mut outs: Vec<Out> = vec![];
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
-        // Attribute macros first (the items they consume expand nothing else): `attrs.rs`.
+        // Attribute macros first (the items they consume expand nothing else): those of `macro_rules!` now, proc
+        // macros' in the proc-macro turn below (`attrs.rs`).
         let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
-        self.expand_attrs(&mut outs, &mut st);
+        self.expand_attrs(&mut outs, &mut st, false);
         // The items they replaced take no derive any more (their expansions are recorded at the end of the round).
         let replaced: std::collections::HashSet<u32> = outs.iter().map(|o| o.node).collect();
+        // Proc macros (`crate::procmacro`) go last: a round expands them only when nothing else is left (so their
+        // order does not depend on when the host comes up). Nothing inside an item an attribute macro will consume
+        // expands before it.
+        let held = self.pm_held_items();
         let span = trace::span("expand: resolve calls");
         for node in calls {
             if self.dead[node as usize] != 0 {
+                continue;
+            }
+            if self.pm_in_held(node, &held) {
+                still.push(node);
                 continue;
             }
             let Some(m) = self.resolve_call(node) else {
                 still.push(node);
                 continue;
             };
-            let Some(call) = self.call_of(node) else { continue };
+            let Some(mut call) = self.call_of(node) else { continue };
             if self.pm_is(m) {
                 pm_jobs.push((node, m, call));
             } else if self.macros[m as usize].builtin == 0 {
+                if let Some(&a) = doc_args.get(&node) {
+                    call.args = a;
+                }
                 rules.push((node, m, call));
             } else {
                 cpu_jobs.push((node, m, call));
@@ -339,18 +385,18 @@ impl Expander {
         drop(span);
         let span = trace::span("expand: builtins");
         self.builtins_planned(&cpu_jobs, &mut outs, &mut st);
-        if !pm_jobs.is_empty() {
-            self.pm_calls(&pm_jobs, &mut outs, &mut st);
-        }
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
         drop(span);
         let span = trace::span("expand: derives");
-        let derives: Vec<u32> = derives
+        let (derives, mut derive_still): (Vec<u32>, Vec<u32>) = derives
             .into_iter()
             .filter(|&n| self.dead[n as usize] == 0 && !self.exp_of.contains_key(&n) && !replaced.contains(&n))
-            .collect();
+            .partition(|&n| !self.pm_in_held(n, &held));
         let (custom, derives) = self.split_custom_derives(derives);
+        // An item with a proc-macro derive waits for the proc-macro turn; one whose custom derives are all
+        // `macro_rules!` ones does not.
+        let (pm_derives, custom): (Vec<u32>, Vec<u32>) = custom.into_iter().partition(|&i| self.has_pm_derive(i));
         if !derives.is_empty() {
             let before = outs.len();
             st.failed += self.derives_on_cpu(&derives, &mut outs);
@@ -361,8 +407,24 @@ impl Expander {
         }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         drop(span);
+        if self.pm.is_some() {
+            let pm_turn = outs.is_empty() && self.pm.as_ref().is_some_and(|p| !p.hold);
+            if pm_turn {
+                let _span = trace::span("expand: proc macros");
+                // Attribute macros first (the items they consume expand nothing else), then calls, then derives.
+                self.expand_attrs(&mut outs, &mut st, true);
+                self.pm_calls(&pm_jobs, &mut outs, &mut st);
+                self.custom_derives(&pm_derives, &mut outs, &mut st);
+            } else {
+                still.extend(pm_jobs.iter().map(|j| j.0));
+                derive_still.extend(pm_derives);
+            }
+        }
         st.unresolved = still.len();
         self.pending = still;
+        // Ahead of what this round's outputs add (`kill_scan`).
+        derive_still.append(&mut self.derive_pending);
+        self.derive_pending = derive_still;
         if outs.is_empty() {
             self.stats.push(st.clone());
             return Ok(None);

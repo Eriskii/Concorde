@@ -17,6 +17,9 @@ impl Fx<'_, '_, '_> {
     pub fn declare_local(&mut self, node: u32, ty: u32) -> R<Pl> {
         let tl = self.tl(ty)?;
         let pl = self.obj(tl.size, tl.align);
+        if self.coro.is_some() {
+            self.coro_scoped(pl, tl.l.largest_niche);
+        }
         self.locals.insert(node, (pl, ty));
         if self.cx.needs_drop(ty) {
             let flag = self.flag_slot();
@@ -60,6 +63,17 @@ impl Fx<'_, '_, '_> {
         {
             let z = self.konst(TY_I8, 0);
             self.b.copy(TY_I8, f, z);
+            // All of a local of a coroutine body: its storage is not needed once it is read.
+            let mut c = n;
+            while self.nk(c) == k::E_PAREN {
+                c = self.kids(c)[0];
+            }
+            if self.coro.is_some()
+                && self.nk(c) == k::E_PATH
+                && let Some(&(pl, _)) = self.locals.get(&v)
+            {
+                self.coro_moved(pl);
+            }
         }
     }
 
@@ -208,6 +222,7 @@ impl Fx<'_, '_, '_> {
         while self.temps.len() > mark {
             let e = self.temps.pop().unwrap();
             self.drop_ent(e)?;
+            self.coro_temp_end(&e);
         }
         Ok(())
     }
@@ -219,17 +234,20 @@ impl Fx<'_, '_, '_> {
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
         self.b.copy(TY_I8, e.flag, z);
-        if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
-            self.drop_parts(e.pl, e.ty, &mut vec![], &parts)?;
-            self.clear_parts(e.flag, &[]);
+        self.dropping.push(e.seq);
+        let r = if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
+            self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]))
         } else if self.fields_only.contains(&e.flag) {
-            self.drop_field_values(e.pl, e.ty)?;
+            self.drop_field_values(e.pl, e.ty)
         } else {
             match self.temp_moved.get(&e.flag).cloned() {
-                Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved)?,
-                None => self.drop_value(e.pl, e.ty)?,
+                Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved),
+                None if self.async_drops() && self.cx.needs_async_drop(e.ty) => self.async_drop_value(e.pl, e.ty),
+                None => self.drop_value(e.pl, e.ty),
             }
-        }
+        };
+        self.dropping.pop();
+        r?;
         self.enter(skip);
         Ok(())
     }

@@ -143,6 +143,10 @@ impl FileCx<'_> {
                 j = t.close(j) + 1;
             }
         }
+        // `unsafe mod`, which the parser takes (rustc's rejects it after expansion: an attribute macro may consume it).
+        if t.is_ident(j, b"unsafe") && t.is_ident(j + 1, b"mod") {
+            j += 1;
+        }
         (ranges, i, j)
     }
 

@@ -7,7 +7,7 @@
 //! stays; `exp_of` maps it to its expansion. Document order is the lexicographic order of ancestor chains
 //! (file modules are linked to their `mod` declaration the same way), which is what macro scoping uses.
 
-mod attrs;
+pub(crate) mod attrs;
 mod body;
 mod calls;
 mod chain;

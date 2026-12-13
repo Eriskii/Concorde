@@ -18,6 +18,7 @@ struct InstCtx {
     device const uint4* d0;
     device const uint* wlist;
     device const uint* koff;
+    device const uint4* wleaf;
     thread TyFuel* fu;
 };
 
@@ -39,8 +40,9 @@ inline uint inst_kids(thread const InstCtx& c, uint wl, uint end, uint n_static,
 
 // The W node of the default of parameter `an` of owner `dn` (`Self` not counted) and the end of the generics' W nodes,
 // if `dn` has such a parameter (one the use site leaves out) and the defaults from it on mention a parameter or `Self`
-// (not as a whole default: the lowering gives that the bound's self type) and no const expression (a const argument or
-// array length reads the item's own const parameters, not the use site's).
+// (not as a whole default: the lowering gives that the bound's self type) and no const expression. A const argument or
+// array length that is a literal or a path is copied too: a path naming a const parameter reads the use site's argument
+// in the copy (`T = [u8; N]`, `lower.metal`); an expression reads the item's own const parameters, so it is not.
 inline bool inst_defaults(
     thread const InstCtx& c, device const uint4* wrec, uint dn, uint an, uint n_static, thread uint& wl, thread uint& we
 ) {
@@ -67,7 +69,12 @@ inline bool inst_defaults(
     for (uint x = wl; x < we; x++) {
         FUEL_STEP(c.fu, f, INST_SCAN);
         uint4 r = wrec[x];
-        if (r.w == OP_ARRAY_LEN || r.w == OP_CONST_ARG) return false;
+        if (r.w == OP_ARRAY_LEN || r.w == OP_CONST_ARG) {
+            uint lk = c.wleaf[x].x;  // 1, 4: a literal; 2: a path (`const_leaf`)
+            if (lk == 2u) mention = true;
+            else if (lk != 1u && lk != 4u) return false;
+            continue;
+        }
         if (r.w != OP_PATH) continue;
         uint p = c.ppos[r.x];
         if (p == NONE) continue;
@@ -154,13 +161,14 @@ kernel void ty_inst_size(
     device uint* isz [[buffer(11)]],
     device uint* ik  [[buffer(12)]],
     device const uint* cw [[buffer(13)]],
+    device const uint4* wleaf [[buffer(17)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= cw[0]) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_size, TY_CAP_ty_inst_size);
     thread TyFuel* fu = &tf;
     uint4 st = stp[0];
-    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
+    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, wleaf, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
     bool ext = false;
     bool use = (w >= st.z) && inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext);
@@ -190,7 +198,7 @@ kernel void ty_inst_copy(
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_copy, TY_CAP_ty_inst_copy);
     thread TyFuel* fu = &tf;
     uint4 st = stp[0];
-    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
+    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, wleaf, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
     bool ext = false;
     if (!inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext)) return;

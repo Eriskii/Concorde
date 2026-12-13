@@ -12,6 +12,7 @@ impl Fx<'_, '_, '_> {
     pub fn stmt(&mut self, c: u32) -> R<()> {
         let _p = crate::prof::span(crate::prof::sp::STMT);
         let mark = self.temps.len();
+        self.coro_stmt_begin();
         match self.nk(c) {
             k::STMT_LET => self.let_stmt(c)?,
             k::STMT_EXPR | k::STMT_SEMI => {
@@ -34,13 +35,23 @@ impl Fx<'_, '_, '_> {
             for e in &mut self.temps[mark..] {
                 e.depth = depth;
             }
+            self.coro_stmt_end(true);
             return Ok(());
         }
-        self.flush_temps(mark)
+        self.flush_temps(mark)?;
+        self.coro_stmt_end(false);
+        Ok(())
     }
 
     fn let_stmt(&mut self, c: u32) -> R<()> {
+        // A `super let`'s binding outlives its block (to the statement around it, or the scope of the `let` that
+        // extends it): in a coroutine its storage does not end with the block (`coro_scoped`).
+        let sup = self.fl(c) & k::F_SUPER != 0;
+        let saved = self.coro.as_mut().map(|co| std::mem::replace(&mut co.super_let, sup));
         let r = self.let_stmt_in(c);
+        if let (Some(co), Some(s)) = (self.coro.as_mut(), saved) {
+            co.super_let = s;
+        }
         // (Set once its initializer is done: a `super let` in it consumed its own.)
         self.hold_temps = self.fl(c) & k::F_SUPER != 0 && !self.super_ext;
         r
@@ -81,7 +92,13 @@ impl Fx<'_, '_, '_> {
             if let Some(e) = init {
                 self.extending = !held && self.extending_expr(e)?;
                 (self.extend_to, self.ext_at) = (si, Some((si, at)));
+                // While the initializer runs the binding is no entry of landing pads (its flag is still clear): rustc
+                // schedules a binding's drop once its initializer is done.
+                let own = self.scopes[si].get(at).filter(|_| ent.is_none()).map(|e| e.seq);
+                let mark = self.dropping.len();
+                self.dropping.extend(own);
                 let r = self.expr_to(e, pl);
+                self.dropping.truncate(mark);
                 (self.extending, self.extend_to, self.ext_at) = saved;
                 r?;
                 self.set_local_flag(pat);
@@ -91,12 +108,19 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(());
         }
-        // `let _ = place;` reads nothing and moves nothing (a closure's `let _ = x;` does not even capture `x`).
+        // `let _ = place;` reads nothing and moves nothing (a closure's `let _ = x;` does not even capture `x`); in a
+        // coroutine it is a use of the local all the same (rustc's `PlaceMention`: live there).
         if let Some(e) = init
             && self.nk(pat) == k::PAT_WILD
             && else_blk.is_none()
             && self.is_plain_local_path(e)
         {
+            if self.coro.is_some()
+                && let Some(v) = self.root_local(e)
+                && let Ok((crate::fx::Pl { b: crate::fx::Base::Obj(o), .. }, _)) = self.local_place(v)
+            {
+                self.coro_event(crate::coro_live::EV_USE, o);
+            }
             return Ok(());
         }
         let Some(e) = init else {
@@ -222,6 +246,18 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(())
             }
+            // `let Type { field: _, .. };` (memoffset's field check) and other irrefutable patterns: their bindings
+            // (often none) are declared, uninitialized.
+            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => {
+                let mut names = vec![];
+                self.pat_names(pat, &mut names);
+                for (_, node) in names {
+                    let t = self.nty(node)?;
+                    let r = self.binding_root(node);
+                    self.declare_local(r, t)?;
+                }
+                Ok(())
+            }
             kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
         }
     }
@@ -236,6 +272,12 @@ impl Fx<'_, '_, '_> {
         let r = self.scrutinee(scr, false);
         self.extending = ext;
         let (pl, sty, origin) = r?;
+        // A scrutinee of type `!` (`match return () { () => .. }`) did not finish: the arms are unreachable.
+        if self.cx.tkind(sty) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(self.finish_result(dst, &tl));
+        }
         let end = self.b.new_block();
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {
@@ -297,7 +339,9 @@ impl Fx<'_, '_, '_> {
                 self.guard(pat, pl, sty, ak[1], fail)?;
             }
             let c0 = self.scopes.last().unwrap().len();
-            self.bind_pat(pat, pl, sty, origin.clone())?;
+            let r = self.bind_pat(pat, pl, sty, origin.clone());
+            self.guard_refs.clear();
+            r?;
             // The arm's bindings come before what an `if let` guard bound and kept (dropped after them).
             if c0 > g0 {
                 let s = self.scopes.last_mut().unwrap();

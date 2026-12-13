@@ -7,13 +7,96 @@
 use super::input::Piece;
 use super::services::Services;
 use super::*;
-use crate::arena::NONE as NO_NODE;
+use crate::arena::{NONE as NO_NODE, k};
 use crate::builtins::Call;
 use crate::driver::{Diag, Expander, Out, RoundStats, SyntaxError};
 use crate::hygiene::{TRANSP_OPAQUE, TRANSP_SEMI};
 use crate::tok::*;
 
+/// Statements and expressions, which an attribute macro may stand on in a body (rustc: `proc_macro_hygiene`).
+fn is_stmt(kd: u16) -> bool {
+    (k::STMT_LET..=k::STMT_MACRO).contains(&kd)
+}
+
+fn is_expr(kd: u16) -> bool {
+    (k::E_LIT..=k::E_USE).contains(&kd)
+}
+
+/// Expressions whose left operand an expression statement's attributes go to (rustc: `#[a] x + y` is `(#[a] x) + y`).
+fn is_binary(kd: u16) -> bool {
+    matches!(kd, k::E_BINARY | k::E_ASSIGN | k::E_ASSIGN_OP | k::E_CAST)
+}
+
 impl Expander {
+    /// Holds every proc-macro invocation back (`hold`) or lets them go to the host. The rounds expand proc macros only
+    /// when nothing else is left to expand (`round_with`), so the order of the expansions, and the build's output, is
+    /// the same whenever the host comes up: a program's front runs while its host is still being built, and holds the
+    /// invocations until the bodies that cannot depend on them are done (`concorde-front` `run_with`).
+    pub fn pm_hold(&mut self, hold: bool) {
+        if let Some(pm) = self.pm.as_mut() {
+            pm.hold = hold;
+        }
+    }
+
+    /// By expander crate id: whether the crate can see a proc macro's output (it is a stub crate or depends on one,
+    /// directly or not). The other crates' bodies cannot depend on what the host makes.
+    pub fn pm_dependent_crates(&self) -> Vec<bool> {
+        let n = self.crates.len();
+        let mut dep = vec![false; n];
+        let Some(pm) = self.pm.as_ref() else { return dep };
+        for &c in pm.crates.keys() {
+            if let Some(d) = dep.get_mut(c as usize) {
+                *d = true;
+            }
+        }
+        // A fixpoint over the dependency edges: at most one round per crate.
+        for _ in 0..n {
+            let mut changed = false;
+            for c in 0..n {
+                if !dep[c] && self.crates[c].deps.iter().any(|d| dep.get(d.1 as usize).copied().unwrap_or(false)) {
+                    dep[c] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        dep
+    }
+
+    /// The items an attribute macro will consume (found by the scan, not expanded yet): nothing in them expands
+    /// before it does, as in rustc, where the outer attribute goes first.
+    pub(crate) fn pm_held_items(&self) -> std::collections::HashSet<u32> {
+        let Some(pm) = self.pm.as_ref() else { return Default::default() };
+        // The items waiting for an attribute proc macro (`attrs.rs`; a `macro_rules!` attribute's are expanded at the
+        // start of every round) and the statements and expressions waiting for one.
+        let items = self.attr_pending.iter().copied().filter(|&i| {
+            self.dead[i as usize] == 0
+                && !self.exp_of.contains_key(&i)
+                && matches!(self.attr_macro_of(i as usize), Some((_, crate::driver::attrs::Custom::Pm(_), _)))
+        });
+        let targets =
+            pm.body_targets.iter().copied().filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i));
+        items.chain(targets).collect()
+    }
+
+    /// Whether `node` is one of `held` or inside one.
+    pub(crate) fn pm_in_held(&self, node: u32, held: &std::collections::HashSet<u32>) -> bool {
+        if held.is_empty() {
+            return false;
+        }
+        let (mut n, mut steps) = (node, 0);
+        while n != NO_NODE && steps <= self.arena.len() {
+            if held.contains(&n) {
+                return true;
+            }
+            n = self.arena.parent[n as usize];
+            steps += 1;
+        }
+        false
+    }
+
     /// The proc macro behind the stub macro `m`, if it is one.
     pub(crate) fn pm_decl(&self, m: u32) -> Option<PmDecl> {
         let pm = self.pm.as_ref()?;
@@ -57,7 +140,7 @@ impl Expander {
         self.pm.as_mut().unwrap().invocations += 1;
         let out = {
             let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cx = Services { ex: self };
+            let mut cx = Services { ex: self, node };
             h.expand(d.index, g, attr.as_deref(), &input, &mut cx)
         };
         let fail = |ex: &mut Expander, msg: String| {
@@ -100,7 +183,7 @@ impl Expander {
         if s.file == NO_FILE {
             return String::new();
         }
-        let i = Services { ex: self }.span_info(s);
+        let i = Services { ex: self, node: NO_NODE }.span_info(s);
         format!(" (at {}:{}:{})", i.file, i.line, i.col)
     }
 
@@ -186,5 +269,170 @@ impl Expander {
         let g = self.pm_begin(m, path_tok, path_tok);
         let input = self.pm_tokens(pieces);
         self.pm_run(item, &d, g, None, input).and_then(|t| self.pm_append(&t, self.crate_of(item))).map(|_| ())
+    }
+
+    /// What the attribute node `attr` stands on in a body: the `let` or macro statement it is a leading attribute of,
+    /// the leftmost operand of the expression statement it is one of (rustc gives an expression statement's
+    /// attributes to it: `#[a] x + y` is `(#[a] x) + y`), or the expression after it and the attributes beside it (the
+    /// parser makes an expression's attributes its siblings).
+    pub(crate) fn pm_attr_target(&self, attr: usize) -> Option<u32> {
+        let a = &self.arena;
+        let p = a.parent[attr];
+        if p == NO_NODE {
+            return None;
+        }
+        let (p, pk) = (p as usize, a.kind(p as usize));
+        if crate::driver::attrs::is_item_kind(pk) {
+            return None;
+        }
+        if is_stmt(pk) && a.children(p).take_while(|&c| a.kind(c) == k::ATTR).any(|c| c == attr) {
+            return Some(self.pm_stmt_target(p) as u32);
+        }
+        // The next sibling after this attribute and any that follow it.
+        let mut n = a.end(attr);
+        while n < a.len() && a.parent[n] == p as u32 && a.kind(n) == k::ATTR {
+            n = a.end(n).max(n + 1);
+        }
+        (n < a.len() && a.parent[n] == p as u32 && is_expr(a.kind(n))).then_some(n as u32)
+    }
+
+    /// What the leading attributes of statement `s` stand on: the statement, unless it is an expression statement of
+    /// a binary operator, an assignment or a cast, whose leftmost operand they go to.
+    fn pm_stmt_target(&self, s: usize) -> usize {
+        let a = &self.arena;
+        if !matches!(a.kind(s), k::STMT_EXPR | k::STMT_SEMI) {
+            return s;
+        }
+        match a.children(s).find(|&c| a.kind(c) != k::ATTR) {
+            Some(e) if is_binary(a.kind(e)) => self.pm_operand(e),
+            _ => s,
+        }
+    }
+
+    /// The leftmost operand of expression `e`: down the left operands of binary operators, assignments and casts.
+    fn pm_operand(&self, mut e: usize) -> usize {
+        let a = &self.arena;
+        // Each step goes one level down: bounded by the arena.
+        for _ in 0..a.len() {
+            if !is_binary(a.kind(e)) {
+                break;
+            }
+            match a.children(e).find(|&c| a.kind(c) != k::ATTR) {
+                Some(c) if is_expr(a.kind(c)) => e = c,
+                _ => break,
+            }
+        }
+        e
+    }
+
+    /// The attribute macro body node `n` (a statement or an expression) carries: `(attribute node, macro, content
+    /// range, parse entry of the output)`. A `let` or macro statement's are its leading attributes; an expression's the
+    /// attributes right before it, or, when it is the leftmost operand of an expression statement, the statement's.
+    pub(crate) fn pm_body_attr(&self, n: usize) -> Option<(u32, u32, (usize, usize), u32)> {
+        let pm = self.pm.as_ref()?;
+        if pm.attr_names.is_empty() || self.dead[n] != 0 {
+            return None;
+        }
+        let a = &self.arena;
+        let kd = a.kind(n);
+        let leading = |s: usize| -> Vec<usize> { a.children(s).take_while(|&c| a.kind(c) == k::ATTR).collect() };
+        let (attrs, entry): (Vec<usize>, u32) = if is_stmt(kd) {
+            if self.pm_stmt_target(n) != n {
+                return None;
+            }
+            (leading(n), crate::parse::ENTRY_STMTS)
+        } else if is_expr(kd) {
+            let p = a.parent[n];
+            if p == NO_NODE {
+                return None;
+            }
+            let kids: Vec<usize> = a.children(p as usize).collect();
+            let at = kids.iter().position(|&c| c == n)?;
+            let mut lo = at;
+            while lo > 0 && a.kind(kids[lo - 1]) == k::ATTR {
+                lo -= 1;
+            }
+            if lo < at && !(lo == 0 && is_stmt(a.kind(p as usize))) {
+                (kids[lo..at].to_vec(), crate::parse::ENTRY_EXPR)
+            } else {
+                // The leftmost operand of an expression statement: the statement's attributes.
+                let mut c = n;
+                let stmt = loop {
+                    let p = a.parent[c];
+                    if p == NO_NODE {
+                        return None;
+                    }
+                    let (p, pk) = (p as usize, a.kind(p as usize));
+                    let first = a.children(p).find(|&x| a.kind(x) != k::ATTR);
+                    if first != Some(c) {
+                        return None;
+                    }
+                    if matches!(pk, k::STMT_EXPR | k::STMT_SEMI) && c != n {
+                        break p;
+                    }
+                    if !is_binary(pk) {
+                        return None;
+                    }
+                    c = p;
+                };
+                (leading(stmt), crate::parse::ENTRY_EXPR)
+            }
+        } else {
+            return None;
+        };
+        for c in attrs {
+            if a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            for (lo, hi) in self.attr_effective(c) {
+                let (segs, global, _) = self.pm_attr_path(lo, hi);
+                let Some(&(last, _)) = segs.last() else { continue };
+                if !pm.attr_names.contains(&last) {
+                    continue;
+                }
+                if let Some(m) = self.resolve_path(n as u32, &segs, global)
+                    && self.pm_decl(m).is_some_and(|d| d.kind == ATTR)
+                {
+                    return Some((c as u32, m, (lo, hi), entry));
+                }
+            }
+        }
+        None
+    }
+
+    /// Runs the attribute macro `m` (attribute node `attr`, content `lo..hi`) on the body statement or expression
+    /// `node`, which it consumes (and the attribute with it): its output appended at the end of the token buffer.
+    pub(crate) fn pm_body_attr_run(
+        &mut self,
+        node: u32,
+        m: u32,
+        attr: u32,
+        (lo, hi): (usize, usize),
+    ) -> Result<(), String> {
+        let d = self.pm_decl(m).ok_or("not a proc macro")?;
+        if d.kind != ATTR {
+            return Err(format!("`{}` is not an attribute macro", d.name));
+        }
+        let (_, _, path_end) = self.pm_attr_path(lo, hi);
+        let args = if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
+            vec![super::input::Piece::Run(path_end + 1, hi - 1)]
+        } else {
+            vec![]
+        };
+        let g = self.pm_begin(m, lo as u32, hi as u32);
+        let attr_toks = self.pm_tokens(&args);
+        let input = self.pm_tokens(&self.pm_configured(node as usize, false, attr));
+        // Consumed: nothing inside it expands any more; an expression's attribute (its sibling) goes with it.
+        let end = self.arena.end(node as usize);
+        self.dead[node as usize + 1..end].fill(1);
+        let attr_end = self.arena.end(attr as usize);
+        if !(node as usize..end).contains(&(attr as usize)) {
+            self.dead[attr as usize..attr_end].fill(1);
+        }
+        if let Some(pm) = self.pm.as_mut() {
+            pm.body_targets.remove(&node);
+        }
+        let out = self.pm_run(node, &d, g, Some(attr_toks), input)?;
+        self.pm_append(&out, self.crate_of(node)).map(|_| ())
     }
 }

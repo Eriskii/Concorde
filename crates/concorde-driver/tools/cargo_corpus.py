@@ -10,7 +10,8 @@ no-op rebuild after each, and reports medians. Concorde compiles the whole std g
 design: docs/AGENTS.md); rustc links its prebuilt std. `--results FILE` writes the table as Markdown. `--set gate`
 takes the programs `GATE` lists (gates.sh). Every target directory is removed at the end unless `--keep` (a Concorde
 target directory holds manifests and the executables, a rustc one the dependencies' rlibs: tens of MB each).
-Builds run offline (`--offline --locked`), with `CARGO_BUILD_JOBS=6`. Prints `passed N / M` like run_m1.py.
+Builds run offline (`--offline --locked`), with `CARGO_BUILD_JOBS=6`. A build that dies silently (a signal, a
+timeout, a failure without an `error` line) is retried up to twice, with a note. Prints `passed N / M` like run_m1.py.
 """
 import os, re, shutil, statistics, subprocess, sys, tempfile, time
 
@@ -21,8 +22,14 @@ CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
 # The programs gates.sh builds (`--set gate`): small, and between them libraries named like std-graph crates (`memchr`,
 # `hashbrown`: the crate disambiguator), macros across crates, `#[cfg]` on call arguments (ryu), `expr` fragments
-# without separators (hex), and a build script with generated code, cfgs and env.
-GATE = ["b01_build_script", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags", "c10_hashbrown", "c12_hex_base64"]
+# without separators (hex), and a build script with generated code, cfgs and env; (agent "corpus") a 2015 build
+# script dependency with a `let` struct pattern (memoffset), a static's length naming a const of its fn (crossbeam),
+# arrays without an expectation (either), an 8064-element static (unicode-ident), `Lazy<T, F>`'s deref obligation
+# (once_cell), and a `Log` impl (log); and (agent "pm2") a proc-macro crate (its manifest under rustc's dylib name, the
+# program's build with its macro host).
+GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags",
+        "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log",
+        "p01_proc_macro"]
 
 
 def cargo_path():
@@ -97,8 +104,16 @@ def main():
         ok_build = True
         for i in range(runs):
             for name, target, conc in (("rustc", rt, False), ("concorde", ct, True)):
-                shutil.rmtree(target, ignore_errors=True)
-                rc, _, err, dt = build(p, target, conc)
+                # A build that dies silently (a signal, a timeout, or a failure with no `error` line: the launch crash
+                # of run_m1.py's `run`, or a wait on a lock another agent holds) is retried, and said so, so a real
+                # failure is never hidden.
+                for attempt in range(3):
+                    shutil.rmtree(target, ignore_errors=True)
+                    rc, _, err, dt = build(p, target, conc)
+                    silent = rc == "timeout" or (rc != 0 and not any("error" in l.lower() for l in err.decode(errors="replace").splitlines()))
+                    if not silent or attempt == 2:
+                        break
+                    print("  note: %s: the %s build died silently (%s); retrying" % (p, name, rc), flush=True)
                 if rc != 0:
                     why = ("rustc build" if not conc else "BUILD") + " failed: " + first_error(err)
                     fails.append((p, why))

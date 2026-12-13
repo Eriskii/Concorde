@@ -84,11 +84,12 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        // A coroutine starts unresumed (its state follows the captures, `Kind::Coroutine`).
+        // A coroutine starts unresumed (its tag is the layout's field after the captures, `calc_coro`).
         if self.cx.tcx().coro_of(t).is_some() {
             let off = self.field_off(&tl, 0, cl.caps.len())?;
-            let z = self.konst(TY_I32, 0);
-            self.st(p.at(off), TY_I32, z);
+            let tag = self.coro_tag_ty(t)?;
+            let z = self.konst(tag, 0);
+            self.st(p.at(off), tag, z);
         }
         Ok(self.load_v(p, &tl))
     }
@@ -242,6 +243,34 @@ impl Fx<'_, '_, '_> {
         }
         let f = fx.cx.func_id(fx.b.m, Key::item(def, key.args));
         let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
+    /// `kind::VIRT`: the trait method `key` of a `dyn Tr` as a fn pointer (rustc's `ReifyShim` of the `Virtual`
+    /// instance): takes the method's parameters (`Self` the object) and makes the virtual call, through the receiver's
+    /// vtable slot.
+    pub fn lower_virtual_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let sig = cx.w.ty_of[key.def as usize];
+        if sig == 0 || cx.tkind(sig) != tk::FN_PTR {
+            return Err("a virtual shim of a method without a signature".into());
+        }
+        let sig = cx.mono(sig, &key.args)?;
+        let l = cx.ent(sig)[1];
+        let l = cx.list(l);
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
+        let ret = l[l.len() - 1];
+        fx.ret_ty = ret;
+        let pts = l[1..l.len() - 1].to_vec();
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let mut vals = vec![];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let v = fx.call_def(key.def, key.args, vals, ret)?;
         fx.emit_return(Some((v, ret)))?;
         fx.finish()
     }
@@ -402,12 +431,42 @@ impl Fx<'_, '_, '_> {
                 continue;
             }
             let pt = self.mono(cap.place_ty)?;
+            // The parameters of an `async fn` (or `async` closure) move from their upvars into locals of the body, as
+            // in rustc (`let x = x;`: both have room in the layout, the local only while it is live); the upvars'
+            // entries are the unresumed coroutine's, the locals' the body's.
+            if self.coro.as_ref().is_some_and(|c| i < c.param_caps) && cap.projs.is_empty() {
+                let up = self.cap_field(env_ptr, offs, i);
+                let tl = self.tl(pt)?;
+                let local = self.obj(tl.size, tl.align);
+                self.coro_scoped(local, tl.l.largest_niche);
+                self.copy(local, up, tl.size);
+                if self.cx.needs_drop(pt) {
+                    let flag = self.flag_slot();
+                    ents.push((i, self.new_ent(up, pt, flag)));
+                }
+                if self.nk(cap.var) == k::PARAM {
+                    let pat = self.kids(cap.var)[0];
+                    self.bind_param(pat, local, pt)?;
+                } else {
+                    self.coro.as_mut().unwrap().cap_local.insert(i, local);
+                    if self.cx.needs_drop(pt) {
+                        let flag = self.flag_slot();
+                        let one = self.konst(TY_I8, 1);
+                        self.b.copy(TY_I8, flag, one);
+                        let e = self.new_ent(local, pt, flag);
+                        self.scopes[0].push(e);
+                        self.lflag.insert(cap.var, flag);
+                        self.declare_parts(cap.var, flag);
+                    }
+                }
+                continue;
+            }
             // An `async fn`'s parameter moved in whole: `let <pat> = __arg;` (the hidden local is the capture).
             if self.nk(cap.var) == k::PARAM && cap.projs.is_empty() {
-                let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
-                let n0 = self.scopes[0].len();
+                let up = self.cap_field(env_ptr, offs, i);
                 let pat = self.kids(cap.var)[0];
-                self.bind_param(pat, pl, pt)?;
+                let n0 = self.scopes[0].len();
+                self.bind_param(pat, up, pt)?;
                 if let Some(&e) = self.scopes[0].get(n0) {
                     ents.push((i, e));
                 }
@@ -419,7 +478,7 @@ impl Fx<'_, '_, '_> {
             let flag = self.flag_slot();
             let one = self.konst(TY_I8, 1);
             self.b.copy(TY_I8, flag, one);
-            let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
+            let pl = self.cap_field(env_ptr, offs, i);
             let e = self.new_ent(pl, pt, flag);
             self.scopes[0].push(e);
             ents.push((i, e));
@@ -433,6 +492,16 @@ impl Fx<'_, '_, '_> {
             }
         }
         Ok(ents)
+    }
+
+    /// The place of capture `i` of the closure whose environment `env_ptr` points at (field offsets `offs`); in a
+    /// coroutine body, its upvar object (`Base::Obj`: the layout places it).
+    pub fn cap_field(&self, env_ptr: Slot, offs: &[u32], i: usize) -> Pl {
+        if self.coro.is_some() {
+            Pl { b: Base::Obj(i as u32), off: 0, meta: None }
+        } else {
+            Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None }
+        }
     }
 
     /// Node `n` (a binding, or a parameter an `async fn` moves into its future whole) names the incoming place, owned

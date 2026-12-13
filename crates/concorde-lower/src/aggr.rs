@@ -86,22 +86,18 @@ impl Fx<'_, '_, '_> {
                 self.copy(p.at(i * etl.size), p, etl.size);
             }
         } else {
-            let base = self.addr(p);
-            let i = self.b.slot(TY_I64);
-            let one = self.konst(TY_I64, 1);
-            self.b.copy(TY_I64, i, one);
-            let n_ = self.konst(TY_I64, len);
-            let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-            self.enter(head);
-            self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, n_, body);
-            self.goto(done);
-            self.b.place(body);
-            let dst = self.scaled_ptr(base, i, etl.size);
-            let dpl = crate::fx::Pl { b: crate::fx::Base::Ptr(dst), off: 0, meta: None };
-            self.copy(dpl, p, etl.size);
-            self.b.bin(OP_ADD, TY_I64, i, i, one);
-            self.goto(head);
-            self.b.place(done);
+            // Doubling copies of what is filled so far (elements `[0, k)` to `[k, 2k)`, then `[0, 2k)` to `[2k, 4k)`,
+            // ..): about log2(len) copies of sizes known here, where a loop copied one element per iteration (200M
+            // steps of const evaluation for `[42u8; 32 << 20]`, tests/ui `mir/mir_heavy_promoted.rs`). (Filling the
+            // elements: a write, not a borrow.)
+            let base = self.addr_as(p, crate::coro_live::EV_PART);
+            let from = crate::fx::Pl { b: crate::fx::Base::Ptr(base), off: 0, meta: None };
+            let mut filled = 1u64;
+            while filled < len {
+                let k = filled.min(len - filled);
+                self.copy(from.at((filled * etl.size as u64) as u32), from, (k * etl.size as u64) as u32);
+                filled += k;
+            }
         }
         Ok(self.load_v(p, &tl))
     }
@@ -167,6 +163,29 @@ impl Fx<'_, '_, '_> {
             given[fi] = true;
         }
         self.arg_ents.truncate(mark);
+        // In a closure, a base it captured only field by field (`S { a, ..s }` captures `s.b`, edition 2021): each
+        // field taken is its own capture (`s` itself is no place there: "unbound local").
+        if let Some(b) = base
+            && self.clo.is_some()
+            && let Some((var, chain)) = self.chain_of_named(b)
+            && !self.locals.contains_key(&var)
+            && self.capture_place(var, &chain)?.is_none()
+        {
+            use concorde_check::capture_place::PK;
+            for fi in (0..fields.len()).filter(|&fi| !given[fi]) {
+                let mut projs = chain.clone();
+                projs.push(PK::Field(fi as u32, 0));
+                let (fpl, _) =
+                    self.capture_place(var, &projs)?.ok_or("a struct update's base field that is not captured")?;
+                let ftl = self.tl(ftys[fi])?;
+                let off = self.field_off(&tl, vi, fi)?;
+                self.copy(p.at(off), fpl, ftl.size);
+                if self.cx.needs_drop(ftys[fi]) {
+                    self.note_cap_ent_move(var, &projs);
+                }
+            }
+            return Ok(self.load_v(p, &tl));
+        }
         if let Some(b) = base {
             // The base is not an extending context: a temporary base is the statement's.
             let ext = std::mem::replace(&mut self.extending, false);

@@ -22,10 +22,7 @@ fn tokens(src: &str) -> Vec<Tok<'_>> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        if !src.is_char_boundary(i) {
-            // Inside a character a step left (a lifetime-like `'` before a multi-byte character): its other bytes.
-            i += 1;
-        } else if c.is_ascii_whitespace() {
+        if c.is_ascii_whitespace() {
             i += 1;
         } else if b[i..].starts_with(b"//") {
             i = src[i..].find('\n').map_or(b.len(), |k| i + k);
@@ -61,21 +58,23 @@ fn tokens(src: &str) -> Vec<Tok<'_>> {
         } else if c == b'\'' {
             // A char literal (`'x'`, `'\n'`, `'"'`) or a lifetime (`'a`): only the former is skipped as a unit.
             let close = if b.get(i + 1) == Some(&b'\\') { b[i + 2..].iter().position(|&x| x == b'\'') } else { None };
+            // The character after the quote, by its UTF-8 length (`'é'` is four bytes).
+            let n = src[i + 1..].chars().next().map_or(1, char::len_utf8);
             i = match close {
                 Some(k) => i + 3 + k,
-                None if b.get(i + 2) == Some(&b'\'') => i + 3,
+                None if b.get(i + 1 + n) == Some(&b'\'') => i + 2 + n,
                 None => i + 1,
             };
         } else if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
             let k = src[i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(src.len(), |k| i + k);
-            if k == i {
-                // A character no word holds (a byte-order mark, an emoji): passed whole. (It was sliced by its
-                // first byte, a panic for any file with one when `-L` makes the driver walk the crate's files.)
+            if k > i {
+                v.push(Tok::Word(&src[i..k]));
+                i = k;
+            } else {
+                // A non-ASCII character outside words (a BOM, an emoji, `\u{85}`): skipped whole, so `i` stays on a
+                // character boundary (one byte in, `src[i..]` panicked).
                 i += src[i..].chars().next().map_or(1, char::len_utf8);
-                continue;
             }
-            v.push(Tok::Word(&src[i..k]));
-            i = k;
         } else {
             v.push(Tok::Punct(c));
             i += 1;
@@ -202,6 +201,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn non_ascii_outside_words() {
+        let t = tokens("\u{feff}fn main() { let s = \"a😃b\"; /* 🤔 */ x\u{85}y; 'é'; ünï_1 }");
+        let words: Vec<&str> = t.iter().filter_map(|t| if let Tok::Word(w) = t { Some(*w) } else { None }).collect();
+        assert_eq!(words, ["fn", "main", "let", "s", "x", "y", "ünï_1"]);
+    }
+
+    #[test]
     fn finds_module_files() {
         let d = std::env::temp_dir().join(format!("concorde-modwalk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -228,13 +234,5 @@ mod tests {
         sorted.sort();
         assert_eq!(sorted, ["a.rs", "a/b.rs", "c/d.rs", "c/mod.rs", "inl/deep.rs", "lib.rs", "other.rs"], "{files:?}");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Characters outside words (tests/ui `codemap_tests/utf8-bom.rs`, `codegen/issue-82833-slice-miscompile.rs`).
-    #[test]
-    fn non_word_characters() {
-        let t = tokens("\u{feff}// c\nmod a; fn f() -> char { '😃' } const S: &str = \"😃\"; mod é😃b;");
-        let words: Vec<&str> = t.iter().filter_map(|x| if let Tok::Word(w) = x { Some(*w) } else { None }).collect();
-        assert_eq!(words, ["mod", "a", "fn", "f", "char", "const", "S", "str", "mod", "é", "b"]);
     }
 }

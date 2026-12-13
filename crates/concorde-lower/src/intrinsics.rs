@@ -183,9 +183,11 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
-            // Valid programs only instantiate these with types they accept (rustc panics otherwise).
-            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                Ok(V::Zst)
+            "assume" | "cold_path" => Ok(V::Zst),
+            // rustc's validity checks of `assume_init`, `mem::zeroed` and `mem::uninitialized` (`init_check.rs`).
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let t = *targs.first().ok_or("an init check without its type")?;
+                self.init_check(name, t)
             }
             "disjoint_bitor" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
@@ -217,8 +219,10 @@ impl Fx<'_, '_, '_> {
                 let (v, t) = vals[0];
                 self.scalar_cast(v, t, ret)
             }
-            // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
-            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {
+            // The algebraic and fast float operations may be reassociated (the fast ones assume finite operands) by an
+            // optimizer; unoptimized, they are the plain ones.
+            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic"
+            | "fadd_fast" | "fsub_fast" | "fmul_fast" | "fdiv_fast" | "frem_fast" => {
                 let op = match &name[..4] {
                     "fadd" => concorde_check::ast::k::B_ADD,
                     "fsub" => concorde_check::ast::k::B_SUB,
@@ -363,9 +367,11 @@ impl Fx<'_, '_, '_> {
             }
             "discriminant_value" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
-                // Only an enum has one: any other type's discriminant is 0 (rustc; `mem::discriminant(&1)`).
-                let is_enum = self.cx.tkind(pt) == tk::ADT
-                    && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM;
+                // Only an enum and a coroutine (its state) have one: any other type's discriminant is 0 (rustc;
+                // `mem::discriminant(&1)`).
+                let is_enum = (self.cx.tkind(pt) == tk::ADT
+                    && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM)
+                    || self.cx.tcx().coro_of(pt).is_some();
                 if !is_enum {
                     let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
                     return Ok(V::Sc(self.konst(ty, 0), ty));

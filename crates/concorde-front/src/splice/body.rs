@@ -1,6 +1,6 @@
 //! Bodies in the merged arena: a parsed body leaf (`FN_BODY`, `CONST_INIT`) gets its body as its only child, with every
-//! expanded macro node (expression, statement, pattern, type position) replaced in place by the roots of its
-//! expansion, as a parse of the expanded text would give. Items declared inside the body are emitted as in headers
+//! expanded macro node (expression, statement, pattern, type position) and every statement or expression an attribute
+//! macro stands on replaced in place by the roots of its expansion, as a parse of the expanded text would give. Items declared inside the body are emitted as in headers
 //! (their macro calls and derives, their own bodies), so the resolver gives them DefIds.
 //!
 //! Every body node whose subtree holds no item is marked `NOT_HEADER`: the type stage lowers item headers only, and
@@ -111,9 +111,8 @@ impl Cx<'_> {
             self.rows[ri][7] |= flag::NOT_HEADER;
             return;
         }
-        if matches!(kd, k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO)
-            && let Some(roots) = self.exp_roots(i)
-        {
+        // A macro node, or a statement or expression an attribute macro replaced: the expansion in its place.
+        if let Some(roots) = self.exp_roots(i) {
             for r in roots {
                 self.body(r, parent);
             }

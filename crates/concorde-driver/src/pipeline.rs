@@ -63,6 +63,8 @@ pub struct Cfg {
     /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
     /// macros are not run.
     pub pm_host: bool,
+    /// A host's build: where the macro list goes once its front has made it (`concorde_front::Options::pm_decls`).
+    pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
 }
 
 impl Cfg {
@@ -165,6 +167,10 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     TOTAL_NS.store(trace::uptime_ns(), Relaxed);
+    let lock = concorde_gpu::lock_wait_ms();
+    if lock > 0.0 {
+        sc.notes.push(format!("GPU lock: waited {lock:.1} ms for another process's GPU work (in the total)"));
+    }
     if cfg.timings || (cfg.keep_going && r.is_err()) {
         sc.print(&cfg.file, r.as_ref().err());
     } else if sc.reach_stubs > 0 {
@@ -199,14 +205,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
     let mut graph = crate::libs::graph(&abs, cfg)?;
-    // Proc-macro crates: the macro host is built and started first, and each becomes a stub crate here (`pm.rs`).
-    let pm = if !cfg.pm_host && graph.libs.iter().any(crate::pm::is_pm) {
-        let span = trace::span("proc-macro host (build and start)");
-        let p = crate::pm::prepare(cfg, &mut graph, t0)?;
+    // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host is
+    // built on a thread of its own and started; each becomes a stub crate here as soon as the host's build has listed
+    // the macros, and this build runs beside the host's (`pm.rs`).
+    let used = crate::pm::used(&graph, cfg.pm_host)?;
+    let pm = if !used.is_empty() {
+        let span = trace::span("proc-macro host: wait for its macro list");
+        let p = crate::pm::prepare(cfg, &mut graph, &used, t0)?;
         drop(span);
-        let wait = FRONT_CTX_US.load(Relaxed) as f64 / 1e3;
-        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start", p.host_ms);
-        sc.stage_sub("of which the host build's Metal context (the GPU lock's wait)", wait);
+        sc.stage("proc-macro host: its build's macro list (then this build starts beside it)", p.list_ms);
         Some(p)
     } else {
         None
@@ -253,12 +260,21 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     opts.libs_given = graph.libs.iter().map(|m| m.given.clone()).collect();
     opts.user_externs = graph.user.clone();
     // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
-    // it through libtest's harness) compiles it too.
+    // it through libtest's harness) compiles it too. The program's module files count (`extern crate test;` in a
+    // `#[path]` module of `numbers-arithmetic/saturating-float-casts.rs` left `test` unresolved).
+    let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
+    let mut in_user = |name: &str| {
+        names_extern_crate(&user_src, name)
+            || user_files
+                .get_or_insert_with(|| crate::modwalk::crate_files(&abs))
+                .iter()
+                .any(|f| names_extern_crate(&f.1, name))
+    };
     opts.test = cfg.test.is_some()
-        || names_extern_crate(&user_src, "test")
+        || in_user("test")
         || graph.libs.iter().any(|m| std::fs::read_to_string(&m.root).is_ok_and(|s| names_extern_crate(&s, "test")));
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
-    opts.proc_macro = names_extern_crate(&user_src, "proc_macro")
+    opts.proc_macro = in_user("proc_macro")
         || graph
             .libs
             .iter()
@@ -266,7 +282,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
     if cfg.pm_host {
         opts.proc_macro = true;
-        opts.pm_host_crates = (0..graph.libs.len()).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+        // The crates it serves, in the order its root lists them (the stubs of a host of its own are not).
+        opts.pm_host_crates = graph.user.iter().map(|d| d.1).filter(|&i| crate::pm::is_pm(&graph.libs[i])).collect();
+        opts.pm_decls = cfg.pm_decls.clone();
     }
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     let t = Instant::now();
@@ -309,6 +327,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         }
     }
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
+    // The program's back end runs once the host is up (its build's error fails this one).
+    if let Some(p) = &pm {
+        let (host_ms, waited) = p.wait()?;
+        sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start, beside", host_ms);
+        sc.stage_sub("of which the front's invocations waited for it", p.front_wait_ms());
+        sc.stage_sub("of which this build waited for it after its front", waited);
+        sc.stage_sub("the GPU lock's wait (another process held it), in both", concorde_gpu::lock_wait_ms());
+    }
     sc.notes.push(format!("front: {}", front.timings.report()));
     FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();

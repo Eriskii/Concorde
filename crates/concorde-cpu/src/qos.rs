@@ -108,5 +108,21 @@ pub fn boot_done() -> bool {
 /// module comment), `UserInitiated` after it, where at `Utility` other processes' threads take the cores first (the
 /// front's stages measured 10-15 ms slower at load 14-18, docs/SPEED.md).
 pub fn after_boot() -> Qos {
+    if let Some(q) = BESIDE.with(|b| b.get()) {
+        return q;
+    }
     if boot_done() { Qos::UserInitiated } else { Qos::Utility }
+}
+
+std::thread_local! {
+    /// The class `after_boot` gives on this thread instead (`set_beside`).
+    static BESIDE: std::cell::Cell<Option<Qos>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts the calling thread in `Utility` (`Some`) or back in `after_boot`'s class (`None`), and makes the pools it starts
+/// meanwhile take that class: for a build that runs beside another one which must not wait for cores (a program's front
+/// beside its proc-macro host's build, `concorde-driver` `pm`).
+pub fn set_beside(beside: bool) {
+    BESIDE.with(|b| b.set(beside.then_some(Qos::Utility)));
+    after_boot().set_current();
 }

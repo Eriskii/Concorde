@@ -233,8 +233,9 @@ impl Chk<'_> {
         for &g in &gs {
             let bi = self.body_of(g);
             let info = self.cl_info[&g].clone();
-            let path = self.closure_path.get(&g).cloned().unwrap_or_default();
-            let Some(def) = self.closures.iter().find(|c| c.1 == path).map(|c| c.0) else { continue };
+            let Some(def) = self.closures.iter().find(|c| self.closure_g.get(&c.0) == Some(&g)).map(|c| c.0) else {
+                continue;
+            };
             let mut caps = vec![];
             let mut fields = vec![];
             for c in &info.caps {

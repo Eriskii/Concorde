@@ -26,7 +26,12 @@ const FUNC_BASE: u64 = 0x0000_6F50_0000_0000;
 /// `ptr_guaranteed_cmp`, and the integer `align` (as at run time) in an evaluated value.
 pub const ZST_BASE: u64 = 0x0000_6F60_0000_0000;
 const REGION: u64 = 1 << 36;
+/// The stack's fake addresses end at `STACK_TOP`; its memory covers the top `mem.len()` bytes below: `STACK_SIZE` at
+/// first, grown (doubled, the contents kept at the top) up to `STACK_MAX` when a frame or a result needs more (a
+/// `[u8; 32 << 20]` built in a const's frame, tests/ui `mir/mir_heavy_promoted.rs`).
 const STACK_SIZE: usize = 8 << 20;
+const STACK_MAX: usize = 256 << 20;
+const STACK_TOP: u64 = STACK_BASE + STACK_MAX as u64;
 const STEP_BUDGET: u64 = 50_000_000;
 
 /// The fake address of rodata offset `o`.
@@ -126,7 +131,7 @@ impl State {
         for (i, &a) in args.iter().enumerate().take(8) {
             x[i] = a;
         }
-        let top = STACK_BASE + STACK_SIZE as u64;
+        let top = STACK_TOP;
         State {
             mem,
             data: vec![],
@@ -147,15 +152,42 @@ impl State {
     /// The stack memory, zeroed where runs wrote it, for the next state (`with_stack`). Allocating and freeing 8 MiB
     /// per evaluation costs more than most evaluations (the kernel's VM work, contended between lowering shards).
     pub fn take_stack(&mut self) -> Vec<u8> {
-        let lo = self.low.clamp(STACK_BASE, STACK_BASE + STACK_SIZE as u64) - STACK_BASE;
+        if self.mem.len() != STACK_SIZE {
+            // (A grown stack is not kept: its pages stay touched.)
+            return vec![0; STACK_SIZE];
+        }
+        let lo = self.low.clamp(self.stack_lo(), STACK_TOP) - self.stack_lo();
         let mut mem = std::mem::take(&mut self.mem);
         mem[lo as usize..].fill(0);
         mem
     }
 
+    /// The lowest stack address the memory covers.
+    fn stack_lo(&self) -> u64 {
+        STACK_TOP - self.mem.len() as u64
+    }
+
+    /// Grows the stack's memory to cover `sp` (up to `STACK_MAX`).
+    fn cover_sp(&mut self) -> R<()> {
+        if self.sp >= self.stack_lo() {
+            return Ok(());
+        }
+        let need = STACK_TOP.saturating_sub(self.sp) as usize;
+        if self.sp < STACK_BASE || need > STACK_MAX {
+            return Err("const eval: stack overflow".into());
+        }
+        let len = (self.mem.len() * 2).max(need.next_power_of_two()).min(STACK_MAX);
+        let mut mem = vec![0; len];
+        mem[len - self.mem.len()..].copy_from_slice(&self.mem);
+        self.mem = mem;
+        Ok(())
+    }
+
     /// A scratch object on the stack (for an sret result), before the run starts.
     pub fn alloc_stack(&mut self, n: usize) -> u64 {
         self.sp -= (n as u64 + 15) & !15;
+        // (Past `STACK_MAX`, the run fails at its first access.)
+        let _ = self.cover_sp();
         self.sp
     }
 }
@@ -213,9 +245,10 @@ impl<'m> Interp<'m> {
     }
 
     fn mem(&mut self, addr: u64, n: usize) -> R<&mut [u8]> {
-        let (img, off): (&mut [u8], u64) = if (STACK_BASE..STACK_BASE + STACK_SIZE as u64).contains(&addr) {
+        let lo = self.s.stack_lo();
+        let (img, off): (&mut [u8], u64) = if (lo..STACK_TOP).contains(&addr) {
             self.s.low = self.s.low.min(addr);
-            (&mut self.s.mem, addr - STACK_BASE)
+            (&mut self.s.mem, addr - lo)
         } else if (DATA_BASE..DATA_BASE + self.s.data.len() as u64).contains(&addr) {
             (&mut self.s.data, addr - DATA_BASE)
         } else if let Word::Heap(i, o) = Word::of(addr)
@@ -256,13 +289,16 @@ impl<'m> Interp<'m> {
     }
 
     fn copy(&mut self, dst: u64, src: u64, n: usize) -> R<()> {
-        let mut tmp = vec![0u8; n];
-        for (i, b) in tmp.iter_mut().enumerate() {
-            *b = self.read(src + i as u64, 1)? as u8;
+        if n == 0 {
+            return Ok(());
         }
-        if n > 0 {
-            self.mem(dst, n)?.copy_from_slice(&tmp);
-        }
+        let tmp = if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&src) {
+            let o = (src - RO_BASE) as usize;
+            self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?.to_vec()
+        } else {
+            self.mem(src, n)?.to_vec()
+        };
+        self.mem(dst, n)?.copy_from_slice(&tmp);
         Ok(())
     }
 
@@ -301,13 +337,11 @@ impl<'m> Interp<'m> {
                     self.s.sp -= 16;
                     self.s.fp = self.s.sp;
                     self.s.sp -= a as u64;
-                    if self.s.sp < STACK_BASE {
-                        return Err("const eval: stack overflow".into());
-                    }
+                    self.s.cover_sp()?;
                     // A frame starts zeroed: what an earlier call left there must not show in the padding of a value
                     // built in it (a stray old pointer next to a `bool` would read as a pointer in the result,
                     // `ceval.rs` `Extract`, whose relocation would then overwrite the `bool`).
-                    let lo = (self.s.sp - STACK_BASE) as usize;
+                    let lo = (self.s.sp - self.s.stack_lo()) as usize;
                     self.s.mem[lo..lo + a as usize].fill(0);
                     self.s.low = self.s.low.min(self.s.sp);
                 }
@@ -627,14 +661,19 @@ impl<'m> Interp<'m> {
             }
             OP_FPTOSI | OP_FPTOUI => {
                 let x = f64_of(self, if sub == 0 { TY_F32 } else { TY_F64 }, a)?;
-                let bits = size(ty) as u32 * 8;
-                let r = if op.code == OP_FPTOSI {
-                    let (lo, hi) = (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1) - 1.0);
-                    if x.is_nan() { 0 } else { x.clamp(lo, hi) as i128 as u128 }
-                } else if x.is_nan() {
-                    0
-                } else {
-                    x.clamp(0.0, 2f64.powi(bits as i32) - 1.0) as u128
+                // Rust's `as` at the width: saturating, NaN to 0. (A clamp to `2^63 - 1` as an `f64` is `2^63`, which
+                // wrapped to `i64::MIN`: `f32::INFINITY as i8` evaluated to -128 through the 64-bit conversion.)
+                let r = match (op.code == OP_FPTOSI, size(ty)) {
+                    (true, 1) => x as i8 as i128 as u128,
+                    (true, 2) => x as i16 as i128 as u128,
+                    (true, 4) => x as i32 as i128 as u128,
+                    (true, 8) => x as i64 as i128 as u128,
+                    (true, _) => x as i128 as u128,
+                    (false, 1) => x as u8 as u128,
+                    (false, 2) => x as u16 as u128,
+                    (false, 4) => x as u32 as u128,
+                    (false, 8) => x as u64 as u128,
+                    (false, _) => x as u128,
                 };
                 self.wr(ty, d, r)?;
             }

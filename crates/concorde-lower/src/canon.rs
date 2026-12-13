@@ -38,6 +38,8 @@ mod tag {
     pub const DYN: u32 = 6;
     /// `type_hash` only: a nested type by its hash (four words).
     pub const HASHED: u32 = 7;
+    /// A list of plain words (a binder signature, `concorde_ty::binder`).
+    pub const WORDS: u32 = 8;
 }
 
 /// The size of the shared prefix of the shards' interners.
@@ -123,14 +125,29 @@ impl W<'_, '_> {
             }
             tk::FN_PTR => {
                 self.fn_sig(a, d)?;
-                self.push(b)
+                self.words(b)
             }
             tk::DYN => {
                 self.dyn_list(a, d)?;
-                self.push(b)
+                self.words(b)
             }
             _ => None,
         }
+    }
+
+    /// A list of plain words, or 0 (a binder signature: `for<'a> fn(&'a u8)` and `fn(&'static u8)` differ only there).
+    fn words(&mut self, l: u32) -> Option<()> {
+        if l == 0 || l == UNSET || l < self.p.pool {
+            self.push(tag::OLD_POOL)?;
+            return self.push(l);
+        }
+        let elems = self.tcx.list(l).to_vec();
+        self.push(tag::WORDS)?;
+        self.push(elems.len() as u32)?;
+        for e in elems {
+            self.push(e)?;
+        }
+        Some(())
     }
 
     /// A list of generic arguments.
@@ -254,6 +271,7 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
         | kind::CORO_SHIM
         | kind::TRACK
         | kind::VSHIM
+        | kind::VIRT
         | kind::CORO_MOVE
         | kind::CORO_MOVE_SHIM => w.push(key.def)?,
         kind::DROP => w.ty(key.def, 0)?,
@@ -361,8 +379,8 @@ impl Rd<'_, '_> {
                         let a = self.word()?;
                         (a, self.list(d)?)
                     }
-                    tk::FN_PTR => (self.fn_sig(d)?, self.word()?),
-                    tk::DYN => (self.dyn_list(d)?, self.word()?),
+                    tk::FN_PTR => (self.fn_sig(d)?, self.words()?),
+                    tk::DYN => (self.dyn_list(d)?, self.words()?),
                     _ => return None,
                 };
                 Some(self.tcx.mk(k, a, b))
@@ -379,6 +397,21 @@ impl Rd<'_, '_> {
                 let mut e = Vec::with_capacity(n.min(MAX_WORDS));
                 for _ in 0..n {
                     e.push(self.arg(d + 1)?);
+                }
+                Some(self.tcx.intern_list(&e))
+            }
+            _ => None,
+        }
+    }
+
+    fn words(&mut self) -> Option<u32> {
+        match self.word()? {
+            tag::OLD_POOL => self.word(),
+            tag::WORDS => {
+                let n = self.word()? as usize;
+                let mut e = Vec::with_capacity(n.min(MAX_WORDS));
+                for _ in 0..n {
+                    e.push(self.word()?);
                 }
                 Some(self.tcx.intern_list(&e))
             }
@@ -484,6 +517,7 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
         | kind::CORO_SHIM
         | kind::TRACK
         | kind::VSHIM
+        | kind::VIRT
         | kind::CORO_MOVE
         | kind::CORO_MOVE_SHIM => r.word()?,
         kind::DROP => r.ty(0)?,
@@ -541,6 +575,28 @@ mod tests {
             assert_eq!(canon_key(&y, p, &other).as_ref(), Some(&f), "the same instance in another shard");
         }
         assert!(decanon(&mut y, &[kind::ITEM as u32, 12, 1]).is_none(), "a truncated form");
+    }
+
+    /// Fn pointers that differ only in their binder signatures (`for<'a> fn(&'a u8)`, `fn(&'static u8)`) are distinct
+    /// instances and `TypeId`s, and their forms read back into another shard.
+    #[test]
+    fn binder_signatures_are_spelled_out() {
+        let b = base();
+        let p = Prefix::of(&b);
+        let (mut x, mut y) = (b.clone(), b.clone());
+        let _ = y.intern_list(&[9, 9, 9]);
+        let r = x.mk(tk::REF, 2, 0);
+        let sig = x.intern_list(&[0, r, 1]);
+        let bound = x.intern_list(&[2 << 8, 0, concorde_ty::binder::R]);
+        let (erased, hr) = (x.mk(tk::FN_PTR, sig, 0), x.mk(tk::FN_PTR, sig, bound));
+        assert_ne!(type_hash(&x, erased), type_hash(&x, hr));
+        let (ke, kh) = (Key::item(12, vec![erased]), Key::item(12, vec![hr]));
+        let (fe, fh) = (canon_key(&x, p, &ke).unwrap(), canon_key(&x, p, &kh).unwrap());
+        assert_ne!(fe, fh);
+        let back = decanon(&mut y, &fh).expect("read into another shard");
+        let t = back.args[0];
+        assert_eq!(y.list(y.ent(t)[2]), &[2 << 8, 0, concorde_ty::binder::R]);
+        assert_eq!(canon_key(&y, p, &back), Some(fh));
     }
 
     /// The same types interned in another order (other ids, in the prefix or not) hash the same; distinct types do

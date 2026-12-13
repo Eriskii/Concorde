@@ -218,7 +218,19 @@ impl Expander {
     fn cfg_chunk(&self, lo: usize, hi: usize) -> CfgResult {
         let (mut kills, mut diags) = (vec![], vec![]);
         for i in lo..hi {
-            if self.arena.kind(i) != k::ATTR || self.arena.payload[i] != self.names.cfg || self.dead[i] != 0 {
+            if self.arena.kind(i) != k::ATTR || self.dead[i] != 0 {
+                continue;
+            }
+            // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]` attribute
+            // its matcher saw (`round::docs_as_attrs`; its `doc` spans the comment, whether the `#[..]` around it
+            // came from the call or from the macro's `#[$m]`): inert, and as a doc comment it made no node, so it is
+            // dropped again (an item of 150 such attributes ran the resolver's attribute scan out of fuel, and the
+            // front redid its resolution).
+            if self.arena.payload[i] == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
+                kills.push((i as u32, (i + self.arena.size[i] as usize) as u32));
+                continue;
+            }
+            if self.arena.payload[i] != self.names.cfg {
                 continue;
             }
             let (clo, chi) = self.attr_content(i);
@@ -242,6 +254,19 @@ impl Expander {
             }
         }
         (kills, diags)
+    }
+
+    /// Whether token `t` is the `doc` of a doc comment written as an attribute (`desugar_docs`: its span is the
+    /// comment's, where a written `doc` spans its three letters).
+    fn is_desugared_doc(&self, t: usize) -> bool {
+        if t >= self.toks.len() {
+            return false;
+        }
+        let (lo, hi) = (self.toks.lo[t], self.toks.hi[t]);
+        self.toks.kind[t] == kind::IDENT && hi > lo + 3 && {
+            let s = self.src.text(lo, hi);
+            s.starts_with(b"///") || s.starts_with(b"//!") || s.starts_with(b"/**") || s.starts_with(b"/*!")
+        }
     }
 
     /// What `scan` would do for nodes `lo..hi`, as events in node order.

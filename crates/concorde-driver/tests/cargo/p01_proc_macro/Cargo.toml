@@ -1,0 +1,12 @@
+[package]
+name = "p01_proc_macro"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+p01_macros = { path = "macros" }
+
+# Not a member of the Concorde workspace.
+[workspace]
+members = ["macros"]

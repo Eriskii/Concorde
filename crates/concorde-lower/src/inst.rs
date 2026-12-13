@@ -44,6 +44,10 @@ pub mod kind {
     /// The vtable slot of a method that takes `self` by value (`def`, `args` as for `ITEM`): rustc's `VTableShim`,
     /// which takes a pointer to the value (`closure.rs`, `lower_vtable_shim`).
     pub const VSHIM: u8 = 12;
+    /// A trait method of a `dyn Trait` as a fn pointer (`<dyn Tr>::m as fn(_)`; `def`, `args` as for `ITEM`, `args[0]`
+    /// the object type): rustc's `Virtual` instance reified, a function of the method's signature that calls the
+    /// receiver's vtable slot (`closure.rs`, `lower_virtual_shim`).
+    pub const VIRT: u8 = 13;
 }
 
 /// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its

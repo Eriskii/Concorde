@@ -1,62 +1,92 @@
 # Cargo corpus results
 
-`crates/concorde-driver/tools/cargo_corpus.py --runs 3` on 2026-12-13: passed 16 / 32.
+`crates/concorde-driver/tools/cargo_corpus.py --runs 3` on 2026-12-13 (agent "corpus"): passed 30 / 44 (16 / 32 before;
+12 programs added: log, itertools, bytes, rand, serde_json, num-bigint/num-integer, chrono, clap's builder, uuid + sha2
++ md5, slab + lru, thiserror, serde with `derive`). Later the same day, on work/corpus ec5bd83 (`--runs 1`): passed
+31 / 45 (c36_syn added: syn 3 parsing and printing as a library, which passes; the table below is the earlier run).
 
-Wall ms of `cargo build` (a clean build; a no-op rebuild), medians, measured while other agents shared the machine.
-Concorde compiles the whole std graph in every program build by design; rustc links its prebuilt std.
+Wall ms of `cargo build` (a clean build; a no-op rebuild), medians, measured while other agents shared the machine
+(several Concorde builds waited for the GPU lock: c12's 8.2 s). Concorde compiles the whole std graph in every program
+build by design; rustc links its prebuilt std. Three programs (c07, c12, c19) timed out once in the full run while
+the GPU was held by other agents and passed when run again; their rows are from that rerun.
 
 | program | result | rustc clean | concorde clean | rustc no-op | concorde no-op |
 |---|---|---:|---:|---:|---:|
-| b01_build_script | same output | 386 | 1341 | 16 | 15 |
-| c01_itoa | same output | 275 | 532 | 20 | 19 |
-| c02_ryu | same output | 243 | 570 | 17 | 19 |
-| c03_memchr | same output | 452 | 579 | 17 | 20 |
-| c04_smallvec | same output | 295 | 531 | 21 | 19 |
-| c05_bitflags | same output | 343 | 474 | 26 | 19 |
-| c07_arrayvec | same output | 265 | 563 | 22 | 20 |
-| c08_fastrand | same output | 298 | 497 | 30 | 19 |
-| c10_hashbrown | same output | 712 | 548 | 21 | 20 |
-| c11_small_crates | same output | 222 | 580 | 20 | 19 |
-| c12_hex_base64 | same output | 368 | 662 | 21 | 19 |
-| c13_byteorder | same output | 275 | 521 | 18 | 19 |
-| c14_strsim_heck | same output | 299 | 501 | 28 | 19 |
-| c19_hashers | same output | 335 | 745 | 18 | 18 |
-| c23_percent_encoding | same output | 221 | 703 | 18 | 17 |
-| c24_humantime | same output | 264 | 635 | 18 | 17 |
-| b02_crc32fast | RUN: stdout line 3: got '0defa067' want '6b22fdad' | | | | |
-| b03_num_traits | BUILD failed: error: lowering autocfg::error::{impl#0}::cause: layout of core::option::Option<&{error}>: Unsupported("error type (error)") | | | | |
-| b04_memoffset | BUILD failed: error: lowering autocfg::error::{impl#0}::cause: layout of core::option::Option<&{error}>: Unsupported("error type (error)") | | | | |
-| b05_anyhow | BUILD failed: error: failed to run custom build command for `anyhow v1.0.105` | | | | |
+| b01_build_script | same output | 347 | 921 | 16 | 15 |
+| b02_crc32fast | same output | 817 | 1263 | 19 | 20 |
+| b03_num_traits | same output | 775 | 1211 | 19 | 20 |
+| b04_memoffset | same output | 484 | 1327 | 26 | 21 |
+| b07_crossbeam_utils | same output | 625 | 1244 | 17 | 20 |
+| c01_itoa | same output | 273 | 570 | 22 | 20 |
+| c02_ryu | same output | 236 | 589 | 21 | 19 |
+| c03_memchr | same output | 488 | 665 | 19 | 20 |
+| c04_smallvec | same output | 308 | 554 | 44 | 20 |
+| c05_bitflags | same output | 399 | 588 | 23 | 22 |
+| c06_either | same output | 368 | 627 | 39 | 22 |
+| c07_arrayvec | same output | 344 | 723 | 25 | 24 |
+| c08_fastrand | same output | 326 | 661 | 24 | 21 |
+| c09_semver | same output | 444 | 519 | 23 | 22 |
+| c10_hashbrown | same output | 877 | 742 | 29 | 23 |
+| c11_small_crates | same output | 270 | 704 | 20 | 22 |
+| c12_hex_base64 | same output | 367 | 8226 | 20 | 19 |
+| c13_byteorder | same output | 314 | 671 | 29 | 21 |
+| c14_strsim_heck | same output | 342 | 645 | 24 | 22 |
+| c15_unicode | same output | 516 | 747 | 21 | 22 |
+| c16_once_cell_lazy_static | same output | 411 | 555 | 24 | 21 |
+| c17_indexmap | same output | 995 | 636 | nan | 21 |
+| c19_hashers | same output | 308 | 1026 | 18 | 20 |
+| c23_percent_encoding | same output | 262 | 567 | 26 | 21 |
+| c24_humantime | same output | 336 | 806 | 37 | 20 |
+| c26_log | same output | 267 | 697 | 22 | 22 |
+| c27_itertools | same output | 1189 | 527 | 20 | 21 |
+| c28_bytes | same output | 517 | 733 | 20 | 22 |
+| c32_chrono | same output | 1269 | 1543 | 30 | 23 |
+| c35_slab_lru | same output | 646 | 686 | 22 | 20 |
+| b05_anyhow | BUILD failed: error: lowering b05_anyhow::parse: b05_anyhow::parse: checker: unexpanded macro | | | | |
 | b06_libc | BUILD failed: error: failed to run custom build command for `libc v0.2.191` | | | | |
-| b07_crossbeam_utils | BUILD failed: error: lowering crossbeam_utils::atomic::atomic_cell::lock: evaluating a const of crossbeam_utils::atomic::atomic_cell::lock::LOCKS: array length in the signature of crossbeam_utils::atomic::atomic_ce | | | | |
-| c06_either | BUILD failed: error: lowering c06_either::main: cannot resolve core::iter::traits::iterator::Iterator::collect <core::iter::adapters::map::Map<core::slice::iter::Iter<str>, {closure def121718}>, alloc::vec::Vec<eit | | | | |
-| c09_semver | BUILD failed: error: lowering c09_semver::main: cannot resolve core::iter::traits::iterator::Iterator::collect <core::iter::adapters::map::Map<core::slice::iter::Iter<str>, {closure def121481}>, alloc::vec::Vec<sem | | | | |
-| c15_unicode | BUILD failed: error: lowering unicode_ident::tables::LEAF: layout of [_; 8064]: Unsupported("inference variable") [in E_ARRAY at byte [6197786, 6248189]] | | | | |
-| c16_once_cell_lazy_static | BUILD failed: error: lowering c16_once_cell_lazy_static::main: layout of once_cell::unsync::Lazy<_, {closure def121567}>: Unsupported("inference variable") [in E_BLOCK at byte [209361, 209897]] | | | | |
-| c17_indexmap | RUN: stdout line 1: got '{"\\0\\0\\0\\0\\0\\0": 15}' want '{"zeta": 5, "alpha": 4, "mid": 2, "beta": 4}' | | | | |
 | c18_tinyvec | RUN: exit -5 vs 0 | | | | |
 | c20_regex_syntax | RUN: exit -11 vs 0 | | | | |
-| c21_aho_corasick | BUILD failed: error: lowering aho_corasick::packed::teddy::generic::{impl#15}::from_teddy: aho_corasick::packed::teddy::generic::{impl#15}::from_teddy: checker: associated item not found (instance <{invalid}, core: | | | | |
-| c22_regex | BUILD failed: error: lowering aho_corasick::packed::teddy::generic::{impl#11}::new: aho_corasick::packed::teddy::generic::{impl#11}::new: checker: associated item not found (instance <{invalid}>) | | | | |
+| c21_aho_corasick | RUN: exit 101 vs 0 | | | | |
+| c22_regex | RUN: exit -11 vs 0 | | | | |
 | c25_nom | BUILD failed: error: lowering tables still overflow after 4 retries | | | | |
+| p01_proc_macro (added later by "pm2", one run) | same output | 373 | 1135 | 19 | 16 |
+| c29_rand | BUILD failed: error: failed to run custom build command for `libc v0.2.191` | | | | |
+| c30_serde_json | BUILD failed: error: lowering serde_json::ser::to_writer: serde_json::ser::to_writer: checker: method not found: .serialize on &T (instance <&mut alloc::vec::Vec<u8, alloc::alloc::Global>, alloc::vec::Vec<f64, allo | | | | |
+| c31_num_bigint | BUILD failed: error: lowering c31_num_bigint::main: c31_num_bigint::main: checker: associated item not found | | | | |
+| c33_clap | BUILD failed: error: lowering clap_builder::builder::command::{impl#0}::try_get_matches_from_mut: layout of [{unsupported:impl-trait}; 1]: Unsupported("error type (impl-trait)") [in E_ARRAY at byte [13048965, 13048 | | | | |
+| c34_uuid_sha2 | BUILD failed: error: failed to run custom build command for `libc v0.2.191` | | | | |
+| p01_thiserror | BUILD failed:    Compiling thiserror v2.0.21 | | | | |
+| p02_serde_derive | BUILD failed: error: unexpected token, expected `}` (and 7 more) | | | | |
 
-## What the failures are (2026-12-13)
+## What the failures are (2026-12-13, ec5bd83)
 
-The Cargo side works for all of them (manifests, dep-info, build scripts run, their cfgs and generated files reach the
-crate); each failure is a compiler bug the crate exposes, with a small reproduction:
+Each is a compiler bug the crate exposes (the Cargo side works for all of them):
 
-- c06_either, c09_semver (and likely c17_indexmap's garbage `&str` keys): an inferred `&&str` loses a reference in
-  method probing: `let a = ["ab", "c"]; let s = &a[0]; println!("{}", s.len());` resolves `len` to
-  `ExactSizeIterator::len::<&str>` (`for s in a.iter() { s.len() }` too; an annotated `let s: &&str` works). Checker,
-  method probes.
-- b03_num_traits, b04_memoffset: autocfg (their build scripts' dependency, edition 2015) has `fn cause(&self) ->
-  Option<&error::Error>`: a bare trait object in a signature lowers to an error type (the header type lowering, on the GPU).
-- c15_unicode: `unicode_ident::tables::LEAF`, a static array whose element type is inferred: "layout of [_; 8064]".
-- c16_once_cell_lazy_static: `once_cell::unsync::Lazy::new(|| 6 * 7)`: the default type argument `F = fn() -> T` with a
-  closure, "inference variable" in the layout.
-- c21_aho_corasick, c22_regex: aho-corasick's packed Teddy (`generic::{impl#15}::from_teddy`): "associated item not found".
-- c25_nom: "lowering tables still overflow after 4 retries".
-- b07_crossbeam_utils: a const array length in a signature (`atomic_cell::lock::LOCKS`) is not evaluated.
-- b02_crc32fast (wrong checksum with the aarch64 CRC intrinsics path its build script enables), c18_tinyvec (SIGTRAP),
-  c20_regex_syntax (SIGSEGV), b05_anyhow (its build script segfaults), b06_libc (its build script panics in
-  `[..].join(..)`: "attempt to join into collection with len > usize::MAX"): wrong code, not yet reduced.
+- b06_libc: libc's build script runs now (lower5's promoted-array fix); the crate stops at
+  `libc::new::apple::xnu::sys::ttycom::TIOCDSIMICROCODE` ("unresolved path", a macro-made constant).
+- c29_rand: a parse error "in `ty`: expected one of gt" in rand 0.8's `distributions/float.rs`.
+- c34_uuid_sha2: "array lengths of field sha2::core_api::Sha512VarCore::state do not match its type".
+- p01_thiserror, p02_serde_derive: syn now parses and prints right (c36_syn), and the macro host builds; it stops at
+  run time (SIGTRAP) in functions it could not compile: `<[T]>::last_chunk::<N>()` whose `N` only a slice pattern
+  `[a, b]` decides, and `quote!`'s repetition probe (`RepToTokensExt` vs `RepAsIteratorExt`, `InferLeft` in
+  thiserror-impl's `to_tokens`, `impl_enum`, `fields_pat`).
+- b05_anyhow: "unexpanded macro" in the program's `parse` (`ensure!`'s `__parse_ensure!` tt-muncher).
+- c30_serde_json: `value.serialize(&mut ser)` on `value: &T` with `T: ?Sized + Serialize` ("method not found";
+  serde's root items come from a `crate_root!()` macro that re-exports `serde_core`).
+- c31_num_bigint: `.unwrap()` on a generic `T` in `biguint_shl` ("method not found: .unwrap on T").
+- c33_clap: nested argument-position `impl Trait` (clap_lex's `insert(.., items: impl IntoIterator<Item = impl
+  Into<OsString>>)`): the inner one stays an error type (`CHECK.md`, "Not done").
+- c25_nom: "lowering tables still overflow after 4 retries" (the header type lowering's tables).
+- c18_tinyvec (SIGTRAP), c20_regex_syntax and c22_regex (SIGSEGV), c21_aho_corasick (a panic: "try_find_iter is
+  not expected to fail: MatchError(InvalidInputUnanchored)"): wrong code at run time, not yet reduced.
+
+Fixed by agent "corpus" (TYPES.md rules 460-465, EXPAND.md "Doc comments"): array literals without an expectation
+(either, semver, indexmap's garbage keys), the deref obligation of `Lazy<T, F>` (once_cell), a static's array length
+naming a const of its fn (crossbeam-utils), undecided projections in the solver's normalization (aho-corasick's
+build), path compression of inference variables (unicode-ident's 8064-element `LEAF`), doc comments as `#[doc]`
+attributes to `macro_rules!` (syn's `define_delimiters!`), the method probe that made every `BTreeMap` with an
+internal split crash (`Command`'s environment under Cargo: the build scripts of anyhow, thiserror, proc-macro2), a
+`let` without an initializer binding a struct pattern (memoffset), the `.dylib` name of a proc-macro crate's
+output under Cargo; and for syn: `_ = place` moving nothing, one crate for a dependency's `.rlib` and `.rmeta`, an
+object's supertrait bindings (rule 466), builtin paths among `concat!`'s arguments, proc_macro's `quote` no longer
+hiding `quote::quote!`. b02_crc32fast passes since main's promoted-array fixes; b03/b04 since hrfn's bare trait objects.

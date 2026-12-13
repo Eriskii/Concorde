@@ -21,6 +21,8 @@ pub(crate) struct NormWork {
     pub idx: usize,
     pub last: Option<Key>,
     pub failed: bool,
+    /// An alias that no answer decides yet (ambiguous, or an impl parameter only the goal's variables determine).
+    pub undecided: Option<Answer>,
 }
 
 impl Solver<'_> {
@@ -211,7 +213,10 @@ impl Solver<'_> {
                     let p = dyn_parts(&l);
                     match l[p.binds].chunks(2).find(|c| c[0] == item) {
                         Some(c) => Some(c[1]),
-                        None => return Step::Done(rigid),
+                        None => match self.object_super_binding(args[0], p.principal, &l[p.args], item) {
+                            Some(t) => Some(t),
+                            None => return Step::Done(rigid),
+                        },
                     }
                 }
                 _ => return Step::Done(rigid),
@@ -235,10 +240,53 @@ impl Solver<'_> {
                     let t = self.tcx.uncanon(a.term, &vars);
                     return Step::Done(ok(t));
                 }
+                Some((_, a)) if a.status == Status::Ambig => return Step::Done(Answer::of(Status::Ambig)),
+                Some((_, a)) if a.status == Status::Err && a.why == Why::Unbound => {
+                    return Step::Done(Answer::err(Why::Unbound));
+                }
                 Some(_) => return Step::Done(Answer::err(Why::Child)),
             }
         }
         Step::Done(ok(term))
+    }
+
+    /// The binding of `item` that the principal trait of the object `obj` (with its arguments `pargs`) or one of its
+    /// supertraits declares (`trait IterTrait<'a, T>: Iterator<Item = &'a T>` makes `<dyn IterTrait<T> as
+    /// Iterator>::Item` `&T`, syn's `punctuated::Iter`): rustc elaborates them into the object type's projection bounds.
+    fn object_super_binding(&mut self, obj: u32, principal: u32, pargs: &[u32], item: u32) -> Option<u32> {
+        if principal == 0 || principal == u32::MAX {
+            return None;
+        }
+        let mut first = vec![obj];
+        first.extend_from_slice(pargs);
+        let mut todo = vec![(principal, first)];
+        let mut seen = 0;
+        while let Some((t, targs)) = todo.pop() {
+            seen += 1;
+            if seen > 32 {
+                break;
+            }
+            for c in self.super_projs(t, &targs) {
+                if let Clause::Proj { item: it, args, term } = c
+                    && it == item
+                    && self.tcx.list(args).first() == Some(&obj)
+                {
+                    return Some(term);
+                }
+            }
+            for pr in self.w.preds_of(t).to_vec() {
+                if pr.kind != crate::consts::pk::TRAIT
+                    || pr.neg
+                    || pr.tags & crate::consts::pk::TAG_SUPER == 0
+                    || pr.a == 0
+                {
+                    continue;
+                }
+                let al = self.tcx.list(pr.a).to_vec();
+                todo.push((pr.b, self.tcx.subst_all(&al, &targs)));
+            }
+        }
+        None
     }
 
     /// Aliases of `t`, innermost first, each once.
@@ -282,6 +330,7 @@ impl Solver<'_> {
                 idx: 0,
                 last: None,
                 failed: false,
+                undecided: None,
             }),
         };
         if !nw.started {
@@ -312,6 +361,16 @@ impl Solver<'_> {
                 Some((_, ans)) => {
                     let r = match ans.status {
                         Status::Ok | Status::Rigid => self.tcx.uncanon(ans.term, &vars),
+                        // Undecided, not failed: the caller may wait for the variables (`<Map<I, ?F> as
+                        // Iterator>::Item` before the closure is known; rule 463).
+                        Status::Ambig => {
+                            nw.undecided.get_or_insert(Answer::of(Status::Ambig));
+                            a2
+                        }
+                        Status::Err if ans.why == Why::Unbound => {
+                            nw.undecided.get_or_insert(Answer::err(Why::Unbound));
+                            a2
+                        }
                         _ => {
                             nw.failed = true;
                             a2
@@ -325,6 +384,9 @@ impl Solver<'_> {
         }
         if nw.failed {
             return Step::Done(Answer::err(Why::Child));
+        }
+        if let Some(a) = nw.undecided {
+            return Step::Done(a);
         }
         let term = if nw.map.is_empty() {
             ty

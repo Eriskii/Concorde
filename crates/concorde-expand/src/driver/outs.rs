@@ -162,6 +162,11 @@ impl Expander {
             }
             for (o, calls) in wave.iter().zip(found) {
                 for c in calls.into_inner().unwrap() {
+                    // Doc comments in the arguments become attributes in a copy (`docs_as_attrs`), which cannot go
+                    // between this round's outputs: a later round expands the call.
+                    if self.has_docs(c.args.0, c.args.1) {
+                        continue;
+                    }
                     let Some(m) = self.resolve_path(o.scope, &c.segs, false) else { continue };
                     if self.macros[m as usize].builtin != 0 {
                         continue;

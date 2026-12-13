@@ -843,6 +843,16 @@ impl Chk<'_> {
                 }
             }
         }
+        // `(|_| {}) as for<'a> fn(&'a ())`: a closure cast to a fn pointer is a coercion (the operand's adjustment
+        // makes the pointer, and the closure's inputs come from the pointer's).
+        if self.kind(target) == tk::FN_PTR {
+            let op = base + b.kid_list(n)[0];
+            let from = self.shallow(self.ty[op as usize]);
+            if self.kind(from) == tk::CLOSURE && !self.coerce_to.contains_key(&op) {
+                self.coerce_site(bi, op, from, target);
+                return Fire::Done;
+            }
+        }
         // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
         if self.kind(target) == tk::FN_PTR {
             let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);

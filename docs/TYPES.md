@@ -1571,6 +1571,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     .intersperse(0)` with a program's own trait was `Iterator::intersperse` and read its `Intersperse` as the trait's
     `Vec`. The attribute scan steps over up to 512 doc comment lines and attributes (32 stopped inside
     `Iterator::intersperse`'s doc comment, so inherent methods with long docs were missed too).
+339. **A closure cast to a fn pointer coerces** (`fire_basic.rs`, `fire_cast`): `(|x| x * 2) as fn(u32) -> u32` makes
+    the operand a coercion site to the pointer type (its adjustment reifies the closure, and the closure's inputs come
+    from the pointer's); the lowering's cast then has equal types (it failed with "cast source": tests/ui
+    `issue-51185`).
 
 ## T5: const eval
 

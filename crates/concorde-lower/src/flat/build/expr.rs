@@ -511,32 +511,53 @@ impl Fb<'_, '_, '_> {
     }
 
     fn promotable(&mut self, n: u32) -> B<bool> {
-        if !self.promotable_expr(n) {
+        let mut nested = vec![];
+        if !self.promotable_expr(n, &mut nested) {
             return Ok(false);
         }
-        let t = self.nty(n)?;
-        if self.cx.needs_drop(t) || !self.freeze(t) {
-            return Ok(false);
-        }
-        // `Fx::promotable`: nor through a field of a value that needs drop.
-        let mut b = n;
-        while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
-            b = self.kid(b, 0)?;
-            let bt = self.nty(b)?;
-            if self.cx.needs_drop(bt) {
+        // `Fx::promotable`: the operand and each nested `&`'s, nor through a field of a value that needs drop.
+        for m in std::iter::once(n).chain(nested) {
+            let t = self.nty(m)?;
+            if self.cx.needs_drop(t) || !self.freeze(t) {
                 return Ok(false);
+            }
+            let mut b = m;
+            while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
+                b = self.kid(b, 0)?;
+                let bt = self.nty(b)?;
+                if self.cx.needs_drop(bt) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
     }
 
-    fn promotable_expr(&self, n: u32) -> bool {
-        if self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| !matches!(x, concorde_check::cx::Adj::Reify))) {
-            return false;
+    fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
+        // `Fx::promotable_expr`'s adjustments: reify, unsize, the reborrow of a shared reference.
+        if let Some(a) = self.tb.adj.get(&n) {
+            // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
+            let shared = self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[n as usize]) == tk::REF;
+            let mut derefs = 0u32;
+            for x in a {
+                match x {
+                    Adj::Reify | Adj::Unsize => {}
+                    Adj::Deref { overloaded: false } if shared => derefs += 1,
+                    Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
+                    _ => return false,
+                }
+            }
+            if derefs != 0 {
+                return false;
+            }
         }
         let kids: Vec<u32> = self.tb.body.children(n).filter(|&c| self.nk(c) != k::ATTR).collect();
         match self.nk(n) {
             k::E_LIT => true,
+            k::E_REF => {
+                nested.push(kids[0]);
+                self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) == 0 && self.promotable_expr(kids[0], nested)
+            }
             // `Fx::promotable_expr`'s operators of primitive constants.
             k::E_BINARY => {
                 let op = self.fl(n) & k::F_OP_MASK;
@@ -547,7 +568,7 @@ impl Fb<'_, '_, '_> {
                     )
                 };
                 !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
-                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c))
+                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c, nested))
             }
             k::E_PATH => {
                 let def = match self.tb.callee.get(&n) {
@@ -565,12 +586,12 @@ impl Fb<'_, '_, '_> {
                     dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
-            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
-            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0]),
-            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c)),
-            k::E_REPEAT => self.promotable_expr(kids[0]),
-            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c)),
-            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c)),
+            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
+            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
+            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
+            k::E_REPEAT => self.promotable_expr(kids[0], nested),
+            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
+            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested)),
             k::E_CALL => {
                 let r = self.tb.body.res[kids[0] as usize];
                 let def = match self.tb.callee.get(&kids[0]) {
@@ -581,7 +602,7 @@ impl Fb<'_, '_, '_> {
                     matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
                         || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN)
                             && self.cx.has_attr(d, "rustc_promotable"))
-                }) && kids[1..].iter().all(|&c| self.promotable_expr(c))
+                }) && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
             }
             _ => false,
         }

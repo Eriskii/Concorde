@@ -417,7 +417,8 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
 /// `async fn f(..) -> T` and `gen fn f(..) -> T` return an opaque `impl Future<Output = T>` (`impl Iterator<Item =
 /// T>`): its hidden type is the body's, an `async move` (`gen move`) block (`flatten_fn`, `coroutine.rs`). The header
 /// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
-pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx) {
+/// `sites`: `tail::async_sites(dump)`.
+pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
     let size = dump.c.parsed.ast.size.as_slice();
     let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
     let (iter, item) =
@@ -430,10 +431,7 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
         return;
     }
     let impl_sym = f.impl_sym;
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
-            continue;
-        }
+    for def in sites.iter().map(|&i| &dump.defs[i as usize]) {
         let fl = dump.flags(def.node);
         let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
             (true, false) => (fut, output),
@@ -501,30 +499,30 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
 
 /// `#[rustc_splat]` inputs (`feature(splat)`): in the crates that enable the feature, a fn whose parameter (or `self`)
 /// carries the attribute gets that input's index in its signature's header (`fnh::SPLAT_SHIFT`), which calls read
-/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone.
-pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
+/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone. `sites`:
+/// `tail::input_attr_sites(dump)`.
+pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[(u32, u32, u32)]) {
     let crates: Vec<u32> = (0..f.crate_features.len() as u32)
         .filter(|&k| f.crate_features[k as usize].iter().any(|x| x == "splat"))
         .collect();
     if crates.is_empty() {
         return;
     }
-    let is_splat =
-        |n: u32| dump.kind(n) == k::ATTR && f.syms.get(dump.payload(n) as usize).is_some_and(|s| s == "rustc_splat");
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || !crates.contains(&def.krate) {
+    let is_splat = |sym: u32| f.syms.get(sym as usize).is_some_and(|s| s == "rustc_splat");
+    // The first splatted input of each fn (the sites are in def order, inputs ascending).
+    let mut last = u32::MAX;
+    for &(di, i, sym) in sites {
+        let def = &dump.defs[di as usize];
+        if di == last || !crates.contains(&def.krate) || !is_splat(sym) {
             continue;
         }
-        let Some(params) = dump.children(def.node).into_iter().find(|&c| dump.kind(c) == k::PARAMS) else { continue };
-        let ps: Vec<u32> =
-            dump.children(params).into_iter().filter(|&c| matches!(dump.kind(c), k::PARAM | k::SELF_PARAM)).collect();
-        let Some(i) = ps.iter().position(|&p| dump.children(p).into_iter().any(is_splat)) else { continue };
+        last = di;
         let sig = w.ty_of[def.id as usize];
         if sig == 0 || tcx.kind(sig) != tk::FN_PTR || i + 1 > 0x3F {
             continue;
         }
         let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
-        l[0] = (l[0] & !fnh::SPLAT_MASK) | ((i as u32 + 1) << fnh::SPLAT_SHIFT);
+        l[0] = (l[0] & !fnh::SPLAT_MASK) | ((i + 1) << fnh::SPLAT_SHIFT);
         let nl = tcx.intern_list(&l);
         w.ty_of[def.id as usize] = tcx.mk(tk::FN_PTR, nl, 0);
     }

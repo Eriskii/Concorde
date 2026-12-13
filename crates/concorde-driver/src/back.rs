@@ -9,11 +9,9 @@ use crate::pipeline::*;
 use crate::pm::share::HostTyped;
 use crate::score::Score;
 use crate::sig::{SigBeside, SigGive};
+use crate::tables::tables_and_sources;
 use concorde_check::exec::{AfterImport, EnvLater, Shared, Verdict};
-use concorde_check::prep::{
-    BodySrc, Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, prepare_world_early,
-    prepare_world_tables, prepare_world_tables_beside, resolve_flat,
-};
+use concorde_check::prep::{Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, resolve_flat};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::ModuleBuf;
 use concorde_cpu::trace;
@@ -40,7 +38,6 @@ pub(crate) fn back(
     keep: bool,
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
-    let (pre, items) = side;
     let Crates { abs, shown, strip, .. } = cr;
     let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
     // `CONCORDE_EXPAND_DIAGS=1` (a dev aid): every failed macro expansion of the front, with the crate it is in.
@@ -149,57 +146,14 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    // Every body's paths are still being made (`World::body_paths`: the GPU's share queued behind collect in the front,
-    // the CPU twin's made beside collect): the tables go ahead without them, and this thread fetches them meanwhile, the
-    // tables' solver world and serial tail running on a thread of their own (`prepare_world_tables_beside`; the GPU's
-    // share ends during the tables). The traits of block `use`s, which need the records, are added beside the body
-    // preparation, and the records waited for where preparation puts them onto the flat bodies (`prepare_flat`, then
-    // `resolve_flat`). `CONCORDE_RECORDS_LATE=wait` waits for them only there (`prepare_world_tables`, the tables on
-    // this thread); `=0` makes the tables wait for them (`prepare_world_early`).
-    let late_mode = std::env::var("CONCORDE_RECORDS_LATE").unwrap_or_default();
-    let records_late = late_mode != "0";
-    // The body sources (the parsers and the item nodes by token), made on this thread before it fetches every body's
-    // paths (the GPU's share is still running then), while the tables' thread is at work; without the records' leaf
-    // index, which the body preparation makes beside itself.
-    let mut made_src = None;
-    let mut items = Some(items);
-    let mut tables = if records_late && late_mode != "wait" {
-        let fetch = || {
-            let s = trace::span("tables: BodySrc (beside the tables)");
-            made_src = Some(BodySrc::with_items(&world, items.take()));
-            drop(s);
-            world.body_paths()
-        };
-        let (tables, bodies) = prepare_world_tables_beside(&world, &dump, &strips, cfg.threads, fetch, &early, pick);
-        if let Some(b) = bodies? {
-            world.bodies = Some(b);
-        }
-        tables
-    } else if records_late {
-        prepare_world_tables(&world, &dump, &strips, cfg.threads, &early, pick)
-    } else {
-        let (tables, bodies) =
-            prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
-        if let Some(b) = bodies? {
-            world.bodies = Some(b);
-        }
-        tables
-    };
-    drop(span_w);
-    let span_s = trace::span("tables: BodySrc");
-    let mut src = match made_src {
-        Some(src) => src?,
-        None => BodySrc::with_items(&world, items.take())?,
-    };
-    drop(span_s);
-    if let Some(pre) = &pre {
-        sc.notes.push(format!(
-            "flattened {} bodies ahead, beside the front's last stages: {:.1} ms",
-            pre.len(),
-            pre.ms
-        ));
+    let (mut tables, mut src, mut flat_ahead, bodies) =
+        tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
+    if let Some(b) = bodies {
+        world.bodies = Some(b);
     }
-    src.pre = pre;
+    // (`CONCORDE_RECORDS_LATE`, `tables.rs`.)
+    let records_late = std::env::var_os("CONCORDE_RECORDS_LATE").is_none_or(|v| v != "0");
+    drop(span_w);
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
     for (k, v) in &tables.stats.ms {
@@ -239,8 +193,20 @@ pub(crate) fn back(
             merged_old: &world.merged_old,
         };
         let (br, old) = (world.bodies.as_ref().filter(|_| beside), &world.merged_old);
-        match br {
-            Some(b) => std::thread::scope(|s| {
+        match (br, flat_ahead.take()) {
+            // Taken (and given the records but the block traits) beside the tables: the block traits now.
+            (Some(b), Some((flat, true))) => {
+                tables.add_body_records(&dump, sw, Some(b));
+                Ok(flat)
+            }
+            // Taken beside the tables: the block traits now, the records' leaf index beside them.
+            (Some(b), Some((flat, false))) => std::thread::scope(|s| {
+                let ix = s.spawn(move || concorde_check::prep::records::leaf_index(b, old));
+                tables.add_body_records(&dump, sw, Some(b));
+                src.leaf_rec = ix.join().expect("leaf index thread");
+                Ok(flat)
+            }),
+            (Some(b), None) => std::thread::scope(|s| {
                 let ix = s.spawn(move || concorde_check::prep::records::leaf_index(b, old));
                 let flat = tables.add_body_records_beside(&dump, sw, b, || {
                     prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
@@ -248,7 +214,8 @@ pub(crate) fn back(
                 src.leaf_rec = ix.join().expect("leaf index thread");
                 flat
             }),
-            None => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
+            (None, Some((flat, _))) => Ok(flat),
+            (None, None) => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
         }
     };
     if records_late && !beside {

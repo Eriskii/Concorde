@@ -7,18 +7,22 @@ mod bodies;
 pub mod deleg;
 pub mod deleg_body;
 mod facts_build;
+mod flat;
 pub mod flatten;
 pub mod for_await;
 pub mod locals;
 pub mod preflat;
 pub mod records;
 pub mod synth;
+mod tail;
 mod tait;
 
 pub use bodies::{
-    BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
-    prepare_defs, prepare_flat, prepare_sig_consts, resolve_flat, why,
+    BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
+    prepare_defs, prepare_sig_consts, resolve_flat, why,
 };
+use flat::PickedGuard;
+pub use flat::{Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
@@ -117,7 +121,7 @@ impl<T: ?Sized> Copy for Ro<'_, T> {}
 /// serial tail's scans use `threads` threads. The traits that block `use`s bring into scope come from the body
 /// records in `World::bodies`.
 pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usize) -> Prepared {
-    tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>, NO_EARLY, false).0.with(None)
+    tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>, NO_EARLY, None, false).0.with(None)
 }
 
 /// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
@@ -132,7 +136,7 @@ pub fn prepare_world_beside<E>(
     threads: usize,
     bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
 ) -> (Prepared, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies), NO_EARLY, false);
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), NO_EARLY, None, false);
     (p.with(None), r.expect("the body records were made"))
 }
 
@@ -148,7 +152,7 @@ const NO_EARLY: Keep = None;
 /// `prepare_world_beside`, with the solver world and the interner put into `early` (by the thread that built them, the
 /// moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared` once the
 /// caller takes them back.
-pub fn prepare_world_early<E, T: Send + Sync>(
+pub fn prepare_world_early<E, T: Send + Sync + Clone>(
     w: &World,
     dump: &Dump<'_>,
     strips: &[String],
@@ -157,7 +161,7 @@ pub fn prepare_world_early<E, T: Send + Sync>(
     early: &Early<T>,
     pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
 ) -> (Tables, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), false);
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), None, false);
     (p, r.expect("the body records were made"))
 }
 
@@ -165,7 +169,7 @@ pub fn prepare_world_early<E, T: Send + Sync>(
 /// `Facts::block_traits`) are left for `Tables::add_body_records`, once the caller has the records. So the tables do
 /// not wait for every body's paths (`concorde_front::World::body_paths`, on the GPU), and neither does body preparation
 /// until it puts the records onto the flat bodies (`prepare_flat`, then `resolve_flat`).
-pub fn prepare_world_tables<T: Send + Sync>(
+pub fn prepare_world_tables<T: Send + Sync + Clone>(
     w: &World,
     dump: &Dump<'_>,
     strips: &[String],
@@ -174,23 +178,28 @@ pub fn prepare_world_tables<T: Send + Sync>(
     pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
 ) -> Tables {
     type NoRecords = fn() -> Result<Option<BodyRes>, ()>;
-    tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), true).0
+    tables(w, dump, strips, threads, None::<NoRecords>, Some((early, pick)), None, true).0
 }
 
 /// `prepare_world_tables`, with `bodies` (every body's paths) run on this thread meanwhile, as `prepare_world_beside`
 /// runs it: the tables leave the traits of block `use`s to `Tables::add_body_records` all the same, so the caller can
 /// add them beside the body preparation. For a caller whose body records are made (or mostly made) by the time the
 /// tables are built: their wait and their fetch then take none of the tables' time.
-pub fn prepare_world_tables_beside<E, T: Send + Sync>(
+///
+/// With `picked`, the defs and what `pick` made of them go there before the tables' serial tail (`Picked`), so that
+/// `bodies` can do more beside the tail than fetch the records.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_world_tables_beside<E, T: Send + Sync + Clone>(
     w: &World,
     dump: &Dump<'_>,
     strips: &[String],
     threads: usize,
     bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
     early: &Early<T>,
+    picked: Option<&Picked<T>>,
     pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
 ) -> (Tables, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), true);
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)), picked, true);
     (p, r.expect("the body records were made"))
 }
 
@@ -258,16 +267,23 @@ impl Tables {
     }
 }
 
-/// `prepare_world`, or with `later`, `prepare_world_beside`; with `early`, the solver world and the interner go there;
-/// with `records_later`, the traits of block `use`s are left for `Tables::add_body_records`.
-#[allow(clippy::type_complexity)]
-fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnce(&Facts, &SWorld) -> T + Send>(
+/// `prepare_world`, or with `later`, `prepare_world_beside`; with `early`, the solver world and the interner go there
+/// (and with `picked`, the defs and `pick`'s result before the serial tail); with `records_later`, the traits of block
+/// `use`s are left for `Tables::add_body_records`.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn tables<
+    E,
+    F: FnOnce() -> Result<Option<BodyRes>, E>,
+    T: Send + Sync + Clone,
+    P: FnOnce(&Facts, &SWorld) -> T + Send,
+>(
     w: &World,
     dump: &Dump<'_>,
     strips: &[String],
     threads: usize,
     later: Option<F>,
     early: Option<(&Early<T>, P)>,
+    picked: Option<&Picked<T>>,
     records_later: bool,
 ) -> (Tables, Option<Result<Option<BodyRes>, E>>) {
     use concorde_cpu::trace::span;
@@ -319,6 +335,11 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let _s = span("prepare_world: assoc bound sites (beside)");
             synth::assoc_bound_sites(dump.0)
         });
+        let fn_sites = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: async and input attribute sites (beside)");
+            (tail::async_sites(dump.0), tail::input_attr_sites(dump.0))
+        });
         let tait_sites = sc.spawn(move || {
             let dump = dr;
             let _s = span("prepare_world: tait sites (beside)");
@@ -344,6 +365,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             // The whole wrappers move in (a closure would capture only the fields it names).
             let (w, dump) = (wr, dr);
             let (w, dump) = (w.0, dump.0);
+            // (Whatever happens before `pick`'s result is handed out, a waiter for it is released.)
+            let guard = PickedGuard(picked);
             let span_b = span("prepare_world: SWorld::build");
             let mut sworld = SWorld::build(dump);
             drop(span_b);
@@ -371,6 +394,18 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             (facts.sym_static, facts.sym_anon) = (sym_of("static"), sym_of("_"));
             let mut tcx = tcx.join().unwrap();
             drop(sp);
+            // What `pick` makes of the defs does not depend on the tail (it adds only stand-in defs of kind 0): made
+            // now, and handed out with the defs as they are for work beside the tail.
+            let picks = early.map(|(cell, pick)| {
+                let sp = span("prepare_world: pick");
+                let t = pick(&facts, &sworld);
+                if let Some(c) = picked {
+                    let _ = c.set(Some((sworld.defs.clone(), t.clone())));
+                }
+                drop(sp);
+                (cell, t)
+            });
+            drop(guard);
             let sp = span("prepare_world tail: join sites");
             let sites = (impl_sites.join().unwrap(), bound_sites.join().unwrap(), tait_sites.join().unwrap());
             drop(sp);
@@ -379,12 +414,15 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.2);
             drop(sp);
             let sp = span("prepare_world tail: ctor_sigs");
-            ctor_sigs(&facts, &mut sworld, &mut tcx);
+            tail::ctor_sigs(&facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
-            synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx);
-            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx);
+            drop(sp);
+            let sp = span("prepare_world tail: synth_async, synth_splat");
+            let (async_sites, input_attrs) = fn_sites.join().unwrap();
+            synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx, &async_sites);
+            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx, &input_attrs);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);
@@ -396,9 +434,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
             drop(sp);
-            match early {
-                Some((cell, pick)) => {
-                    let t = pick(&facts, &sworld);
+            match picks {
+                Some((cell, t)) => {
                     let _ = cell.set((sworld, tcx, t));
                     (facts, None)
                 }
@@ -543,41 +580,4 @@ fn body_traits(
         push(&mut out, im.def, im.trait_def);
     }
     (out, blocks)
-}
-
-/// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's
-/// `Fn*` builtins and `inst_sig` read `ty_of`), over the ADT's identity arguments.
-fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx) {
-    use concorde_ty::consts::{tk, ty};
-    for d in 0..w.defs.len() as u32 {
-        if f.ctor[d as usize] != 1 || !matches!(w.kind(d), dk::STRUCT | dk::VARIANT) {
-            continue;
-        }
-        let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };
-        let Some(params) = f.param_defs.get(&adt) else {
-            if w.gen_total[adt as usize] != 0 {
-                continue;
-            }
-            // No generics.
-            let fields = f.fields.get(&d).cloned().unwrap_or_default();
-            let mut l = vec![0u32];
-            l.extend(fields.iter().map(|&x| w.ty_of[x as usize]));
-            l.push(tcx.adt(adt, &[]));
-            let lid = tcx.intern_list(&l);
-            w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, lid, 0);
-            continue;
-        };
-        if f.const_params.contains_key(&adt) || params.len() != w.gen_total[adt as usize] as usize {
-            continue;
-        }
-        let ident: Vec<u32> =
-            params.iter().map(|&p| tcx.mk(tk::PARAM, f.param_index[&p], w.defs[p as usize].name)).collect();
-        let fields = f.fields.get(&d).cloned().unwrap_or_default();
-        let mut l = vec![0u32];
-        l.extend(fields.iter().map(|&x| w.ty_of[x as usize]));
-        l.push(tcx.adt(adt, &ident));
-        let lid = tcx.intern_list(&l);
-        w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, lid, 0);
-    }
-    let _ = ty::UNIT;
 }

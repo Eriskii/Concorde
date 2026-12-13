@@ -26,6 +26,9 @@ pub struct FuncBuilder<'m> {
     huge_end: u64,
 }
 
+/// The frame size from which the prologue probes the stack (the guard page's: 16 KiB).
+pub const PROBE_MIN: u64 = 16 << 10;
+
 fn tysize(ty: u8) -> u32 {
     1 << TY_LOG2[ty as usize]
 }
@@ -395,7 +398,8 @@ impl<'m> FuncBuilder<'m> {
             panic!("{e}");
         }
         let size = ((self.frame as u64).max(self.huge_end) + 15) & !15;
-        // A frame of 16 MiB or more: the prologue's and the frame addresses' long forms (`IR.md`, "Frame and slots").
+        // A frame of 16 MiB or more: the frame addresses' long forms; of 16 KiB or more, the prologue's, which probes
+        // the stack (`IR.md`, "Frame and slots").
         if size >= 1 << 24 {
             let end = self.m.n_ops;
             for op in &mut self.m.ops.as_mut_slice()[self.prologue + 1..end] {
@@ -403,6 +407,8 @@ impl<'m> FuncBuilder<'m> {
                     op.flags = 1;
                 }
             }
+        }
+        if size >= PROBE_MIN {
             let p = &mut self.m.ops.as_mut_slice()[self.prologue];
             (p.flags, p.a, p.b) = (1, size as u32, (size >> 32) as u32);
         } else {

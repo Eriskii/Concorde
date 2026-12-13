@@ -104,6 +104,40 @@ fn pick(n: u64) -> E {
     }
 }
 
+struct Checked(u64, &'static str);
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        assert_eq!(self.0, 22, "{}", self.1);
+        log(format!("dropped {}", self.1));
+    }
+}
+
+#[allow(dead_code)]
+struct Outer {
+    c: Checked,
+    a: u64,
+    pad: [u64; 4],
+}
+
+// A value being made where the result goes, abandoned by a `return` (or `break`) inside it: its parts are dropped
+// before the other value is stored there.
+#[allow(unreachable_code)]
+fn nested_return(early: bool) -> Result<Outer, (u64, [u64; 4])> {
+    if early {
+        return Ok(Outer { c: Checked(22, "ret"), a: return Err((32, [1; 4])), pad: [0; 4] });
+    }
+    Ok(Outer { c: Checked(22, "tail"), a: return Err((33, [2; 4])), pad: [0; 4] })
+}
+
+#[allow(unreachable_code)]
+fn nested_break() -> Outer {
+    let v = 'b: {
+        Outer { c: Checked(22, "blk"), a: break 'b Outer { c: Checked(22, "brk"), a: 5, pad: [3; 4] }, pad: [0; 4] }
+    };
+    v
+}
+
 fn main() {
     // Plain lets and tails.
     let a = big(1);
@@ -196,6 +230,13 @@ fn main() {
         total += hold.a.1[0] + hold.c.1[3];
     }
     println!("{total} {:?}", take_log().len());
+
+    let r1 = nested_return(true).err().map(|e| e.0);
+    let r2 = nested_return(false).err().map(|e| e.0);
+    let b = nested_break();
+    println!("{r1:?} {r2:?} {} {:?}", b.a, take_log());
+    drop(b);
+    println!("{:?}", take_log());
 
     // Large values in a thread.
     let t = std::thread::Builder::new()

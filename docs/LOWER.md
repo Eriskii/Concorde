@@ -1190,7 +1190,9 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
   passes as the callee's copy, `built_args`), and `write_box_via_move(b, x)` (`vec![..]`: `x` made in the box, as
   rustc's MIR building does). The place must be the value's final one that nothing reads or borrows before the
   expression is done, the expression must have no adjustments, and the value must not be a scalar; a part made in place
-  is a drop entry while the later parts are made (`hold_part`), as before. `store_v` copies nothing when the value is
+  is a drop entry while the later parts are made (`hold_part`), as before; a `return` or `break` inside a value being
+  made at the place it would store to (`Ok(Foo { x: Bar(..), a: return Err(..) })`, `'b: { S { a, b: break 'b .. } }`)
+  makes its own value elsewhere and stores it after the parts are dropped (`parts_in`). `store_v` copies nothing when the value is
   already at its place (`same_pl`, also through a pointer now). Off in coroutine bodies (their layouts are rustc's,
   measured from the objects the body makes). `CONCORDE_DEST=0` turns it off. Std hello: 2,511,676 -> 2,367,167 ops,
   executable 6.33 -> 5.93 MB, lowering time unchanged (39.7 vs 40.0 ms, medians of 7 interleaved, under load).
@@ -1198,6 +1200,10 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
   result's place is zeroed (with `memset` from 256 bytes, `place.rs` `zero`); unoptimized, the call held two copies of
   the value. `[x; N]` fills the rest with `memset` when the element is a byte or an integer literal zero
   (`[0u8; u32::MAX as usize]` was a loop of four billion copies).
+- **Stack probes** (codegen `IR.md`, the prologue's long form): a frame of 16 KiB or more probes the stack every 4 KiB
+  on the way down, as rustc's builds do, so a frame larger than the guard page faults in it and std reports the
+  overflow (`abi/stack-probes`: its 1 MiB `MaybeUninit::uninit()` local, made in place, is never written, so nothing
+  touched the frame before).
 - **Huge frames** (`Base::Huge`, `place.rs` `HUGE`): an object of 16 MiB or more goes to an area above the far area
   (`FuncBuilder::reserve_huge`), so the frame may pass 4 GiB; frame addresses past 16 MiB and prologues of 16 MiB or more
   take their long forms (codegen `IR.md`; the interpreter runs the long prologue). Objects must start below 4 GiB (one
@@ -1213,6 +1219,23 @@ Regression programs m4 `f74_values_in_place`, `f75_static_cycles`, `f76_extern_s
   copies; `mem::zeroed`; `write_box_via_move`). Std hello: 34,174 functions walked (38,795 before), all equal. Check
   mode now rolls back the relocations a walk added (a walk that did not follow the lowerer left them pointing into the
   lowerer's data).
+- **Stack colouring** (`colour.rs`, m4 `f77_stack_colouring`): a function (no coroutine body) whose frame objects of
+  more than 16 bytes pass 32 KiB (`CONCORDE_COLOUR_MIN`; `CONCORDE_COLOUR=0` turns it off) is lowered again with those
+  objects tracked as a coroutine body's are (`CoroFx` of flavor `COLOUR`: `Base::Obj`, `coro_live.rs`'s events; `in_coro`
+  tells a real coroutine body), and at its end the objects whose address never escapes (no `EV_BORROW`) get room by
+  liveness: an object is live from a write to the last read after it, over the rebuilt control flow (`body_flow`); two
+  objects conflict when one is written while the other is live after the write, or both are live at the entry; room is
+  given largest first at the lowest offset no conflicting object overlaps. A borrowed object keeps room of its own. An
+  address used later than where it is computed is a borrow when colouring (`addr_deferred`: a C call's by-pointer
+  aggregate, an LLVM intrinsic's operands, a byte comparison); the copies a call's arguments are and its result buffer
+  are read again at the call (`emit_call`), and an object made in place is not copied onto itself (`store_v`). A
+  colouring that fails lowers the function a third time as before (`CONCORDE_COLOUR_LOG=1` says why;
+  `CONCORDE_COLOUR_DEBUG=1` prints each coloured function's objects, room, conflicts and events;
+  `CONCORDE_COLOUR_ONLY=name|name` limits it). The flat walk stops where the lowerer colours (and at an object of
+  `HUGE` bytes). Frames for a 32 KiB message: the `zero::Channel::send` closure 362 -> 133 KB, `zero::read` 263 -> 99
+  KB, `mpmc::send` 132 -> 66 KB. M1-M8 and 800 sampled tests/ui cases pass with every function coloured
+  (`CONCORDE_COLOUR_MIN=0`; but `macros/proc_macro` and `proc-macro/macro-quote-cond`, whose proc-macro host traps with
+  main's build too).
 - **Statics are read lazily in const evaluation** (`ceval.rs` `run`, `interp.rs` `State::pending`): the statics the
   scratch code addresses are evaluated when the run first reads one (the read stops the run before its op, which runs
   again once the value is installed), not before the run. Statics that only take each other's addresses (`static A:

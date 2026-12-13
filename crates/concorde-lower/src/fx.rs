@@ -311,6 +311,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         let init_blk = b.new_block();
         let body_blk = b.new_block();
         let unwinds = b.m.personality.is_some();
+        // Lowered again for colouring (`colour.rs`): its objects are tracked, its control flow rebuilt at the end.
+        let coro = cx.colour_retry.then(|| {
+            b.placed = Some(vec![]);
+            Box::new(CoroFx::colour())
+        });
         Fx {
             cx,
             b,
@@ -376,16 +381,53 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             level_stack: vec![],
             nounwind: false,
             terminate: [None; 2],
-            coro: None,
+            coro,
             dest: None,
             sret_dst: None,
             built_args: vec![],
         }
     }
 
-    /// Lowers instance `key` into function `fid` (`with_far_retry`).
+    /// Lowers instance `key` into function `fid` (`with_far_retry`). A function (no coroutine body) whose frame objects
+    /// pass `colour::colour_min` is lowered again for colouring (`colour.rs`), and a third time as before if that fails.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let far0 = std::mem::take(&mut cx.far_peak);
+        let r = Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid));
+        let far = std::mem::replace(&mut cx.far_peak, far0);
+        let colour = r.is_ok()
+            && !cx.ceval.mode
+            && !matches!(key.kind, kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM)
+            && crate::colour::colour_min().is_some_and(|min| far >= min)
+            && std::env::var("CONCORDE_COLOUR_ONLY").ok().is_none_or(|p| {
+                let name = crate::worklist::describe(cx, &key);
+                if p.contains('|') { p.split('|').any(|x| x == name) } else { name.contains(&p) }
+            });
+        if !colour {
+            return r;
+        }
+        // (The references the plain lowering logged stay: the same, in the same order, `refs.rs`.)
+        (m.n_ops, m.n_blocks, m.bound_words) = saved;
+        cx.colour_retry = true;
+        let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+        }));
+        cx.colour_retry = false;
+        match rc {
+            Ok(Ok(())) => Ok(()),
+            e => {
+                if std::env::var_os("CONCORDE_COLOUR_LOG").is_some() {
+                    let why = match &e {
+                        Ok(Err(e)) => e.clone(),
+                        Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".into()),
+                        _ => String::new(),
+                    };
+                    eprintln!("[colour] {}: not coloured: {why}", crate::worklist::describe(cx, &key));
+                }
+                (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+            }
+        }
     }
 
     /// Runs `f`, which lowers one function into `m`. A function whose slots end up out of direct reach (more than
@@ -499,7 +541,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         let _p = crate::prof::span(crate::prof::sp::FINISH);
         self.b.trap();
         self.b.block();
-        if self.coro.is_some() {
+        if self.in_coro() {
             self.coro_dispatch()?;
         }
         self.emit_panics()?;
@@ -514,6 +556,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.b.br(self.body_blk);
         self.b.block();
+        self.cx.far_peak = self.cx.far_peak.max(self.far_size);
         if self.far_size > 0 {
             let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
             for &i in &self.far_ops {
@@ -527,7 +570,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 op.a = u32::try_from(base + op.a as u64).map_err(|_| "a frame address past 4 GiB")?;
             }
         }
-        if self.coro.is_some() {
+        if self.colouring() {
+            self.colour_finish()?;
+        } else if self.coro.is_some() {
             self.coro_finish()?;
         }
         self.b.finish();

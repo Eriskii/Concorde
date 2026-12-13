@@ -185,6 +185,11 @@ impl Asm {
         self.raw(w, format!("add {}, {}, {}, uxtx", base(rd), base(rnn), rn(true, rm)))
     }
 
+    /// `cmp sp, xm` (`subs xzr, sp, xm, uxtx`).
+    pub fn cmp_sp(&mut self, rm: u32) -> &mut Self {
+        self.raw(0xEB20_63FF | (rm << 16), format!("cmp sp, {}", rn(true, rm)))
+    }
+
     /// `sub xd|sp, xn|sp, xm, uxtx` (extended register).
     pub fn sub_ext(&mut self, rd: u32, rnn: u32, rm: u32) -> &mut Self {
         let w = 0xCB20_6000 | (rm << 16) | (rnn << 5) | rd;

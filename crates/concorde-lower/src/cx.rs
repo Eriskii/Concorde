@@ -76,6 +76,10 @@ pub struct Cx<'a> {
     pub global_alloc: Option<Option<u32>>,
     /// `core::mem::zeroed`, once looked up (`Fx::special_item`).
     pub zeroed_def: Option<Option<u32>>,
+    /// The function being lowered is lowered again for colouring (`colour.rs`), and the largest far area of a function
+    /// finished since `Fx::lower_key` began (what decides that).
+    pub colour_retry: bool,
+    pub far_peak: u32,
     /// Per fn def, whether it cannot unwind (`cannot_unwind`).
     pub nounwind: FxMap<u32, bool>,
     /// In a phase-B shard (`shards.rs`): the roots and this shard's index. A root is only declared where it is

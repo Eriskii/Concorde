@@ -122,6 +122,8 @@ pub struct Fb<'w, 'c, 'a> {
     /// `Fx::sret_dst`: the result type of the call being made with its result's place given (the walk stops where
     /// the lowerer's `emit_call` would take it: its call instruction always makes its own).
     pub sret_dst: Option<u32>,
+    /// `Fx::far_size`, as the objects are made.
+    pub far: u32,
 }
 
 /// The node kinds the walk may meet: a body with any other stops it before its first query (most bodies the walk
@@ -218,6 +220,15 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     fn ins(&mut self, opc: u32, w: &[u32], bytes: u32) -> B<u32> {
         self.budget(bytes)?;
+        // `Fx::obj`'s far area: past `colour_min` the lowerer lowers the function again for colouring; an object of
+        // `HUGE` bytes goes to its huge area.
+        if opc == op::OBJ && w[0] > 16 {
+            let a = w[1].max(8);
+            self.far = self.far.next_multiple_of(a) + w[0];
+            if w[0] >= crate::place::HUGE || crate::colour::colour_min().is_some_and(|min| self.far >= min) {
+                return Err(bail!());
+            }
+        }
         if self.p.n_instr() + 1 >= twin::MAX_INSTR || self.p.cur_words() + w.len() as u32 + 1 > twin::MAX_FN_WORDS {
             return Err(bail!());
         }
@@ -315,6 +326,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             loops: vec![],
             dest: None,
             sret_dst: None,
+            far: 0,
         };
         fb.callees_covered()?;
         fb.lower_item(key.def)

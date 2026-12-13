@@ -55,17 +55,17 @@ fn is_term(code: u8) -> bool {
 }
 
 /// Bitset helpers over `u64` words.
-fn bit(s: &[u64], i: usize) -> bool {
+pub(crate) fn bit(s: &[u64], i: usize) -> bool {
     s[i / 64] >> (i % 64) & 1 != 0
 }
-fn set(s: &mut [u64], i: usize) {
+pub(crate) fn set(s: &mut [u64], i: usize) {
     s[i / 64] |= 1 << (i % 64);
 }
-fn clr(s: &mut [u64], i: usize) {
+pub(crate) fn clr(s: &mut [u64], i: usize) {
     s[i / 64] &= !(1 << (i % 64));
 }
 /// `a |= b`; whether `a` changed.
-fn union(a: &mut [u64], b: &[u64]) -> bool {
+pub(crate) fn union(a: &mut [u64], b: &[u64]) -> bool {
     let mut ch = false;
     for (x, &y) in a.iter_mut().zip(b) {
         let n = *x | y;
@@ -98,12 +98,12 @@ enum Fold {
 }
 
 /// The body's control flow: op ranges, and for each block the edges that leave it (at which op).
-struct Flow {
-    ops: Vec<Op>,
+pub(crate) struct Flow {
+    pub ops: Vec<Op>,
     /// Absolute index of `ops[0]`.
-    base: usize,
+    pub base: usize,
     /// Block op ranges (relative), by start.
-    blocks: Vec<(usize, usize)>,
+    pub blocks: Vec<(usize, usize)>,
     /// Block id -> block index (placed blocks; the logical targets of suspensions are resolved by `targets`).
     of_id: FxMap<u32, usize>,
     /// Save block id -> (resume block, drop path block).
@@ -112,7 +112,7 @@ struct Flow {
 
 impl Flow {
     /// The blocks control reaches through an edge to block `id`.
-    fn targets(&self, id: u32, out: &mut Vec<usize>) {
+    pub fn targets(&self, id: u32, out: &mut Vec<usize>) {
         out.clear();
         if let Some(&(r, d)) = self.logical.get(&id) {
             out.extend(self.of_id.get(&r).copied());
@@ -123,7 +123,7 @@ impl Flow {
     }
 
     /// The block id an op leaves for, if any, and whether it ends the block.
-    fn exit(op: &Op) -> (Option<u32>, bool) {
+    pub fn exit(op: &Op) -> (Option<u32>, bool) {
         match op.code {
             OP_BR => (Some(op.a), true),
             OP_JMPNZ | OP_JMPZ => (Some(op.b), false),
@@ -289,28 +289,7 @@ impl Fx<'_, '_, '_> {
         if c.too_aligned {
             return Err("a coroutine local aligned to more than 16 bytes".into());
         }
-        let first = self.b.first_op();
-        let end = self.b.m.n_ops;
-        let ops: Vec<Op> = self.b.m.ops.as_slice()[first..end].to_vec();
-        let mut placed = self.b.placed.clone().unwrap_or_default();
-        placed.push((Block(u32::MAX), first));
-        let mut starts: Vec<usize> = placed.iter().map(|p| p.1 - first).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        let blocks: Vec<(usize, usize)> =
-            starts.iter().enumerate().map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(ops.len()))).collect();
-        let mut of_id = FxMap::default();
-        for &(b, at) in &placed {
-            if b.0 != u32::MAX {
-                of_id.insert(b.0, starts.binary_search(&(at - first)).unwrap());
-            }
-        }
-        let mut logical = FxMap::default();
-        for k in 0..c.saves.len() {
-            logical.insert(c.saves[k].0.0, (c.resumes[k].0, c.drop_paths[k].0));
-        }
-        let flow = Flow { ops, base: first, blocks, of_id, logical };
-        let entry = starts.binary_search(&0).unwrap();
+        let (flow, entry) = self.body_flow();
         let an = match Analysis::run(self, &flow, entry) {
             Ok(a) => a,
             Err(e) => {
@@ -376,6 +355,34 @@ impl Fx<'_, '_, '_> {
             }
         }
         self.coro_patch(&flow, &an, &lay)
+    }
+
+    /// The control flow of the body lowered so far (its blocks as placed, `FuncBuilder::placed`), each suspension
+    /// point leading to where it resumes and to its drop path; and the entry block.
+    pub(crate) fn body_flow(&self) -> (Flow, usize) {
+        let c = self.coro.as_ref().unwrap();
+        let first = self.b.first_op();
+        let end = self.b.m.n_ops;
+        let ops: Vec<Op> = self.b.m.ops.as_slice()[first..end].to_vec();
+        let mut placed = self.b.placed.clone().unwrap_or_default();
+        placed.push((Block(u32::MAX), first));
+        let mut starts: Vec<usize> = placed.iter().map(|p| p.1 - first).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let blocks: Vec<(usize, usize)> =
+            starts.iter().enumerate().map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(ops.len()))).collect();
+        let mut of_id = FxMap::default();
+        for &(b, at) in &placed {
+            if b.0 != u32::MAX {
+                of_id.insert(b.0, starts.binary_search(&(at - first)).unwrap());
+            }
+        }
+        let mut logical = FxMap::default();
+        for k in 0..c.saves.len() {
+            logical.insert(c.saves[k].0.0, (c.resumes[k].0, c.drop_paths[k].0));
+        }
+        let entry = starts.binary_search(&0).unwrap();
+        (Flow { ops, base: first, blocks, of_id, logical }, entry)
     }
 
     /// Points every object address at its place, gives the tag stores the tag's type, folds the branches on known

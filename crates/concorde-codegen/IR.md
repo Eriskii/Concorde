@@ -66,8 +66,10 @@ low   +--------------------+  <- sp (16-byte aligned)
 
 The `Prologue` op carries the frame size `a` (multiple of 16, < 16 MiB) and emits
 `stp x29,x30,[sp,-16]!; mov x29,sp; sub sp,sp,#a`. Its long form (`sub` 1, `FuncBuilder::finish` picks it for a frame
-of 16 MiB or more) takes the size `a | b << 32` into `x16` (`movz`/`movk`) and subtracts that: frames past 4 GiB
-(`huge-stacks`' `[u8; u32::MAX as usize]` local; `FuncBuilder::reserve_huge`). Ret emits `mov sp,x29; ldp x29,x30,[sp],16; ret`, so the
+of 16 KiB or more, `PROBE_MIN`) takes the size `a | b << 32` into `x16` (`movz`/`movk`), sets `x17` to the new `sp`,
+and moves `sp` down 4 KiB at a time storing a zero at each step (rustc's inline stack probes: a frame larger than
+the 16 KiB guard page cannot jump over it, so an overflow faults in the guard and std reports it), then the last
+word: frames past 4 GiB too (`huge-stacks`' `[u8; u32::MAX as usize]` local; `FuncBuilder::reserve_huge`). Ret emits `mov sp,x29; ldp x29,x30,[sp],16; ret`, so the
 epilogue needs no frame size, and incoming stack arguments are at `[x29, #16 + 8k]` regardless of frame size.
 x29 always forms a standard frame chain, so `lldb`/backtraces work and compact-unwind "frame" encoding applies.
 
@@ -393,8 +395,7 @@ mmap in the driver's path, nothing written after hashing). Still different from 
 - **Aggregate ABI.** Lowering, not codegen: Rust ABI is ours (internal convention, by-pointer/sret for > 2 words);
   `extern "C"` structs follow AAPCS64 (HFA in `d` registers, <= 16 bytes in `x` pairs, larger by reference), which
   only needs more `Arg`/`ParamF` placement by the frontend.
-- **Large frames.** Probing for frames > one guard page (a frame past the guard page writes beyond it unprobed: a
-  stack overflow can be a `SIGSEGV` instead of std's message), far slot addressing (above).
+- **Large frames.** Probing (the prologue's long form) and far slot addressing: done, above.
 - **128-bit division/shifts, `memcpy` > 32 KiB, jump tables**: stencils or libcalls as listed above.
 - **Known limits of the new pieces:** TLV alignment above 16; `I128` `AtomicCas` needs its slots below 4 KiB; `I128` atomic load/store use `casp` (a write, so not for read-only memory); named narrow stack arguments of C calls.
 

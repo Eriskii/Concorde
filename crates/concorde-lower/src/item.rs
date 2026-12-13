@@ -459,7 +459,7 @@ impl Fx<'_, '_, '_> {
     /// the value on the stack (`init-large-type`, a `[u8; 1 << 20]` in a thread of 2 MiB; `vec![zeroed::<[u8; N]>()]`
     /// on a smaller stack than the array). `assert_zero_valid` panics nowhere here (`intrinsic`).
     pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        if !vals.is_empty() || args.len() != 1 || self.coro.is_some() || !crate::expr::dest_on() {
+        if !vals.is_empty() || args.len() != 1 || self.in_coro() || !crate::expr::dest_on() {
             return Ok(None);
         }
         let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {

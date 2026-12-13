@@ -52,6 +52,25 @@ impl<'m> Fx<'_, '_, 'm> {
         live.into_iter().map(|x| x.1).collect()
     }
 
+    /// Whether a part of a value being made (`arg_ents`: a field made in its place, `hold_part`) lies in the `n` bytes
+    /// at `p`.
+    pub fn parts_in(&self, p: Pl, n: u32) -> bool {
+        use crate::fx::Base;
+        self.arg_ents.iter().any(|e| {
+            let (a, b) = (e.pl, p);
+            let (x, y) = match (a.b, b.b) {
+                (Base::Fr(x), Base::Fr(y)) | (Base::Far(x), Base::Far(y)) => (x + a.off, y + b.off),
+                (Base::Ptr(s), Base::Ptr(t)) | (Base::Obj(s), Base::Obj(t)) | (Base::Huge(s), Base::Huge(t))
+                    if s == t =>
+                {
+                    (a.off, b.off)
+                }
+                _ => return false,
+            };
+            x >= y && x < y + n.max(1)
+        })
+    }
+
     /// Drops what a jump out of a loop or labeled block leaves (`ents_from`), without removing anything.
     pub fn drop_exit(&mut self, depth: usize, marks: (usize, usize)) -> R<()> {
         let ents = self.ents_from(depth, marks);
@@ -92,7 +111,7 @@ impl<'m> Fx<'_, '_, 'm> {
         if self.temps.is_empty()
             && self.arg_ents.is_empty()
             && self.scopes.iter().all(|s| s.is_empty())
-            && self.coro.is_none()
+            && !self.in_coro()
         {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
@@ -140,7 +159,7 @@ impl<'m> Fx<'_, '_, 'm> {
     /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
     fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
         use crate::expr::V;
-        if self.coro.is_some() || !crate::expr::dest_on() || !self.takes_dest(a) {
+        if self.in_coro() || !crate::expr::dest_on() || !self.takes_dest(a) {
             return self.expr_t(a);
         }
         let t = self.nty(a)?;
@@ -224,8 +243,10 @@ impl<'m> Fx<'_, '_, 'm> {
             }
             self.b.place(blk);
             self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
-            if self.coro.is_some() {
+            if self.in_coro() {
                 self.coro_set_state(crate::coro::POISONED);
+            }
+            if self.coro.is_some() {
                 self.coro_dead_all_but(&live);
             }
             self.b.br(next);

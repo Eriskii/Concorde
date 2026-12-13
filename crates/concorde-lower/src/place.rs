@@ -37,7 +37,11 @@ impl Fx<'_, '_, '_> {
         let align = align.max(1);
         // In a coroutine body an object lives in the coroutine when it is live across a suspension, else in the frame
         // (`coro_live.rs` decides when the body is finished).
-        if let Some(c) = self.coro.as_mut() {
+        if let Some(c) = self
+            .coro
+            .as_mut()
+            .filter(|c| c.flavor != crate::colour::COLOUR || (size > 16 && size < HUGE && align <= 16))
+        {
             if align > 16 {
                 c.too_aligned = true;
             }
@@ -167,7 +171,7 @@ impl Fx<'_, '_, '_> {
     pub fn zero(&mut self, p: Pl, n: u32) {
         // (A large value with `memset`: one store per word is code the size of the value. Not in a coroutine body,
         // whose analysis sees each store.)
-        if n > 256 && self.coro.is_none() {
+        if n > 256 && !self.in_coro() {
             let a = self.addr_as(p, self.write_kind(p, n));
             let z = self.konst(TY_I8, 0);
             let len = self.konst(TY_I64, n as u64);

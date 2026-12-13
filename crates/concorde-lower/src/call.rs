@@ -92,6 +92,12 @@ impl Fx<'_, '_, '_> {
         } else {
             None
         };
+        // (When colouring, the objects of by-pointer arguments and of the result: the call reads and writes them,
+        // `colour.rs`.)
+        let mut arg_objs: Vec<u32> = vec![];
+        if let Some(Pl { b: crate::fx::Base::Obj(o), .. }) = rpl {
+            arg_objs.push(o);
+        }
         for &(v, t) in vals {
             let tl = self.tl(t)?;
             match Abi::of(&tl) {
@@ -106,6 +112,9 @@ impl Fx<'_, '_, '_> {
                     self.built_args.swap_remove(i);
                     let a = self.addr_as(q, crate::coro_live::EV_USE);
                     args.push((TY_PTR, a));
+                    if let crate::fx::Base::Obj(o) = q.b {
+                        arg_objs.push(o);
+                    }
                 }
                 Abi::Ind => {
                     // A copy the callee owns: it reads it during the call (`EV_USE`).
@@ -113,6 +122,9 @@ impl Fx<'_, '_, '_> {
                     self.store_v(p, v, &tl);
                     let a = self.addr_as(p, crate::coro_live::EV_USE);
                     args.push((TY_PTR, a));
+                    if let crate::fx::Base::Obj(o) = p.b {
+                        arg_objs.push(o);
+                    }
                 }
             }
         }
@@ -133,12 +145,17 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         if tail {
-            return self.tail_call(target, &args, vals, ret, rpl);
+            return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
         }
         let r = match target {
             Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
             Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
         };
+        if self.colouring() {
+            for o in arg_objs {
+                self.coro_event(crate::coro_live::EV_USE, o);
+            }
+        }
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
             self.b.block();
@@ -164,7 +181,15 @@ impl Fx<'_, '_, '_> {
     /// replaces this frame (`TailCall`: the arguments in registers, the result where this function's caller wants
     /// it). When an argument lives in this frame (a by-pointer copy, a stack word) or the result would, it is an
     /// ordinary call (without a landing pad: the drops are done) whose result is returned.
-    fn tail_call(&mut self, target: Target, args: &[(u8, Slot)], vals: &[(V, u32)], ret: u32, rpl: Option<Pl>) -> R<V> {
+    fn tail_call(
+        &mut self,
+        target: Target,
+        args: &[(u8, Slot)],
+        vals: &[(V, u32)],
+        ret: u32,
+        rpl: Option<Pl>,
+        arg_objs: &[u32],
+    ) -> R<V> {
         let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
         let in_frame = rpl.is_some()
             || concorde_codegen::builder_ext::arg_places(&tys).1 > 0
@@ -191,6 +216,12 @@ impl Fx<'_, '_, '_> {
             Target::Indirect(p) => self.b.call_ind(p, args, rty),
         };
         self.unwind_override = saved;
+        // (When colouring, the call reads its arguments' objects and writes its result's: `emit_call`.)
+        if self.colouring() {
+            for &o in arg_objs {
+                self.coro_event(crate::coro_live::EV_USE, o);
+            }
+        }
         let v = match (rabi, r, rpl) {
             (Abi::Ind, _, Some(p)) => V::Mem(p),
             (Abi::W8 | Abi::W16, Some(s), _) => {

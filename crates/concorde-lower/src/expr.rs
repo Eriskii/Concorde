@@ -88,7 +88,11 @@ impl Fx<'_, '_, '_> {
             V::Zst => {}
             V::Sc(s, ty) => self.st(dst, ty, s),
             V::Mem(src) => {
-                if !same_pl(dst, src) {
+                // (When colouring, an object made in place is not copied onto itself either: the copy's write would
+                // end the liveness of what was made there, `colour.rs`.)
+                let same_obj = matches!((dst.b, src.b), (Base::Obj(x), Base::Obj(y)) if x == y && dst.off == src.off)
+                    && self.colouring();
+                if !same_pl(dst, src) && !same_obj {
                     self.copy(dst, src, tl.size);
                 }
             }
@@ -430,7 +434,7 @@ impl Fx<'_, '_, '_> {
     pub fn expr_dest(&mut self, n: u32, dst: Option<Pl>) -> R<(V, u32)> {
         let saved = self.dest.take();
         if let Some(d) = dst
-            && self.coro.is_none()
+            && !self.in_coro()
             && dest_on()
             && self.tb.adj.get(&n).is_none_or(|a| a.is_empty())
         {

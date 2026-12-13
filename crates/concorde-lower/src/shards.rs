@@ -182,6 +182,8 @@ fn start_cx<'a>(
         check_ms: 0.0,
         global_alloc: None,
         zeroed_def: None,
+        colour_retry: false,
+        far_peak: 0,
         nounwind: FxMap::default(),
         owners,
         ext_funcs: vec![],

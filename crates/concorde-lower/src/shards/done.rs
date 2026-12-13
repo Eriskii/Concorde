@@ -2,6 +2,7 @@
 //! then the merge itself, the replay of what `main` reaches and the counts (`merged`).
 
 use super::*;
+use std::sync::OnceLock;
 
 /// What a shard hands back when no work is left.
 pub(super) struct Out {
@@ -215,7 +216,12 @@ pub(super) fn merged(
     let rest_ref = &rest;
     // On a prior lowering (`prior.rs`), what its functions reference comes from its logs, after the shards'.
     let prior = cx.prior.map(|p| &p.prior);
+    let shared = SymShared::of(cx);
     let replay = move |shifts: &[Shift], n_funcs: usize| {
+        // What the executable keeps is what `main` reaches but some 200 functions: their symbols are made from as soon
+        // as the replay below has found them, by threads started now. (If the replay panics, the namer's drop lets them
+        // go.)
+        let namer = Namer::start(named, shifts, shared);
         let _span = trace::span("lower: what main reaches (replay, beside the merge)");
         let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; n_funcs];
         if let Some(p) = prior {
@@ -244,9 +250,11 @@ pub(super) fn merged(
             init_of.entry(def).or_insert(f);
         }
         let (reached, statics) = crate::refs::replay(n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
-        (reached, statics, init_of, lowered)
+        drop(_span);
+        namer.reached(reached.clone());
+        (reached, statics, init_of, lowered, namer)
     };
-    let (merged, (reached, statics, init_of, lowered)) =
+    let (merged, (reached, statics, init_of, lowered, namer)) =
         merge::merge(m, base, &apps, &order, ro, flat_out, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
     let mut ext_calls = merged.ext_calls;
@@ -397,79 +405,180 @@ pub(super) fn merged(
     } else {
         std::mem::forget(dead);
     }
-    // Each shard's instances by merged id, for naming the ones the executable keeps.
-    let namer = Namer {
-        shards: named
-            .into_iter()
-            .zip(&shifts)
-            .map(|((tcx, mangle, keys), sh)| (tcx, mangle, keys.into_iter().map(|(f, k)| (sh.func(f), k)).collect()))
-            .collect(),
-    };
     Ok(Lowered { names, inits, namer, kept })
 }
 
 /// The shards' interners with the instances each lowered (merged function id, key): the symbols of those the
-/// executable keeps are made with the interner that has their arguments (`mangle.rs`).
+/// executable keeps are made with the interner that has their arguments (`mangle.rs`). Those of what `main` reaches
+/// (all but a few of what the executable keeps) are made beside the merge, as soon as the replay has found them
+/// (`Namer::start`); the rest when what the executable keeps is known (`name`).
 pub(crate) struct Namer {
     shards: Vec<NamerShard>,
+    /// The thread naming what `main` reaches, and what it reaches (by merged id).
+    early: Option<std::thread::JoinHandle<Vec<(NamerShard, Symbols)>>>,
+    reached: Arc<OnceLock<Vec<bool>>>,
 }
 
 /// A shard's interner, its naming cache, the instances it lowered (merged id, key).
 type NamerShard = (Tcx, crate::mangle::Cache, Vec<(u32, Key)>);
 
-/// What a naming thread reads of the lowering context (the facts, world, sessions and expander, which nothing writes
-/// meanwhile).
-struct SendCx<'c, 'a>(&'c Cx<'a>);
-// SAFETY: the threads only read these tables while the context's owner waits for them.
-unsafe impl Send for SendCx<'_, '_> {}
-unsafe impl Sync for SendCx<'_, '_> {}
+/// Symbols by merged function id.
+type Symbols = Vec<(u32, Box<str>)>;
 
-impl<'c, 'a> SendCx<'c, 'a> {
-    /// The context (a method, so that a closure captures the whole wrapper, not its field).
-    fn get(&self) -> &'c Cx<'a> {
-        self.0
+/// What naming reads besides a shard's interner and cache (`mangle::SymCx`): the tables every context shares, which
+/// nothing writes while lowering runs.
+#[derive(Clone)]
+pub(super) struct SymShared<'a> {
+    f: &'a Facts,
+    w: &'a World,
+    prov: Provider<'a>,
+    closures: Arc<FxMap<u32, (u32, u32)>>,
+    typed: Arc<FxMap<u32, Arc<concorde_check::typed::TypedBody>>>,
+    lazy: Option<Arc<concorde_check::remap::LazyBodies>>,
+    fn_once: u32,
+    panic_handler: Option<u32>,
+    user_krate: u32,
+    libs: Arc<[crate::inst::LibKrate]>,
+}
+
+// SAFETY: read-only tables (see above); the provider's expander, arena and Metal context are only read.
+unsafe impl Send for SymShared<'_> {}
+unsafe impl Sync for SymShared<'_> {}
+
+impl<'a> SymShared<'a> {
+    pub(super) fn of(cx: &Cx<'a>) -> SymShared<'a> {
+        SymShared {
+            f: cx.f,
+            w: cx.w,
+            prov: cx.prov,
+            closures: cx.sess.closures.clone(),
+            typed: cx.sess.typed.clone(),
+            lazy: cx.sess.lazy.clone(),
+            fn_once: cx.sess.lang.fn_once,
+            panic_handler: cx.panic_handler,
+            user_krate: cx.user_krate,
+            libs: cx.libs.clone(),
+        }
+    }
+
+    /// The symbols of the instances `keys` that `want` marks (by merged id), made with a shard's interner and cache.
+    fn name(&self, (tcx, mangle, keys): &mut NamerShard, want: impl Fn(u32) -> bool, out: &mut Symbols) {
+        let mut sc = crate::mangle::SymCx {
+            tcx,
+            mangle,
+            f: self.f,
+            w: self.w,
+            prov: self.prov,
+            closures: &self.closures,
+            typed: &self.typed,
+            lazy: self.lazy.as_deref(),
+            fn_once: self.fn_once,
+            panic_handler: self.panic_handler,
+            user_krate: self.user_krate,
+            libs: &self.libs,
+        };
+        for (f, k) in keys.iter().filter(|(f, _)| want(*f)) {
+            out.push((*f, sc.symbol(k)));
+        }
     }
 }
 
+/// `n` jobs on as many threads (at most 16), each taking the next job: the results in job order.
+fn on_threads<T: Send>(jobs: Vec<T>, run: impl Fn(&mut T) + Sync) -> Vec<T> {
+    let jobs: Vec<Mutex<T>> = jobs.into_iter().map(Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let work = || {
+            while let Some(j) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                run(&mut j.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        };
+        for _ in 1..jobs.len().min(16) {
+            s.spawn(work);
+        }
+        work();
+    });
+    jobs.into_iter().map(|j| j.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
 impl Namer {
-    /// Sets `names[f]` for every function `f` that `kept` marks, one thread per shard (with its interner; `cx`, the
-    /// lowering context, gives the tables they share), then frees the interners on a thread of their own.
-    pub(crate) fn name(self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
+    /// Starts naming the instances in `shards` (their shard function ids mapped to merged ones by `shifts`) that `main`
+    /// reaches, on threads of their own that wait for what it reaches (`reached`) and run on past this call: `name` (or
+    /// dropping the namer) waits for them. `CONCORDE_NAMES_EARLY=0` names everything in `name`.
+    pub(super) fn start(shards: Vec<NamerShard>, shifts: &[Shift], shared: SymShared<'_>) -> Namer {
+        let shards: Vec<NamerShard> = shards
+            .into_iter()
+            .zip(shifts)
+            .map(|((tcx, mangle, keys), sh)| (tcx, mangle, keys.into_iter().map(|(f, k)| (sh.func(f), k)).collect()))
+            .collect();
+        let reached: Arc<OnceLock<Vec<bool>>> = Arc::default();
+        if std::env::var_os("CONCORDE_NAMES_EARLY").is_some_and(|v| v == "0") {
+            return Namer { shards, early: None, reached };
+        }
+        // SAFETY: the threads only read the tables `shared` borrows, which outlive every `Namer` (made and used up
+        // within `lower_all`, whose caller owns them), and they are joined before the namer is gone (`name`, `Drop`).
+        let shared: SymShared<'static> = unsafe { std::mem::transmute::<SymShared<'_>, SymShared<'static>>(shared) };
+        let want = reached.clone();
+        // At the utility class: the merge's data layout and copies, beside, are what the build waits for.
+        let early = std::thread::Builder::new()
+            .name("concorde-names".into())
+            .spawn(move || {
+                let jobs: Vec<(NamerShard, Symbols)> = shards.into_iter().map(|x| (x, vec![])).collect();
+                on_threads(jobs, |(sh, out)| {
+                    concorde_cpu::Qos::Utility.set_current();
+                    let want = want.wait();
+                    let _span = trace::span("lower: symbols of what main reaches (beside the merge)");
+                    shared.name(sh, |f| want.get(f as usize) == Some(&true), out)
+                })
+            })
+            .ok();
+        Namer { shards: vec![], early, reached }
+    }
+
+    /// What `main` reaches, by merged id (`start`'s threads wait for it); none if it is never given (the replay
+    /// failed), so that they end.
+    pub(super) fn reached(&self, reached: Vec<bool>) {
+        let _ = self.reached.set(reached);
+    }
+
+    /// Sets `names[f]` for every function `f` that `kept` marks: those named beside the merge, then the others, one
+    /// thread per shard (with its interner; `cx`, the lowering context, gives the tables they share). Then frees the
+    /// interners on a thread of their own.
+    pub(crate) fn name(mut self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
         let _span = trace::span("lower: symbols of what the executable keeps");
-        let shared = SendCx(cx);
-        type Job = (NamerShard, Vec<(u32, Box<str>)>);
-        let shards: Vec<Mutex<Job>> = self.shards.into_iter().map(|x| Mutex::new((x, vec![]))).collect();
-        // On the pool's threads, each shard's interner on one of them at a time.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        concorde_cpu::shared_pool().run(&|_| {
-            let cx = shared.get();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(sh) = shards.get(i) else { break };
-                let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
-                let ((tcx, mangle, keys), out) = &mut *g;
-                let mut sc = crate::mangle::SymCx {
-                    tcx,
-                    mangle,
-                    f: cx.f,
-                    w: cx.w,
-                    prov: cx.prov,
-                    closures: &cx.sess.closures,
-                    typed: &cx.sess.typed,
-                    lazy: cx.sess.lazy.as_deref(),
-                    fn_once: cx.sess.lang.fn_once,
-                    panic_handler: cx.panic_handler,
-                    user_krate: cx.user_krate,
-                    libs: &cx.libs,
-                };
-                for (f, k) in keys.iter().filter(|(f, _)| kept.get(*f as usize) == Some(&true)) {
-                    out.push((*f, sc.symbol(k)));
+        let early = match self.early.take().map(|h| h.join()) {
+            Some(Ok(done)) => done,
+            Some(Err(p)) => std::panic::resume_unwind(p),
+            None => std::mem::take(&mut self.shards).into_iter().map(|x| (x, vec![])).collect(),
+        };
+        let mut shards = Vec::with_capacity(early.len());
+        for (sh, out) in early {
+            for (f, n) in out {
+                if kept.get(f as usize) == Some(&true)
+                    && let Some(x) = names.get_mut(f as usize)
+                {
+                    *x = n;
                 }
             }
-        });
-        let mut tcxs = Vec::with_capacity(shards.len());
-        for sh in shards {
-            let ((tcx, ..), out) = sh.into_inner().unwrap_or_else(|e| e.into_inner());
+            shards.push(sh);
+        }
+        // What the executable keeps that `main` does not reach (some 200 functions: vtables' methods, say).
+        let reached = self.reached.get().map_or(&[][..], |r| &r[..]);
+        let want = |f: u32| kept.get(f as usize) == Some(&true) && reached.get(f as usize) != Some(&true);
+        let shared = SymShared::of(cx);
+        let left: usize = shards.iter().map(|s| s.2.iter().filter(|(f, _)| want(*f)).count()).sum();
+        let jobs: Vec<(NamerShard, Symbols)> = shards.into_iter().map(|x| (x, vec![])).collect();
+        let done = if left < 32 {
+            let mut jobs = jobs;
+            for (sh, out) in &mut jobs {
+                shared.name(sh, want, out);
+            }
+            jobs
+        } else {
+            on_threads(jobs, |(sh, out)| shared.name(sh, want, out))
+        };
+        let mut tcxs = Vec::with_capacity(done.len());
+        for ((tcx, ..), out) in done {
             for (f, n) in out {
                 if let Some(x) = names.get_mut(f as usize) {
                     *x = n;
@@ -482,6 +591,16 @@ impl Namer {
             let _s = trace::span("lower: free the shards' interners");
             drop(tcxs)
         });
+    }
+}
+
+impl Drop for Namer {
+    fn drop(&mut self) {
+        // (The early threads borrow the lowering context's tables: they end before the tables can.)
+        if let Some(h) = self.early.take() {
+            let _ = self.reached.set(vec![]);
+            let _ = h.join();
+        }
     }
 }
 

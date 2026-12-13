@@ -156,16 +156,25 @@ pub(crate) fn back(
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
+    // The env workers (16 threads, 55-65 ms of CPU) start at the tables' serial tail's end, while the tables' last,
+    // narrow part still runs, which the check waits for: until the tables are done they run at the utility class, on
+    // the cores the tables leave idle. (At the default class the tables took 1.5-2.3 ms longer, 21 runs at load 22-27;
+    // held back until the tables' end, the table came later and the check took as much longer.)
+    let tables_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let env_thread = env_table.then(|| {
-        let (early, later, threads) = (early.clone(), later.clone(), cfg.threads);
+        let (early, later, threads, tables_done) = (early.clone(), later.clone(), cfg.threads, tables_done.clone());
         std::thread::spawn(move || {
             let (sw, tcx, (_, defs)) = early.wait();
             let t = Instant::now();
             let _s = trace::span("param envs");
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                concorde_check::gpu::env::build_beside(sw, tcx, defs, threads)
+            // The table goes to the check as soon as it is made, from the thread that makes it; none if that fails.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let low = || !tables_done.load(Relaxed);
+                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, e| {
+                    let _ = later.set(Some((t, e)));
+                })
             }));
-            let _ = later.set(r.ok());
+            let _ = later.set(None);
             ms(t)
         })
     });
@@ -182,8 +191,9 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) =
-        tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
+    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none());
+    tables_done.store(true, Relaxed);
+    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) = tables_r?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
@@ -332,7 +342,7 @@ pub(crate) fn back(
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw, &from_host_def);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
-                ahead = Ahead::make(&world.ctx);
+                ahead = Ahead::make(&world.ctx, cfg.threads);
                 // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
                 let _sp = trace::span("lowering's roots (beside the check)");
                 pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
@@ -567,7 +577,7 @@ pub(crate) fn back(
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
+    let shards = lower_shards();
     // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
     // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
@@ -600,6 +610,7 @@ pub(crate) fn back(
             ctx: Some(&world.ctx),
             adts: Some(adts.0.clone()),
             prior: None,
+            ahead: ahead.lower.take(),
         };
         let lo_a = concorde_lower::Opts {
             roots: vec![],
@@ -681,6 +692,7 @@ pub(crate) fn back(
                     ctx: Some(&ctx),
                     adts: Some(adts.0),
                     prior: Some(concorde_lower::prior::OnPrior::same_world(*prior_a)),
+                    ahead: None,
                 };
                 let lo = concorde_lower::Opts {
                     roots,
@@ -719,6 +731,7 @@ pub(crate) fn back(
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
         prior,
+        ahead: ahead.lower.take(),
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = concorde_lower::Opts {

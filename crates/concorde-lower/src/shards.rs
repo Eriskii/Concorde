@@ -80,8 +80,10 @@ struct Job<'a> {
     /// The roots by def, and this job's index.
     owners: &'a RootIndex,
     index: u32,
-    /// The base module, which the shard copies into a module of capacity `caps` (in its thread).
+    /// The base module, which the shard copies into `module` (made ahead, `Ahead`) or a module of capacity `caps` (in
+    /// its thread).
     base: &'a ModuleBuf,
+    module: Option<ModuleBuf>,
     ctx: &'a concorde_gpu::MetalContext,
     caps: Caps,
     /// The prior lowering this one starts from (`prior.rs`), shared.
@@ -124,6 +126,14 @@ struct Shard<'a> {
     ms: f64,
     counts: [usize; 3],
 }
+
+/// A shard module's capacity: room for its share past the base (the whole program is far below these).
+const SHARD_OPS: usize = 1 << 23;
+const SHARD_FUNCS: usize = 1 << 18;
+const SHARD_BLOCKS: usize = 1 << 21;
+/// The capacity of shard modules made ahead (`Ahead`), for bases of up to `1 << 14` functions (std hello's has a few
+/// hundred).
+pub(crate) const AHEAD_CAPS: Caps = Caps { ops: SHARD_OPS, funcs: SHARD_FUNCS + (1 << 14), blocks: SHARD_BLOCKS };
 
 /// Threads the shards' threads are started from (`run`), and each shard thread's stack.
 const FAN: usize = 4;
@@ -208,7 +218,10 @@ impl<'a> Shard<'a> {
         let t0 = Instant::now();
         let _span = trace::span_with(|| format!("lower: shard {} setup", j.index));
         let sp = trace::span("lower: shard setup: module");
-        let m = merge::fork(j.ctx, j.base, j.caps)?;
+        let m = match j.module {
+            Some(m) => merge::fork_into(m, j.base),
+            None => merge::fork(j.ctx, j.base, j.caps)?,
+        };
         drop(sp);
         let base = Base::of(&m);
         let ph = j.phase;
@@ -293,6 +306,7 @@ pub(crate) fn run<'a>(
     ctx: &concorde_gpu::MetalContext,
     opts: &Opts,
     st: &mut Stats,
+    mut ahead: Vec<ModuleBuf>,
 ) -> R<Lowered> {
     let t0 = Instant::now();
     let base = Base::of(m);
@@ -304,8 +318,11 @@ pub(crate) fn run<'a>(
     drop(span);
     let n = opts.shards.min(opts.threads).max(1);
     let owners = RootIndex::of(&opts.roots);
-    // Each shard's module: the base's functions plus room for its share (the whole program is far below these).
-    let caps = Caps { ops: 1 << 23, funcs: base.funcs + (1 << 18), blocks: 1 << 21 };
+    // Each shard's module: the base's functions plus room for its share; made ahead when the base fits.
+    let caps = Caps { ops: SHARD_OPS, funcs: base.funcs + SHARD_FUNCS, blocks: SHARD_BLOCKS };
+    ahead.retain(|m| {
+        m.func_first_op.len() >= caps.funcs && m.ops.len() >= caps.ops && m.block_first_op.len() >= caps.blocks
+    });
     // What the entry's start reached (phase A's starting worklist). On a prior lowering the start's references to the
     // prior's functions are not queued: its log has them all, in order (`lower_all`).
     let start: Vec<u32> = match cx.refs.as_deref() {
@@ -349,7 +366,22 @@ pub(crate) fn run<'a>(
     for i in 0..n {
         let sess = cx.sess.share();
         let (f, w, prov, phase, index, prior) = (cx.f, cx.w, cx.prov, &phase, i as u32, cx.prior);
-        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, base: base_copy, ctx, caps, prior }));
+        let module = ahead.pop();
+        jobs.push(Some(Job {
+            f,
+            w,
+            dump,
+            sess,
+            prov,
+            phase,
+            owners,
+            index,
+            base: base_copy,
+            module,
+            ctx,
+            caps,
+            prior,
+        }));
     }
     let jobs = Mutex::new(jobs);
     let pool = Pool::new(n, opts.roots.len());

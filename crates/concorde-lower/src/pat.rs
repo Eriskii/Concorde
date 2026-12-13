@@ -18,6 +18,10 @@ pub enum Origin {
     /// droppable contents (`Some(Option)`'s payload in a `for` loop); `None`: a place the paths do not reach. A move of
     /// the matched place clears the temporary's flag, a move of a part of it sets a flag of that part.
     Temp(Slot, u32, Option<Vec<u32>>),
+    /// A place in the contents of a temporary box (`Fx::box_temps`) that is not all of them (`match (*gbox(t)).0 {
+    /// .. }`): a binding that moves a part leaves the rest to the box's drop, which then frees it (`note_temp_move`).
+    /// All of the contents are `Temp(box's flag, box type, Some([BOX_STEP]))`.
+    BoxTemp,
 }
 
 impl Fx<'_, '_, '_> {
@@ -85,15 +89,38 @@ impl Fx<'_, '_, '_> {
                 Ok((p, t, origin.or(own)))
             }
             crate::expr::St::P(p, t) => {
-                let origin = origin.or_else(|| {
-                    self.temps[mark..]
-                        .iter()
-                        .rev()
-                        .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
-                        .map(|e| Origin::Temp(e.flag, e.ty, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
-                });
+                let origin = origin
+                    .or_else(|| {
+                        self.temps[mark..]
+                            .iter()
+                            .rev()
+                            .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
+                            .map(|e| Origin::Temp(e.flag, e.ty, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
+                    })
+                    .or_else(|| self.box_temp_origin(p, t));
                 Ok((p, t, origin))
             }
+        }
+    }
+
+    /// The origin of a scrutinee place `p` (of type `t`) in the contents of a temporary box (`match *gbox(Some(d))
+    /// { Some(x) => .. }`): a binding moves its part under the box's own flag (`BOX_STEP` paths, as for a local box), so
+    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it. The
+    /// contents' moved part was dropped again with the box before.
+    fn box_temp_origin(&mut self, p: Pl, t: u32) -> Option<Origin> {
+        let &(_, bpl, sz) = self.box_temps.iter().rev().find(|&&(b, _, _)| b == p.b)?;
+        let whole = p.off == 0 && self.tl(t).is_ok_and(|tl| tl.size == sz);
+        let ent = self
+            .temps
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .rev()
+            .find(|e| e.pl.b == bpl.b && e.pl.off == bpl.off);
+        match ent {
+            Some(e) if whole && self.cx.box_inner(e.ty) == Some(t) => {
+                Some(Origin::Temp(e.flag, e.ty, Some(vec![crate::moves::BOX_STEP])))
+            }
+            _ => Some(Origin::BoxTemp),
         }
     }
 
@@ -101,7 +128,8 @@ impl Fx<'_, '_, '_> {
     /// scan of `moves.rs` gave it one), a part of a temporary a flag made for it; a whole value clears its owner's flag.
     pub fn note_pat_move(&mut self, origin: Option<&Origin>, path: &[u32]) {
         let (flag, set) = match origin {
-            None => return,
+            // (`bind_var_at` notes the move by its place.)
+            None | Some(Origin::BoxTemp) => return,
             Some(Origin::Local(v, p)) => {
                 let Some(&whole) = self.lflag.get(v) else { return };
                 let l = match self.locals.get(v) {
@@ -116,7 +144,12 @@ impl Fx<'_, '_, '_> {
             Some(Origin::Temp(whole, t, pre)) => match pre {
                 Some(pre) => {
                     let l = self.whole_len(*t, path);
-                    if l > pre.len() { (self.temp_part_flag(*whole, &path[..l]), 1) } else { (*whole, 0) }
+                    // (A temporary box's contents moved: the box is still freed, `box_temp_origin`.)
+                    if l > pre.len() || (l > 0 && path[0] == crate::moves::BOX_STEP) {
+                        (self.temp_part_flag(*whole, &path[..l]), 1)
+                    } else {
+                        (*whole, 0)
+                    }
                 }
                 None => (*whole, 0),
             },

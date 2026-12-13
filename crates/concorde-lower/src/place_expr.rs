@@ -48,8 +48,8 @@ impl Fx<'_, '_, '_> {
                 let st = self.adjusted(op)?;
                 let (St::P(_, t) | St::Vl(_, t)) = st;
                 if self.cx.box_inner(t).is_some() {
-                    let (pl, t) = self.into_place(st)?;
-                    return self.box_deref(pl, t);
+                    // `*gbox(x)`: a move out of the temporary box frees it without dropping its contents.
+                    return self.deref_box_state(st);
                 }
                 if let Some(pt) = self.cx.pointee(t) {
                     let (v, t) = self.state_value(st, Some(op))?;

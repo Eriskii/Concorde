@@ -281,6 +281,30 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The contents' place of the box `st` (a builtin deref, by an adjustment or a `*`). A box value becomes a
+    /// temporary here, recorded in `box_temps`: a move out of its contents frees it without dropping what moved
+    /// (`note_temp_move`). A box that is all of such a temporary box's contents (`Box<Box<Vec<T>>>` by value through
+    /// both) counts as that temporary (its own allocation then leaks when the innermost contents move: no double drop).
+    pub fn deref_box_state(&mut self, st: St) -> R<(Pl, u32)> {
+        let (St::P(_, t) | St::Vl(_, t)) = st;
+        // `(record, owner)`: whether to record, and the temporary that owns it when not this box.
+        let (record, owner) = match st {
+            St::Vl(..) => (self.cx.needs_drop(t), None),
+            St::P(pl, _) if pl.off == 0 => match self.box_temps.iter().rev().find(|&&(b, _, _)| b == pl.b) {
+                Some(&(_, bp, _)) => (true, Some(bp)),
+                None => (false, None),
+            },
+            _ => (false, None),
+        };
+        let (pl, t) = self.into_place(st)?;
+        let (p, pt) = self.box_deref(pl, t)?;
+        if record && p.meta.is_none() {
+            let size = self.tl(pt)?.size;
+            self.box_temps.push((p.b, owner.unwrap_or(pl), size));
+        }
+        Ok((p, pt))
+    }
+
     pub fn apply_adj(&mut self, st: St, a: Adj, n: u32, rest: &[Adj]) -> R<St> {
         match a {
             Adj::Deref { overloaded: false } => {
@@ -290,26 +314,7 @@ impl Fx<'_, '_, '_> {
                     return Ok(st);
                 }
                 if self.cx.box_inner(t).is_some() {
-                    // A box value becomes a temporary here; a box that is all of such a temporary box's contents
-                    // (`Box<Box<Vec<T>>>` by value through both) counts as that temporary (its own allocation then
-                    // leaks when the innermost contents move: no double drop).
-                    // `(record, owner)`: whether to record, and the temporary that owns it when not this box.
-                    let (record, owner) = match st {
-                        St::Vl(..) => (self.cx.needs_drop(t), None),
-                        St::P(pl, _) if pl.off == 0 => {
-                            match self.box_temps.iter().rev().find(|&&(b, _, _)| b == pl.b) {
-                                Some(&(_, bp, _)) => (true, Some(bp)),
-                                None => (false, None),
-                            }
-                        }
-                        _ => (false, None),
-                    };
-                    let (pl, t) = self.into_place(st)?;
-                    let (p, pt) = self.box_deref(pl, t)?;
-                    if record && p.meta.is_none() {
-                        let size = self.tl(pt)?.size;
-                        self.box_temps.push((p.b, owner.unwrap_or(pl), size));
-                    }
+                    let (p, pt) = self.deref_box_state(st)?;
                     return Ok(St::P(p, pt));
                 }
                 let (v, t) = self.state_value(st, None)?;

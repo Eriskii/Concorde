@@ -1392,6 +1392,33 @@ signal handler that prints `std::backtrace::Backtrace::force_capture()` for SIGS
   tuple was 8 bytes short and the handle's vtable was its index (TYPES.md rule 603). Found by printing the handles in
   a `[patch.crates-io]` copy of the crate: their indices were stack addresses.
 
+### Differential fuzzing (agent "fuzz", 2026-12-13)
+
+`crates/concorde-driver/tools/fuzz/`: `gen.py SEED` writes a random, deterministic, terminating program that rustc
+accepts (about 97% of seeds; `fuzz.py` discards the rest), aimed at where the miscompiles were: moves and partial moves
+(fields, boxes, by-value receivers, struct update syntax, closure captures, patterns, `let`-`else`), drops (a printing
+`Drop` on `D` and on some structs), coercions (unsizing to slices and `dyn`, deref coercions of generic arguments that
+the expected type decides, reborrows, raw pointers, `NonNull`, fn items and closures to fn pointers), generic calls
+whose parameters the checker infers (`Default::default()`, `Clone::clone`, `mem::take/replace/swap`, `Into`,
+iterator chains, `collect`), generic helpers instantiated at user types, `match` with bindings and guards, `?` and
+early returns, and panics caught with `catch_unwind`. The model behind it tracks what rustc's borrow checker needs
+(moved and maybe-moved places, borrows within a statement, what loops and closures may move, edition 2021's precise
+captures); the docstring of `gen.py` has the details. `fuzz.py --seeds A:B --jobs 4` builds each program with both
+compilers (Concorde with `--timings`, so a reachable stub is reported as such: verdict `stub`), runs both and compares
+stdout, exit status and stderr; a mismatch is saved under `OUT/cases/<verdict>-<seed>/`, and `--reduce` (or
+`--reduce-file F.rs`) removes statements, blocks and items while rustc accepts the program and the verdict (and a build
+error's first line) stays. Std builds take ~0.7 s, so 20 programs take about 15 s at 4 jobs.
+
+Found and fixed:
+
+- **A move out of `*` of a temporary box** (`*gbox(x)`, `*Box::new(x)`, `(*gbox((a, b))).0`): `place_raw`'s `*` of a
+  box value registered the box as a temporary but not in `box_temps` (only a deref adjustment did, `deref_box_state`
+  now does both), so the moved-out value was dropped again with the box (garbage read, then a trap in `free`). A part
+  moved out leaves the rest of the contents to the box's drop (`note_temp_box_part_move`, `BOX_PART` ranges in
+  `temp_moved`). A pattern binding in a temporary box's contents (`match *gbox(Some(d)) { Some(x) if .. => .., _ =>
+  .. }`, `let [p, ..] = *gbox(arr)`) moves under the box's own flag with `BOX_STEP` paths (`box_temp_origin`), so an
+  arm that did not run moved nothing. M7 `d36_box_temp_moves`.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

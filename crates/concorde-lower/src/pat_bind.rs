@@ -267,6 +267,9 @@ impl Fx<'_, '_, '_> {
                         let tl = self.tl(sub)?;
                         let lp = self.binding_local(p, sub)?;
                         self.copy(lp, start, tl.size);
+                        if matches!(origin, Some(Origin::BoxTemp)) {
+                            self.note_temp_move(start, tl.size);
+                        }
                         for j in i as u64..i as u64 + m {
                             path.push(j as u32);
                             self.note_pat_move(origin, path);
@@ -394,6 +397,9 @@ impl Fx<'_, '_, '_> {
         let lp = self.binding_local(node, ty)?;
         self.copy(lp, pl, tl.size);
         if self.cx.needs_drop(ty) {
+            if matches!(origin, Some(Origin::BoxTemp)) {
+                self.note_temp_move(pl, tl.size);
+            }
             self.note_pat_move(origin, path);
             self.set_local_flag(self.binding_root(node));
         }

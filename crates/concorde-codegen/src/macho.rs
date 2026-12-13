@@ -483,6 +483,37 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
 /// The image template of `m` for the functions `funcs` keeps (`strip.rs`; every function when `None`). Only the unwind
 /// tables depend on which functions the image keeps.
 pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Image {
+    build_image_with(m, ident, funcs, &mut |_, _| {})
+}
+
+/// What of the image's layout comes before `__LINKEDIT` (`link::layout`'s inputs but the symbol table's and the code
+/// signature's sizes): where the code, rodata, GOT and data go is known from it and the code's size, so the code can be
+/// emitted before the symbol table is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub text_off: u32,
+    pub ro_pad: u32,
+    pub data_pad: u32,
+    pub got_size: u32,
+    pub tvars_rel: u32,
+}
+
+impl Image {
+    /// The image's `Shape`.
+    pub fn shape(&self) -> Shape {
+        Shape {
+            text_off: self.text_off,
+            ro_pad: self.ro_pad,
+            data_pad: self.data_pad,
+            got_size: self.got_size,
+            tvars_rel: self.tvars_rel,
+        }
+    }
+}
+
+/// `build_image_of`, giving `shape` the image's `Shape` as soon as it is known (after the data plan, the fixups and the
+/// unwind plan, before the symbols: about half the template's time), with a bound of `Image::le_len`.
+pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape: &mut dyn FnMut(Shape, u64)) -> Image {
     assert!(ident.len() < IDENT_MAX);
     let mut blob = Vec::new();
     let mut regions = Vec::new();
@@ -504,15 +535,6 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
     // Every function when the caller did not say which the image keeps (only looked for when needed).
     let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
     let fs = funcs.or(all.as_ref());
-    let sp = concorde_cpu::trace::span("image: symbols");
-    let sy = match fs {
-        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len),
-        _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
-    };
-    drop(sp);
-    wf.buf.extend_from_slice(&sy.bytes);
-    let le_len = wf.buf.len() as u32;
-    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
 
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
@@ -530,9 +552,32 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         info_len: p.info_len,
         lsda_len: p.bytes.len() as u32 - p.info_len,
     });
+    // The header's length does not depend on the symbols (its load commands have fixed sizes): the shape is known.
+    let no_syms = Syms { bytes: vec![], nsyms: 0, strsize: 0, recs: vec![] };
+    let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    header(m, &mut wh, fixups_len, &plan, usects, &no_syms);
+    let text_off = ((wh.buf.len() as u32) + 15) & !15;
+    let ro_pad = match &uplan {
+        Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
+        None => ubase,
+    };
+    let got_size = got_pages(m) * PAGE;
+    // (`symbols`: 16 bytes and the name with its NUL per named function, the string table's first two bytes, padding.)
+    let le_bound = fixups_len as u64 + 48 + m.names.iter().map(|n| 17 + n.len() as u64).sum::<u64>();
+    shape(Shape { text_off, ro_pad, data_pad: plan.total, got_size, tvars_rel: plan.tvars_off }, le_bound);
+
+    let sp = concorde_cpu::trace::span("image: symbols");
+    let sy = match fs {
+        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len),
+        _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
+    };
+    drop(sp);
+    wf.buf.extend_from_slice(&sy.bytes);
+    let le_len = wf.buf.len() as u32;
+    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
     header(m, &mut wh, fixups_len, &plan, usects, &sy);
-    let text_off = ((wh.buf.len() as u32) + 15) & !15;
+    assert_eq!(((wh.buf.len() as u32) + 15) & !15, text_off, "the header's length depends on the symbols");
     wh.pad_to(4);
     patches.append(&mut wh.patches);
     add(&mut blob, &mut regions, &wh.buf, LF_ZERO, 0);
@@ -559,10 +604,8 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         }
         add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
     }
-    let mut ro_pad = ubase;
     let mut unwind_recs = vec![];
     if let Some(u) = uplan {
-        ro_pad = (ubase + u.bytes.len() as u32 + 15) & !15;
         let at = (blob.len() + ubase as usize) as u32;
         patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
         unwind_recs = u.recs;
@@ -585,7 +628,6 @@ pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Imag
         add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);
     }
     let tvars_rel = plan.tvars_off;
-    let got_size = got_pages(m) * PAGE;
     Image {
         blob,
         regions,

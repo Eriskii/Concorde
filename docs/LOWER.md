@@ -834,7 +834,10 @@ rustc's build. rustc 1.99 mangles with v0 on this target (`_R..`), and std's sym
 - **What is named:** only what the executable keeps. At the end of lowering, `worklist::symbols` works out the dead-strip
   plan (`Funcs::reachable`, which code generation then takes instead of walking again: `ModuleBuf::strip_plan`) and names
   the kept functions, each with the interner that holds its arguments: the shards keep theirs past the merge
-  (`shards::done::Namer`, one shard per pool thread), the main context names the base's.
+  (`shards::done::Namer`), the main context names the base's. What `main` reaches (all but some 200 of what the
+  executable keeps) is named beside the merge, by threads (one shard each, utility class) that start with the replay
+  and wait for what it finds; the rest once the plan is known (speed6, `CONCORDE_NAMES_EARLY=0` names everything
+  there).
 - **The mangling** (`SymCx::symbol`, rustc's `rustc_symbol_mangling::v0`): crate roots, modules and items as `N` paths
   (value namespace for fns, consts, statics), impls as `M` / `X` with their self type and trait ref substituted, a
   trait's own items called on a type as `<T as Trait>::f` (`Y`), generic arguments as `I .. E` without the trailing

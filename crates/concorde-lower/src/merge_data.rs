@@ -237,6 +237,7 @@ pub fn layout(
     ro: Vec<Spots>,
 ) -> Result<(Vec<Maps>, FxMap<u32, u32>), String> {
     let mut maps: Vec<Maps> = ro.into_iter().map(|ro| Maps { ro, ..Default::default() }).collect();
+    let span = concorde_cpu::trace::span("data layout: items, relocations in merged terms");
     // Each shard's data items (with their hash and relocations) and the relocations in merged terms.
     type Ditem = (Item, u64, (u32, u32));
     let mut dsets: Vec<(Vec<Ditem>, Vec<Rel>)> = vec![];
@@ -278,6 +279,8 @@ pub fn layout(
         }
         dsets.push((items, rel));
     }
+    drop(span);
+    let span = concorde_cpu::trace::span("data layout: one of each");
     let bytes_of = |s: usize, it: &Item| &shards[s].m.data[it.off as usize..(it.off + it.len) as usize];
     // (The data items' relocations are consecutive and in item order: `rel` starts at the first one's.)
     let rels_of = |s: usize, r: (u32, u32)| {
@@ -336,6 +339,8 @@ pub fn layout(
         let (it, _, r) = &dsets[s].0[i];
         (bytes_of(s, it), it.align, rels_of(s, *r))
     };
+    drop(span);
+    let span = concorde_cpu::trace::span("data layout: order");
     let mut order: Vec<u32> = (0..uniq.len() as u32).collect();
     order.sort_unstable_by(|&a, &b| {
         let (x, y) = (&uniq[a as usize], &uniq[b as usize]);
@@ -350,6 +355,8 @@ pub fn layout(
     }) {
         return Err("lowering shards: two shards made the same promoted constant".into());
     }
+    drop(span);
+    let span = concorde_cpu::trace::span("data layout: place");
     // Placed in that order, each with its relocations (a static's to new items later: `pending`).
     let mut off = vec![0u32; uniq.len()];
     let mut new_relocs: Vec<Reloc> = vec![];
@@ -377,6 +384,8 @@ pub fn layout(
         }
         off[u as usize] = o;
     }
+    drop(span);
+    let _span = concorde_cpu::trace::span("data layout: layers, maps");
     // The items that point at new ones, in layers: each once its targets are placed, one copy per content (targets in
     // merged terms), in the order of their hashes and contents, after the items before.
     while !later.is_empty() {

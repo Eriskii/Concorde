@@ -281,32 +281,41 @@ pub fn merge<T: Send>(
     let (statics, misses, ext_calls, aside) = std::thread::scope(|sc| {
         let shifts = &shifts;
         let aside = sc.spawn(move || beside(shifts, n_funcs));
-        let hs: Vec<_> = (0..shards.len())
-            .map(|s| {
-                let (funcs, pl, sf, im) = (&shards[s].funcs[..], &place[s], &shifts[s], &imports[s]);
-                let (src, ffo, maps, base) = (&srcs[s].0, srcs[s].1, &maps, &base);
-                let (stencils, seq) = (&stencils, &seq[s][..]);
-                sc.spawn(move || {
-                    let span = concorde_cpu::trace::span("merge: copy ops");
-                    let ctx = CopyCx { base, funcs, pl, sf, imports: im, src, ffo, stencils, seq, shard: s as u32 };
-                    let mut c = copy_ops(cols, &ctx);
-                    drop(span);
-                    let span = concorde_cpu::trace::span("merge: wait for the data layout");
-                    let laid = maps.wait();
-                    drop(span);
-                    let _span = concorde_cpu::trace::span("merge: point data");
-                    let misses = match laid {
-                        Some(maps) => point_data(cols, base, &maps[s], &c.addrs, &c.addr_refs, &mut c.refs),
-                        None => 0,
-                    };
-                    (misses, c.exts, c.refs)
+        // The copy threads are started from a thread of their own: this one lays the data out at once (starting 16
+        // threads here took 0.3 ms, and the copies wait for the layout anyway).
+        let (place, seq, srcs, imports, stencils, maps, base) =
+            (&place, &seq, &srcs, &imports, &stencils, &maps, &base);
+        // (The shards' functions, not their modules: Metal buffers are not shared with other threads.)
+        let fns: Vec<&[FnRec]> = shards.iter().map(|sh| &sh.funcs[..]).collect();
+        let copies = sc.spawn(move || {
+            let hs: Vec<_> = (0..fns.len())
+                .map(|s| {
+                    let (funcs, pl, sf, im) = (fns[s], &place[s], &shifts[s], &imports[s]);
+                    let (src, ffo) = (&srcs[s].0, srcs[s].1);
+                    let seq = &seq[s][..];
+                    sc.spawn(move || {
+                        let span = concorde_cpu::trace::span("merge: copy ops");
+                        let ctx = CopyCx { base, funcs, pl, sf, imports: im, src, ffo, stencils, seq, shard: s as u32 };
+                        let mut c = copy_ops(cols, &ctx);
+                        drop(span);
+                        let span = concorde_cpu::trace::span("merge: wait for the data layout");
+                        let laid = maps.wait();
+                        drop(span);
+                        let _span = concorde_cpu::trace::span("merge: point data");
+                        let misses = match laid {
+                            Some(maps) => point_data(cols, base, &maps[s], &c.addrs, &c.addr_refs, &mut c.refs),
+                            None => 0,
+                        };
+                        (misses, c.exts, c.refs)
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            hs.into_iter().map(|h| h.join().ok()).collect::<Vec<_>>()
+        });
         // (A panic here must still release the copy threads, which wait for the maps.)
         let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _span = concorde_cpu::trace::span("merge: data layout");
-            crate::merge_data::layout(data, relocs, items, &base, shards, shifts, ro)
+            crate::merge_data::layout(data, relocs, items, base, shards, shifts, ro)
         }))
         .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
         let (laid, statics) = match laid {
@@ -315,14 +324,14 @@ pub fn merge<T: Send>(
         };
         let _ = maps.set(laid);
         let (mut misses, mut exts) = (0, vec![]);
-        for h in hs {
-            match h.join() {
-                Ok((n, e, r)) => {
+        for c in copies.join().unwrap_or_else(|_| vec![None]) {
+            match c {
+                Some((n, e, r)) => {
                     misses += n;
                     exts.extend(e);
                     measured.refs.push(r);
                 }
-                Err(_) => misses += 1,
+                None => misses += 1,
             }
         }
         exts.sort_unstable();

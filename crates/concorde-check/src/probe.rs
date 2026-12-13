@@ -181,6 +181,7 @@ impl Chk<'_> {
                 }
             }
         }
+        let mut unstable_pick: Option<Pick> = None;
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
@@ -250,6 +251,26 @@ impl Chk<'_> {
                     }
                 }
                 self.shadow_supertraits(&mut hits);
+                // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
+                // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
+                if hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {
+                    let stable: Vec<(u32, u32)> =
+                        hits.iter().copied().filter(|&(_, it)| !self.unstable_here(bi, it)).collect();
+                    if stable.is_empty() {
+                        let (tr, item) = hits[0];
+                        unstable_pick.get_or_insert(Pick {
+                            item,
+                            step: si,
+                            mode,
+                            adjusted: adj,
+                            trait_: Some(tr),
+                            steps: steps.clone(),
+                            pbind: vec![],
+                        });
+                        continue;
+                    }
+                    hits = stable;
+                }
                 if let Some(&(tr, item)) = hits.first() {
                     if hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
@@ -263,7 +284,7 @@ impl Chk<'_> {
                 }
             }
         }
-        None
+        unstable_pick
     }
 
     /// With `arbitrary_self_types(_pointers)`, rustc assembles method candidates past the end of the deref chain: a

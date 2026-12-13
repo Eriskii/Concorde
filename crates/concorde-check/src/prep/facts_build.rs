@@ -265,16 +265,21 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     let n_nodes = tok_lo.len();
     let mut toks = vec![];
     for def in &d.defs {
-        if def.kind != dk::ASSOC_FN || def.node == NONE || def.parent == NONE || def.node as usize >= n_nodes {
+        if !matches!(def.kind, dk::ASSOC_FN | dk::TRAIT)
+            || def.node == NONE
+            || def.parent == NONE
+            || def.node as usize >= n_nodes
+        {
             continue;
         }
-        if d.defs[def.parent as usize].kind != dk::IMPL {
+        if def.kind == dk::ASSOC_FN && !matches!(d.defs[def.parent as usize].kind, dk::IMPL | dk::TRAIT) {
             continue;
         }
         let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
-        // Forward from the item's first token over its attribute groups and doc comments.
+        // Forward from the item's first token over its attribute groups and doc comments (a long doc comment is one
+        // token per line: `Iterator::intersperse` has 50 before its `#[unstable]`).
         let mut t = t0;
-        for _ in 0..32 {
+        for _ in 0..512 {
             if t < n_tok && is_comment(p.get(t)) {
                 t += 1;
                 continue;
@@ -287,7 +292,7 @@ pub fn stability(d: &Dump<'_>) -> Stability {
         }
         // Backward from it, in case the item starts after its attributes.
         let mut end = t0;
-        for _ in 0..32 {
+        for _ in 0..512 {
             if end == 0 {
                 break;
             }
@@ -306,6 +311,17 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                 f.unstable.insert(def.id, ft);
             }
             end = hash;
+        }
+    }
+    // The methods of an unstable trait are unstable under its feature (unless marked themselves).
+    for def in &d.defs {
+        if def.kind == dk::ASSOC_FN
+            && def.parent != NONE
+            && !f.unstable.contains_key(&def.id)
+            && let Some(ft) = f.unstable.get(&def.parent).cloned()
+            && d.defs[def.parent as usize].kind == dk::TRAIT
+        {
+            f.unstable.insert(def.id, ft);
         }
     }
     // Crate roots: the top modules (no parent); their node starts at the root file's first token.

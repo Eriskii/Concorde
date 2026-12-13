@@ -1564,6 +1564,13 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     with one field gets `impl<..> From<field type> for S<..> { fn from(value) -> Self { S(value) } }` with its own
     generics and no added bounds (rustc's `derive_from`); it expanded to nothing, and `a.into()` reached the blanket
     `Into` impl's unresolved `from`.
+338. **Unstable trait methods yield to stable ones** (`probe.rs`; `prep/facts_build.rs`, `stability`): the
+    `#[unstable(feature = ..)]` methods of traits (and the methods of an unstable trait) of another crate whose feature
+    the calling crate does not enable are dropped from a step's trait candidates; when a step has only such ones, the
+    first is kept as the pick of last resort and the probe goes on (rustc's unstable candidates). `vec.into_iter()
+    .intersperse(0)` with a program's own trait was `Iterator::intersperse` and read its `Intersperse` as the trait's
+    `Vec`. The attribute scan steps over up to 512 doc comment lines and attributes (32 stopped inside
+    `Iterator::intersperse`'s doc comment, so inherent methods with long docs were missed too).
 
 ## T5: const eval
 

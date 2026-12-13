@@ -360,6 +360,11 @@ impl Fx<'_, '_, '_> {
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
         {
             let (fp, tp) = (self.cx.pointee(st).unwrap(), self.cx.pointee(tt).unwrap());
+            if matches!(sk, tk::REF | tk::REF_MUT)
+                && let Some(v) = self.deref_cast(v, st, fp, tp, tk_ == tk::REF_MUT)?
+            {
+                return Ok(v);
+            }
             if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) || self.cx.is_upcast(fp, tp) {
                 let (d, old) = self.ptr_parts(v, st)?;
                 let meta = self.unsize_meta(fp, tp, old)?;
@@ -391,6 +396,88 @@ impl Fx<'_, '_, '_> {
             return Ok(V::Sc(p, TY_PTR));
         }
         self.scalar_cast(v, st, tt)
+    }
+
+    /// `&x as &U` where the reference coerces by dereferencing its pointee (`&String as &str`, `&Box<[i32]> as &[_]`):
+    /// rustc's coercion autoderefs (through boxes, references and `Deref` impls) to `U`, or to what unsizes to it,
+    /// and reborrows; the checker leaves the steps out of the operand's adjustments (and `_` in the target). `None`
+    /// for the other pointer casts: an unsizing of the pointee itself (an array, a trait object, a struct's tail) or
+    /// of a pointee that is not a box, a reference or an ADT.
+    fn deref_cast(&mut self, v: V, st: u32, fp: u32, tp: u32, want_mut: bool) -> R<Option<V>> {
+        let first = self.cx.tkind(fp);
+        if self.fits_ty(fp, tp)
+            || self.cx.tkind(tp) == tk::DYN
+            || !matches!(first, tk::ADT | tk::REF | tk::REF_MUT)
+            || (first == tk::ADT && self.cx.tkind(tp) == tk::ADT && self.cx.ent(fp)[1] == self.cx.ent(tp)[1])
+        {
+            return Ok(None);
+        }
+        let (d, m) = self.ptr_parts(v, st)?;
+        let (mut pl, mut t) = (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, fp);
+        for _ in 0..8 {
+            if self.cx.box_inner(t).is_some() {
+                (pl, t) = self.box_deref(pl, t)?;
+            } else if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
+                let pt = self.cx.pointee(t).unwrap();
+                let tl = self.tl(t)?;
+                let pv = self.load_v(pl, &tl);
+                let (d, m) = self.ptr_parts(pv, t)?;
+                (pl, t) = (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt);
+            } else if self.cx.tkind(t) == tk::ADT {
+                let (target, p2) = self.overloaded_deref(pl, t, want_mut)?;
+                (pl, t) = (p2, target);
+            } else {
+                return Ok(None);
+            }
+            let a = self.addr(pl);
+            if self.fits_ty(t, tp) {
+                return Ok(Some(match pl.meta {
+                    Some(m) => self.fat_v(a, m),
+                    None => V::Sc(a, TY_PTR),
+                }));
+            }
+            // `[T; N]` reached for a `[T]` target.
+            if self.cx.tkind(t) == tk::ARRAY && self.cx.tkind(tp) == tk::SLICE {
+                let (et, n) = self.array_parts(t)?;
+                let te = self.cx.ent(tp)[1];
+                if self.fits_ty(et, te) {
+                    let m = self.konst(TY_I64, n);
+                    return Ok(Some(self.fat_v(a, m)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `t` is `want`, where `want` may hold `_` (anything there).
+    fn fits_ty(&mut self, t: u32, want: u32) -> bool {
+        use concorde_ty::consts::CONST_TAG;
+        if (t | want) & CONST_TAG != 0 {
+            return t == want;
+        }
+        if t == want || self.cx.tcx().same_mod_binders(t, want) || self.cx.tkind(want) == tk::INFER {
+            return true;
+        }
+        let k = self.cx.tkind(t);
+        if k != self.cx.tkind(want) {
+            return false;
+        }
+        match k {
+            tk::SLICE | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => {
+                let (a, b) = (self.cx.ent(t)[1], self.cx.ent(want)[1]);
+                self.fits_ty(a, b)
+            }
+            tk::ADT | tk::TUPLE => {
+                let (et, ew) = (self.cx.ent(t), self.cx.ent(want));
+                let i = if k == tk::ADT { 2 } else { 1 };
+                if k == tk::ADT && et[1] != ew[1] {
+                    return false;
+                }
+                let (la, lb) = (self.cx.list(et[i]), self.cx.list(ew[i]));
+                la.len() == lb.len() && la.iter().zip(&lb).all(|(&a, &b)| self.fits_ty(a, b))
+            }
+            _ => false,
+        }
     }
 
     /// `v as tt` between integers and floats of any width.

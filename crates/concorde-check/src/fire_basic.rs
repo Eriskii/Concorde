@@ -905,6 +905,18 @@ impl Chk<'_> {
                     self.unify(te, fe);
                 } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
                     return Fire::Wait;
+                } else if self.is_unresolved_var(te) && matches!(self.kind(from), tk::REF | tk::REF_MUT) {
+                    // `&boxed as &[_]` with `boxed: Box<[T]>` (or a `Vec<T>`): the coercion dereferences the pointee
+                    // to the slice or array it reaches (`iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`).
+                    let (steps, _) = self.autoderef(bi, fp);
+                    for (st, _) in steps.into_iter().skip(1) {
+                        let st = self.shallow(st);
+                        if matches!(self.kind(st), tk::ARRAY | tk::SLICE) {
+                            let fe = self.ent(st)[1];
+                            self.unify(te, fe);
+                            break;
+                        }
+                    }
                 }
             }
         }

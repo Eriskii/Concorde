@@ -198,8 +198,10 @@ impl Fx<'_, '_, '_> {
                 let (v, t) = vals[0];
                 self.scalar_cast(v, t, ret)
             }
-            // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
-            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {
+            // The algebraic and fast float operations may be reassociated (the fast ones assume finite operands) by an
+            // optimizer; unoptimized, they are the plain ones.
+            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic"
+            | "fadd_fast" | "fsub_fast" | "fmul_fast" | "fdiv_fast" | "frem_fast" => {
                 let op = match &name[..4] {
                     "fadd" => concorde_check::ast::k::B_ADD,
                     "fsub" => concorde_check::ast::k::B_SUB,

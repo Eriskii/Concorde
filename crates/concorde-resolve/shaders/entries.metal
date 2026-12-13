@@ -64,8 +64,10 @@ kernel void res_ent_items(
             uint rd = (target == NONE) ? NONE : croot_def[target];
             if (target != NONE && d0[par].w == NONE) {
                 // An `extern crate` in the crate root also joins the extern prelude.
+                // Past the table's rows: an overflow, and the run is repeated with a larger table.
                 uint row = atomic_fetch_add_explicit(&status[ST_DYN_EXT], 1u, memory_order_relaxed);
-                if (row < 32u) dyn_ext[row] = uint4(crate, info.z, target, 0u);
+                if (row < P.dyn_cap) dyn_ext[row] = uint4(crate, info.z, target, 0u);
+                else atomic_fetch_or_explicit(&status[ST_OVERFLOW], 32u, memory_order_relaxed);
             }
             if (rd == NONE) {
                 atomic_fetch_add_explicit(&status[ST_UNRESOLVED], 1u, memory_order_relaxed);

@@ -105,7 +105,8 @@ fn floor(ane: &Ane) {
     println!("elementwise relu over N fp16 values: eval median / min (us), 200 calls each");
     for log in [8u32, 12, 16, 20, 22] {
         let n = 1usize << log;
-        let (c, s) = if n >= 1 << 14 { (n >> 10, 1024) } else { (16, n / 16) };
+        let s = if n >= 1 << 14 { 1024 } else { 32 };
+        let c = n / s;
         let mil = format!(
             "{}        tensor<fp16, [1, {c}, 1, {s}]> y = relu(x = x)[name = string(\"r\")];\n{}",
             mil_head(&format!("tensor<fp16, [1, {c}, 1, {s}]> x")),

@@ -109,6 +109,7 @@ name = "concorde-hw"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "concorde-codegen",
  "concorde-cpu",
  "concorde-gpu",
  "concorde-lex",

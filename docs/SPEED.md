@@ -60,7 +60,8 @@ measured, and what broke it:
 
 - **Stress and repeats, current main (f4b5db8 + fixes).** `tools/determinism.py` over the M4 set (158 programs, 4
   builds each on 1, 4, 16 and the default threads, crash reports on): every executable identical, every stage hash
-  identical but one program's (below); f12 and hello 60-160 builds each on all thread counts and QoS clamps, identical;
+  identical but one program's (below); M6, M8, M10, M11, M12 (3-4 builds each): identical but m12 p13's hosts (below);
+  f12 and hello 60-160 builds each on all thread counts and QoS clamps, identical;
   the front 250 times in one process (`front_timing --repeat`), one digest; the check 84 times in one process (table
   first, and the table handed over at 0-63 ms), one hash; lowering at 1, 2, 3, 5, 7 and 16 shards, also under
   `CONCORDE_CHAOS` (a shard takes another's claim one time in four, pauses of up to 300 us), one hash per count above 1.
@@ -78,11 +79,19 @@ measured, and what broke it:
   thread (a pointer-authentication trap in `runInitializersBottomUp`; a fault in dyld's allocator on a helper thread).
   The threads now wait for `main` (`concorde-gpu/src/boot/threads.rs`). Launches that end at `main`: 6 crashes in 54,000
   before, 0 in 50,000 after.
+- **A two-world macro host's scratch path (fixed).** m12 p13 (a host whose crates use proc macros of their own) built
+  its hosts from a root in `$TMPDIR/concorde-pm-<pid>-<n>` and their panic locations named it: the hosts' modules
+  differed in every build (the program's did not). The host's build now remaps that directory to `concorde_pm_host/`.
+- **A thread-local count a caught panic left raised (fixed).** `fold_uneval_args` limits nested folds with a count per
+  thread; a panic the checker caught left it raised on that worker.
 - **Not reproduced.** tail1's f12 that built differently (its saved executable: `IndexRange::try_fold` with
   `NeverShortCircuit<()>` a trap stub, the `<NeverShortCircuit<T> as Try>::Residual` of three instances left a
   projection), and corpus2's f24 that trapped at run time (also a `brk` stub, per its crash report): 160 builds of f12
   with tail1's compiler (d37724c) and 300 runs of both f24 programs, all identical. Both are lowering failures of std
-  instances (an instance lowered to a stub); what made them is not found.
+  instances (an instance lowered to a stub); what made them is not found. In the f12 executable the impl path of
+  `<NeverShortCircuit<i8> as FromResidual>::from_residual` carries a trait argument that is not equal to the parameter's
+  default (`FromResidual<_>` where the good build trims it), which points at the impl's trait ref or the default as the
+  front (collect) and the facts give them, not at lowering, whose repeats under chaos never differed.
 
 ## Headline numbers
 

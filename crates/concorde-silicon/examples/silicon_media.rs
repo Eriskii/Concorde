@@ -51,10 +51,10 @@ fn main() -> Result<(), String> {
     let fmt = media::code(b"420f");
     let reference = frame(src, fmt, 0, 0, 0)?;
     let moves = [(0usize, 0usize), (8, 4), (33, 0), (64, 0), (128, 0), (256, 0), (512, 0), (0, 16), (0, 64), (0, 128)];
-    moves_test(&me, src, fmt, reference, &moves, 16)?;
+    moves_test(&me, src, fmt, reference, &moves)?;
     let me4 = MotionEstimator::new(W as u32, H as u32, 4)?;
     println!("  4x4 blocks:");
-    moves_test(&me4, src, fmt, reference, &[(0, 0), (5, 0), (9, 3), (33, 0), (64, 8)], 4)?;
+    moves_test(&me4, src, fmt, reference, &[(0, 0), (5, 0), (9, 3), (33, 0), (64, 8)])?;
     drop(me4);
     println!("\n  throughput: 120 estimates submitted back to back, then waited for");
     let frames: Vec<PixelBuffer> = (0..8).map(|k| frame(src, fmt, k * 997, k * 3, 0)).collect::<Result<_, _>>()?;
@@ -263,7 +263,6 @@ fn moves_test(
     fmt: u32,
     reference: PixelBuffer,
     moves: &[(usize, usize)],
-    block: usize,
 ) -> Result<(), String> {
     for &(dx, dy) in moves {
         let cur = frame(src, fmt, 0, dx, dy)?;
@@ -284,12 +283,12 @@ fn moves_test(
                 &v.data[..16.min(v.data.len())]
             );
         }
-        // Count the blocks whose vector is the true move (component pairs of i16 in quarter pixels, or of f16 pixels).
+        // Count the blocks whose vector is the true move (`2C0h`: two half floats, pixels; else two i16 or quarter
+        // pixels).
         let (mut exact, mut total, mut hist) = (0usize, 0usize, std::collections::BTreeMap::<(i32, i32), usize>::new());
         for y in 0..v.height {
             for x in 0..v.width {
                 let o = y * v.bytes_per_row + x * 4;
-                let _ = block;
                 if o + 4 > v.data.len() {
                     continue;
                 }

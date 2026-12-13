@@ -42,7 +42,7 @@ pub(crate) struct Drain {
     pub statics_done: usize,
     pub phase_a: bool,
     pub stencils: StencilCheck,
-    /// The flat path of a shard of the rounds (`flat`), when `CONCORDE_FLAT` asks for it.
+    /// The flat path of the shard (`flat`), when `CONCORDE_FLAT` asks for it.
     pub flat: Option<Box<crate::flat::Shard>>,
 }
 
@@ -75,7 +75,7 @@ impl Drain {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
                 drop(psp);
                 let fn_ms = t_fn.elapsed().as_secs_f64() * 1e3;
-                if fn_ms > self.slow.0 && trace_on() {
+                if fn_ms > self.slow.0 && super::trace_on() {
                     self.slow = (fn_ms, describe(cx, &key));
                 }
                 let psp = crate::prof::span(crate::prof::sp::STENCIL);
@@ -141,10 +141,4 @@ impl Drain {
             self.statics_done = cx.static_list.len();
         }
     }
-}
-
-/// `CONCORDE_LOWER_TRACE` is set.
-pub(crate) fn trace_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CONCORDE_LOWER_TRACE").is_some())
 }

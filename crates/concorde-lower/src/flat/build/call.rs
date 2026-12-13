@@ -5,6 +5,7 @@
 use super::{B, Fb, PanicSite, Sv, bail};
 use crate::flat::prog::{NONE, op};
 use crate::inst::Key;
+use crate::nodes::Body;
 use crate::ty::prim_ir;
 use concorde_check::ast::k;
 use concorde_codegen::opcodes::*;
@@ -94,12 +95,12 @@ impl Fb<'_, '_, '_> {
     /// `Fx::arg_value` makes an argument passed by pointer that is no place in the callee's copy: the call instruction
     /// copies every such argument, so the walk stops there.
     fn not_built(&mut self, a: u32) -> B<()> {
-        if !crate::expr::dest_on() || !self.takes_dest(a) {
+        if !self.takes_dest(a) {
             return Ok(());
         }
         let t = self.nty(a)?;
         let l = self.tl(t)?;
-        if Self::abi(l.size) == 3 && self.tb.adj.get(&a).is_none_or(|x| x.is_empty()) {
+        if crate::flat::twin::abi_of(l.size) == 3 && self.tb.adj.get(&a).is_none_or(|x| x.is_empty()) {
             return Err(bail!());
         }
         Ok(())
@@ -108,7 +109,7 @@ impl Fb<'_, '_, '_> {
     /// `Fx::ctor_into`: the call of constructor `def` (node `n`) with its result's place `dst` given, each field made
     /// in its place.
     fn ctor_into(&mut self, def: u32, t: u32, n: u32, dst: u32) -> B<u32> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let l = self.tl(t)?;
         self.set_variant(dst, t, vi)?;
         let tb = self.tb;
@@ -184,7 +185,7 @@ impl Fb<'_, '_, '_> {
             _ => return Err(bail!()),
         };
         // (`Fx::special_item`: `mem::zeroed` lowered in place.)
-        if vals.is_empty() && a.len() == 1 && crate::expr::dest_on() {
+        if vals.is_empty() && a.len() == 1 {
             let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
                 let z = self.cx.f.def("core::mem::zeroed");
                 z.filter(|&z| self.cx.w.kind(z) == dk::FN)
@@ -260,7 +261,7 @@ impl Fb<'_, '_, '_> {
         }
         let r = self.tl(ret)?;
         // (The lowerer's call writes the result where `sret_dst` says.)
-        if self.sret_dst == Some(ret) && Self::abi(r.size) == 3 {
+        if self.sret_dst == Some(ret) && crate::flat::twin::abi_of(r.size) == 3 {
             return Err(bail!());
         }
         let mut w: Vec<u32> = Vec::with_capacity(6 + 3 * vals.len());
@@ -302,18 +303,9 @@ impl Fb<'_, '_, '_> {
 
     // Constructors (`adt.rs`).
 
-    fn variant_of_def(&self, d: u32) -> usize {
-        if self.cx.w.kind(d) == dk::VARIANT {
-            let en = self.cx.w.parent(d);
-            self.cx.f.variants.get(&en).and_then(|v| v.iter().position(|&x| x == d)).unwrap_or(0)
-        } else {
-            0
-        }
-    }
-
     /// `Fx::build_ctor`: a tuple struct or variant built in a frame object, then loaded.
     fn build_ctor(&mut self, def: u32, t: u32, vals: &[Sv]) -> B<u32> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let l = self.tl(t)?;
         let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
         self.set_variant(p, t, vi)?;
@@ -331,7 +323,7 @@ impl Fb<'_, '_, '_> {
         if self.cx.tkind(t) == tk::FN_DEF {
             return self.ins(op::ZST, &[], 0);
         }
-        let vi = self.variant_of_def(d);
+        let vi = self.cx.variant_of_def(d);
         let l = self.tl(t)?;
         let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
         self.set_variant(p, t, vi)?;

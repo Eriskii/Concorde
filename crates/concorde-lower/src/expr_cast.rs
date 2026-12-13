@@ -5,6 +5,7 @@ use crate::expr::{St, V};
 use crate::expr_ops::bits;
 use crate::fx::{Fx, Pl};
 use crate::inst::Key;
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
@@ -149,7 +150,7 @@ impl Fx<'_, '_, '_> {
         let derefs = self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Deref { .. })));
         if (derefs && self.cx.tkind(t) != tk::ARRAY)
             || self.cx.needs_drop(t)
-            || !self.freeze(t)
+            || !self.cx.freeze(t)
             || self.tl(t)?.size == 0
         {
             return Ok(None);
@@ -229,132 +230,6 @@ impl Fx<'_, '_, '_> {
         Ok(pl)
     }
 
-    /// Whether `&n` is promoted to a static (rustc's promotion of constant expressions): literals, consts, unit and
-    /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
-    /// needs no drop and has no interior mutability.
-    pub(crate) fn promotable(&mut self, n: u32) -> R<bool> {
-        let mut nested = vec![];
-        if !self.promotable_expr(n, &mut nested) {
-            return Ok(false);
-        }
-        // The operand, and the operand of each `&` inside it (`&&D(..)` makes a `D` temporary).
-        for m in std::iter::once(n).chain(nested) {
-            let t = self.nty(m)?;
-            if self.cx.needs_drop(t) || !self.freeze(t) {
-                return Ok(false);
-            }
-            // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
-            // temporary `A`, dropped at the end of the statement (rustc promotes nothing that needs drop).
-            let mut b = m;
-            while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
-                b = self.kids(b)[0];
-                let bt = self.nty(b)?;
-                if self.cx.needs_drop(bt) {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
-        // Adjustments that keep a constant constant: a fn item reified to a fn pointer, an unsizing, and the reborrow
-        // of a shared reference (`&*"x"`: a string literal coerced in `&["x"]`).
-        if let Some(a) = self.tb.adj.get(&n) {
-            use concorde_check::cx::Adj;
-            // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
-            let shared = self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[n as usize]) == tk::REF;
-            let mut derefs = 0u32;
-            for x in a {
-                match x {
-                    Adj::Reify | Adj::Unsize => {}
-                    Adj::Deref { overloaded: false } if shared => derefs += 1,
-                    Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
-                    _ => return false,
-                }
-            }
-            if derefs != 0 {
-                return false;
-            }
-        }
-        let kids = self.kids(n);
-        match self.nk(n) {
-            k::E_LIT => true,
-            // A shared borrow of a constant inside one (`&[&[1, 2]]`).
-            k::E_REF => {
-                nested.push(kids[0]);
-                self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) == 0 && self.promotable_expr(kids[0], nested)
-            }
-            // Arithmetic, bit and comparison operators of primitive constants (`&(3 + N)`); not `/` and `%` (they may
-            // panic) or the short-circuit ones.
-            k::E_BINARY => {
-                let op = self.fl(n) & k::F_OP_MASK;
-                let prim = |c: u32| {
-                    matches!(
-                        self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[c as usize]),
-                        tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR
-                    )
-                };
-                !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
-                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c, nested))
-            }
-            k::E_PATH => {
-                let def = match self.tb.callee.get(&n) {
-                    Some(&(d, _)) => d,
-                    None => {
-                        let r = self.tb.body.res[n as usize];
-                        if res::class(r) != res::DEF {
-                            return false;
-                        }
-                        res::payload(r)
-                    }
-                };
-                matches!(
-                    self.cx.w.kind(def),
-                    dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
-                )
-            }
-            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
-            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
-            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
-                false
-            }
-            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
-            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
-            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
-            k::E_REPEAT => self.promotable_expr(kids[0], nested),
-            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => {
-                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
-            }
-            // Constructors, and `#[rustc_promotable]` const fns (`&RawWakerVTable::new(clone::<W>, ..)` in
-            // `Waker::from`), of constant arguments.
-            k::E_CALL => {
-                let r = self.tb.body.res[kids[0] as usize];
-                let def = match self.tb.callee.get(&kids[0]) {
-                    Some(&(d, _)) => Some(d),
-                    None => (res::class(r) == res::DEF).then(|| res::payload(r)),
-                };
-                def.is_some_and(|d| {
-                    matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
-                        || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN)
-                            && self.cx.has_attr(d, "rustc_promotable"))
-                }) && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
-            }
-            _ => false,
-        }
-    }
-
-    /// No `UnsafeCell` inside (rustc's `Freeze`), as far as the layout's fields show.
-    fn freeze(&mut self, t: u32) -> bool {
-        match self.cx.kind_of(t) {
-            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
-            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
-            Kind::Array(e, _) => self.freeze(e),
-            _ => true,
-        }
-    }
-
     pub fn cast(&mut self, n: u32) -> R<V> {
         let e = self.kids(n)[0];
         let (v, st) = self.expr_t(e)?;
@@ -393,7 +268,7 @@ impl Fx<'_, '_, '_> {
         }
         if sk == tk::ADT {
             // Fieldless enum to integer: the discriminant.
-            let (ty, _) = self.tint(tt).ok_or("enum cast target")?;
+            let (ty, _) = self.cx.tint(tt).ok_or("enum cast target")?;
             let tl = self.tl(st)?;
             let pl = self.v_place(v, &tl);
             let (d, dty) = self.discr_value(pl, st)?;
@@ -508,14 +383,14 @@ impl Fx<'_, '_, '_> {
         }
         // A wide pointer to an integer (no such cast in Rust: a `_` the checker made a slice, `&l as *const _ as
         // usize`): its address, as the thin pointer rustc infers.
-        if self.cx.is_fat(st) && self.tint(tt).is_some() {
+        if self.cx.is_fat(st) && self.cx.tint(tt).is_some() {
             let (d, _) = self.ptr_parts(v, st)?;
             let usize_t = concorde_ty::consts::ty::UINT0 + 5;
             return self.num_cast(V::Sc(d, TY_PTR), usize_t, tt);
         }
-        let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
-        let sint = self.tint(st);
-        let tint = self.tint(tt);
+        let (sfl, tfl) = (self.cx.tfloat(st), self.cx.tfloat(tt));
+        let sint = self.cx.tint(st);
+        let tint = self.cx.tint(tt);
         let src = self.tl(st)?.sc.ok_or("cast source")?;
         let s = self.sc(v, src)?;
         match (sint, sfl, tint, tfl) {

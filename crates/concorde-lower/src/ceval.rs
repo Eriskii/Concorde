@@ -377,8 +377,7 @@ impl Cx<'_> {
     /// The value of const instance `key` of type `t`. The outermost evaluation keeps an explicit stack: when a nested
     /// one needs a const `NEST` levels deep (`ceval.need`), the evaluations under way stop (they are not failures), that
     /// const is evaluated, then they are run again. A chain of consts of any length (`consts/chained-constants-
-    /// stackoverflow`, `C_n = C_{n-1} + 1`) takes `NEST` native levels at most, and each const is evaluated about twice;
-    /// before, a nest past 32 levels fell back to calling the initializers, whose values were not kept (quadratic).
+    /// stackoverflow`, `C_n = C_{n-1} + 1`) takes `NEST` native levels at most, and each const is evaluated about twice.
     pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<CVal>> {
         if !self.const_active.is_empty() {
             return self.eval_level(key, t);

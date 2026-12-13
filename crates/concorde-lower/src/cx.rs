@@ -33,7 +33,7 @@ pub struct Cx<'a> {
     /// whose value is data.
     pub static_list: Vec<(u32, u32, u32)>,
     /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
-    /// module, whose statics get their values from the const evaluator (`ceval.rs`), and with `CONCORDE_STATIC_DATA=0`.
+    /// module, whose statics get their values from the const evaluator (`ceval.rs`).
     pub static_vals: Option<FxMap<u32, ()>>,
     pub user_krate: u32,
     /// The library crates compiled with it (`Env::libs`).
@@ -91,8 +91,8 @@ pub struct Cx<'a> {
     pub owners: Option<(&'a RootIndex, u32)>,
     /// Functions declared for roots, in id order.
     pub ext_funcs: Vec<FuncId>,
-    /// In a shard of the rounds (`shards.rs`): instances first referenced here, declared but not queued; the next round
-    /// deals each to one shard.
+    /// In a shard (`shards.rs`): instances first referenced here, declared but not queued: the shard claims them
+    /// (`shards/claim.rs`).
     pub deferred: Option<Vec<(FuncId, Key)>>,
     /// The references each lowered function makes, logged for `refs::replay` (sharded lowering only).
     pub refs: Option<Box<crate::refs::Refs>>,
@@ -135,6 +135,65 @@ impl RootIndex {
 }
 
 impl<'a> Cx<'a> {
+    /// A context with nothing lowered and empty caches; the user crate's settings, the copied state of a shard and the
+    /// const evaluator's scratch are set by the caller.
+    pub fn new(f: &'a Facts, w: &'a World, sess: Session<'a>, prov: Provider<'a>, hcx: HeaderCx<'a>) -> Cx<'a> {
+        Cx {
+            f,
+            w,
+            sess,
+            prov,
+            lc: LayoutCx::new(hcx),
+            tls: FxMap::default(),
+            nd: FxMap::default(),
+            nad: FxMap::default(),
+            fids: FxMap::default(),
+            queue: vec![],
+            strs: HashMap::new(),
+            vtables: FxMap::default(),
+            statics: FxMap::default(),
+            static_list: vec![],
+            user_krate: 0,
+            libs: Default::default(),
+            small_reserve: 0,
+            coro: Default::default(),
+            mangle: Default::default(),
+            user_file: String::new(),
+            panic_abort: false,
+            user_ovf: true,
+            ovf: true,
+            inh_ctx: false,
+            exported: None,
+            panic_handler: None,
+            tc: FxMap::default(),
+            impl_trait: FxMap::default(),
+            eii: None,
+            locs: HashMap::new(),
+            line_starts: FxMap::default(),
+            const_vals: HashMap::new(),
+            const_active: vec![],
+            evald: FxMap::default(),
+            shapes_seen: Default::default(),
+            bodies: 0,
+            check_ms: 0.0,
+            global_alloc: None,
+            zeroed_def: None,
+            colour_retry: false,
+            far_peak: 0,
+            nounwind: FxMap::default(),
+            owners: None,
+            ext_funcs: vec![],
+            deferred: None,
+            refs: None,
+            ceval: Default::default(),
+            items: vec![],
+            cur_fn: u32::MAX,
+            static_refs: vec![],
+            static_vals: None,
+            prior: None,
+        }
+    }
+
     /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
     /// it is a root, see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, mut key: Key) -> FuncId {

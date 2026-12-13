@@ -17,7 +17,7 @@
 use super::*;
 use crate::canon::{canon_key, decanon};
 
-/// The shortest run of the shared root queue (`CONCORDE_LOWER_BLOCK` overrides): small enough to even out the end,
+/// The shortest run of the shared root queue: small enough to even out the end,
 /// large enough that consecutive roots (which share types) stay together.
 const ROOT_BLOCK: usize = 16;
 
@@ -41,7 +41,6 @@ type Claimed = VecDeque<(u32, Vec<u32>)>;
 /// tokens of work left, items queued, and the idle shards' wait.
 pub(super) struct Pool {
     n_roots: usize,
-    block: usize,
     next_root: AtomicUsize,
     insts: Vec<Mutex<Claimed>>,
     pub(super) claims: Mutex<Claims>,
@@ -62,15 +61,9 @@ enum Item {
 impl Pool {
     /// The work of `n` shards: `n_roots` roots (one queued item until the last run is taken).
     pub(super) fn new(n: usize, n_roots: usize) -> Pool {
-        let block = std::env::var("CONCORDE_LOWER_BLOCK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(ROOT_BLOCK)
-            .max(1);
         let roots = (n_roots > 0) as usize;
         Pool {
             n_roots,
-            block,
             next_root: AtomicUsize::new(0),
             insts: (0..n).map(|_| Mutex::new(VecDeque::new())).collect(),
             claims: Mutex::new(Claims::default()),
@@ -132,7 +125,7 @@ impl Pool {
             if lo >= self.n_roots {
                 return None;
             }
-            let hi = (lo + ((self.n_roots - lo) / share).max(self.block)).min(self.n_roots);
+            let hi = (lo + ((self.n_roots - lo) / share).max(ROOT_BLOCK)).min(self.n_roots);
             match self.next_root.compare_exchange_weak(lo, hi, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
                     if hi == self.n_roots {

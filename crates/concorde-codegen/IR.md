@@ -1,6 +1,7 @@
 # concorde-codegen IR
 
-The IR the frontend (MIR + mono) lowers into and the GPU back end consumes. It is a linear, typed, stack-slot IR:
+The IR `concorde-lower` lowers typed bodies into (docs/LOWER.md) and the back ends (the CPU twin `CpuBackend` and the
+GPU path, "Back end in one page") consume. It is a linear, typed, stack-slot IR:
 every value lives in a frame slot, and every op is a pure function of its own 16-byte record. That is what makes
 copy-and-patch parallel: op `i` can be sized and emitted knowing nothing about op `i-1`.
 
@@ -95,8 +96,7 @@ Frontend contract: assign small values (bool, u8) the lowest offsets, then 2-byt
 and keep big aggregates above (reach them with `FrameAddr`, which reaches 16 MiB in its short form and 4 GiB in its
 long form, `sub` 1, which `finish` gives every `FrameAddr` past 16 MiB, and `Load`/`Store`/`Memcpy`
 through the pointer, whose own offsets are bounded by the pointee access size only). `FuncBuilder::slot_bytes`
-asserts the bound. Slow path if ever needed: a "far" variant of each stencil that forms the address with
-`add x16, sp, #hi, lsl 12` first; the measure kernel already computes sizes per op so adding one word is free.
+asserts the bound unless far slots are allowed (above).
 
 ## Calling conventions
 
@@ -104,7 +104,7 @@ asserts the bound. Slow path if ever needed: a "far" variant of each stencil tha
 (`I128` takes two consecutive registers `xk, xk+1`; floats travel as their bit patterns in integer registers).
 The result is in `x0` (`x0,x1` for I128/pairs). Nothing is callee-saved except `sp`/`x29`/`x30`: all values live
 in memory between ops, so no stencil keeps anything in registers across a call. `x19..x28` are never touched,
-so a C callee's saved registers are preserved. Overflow past 8 words (implemented): the first 8 words travel in `x0..x7`; an argument that does not fit in the registers left, and every later one, goes to the stack in 8-byte words (an `I128` never straddles: it goes whole to the stack and `x7` stays unused). The caller stores them with `ArgStk` at `[sp, #8 * i]` in its reserved outgoing area (`FuncBuilder::new`'s `out_args`, checked by the builder), the callee reads them with `ParamStk` from `[x29, #16 + 8 * i]`. The rule is one function, `builder_ext::arg_places`, used by `FuncBuilder::call*` and `FuncBuilder::params`. Stack words use `x16`/`x17` only, so they may be emitted before or after the register `Arg`s.
+so a C callee's saved registers are preserved. Past 8 words: the first 8 words travel in `x0..x7`; an argument that does not fit in the registers left, and every later one, goes to the stack in 8-byte words (an `I128` never straddles: it goes whole to the stack and `x7` stays unused). The caller stores them with `ArgStk` at `[sp, #8 * i]` in its reserved outgoing area (`FuncBuilder::new`'s `out_args`, checked by the builder), the callee reads them with `ParamStk` from `[x29, #16 + 8 * i]`. The rule is one function, `builder_ext::arg_places`, used by `FuncBuilder::call*` and `FuncBuilder::params`. Stack words use `x16`/`x17` only, so they may be emitted before or after the register `Arg`s.
 Larger aggregates are passed by pointer (caller makes the copy); aggregate returns use a hidden first pointer
 argument (sret). Both are frontend lowering decisions, nothing special in the back end.
 
@@ -114,7 +114,7 @@ internal convention that the IR exposes:
 - Narrow integer args are extended to 32 bits by the *caller*: use `Arg` (zero-extend) or `ArgS` (sign-extend).
 - Float args use `ArgF` (`s`/`d` register `k`); float results use `RetValF`; float parameters of our own
   `extern "C"` functions use `ParamF`.
-- Variadic callees (`printf`, implemented): Apple passes the variadic part on the stack, 8 bytes per argument (16-aligned for `I128`). `FuncBuilder::call_ext_variadic(imp, fixed, var, ret)` puts the fixed integer/pointer arguments in `x0..` and the variadic ones with `ArgStk` at `[sp, #8 * i]`. The frontend applies C's default promotions first (`F32` to `F64`, `I8`/`I16` to `I32`; the builder rejects the unpromoted types). `ArgStk` always stores a whole 8-byte word, so it is also right for named stack arguments of 8 bytes; named narrow stack arguments of a C function are packed by AAPCS64 and are not covered.
+- Variadic callees (`printf`): Apple passes the variadic part on the stack, 8 bytes per argument (16-aligned for `I128`). `FuncBuilder::call_ext_variadic(imp, fixed, var, ret)` puts the fixed integer/pointer arguments in `x0..` and the variadic ones with `ArgStk` at `[sp, #8 * i]`. The frontend applies C's default promotions first (`F32` to `F64`, `I8`/`I16` to `I32`; the builder rejects the unpromoted types). `ArgStk` always stores a whole 8-byte word, so it is also right for named stack arguments of 8 bytes; named narrow stack arguments of a C function are packed by AAPCS64 and are not covered.
 - Register indices are explicit in `flags` (`sub`) so a frontend can place a float after integers independently
   (`Arg k=0` and `ArgF k=0` are different registers).
 `CallExt` loads the callee from the GOT: `adrp x16, got; ldr x16,[x16,#off]; blr x16`. Imports are bound by dyld
@@ -299,10 +299,9 @@ driver stubs that function and reports it like any rejected one, without another
 - **The GPU back end** (`CONCORDE_CG=gpu`) writes every function, byte-identical to the twin without stripping (which
   is what `tests/cpu_twin.rs` compares). `tests/strip.rs` checks the rules above and runs every demo stripped and whole.
 
-Std hello (2026-12-12): 10,786 of 62,391 functions kept (509k of 2.47M ops; 2,598 of 9,713 data items reached), text
-23.9 -> 4.7 MB, executable 24.7 -> 5.3 MB, the back end 11-12 -> about 6.5 ms per run (docs/SPEED.md, "Dead-stripping"). That is what `main` reaches now that it unwinds and prints backtraces
-(lowering's replay finds 10,784 functions); with every data relocation a root, 14,215 functions would be kept, with none,
-2,957. A frontend may hand the back end what the image keeps, worked out ahead (`ModuleBuf::strip_plan`, from
+Std hello: about a sixth of the functions kept (text 23.9 MB whole, 4.7 MB stripped; docs/SPEED.md,
+"Dead-stripping"), close to what lowering's replay finds `main` reaches; with every data relocation a root a third more
+would be kept. A frontend may hand the back end what the image keeps, worked out ahead (`ModuleBuf::strip_plan`, from
 `Funcs::reachable`; lowering does, to name only those functions): the back end then takes it instead of walking again.
 Whatever rewrites a function after that tells the plan (`Funcs::forget`: the back end measures its words again; what the
 image keeps stays as it was, since a stub refers to less).
@@ -325,58 +324,16 @@ return address names its frame. Without names the image is as before (an empty s
 **Import table.** dyld resolves every entry of the chained-fixup import table at launch (one symbol lookup through
 libSystem and its re-exports, about 1 us each), not every GOT slot. `macho_fixups::import_table` lists each
 distinct name once; GOT slot `i` (import id `i`, which `CallExt` addresses) binds `ordinal[i]`. Names repeat when
-a caller renames imports after lowering: the driver binds every symbol libSystem lacks to `_abort`. Builds from
-early December had 2282 such slots out of 2311 (today: 8 of 38 in an M1 program, 30 of 279 in the std hello). 3,000 duplicate entries cost 3.0 ms of
-user CPU per launch: 3.7-3.8 ms against 0.72-0.78 ms with the table deduplicated, and 0.7 ms for a rustc no-op
-(`cpu_twin::duplicate_import_names_bound_once` builds that module).
+a caller renames imports after lowering: the driver binds every symbol libSystem lacks to `_abort`. 3,000 duplicate
+entries cost 3.0 ms of user CPU per launch: 3.7-3.8 ms against 0.72-0.78 ms with the table deduplicated, and 0.7 ms for
+a rustc no-op (`cpu_twin::duplicate_import_names_bound_once` builds that module).
 
-**Crashes under load (investigated 2026-12-10).** Executables, ours and rustc's alike, sometimes died at start-up
-with SIGSEGV, SIGBUS or SIGABRT (SIGILL/SIGTRAP when the stray `pc` happens to be mapped), and their own signal
-handlers never ran. The cause is not in the Mach-O. The ErisMacShell daemon (root; `apps/ErisMacShell`, injector
-in `libs/ErisMacInjectLib`) injects its payload into every process that looks like an AppKit app, and Command Line
-Tools' Python is one (`com.apple.python3`, `Python.app`); other framework Pythons are `org.python.python`.
-`subprocess.run` forks a `Python.app` child, which then execs the program. The daemon maps the payload into the
-child (`inject::load`), then starts a separate helper process (`eris-inject-thread`) that calls `task_for_pid`
-again and `thread_create_running` at the payload's entry, with the stack it allocated. When the exec happens in
-between, that thread starts in the new image at an address that is no longer mapped, with every register zero but
-`pc` and `sp` (`sp` ends in `0xff00`: the helper's stack top). Its fault kills the process, and no handler can run
-because `sp` is invalid as well. If libSystem's initializer runs first, `_objc_init` sees the extra thread and calls
-`_objc_fatal` (SIGABRT). The daemon logs `loading into com.apple.python3 (pid N) failed: starting the thread
-failed: eris-inject-thread: read thread state: (ipc/send) invalid destination port` in
-`/Library/Logs/erismacshell.log` for each crashed pid. Launches that never create a `Python.app` process never
-crashed: shell loops, a C `posix_spawn` loop, a C `fork`/`execve` loop, Rust's `Command`.
-
-Our binaries crashed more often only because they lived longer in dyld: the thread has to land while the new image
-is alive. Measured with Python's `subprocess.run(capture_output=True)`, the binaries interleaved, 20 minutes,
-14,914 launches each, on a busy machine (8 `yes` loops, other agents, memory pressure level 2); crashes are
-SIGSEGV + SIGBUS + SIGABRT + SIGTRAP, SIGKILLs (3, unexplained) left out:
-
-| executables | import table | crashes | rate |
-|---|---|---|---|
-| ours, before: the 3,000-duplicate test module, a `no_std` no-op and an M1-style program built at 17:30 | 2,311-3,001 entries | 73 of 44,742 | 0.163% |
-| ours, after: the same three built with the fix | 2-33 entries | 26 of 44,742 | 0.058% |
-| rustc/ld64 builds of the no-op and the M1-style program | | 17 of 29,828 | 0.057% |
-
-Before against after: p = 1e-6 (one-sided binomial on the 99 crashes); the test module alone, where only the table
-differs: 23 against 11 (p = 0.03); after against rustc: no difference. (The other two "before" builds also predate
-today's lowering, which leaves far fewer symbols unresolved.) Other launchers, same day: 41,500 `posix_spawn` launches (34,000 of ours, many with 2311 entries), 3,000 C
-`fork`/`execve`, 4,000 from zsh and bash: no crash. A second Python run (7 minutes) launched each program both
-ways in turn: with the default fork, 24, 24 and 4 crashes in 8,523 launches (the 2311- and 3001-entry builds, a
-rustc no-op); with `close_fds=False`, which makes `subprocess` use `posix_spawn`, none in 3 x 8,523.
-
-How it was found, without a debugger: a launcher that registers itself as the child's exception handler
-(`posix_spawnattr_setexceptionports_np`, or `task_set_exception_ports` on itself, which children inherit across
-fork and exec) and logs per crash the registers, `far`/`esr`, the region map (`mach_vm_region` +
-`proc_regionfilename`), every thread's `pc`/`sp` and the code bytes against the file; and a `preexec_fn` in the
-forked Python child that waits 30 ms before exec and dumps any thread other than its own with the strings of the
-region it runs in (they named `liberismacshell.dylib`). `~/Library/Logs/DiagnosticReports` had no reports for
-these crashes: ReportCrash wrote nothing on this machine after 04:42 that day.
-
-Consequences: any Python harness (`run_m1.py`, the agents' scripts) can see a signal from any process it starts,
-`rustc` and `concorde` included. The fix belongs in the injector: suspend the task and check that the payload is
-still mapped at the thread's `pc` before `thread_create_running`, or skip `Python.app`. A harness can avoid it by
-spawning with `posix_spawn` (`subprocess.run(..., close_fds=False)` takes that path on macOS), which never creates
-a `Python.app` child.
+**Crashes at launch under load** are not in the Mach-O: executables of rustc's and Concorde's alike died before
+`main` when launched from a forked Python child, because a daemon on this machine (ErisMacShell's injector) starts a
+thread in every `Python.app` process and, when the child execs in between, that thread lands in the new image. Launches
+through `posix_spawn` never crash (`subprocess.run(..., close_fds=False)` takes that path on macOS), which is why the
+harnesses use it. The investigation (exception ports in the launcher, measured rates per launcher) is in git:
+`git show 26211dcc:crates/concorde-codegen/IR.md`.
 
 **Header audit against ld64** (std hello, both linkers): segments 16 KiB-aligned in file and memory, protections
 equal (`__TEXT` r-x, `__DATA_CONST` rw with `SG_READ_ONLY`, `__DATA` rw, `__LINKEDIT` r), no segment's file size
@@ -389,15 +346,13 @@ mmap in the driver's path, nothing written after hashing). Still different from 
 `LC_UUID` for every executable (`ConcordeCodegen0`), no `LC_SOURCE_VERSION`, `LC_FUNCTION_STARTS`,
 `LC_DATA_IN_CODE` or export trie, and `minos`/`sdk` 14.0.
 
-## What the full language still needs
+## Limits
 
-- **Unwinding, statics with pointers, thread-locals, atomics, variadic C calls, argument overflow**: done, see above.
-- **Aggregate ABI.** Lowering, not codegen: Rust ABI is ours (internal convention, by-pointer/sret for > 2 words);
-  `extern "C"` structs follow AAPCS64 (HFA in `d` registers, <= 16 bytes in `x` pairs, larger by reference), which
-  only needs more `Arg`/`ParamF` placement by the frontend.
-- **Large frames.** Probing (the prologue's long form) and far slot addressing: done, above.
-- **128-bit division/shifts, `memcpy` > 32 KiB, jump tables**: stencils or libcalls as listed above.
-- **Known limits of the new pieces:** TLV alignment above 16; `I128` `AtomicCas` needs its slots below 4 KiB; `I128` atomic load/store use `casp` (a write, so not for read-only memory); named narrow stack arguments of C calls.
+- 128-bit division and shifts are libcalls or lowering's; there are no jump tables (compare chains).
+- TLV alignment above 16; `I128` `AtomicCas` needs its slots below 4 KiB; `I128` atomic load and store use `casp` (a
+  write, so not for read-only memory); named narrow stack arguments of C calls.
+- `bl` reaches +-128 MiB of code: a larger program needs call veneers (an error, not silent).
+- Aggregates in the C ABI are lowering's (`concorde-lower` `cabi.rs`): the IR only places words in registers.
 
 ## Back end in one page
 
@@ -412,7 +367,7 @@ generated executable. Output of the generator is one 30 KB blob (`stencils.bin`)
 The CPU twin (`src/cpu/`, `CpuBackend`) runs the same stages in Rust on `concorde-cpu`'s utility-QoS pool and writes byte-identical files (the image template on a thread of its own beside the measure pass and the emit: the
 template gives its `Shape`, what the layout needs before `__LINKEDIT`, ahead of its symbols, and the code is emitted
 against `link::early_layout` while the symbols are made; the whole layout must then agree in the fields the emit read,
-`link::EMIT_FIELDS`). Std hello (2.39M ops, 2026-12-12): the twin 7-8 ms, the GPU path 8.6 ms warm (2.2 ms of GPU time) plus about 16 ms the first time a process binds the driver's large module buffers; docs/SPEED.md, "Code generation, measured". It is the Rule 0 oracle for the kernels, the fallback in the boot window, and faster than the GPU path for everything measured (warm, one process, whole `compile` call: hello 0.1 vs 1.2 ms, tree5k (87k ops) 0.4 vs 1.3 ms, opcheck (543k ops) 1.8 vs 3.0 ms, tree50k (867k ops) 2.6 vs 3.3 ms). Page hashing uses the ARMv8 SHA-2 instructions. Tests: `tests/cpu_twin.rs` (demos, opcheck, the 50k-function module, random IR from `src/randir.rs` including error cases). Any kernel change needs the matching change in `src/cpu/` first.
+`link::EMIT_FIELDS`). Std hello (2.39M ops): the twin 7-8 ms, the GPU path 8.6 ms warm (2.2 ms of GPU time) plus about 16 ms the first time a process binds the driver's large module buffers; docs/SPEED.md, "Code generation, measured". It is the Rule 0 oracle for the kernels, the fallback in the boot window, and faster than the GPU path for everything measured (warm, one process, whole `compile` call: hello 0.1 vs 1.2 ms, tree5k (87k ops) 0.4 vs 1.3 ms, opcheck (543k ops) 1.8 vs 3.0 ms, tree50k (867k ops) 2.6 vs 3.3 ms). Page hashing uses the ARMv8 SHA-2 instructions. Tests: `tests/cpu_twin.rs` (demos, opcheck, the 50k-function module, random IR from `src/randir.rs` including error cases). Any kernel change needs the matching change in `src/cpu/` first.
 
 GPU stages, all in one command buffer, one wait (`src/compile/`, kernels in `shaders/`):
 `cg_measure` (words per op) -> concorde-gpu `encode_scan_u32_total` (offsets and total) -> `cg_layout` (one thread: file

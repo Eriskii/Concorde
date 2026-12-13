@@ -94,7 +94,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let Some(&(v0, t0)) = vals.first() else { return Ok(None) };
-        let Some((TY_I128, signed)) = self.tint(t0) else { return Ok(None) };
+        let Some((TY_I128, signed)) = self.cx.tint(t0) else { return Ok(None) };
         let ty = TY_I128;
         let a = self.sc(v0, ty)?;
         if vals.len() == 1 {
@@ -102,7 +102,7 @@ impl Fx<'_, '_, '_> {
         }
         let b = match vals.get(1) {
             Some(&(v, t)) => {
-                let (bt, _) = self.tint(t).ok_or("int operand")?;
+                let (bt, _) = self.cx.tint(t).ok_or("int operand")?;
                 let s = self.sc(v, bt)?;
                 (s, bt)
             }

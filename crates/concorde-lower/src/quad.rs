@@ -82,7 +82,7 @@ impl Fx<'_, '_, '_> {
             _ => ("__getf2", OP_ICMP_SLE),
         };
         let (v, rt) = self.soft(name, vec![(V::Sc(l, TY_I128), F128), (V::Sc(r, TY_I128), F128)])?;
-        let (ity, _) = self.tint(rt).ok_or("f128 comparison result")?;
+        let (ity, _) = self.cx.tint(rt).ok_or("f128 comparison result")?;
         let c = self.sc(v, ity)?;
         let z = self.konst(ity, 0);
         let d = self.tmp(TY_I8);
@@ -119,12 +119,12 @@ impl Fx<'_, '_, '_> {
         let other = if from { tt } else { st };
         let name = if self.is_f16(other) {
             if from { "__trunctfhf2" } else { "__extendhftf2" }.to_string()
-        } else if let Some(f) = self.tfloat(other) {
+        } else if let Some(f) = self.cx.tfloat(other) {
             let s = if f == TY_F32 { "sf" } else { "df" };
             if from { format!("__trunctf{s}2") } else { format!("__extend{s}tf2") }
         } else {
             let (ity, signed) =
-                self.tint(other).ok_or_else(|| format!("cast between f128 and {}", self.cx.show(other)))?;
+                self.cx.tint(other).ok_or_else(|| format!("cast between f128 and {}", self.cx.show(other)))?;
             // Through 32, 64 or 128 bits: the conversions saturate (and give 0 for NaN), as `as` does, and a narrow
             // integer saturates again at its own bounds (`num_cast` from the 32-bit result).
             let (w, wt) = match ity {

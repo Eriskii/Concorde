@@ -89,16 +89,6 @@ impl<'m> FuncBuilder<'m> {
         }
     }
 
-    /// The first frame offset no slot has taken yet (the bump pointer; the narrow-slot pool lies below it).
-    pub fn frame_top(&self) -> u32 {
-        self.frame
-    }
-
-    /// The frame size `finish` will give the prologue, if nothing more is allocated.
-    pub fn frame_size(&self) -> u32 {
-        (self.frame + 15) & !15
-    }
-
     /// Allocate a slot for a value of type `ty`.
     pub fn slot(&mut self, ty: u8) -> Slot {
         self.slot_bytes(tysize(ty), tysize(ty))
@@ -339,6 +329,11 @@ impl<'m> FuncBuilder<'m> {
             self.op(OP_ARG, ty, k as u16, 0, s, 0);
         }
         self.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        self.result_slot(ret)
+    }
+
+    /// The result of the call just made (`x0`, `x0:x1` for `I128`), if any, in a new slot.
+    fn result_slot(&mut self, ret: Option<u8>) -> Option<Slot> {
         ret.map(|ty| {
             let d = self.slot(ty);
             self.op(OP_RETVAL, ty, 0, d, 0, 0);
@@ -350,32 +345,20 @@ impl<'m> FuncBuilder<'m> {
     pub fn call(&mut self, f: FuncId, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
         self.args(args);
         self.op(OP_CALL, TY_I64, 0, 0, f.0, self.unwind);
-        ret.map(|ty| {
-            let d = self.slot(ty);
-            self.op(OP_RETVAL, ty, 0, d, 0, 0);
-            d
-        })
+        self.result_slot(ret)
     }
 
     /// C-ABI call into an imported function (integer/pointer args only here; narrow ints sign-extended if `s`).
     pub fn call_ext(&mut self, imp: Import, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
         self.args(args);
         self.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
-        ret.map(|ty| {
-            let d = self.slot(ty);
-            self.op(OP_RETVAL, ty, 0, d, 0, 0);
-            d
-        })
+        self.result_slot(ret)
     }
 
     pub fn call_ind(&mut self, fptr: Slot, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
         self.args(args);
         self.op(OP_CALLIND, TY_I64, 0, 0, fptr, self.unwind);
-        ret.map(|ty| {
-            let d = self.slot(ty);
-            self.op(OP_RETVAL, ty, 0, d, 0, 0);
-            d
-        })
+        self.result_slot(ret)
     }
 
     /// Tail call (`become`): args in x0.. (registers only: stack arguments live in this frame), then the epilogue and a

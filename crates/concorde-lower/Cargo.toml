@@ -1,7 +1,7 @@
 [package]
 name = "concorde-lower"
 version = "0.1.0"
-description = "Lowering: typed bodies straight to codegen IR per instance, mono worklist, layouts, drops (CPU, M1)"
+description = "Lowering: typed bodies straight to codegen IR per instance, every function once, on many threads"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

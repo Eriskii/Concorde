@@ -477,13 +477,7 @@ fn codedir(ident: &str, hash_off: u32, w: &mut W) {
 
 /// The image template of `m`, every function kept.
 pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
-    build_image_of(m, ident, None)
-}
-
-/// The image template of `m` for the functions `funcs` keeps (`strip.rs`; every function when `None`). Only the unwind
-/// tables depend on which functions the image keeps.
-pub fn build_image_of(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>) -> Image {
-    build_image_with(m, ident, funcs, &mut |_, _| {})
+    build_image_with(m, ident, None, &mut |_, _| {})
 }
 
 /// What of the image's layout comes before `__LINKEDIT` (`link::layout`'s inputs but the symbol table's and the code
@@ -511,7 +505,8 @@ impl Image {
     }
 }
 
-/// `build_image_of`, giving `shape` the image's `Shape` as soon as it is known (after the data plan, the fixups and the
+/// The image template of `m` for the functions `funcs` keeps (`strip.rs`; every function when `None`; only the unwind
+/// tables depend on which functions the image keeps), giving `shape` the image's `Shape` as soon as it is known (after the data plan, the fixups and the
 /// unwind plan, before the symbols: about half the template's time), with a bound of `Image::le_len`.
 pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape: &mut dyn FnMut(Shape, u64)) -> Image {
     assert!(ident.len() < IDENT_MAX);

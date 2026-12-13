@@ -140,12 +140,6 @@ pub struct MeasuredFn {
 }
 
 impl Measured {
-    /// The function whose ops start at `first`, if measured.
-    pub fn func_at(&self, first: u32) -> Option<&MeasuredFn> {
-        let i = self.funcs.partition_point(|f| f.first < first);
-        self.funcs.get(i).filter(|f| f.first == first && f.words != u32::MAX)
-    }
-
     /// The id of the function whose ops start at `first`, if listed (forgotten or not).
     pub fn id_at(&self, first: u32) -> Option<u32> {
         let i = self.funcs.partition_point(|f| f.first < first);

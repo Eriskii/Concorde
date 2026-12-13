@@ -15,7 +15,7 @@ impl Fx<'_, '_, '_> {
         let r: R<V> = match name {
             "saturating_add" | "saturating_sub" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
+                let (ty, signed) = self.cx.tint(vals[0].1).ok_or("int")?;
                 let add = name == "saturating_add";
                 let code = match (add, signed) {
                     (true, false) => OP_ADDOVF_U,
@@ -71,7 +71,7 @@ impl Fx<'_, '_, '_> {
             }
             "three_way_compare" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
+                let (ty, signed) = self.cx.tint(vals[0].1).ok_or("int")?;
                 let (lt, gt) = (self.tmp(TY_I8), self.tmp(TY_I8));
                 let code = if signed { OP_ICMP_SLT } else { OP_ICMP_ULT };
                 self.b.bin(code, ty, lt, a, b);
@@ -82,8 +82,8 @@ impl Fx<'_, '_, '_> {
             }
             "rotate_left" | "rotate_right" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let (ty, _) = self.tint(vals[0].1).ok_or("int")?;
-                let (bty, _) = self.tint(vals[1].1).ok_or("int")?;
+                let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
+                let (bty, _) = self.cx.tint(vals[1].1).ok_or("int")?;
                 let amt = self.int_conv(b, bty, ty, false);
                 let bitsn = self.konst(ty, crate::expr_ops::bits(ty) as u64 - 1);
                 let amt = self.b.bin_new(OP_AND, ty, amt, bitsn);
@@ -97,7 +97,7 @@ impl Fx<'_, '_, '_> {
             }
             "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero" | "bswap" | "bitreverse" => {
                 let a = sc(self, 0)?;
-                let (ty, _) = self.tint(vals[0].1).ok_or("int")?;
+                let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
                 if ty == TY_I128 {
                     return Err(format!("128-bit `{name}` is not supported yet"));
                 }
@@ -160,7 +160,7 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 self.b.place(done);
-                let (rty, _) = self.tint(ret).unwrap_or((ty, false));
+                let (rty, _) = self.cx.tint(ret).unwrap_or((ty, false));
                 Ok(V::Sc(self.int_conv(res, ty, rty, false), rty))
             }
             _ => return Ok(None),

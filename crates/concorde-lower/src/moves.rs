@@ -10,6 +10,7 @@
 
 use crate::R;
 use crate::fx::{DropEnt, Fx, Pl};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_codegen::ir::Slot;
@@ -351,7 +352,7 @@ impl Fx<'_, '_, '_> {
                     None if self.nk(pat) == k::PAT_STRUCT => self.cx.ent(ty)[1],
                     None => return,
                 };
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 let Ok(tys) = self.field_tys(ty, vi) else { return };
                 let fields: Vec<(u32, usize, bool)> = if self.nk(pat) == k::PAT_STRUCT {
                     self.struct_fields(pat, def)
@@ -491,7 +492,7 @@ impl Fx<'_, '_, '_> {
         if self.cx.w.kind(def) != concorde_resolve::consts::dk::VARIANT {
             return;
         }
-        let vi = self.variant_of_def(def) as u32;
+        let vi = self.cx.variant_of_def(def) as u32;
         let Some(&whole) = self.lflag.get(&v) else { return };
         let fs: Vec<Slot> = self
             .part_flags

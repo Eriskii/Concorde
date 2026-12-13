@@ -193,7 +193,7 @@ impl Fx<'_, '_, '_> {
             && !tl.l.is_sized()
             && let Ok(tys) = self.field_tys(t, vi)
             && fi + 1 == tys.len()
-            && self.dyn_tail(tys[fi])
+            && self.cx.dyn_tail(tys[fi])
         {
             let (_, mut a) = self.size_align_of_val(tys[fi], m)?;
             if let Some(p) = self.pack_of(t) {
@@ -206,22 +206,6 @@ impl Fx<'_, '_, '_> {
             return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
         }
         Ok(pl.at(off))
-    }
-
-    /// Whether the unsized tail of `t` is a trait object (its alignment is known only from the vtable).
-    pub fn dyn_tail(&mut self, t: u32) -> bool {
-        let mut t = t;
-        for _ in 0..64 {
-            match self.cx.kind_of(t) {
-                Kind::Dyn => return true,
-                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
-                    t = *a.variants[0].last().unwrap()
-                }
-                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
-                _ => return false,
-            }
-        }
-        false
     }
 
     /// `repr(packed(N))` of an ADT type.

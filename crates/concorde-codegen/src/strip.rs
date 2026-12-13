@@ -53,14 +53,9 @@ impl Funcs {
 
     /// The functions of `m`, keeping only what the image refers to.
     pub fn reachable(m: &ModuleBuf) -> Funcs {
-        let t = std::time::Instant::now();
         let mut f = Funcs::of(m);
-        let t1 = t.elapsed().as_secs_f64() * 1e3;
         f.of_id = functions_of_ids(m, &f);
         f.live = walk(m, &f);
-        if std::env::var_os("CONCORDE_STRIP_TRACE").is_some() {
-            eprintln!("[strip] functions {t1:.2} ms, walk {:.2} ms", t.elapsed().as_secs_f64() * 1e3 - t1);
-        }
         f
     }
 
@@ -132,11 +127,6 @@ impl Funcs {
     /// The function holding op `o` (`None` before the first one).
     pub fn holder(&self, o: u32) -> Option<usize> {
         self.starts.partition_point(|&s| s <= o).checked_sub(1)
-    }
-
-    /// Whether the image keeps op `o` (ops before the first function are kept).
-    pub fn keeps_op(&self, o: u32) -> bool {
-        self.holder(o).is_none_or(|i| self.live[i])
     }
 }
 
@@ -331,21 +321,6 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
                 _ => {}
             }
         }
-    }
-    if std::env::var_os("CONCORDE_STRIP_TRACE").is_some() {
-        let kept_ops: usize = (0..f.starts.len())
-            .filter(|&i| w.live[i])
-            .map(|i| f.starts.get(i + 1).copied().unwrap_or(n) as usize - f.starts[i] as usize)
-            .sum();
-        eprintln!(
-            "[strip] {} of {} functions kept ({kept_ops} of {n} ops), {} of {} data items reached; {} \
-             functions measured by the frontend",
-            w.live.iter().filter(|&&l| l).count(),
-            f.starts.len(),
-            w.item_live.iter().filter(|&&l| l).count(),
-            items.len(),
-            f.refs.iter().filter(|r| r.is_some()).count()
-        );
     }
     w.live
 }

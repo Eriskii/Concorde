@@ -1,5 +1,5 @@
 //! What `main` reaches, without lowering it a second time. Sharded lowering (`shards.rs`) lowers every function once,
-//! wherever the rounds deal it, so nothing walks the program from `main` as phase A did. Instead every shard logs, per
+//! by whichever shard claims it, so nothing walks the program from `main` as serial lowering's phase A does. Instead every shard logs, per
 //! function it lowers, the references the lowering makes, in the order it makes them: each `Cx::func_id` call (hit or
 //! miss), each static whose data it addresses (`Cx::static_data`) and each vtable it uses (`Cx::vtable`; the functions a
 //! vtable names are logged once, with the vtable, when the shard makes it). `replay` then walks those logs from the

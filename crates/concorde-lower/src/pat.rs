@@ -2,6 +2,7 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
+use crate::nodes::Body;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
@@ -74,7 +75,7 @@ impl Fx<'_, '_, '_> {
                     .iter()
                     .any(|cap| cap.var == var && cap.projs.len() > projs.len() && cap.projs.starts_with(&projs))
             });
-            let origin = parts.then(|| Origin::Captured(var, projs));
+            let origin = parts.then_some(Origin::Captured(var, projs));
             return Ok((self.obj(tl.size, tl.align), t, origin));
         }
         let origin = self.scrutinee_origin(scr);
@@ -128,8 +129,7 @@ impl Fx<'_, '_, '_> {
 
     /// The origin of a scrutinee place `p` (of type `t`) in the contents of a temporary box (`match *gbox(Some(d))
     /// { Some(x) => .. }`): a binding moves its part under the box's own flag (`BOX_STEP` paths, as for a local box), so
-    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it. The
-    /// contents' moved part was dropped again with the box before.
+    /// the box's drop leaves out what moved, at run time (an arm that did not run moved nothing), then frees it.
     fn box_temp_origin(&mut self, p: Pl, t: u32) -> Option<Origin> {
         let &(_, bpl, sz) = self.box_temps.iter().rev().find(|&&(b, _, _)| b == p.b)?;
         let whole = p.off == 0 && self.tl(t).is_ok_and(|tl| tl.size == sz);
@@ -257,9 +257,8 @@ impl Fx<'_, '_, '_> {
     pub fn test_variant(&mut self, pl: Pl, ty: u32, vi: usize, fail: Block) -> R<()> {
         let tl = self.tl(ty)?;
         // One variant laid out: the others are absent (uninhabited, `Err(_)` of a `Result<(), Infallible>`), and a
-        // pattern naming one of them never matches (the comparison of two constants below). It used to match always,
-        // so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first arm and trapped (`array::from_fn`'s
-        // `ControlFlow<NeverShortCircuitResidual, ()>`).
+        // pattern naming one of them never matches (the comparison of two constants below): `match r { Err(e) => match
+        // e {}, Ok(()) => .. }` takes the second arm (`array::from_fn`'s `ControlFlow<NeverShortCircuitResidual, ()>`).
         match tl.l.variants {
             concorde_layout::data::Variants::Single { index } if index == vi => return Ok(()),
             concorde_layout::data::Variants::Single { .. } | concorde_layout::data::Variants::Multiple { .. } => {}
@@ -299,10 +298,10 @@ impl Fx<'_, '_, '_> {
         let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
         let mut out = vec![];
         for c in self.kids(pat) {
-            if self.nk(c) == k::PAT_FIELD {
-                if let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name) {
-                    out.push((c, fi));
-                }
+            if self.nk(c) == k::PAT_FIELD
+                && let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+            {
+                out.push((c, fi));
             }
         }
         out
@@ -349,7 +348,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_TUPLE_STRUCT => {
                 let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)?;
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);
@@ -362,7 +361,7 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_STRUCT => {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)?;
                 let tys = self.field_tys(ty, vi)?;
                 for (c, fi) in self.struct_fields(pat, def) {
@@ -436,7 +435,7 @@ impl Fx<'_, '_, '_> {
         let def = self.pat_def(pat).ok_or("path pattern")?;
         match self.cx.w.kind(def) {
             dk::VARIANT | dk::STRUCT => {
-                let vi = self.variant_of_def(def);
+                let vi = self.cx.variant_of_def(def);
                 self.test_variant(pl, ty, vi, fail)
             }
             dk::CONST | dk::ASSOC_CONST => {
@@ -618,7 +617,7 @@ impl Fx<'_, '_, '_> {
     fn test_range(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let tl = self.tl(ty)?;
         let sty = tl.sc.ok_or("range pattern of a non-scalar")?;
-        let signed = self.tint(ty).is_some_and(|x| x.1);
+        let signed = self.cx.tint(ty).is_some_and(|x| x.1);
         let (lt, le) = if signed { (OP_JMP_SLT, OP_JMP_SLE) } else { (OP_JMP_ULT, OP_JMP_ULE) };
         let a = self.ld(pl, sty);
         let my_lo = self.tb.body.span[pat as usize][0];

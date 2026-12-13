@@ -263,17 +263,31 @@ impl BodySplit {
     pub fn by_size(arena: &ArenaView, bodies: &[u32], percent: u32) -> Option<BodySplit> {
         let sizes = arena.size.as_slice();
         let size = |b: u32| sizes.get(b as usize).copied().unwrap_or(0) as u64;
-        let mut sorted: Vec<u64> = bodies.iter().map(|&b| size(b)).collect();
-        sorted.sort_unstable_by(|a, b| b.cmp(a));
-        let total: u64 = sorted.iter().sum();
+        let total: u64 = bodies.iter().map(|&b| size(b)).sum();
         let want = total * percent.min(100) as u64 / 100;
+        // The floor from the largest sizes down: a count per size (bodies are at most a few thousand nodes; this runs
+        // right before the resolver's first command buffer), sorted sizes past `HIST`.
         let (mut sum, mut at) = (0u64, None);
-        for &x in &sorted {
-            if sum >= want {
-                break;
+        let mut take = |x: u64, n: u64| {
+            if sum < want && n > 0 {
+                sum += x * n.min((want - sum).div_ceil(x.max(1)));
+                at = Some(x);
             }
-            sum += x;
-            at = Some(x);
+        };
+        let mut big: Vec<u64> = bodies.iter().map(|&b| size(b)).filter(|&x| x >= HIST as u64).collect();
+        big.sort_unstable_by(|a, b| b.cmp(a));
+        for &x in &big {
+            take(x, 1);
+        }
+        let mut count = vec![0u64; HIST];
+        for &b in bodies {
+            let x = size(b);
+            if x < HIST as u64 {
+                count[x as usize] += 1;
+            }
+        }
+        for x in (0..HIST).rev() {
+            take(x as u64, count[x]);
         }
         let floor = at?;
         let cpu_of: Vec<bool> = bodies.iter().map(|&b| size(b) >= floor).collect();
@@ -371,6 +385,9 @@ impl BodySplit {
         })
     }
 }
+
+/// Body sizes `BodySplit::by_size` counts (larger ones it sorts).
+const HIST: usize = 1 << 14;
 
 /// Threads of `BodySplit::merge`'s copy, and the fewest bodies each takes.
 const MERGE_THREADS: usize = 8;

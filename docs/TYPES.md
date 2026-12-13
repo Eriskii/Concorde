@@ -1948,9 +1948,11 @@ binary) are either checker gaps, fixed here, or a construct the checker cannot j
     unknown): `&mut [] as *mut _` into a `*mut [isize]`.
 512. **A const argument written as an expression is checked against the parameter's type** (`gen_misc.rs`,
     `type_const_args`, fn paths): `takes_empty_array::<{ [] }>()` with `const A: [u32; 0]`.
-513. **`derive(Reborrow)` and `derive(CoerceShared)`** (concorde-expand `derive/impls.rs`; the target from
-    `#[coerce_shared(Target)]`): marker impls with the item's generics and no added bounds (they expanded to nothing,
-    so rule 247's coercion found no `CoerceShared` impl).
+513. **`derive(Reborrow)`, `derive(CoerceShared)` and `derive(CoercePointee)`** (concorde-expand `derive/impls.rs`;
+    the target from `#[coerce_shared(Target)]`, the `#[pointee]` parameter or the only one): marker impls with the
+    item's generics and no added bounds, and `CoerceUnsized` / `DispatchFromDyn` to the item with `__S` for the
+    pointee under `T: Unsize<__S>` (they expanded to nothing: rule 247's coercion found no `CoerceShared` impl, and
+    `ptr as MyPointer<dyn MyTrait>` unified `MyValue` with the object).
 514. **Libraries outside Cargo's registry fail the build like the user crate** (driver `pipeline.rs`, `own_libs`;
     `libs::in_registry`): their body and header errors are reported in the program's build (a library's own
     `concorde rustc` compiles nothing): path dependencies, workspace members, `--extern` sources (m10). A registry
@@ -1976,6 +1978,14 @@ binary) are either checker gaps, fixed here, or a construct the checker cannot j
     do: rustc's expectation through the constructor's output): `lower(Box::new(Foo(useful)))` with a
     `Box<Foo<for<'a> fn(&'a u8)>>` parameter reifies `useful`; it was unified with the field's variable and then met
     the fn pointer (m4 `f53_higher_ranked_types`, main's, passed only because the mismatch was not reported).
+518. **A projection that does not normalize, in a crate with `specialization`, is lenient** (`errors.rs`,
+    `type_err`): the solver does not normalize through a `default impl`'s items (`<u32 as Marker>::A` from `default
+    impl<T> Marker for T { type A = u8; }` and an empty `impl Marker for u32 {}`). Also lenient (rule 500): any error
+    whose printed types hold `{unsupported:..}` marks its body (`{unsupported:impl-trait}: Copy` of a nested `impl
+    Trait` argument, `fn-apit.rs`).
+519. **An `Fn*` trait that may hold keeps the `AsyncFn*` ones out of an overloaded call** (`fire_call.rs`, rustc takes
+    the first trait whose obligation may hold): `(&mut self.f)(cx)` with `F: FnMut(&mut Context<'_>) -> Poll<T>` took
+    `AsyncFnMut` through its blanket impl, whose `CallRefFuture` does not normalize (also std's `poll_fn`).
 
 Not every failure the sweep showed printed its `error:` lines in strict's list: the ids of revisions
 (`mut-ref-mut.rs#stable2021`) are not file paths, so the re-run there failed to open the file; the driver prints an

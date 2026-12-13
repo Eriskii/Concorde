@@ -49,6 +49,8 @@ pub struct ItemInfo {
     pub packed: bool,
     /// The target type of `#[coerce_shared(Target)]` (`derive(CoerceShared)`), as written.
     pub coerce_shared: Option<String>,
+    /// The type parameter marked `#[pointee]` (`derive(CoercePointee)`).
+    pub pointee: Option<String>,
 }
 
 fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
@@ -86,6 +88,10 @@ fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
                 info.args.push(format!("'{name}"));
             }
             k::TYPE_PARAM => {
+                // `#[pointee]` (`derive(CoercePointee)`) marks the parameter the pointer unsizes.
+                if a.children(p).any(|c| a.kind(c) == k::ATTR && ex.sym_text(a.payload[c]) == "pointee") {
+                    info.pointee = Some(name.clone());
+                }
                 info.params.push(text);
                 info.args.push(name.clone());
                 info.type_params.push(name);
@@ -169,6 +175,7 @@ pub fn item_info(ex: &Expander, item: usize) -> ItemInfo {
         variants: vec![],
         packed: false,
         coerce_shared: None,
+        pointee: None,
     };
     for c in a.children(item) {
         match a.kind(c) {

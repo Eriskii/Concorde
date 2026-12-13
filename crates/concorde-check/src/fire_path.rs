@@ -290,15 +290,8 @@ impl Chk<'_> {
                         if trait_def == tr && c.s.tcx.list(args).first() == Some(&sr))
                 })
             };
-            let (mut own, mut rest): (Vec<(bool, u32)>, Vec<(bool, u32)>) = (vec![], vec![]);
-            for h in hits {
-                if bound(self, self.w.parent(h.1)) { own.push(h) } else { rest.push(h) }
-            }
-            if !own.is_empty() {
-                hits = own;
-            } else {
-                hits = rest;
-            }
+            let (own, rest): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| bound(self, self.w.parent(h.1)));
+            hits = if own.is_empty() { rest } else { own };
         }
         // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
         // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).

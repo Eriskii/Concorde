@@ -84,7 +84,12 @@ pub const MAX_PER_BODY: usize = 8;
 impl Chk<'_> {
     /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's); one of a lenient group as such.
     pub fn type_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
-        let off = (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
+        // A projection that does not normalize in a crate with `specialization`: the solver does not normalize
+        // through a `default impl`'s items (`<u32 as Marker>::A` from `default impl<T> Marker for T { type A = u8; }`
+        // and an empty `impl Marker for u32 {}`), rule 518.
+        let spec = kind == ek::PROJ && !strict_all() && self.crate_feature(bi, "specialization");
+        let off = spec
+            || (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
             || (kind == ek::MISMATCH && self.alias_gap(bi, a, b));
         self.push_err(bi, if off { kind | ek::LENIENT } else { kind }, node, a, b);
     }

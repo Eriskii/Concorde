@@ -290,8 +290,11 @@ impl Chk<'_> {
         for e in std::mem::take(&mut self.errs) {
             let msg = self.err_msg(&e);
             let bi = e.body as usize;
-            if e.kind & !ek::LENIENT == ek::MISMATCH
-                && (self.unsupported_side(bi, e.a) || self.unsupported_side(bi, e.b))
+            // (Also any error whose printed types hold one: `{unsupported:impl-trait}: Copy` of a nested `impl
+            // Trait` argument.)
+            if msg.contains("{unsupported:")
+                || (e.kind & !ek::LENIENT == ek::MISMATCH
+                    && (self.unsupported_side(bi, e.a) || self.unsupported_side(bi, e.b)))
             {
                 gap[bi] = true;
             }
@@ -299,6 +302,7 @@ impl Chk<'_> {
             errs[bi].push(TypeErr { kind: e.kind, node, msg });
         }
         let mut errs = errs.into_iter();
+        let mut gaps = gap.into_iter();
         for bi in 0..self.bodies.len() {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
@@ -365,8 +369,9 @@ impl Chk<'_> {
             let rr = self.norm_now(bi, rr);
             tb.ret = cc.complete(&mut self.s.tcx, rr);
             let mut found = errs.next().unwrap_or_default();
+            let gap = gaps.next().unwrap_or(false);
             let off = !crate::errors::strict_all()
-                && (gap[bi] || err.is_some_and(|l| crate::errors::unsupported_leaf(&self.s.tcx, tb.ty[l])));
+                && (gap || err.is_some_and(|l| crate::errors::unsupported_leaf(&self.s.tcx, tb.ty[l])));
             if off {
                 for e in &mut found {
                     e.kind |= ek::LENIENT;

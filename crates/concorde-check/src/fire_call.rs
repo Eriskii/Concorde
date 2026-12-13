@@ -255,7 +255,10 @@ impl Chk<'_> {
                 let legacy = if ctor { None } else { self.f.legacy_const.get(&e[1]).cloned() };
                 let kept: Vec<u32>;
                 let args = match legacy {
-                    Some(pos) if pos.iter().all(|&p| (p as usize) < args.len()) => {
+                    // (Only in that form: `foo::<{ 1 + 1 }>(a, b)` passes the inputs alone.)
+                    Some(pos)
+                        if args.len() == ins.len() + pos.len() && pos.iter().all(|&p| (p as usize) < args.len()) =>
+                    {
                         let consts: Vec<u32> = self
                             .f
                             .param_defs
@@ -460,9 +463,18 @@ impl Chk<'_> {
         if self.is_async_closure(callee_ty) {
             order.rotate_left(3);
         }
+        let sync = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
         for pass in 0..2 {
+            // An `Fn*` trait that may hold keeps the `AsyncFn*` ones out (rustc takes the first trait whose obligation
+            // may hold): `(&mut self.f)(cx)` with `F: FnMut(&mut Context<'_>) -> Poll<T>` took `AsyncFnMut` through
+            // its blanket impl, whose `CallRefFuture` does not normalize.
+            let mut sync_may = false;
             for (tr, name, out_item) in order {
                 if tr == NONE || out_item == NONE {
+                    continue;
+                }
+                let is_sync = sync.contains(&tr);
+                if !is_sync && sync_may && !self.is_async_closure(callee_ty) {
                     continue;
                 }
                 let st = self.solve_trait(bi, tr, &[callee_ty, tup], true);
@@ -470,6 +482,7 @@ impl Chk<'_> {
                     chosen = Some((name, out_item));
                     break;
                 }
+                sync_may |= is_sync && st == Status::Ambig;
             }
             if chosen.is_some() || pass == 1 {
                 break;

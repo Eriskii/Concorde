@@ -24,6 +24,7 @@ final report of the task that built it; reproduce with the example below).
 | `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
 | `prep/deleg`, `prep/deleg_body` | fn delegation (`reuse`): the delegated fns' signatures, generics and where-clauses after the other post-passes (`synth_deleg`), their bodies at preparation (`deleg_body`, `finish`); `docs/TYPES.md` rules 180-188 |
 | `prep/for_await` | `for await` flattened into `into_async_iter`, a loop and an awaited `poll_fn` of `poll_next`, its well-known paths resolved by `resolve_flat` (rule 189) |
+| `gpu2` | the GPU-first checker's core operations as whole-build passes (docs/GPU-FIRST.md): bulk interning (`intern`), method probing as a join (`probe`), their twins, kernels and the real-build workloads (`dump`, `CONCORDE_GPU2_DUMP`); off the build path |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
 ## Rounds

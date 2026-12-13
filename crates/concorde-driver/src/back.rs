@@ -28,16 +28,67 @@ pub(crate) struct BackOut {
     pub typed: Option<HostTyped>,
 }
 
-/// Everything after the front: tables, bodies, the type check, lowering, code generation, for the crates `cr`.
+/// Where the macro host of a shared world (`pm/share.rs`) hands the program's front what it goes on with, once the
+/// host's executable is written: the Metal context, the loader's output and the expander, with the host's typed
+/// bodies for the program's check (`Handed`).
+pub(crate) struct Handoff {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<Handed, String>>>>,
+    /// Lower in two parts (`CONCORDE_PM_SPLIT` is not `0`): what the host's `main` reaches first, its executable made
+    /// from that and handed over; then everything (for the program to start from) beside the program's front.
+    pub split: bool,
+    /// The program's lowering starts from the host's (else the second part is left out).
+    pub lowering: bool,
+}
+
+impl Handoff {
+    pub(crate) fn new(tx: std::sync::mpsc::Sender<Result<Handed, String>>, lowering: bool) -> Handoff {
+        let split = std::env::var_os("CONCORDE_PM_SPLIT").is_none_or(|v| v != "0");
+        Handoff { tx: std::sync::Mutex::new(Some(tx)), split, lowering }
+    }
+
+    /// Hands `h` over, once (false: it was handed over already).
+    pub(crate) fn send(&self, h: Result<Handed, String>) -> bool {
+        match self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(tx) => {
+                let _ = tx.send(h);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// What the macro host's back end hands the program's front (`Handoff`).
+pub(crate) struct Handed {
+    pub back: concorde_front::run::HostBack,
+    pub typed: Option<HostTyped>,
+}
+
+// SAFETY: the context, the loader's output and the expander move to the program's front whole: the host's back end
+// keeps no reference to them or clone of the context's `Rc`s (its GPU work is done, no batch of the context is in
+// flight, and what it reads on is its own copy of the expander and a context of its own), and the front's thread does
+// not touch them until it has received them. Metal objects may be used from any thread.
+unsafe impl Send for Handed {}
+
+/// The macro host's lowering of everything and its module (`HostTyped::pending`).
+pub(crate) struct HostLowered(pub Box<concorde_lower::prior::Prior>, pub ModuleBuf);
+
+// SAFETY: made on the host's back-end thread and moved whole to the program's: the module's buffers are Metal's (atomic
+// reference counts, usable from any thread) and nothing else holds them.
+unsafe impl Send for HostLowered {}
+
+/// Everything after the front: tables, bodies, the type check, lowering, code generation, for the crates `cr`. `host`:
+/// this is the macro host of a shared world, which hands the program's front what it goes on with (`Handoff`).
 pub(crate) fn back(
     cfg: &Cfg,
     sc: &mut Score,
     cr: &Crates<'_>,
     front: concorde_front::Front,
     side: Side,
-    keep: bool,
+    host: Option<&Handoff>,
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
+    let keep = host.is_some();
     let Crates { abs, shown, strip, .. } = cr;
     let (abs, shown, strip) = (abs.clone(), shown.clone(), strip.clone());
     expand_diags(&front);
@@ -105,16 +156,25 @@ pub(crate) fn back(
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
     let later = Arc::new(EnvLater::new());
+    // The env workers (16 threads, 55-65 ms of CPU) start at the tables' serial tail's end, while the tables' last,
+    // narrow part still runs, which the check waits for: until the tables are done they run at the utility class, on
+    // the cores the tables leave idle. (At the default class the tables took 1.5-2.3 ms longer, 21 runs at load 22-27;
+    // held back until the tables' end, the table came later and the check took as much longer.)
+    let tables_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let env_thread = env_table.then(|| {
-        let (early, later, threads) = (early.clone(), later.clone(), cfg.threads);
+        let (early, later, threads, tables_done) = (early.clone(), later.clone(), cfg.threads, tables_done.clone());
         std::thread::spawn(move || {
             let (sw, tcx, (_, defs)) = early.wait();
             let t = Instant::now();
             let _s = trace::span("param envs");
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                concorde_check::gpu::env::build_beside(sw, tcx, defs, threads)
+            // The table goes to the check as soon as it is made, from the thread that makes it; none if that fails.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let low = || !tables_done.load(Relaxed);
+                concorde_check::gpu::env::build_beside_then(sw, tcx, defs, threads, &low, &|t, e| {
+                    let _ = later.set(Some((t, e)));
+                })
             }));
-            let _ = later.set(r.ok());
+            let _ = later.set(None);
             ms(t)
         })
     });
@@ -131,8 +191,9 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) =
-        tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none())?;
+    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, &early, pick, side, from_host.is_none());
+    tables_done.store(true, Relaxed);
+    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) = tables_r?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
@@ -247,6 +308,8 @@ pub(crate) fn back(
     let beside = SigBeside::default();
     let mut ahead = Ahead::default();
     let mut pre_roots = None;
+    let split_copy = host.is_some_and(|h| h.split && h.lowering);
+    let mut ex_copy: Option<concorde_expand::driver::Expander> = None;
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -279,11 +342,19 @@ pub(crate) fn back(
                 let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw, &from_host_def);
                 drop(span);
                 sig = Some(prepared.map(|b| give.hand(b)));
-                ahead = Ahead::make(&world.ctx);
+                ahead = Ahead::make(&world.ctx, cfg.threads);
                 // Lowering's roots, while this thread waits for the check (the same solver world and interner types).
                 let _sp = trace::span("lowering's roots (beside the check)");
                 pre_roots = Some(roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice()));
                 drop(_sp);
+                // The macro host of a shared world: the copy of the expander its lowering of everything reads beside the
+                // program's front (`Handoff::split`), made while the check runs (nothing changes the expander after the
+                // signature consts' preparation).
+                if split_copy {
+                    let _sp =
+                        trace::span("the expander copied, for the host's lowering of everything (beside the check)");
+                    ex_copy = Some(world.ex.reading_copy());
+                }
                 h.join().expect("type check thread")
             });
             drop(span);
@@ -385,6 +456,14 @@ pub(crate) fn back(
                 }
                 None => {
                     check_repeat(&p.facts, &p.sworld, &p.tcx, &bodies, cfg.threads);
+                    concorde_check::gpu2::dump::maybe_write(
+                        &p.facts,
+                        &p.sworld,
+                        &p.tcx,
+                        &bodies,
+                        cfg.threads,
+                        crate::check::wave_sizes(),
+                    );
                     let ((tr, shared, new), adts) =
                         check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
                     let old = std::mem::replace(&mut p.tcx, new);
@@ -498,15 +577,147 @@ pub(crate) fn back(
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
+    let shards = lower_shards();
     // The macro host of a shared world: what the program's check takes. Its interner is the one its lowering keeps
     // (which extends the check's: `Stats::prior`), unless the lowering runs on this thread (it keeps none).
     let typed_out = keep.then(|| {
-        let tcx = (shards <= 1).then_some(&p.tcx);
+        // (Also when the program does not start from the host's lowering: the split leaves it out, `Handoff::lowering`.)
+        let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
         HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
     });
     // (`CONCORDE_PM_SHARE_CHECK=1`: whether the host's lowering's interner extends its check's.)
     let check_copy = (keep && std::env::var_os("CONCORDE_PM_SHARE_CHECK").is_some()).then(|| p.tcx.clone());
+    // The macro host of a shared world, its lowering in two parts (`Handoff::split`): what its `main` reaches, which
+    // its executable is made from and started with (the program's front then goes on); then, beside the program's
+    // front, everything else on top of it, for the program's lowering to start from.
+    let flat_off = concorde_lower::flat::Mode::from_env() == concorde_lower::flat::Mode::Off;
+    if let Some(ho) = host.filter(|ho| ho.split && shards > 1 && flat_off) {
+        let mut typed = typed_out;
+        let (pending_tx, pending_rx) = std::sync::mpsc::channel();
+        if let Some(t) = typed.as_mut().filter(|_| ho.lowering) {
+            t.pending = Some(pending_rx);
+        }
+        let env_a = concorde_lower::Env {
+            facts: &p.facts,
+            sworld: &p.sworld,
+            dump: &dump,
+            tcx: p.tcx,
+            user_krate: user,
+            libs: lib_krates.clone(),
+            user_file: cfg.file.clone(),
+            panic_abort: cfg.panic_abort,
+            overflow_checks: cfg.overflow_checks,
+            ctx: Some(&world.ctx),
+            adts: Some(adts.0.clone()),
+            prior: None,
+            ahead: ahead.lower.take(),
+        };
+        let lo_a = concorde_lower::Opts {
+            roots: vec![],
+            keep_going: cfg.keep_going,
+            shards,
+            threads: cfg.threads,
+            import_check: Some(crate::codegen::missing_of),
+            keep: ho.lowering,
+        };
+        // The expander goes back to the program's front: the second part reads a copy of it (made beside the check, or
+        // here beside the first part).
+        let span = trace::span("lower (what the macro host's main reaches)");
+        let (ra, ex_copy) = std::thread::scope(|s| {
+            let ex = &world.ex;
+            let copy = (ho.lowering && ex_copy.is_none()).then(|| {
+                s.spawn(move || {
+                    let _s = trace::span("the expander copied, for the host's lowering of everything");
+                    ex.reading_copy()
+                })
+            });
+            let r = concorde_lower::lower_all(env_a, sess.share(), prov, m, &lo_a);
+            (r, copy.map(|h| h.join().expect("expander copy thread")).or(ex_copy))
+        });
+        drop(span);
+        let (mut ma, mut lsa) = ra?;
+        sc.stage("lower (what main reaches; the rest beside the program's front) [cpu, shards]", ms(t));
+        sc.funcs = ma.n_funcs;
+        sc.ops = ma.n_ops;
+        sc.blocks = ma.n_blocks;
+        let missing = lsa.missing_imports.take();
+        let prior_a = lsa.prior.take();
+        if let (Some(c), Some(pr)) = (&check_copy, &prior_a) {
+            prior_extends(c, &pr.tcx);
+        }
+        // What code generation changes in the module is undone after it: the second part starts from it.
+        let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
+        let paths = &p.facts.paths;
+        crate::generate::codegen(cfg, sc, cr, &mut ma, &lsa, paths, vec![], missing, &mut world.ctx, undo.as_mut())?;
+        crate::codegen::join_unlinks();
+        std::mem::forget(lsa);
+        if let Some(u) = undo {
+            u.apply(&mut ma);
+        }
+        // The program's front goes on with the context, the loader's output and the expander.
+        if !ho.send(Ok(Handed { back: (world.ctx, world.ld, world.ex), typed })) {
+            return Err("proc-macro host: its back end handed over twice".into());
+        }
+        // Everything else, on top of the first part and on a context of its own (its modules' buffers; the GPU is not
+        // used), for the program's lowering to start from (`HostTyped::pending`).
+        if let (Some(ex), Some(prior_a)) = (ex_copy, prior_a) {
+            let t = Instant::now();
+            // Half the shards: the program's front runs beside (its proc macros, the host's process and the splice
+            // need cores; with as many shards as the first part the front lost more than this part gained:
+            // docs/SPEED.md, "The macro host's lowering in two parts"). `CONCORDE_PM_REST_SHARDS` sets them.
+            let shards =
+                std::env::var("CONCORDE_PM_REST_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(shards / 2).max(2);
+            let span = trace::span("lower (the macro host's, the rest: for the program's)");
+            let r = (|| {
+                let ctx = concorde_gpu::MetalContext::empty()?;
+                let refs = WorldRefs {
+                    corpus: &world.corpus,
+                    resolved: &world.resolved,
+                    ctx: &ctx,
+                    bodies: world.bodies.as_ref(),
+                    merged_old: &world.merged_old,
+                };
+                let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
+                let tcx = prior_a.tcx.clone();
+                let env = concorde_lower::Env {
+                    facts: &p.facts,
+                    sworld: &p.sworld,
+                    dump: &dump,
+                    tcx,
+                    user_krate: user,
+                    libs: lib_krates.clone(),
+                    user_file: cfg.file.clone(),
+                    panic_abort: cfg.panic_abort,
+                    overflow_checks: cfg.overflow_checks,
+                    ctx: Some(&ctx),
+                    adts: Some(adts.0),
+                    prior: Some(concorde_lower::prior::OnPrior::same_world(*prior_a)),
+                    ahead: None,
+                };
+                let lo = concorde_lower::Opts {
+                    roots,
+                    keep_going: cfg.keep_going,
+                    shards,
+                    threads: cfg.threads,
+                    import_check: None,
+                    keep: true,
+                };
+                let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
+                let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
+                if ls.prior_funcs == 0 {
+                    return Err("proc-macro host: its lowering of the rest did not start from the first part".into());
+                }
+                std::mem::forget((ls, ctx));
+                Ok((prior, m))
+            })();
+            drop(span);
+            sc.notes.push(format!("lowering of the rest, beside the program's front: {:.1} ms", ms(t)));
+            let _ = pending_tx.send(r.map(|(prior, m)| HostLowered(prior, m)));
+            std::mem::forget(ex);
+        }
+        std::mem::forget(dump);
+        return Ok(BackOut { user_files, keep: None, typed: None });
+    }
     let env = concorde_lower::Env {
         facts: &p.facts,
         sworld: &p.sworld,
@@ -520,6 +731,7 @@ pub(crate) fn back(
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
         prior,
+        ahead: ahead.lower.take(),
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = concorde_lower::Opts {

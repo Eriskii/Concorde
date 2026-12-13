@@ -94,51 +94,7 @@ pub(crate) fn generate(
         });
     }
     let mut m = m;
-    let t = Instant::now();
-    let span = trace::span("codegen");
-    let paths = &facts.paths;
-    // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
-    // by function) is made on a thread of its own while codegen runs.
-    let (cg, lowered) = std::thread::scope(|scope| {
-        let h = scope.spawn(|| {
-            let _s = trace::span("scoreboard: lowering's stubs");
-            Score::of_lowering(&ls, root_const)
-        });
-        let cg = || {
-            // The `-l`s and `-L`s of the library crates' manifests too.
-            let names: Vec<String> =
-                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect();
-            let dirs: Vec<String> =
-                cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect();
-            let libs = crate::native::NativeLibs::find(&names, &dirs)?;
-            let mut rejected =
-                crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going, missing, &libs, undo.as_mut())?;
-            let t_imports = ms(t);
-            let mut runs = vec![];
-            rejected.extend(crate::codegen::compile(
-                &mut m,
-                &cfg.out,
-                &ls,
-                paths,
-                cfg.keep_going,
-                &mut runs,
-                &mut gpu,
-                undo.as_mut(),
-            )?);
-            Ok::<_, String>((rejected, t_imports, runs))
-        };
-        (cg(), h.join().expect("scoreboard thread"))
-    });
-    sc.take_lowering(lowered);
-    let (rejected, t_imports, runs) = cg?;
-    sc.take_rejected(&rejected, &ls, paths);
-    sc.stage("codegen + link + sign (cpu)", ms(t));
-    drop(span);
-    sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
-    for (i, r) in runs.iter().enumerate() {
-        sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
-    }
-    sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    codegen(cfg, sc, cr, &mut m, &ls, &facts.paths, root_const, missing, &mut gpu, undo.as_mut())?;
     // The process ends here: freeing the tables and the module would cost several ms (std hello world).
     std::mem::forget((facts, sworld));
     match (prior, typed_out.as_mut(), undo) {
@@ -156,4 +112,58 @@ pub(crate) fn generate(
         }
     };
     Ok(BackOut { user_files, keep, typed: typed_out })
+}
+
+/// Code generation, link and signature of the lowered module `m` (with lowering's `ls`) into `cfg.out`, with the
+/// scoreboard's account of lowering's stubs and of what the back end rejected (`undo`: what it changed in `m` is
+/// recorded, for a later lowering that starts from `m`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn codegen(
+    cfg: &Cfg,
+    sc: &mut Score,
+    cr: &Crates<'_>,
+    m: &mut ModuleBuf,
+    ls: &concorde_lower::Stats,
+    paths: &concorde_ty::dump::DefPaths,
+    root_const: Vec<bool>,
+    missing: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
+    gpu: &mut concorde_gpu::MetalContext,
+    mut undo: Option<&mut crate::codegen::Undo>,
+) -> Result<(), String> {
+    let t = Instant::now();
+    let span = trace::span("codegen");
+    // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
+    // by function) is made on a thread of its own while codegen runs.
+    let (cg, lowered) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            let _s = trace::span("scoreboard: lowering's stubs");
+            Score::of_lowering(ls, root_const)
+        });
+        let cg = || {
+            // The `-l`s and `-L`s of the library crates' manifests too.
+            let names: Vec<String> =
+                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect();
+            let dirs: Vec<String> =
+                cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect();
+            let libs = crate::native::NativeLibs::find(&names, &dirs)?;
+            let mut rejected =
+                crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;
+            let t_imports = ms(t);
+            let mut runs = vec![];
+            rejected.extend(crate::codegen::compile(m, &cfg.out, ls, paths, cfg.keep_going, &mut runs, gpu, undo)?);
+            Ok::<_, String>((rejected, t_imports, runs))
+        };
+        (cg(), h.join().expect("scoreboard thread"))
+    });
+    sc.take_lowering(lowered);
+    let (rejected, t_imports, runs) = cg?;
+    sc.take_rejected(&rejected, ls, paths);
+    sc.stage("codegen + link + sign (cpu)", ms(t));
+    drop(span);
+    sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
+    for (i, r) in runs.iter().enumerate() {
+        sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
+    }
+    sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    Ok(())
 }

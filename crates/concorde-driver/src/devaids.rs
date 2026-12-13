@@ -17,9 +17,41 @@ pub(crate) fn body_hash() -> bool {
 /// Development aid (`CONCORDE_BODY_HASH=1`): a hash of a lowered module (its ops, data and counts; the hash
 /// `CONCORDE_LOWER_REPEAT` prints).
 pub(crate) fn module_fingerprint(at: &str, m: &concorde_codegen::ir::ModuleBuf) {
+    if at == "lower" {
+        module_dump(m);
+    }
     if body_hash() {
         eprintln!("[hash] {at}: ops {} funcs {} hash {:016x}", m.n_ops, m.n_funcs, module_hash(m));
         solver_overflows(at);
+    }
+}
+
+/// Development aid (`CONCORDE_DUMP_MODULE=<file>`): the lowered module's ops and the first op of every function and
+/// block, raw, for `concorde-hw`'s probes on real control flow (`examples/hw_proof.rs`). Layout: `b"CCMOD1\0\0"`, the
+/// op, function and block counts (u64 each), the ops (16 bytes each), the functions' first ops, the blocks' first ops
+/// (u32 each), little-endian.
+fn module_dump(m: &concorde_codegen::ir::ModuleBuf) {
+    let Some(path) = std::env::var_os("CONCORDE_DUMP_MODULE") else { return };
+    let ops = m.ops();
+    let funcs = &m.func_first_op.as_slice()[..m.n_funcs];
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let mut out = Vec::with_capacity(32 + ops.len() * 16 + (funcs.len() + blocks.len()) * 4);
+    out.extend_from_slice(b"CCMOD1\0\0");
+    for n in [ops.len(), funcs.len(), blocks.len()] {
+        out.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    for op in ops {
+        out.extend_from_slice(&[op.code, op.ty]);
+        out.extend_from_slice(&op.flags.to_le_bytes());
+        for w in [op.d, op.a, op.b] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    for &w in funcs.iter().chain(blocks) {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    if let Err(e) = std::fs::write(&path, out) {
+        eprintln!("CONCORDE_DUMP_MODULE: {e}");
     }
 }
 

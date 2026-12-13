@@ -421,6 +421,19 @@ the splice, and the splice checks per file that every node nests in its parent (
   class its throughput side would be 4x: not checked.
 - **gated** (`CONCORDE_GPU_UNBOUNDED=1`): the GPU lexer, expander and checker, as listed above.
 
+### concorde-check gpu2 (the GPU-first checker's proofs: off the build path)
+
+`examples/gpu2_bench.rs --gpu` and `tests/gpu2.rs` only (docs/GPU-FIRST.md). Every loop step of every thread is charged
+to one `GpuFuel` with no free steps, from a pool per command buffer, and each buffer's worst case is checked in the
+conservative class before its commit (at most 45 ms, else the twin runs instead):
+
+| kernel | loops and bounds | worst case |
+| --- | --- | --- |
+| `g2i_base`, `g2i_resolve`, `g2i_insert`, `g2i_emit` (bulk interning) | hash, probe and compare loops, cap `intern_metal::CAP` = 128 steps a thread (std: at most 11 probe and compare steps plus 10 words), probes at most 64, words at most 64; pool twice an over-estimate from the input (std: 9.3M of 23.8M taken) | checked: caps of every dispatch in a row (2 + 2 x levels) at 500 ns, the pool derated 4x, two scans in the load class; std hello 28.7 ms |
+| `g2i_fill`, `g2i_canon`, `g2i_mark`, `g2i_ids` | none | in the above |
+| `g2i_plan` (one thread) | the levels, at most 64 | in the above |
+| `g2p_probe` (method probing) | chain (10), binary searches, candidates (64 each), matcher (512 a test, stack 48), all charged; cap `probe_metal::CAP` = 2,048 (std: at most 321), pool 256 a call (std: 3.3M of 11.0M) | checked per buffer of calls; std hello one buffer, 12.5 ms |
+
 ### concorde-mk (megakernel probes and the hybrid runtime prototype: off the build path)
 
 Every loop is fueled by the host, a polling step charged 1 us (`budget::POLL_STEP_NS`, twice the branchy class; the
@@ -438,6 +451,21 @@ probes measured 36-175 ns), and the worst case checked before each commit (`budg
 Event-gated chains (`chain.rs`, `mtl4.rs`) commit buffers that wait for events the CPU signals; dropping a chain
 signals past every step, and at most 8 command buffers of one are in flight. Waits on raw and Metal 4 command buffers
 are watched (`concorde_gpu::WaitWatch`, public since 2026-12-13 for these probes).
+
+### concorde-hw (the chip's units measured, docs/TRANSISTORS.md: off the build path)
+
+Every loop has a count the host sets and a cap in the shader (`HW_MAX_ROUNDS`, 16,384); the tensor-op matmuls have no
+loop of their own; each command buffer's worst case is its arithmetic at 0.5 TFLOP/s (`gpumx::WORST_FLOPS_PER_MS`,
+10-60x below the measured rates), checked against the 50 ms target before the commit, and the tripwire is checked
+before and after every command buffer:
+
+| kernel | loops and bounds | worst case |
+| --- | --- | --- |
+| `hw_alu_f32`, `hw_alu_f16` | `rounds` (at most 16,384) steps of 8 fma (16 on `half2`) | checked; the probe's 81,920 x 2,048: 5.4 ms (measured 0.9-1.6) |
+| `hw_sg_f16` | `rounds` (at most 16,384) steps of four 8x8x8 products | checked; the probe's 2,560 groups x 256: 21 ms (measured 1.3) |
+| `hw_tmm_f16`, `hw_tmm_i8` (Metal 4 tensor ops) | none in the kernel (matmul2d loops over K) | checked; at most 2048^3 in the probes: 34 ms (measured 0.7-1.2) |
+| `hw_bool_i32`, `hw_bool_f32` | none | about 0 |
+| closures (`closure_i8`), repeats (`repeat_i8`) | as many dependent dispatches per buffer as fit 50 ms in the model | at most 50 ms |
 
 ## Status (2026-12-12, agent "caps2")
 

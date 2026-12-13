@@ -38,6 +38,7 @@ pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
 pub use stage::{StagePart, StagePlan};
 
+#[derive(Clone)]
 pub struct CrateInfo {
     pub name: String,
     pub edition: u16,
@@ -64,6 +65,7 @@ pub struct Names {
     pub bench: u32,
 }
 
+#[derive(Clone)]
 pub struct MacroInfo {
     pub name: u32,
     pub crate_id: u16,
@@ -310,6 +312,66 @@ impl Expander {
 
     pub fn is_dead(&self, n: usize) -> bool {
         self.dead[n] != 0
+    }
+
+    /// A copy of what the expander has made (its token and node columns, sources, symbols, hygiene, macro, crate and
+    /// expansion records, `format_args!` records, files), for readers that go on while the expander does: the macro
+    /// host's lowering of a shared world, beside the program's front (concorde-driver `pm/share.rs`). It has no
+    /// proc-macro host (no proc macro has run in a world whose lowering reads it: `site_of` answers the same), no
+    /// module resolver and no lexers; it is not meant to expand anything. About 12 ms for the std graph (235 MB).
+    pub fn reading_copy(&self) -> Expander {
+        Expander {
+            toks: self.toks.clone(),
+            src: self.src.clone(),
+            syms: self.syms.clone(),
+            arena: self.arena.clone(),
+            dead: self.dead.clone(),
+            hyg: self.hyg.clone(),
+            prog: self.prog.clone(),
+            macros: self.macros.clone(),
+            crates: self.crates.clone(),
+            names: self.names,
+            expansions: self.expansions.clone(),
+            exp_of: self.exp_of.clone(),
+            diags: vec![],
+            syntax_errors: vec![],
+            stats: vec![],
+            formats: self.formats.clone(),
+            last_format: self.last_format,
+            opts: self.opts,
+            pool: self.pool,
+            last: LastExpand::default(),
+            deferred: self.deferred.clone(),
+            defer_stack: self.defer_stack.clone(),
+            materialized: self.materialized.clone(),
+            body_root: self.body_root.clone(),
+            body_pending: vec![],
+            files: self.files.clone(),
+            user_root: self.user_root.clone(),
+            lib_roots: self.lib_roots.clone(),
+            env_sealed: self.env_sealed.clone(),
+            renames: Default::default(),
+            root_crate: self.root_crate.clone(),
+            by_name: self.by_name.clone(),
+            exports: self.exports.clone(),
+            pending: vec![],
+            derive_pending: vec![],
+            scr: MatchScratch::new(MatchCaps::default()),
+            mod_resolver: None,
+            scanned: self.scanned,
+            linked: self.linked.clone(),
+            unlinked: self.unlinked.clone(),
+            n_loaded: self.n_loaded,
+            mod_root: self.mod_root.clone(),
+            lexer: None,
+            lexer1: None,
+            pm: None,
+            attr_rule_names: self.attr_rule_names.clone(),
+            derive_rule_names: self.derive_rule_names.clone(),
+            attr_names_scanned: self.attr_names_scanned,
+            attr_pending: vec![],
+            generic_assert: self.generic_assert.clone(),
+        }
     }
 
     /// The crate a node belongs to (the crate of the root of its ancestor chain).

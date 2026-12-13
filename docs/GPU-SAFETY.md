@@ -208,8 +208,9 @@ Lengths are at most 2^31 - 1 (`Len::validate`); these run inside their callers' 
 Not on the build path: the loader lexes on the CPU (`concorde-load`, `CpuLexer`), and so does the resolve / ty test
 harness (`concorde_resolve::harness::Stack`; the CPU lexer is the twin: same tokens and symbol ids) unless
 `CONCORDE_GPU_UNBOUNDED=1` (concorde-resolve's `fuel_bound` input, a 300 KB line of 4,096 structs, put **151 ms** into
-one lexer command buffer). Without the opt-in the GPU lexer runs only from concorde-syntax's test support (which falls
-back to the CPU lexer too) and `lex_bench`, on known inputs. **Not bounded by construction:**
+one lexer command buffer). Without the opt-in the GPU lexer refuses to run (`Lexer` checks it): its own tests and
+concorde-syntax's test support test the CPU lexer instead, and `lex_bench` needs the opt-in. **Not bounded by
+construction:**
 
 | kernel | loops and bounds | worst |
 | --- | --- | --- |

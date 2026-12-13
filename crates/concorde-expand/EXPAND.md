@@ -105,10 +105,18 @@ error starting `builtins::EAGER`, the callers expand it in place instead, and `e
 argument by its expansion (`eager_args`, again while it is a call; the scratch tokens are dropped after the output is
 written, `Toks::move_down`). `concat_bytes!` takes byte and byte string literals, arrays of byte and integer literals
 (`[68, b'E']`, `[73u8; 3]`) and nested `concat_bytes!` calls, and makes a byte string literal. `trace_macros!` and
-`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments: the matcher skips them; when no arm of
-a `macro_rules!` matches an invocation that has some, it is matched again on a copy with each written as rustc's
-matcher sees it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text
-needs; `driver/round.rs`, `desugar_docs`), so `($x:expr, #[$y:meta])` matches `1, /// text`.
+`log_syntax!` expand to nothing as items and to `()` elsewhere. Doc comments (agent "corpus"): to a
+`macro_rules!` / `macro` macro, a doc comment in its input is the attribute rustc's `desugar_doc_comments` makes of
+it, `#[doc = r".."]` (`#![doc = ..]` for an inner one, the raw string with as many `#` as its text needs), for
+matching and transcription alike: `#[$m:meta]` and `$(#[$m:meta])*` capture it, `$t:tt` takes `#` and the bracket
+group (two trees), `$i:ident` does not skip it. The arguments of a call that hold doc comments are copied so
+(`driver/round.rs`, `docs_as_attrs` and `desugar_docs`) and the call takes the copy, made serially before the outputs
+of the round (an item round before its `round_lo`, a body pass before its `lo`), so no copy sits in a range that is
+parsed; deferred bodies re-match against it (`Exp::args`). A chained call (`driver/chain.rs`) whose arguments hold a
+doc comment is left to the next round. Builtins and proc macros keep the doc comments. syn's
+`define_delimiters! { Brace pub struct Brace /// `{`...`}` .. }` against `$($delim:ident pub struct $name:ident
+#[$doc:meta])*` defined nothing before (the matcher skipped the comment). `expand_call`, the serial path, still
+retries a call no arm matched with its doc comments written so (the calls it gets from the round paths hold none).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
 ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed (in the edition of the item's crate,
 `mark_derive_edition`: a 2015 field named `try` or `dyn` stays an identifier), parsed like any output. The attribute may

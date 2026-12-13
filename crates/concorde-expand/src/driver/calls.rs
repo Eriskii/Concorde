@@ -119,7 +119,6 @@ impl Expander {
         nodes: Vec<u32>,
         st: &mut BodyStats,
     ) -> Result<(), String> {
-        let lo = self.toks.len();
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         // Resolved on the pool (nothing is written), then taken in node order.
         let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
@@ -143,6 +142,16 @@ impl Expander {
                 Found::Call(c) => calls.push(c),
             }
         }
+        // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
+        // outputs (`lo..`, parsed below).
+        for c in calls.iter_mut() {
+            if self.has_docs(c.call.args.0, c.call.args.1) {
+                let mut call = c.call;
+                self.docs_as_attrs(c.m, &mut call);
+                c.call = call;
+            }
+        }
+        let lo = self.toks.len();
         drop(span);
         let mut starts: Vec<u32> = vec![];
         let mut entries: Vec<u32> = vec![];

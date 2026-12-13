@@ -1725,6 +1725,15 @@ Further items of check7's (rule numbers 320-339 being used up):
     bound to its end. The roots are unification's, so nothing resolves differently; the element variable of an array
     literal of thousands of literals (unicode-ident's `static LEAF: Align64<[u8; 8064]>`) was chained through every
     element's, longer than `resolve_all` follows (4096 links), and the static's type kept `[_; 8064]`.
+465. **A by-value pick that only the receiver's unknowns make fit waits for them** (`probe.rs`, `other_mode_fits`):
+    in phase 0, when an inherent method fits the adjusted receiver by value while the receiver still holds variables
+    and another inherent candidate fits it autoref'd, the probe is ambiguous (rustc has checked the receiver before
+    the call, so its type is known there). alloc's `Handle<.., Internal, Edge>::insert` calls
+    `insertion_edge.insert_fit(key, val, edge)` on a `match` of two `Handle::new_edge(..)` arms and took the leaf
+    impl's `insert_fit(self, k, v)` over the internal impl's `insert_fit(&mut self, k, v, edge)`: the edge of the
+    node split off was never written, so every `BTreeMap` whose internal node split (89 sequential keys) crashed, and
+    so did `Command`'s environment map under Cargo (build scripts of anyhow, thiserror, proc-macro2). The oracle's
+    semantic mismatches went from 127 to 117.
 
 ## T5: const eval
 

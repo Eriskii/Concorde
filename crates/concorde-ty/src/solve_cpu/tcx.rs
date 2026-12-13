@@ -373,6 +373,67 @@ impl Tcx {
         t == UNSET || t == NONE
     }
 
+    /// Whether `x` and `y` are the same type up to the binder signatures of their fn pointer and trait object types
+    /// (`binder.rs`): `for<'a> fn(&'a u8)` and `fn(&'static u8)`, which only `TypeId`, `type_name` and selection tell
+    /// apart (a cast between them, subtyping in rustc, changes nothing).
+    pub fn same_mod_binders(&self, x: u32, y: u32) -> bool {
+        self.same_mod_binders_at(x, y, 0)
+    }
+
+    fn same_mod_binders_at(&self, x: u32, y: u32, depth: u32) -> bool {
+        if x == y {
+            return true;
+        }
+        if depth > 64 || x == UNSET || y == UNSET || x == 0 || y == 0 || (x ^ y) & CONST_TAG != 0 || x & CONST_TAG != 0
+        {
+            return false;
+        }
+        let (ex, ey) = (self.ent(x), self.ent(y));
+        if ex[0] != ey[0] {
+            return false;
+        }
+        let same = |p: u32, q: u32| self.same_mod_binders_at(p, q, depth + 1);
+        let lists = |a: u32, b: u32| {
+            a == b || {
+                let (la, lb) = (self.list(a), self.list(b));
+                la.len() == lb.len() && la.iter().zip(lb).all(|(&p, &q)| same(p, q))
+            }
+        };
+        match ex[0] {
+            tk::TUPLE => lists(ex[1], ey[1]),
+            // `[header, inputs.., output]`: the header word equal.
+            tk::FN_PTR => {
+                let (la, lb) = (self.list(ex[1]), self.list(ey[1]));
+                la.len() == lb.len() && la[0] == lb[0] && la[1..].iter().zip(&lb[1..]).all(|(&p, &q)| same(p, q))
+            }
+            // Principal, auto traits, argument count and binding items equal; arguments and terms the same.
+            tk::DYN => {
+                let (la, lb) = (self.list(ex[1]), self.list(ey[1]));
+                let (pa, pb) = (dyn_parts(la), dyn_parts(lb));
+                la.len() == lb.len()
+                    && pa.principal == pb.principal
+                    && la[..pa.args.start] == lb[..pb.args.start]
+                    && la[pa.args.clone()].iter().zip(&lb[pb.args.clone()]).all(|(&p, &q)| same(p, q))
+                    && la[pa.binds.clone()]
+                        .chunks(2)
+                        .zip(lb[pb.binds.clone()].chunks(2))
+                        .all(|(p, q)| p[0] == q[0] && same(p[1], q[1]))
+            }
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                self.same_mod_binders_at(ex[1], ey[1], depth + 1)
+            }
+            tk::ARRAY => ex[2] == ey[2] && self.same_mod_binders_at(ex[1], ey[1], depth + 1),
+            tk::ADT
+            | tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => ex[1] == ey[1] && lists(ex[2], ey[2]),
+            _ => false,
+        }
+    }
+
     /// Flags a pass over all entries would change (0 when the one-pass fix-up of `from_view` was enough).
     pub fn flag_fixups_left(&self) -> usize {
         (1..self.ents.len())

@@ -26,6 +26,10 @@ pub trait Lp<R: Rd, O = <R as Rd>::Off> {}
 pub fn t<R: Rd, L: Lp<R>>(l: L) {}
 pub fn u<R: Rd, L>(l: L) where L: Lp<R> {}
 pub trait Fr<Q = <Self as Rd>::Off> {}
+pub struct Fc<const N: usize, T = [u8; N]>(T);
+pub fn fc4(x: Fc<4>) {}
+pub fn fcm<const M: usize>(x: Fc<M>) {}
+pub fn fcx(x: Fc<3, u16>) {}
 pub trait Sup: Rd + Fr {}
 impl Fr for E {}
 "#;
@@ -55,6 +59,10 @@ fn defaults_read_the_use_sites_arguments() {
         ("c", "fn(defaults::C<u8, defaults::P<u8>, defaults::P<defaults::P<u8>>>)"),
         ("d", "fn(defaults::C<u8, u16, defaults::P<u16>>)"),
         ("e", "fn(defaults::H<defaults::E, i8>)"),
+        // A const parameter in a default reads the use site's argument (`T = [u8; N]`).
+        ("fc4", "fn(defaults::Fc<4, [u8; 4]>)"),
+        ("fcm", "fn(defaults::Fc<M, [u8; M]>)"),
+        ("fcx", "fn(defaults::Fc<3, u16>)"),
     ];
     for (name, ty) in want {
         let line = sig(name);

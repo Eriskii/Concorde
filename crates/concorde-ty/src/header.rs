@@ -88,6 +88,7 @@ pub fn msl_header_with(opts: &FuelOpts) -> String {
             ("F_BRACKET_CONST", ast::F_BRACKET_CONST),
             ("F_BOUND_CONST", ast::F_BOUND_CONST),
             ("F_ASSOC_BOUND", ast::F_ASSOC_BOUND),
+            ("F_HAS_ARGS", ast::F_HAS_ARGS),
         ] {
             def(&format!("A_{n}"), v as u64);
         }

@@ -30,6 +30,7 @@ kernel void exp_write(device uchar* kind [[buffer(0)]], device uchar* flags [[bu
             kind[d] = kind[s];
             uchar f = flags[s];
             if (t + 1 == a.z && !cont) f &= ~uchar(F_JOINT);
+            if (t + 1 == a.z && (a.x & PF_ALONE) != 0) f |= uchar(F_ALONE);
             flags[d] = f;
             lo[d] = lo[s];
             hi[d] = hi[s];

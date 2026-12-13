@@ -46,8 +46,13 @@ fn add(cx: &mut Cx, out: &mut Vec<Ins>, run: &mut Option<Run>, i: usize) {
     *run = Some(Run { start: i, len: 1, class });
 }
 
-fn lookup(cx: &Cx, name: u32) -> Option<u32> {
-    cx.bindings.iter().position(|b| b.name == name).map(|p| p as u32)
+/// The binding the identifier token `tok` names: the one of its symbol and syntax context (`Binding::ctx`), else
+/// the one of its symbol (marks of a `#[rustc_macro_transparency = "transparent"]` macro are not modelled, and rustc
+/// removes them before comparing: tests/ui `hygiene/macro-metavars-transparent.rs`).
+fn lookup(cx: &Cx, tok: usize) -> Option<u32> {
+    let t = cx.env.toks;
+    let exact = cx.bindings.iter().position(|b| b.name == t.aux[tok] && b.ctx == t.ctx[tok]);
+    exact.or_else(|| cx.bindings.iter().position(|b| b.name == t.aux[tok])).map(|p| p as u32)
 }
 
 /// What the last keywords of the current item say the next brace group is.
@@ -76,7 +81,7 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> 
         if t.kind[i] == kind::PUNCT && t.aux[i] == b'$' as u32 && i + 1 < hi {
             let (k1, a1) = (t.kind[i + 1], t.aux[i + 1]);
             if k1 == kind::IDENT {
-                if let Some(x) = lookup(cx, a1) {
+                if let Some(x) = lookup(cx, i + 1) {
                     flush(&mut out, &mut run);
                     let prefix = i + 3 < hi && cx.is_punct(i + 2, b':') && cx.is_punct(i + 3, b':');
                     out.push(ins(T_VAR, prefix as u32, x, 0, 0));
@@ -277,7 +282,7 @@ fn meta_expr(cx: &mut Cx, out: &mut Vec<Ins>, vars: &mut Vec<u32>, lo: usize, hi
     };
     let var_at = |cx: &Cx, i: usize| -> Option<u32> {
         (i + 1 < a_hi && t.kind[i] == kind::PUNCT && t.aux[i] == b'$' as u32 && t.kind[i + 1] == kind::IDENT)
-            .then(|| lookup(cx, t.aux[i + 1]))
+            .then(|| lookup(cx, i + 1))
             .flatten()
     };
     match name.as_slice() {

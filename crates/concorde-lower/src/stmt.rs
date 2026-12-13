@@ -246,6 +246,18 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(())
             }
+            // `let Type { field: _, .. };` (memoffset's field check) and other irrefutable patterns: their bindings
+            // (often none) are declared, uninitialized.
+            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => {
+                let mut names = vec![];
+                self.pat_names(pat, &mut names);
+                for (_, node) in names {
+                    let t = self.nty(node)?;
+                    let r = self.binding_root(node);
+                    self.declare_local(r, t)?;
+                }
+                Ok(())
+            }
             kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
         }
     }

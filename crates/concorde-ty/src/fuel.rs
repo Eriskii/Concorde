@@ -160,6 +160,13 @@ pub const SITES: &[(&str, Class)] = &[
     ("IMPL_ITEMS", Kids),
     ("MATCH", Match),
     ("SPEC_IMPLS", Impls),
+    // binder.metal
+    ("BND_SCAN", Nodes),
+    ("BND_KIDS", Kids),
+    ("BND_UP", Up),
+    ("BND_ELIDE", Nodes),
+    ("BND_RANK", List),
+    ("BND_GEN", Kids),
 ];
 
 /// The id of the site named `name` (panics if there is none).
@@ -202,6 +209,8 @@ pub const KERNELS: &[(&str, u32, u32)] = &[
     ("ix_flag", 1 << 7, WALK),    // 13, a walk to the root
     ("ix_rec", 1 << 10, NESTED),  // 178
     ("ix_spec", 1 << 12, NESTED), // 723
+    // binder.metal: a type's nodes, each with walks up and over children, and the elision scans of its inputs
+    ("ty_binder", 1 << 9, NESTED), // 111
 ];
 
 /// Wide cap of a kernel whose loops run one after another, each over the children, kids or elements of one node or list.
@@ -236,6 +245,10 @@ pub const INST: Group =
     Group { name: "an instance round", kernels: &["ty_inst_size", "ty_inst_copy"], steps: 1_029_187 };
 pub const INST_LATER: Group =
     Group { name: "a later instance round", kernels: &["ty_inst_size", "ty_inst_copy"], steps: 1_029_187 / 4 };
+/// The binder signatures (`binder.rs`): two passes of `ty_binder` over the holder W nodes and their lists' interning
+/// round (2026-12-13).
+pub const BINDERS: Group =
+    Group { name: "binder signatures", kernels: &["ty_binder", "ty_binder", "ls_insert", "ls_assign"], steps: 11_126 };
 pub const GENERICS: Group = Group {
     name: "generics",
     kernels: &["ls_insert", "ls_assign", "ty_insert", "ty_ident_req", "ls_insert", "ls_assign"],
@@ -273,11 +286,12 @@ pub const PREDS: Group = Group {
 pub const IMPL_FLAGS: Group = Group { name: "impls", kernels: &["ix_flag"], steps: 62_619 };
 pub const INDEX: Group = Group { name: "impl index", kernels: &["ix_rec", "ix_spec"], steps: 460_417 };
 /// Every group, in the order a run encodes them.
-pub const GROUPS: [&Group; 11] = [
+pub const GROUPS: [&Group; 12] = [
     &PREP_A,
     &PREP_B,
     &INST,
     &INST_LATER,
+    &BINDERS,
     &GENERICS,
     &ROUND_GROUP,
     &ROUND_LATER,

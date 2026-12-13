@@ -548,7 +548,64 @@ pub fn prepare_sig_consts(
     ));
     let mut tm = vec![];
     resolve_bodies(w, dump, facts, sworld, &mut bodies, 1, &mut tm)?;
+    block_item_paths(&mut bodies, facts, sworld);
     Ok(bodies)
+}
+
+/// A signature's anonymous const of an item declared in a body names the items declared beside it (crossbeam's `const
+/// LEN: usize = 67; static LOCKS: [CachePadded<SeqLock>; LEN] = [L; LEN];` in a fn): the query sets resolve in the
+/// module only, so a one-segment value path left unresolved there is looked up among the consts and statics of the
+/// bodies that hold the item, the innermost first (rule 462).
+fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
+    let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+    // The holders of each body's item, innermost first (none for an item of a module).
+    let holders: Vec<Vec<u32>> = bodies
+        .iter()
+        .map(|b| {
+            let mut out = vec![];
+            let mut d = sworld.parent(b.def);
+            for _ in 0..64 {
+                if d == u32::MAX || sworld.kind(d) == dk::MOD {
+                    break;
+                }
+                if holds(d) {
+                    out.push(d);
+                }
+                d = sworld.parent(d);
+            }
+            out
+        })
+        .collect();
+    if holders.iter().all(|h| h.is_empty()) {
+        return;
+    }
+    let wanted: std::collections::HashSet<u32> = holders.iter().flatten().copied().collect();
+    let mut by_name: HashMap<(u32, &str), u32> = HashMap::new();
+    for d in 0..sworld.defs.len() as u32 {
+        let p = sworld.parent(d);
+        if matches!(sworld.kind(d), dk::CONST | dk::STATIC) && wanted.contains(&p) {
+            let name = facts.paths[d as usize].rsplit("::").next().unwrap_or("");
+            by_name.entry((p, name)).or_insert(d);
+        }
+    }
+    for (b, hs) in bodies.iter_mut().zip(&holders) {
+        if hs.is_empty() {
+            continue;
+        }
+        for n in 0..b.len() as u32 {
+            let r = b.res[n as usize];
+            if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
+                continue;
+            }
+            let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+            let [seg] = segs[..] else { continue };
+            let Some(name) = facts.syms.get(b.payload[seg as usize] as usize) else { continue };
+            if let Some(&d) = hs.iter().find_map(|&h| by_name.get(&(h, name.as_str()))) {
+                b.res[n as usize] = res::def(d);
+                b.rest[n as usize] = 0;
+            }
+        }
+    }
 }
 
 /// The discriminant type of the enum at node `n`: its `repr(int)`, else `isize`.

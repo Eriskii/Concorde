@@ -3,6 +3,7 @@
 //! See `FORMAT.md` for the representation and the contracts with concorde-resolve and concorde-expand, and
 //! `docs/TYPES.md` for the design.
 
+pub mod binder;
 pub mod classify;
 pub mod const_expr;
 pub mod consts;
@@ -141,6 +142,15 @@ pub const LIBS: &[Lib] = &[
             ("attrs.metal", include_str!("../shaders/attrs.metal")),
         ],
         kernels: &["ty_attrs"],
+    },
+    Lib {
+        label: "concorde-ty/binder",
+        shaders: &[
+            ("fuel.metal", FUEL),
+            ("common.metal", COMMON),
+            ("binder.metal", include_str!("../shaders/binder.metal")),
+        ],
+        kernels: &["ty_binder", "ty_binder_fin"],
     },
     Lib {
         label: "concorde-ty/generics",

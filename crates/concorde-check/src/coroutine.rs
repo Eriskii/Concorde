@@ -65,7 +65,8 @@ pub fn params_owner(b: &Body, n: u32) -> Option<u32> {
     match p {
         0 if b.kind[0] == k::FN => Some(0),
         NONE => None,
-        _ if b.kind[p as usize] == k::E_CLOSURE && b.fl(p) & k::F_ASYNC != 0 => Some(p),
+        // An `async` closure, or the `gen` closure of an `iter!` (concorde-expand flags it `F_GEN`).
+        _ if b.kind[p as usize] == k::E_CLOSURE && b.fl(p) & (k::F_ASYNC | k::F_GEN) != 0 => Some(p),
         _ => None,
     }
 }
@@ -137,7 +138,7 @@ impl Chk<'_> {
         self.closure_ret.insert(g, value);
         let b = self.bodies[bi];
         let cl = match params_owner(b, n) {
-            Some(o) if o != 0 => coro::CL_BODY,
+            Some(o) if o != 0 && flavor == coro::ASYNC => coro::CL_BODY,
             _ => 0,
         };
         let marker = self.coro_marker(g, flavor, resume, cl);

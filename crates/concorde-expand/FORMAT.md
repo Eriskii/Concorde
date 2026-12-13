@@ -9,7 +9,12 @@ children are the argument expressions and whose `payload` indexes `Expander::for
 1. `builtins/format.rs` parses the format string (after evaluating `concat!`/`stringify!` in it) and the arguments
    (`expr`, or `name = expr`), appends the implicit captures (`{x}` adds the path expression `x`, in the context of
    the string literal), and emits the tokens `[arg0, arg1, ...]`: an array of the argument expressions in the order
-   explicit positional, explicit named, implicit captures.
+   explicit positional, explicit named, implicit captures. Before that, literal arguments are inlined as rustc's
+   ast lowering does (`inline_literals`): a `{}` with no options whose argument is a string literal, or an integer
+   literal that fits its type (`i32` unsuffixed), through parentheses and `&`, becomes literal text, an argument no
+   other placeholder (or width or precision) uses is dropped, and adjacent literal pieces are joined. So
+   `format_args!("x {}", 5).as_str()` is `Some("x 5")`, and `panic!("x {}", 5)` has a `&str` payload. (rustc also
+   flattens a `format_args!` used as a `{}` argument of another; that is not done.)
 2. `expand_bodies` parses the tokens as an expression (`ENTRY_EXPR`), finds the `E_ARRAY` node of the result (its
    root) and rewrites its head to `E_FORMAT_ARGS`, payload = record index. The children are untouched, so type
    checking sees ordinary parsed expressions. The kind is reserved in `concorde-syntax` (`ast::E_FORMAT_ARGS`).

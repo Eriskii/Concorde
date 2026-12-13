@@ -1,6 +1,6 @@
 //! Twin of `res_body_count` and `res_body_paths` (`shaders/bodies.metal`): one call is one GPU thread, one body.
 
-use super::locals::{Locals, binding_scope, same_local_ctx, status_of};
+use super::locals::{Locals, binding_scope, name_ctx, same_local_ctx, status_of};
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
 use super::scope::{
@@ -410,7 +410,7 @@ pub fn body_paths(
                             break;
                         }
                         let l = lc.l[r - 1];
-                        if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], i) {
+                        if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
                             first = res::make(res::LOCAL, l[1]);
                         }
                         r -= 1;
@@ -438,9 +438,11 @@ pub fn body_paths(
             if !is_const && name != sym::UNDERSCORE && !nested {
                 p = PathOut { res: res::make(res::LOCAL, i), rest: 0, flags: 0 };
                 let (vf, se) = binding_scope(a, b, i, end, &mut o, m);
-                // Alternatives of an or-pattern bind the same name once.
+                // Alternatives of an or-pattern bind the same name once (the same name: with its syntax context, so
+                // two `x`s of different macros in one pattern are two bindings).
                 let mut dup = false;
                 let mut f = 0;
+                let nc = name_ctx(a, i);
                 for r in (1..=lc.nl).rev() {
                     f += 1;
                     if f > fuel::LOCALS {
@@ -448,7 +450,7 @@ pub fn body_paths(
                         break;
                     }
                     let l = lc.l[r - 1];
-                    if l[0] == name && l[2] == vf && l[3] == se {
+                    if l[0] == name && l[2] == vf && l[3] == se && name_ctx(a, l[1]) == nc {
                         dup = true;
                         p.res = res::make(res::LOCAL, l[1]);
                         break;

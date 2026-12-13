@@ -56,7 +56,7 @@ fn builtin_ctxs(id: u32) -> u32 {
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR | BI_FORMAT_ARGS
         | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS | BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT
-        | BI_CONCAT_BYTES | BI_TRACE_MACROS | BI_LOG_SYNTAX | BI_QUOTE => 1,
+        | BI_CONCAT_BYTES | BI_TRACE_MACROS | BI_LOG_SYNTAX | BI_ITER | BI_QUOTE => 1,
         _ => 0,
     }
 }
@@ -119,7 +119,6 @@ impl Expander {
         nodes: Vec<u32>,
         st: &mut BodyStats,
     ) -> Result<(), String> {
-        let lo = self.toks.len();
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         // Resolved on the pool (nothing is written), then taken in node order.
         let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
@@ -143,6 +142,16 @@ impl Expander {
                 Found::Call(c) => calls.push(c),
             }
         }
+        // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
+        // outputs (`lo..`, parsed below).
+        for c in calls.iter_mut() {
+            if self.has_docs(c.call.args.0, c.call.args.1) {
+                let mut call = c.call;
+                self.docs_as_attrs(c.m, &mut call);
+                c.call = call;
+            }
+        }
+        let lo = self.toks.len();
         drop(span);
         let mut starts: Vec<u32> = vec![];
         let mut entries: Vec<u32> = vec![];
@@ -283,6 +292,9 @@ impl Expander {
             if self.expansions[first_exp + j].root == NONE {
                 self.expansions[first_exp + j].root = i as u32;
             }
+            if self.macros[jobs[j].1 as usize].builtin == builtins::BI_ITER {
+                self.mark_gen_closure(i);
+            }
             if let Some(f) = jobs[j].3 {
                 // The array of arguments becomes the `format_args` node.
                 if let Some(arr) =
@@ -296,6 +308,21 @@ impl Expander {
         self.kill_scan(vec![(base, self.arena.len())]);
         st.link_ms += t.elapsed().as_secs_f64() * 1e3;
         Ok(())
+    }
+
+    /// Flags the closure an `iter!` expanded to (output root `root`, the closure itself or, in statement position,
+    /// its statement) as a `gen` coroutine-closure (`builtins/iter.rs`).
+    fn mark_gen_closure(&mut self, root: usize) {
+        let mut n = root;
+        if matches!(self.arena.kind(n), k::STMT_EXPR | k::STMT_SEMI) {
+            match self.arena.children(n).find(|&c| self.arena.kind(c) != k::ATTR) {
+                Some(c) => n = c,
+                None => return,
+            }
+        }
+        if self.arena.kind(n) == k::E_CLOSURE {
+            self.arena.head[n] |= crate::arena::F_GEN << 16;
+        }
     }
 
     /// The plans of `calls` (`None` for the item-position builtins), made on the pool with the context base each is

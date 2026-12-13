@@ -234,18 +234,26 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
     }
     let mut captures = vec![];
     let pieces = parse_template(&tpl_text, positional.len(), &names, &mut captures)?;
+    let exprs: Vec<(usize, usize)> = positional.iter().chain(named.iter().map(|(_, r)| r)).copied().collect();
+    let (pieces, keep) = inline_literals(ex, pieces, &exprs, captures.len());
     let call_ctx = ex.toks.ctx[tpl_tok];
     let mut e = Emit::new(ex, p, call, m);
     e.open('[');
     let mut n = 0;
-    for &(a, b) in positional.iter().chain(named.iter().map(|(_, r)| r)) {
+    for (k, &(a, b)) in exprs.iter().enumerate() {
+        if !keep[k] {
+            continue;
+        }
         if n > 0 {
             e.punct(',', false);
         }
         e.copy(a, b);
         n += 1;
     }
-    for c in &captures {
+    for (k, c) in captures.iter().enumerate() {
+        if !keep[exprs.len() + k] {
+            continue;
+        }
         if n > 0 {
             e.punct(',', false);
         }
@@ -255,6 +263,139 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
     e.close(']');
     e.plan.format = Some(FormatArgs { pieces, n_args: n, newline, is_const: id == BI_CONST_FORMAT_ARGS });
     Ok(())
+}
+
+/// rustc's `inline_literals` (ast lowering of `format_args!`): a `{}` placeholder with no options whose argument is a
+/// string literal or an integer literal that fits its type (through parentheses and `&`) becomes literal text, and an
+/// argument no placeholder uses any more is dropped; adjacent literal pieces are joined. Visible as
+/// `Arguments::as_str` (`format_args!("x {}", 5)` is `"x 5"`) and so as a `&str` panic payload. Returns the pieces
+/// and which arguments stay (`exprs`, then `n_captures` captures, which are identifiers).
+fn inline_literals(
+    ex: &Expander,
+    pieces: Vec<Piece>,
+    exprs: &[(usize, usize)],
+    n_captures: usize,
+) -> (Vec<Piece>, Vec<bool>) {
+    let n = exprs.len() + n_captures;
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut inlined = vec![false; n];
+    for piece in pieces {
+        let text = match &piece {
+            Piece::Arg(p)
+                if p.trait_ == FmtTrait::Display
+                    && p.fill == ' '
+                    && p.align == 0
+                    && p.flags == 0
+                    && p.width == Count::None
+                    && p.precision == Count::None =>
+            {
+                exprs.get(p.arg as usize).and_then(|&(a, b)| literal_text(ex, a, b)).inspect(|_| {
+                    inlined[p.arg as usize] = true;
+                })
+            }
+            _ => None,
+        };
+        match (text, out.last_mut()) {
+            (Some(t), Some(Piece::Lit(l))) => l.push_str(&t),
+            (Some(t), _) => out.push(Piece::Lit(t)),
+            (None, Some(Piece::Lit(l))) if matches!(&piece, Piece::Lit(_)) => {
+                if let Piece::Lit(s) = &piece {
+                    l.push_str(s);
+                }
+            }
+            (None, _) => out.push(piece),
+        }
+    }
+    if !inlined.contains(&true) {
+        return (out, vec![true; n]);
+    }
+    // An inlined argument another placeholder (or a width or precision) still uses stays.
+    let mut keep: Vec<bool> = inlined.iter().map(|&i| !i).collect();
+    let mut used = |a: u32| {
+        if let Some(k) = keep.get_mut(a as usize) {
+            *k = true;
+        }
+    };
+    for piece in &out {
+        if let Piece::Arg(p) = piece {
+            used(p.arg);
+            for c in [p.width, p.precision] {
+                if let Count::Arg(a) = c {
+                    used(a);
+                }
+            }
+        }
+    }
+    let mut map = vec![0u32; n];
+    let mut next = 0;
+    for (k, m) in map.iter_mut().enumerate() {
+        *m = next;
+        next += keep[k] as u32;
+    }
+    for piece in &mut out {
+        if let Piece::Arg(p) = piece {
+            p.arg = map[p.arg as usize];
+            for c in [&mut p.width, &mut p.precision] {
+                if let Count::Arg(a) = c {
+                    *a = map[*a as usize];
+                }
+            }
+        }
+    }
+    (out, keep)
+}
+
+/// The text a literal argument `a..b` is inlined as (`inline_literals`): a string literal's value, an integer
+/// literal's decimal value if it fits its suffix's type (`i32` without one), through parentheses and `&`.
+fn literal_text(ex: &Expander, mut a: usize, mut b: usize) -> Option<String> {
+    let t = &ex.toks;
+    loop {
+        if b > a + 1 && t.kind[a] == kind::OPEN_PAREN && group_end(&t.view(), a, b) == b - 1 {
+            (a, b) = (a + 1, b - 1);
+        } else if b > a + 1 && t.kind[a] == kind::PUNCT && t.aux[a] == b'&' as u32 && t.flags[a] & F_JOINT == 0 {
+            a += 1;
+            if a + 1 < b && t.kind[a] == kind::IDENT && t.aux[a] == concorde_lex::sym::KW_MUT && t.flags[a] & F_RAW == 0
+            {
+                a += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if b != a + 1 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(ex.src.text(t.lo[a], t.hi[a])).to_string();
+    match t.kind[a] {
+        kind::LIT_STR | kind::LIT_RAW_STR => unquote(text.as_bytes(), t.kind[a]),
+        kind::LIT_INT => {
+            let digits = text.replace('_', "");
+            let (radix, body) = match digits.get(..2) {
+                Some("0x") => (16, &digits[2..]),
+                Some("0o") => (8, &digits[2..]),
+                Some("0b") => (2, &digits[2..]),
+                _ => (10, &digits[..]),
+            };
+            let split = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
+            let (num, suffix) = body.split_at(split);
+            let v = u128::from_str_radix(num, radix).ok()?;
+            let max: u128 = match suffix {
+                "" | "i32" => i32::MAX as u128,
+                "i8" => i8::MAX as u128,
+                "i16" => i16::MAX as u128,
+                "i64" | "isize" => i64::MAX as u128,
+                "i128" => i128::MAX as u128,
+                "u8" => u8::MAX as u128,
+                "u16" => u16::MAX as u128,
+                "u32" => u32::MAX as u128,
+                "u64" | "usize" => u64::MAX as u128,
+                "u128" => u128::MAX,
+                _ => return None,
+            };
+            (v <= max).then(|| v.to_string())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -229,7 +229,7 @@ pub fn include_sites(
         let file = cx.file_tok.partition_point(|&s| s as usize <= i) - 1;
         let id = t.aux[i];
         let kind = if id == cx.known.id(K::Include) { IncludeKind::Rust } else { IncludeKind::Data };
-        let lit = String::from_utf8_lossy(t.str_value(i + 3).unwrap_or(b"")).into_owned();
+        let lit = t.str_unescaped(i + 3).unwrap_or_default();
         let doc = kind == IncludeKind::Data && i >= 2 && t.is_punct(i - 1, b'=') && t.is_ident(i - 2, b"doc");
         let path = crate::modpath::DirCtx::include_path(&includer_path(file), &lit);
         out.push((file, IncludeSite { kind, tok: i as u32, path, doc }));

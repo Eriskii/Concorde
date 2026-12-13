@@ -346,7 +346,8 @@ impl Fx<'_, '_, '_> {
         }
         let kids = fx.kids(node);
         let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
-        let async_cl = fx.fl(node) & k::F_ASYNC != 0;
+        // (`F_GEN`: the closure of an `iter!`, a coroutine-closure as an `async` one.)
+        let async_cl = fx.fl(node) & (k::F_ASYNC | k::F_GEN) != 0;
         for (pn, &t) in params.iter().zip(&pts) {
             let tl = fx.tl(t)?;
             let pl = match Abi::of(&tl) {

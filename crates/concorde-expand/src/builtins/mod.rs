@@ -13,6 +13,7 @@ use crate::tok::*;
 mod emit;
 pub mod format;
 mod items;
+mod iter;
 mod lit;
 mod panics;
 mod quote;
@@ -136,6 +137,10 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
 /// The call `path ! (..)` that tokens `lo..hi` are (through invisible groups), when its macro is not a builtin: the
 /// macro and the call.
 fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(u32, Call)> {
+    // A call outside an arena (the unit tests) has no scope to resolve a macro in.
+    if node == crate::arena::NONE {
+        return None;
+    }
     let t = &ex.toks;
     while hi > lo + 1 && t.flags[lo] & F_INVIS != 0 && t.flags[hi - 1] & F_INVIS != 0 {
         lo += 1;
@@ -183,6 +188,8 @@ pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut Builtin
         BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, p, m, id, call),
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
         BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
+        BI_VIEW_TYPE => types::view(ex, p, call),
+        BI_ITER => iter::expand(ex, p, m, call),
         // `trace_macros!(..)` and `log_syntax!(..)` print nothing here (rustc prints to its own output while
         // compiling); they expand to nothing as an item and to `()` elsewhere (rustc's `DummyResult::any_valid`).
         BI_TRACE_MACROS | BI_LOG_SYNTAX => {

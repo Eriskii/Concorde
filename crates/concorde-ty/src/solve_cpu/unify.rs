@@ -288,7 +288,10 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
             {
                 return false;
             }
-            tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] => return false,
+            // Higher-ranked types match only with the same binder signature (`binder.rs`): rustc's leak check
+            // keeps `impl Tr for fn(&'static u8)` from `for<'a> fn(&'a u8)` and the other way round.
+            tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] || pe[2] != te[2] => return false,
+            tk::DYN if pe[2] != te[2] => return false,
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));

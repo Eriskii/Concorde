@@ -1,4 +1,4 @@
-//! Parallel unification (docs/TYPES.md, "The GPU-resident check", step b): a drain as passes over every queued pair
+//! Parallel unification (docs/TYPES.md, "The GPU-resident check"): a drain as passes over every queued pair
 //! of a round, each pair on a thread of its own (`shaders/check_punify.metal` mirrors this file). The CPU twin runs
 //! the threads one after another, which is one of the orders the GPU may take.
 //!
@@ -174,14 +174,6 @@ impl Px<'_, '_> {
         c
     }
 
-    fn class_ok(&self, class: u32, t: u32) -> bool {
-        match class {
-            1 => matches!(self.tys.kind(t), tk::INT | tk::UINT | tk::INFER | tk::ERROR),
-            2 => matches!(self.tys.kind(t), tk::FLOAT | tk::INFER | tk::ERROR),
-            _ => true,
-        }
-    }
-
     /// One pair (`Infer::step`); kids go onto `stack`.
     fn step(&mut self, p: u32, t: u32, stack: &mut Vec<(u32, u32, bool)>, via: bool, occ: &mut Vec<u32>) -> Step {
         let ok = |b: bool| if b { Step::Loose } else { Step::Mismatch };
@@ -236,7 +228,7 @@ impl Px<'_, '_> {
             }
             (true, false) | (false, true) => {
                 let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
-                if !self.class_ok(v[2], other) || occurs_in(self.tys, self.ivar, v[1], other, occ) {
+                if !self.tys.class_ok(v[2], other) || occurs_in(self.tys, self.ivar, v[1], other, occ) {
                     return Step::Mismatch;
                 }
                 if !self.cas(v[1], other) {

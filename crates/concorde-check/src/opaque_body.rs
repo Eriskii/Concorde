@@ -2,7 +2,7 @@
 //! the bounds: the opaque type in the return type becomes a fresh variable and the bounds become obligations on it (so a
 //! returned closure gets its signature from `impl FnMut(A) -> R` like any argument would).
 
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use concorde_ty::consts::{NONE, pk as ppk, tk};
 
 impl Chk<'_> {
@@ -38,17 +38,7 @@ impl Chk<'_> {
                         let mut es = self.list(pr.a);
                         es[0] = v;
                         let l = self.s.tcx.intern_list(&es);
-                        self.push(Pending {
-                            kind: pk::OBLIG,
-                            body: bi as u32,
-                            node: NONE,
-                            a: pr.b,
-                            b: l,
-                            c: 0,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::OBLIG as usize] += 1;
+                        self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
                     }
                     ppk::PROJ => {
                         let al = self.s.tcx.ent(pr.a);

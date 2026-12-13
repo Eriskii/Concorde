@@ -2,7 +2,7 @@
 //! of `ref`), a pattern whose type needs fresh variables, and struct fields whose types need substitution go to the
 //! CPU path, which interns.
 
-use super::out::{Out, WAIT, st};
+use super::out::{Out, WAIT};
 use super::rules::field_ty;
 use super::tys::{Fuel, Snap};
 use crate::ast::{NONE, k, lit};
@@ -278,6 +278,3 @@ fn relate_seq_tys(s: &Snap, o: &mut Out, kids: &[u32], elems: &[u32], rest: Opti
         }
     }
 }
-
-#[allow(dead_code)]
-const _: u32 = st::COERCE_TO;

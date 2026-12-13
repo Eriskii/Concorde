@@ -73,8 +73,6 @@ pub struct Infer {
     /// rule 500).
     pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
-    /// Set when a unification failed during the current drain (the pair is in `last_fail`).
-    pub last_fail: Option<(u32, u32)>,
     pub step_budget: u64,
     /// Variable ownership for the round census (`gpu::census`, `ECHK_CENSUS=1`); `None` otherwise.
     pub census: Option<Box<crate::gpu::census::InferCensus>>,
@@ -104,7 +102,6 @@ impl Infer {
             fails: vec![],
             gaps: vec![],
             st: InferStats::default(),
-            last_fail: None,
             step_budget: 50_000_000,
             census: None,
         }
@@ -232,11 +229,6 @@ impl Infer {
         self.eq_body.clear();
         self.eq_org.clear();
         self.eq_count.iter_mut().for_each(|c| *c = 0);
-    }
-
-    pub fn is_unbound(&mut self, tcx: &Tcx, t: u32) -> bool {
-        let s = self.shallow(tcx, t);
-        tcx.as_infer(s).is_some()
     }
 
     /// Unifies and drains. Returns whether it succeeded.
@@ -413,7 +405,6 @@ impl Infer {
     /// where `!` is expected, `fire_coerce` reports itself.
     pub(crate) fn fail(&mut self, tcx: &Tcx, o: u32, p: u32, t: u32) {
         self.st.mismatches += 1;
-        self.last_fail = Some((p, t));
         let never = |s: &mut Self, x: u32| x & CONST_TAG == 0 && tcx.kind(s.shallow(tcx, x)) == tk::NEVER;
         // A side the header lowering left unsupported (`{unsupported:impl-trait}` of a type alias, a default with const
         // parameters) is the lowering's gap, not the program's: off by default (`CONCORDE_STRICT_ALL=1`, rule 254).
@@ -481,7 +472,6 @@ impl Infer {
             let mut seq = Infer::new(0);
             seq.ivar = snap;
             seq.eqs = self.eqs.clone();
-            let seq_pairs = self.eqs.clone();
             seq.drain_seq(tcx);
             let mut bad = 0;
             for v in 0..self.ivar.len() as u32 {
@@ -492,32 +482,6 @@ impl Infer {
                     if bad <= 3 {
                         let pr = |x: u32| format!("{x} {:?}", tcx.ent(x));
                         eprintln!("par drain differs at variable {v}: parallel {} sequential {}", pr(a), pr(b));
-                        if bad == 1 && std::env::var_os("ECHK_PAR_TRACE").is_some() {
-                            let desc = |tcx: &Tcx, x: u32| -> String {
-                                let e = tcx.ent(x);
-                                let mut s = format!("{x}{e:?}");
-                                if matches!(e[0], tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF) && e[2] != 0 {
-                                    let l = tcx.list(e[2]).to_vec();
-                                    s += &format!(" args {:?}", l.iter().map(|&k| (k, tcx.ent(k))).collect::<Vec<_>>());
-                                }
-                                if e[0] == tk::TUPLE {
-                                    s += &format!(" elems {:?}", tcx.list(e[1]).to_vec());
-                                }
-                                s
-                            };
-                            for (i, &(p, t)) in seq_pairs.iter().enumerate() {
-                                eprintln!("  pair {i}: {} = {}", desc(tcx, p), desc(tcx, t));
-                            }
-                            for w in 0..self.ivar.len() {
-                                if self.ivar[w] != seq.ivar[w] {
-                                    eprintln!(
-                                        "  var {w}: par {} seq {}",
-                                        desc(tcx, self.ivar[w]),
-                                        desc(tcx, seq.ivar[w])
-                                    );
-                                }
-                            }
-                        }
                     }
                 }
             }

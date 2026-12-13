@@ -801,9 +801,6 @@ fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
     Some(res::payload(r))
 }
 
-#[allow(dead_code)]
-const _: u32 = NONE;
-
 /// `pat_adt` answers: no ADT named, or any ADT stops the peeling.
 const STOP_NONE: u32 = u32::MAX;
 const STOP_ALL: u32 = u32::MAX - 1;

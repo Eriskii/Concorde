@@ -72,7 +72,7 @@ fn real_main() {
             if prog.is_some() && n != "core" && n != "alloc" && n != "std" { strips[1].clone() } else { strip.clone() };
         items.push((n.as_str(), it, st));
     }
-    let items: Vec<(&str, String, String)> = items.into_iter().map(|(n, i, s)| (n, i, s)).collect();
+    let items: Vec<(&str, String, String)> = items.into_iter().collect();
     let mut sel = oracle::select(&typeck, max_nodes);
     sel.retain(|x| !x.0.starts_with("core::core_arch::") && !x.0.starts_with("core::simd::"));
     sel.sort();
@@ -123,11 +123,6 @@ fn real_main() {
             p.bodies.len() as f64 / (r.wall_ms / 1e3),
             nodes as f64 / (r.wall_ms / 1e3)
         );
-        if concorde_check::gpu::t3probe::enabled() {
-            let lang = concorde_check::cx::Lang::new(&p.facts);
-            let log = concorde_check::gpu::t3probe::take();
-            eprint!("[check] {threads} threads\n{}", concorde_check::gpu::t3probe::report(&log, lang.deref_target));
-        }
         if concorde_check::gpu::prof::enabled() {
             let pr = concorde_check::gpu::prof::take();
             eprintln!("[check] {threads} threads {}", pr.report());
@@ -153,7 +148,7 @@ fn real_main() {
             );
         }
     }
-    // Body independence (docs/TYPES.md, "The GPU-resident round"): every body checked as a chunk of its own must give
+    // Body independence (docs/TYPES.md, "The GPU-resident check"): every body checked as a chunk of its own must give
     // the results of the 64-body chunks.
     if args.iter().any(|x| x == "--per-body") {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 1);

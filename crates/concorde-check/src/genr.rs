@@ -2,7 +2,7 @@
 //! processed independently). Output: equalities on `inf.eqs`, pending items, per-node facts.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, Pending, is_pat_kind, pk};
+use crate::cx::{Chk, is_pat_kind, pk};
 use concorde_ty::consts::{ck, tk, ty};
 
 impl Chk<'_> {
@@ -144,161 +144,6 @@ impl Chk<'_> {
         self.inf.cur_node = NONE;
     }
 
-    /// Whether the expression `n` is surely checked without an expected type (rustc's `NoExpectation`): the
-    /// initializer of a `let` without a type, a method receiver, the base of a field access or of indexing, a `for`
-    /// loop's iterator, a `match` scrutinee, an expression statement; through parentheses and borrows (`&[..]` has the
-    /// borrow's expectation).
-    fn surely_unexpected(&self, bi: usize, n: u32) -> bool {
-        let b = self.bodies[bi];
-        let mut c = n;
-        for _ in 0..64 {
-            let p = b.parent[c as usize];
-            if p == NONE {
-                return false;
-            }
-            let kids = b.kid_list(p);
-            match b.kind[p as usize] {
-                k::E_PAREN | k::E_REF => c = p,
-                k::STMT_LET => {
-                    let init = b.fl(p) & k::F_LET_INIT != 0 && kids.get(1) == Some(&c);
-                    return b.fl(p) & k::F_HAS_TY == 0 && init;
-                }
-                k::E_METHOD | k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_MATCH => {
-                    return kids.first() == Some(&c);
-                }
-                k::E_FOR => return kids.len() >= 2 && kids[kids.len() - 2] == c,
-                k::STMT_SEMI => return true,
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the
-    /// initializer of an annotated `let`, an argument, a field's value, or (through block tails and `if` / `match`
-    /// arms) the tail of a block whose tail is coerced.
-    pub(crate) fn tuple_expected(&self, bi: usize, n: u32) -> bool {
-        let b = self.bodies[bi];
-        let mut c = n;
-        for _ in 0..64 {
-            let mut p = b.parent[c as usize];
-            while p != NONE && b.kind[p as usize] == k::E_PAREN {
-                c = p;
-                p = b.parent[p as usize];
-            }
-            if p == NONE {
-                return false;
-            }
-            match b.kind[p as usize] {
-                k::E_RETURN | k::E_BECOME => return true,
-                // An argument of a call or method call (checked against its formal input type: `call((Box::new(|_|
-                // ()),))` against `(Box<dyn Fn(i32)>,)`) or a field's value in a struct literal (rustc's
-                // `check_argument_types`, `check_expr_struct_fields`).
-                k::E_CALL | k::E_METHOD if b.kid_list(p).first() != Some(&c) => return true,
-                k::E_FIELD_INIT => return true,
-                // The value of an assignment, checked against the place's type (rustc's `check_expr_assign`):
-                // crossbeam's `select!` writes `sel[i] = (r, i, ptr)` with `r: &Receiver<T>` into a
-                // `(&dyn SelectHandle, usize, *const u8)`; without the expectation the tuple stayed `(&Receiver<T>,
-                // ..)`, 24 bytes stored over the 32-byte element, and the handle's vtable was its index. Not a
-                // destructuring assignment (rustc's desugaring binds the value without an expected type).
-                k::E_ASSIGN => {
-                    let kids = b.kid_list(p);
-                    let destructures = kids.first().is_some_and(|&l| {
-                        matches!(b.kind[l as usize], k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER)
-                    });
-                    return kids.get(1) == Some(&c) && !destructures;
-                }
-                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
-                k::STMT_EXPR => {
-                    let blk = b.parent[p as usize];
-                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kid_list(blk).last() != Some(&p) {
-                        return false;
-                    }
-                    if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
-                        return true;
-                    }
-                    // The body of a closure with a return type (`|| -> (&dyn H, u8) { (&x, 1) }`): checked against it.
-                    let cl = b.parent[blk as usize];
-                    if cl != NONE
-                        && b.kind[cl as usize] == k::E_CLOSURE
-                        && b.fl(cl) & k::F_CL_RET != 0
-                        && b.kid_list(cl).last() == Some(&blk)
-                    {
-                        return true;
-                    }
-                    c = blk;
-                }
-                // A `break` value has the expectation of the loop or labeled block it leaves (rustc's
-                // `check_expr_break`: `let v: (&dyn H, u8) = loop { break (&x, 1); }`).
-                k::E_BREAK => {
-                    let base = self.bi[bi].base;
-                    let tg = self.target[(base + p) as usize];
-                    if tg == NONE || tg < base || !matches!(b.kind[(tg - base) as usize], k::E_LOOP | k::E_BLOCK) {
-                        return false;
-                    }
-                    c = tg - base;
-                }
-                // An element of an array literal after the first is checked against the element type the ones
-                // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
-                // has the array's expectation.
-                k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
-                k::E_ARRAY => c = p,
-                // The operand of a borrow has the expected referent (rustc's `check_expr_addr_of`: `&[(1, &[7, 8])]`
-                // against `&[(u64, &[u8])]` checks the array, then the tuples, against it).
-                k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => c = p,
-                // An element of a tuple that has an expected type (rustc's `check_expr_tup`), a repeat's element.
-                k::E_TUPLE => c = p,
-                k::E_REPEAT if b.kids(p).first() == Some(&c) => c = p,
-                // The initializer of a const or static has the declared type.
-                _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
-                // An arm of an `if` (not its condition) or the body of a `match` arm.
-                k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
-                k::ARM if b.kid_list(p).last() == Some(&c) => {
-                    let m = b.parent[p as usize];
-                    if m == NONE {
-                        return false;
-                    }
-                    c = m;
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// The operand `o` of a borrow (rule 780): a plain block with a tail, an `if` with `else` or a `match` (through
-    /// parentheses) is checked against the referent the borrow is expected to have (rustc's `check_expr_addr_of`
-    /// gives a sized referent as the operand's expectation): its tail is a coercion site to its type (the parent is
-    /// generated first) and its tail or arms wait in phase 0 for that type when they could coerce (`fire_coerce`, which
-    /// unifies the operand's type with the target's referent when the borrow coerces). `h(&mut { Box::new(D(1)) })`
-    /// against `&mut Box<dyn Tr>`: the block's type was `Box::new`'s `Box<?T>`, the borrow's coercion has no unsizing
-    /// through `&mut`, so `?T` became `dyn Tr` (a `Box::<dyn Tr>::new` instance that traps); `&mut if c { Box::new(a) }
-    /// else { Box::new(b) }` likewise.
-    fn ref_operand_expects(&mut self, bi: usize, o: u32) {
-        let b = self.bodies[bi];
-        let mut o = o;
-        while b.kind[o as usize] == k::E_PAREN {
-            o = b.kid_list(o)[0];
-        }
-        let go = self.g(bi, o);
-        let ok = match b.kind[o as usize] {
-            k::E_BLOCK => {
-                b.fl(o) & (k::F_TRY | k::F_CONST) == 0
-                    && Self::coro_block_flavor(b, o).is_none()
-                    && b.kid_list(o).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
-            }
-            k::E_IF => b.fl(o) & k::F_HAS_ELSE != 0,
-            k::E_MATCH => b.kid_list(o).len() > 1,
-            _ => false,
-        };
-        if ok {
-            self.ref_expect.insert(go, ());
-            if b.kind[o as usize] == k::E_BLOCK {
-                self.tail_coerce[go as usize] = true;
-            }
-        }
-    }
-
     /// A loop's body is checked against `()` (rustc's `check_block_no_value`): a tail is coerced to it, through
     /// nested blocks (`for _ in 0..3 { unsafe { mem::zeroed() } }` makes `zeroed`'s `T` the unit type). A body
     /// without a tail stays `()` or `!` (`fire_block`).
@@ -317,8 +162,7 @@ impl Chk<'_> {
     }
 
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
-        self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
-        self.stats.created[pk::COERCE as usize] += 1;
+        self.push(pk::COERCE, bi, node, from, to, 0);
         self.expect_at.entry(node).or_insert((to, false));
     }
 
@@ -335,8 +179,7 @@ impl Chk<'_> {
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {
-        self.push(Pending { kind, body: bi as u32, node, a: NONE, b: NONE, c: NONE, seen: 0, alive: true });
-        self.stats.created[kind as usize] += 1;
+        self.push(kind, bi, node, NONE, NONE, NONE);
     }
 
     pub fn gen_node(&mut self, bi: usize, n: u32) {
@@ -379,23 +222,13 @@ impl Chk<'_> {
                 // `(&[T], &[U], &[T])`, `(argc, argv.cast())` against `(isize, *const *const c_char)`), as in rustc's
                 // `check_expr_tuple`; one that may coerce (a pointer, a fn item, a box) waits for that type in the
                 // first phase, others unify at once (`fire_coerce`). Literals unify at once.
-                let expected = self.tuple_expected(bi, n);
+                let expected = self.in_expected_position(bi, n);
                 let mut es = vec![];
                 for &c in &kids {
                     let ct = tk_(self, c);
                     if expected && b.kind[c as usize] != k::E_LIT {
                         let e = self.fresh();
-                        self.push(Pending {
-                            kind: pk::COERCE,
-                            body: bi as u32,
-                            node: self.g(bi, c),
-                            a: ct,
-                            b: e,
-                            c: 1,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::COERCE as usize] += 1;
+                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, 1);
                         es.push(e);
                     } else {
                         es.push(ct);
@@ -413,17 +246,7 @@ impl Chk<'_> {
                 let c_mode = if self.surely_unexpected(bi, n) { 4 } else { 1 };
                 for &c in &kids {
                     let ct = tk_(self, c);
-                    self.push(Pending {
-                        kind: pk::COERCE,
-                        body: bi as u32,
-                        node: self.g(bi, c),
-                        a: ct,
-                        b: e,
-                        c: c_mode,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::COERCE as usize] += 1;
+                    self.push(pk::COERCE, bi, self.g(bi, c), ct, e, c_mode);
                 }
                 let len = self.const_usize(kids.len() as u64);
                 let at = self.mk(tk::ARRAY, e, len);
@@ -435,17 +258,7 @@ impl Chk<'_> {
                 // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
                 let ct = tk_(self, kids[0]);
                 let e = self.fresh();
-                self.push(Pending {
-                    kind: pk::COERCE,
-                    body: bi as u32,
-                    node: self.g(bi, kids[0]),
-                    a: ct,
-                    b: e,
-                    c: 1,
-                    seen: 0,
-                    alive: true,
-                });
-                self.stats.created[pk::COERCE as usize] += 1;
+                self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, 1);
                 let mut len = self.len_const(bi, kids[1]);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {
@@ -538,17 +351,7 @@ impl Chk<'_> {
                 if let Some(tc) = target {
                     let tt = self.lower_ty(bi, tc);
                     self.unify(t, tt);
-                    self.push(Pending {
-                        kind: pk::CAST,
-                        body: bi as u32,
-                        node: g,
-                        a: tt,
-                        b: NONE,
-                        c: NONE,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::CAST as usize] += 1;
+                    self.push(pk::CAST, bi, g, tt, NONE, NONE);
                 }
             }
             k::E_RANGE => {

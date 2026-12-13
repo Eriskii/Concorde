@@ -125,11 +125,6 @@ impl Chk<'_> {
         self.solve_trait_resolved_ans(bi, trait_def, &r, apply)
     }
 
-    /// `solve_trait` with `r` resolved already (`resolved`).
-    pub fn solve_trait_resolved(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Status {
-        self.solve_trait_resolved_ans(bi, trait_def, r, apply).status
-    }
-
     /// `solve_trait_ans` with `r` resolved already.
     fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
         let env = self.bi[bi].env;
@@ -213,17 +208,7 @@ impl Chk<'_> {
                 continue;
             }
             let li = self.s.tcx.intern_list(&args);
-            self.push(crate::cx::Pending {
-                kind: crate::cx::pk::OBLIG,
-                body: bi as u32,
-                node: NONE,
-                a: tr,
-                b: li,
-                c: 0,
-                seen: 0,
-                alive: true,
-            });
-            self.stats.created[crate::cx::pk::OBLIG as usize] += 1;
+            self.push(pk::OBLIG, bi, NONE, tr, li, 0);
         }
     }
 

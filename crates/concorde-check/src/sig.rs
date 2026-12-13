@@ -1,6 +1,6 @@
 //! Instantiating items: fresh arguments, signatures, alias normalization into pending projections, obligations.
 
-use crate::cx::{Chk, Pending, pk};
+use crate::cx::{Chk, pk};
 use crate::gpu::prof::{self, sp};
 use crate::infer::CLASS_ANY;
 use concorde_resolve::consts::dk;
@@ -53,9 +53,6 @@ impl Chk<'_> {
         false
     }
 
-    /// Fresh arguments for `def`'s generics. Const parameters get the error type (const generics are not inferred
-    /// by this prototype; a body that needs one is reported through `const_seen`).
-    /// The error const (a tagged list `[ERROR, 0, 0, 0]`), what const parameters are instantiated with.
     /// A const inference variable: `[ck::INFER, v]` over a slot of the variable table that holds the bound const.
     pub fn fresh_const(&mut self) -> u32 {
         let t = self.fresh();
@@ -64,22 +61,15 @@ impl Chk<'_> {
         concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::INFER, v, 0, 0])
     }
 
+    /// The error const (a tagged list `[ERROR, 0, 0, 0]`).
     pub fn error_const(&mut self) -> u32 {
         concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::ERROR, 0, 0, 0])
     }
 
+    /// Fresh arguments for `def`'s generics: a type variable per type parameter, a const variable per const parameter.
     pub fn fresh_args(&mut self, def: u32) -> Vec<u32> {
         let n = self.w.gen_total[def as usize] as usize;
-        (0..n)
-            .map(|i| {
-                if self.is_const_arg(def, i) {
-                    self.const_seen = true;
-                    self.fresh_const()
-                } else {
-                    self.fresh()
-                }
-            })
-            .collect()
+        (0..n).map(|i| if self.is_const_arg(def, i) { self.fresh_const() } else { self.fresh() }).collect()
     }
 
     /// Replaces every projection in `t` by a fresh variable and queues the projection to be solved for it.
@@ -119,17 +109,7 @@ impl Chk<'_> {
         let args: Vec<u32> = self.list(e[2]);
         let args: Vec<u32> = args.into_iter().map(|a| self.norm_aliases(bi, a)).collect();
         let alias = self.s.tcx.alias(e[1], &args);
-        self.push(Pending {
-            kind: pk::PROJ,
-            body: bi as u32,
-            node: NONE,
-            a: alias,
-            b: term,
-            c: 0,
-            seen: 0,
-            alive: true,
-        });
-        self.stats.created[pk::PROJ as usize] += 1;
+        self.push(pk::PROJ, bi, NONE, alias, term, 0);
     }
 
     /// `(inputs, output)` of the fn `def` with `args` substituted and projections normalized.
@@ -143,7 +123,7 @@ impl Chk<'_> {
         let t = self.s.tcx.subst(t, args);
         let l = self.list(self.ent(t)[1]);
         let n = l.len();
-        let ins: Vec<u32> = l[1..n - 1].to_vec().into_iter().map(|x| self.norm_aliases(bi, x)).collect();
+        let ins: Vec<u32> = l[1..n - 1].iter().map(|&x| self.norm_aliases(bi, x)).collect();
         let out = self.norm_aliases(bi, l[n - 1]);
         Some((ins, out))
     }
@@ -160,17 +140,7 @@ impl Chk<'_> {
                 let ng = self.w.gen_total[d as usize] as usize;
                 if ng <= args.len() && ng > 0 {
                     let l = self.s.tcx.intern_list(&args[..ng]);
-                    self.push(Pending {
-                        kind: pk::OBLIG,
-                        body: bi as u32,
-                        node: NONE,
-                        a: d,
-                        b: l,
-                        c: 0,
-                        seen: 0,
-                        alive: true,
-                    });
-                    self.stats.created[pk::OBLIG as usize] += 1;
+                    self.push(pk::OBLIG, bi, NONE, d, l, 0);
                 }
             }
             for pr in self.w.preds_of(d).to_vec() {
@@ -188,17 +158,7 @@ impl Chk<'_> {
                         let es: Vec<u32> = es.iter().map(|&e| self.s.tcx.subst(e, &own_args)).collect();
                         let es: Vec<u32> = es.into_iter().map(|e| self.norm_aliases(bi, e)).collect();
                         let l = self.s.tcx.intern_list(&es);
-                        self.push(Pending {
-                            kind: pk::OBLIG,
-                            body: bi as u32,
-                            node: NONE,
-                            a: pr.b,
-                            b: l,
-                            c: 0,
-                            seen: 0,
-                            alive: true,
-                        });
-                        self.stats.created[pk::OBLIG as usize] += 1;
+                        self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
                     }
                     ppk::PROJ => {
                         let alias = self.s.tcx.subst(pr.a, &own_args);

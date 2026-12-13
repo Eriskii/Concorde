@@ -37,13 +37,11 @@ pub fn walk_back(
     n0: u32,
     hl: &[u32],
     st: &mut Steps,
-    site: Option<usize>,
+    site: usize,
 ) -> Option<Result<u32, u32>> {
     let (mut idx, mut f) = (i, 0);
     for h in (1..=hl.len()).rev() {
-        if let Some(site) = site
-            && !st.step(site, &mut f)
-        {
+        if !st.step(site, &mut f) {
             return None;
         }
         if idx == 0 {
@@ -202,7 +200,7 @@ fn lower_row(t: &L, s: &Src, w: u32, st: &mut Steps, si: &[usize; 4]) -> Option<
         if !st.step(si[2], &mut f) {
             return None;
         }
-        let v = match walk_back(t.ents, t.pool, i, n0, &hl, st, Some(si[3]))? {
+        let v = match walk_back(t.ents, t.pool, i, n0, &hl, st, si[3])? {
             Err(v) => v,
             Ok(idx) if mode == 1 || mode == 2 => {
                 let v = if idx == 0 { qself } else { t.kid(w, kid0, idx) };

@@ -9,6 +9,7 @@
 
 mod bodies;
 mod codegen;
+mod errors;
 mod pipeline;
 mod rss;
 mod score;

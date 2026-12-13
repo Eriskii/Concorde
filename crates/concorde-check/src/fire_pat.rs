@@ -2,6 +2,7 @@
 
 use crate::ast::{NONE, k, lit};
 use crate::cx::{Callee, Chk};
+use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
@@ -79,6 +80,8 @@ impl Chk<'_> {
                     None => return Fire::Wait,
                 };
                 if !matches!(self.kind(xs), tk::REF | tk::REF_MUT) {
+                    // `&p` against a type that is no reference.
+                    self.type_err(bi, ek::PAT, g, xs, 0);
                     self.unify(t, x);
                     return Fire::Done;
                 }
@@ -134,6 +137,7 @@ impl Chk<'_> {
                     return Fire::Wait;
                 } else {
                     self.stats.mismatches += 1;
+                    self.type_err(bi, ek::PAT, g, pt, 0);
                     return Fire::Done;
                 };
                 self.relate_seq(bi, &kids, &elems, rest, mode);
@@ -272,6 +276,11 @@ impl Chk<'_> {
                 }
                 self.unify(t, pt);
             }
+            // A byte string pattern against a byte slice (`b"ab"` matching `&[u8]`) is that slice (rustc's
+            // `check_pat_lit`: it denotes arrays and slices alike); elsewhere it is `&[u8; N]`.
+            k::PAT_LIT if b.lit[n as usize] == lit::BYTESTR && self.is_slice_ref(pt) => {
+                self.unify(t, pt);
+            }
             k::PAT_LIT => {
                 self.gen_lit(bi, n);
                 self.unify(t, pt);
@@ -290,6 +299,7 @@ impl Chk<'_> {
                     tk::INFER => return Fire::Wait,
                     _ => {
                         self.stats.mismatches += 1;
+                        self.type_err(bi, ek::PAT, g, pt, 0);
                         return Fire::Done;
                     }
                 };
@@ -304,19 +314,23 @@ impl Chk<'_> {
                     tk::INFER => return Fire::Wait,
                     _ => {
                         self.stats.mismatches += 1;
+                        self.type_err(bi, ek::PAT, g, pt, 0);
                         return Fire::Done;
                     }
                 };
+                // (`rest @ ..` binds the sub-slice below, not an element.)
+                let rest_binding = |c: u32| {
+                    b.kind[c as usize] == k::PAT_IDENT
+                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                };
                 for &c in &kids {
-                    if b.kind[c as usize] == k::PAT_REST {
+                    if b.kind[c as usize] == k::PAT_REST || rest_binding(c) {
                         continue;
                     }
                     self.set_child(bi, c, e, mode);
                 }
                 for &c in &kids {
-                    if b.kind[c as usize] == k::PAT_IDENT
-                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
-                    {
+                    if rest_binding(c) {
                         // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
                         // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).
                         let sl = match self.array_len_value(pt) {
@@ -346,6 +360,15 @@ impl Chk<'_> {
 
     fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
 
+    /// Whether `t` is a reference to a slice.
+    fn is_slice_ref(&mut self, t: u32) -> bool {
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let p = self.shallow(self.ent(t)[1]);
+        self.kind(p) == tk::SLICE
+    }
+
     /// The length of an array type whose length is a known value.
     fn array_len_value(&self, t: u32) -> Option<u64> {
         if self.kind(t) != tk::ARRAY {
@@ -360,6 +383,11 @@ impl Chk<'_> {
     fn relate_seq(&mut self, bi: usize, kids: &[u32], elems: &[u32], rest: Option<usize>, mode: u8) {
         let b = self.bodies[bi];
         let n = kids.len();
+        // Fewer sub-patterns than elements and no `..`.
+        if rest.is_none() && n < elems.len() {
+            let (g, t) = (self.inf.cur_node, self.tuple(elems));
+            self.type_err(bi, ek::PAT, g, t, 0);
+        }
         for (j, &c) in kids.iter().enumerate() {
             if b.kind[c as usize] == k::PAT_REST {
                 continue;
@@ -370,7 +398,12 @@ impl Chk<'_> {
             };
             match idx.and_then(|ix| elems.get(ix)) {
                 Some(&e) => self.set_child(bi, c, e, mode),
-                None => self.stats.mismatches += 1,
+                None => {
+                    // More sub-patterns than the tuple has elements.
+                    self.stats.mismatches += 1;
+                    let (g, t) = (self.g(bi, c), self.tuple(elems));
+                    self.type_err(bi, ek::PAT, g, t, 0);
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use crate::ast::{NONE, k};
 use crate::cx::{Callee, Chk, pk};
+use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
@@ -18,6 +19,7 @@ impl Chk<'_> {
         let base = self.bi[bi].base;
         if args.len() != ins.len() && !(variadic && args.len() >= ins.len()) {
             self.stats.mismatches += 1;
+            self.type_err(bi, ek::ARGS, g, args.len() as u32, ins.len() as u32);
         }
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
@@ -357,6 +359,7 @@ impl Chk<'_> {
         let Some((name, out_item)) = chosen else {
             if self.phase >= 1 {
                 self.stats.mismatches += 1;
+                self.type_err(bi, ek::CALL, p.node, callee_ty, 0);
                 return Fire::Done;
             }
             return Fire::Wait;

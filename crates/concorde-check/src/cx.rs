@@ -221,6 +221,8 @@ pub struct BodyInfo {
     pub params: Vec<u32>,
     pub def: u32,
     pub unsupported: Option<String>,
+    /// The node (global) being checked when the body became unsupported (`UNSET`: none).
+    pub unsupported_node: u32,
     pub scope_traits: Vec<u32>,
     pub bound_traits: Vec<u32>,
     pub next_closure: u32,
@@ -240,6 +242,8 @@ pub struct Chk<'w> {
     pub pexp: Vec<u32>,
     pub bm: Vec<u8>,
     pub pend: Vec<Pending>,
+    /// Per pending item: the node (global) whose generation or item pushed it (`UNSET`: none).
+    pub pend_org: Vec<u32>,
     pub callee: FxMap<u32, Callee>,
     pub adj: FxMap<u32, Vec<Adj>>,
     pub n_nodes: usize,
@@ -292,6 +296,8 @@ pub struct Chk<'w> {
     pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
     /// The interner's length when the chunk started: the types the chunk made have ids from here on.
     pub ents0: u32,
+    /// Type errors found (`errors.rs`): a body with one is not clean.
+    pub errs: Vec<crate::errors::RawErr>,
 }
 
 impl<'w> Chk<'w> {
@@ -346,10 +352,19 @@ impl<'w> Chk<'w> {
     }
     pub fn push(&mut self, p: Pending) {
         self.pend.push(Pending { alive: true, ..p });
+        self.pend_org.push(self.inf.cur_node);
+    }
+
+    /// The node an error of pending item `i` is reported at: its own, else the node whose generation or item made it.
+    pub fn pend_node(&self, i: usize) -> u32 {
+        let n = self.pend[i].node;
+        if n != UNSET { n } else { self.pend_org.get(i).copied().unwrap_or(UNSET) }
     }
     pub fn unsupported(&mut self, bi: usize, why: &str) {
         if self.bi[bi].unsupported.is_none() {
             self.bi[bi].unsupported = Some(why.to_string());
+            let g = self.inf.cur_node;
+            self.bi[bi].unsupported_node = if g != UNSET && self.body_of(g) == bi { g } else { UNSET };
         }
     }
     pub fn usize_ty() -> u32 {

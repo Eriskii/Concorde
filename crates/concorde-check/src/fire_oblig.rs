@@ -103,6 +103,12 @@ impl Chk<'_> {
                 self.pend[i].seen = fp;
                 Fire::Wait
             }
+            // The bound does not hold (rustc: E0277).
+            Status::Err => {
+                let node = self.pend_node(i);
+                self.type_err(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
+                Fire::Done
+            }
             _ => Fire::Done,
         }
     }

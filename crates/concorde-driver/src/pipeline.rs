@@ -493,6 +493,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         match v {
             Verdict::Clean => sc.clean += 1,
             Verdict::Unsupported(u) => sc.fail(2, format!("unsupported: {u}")),
+            Verdict::TypeError(m) => sc.fail(2, format!("type error: {m}")),
             Verdict::ErrorType(k) => sc.fail(2, format!("error type at {k}")),
             Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
         }
@@ -509,6 +510,48 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
+    }
+    // Type errors: the user crate's fail the build (docs/TYPES.md, rules 240-259), the std graph's are the stubs and the
+    // scoreboard's counts above.
+    {
+        let all = std::env::var_os("CONCORDE_TYPE_ERRORS").is_some();
+        let mut user_found = vec![];
+        let mut listed = vec![];
+        for &(d, why) in &batch.fails {
+            let k = p.facts.krate.get(d as usize).copied().unwrap_or(u32::MAX);
+            if k == user || all {
+                let msg = format!("body not prepared: {why}");
+                let e = crate::errors::Found { def: d, kind: 0, msg, at: None, node: u32::MAX, node_kind: "-" };
+                if k == user {
+                    user_found.push(e.clone());
+                }
+                listed.push((k, e));
+            }
+        }
+        for (tb, v) in ordered.iter().zip(&tr.verdicts) {
+            if *v == Verdict::Clean {
+                continue;
+            }
+            let k = p.facts.krate.get(tb.def as usize).copied().unwrap_or(u32::MAX);
+            if k == user || all {
+                for e in crate::errors::of_body(&world.ex, tb, v, &cfg.file) {
+                    if k == user {
+                        user_found.push(e.clone());
+                    }
+                    listed.push((k, e));
+                }
+            }
+        }
+        if all {
+            let names: Vec<String> = world.corpus.specs.iter().map(|s| s.name.clone()).collect();
+            crate::errors::list(&listed, &p.facts, &names);
+        }
+        if !user_found.is_empty() {
+            if !cfg.keep_going {
+                return Err(crate::errors::report(&user_found, &p.facts));
+            }
+            sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", user_found.len()));
+        }
     }
     std::thread::spawn(move || drop(ordered));
     // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were

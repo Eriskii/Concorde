@@ -444,8 +444,7 @@ impl Infer {
             let dbefore = self.deferred.len();
             if !self.step(tcx, p, t, &mut kp, &mut kt) {
                 ok = false;
-                self.st.mismatches += 1;
-                self.last_fail = Some((p, t));
+                self.fail(tcx, if o == NONE { NONE } else { crate::infer::ORG_BODY | o }, p, t);
             }
             for _ in before..self.eqs.len() {
                 own.push(o);

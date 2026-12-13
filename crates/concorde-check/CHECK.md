@@ -22,6 +22,7 @@ final report of the task that built it; reproduce with the example below).
 | `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
 | `prep/deleg`, `prep/deleg_body` | fn delegation (`reuse`): the delegated fns' signatures, generics and where-clauses after the other post-passes (`synth_deleg`), their bodies at preparation (`deleg_body`, `finish`); `docs/TYPES.md` rules 180-188 |
 | `prep/for_await` | `for await` flattened into `into_async_iter`, a loop and an awaited `poll_fn` of `poll_next`, its well-known paths resolved by `resolve_flat` (rule 189) |
+| `errors` | type errors per body (`docs/TYPES.md`, rules 240-253): failed unifications by origin node (`Infer::eq_org`, `Infer::fails`), give-ups at items (`Chk::type_err`), items undecided after the last phase; printed into `TypedBody::errors`. A failed unification with `!` on one side is a never-to-any coercion, not an error. |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
 ## Rounds
@@ -167,7 +168,9 @@ per stage:
   copies the types the results use that the shared prefix lacks into a self-contained delta; the deltas are imported
   into `tcx` serially in chunk order (`merge::Import`, so ids are deterministic) and the results rewritten in parallel.
   Closure stand-in defs are renumbered in the same order from `world.defs.len()`. Per body it also returns a `Verdict`:
-  clean, unsupported (reason), error type or inference variable left (first expression or pattern node kind). This is the
+  clean, unsupported (reason), type error (`errors.rs`: the first one's message), error type or inference variable left
+  (first expression or pattern node kind); `TypedBody::errors` has each with its node, and the driver fails the build
+  on the user crate's (`docs/TYPES.md`, rule 241). This is the
   seam a GPU checker replaces: prepared bodies in, typed bodies in the caller's interner out.
 * `session::Session::fill(typed)` hands the results to lowering and closes the session (a def without a typed body is
   missing; nothing is prepared on demand). `Session::ensure` (prepare and check one wave on demand) remains for tools.

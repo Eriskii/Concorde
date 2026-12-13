@@ -195,6 +195,7 @@ impl Chk<'_> {
                     None => {
                         if self.phase >= 1 {
                             self.stats.mismatches += 1;
+                            self.type_err(bi, crate::errors::ek::DEREF, p.node, h, 0);
                         } else {
                             return Fire::Wait;
                         }

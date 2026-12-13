@@ -2,6 +2,7 @@
 
 use crate::ast::{NONE, k, lit};
 use crate::cx::{Adj, Chk, pk};
+use crate::errors::ek;
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{tk, ty};
@@ -155,6 +156,10 @@ impl Chk<'_> {
             }
             // A class variable meeting a concrete numeric type is just a unification.
             let to = self.shallow(p.b);
+            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER {
+                // A literal where `!` is expected (`fn f() -> ! { 5 }`): the drain does not report `!` mismatches.
+                self.type_err(bi, ek::MISMATCH, p.node, to, from);
+            }
             // A literal's class variable meeting a still unknown target: nothing but unification can happen.
             if matches!(self.ent(from)[2], 1 | 2) && self.is_unresolved_var(to) {
                 self.unify(p.a, p.b);
@@ -187,6 +192,11 @@ impl Chk<'_> {
         self.coerce_to.insert(p.node, p.b);
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
+        if tk_ == tk::NEVER && fk != tk::NEVER {
+            // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
+            // are coercions the other way (`Infer::fail`).
+            self.type_err(bi, ek::MISMATCH, p.node, to, from);
+        }
         if fk == tk::NEVER {
             if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
                 self.never_to.insert(p.node, p.b);
@@ -289,6 +299,13 @@ impl Chk<'_> {
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;
                 }
+                // `&(dyn Tr + Send)` to `&dyn Tr` (`&S<dyn Tr + Send>` to `&S<dyn Tr>`): the same pointer and vtable,
+                // a reborrow.
+                if self.drops_autos(sa, sb) || (self.kind(sa) == tk::ADT && self.adt_drops_autos(sa, sb)) {
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
+                    return Fire::Done;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and
                 // the object's trait decides it (`unsize_hint`) or the fallback does.
@@ -324,7 +341,8 @@ impl Chk<'_> {
                 // Deref coercion: step through `a` until a head matches `b`.
                 let mut cur = self.resolve(sa);
                 let mut steps = vec![Adj::Deref { overloaded: false }];
-                for _ in 0..8 {
+                // (Up to rustc's recursion limit's order: `&&&&&&&&&&&&str` to `&str` in `spec_to_string`.)
+                for _ in 0..64 {
                     let Some((n, ov)) = self.deref_step(bi, cur) else { break };
                     let n = self.resolve(n);
                     let sn = self.shallow(n);
@@ -483,6 +501,9 @@ impl Chk<'_> {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
+            // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, `Arc<..>` likewise: the same pointer and vtable (no adjustment);
+            // the objects' arguments and the pointers' other arguments unify.
+            (tk::ADT, tk::ADT) if self.adt_drops_autos(from, to) => Fire::Done,
             // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
             (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => Fire::Wait,
             (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
@@ -505,8 +526,9 @@ impl Chk<'_> {
                     return Fire::Wait;
                 }
                 if self.kind(sy) == tk::DYN {
-                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide.)
-                    if !self.is_upcast(sx, sy) {
+                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide; one that drops auto traits,
+                    // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, its arguments.)
+                    if !self.is_upcast(sx, sy) && !self.drops_autos(sx, sy) {
                         self.unsize_hint(bi, sx, sy);
                     }
                 } else {
@@ -560,6 +582,23 @@ impl Chk<'_> {
     }
 
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
+    /// `P<dyn Tr + Send, ..>` to `P<dyn Tr, ..>` for the same ADT `P` (`drops_autos` on the first arguments, the others
+    /// unified).
+    pub fn adt_drops_autos(&mut self, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] {
+            return false;
+        }
+        let (af, at) = (self.list(ef[2]), self.list(et[2]));
+        if af.is_empty() || af.len() != at.len() || !self.drops_autos(af[0], at[0]) {
+            return false;
+        }
+        for (&x, &y) in af.iter().zip(&at).skip(1) {
+            self.unify(x, y);
+        }
+        true
+    }
+
     fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
         if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] {
@@ -664,6 +703,8 @@ impl Chk<'_> {
             }
             Err(_) => {
                 self.stats.mismatches += 1;
+                let node = self.pend_node(i);
+                self.type_err(bi, ek::PROJ, node, p.a, 0);
                 Fire::Done
             }
         }
@@ -705,13 +746,26 @@ impl Chk<'_> {
             if coerces {
                 let fp = self.shallow(self.ent(from)[1]);
                 if self.is_unresolved_var(tp) {
-                    self.unify(tp, fp);
-                } else if self.is_unresolved_var(fp) {
-                    // Something else may still decide the source's pointee; the cast coerces last.
+                    // rustc checks casts last: the expected type decides `_` first (`(&raw mut addr) as *mut _` passed
+                    // as `*mut sockaddr` is a pointer cast from `*mut sockaddr_un`, not `*mut sockaddr_un`).
                     if self.phase == 0 {
                         return Fire::Wait;
                     }
                     self.unify(tp, fp);
+                } else if self.is_unresolved_var(fp) {
+                    // Something else may still decide the source's pointee; the cast coerces last. A source that is a
+                    // cast itself is decided first (`&x as *const _ as *const u8`: rustc checks casts in order).
+                    if self.phase == 0 || (b.kind[x as usize] == k::E_CAST && self.phase < 2) {
+                        return Fire::Wait;
+                    }
+                    self.unify(tp, fp);
+                } else if self.kind(fp) == tk::ARRAY
+                    && matches!(self.kind(from), tk::REF | tk::REF_MUT)
+                    && !matches!(self.kind(tp), tk::ARRAY | tk::SLICE)
+                {
+                    // `&[T; N] as *const T` (rustc's array-pointer cast): the element type is the pointee.
+                    let fe = self.ent(fp)[1];
+                    self.unify(fe, tp);
                 }
             }
         }

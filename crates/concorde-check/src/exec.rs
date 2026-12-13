@@ -170,6 +170,8 @@ pub enum Verdict {
     Clean,
     /// The checker gave up on the body (the reason).
     Unsupported(String),
+    /// A type error (`errors.rs`; the first one's message): rustc rejects the program, or the checker has a gap.
+    TypeError(String),
     /// Some node has an error type (the kind of the first such node).
     ErrorType(&'static str),
     /// Some node still has an inference variable (the kind of the first such node).
@@ -214,6 +216,10 @@ pub(crate) fn verdict(tcx: &Tcx, tb: &TypedBody, body: &Body) -> Verdict {
     use concorde_ty::consts::tf;
     if let Some(u) = &tb.unsupported {
         return Verdict::Unsupported(u.clone());
+    }
+    use crate::errors::ek;
+    if let Some(e) = tb.errors.iter().find(|e| !matches!(e.kind, ek::UNSUPPORTED | ek::ERROR_TYPE | ek::INFER_LEFT)) {
+        return Verdict::TypeError(e.msg.clone());
     }
     let mut infer = None;
     for (n, &t) in tb.ty.iter().enumerate() {

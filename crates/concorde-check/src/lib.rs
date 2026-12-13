@@ -11,6 +11,7 @@ pub mod compare_closure;
 pub mod coroutine;
 pub mod cx;
 pub mod dbg;
+pub mod errors;
 pub mod exec;
 pub mod facts;
 pub mod fire;

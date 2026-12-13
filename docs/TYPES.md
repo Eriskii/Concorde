@@ -1414,6 +1414,64 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    `poll_fn` polls it the same way, so the existing `.await`, closures and coroutines carry it). Flattening has no
    defs: its paths hold placeholders that `resolve_flat` replaces (`Body::wk`).
 
+### Type errors fail the build (agent "strict", 2026-12-12; rules 240-259 are strict's)
+
+Before, a body whose types did not check could still be lowered and run: unification failures were only counted
+(`stats.mismatches`), an obligation that did not hold, a projection that did not normalize, a call with the wrong
+number of arguments, a pattern that did not fit or an item still undecided after the last phase were dropped silently,
+and only an unsupported construct, an error type or a variable left made a body unclean, which the driver counted but
+lowered anyway (a user fn failed only when lowering itself failed on it; a generic or unreached one never did).
+
+240. **Every give-up is a type error of its body** (`errors.rs`, `Chk::type_err`): the failed unifications of the
+   drain with the node that queued them (`Infer::eq_org`: each queued pair carries its origin, the node whose
+   generation or item runs, `Infer::cur_node`; the kids of a pair inherit it; `Infer::fails`), and at the items
+   `ARGS` (argument count), `CALL` (no `Fn*` impl), `PROJ` (a projection that does not normalize), `DEREF`, `PAT` (a
+   pattern of another shape than the matched type, too few or too many sub-patterns, `&p` against a non-reference),
+   `OBLIG` (`T: Trait` is `Err`), `STUCK` (an item alive after the last phase; an obligation is asked once more on
+   the final types first). A pending item carries the node that made it (`Chk::pend_org`) for the ones without a
+   node of their own. The results carry them printed (`TypedBody::errors`, with the unsupported reason and the first
+   node with an error type or a variable left), and the verdict is `Verdict::TypeError` (after `Unsupported`, before
+   `ErrorType` / `InferLeft`).
+241. **The user crate's type errors fail the build** (driver `errors.rs`): each is printed as `error: <message>` and
+   `--> file:line:col (in `item`)` (the node's first token, through macro expansions to the outermost call site),
+   then the build fails. Bodies the preparation could not make fail the same way. `concorde scoreboard` (`keep_going`)
+   notes them and goes on. The std graph's are counted on the scoreboard (`failures: check`) and lowered as before (a body
+   that is unsupported is a stub that traps; the driver warns when main reaches a stub). `CONCORDE_TYPE_ERRORS=<file>`
+   lists every error of every crate (`crate, kind, item, place, message, node`).
+242. **A unification that fails because one side is `!` is not an error** (`Infer::fail`): rustc coerces a `!` value to
+   any type wherever an expression meets its expected type, where this checker often unifies (a block and its tail,
+   a coercion site decided early, `if c { panic!() }`). The other direction, a value where `!` is expected (`fn f() ->
+   ! { 5 }`), is reported by `fire_coerce`.
+243. **A diverging block without a tail keeps a type already decided** (`fire_block`): its `!` coerces to it.
+244. **`rest @ ..` in a slice pattern is not an element** (`fire_pat`): it was unified with the element type and with
+   the sub-slice type, and one of the two won by order.
+245. **A deref coercion follows up to 64 steps** (was 8: `&&&&&&&&&&&&str` to `&str` in `spec_to_string`).
+246. **`m!(..);` as a statement: the last statement of its expansion has the semicolon** (`prep/flatten.rs`,
+   `semi_last`; was only for `STMT_SEMI` wrapping an `E_MACRO`, not for `STMT_MACRO`): `force_eval!(x + y);`
+   (`unsafe { read_volatile(&$e) }`) was a non-tail expression statement, forced to `()`, so `read_volatile::<()>`
+   read nothing.
+247. **Dropping auto traits is a coercion** (`unsize.rs`, `drops_autos`, `adt_drops_autos`): `&(dyn Tr + Send)` to
+   `&dyn Tr`, `&S<dyn Tr + Send>` to `&S<dyn Tr>`, `Box` / `Arc<dyn Tr + Send>` to `..<dyn Tr>`: the same pointer and
+   vtable, a reborrow (no `Unsize` adjustment); the objects' arguments and binding terms unify.
+248. **A byte string pattern against `&[u8]` is that slice** (`fire_pat`, rustc's `check_pat_lit`); elsewhere `&[u8;
+   N]`.
+249. **Casts to `*const _` / `*mut _` are decided last** (`fire_cast`): an unknown target pointee waits in phase 0, as
+   rustc checks casts after the expected type decided `_` (`(&raw mut addr) as *mut _` passed as `*mut sockaddr` is
+   a pointer cast from `*mut sockaddr_un`); a cast whose source is a cast waits for it (`&x as *const _ as *const
+   u8`); `&[T; N] as *const U` unifies `T` and `U` (rustc's array-pointer cast: `&[] as *const _` into `*const i32`).
+250. Solver: **two trait refs of an object that fit a goal with different bindings are ambiguous** (`step_trait.rs`,
+   `lone`): `dyn Both: PartialEq<?R>` with `trait Both: PartialEq<Foo> + PartialEq<Bar>` bound `?R = Foo`.
+251. Solver: **a builtin candidate without nested obligations beats an object candidate** (`assemble.rs`,
+   `winnow_static`): `dyn Iterator<Item = char>: MetaSized` was ambiguous between the builtin impl and the object's
+   elaborated supertrait.
+252. **Not reported**: a `Sized` / `MetaSized` / `PointeeSized` obligation on a type still unknown (a variable left in a
+   node's type is reported as such); patterns their parent relates (a struct pattern's fields, the path of a struct
+   or tuple-struct pattern), which never fire.
+253. **Off by default, `CONCORDE_STRICT_ALL=1`** (`Chk::lenient`): mismatches inside a destructuring assignment with a
+   rest (`(a, .., b) = t`, `[c, ..] = a`): the checker types the left side as an expression (the `..` a
+   `RangeFull`); the lowering destructures by the right side's type, so the programs run right (m4
+   `f30_patterns_assignees`).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

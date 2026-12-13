@@ -18,6 +18,7 @@ impl Chk<'_> {
         let p = self.pend[i];
         let _p = prof::span(sp::FIRE + p.kind as usize);
         self.inf.set_body(p.body);
+        self.inf.cur_node = p.node;
         let r = self.fire_kind(i);
         self.inf.set_body(NONE);
         prof::attempt(p.kind, self.phase, r == Fire::Done);
@@ -327,6 +328,12 @@ impl Chk<'_> {
         }
         // A coroutine block's value is its return type (`a`), not the node's.
         let t = if p.a != crate::ast::NONE { p.a } else { self.ty[p.node as usize] };
+        // A diverging block whose type the expected type decided already (an arm unified with a known target, a
+        // nested tail): its `!` coerces to that type (never-to-any), as rustc gives the block the expected type.
+        let st = self.shallow(t);
+        if diverges && !self.is_infer(st) {
+            return Fire::Done;
+        }
         self.unify(t, if diverges { concorde_ty::consts::ty::NEVER } else { concorde_ty::consts::ty::UNIT });
         Fire::Done
     }

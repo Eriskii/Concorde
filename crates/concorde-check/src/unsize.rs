@@ -49,6 +49,38 @@ impl Chk<'_> {
         !none(la[0]) && !none(lb[0]) && la[0] != lb[0]
     }
 
+    /// `dyn Tr + Send` to `dyn Tr` (rustc's unsizing that drops auto traits; the vtable is the same): both object types
+    /// with the same principal, the target's auto traits among the source's. The arguments and the bindings' terms
+    /// of the two are unified.
+    pub fn drops_autos(&mut self, from: u32, to: u32) -> bool {
+        let (a, b) = (self.shallow(from), self.shallow(to));
+        if self.kind(a) != tk::DYN || self.kind(b) != tk::DYN || a == b {
+            return false;
+        }
+        let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
+        let (pa, pb) = (dyn_parts(&la), dyn_parts(&lb));
+        let (aa, ab) = (&la[pa.autos.clone()], &lb[pb.autos.clone()]);
+        if pa.principal != pb.principal
+            || aa == ab
+            || !ab.iter().all(|t| aa.contains(t))
+            || pa.args.len() != pb.args.len()
+            || pa.binds.len() != pb.binds.len()
+        {
+            return false;
+        }
+        let (ba, bb) = (&la[pa.binds.clone()], &lb[pb.binds.clone()]);
+        if ba.iter().step_by(2).ne(bb.iter().step_by(2)) {
+            return false;
+        }
+        for (&x, &y) in la[pa.args].iter().zip(&lb[pb.args]) {
+            self.unify(x, y);
+        }
+        for (&x, &y) in ba.iter().skip(1).step_by(2).zip(bb.iter().skip(1).step_by(2)) {
+            self.unify(x, y);
+        }
+        true
+    }
+
     /// Is `t` dynamically sized through its tail (a slice, `str`, `dyn`)?
     pub fn unsized_tail(&mut self, t: u32) -> bool {
         let tail = self.struct_tail(t);

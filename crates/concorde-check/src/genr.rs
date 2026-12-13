@@ -105,6 +105,7 @@ impl Chk<'_> {
                 let pt = params.get(pi).copied().unwrap_or(ty::ERROR);
                 pi += 1;
                 let g = base + c;
+                self.inf.cur_node = g;
                 self.unify(self.ty[g as usize], pt);
                 if b.kind[c as usize] == k::SELF_PARAM {
                     self.unify(self.pexp[g as usize], pt);
@@ -119,12 +120,15 @@ impl Chk<'_> {
         if let Some(body) = b.children(0).find(|&c| b.kind[c as usize] == k::E_BLOCK) {
             // The body's expected type is the return type: its tail is coerced to it, the block has that type.
             let bt = self.ty[(base + body) as usize];
+            self.inf.cur_node = base + body;
             self.unify(bt, ret);
             self.tail_coerce[(base + body) as usize] = true;
         }
         for n in 0..b.len() as u32 {
+            self.inf.cur_node = base + n;
             self.gen_node(bi, n);
         }
+        self.inf.cur_node = NONE;
     }
 
     /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the

@@ -45,8 +45,12 @@ pub fn resolve_headers_with(ctx: &MetalContext, input: &ResolveInput, lim: Limit
 
 /// The runs of `resolve_headers` from overflow retry `retry` on, with capacities `lim`: larger work lists after an
 /// overflow, the wide caps after running out of fuel (once).
-fn resolve_from(ctx: &MetalContext, input: &ResolveInput, mut lim: Limits, retry: usize) -> Result<Resolved, String> {
-    let mut retry = retry;
+fn resolve_from(
+    ctx: &MetalContext,
+    input: &ResolveInput,
+    mut lim: Limits,
+    mut retry: usize,
+) -> Result<Resolved, String> {
     while retry < 4 {
         let r = run(ctx, input, lim).and_then(|r| verdict(&r).map(|fits| (r, fits)));
         match r {

@@ -48,7 +48,7 @@ impl Resolved {
         let g = Gpu::over(ctx, self, stat.reinterpret::<u32>(), bufs.nodes)?;
         concorde_gpu::ops::encode_copy_u32(ctx, &g.batch(), &self.status, &stat, st::POOL0)?;
         for j in 0..k {
-            g.need_own("res_head_count", bufs.cap, At::Count, value)?;
+            g.need("res_head_count", bufs.cap, 0, Some((At::Count, value)))?;
             encode_count(ctx, &g.batch(), arena, &bufs, Some(flags), j, k)?;
         }
         // The paths run only if the counting pass did not run out.

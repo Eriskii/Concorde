@@ -87,10 +87,7 @@ impl Tables {
                     let v = self.vis_min(r.vis, g.1);
                     match found {
                         None => found = Some((r.res, v)),
-                        Some((fr, fv)) if fr != r.res => {
-                            ambig = true;
-                            let _ = fv;
-                        }
+                        Some((fr, _)) if fr != r.res => ambig = true,
                         Some((fr, fv)) => {
                             if self.vis_ge(v, fv) {
                                 found = Some((fr, v));

@@ -1,7 +1,7 @@
 //! Shared helpers of the integration tests: build a corpus, resolve it, and ask path questions in text.
 #![allow(dead_code)]
 
-use concorde_resolve::consts::{NONE, NS_MACRO, NS_TYPE, NS_VALUE, res, seg};
+use concorde_resolve::consts::{NONE, NS_TYPE, res, seg};
 use concorde_resolve::harness::{Corpus, CrateSpec, Stack, stdgraph, write_crate};
 use concorde_resolve::query::{Query, QueryResult};
 use concorde_resolve::{Resolved, resolve_headers};
@@ -22,10 +22,6 @@ impl World {
         let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
         let syms = corpus.symbols();
         World { stack, corpus, r, syms }
-    }
-
-    pub fn std(names: &[&str]) -> World {
-        World::new(stdgraph::std_graph(Some(names)))
     }
 
     /// The whole std graph.
@@ -117,15 +113,6 @@ impl World {
             s.push_str(&format!(" +{}", q.rest));
         }
         s
-    }
-}
-
-pub fn ns_name(ns: u32) -> &'static str {
-    match ns {
-        NS_TYPE => "type",
-        NS_VALUE => "value",
-        NS_MACRO => "macro",
-        _ => "?",
     }
 }
 

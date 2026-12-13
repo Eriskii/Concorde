@@ -1,7 +1,7 @@
 //! CPU version, part 4: the import fixpoint (`shaders/imports.metal`).
 
 use super::tables::*;
-use crate::consts::{ABSENT, NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, dk, imp, res, seg};
+use crate::consts::{ABSENT, NONE, NS_TYPE, PUBLIC, imp, res, seg};
 
 impl Tables {
     fn process_import(&mut self, ik: usize, lenient: bool) -> bool {
@@ -116,7 +116,6 @@ impl Tables {
                 pending = true;
             }
         }
-        let _ = (NS_VALUE, NS_MACRO, dk::MOD);
         if !pending {
             if !found {
                 self.unresolved += 1;
@@ -176,9 +175,5 @@ impl Tables {
             return [0; 3];
         }
         [0, 1, 2].map(|ns| self.eval[self.epos[im.ebase as usize + ns] as usize])
-    }
-
-    pub fn ext_lookup_pub(&self, krate: u32, name: u32) -> u32 {
-        self.ext_find(krate, name)
     }
 }

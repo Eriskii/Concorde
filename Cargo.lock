@@ -159,6 +159,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-mk"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "concorde-cpu",
+ "concorde-gpu",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "concorde-oracle"
 version = "0.1.0"
 

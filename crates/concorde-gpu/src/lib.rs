@@ -32,10 +32,20 @@ mod wrap;
 pub use buffer::GpuBuffer;
 pub use build::LibrarySpec;
 pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
-pub use guard::{lock_wait_ms, quiet_lock_wait};
+pub use guard::{WaitWatch, lock_wait_ms, quiet_lock_wait};
 pub use len::Len;
 pub use registry::{LibraryReport, PipelineReport, format_report};
 pub use scratch::{IdleScratch, Scratch, ScratchStats};
+
+/// Registers a command buffer made outside `CommandBatch` (raw Metal: `concorde-mk`'s probes) in the record of command
+/// buffers in flight under `label`, right before its commit, so the watchdog's report names it. It counts against
+/// `flight::MAX_LIVE` like any other (a commit beyond it waits for the oldest). Returns the id `WaitWatch::start` takes.
+pub fn register_command_buffer(
+    cmd: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
+    label: &'static str,
+) -> u64 {
+    flight::register(cmd, Vec::new(), label, None)
+}
 
 /// Specs of every concorde-gpu library (ops, scan, reduce, segscan, radix u32 and u64).
 pub fn all_specs() -> Vec<LibrarySpec<'static>> {

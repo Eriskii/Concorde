@@ -238,6 +238,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         tb: std::sync::Arc<TypedBody>,
         args: Vec<u32>,
     ) -> Self {
+        let _p = crate::prof::span(crate::prof::sp::FX_NEW);
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
@@ -409,6 +410,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
     /// block, which jumps back to the body.
     pub fn finish(mut self) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::FINISH);
         self.b.trap();
         self.b.block();
         if self.coro.is_some() {

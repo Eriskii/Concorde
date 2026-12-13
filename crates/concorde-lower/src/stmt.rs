@@ -10,6 +10,7 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn stmt(&mut self, c: u32) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::STMT);
         let mark = self.temps.len();
         match self.nk(c) {
             k::STMT_LET => self.let_stmt(c)?,

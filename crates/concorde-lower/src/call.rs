@@ -63,6 +63,7 @@ impl Fx<'_, '_, '_> {
 
     /// Marshals `vals` (value, type) and calls `target`; returns the result of type `ret`.
     pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let _p = crate::prof::span(crate::prof::sp::EMIT_CALL);
         let rtl = self.tl(ret)?;
         let rabi = Abi::of(&rtl);
         // The call of a `become` (taken first: the drops below make calls of their own).
@@ -605,7 +606,9 @@ impl Fx<'_, '_, '_> {
             self.variadic_args(&vals[n..], stk)?;
             vals.truncate(n);
         }
+        let psp = crate::prof::span(crate::prof::sp::RESOLVE);
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
+        drop(psp);
         match inst {
             Instance::Item { def: d, args: a } => {
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {

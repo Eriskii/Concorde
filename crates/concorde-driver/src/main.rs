@@ -15,6 +15,7 @@ mod bodies;
 mod codegen;
 mod native;
 mod pipeline;
+mod repeat;
 mod rss;
 mod score;
 mod sig;

@@ -141,6 +141,7 @@ impl Cx<'_> {
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
     pub fn eval_const(&mut self, def: u32, args: &[u32]) -> R<Rc<CVal>> {
+        let _p = crate::prof::span(crate::prof::sp::CEVAL);
         let (d, a) = match self.lc.tcx.solver.resolve_instance(def, args, 0) {
             Instance::Item { def, args } => (def, args),
             other => return Err(format!("const {} resolves to {other:?}", self.path(def))),

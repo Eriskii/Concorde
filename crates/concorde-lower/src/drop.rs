@@ -210,6 +210,7 @@ impl Fx<'_, '_, '_> {
 
     /// `if flag { flag = 0; drop_in_place(place) }`
     pub fn drop_ent(&mut self, e: DropEnt) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::DROP);
         let skip = self.b.new_block();
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
@@ -242,6 +243,7 @@ impl Fx<'_, '_, '_> {
 
     /// Runs the drop glue of the value at `pl`.
     pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::DROP);
         if !self.cx.needs_drop(ty) {
             return Ok(());
         }

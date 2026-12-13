@@ -205,6 +205,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn test_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
+        let _p = crate::prof::span(crate::prof::sp::TEST_PAT);
         let (pl, ty) = self.peel(pat, pl, ty)?;
         // A scrutinee of type `!` (`match return 1 { 2 => .. }`) is never reached.
         if self.cx.tkind(ty) == tk::NEVER {

@@ -73,6 +73,7 @@ impl Cx<'_> {
 
     /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
+        let _p = crate::prof::span(crate::prof::sp::MONO);
         let s = self.tcx().subst(t, args);
         let s = self.norm(s)?;
         self.eval_consts(s, args)
@@ -401,6 +402,7 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
+        let _p = crate::prof::span(crate::prof::sp::TL);
         self.fix_shapes(t)?;
         self.measure_coros(t)?;
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
@@ -480,6 +482,7 @@ impl Cx<'_> {
         if let Some(&r) = self.nd.get(&t) {
             return r;
         }
+        let _p = crate::prof::span(crate::prof::sp::NEEDS_DROP);
         self.nd.insert(t, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,

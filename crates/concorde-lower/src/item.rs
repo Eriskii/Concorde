@@ -109,6 +109,7 @@ impl Fx<'_, '_, '_> {
 
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
+        let _p = crate::prof::span(crate::prof::sp::INCOMING);
         let rabi = self.abi_of_ty(ret)?;
         let mut irtys = vec![];
         if rabi == Abi::Ind {

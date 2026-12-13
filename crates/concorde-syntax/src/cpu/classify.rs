@@ -146,12 +146,26 @@ pub fn classify_scalar(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
     }
 }
 
-/// The class of an identifier token with symbol `a` and flags `f`: its own class for a pre-seeded symbol, unless it
-/// is raw or an older edition's identifier (`WEAK`: `IDENT`, `dyn` is `DYN_2015`).
+/// The class of a non-raw identifier whose symbol `a` is not a keyword: `REUSE` and `PIN` for the contextual keywords
+/// among the pre-seeded names, else `IDENT`.
+#[inline(always)]
+pub(super) fn contextual_class(a: u32) -> u8 {
+    use concorde_lex::sym;
+    match a {
+        sym::S_REUSE => c::REUSE,
+        sym::S_PIN => c::PIN,
+        _ => c::IDENT,
+    }
+}
+
+/// The class of an identifier token with symbol `a` and flags `f`: its own class for a keyword symbol, unless it is
+/// raw or an older edition's identifier (`WEAK`: `IDENT`, `dyn` is `DYN_2015`); `contextual_class` for the others.
 #[inline(always)]
 pub(super) fn ident_class(a: u32, f: u8) -> u8 {
-    if a >= c::IDENT as u32 || f & TokenFlags::RAW != 0 {
+    if f & TokenFlags::RAW != 0 {
         c::IDENT
+    } else if a >= c::IDENT as u32 {
+        contextual_class(a)
     } else if f & TokenFlags::WEAK == 0 {
         a as u8
     } else if a == concorde_lex::sym::KW_DYN {

@@ -10,11 +10,11 @@ pub fn path_segment_classes() -> Vec<u8> {
     v
 }
 
-/// Classes accepted where an identifier is required (mirrors which words `syn` accepts as identifiers), and `dyn`
-/// written in 2015 (`DYN_2015`).
+/// Classes accepted where an identifier is required (mirrors which words `syn` accepts as identifiers), `dyn`
+/// written in 2015 (`DYN_2015`) and the contextual keywords `reuse` and `pin`.
 pub fn ident_like_classes() -> Vec<u8> {
     use classes::*;
-    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, KW_GEN, DYN_2015]
+    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, KW_GEN, DYN_2015, REUSE, PIN]
 }
 
 /// Classes after which a 2015 `dyn` starts a trait object type rather than a path (rustc's

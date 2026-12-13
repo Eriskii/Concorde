@@ -150,7 +150,8 @@ isa_enum! {
         /// `ctx = (ctx & !b) | (a & b)` in place (restored by the enclosing rule's `RET`).
         Ctx = 33 "CTX",
         /// `a == 0`: if `ctx & CTX_STMT`, `blkpos = pos` (a block-like expression in statement position ended here).
-        /// `a != 0`: `blkpos = NONE` (a prefix operator wrapped the block-like expression, so the statement goes on).
+        /// `a == 1`: `blkpos = NONE` (a prefix operator wrapped the block-like expression, so the statement goes on).
+        /// `a == 2` (a brace macro call): as `a == 0`, but not in a match arm (`ctx & CTX_ARM`).
         BlkMark = 34 "BLKMARK",
         /// Jump to `jt[a * 128 + v]` where `v` is a native classification of the position selected by sub-operation
         /// `b` (`Look::StmtKind`, `Look::PathKind`).
@@ -254,6 +255,8 @@ pub const CTX_STMT: u16 = 0x20;
 pub const CTX_INLINE: u16 = 0x40;
 /// Set on the block of a body unit itself: its contents are not queued as one more unit when they cannot be cut.
 pub const CTX_TOP: u16 = 0x80;
+/// A match arm's expression (with `CTX_STMT`): a brace macro call does not end it (`BLKMARK` with `a == 2`).
+pub const CTX_ARM: u16 = 0x100;
 
 /// Error codes written instead of a pc (`0xFFFF_FF04` is unused since phase 2: positions come from ancestor counts,
 /// so any number of nodes may start at one token).
@@ -394,7 +397,7 @@ pub fn msl_defs() -> String {
          #define ENTRY_ARMS {ENTRY_ARMS}u\n#define ENTRY_FIELDS {ENTRY_FIELDS}u\n\
          #define ENTRY_PAT {ENTRY_PAT}u\n#define ENTRY_TYPE {ENTRY_TYPE}u\n\
          #define CTX_MINP_MASK {CTX_MINP_MASK}u\n#define CTX_NOSTRUCT {CTX_NOSTRUCT}u\n#define CTX_STMT {CTX_STMT}u\n\
-         #define CTX_INLINE {CTX_INLINE}u\n#define CTX_TOP {CTX_TOP}u\n"
+         #define CTX_INLINE {CTX_INLINE}u\n#define CTX_TOP {CTX_TOP}u\n#define CTX_ARM {CTX_ARM}u\n"
     ));
     s.push_str(&crate::ast::msl_defs());
     s

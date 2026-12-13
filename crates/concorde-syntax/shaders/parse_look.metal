@@ -51,8 +51,16 @@ inline bool item_at(device const uchar* cls, threadgroup const uint* sets, uint 
     uint c0 = cls_at(cls, p, end), c1 = cls_at(cls, p + 1, end);
     switch (c0) {
         case C_KW_PUB: case C_KW_FN: case C_KW_STRUCT: case C_KW_ENUM: case C_KW_TRAIT: case C_KW_IMPL: case C_KW_TYPE:
-        case C_KW_MOD: case C_KW_USE: case C_KW_EXTERN: case C_KW_MACRO: case C_KW_FINAL:
+        case C_KW_MOD: case C_KW_EXTERN: case C_KW_MACRO: case C_KW_FINAL:
             return true;
+        case C_KW_USE: {
+            // Not `use || ..` / `use move |x| ..` (ergonomic_clones closures, rustc's `is_use_closure`).
+            uint d = (c1 == C_KW_MOVE || c1 == C_KW_ASYNC) ? cls_at(cls, p + 2, end) : c1;
+            return d != C_PIPE;
+        }
+        case C_REUSE:
+            // Fn delegation: `reuse path ..` (not `reuse::..`, a macro path) or `reuse impl ..` (rustc's `is_reuse_item`).
+            return (in_set(sets, SETID_PATHSEG, c1) || c1 == C_LT || c1 == C_KW_IMPL);
         case C_KW_STATIC:
             return c1 == C_KW_MUT || c1 == C_UNDERSCORE || in_set(sets, SETID_PATHSEG, c1);
         case C_KW_UNION: return in_set(sets, SETID_PATHSEG, c1);
@@ -153,6 +161,9 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
             uint p = pos + 1;
             uint c = cls_at(cls, p, end);
             if (c == C_LT) { p = skip_angles(cls, tm, p, end, gf); c = cls_at(cls, p, end); }
+            else if (c == C_LPAREN && cls_at(cls, p + 1, end) == C_DOTDOT && tm[p] == p + 3) {
+                return cls_at(cls, p + 4, end) == C_COLON;   // `method(..): Bounds` (return-type notation)
+            }
             return c == C_EQ || c == C_COLON;
         }
         case X_SELF_PARAM: {
@@ -160,7 +171,9 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
             if (c0 == C_AMP) {
                 p++;
                 if (cls_at(cls, p, end) == C_LIFETIME) p++;
-                if (cls_at(cls, p, end) == C_KW_MUT) p++;
+                uint pn = cls_at(cls, p + 1, end);
+                if (cls_at(cls, p, end) == C_PIN && (pn == C_KW_MUT || pn == C_KW_CONST)) p += 2;   // `&pin mut self`
+                else if (cls_at(cls, p, end) == C_KW_MUT) p++;
             } else if (c0 == C_KW_MUT) p++;
             if (cls_at(cls, p, end) != C_KW_SELF_LOWER) return false;
             uint c = cls_at(cls, p + 1, end);

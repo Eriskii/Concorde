@@ -171,6 +171,9 @@ fn ends_operand(cl: u32) -> bool {
                 | c::AUTO
                 | c::DEFAULT
                 | c::BUILTIN
+                | c::DYN_2015
+                | c::REUSE
+                | c::PIN
         )
 }
 

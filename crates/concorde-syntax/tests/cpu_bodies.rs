@@ -85,6 +85,35 @@ fn snippet_bodies_match() {
     }
 }
 
+/// The constructs of the grammar check's last gaps: fn delegation (`reuse`, items, statements, lists, globs,
+/// `reuse impl`), ergonomic clones (`use ||`, `x.use`), pin ergonomics (`&pin mut T`, `&pin const x`, `&pin mut
+/// self`), `for await`, return-type notation and a brace macro call inside a match arm's expression.
+#[test]
+fn new_syntax_bodies_match() {
+    let e = env(4);
+    let src: [&[u8]; 6] = [
+        b"fn re() { reuse to_reuse::foo; #[inline] reuse foo as bar { self + 1 } let v = x.use; let c = use || x; \
+          let d = use |a| a + 1; let f = async use || 1; use std::mem; reuse::m!(1); let reuse = 1; reuse + 1 }",
+        b"trait T { reuse Tr::{a, b as c}; } impl T for S { reuse <F as Tr>::* { self.0 } reuse Tr::bar { self.0 } } \
+          reuse impl Tr for W { self.0 } reuse impl<X> Tr for V<X>; mod m { reuse super::f; }",
+        b"fn pn(x: &pin mut T, y: &'a pin const U, z: &pin) { let a = &pin mut b; let c = &pin const d; let e = &pin; } \
+          impl S { fn m(&pin mut self) {} fn n(&'a pin const self) {} }",
+        b"async fn fa() { for await x in s { } 'l: for await y in t { } for z in u { } }",
+        b"fn rtn<T: Tr<foo(..): Send, Item = u8>>() where T::bar(..): Send, T: Fn(u8) -> u8 {}",
+        b"fn arms() { match x { X if false => unit! {} | X, X if false => if true {} | X if false => {} X => {} } }",
+    ];
+    let h = e.gpu.lex_sources(&src);
+    let rep = run(&e, &h, &cfg(), &mut all);
+    assert!(rep.last.errors.is_empty(), "{:?}", rep.last.errors.first());
+    for coarse in [true, false] {
+        for body in [None, Some((2, 1)), Some((8, 2)), Some((32, 8))] {
+            let c = Config { coarse, body, ..cfg() };
+            let r = run(&e, &h, &c, &mut all);
+            assert_eq!(r.last.arena, rep.last.arena, "coarse {coarse} body {body:?}");
+        }
+    }
+}
+
 /// Edition 2015 (`concorde_lex::mark_edition`): `try`, `async`, `await` and `dyn` as identifiers, `dyn` as a trait
 /// object where a bound follows (also in a cast type a cut must skip: `as &dyn Tr<A, B>` in an argument list).
 #[test]

@@ -76,18 +76,9 @@ fn ty_fn(a: &mut Asm, g: &G) {
     });
     let kw_fn = a.s(&[c::KW_FN]);
     a.exp(kw_fn);
-    let name_colon = a.s(&[
-        c::UNDERSCORE,
-        c::IDENT,
-        c::MACRO_RULES,
-        c::RAW,
-        c::SAFE,
-        c::UNION,
-        c::AUTO,
-        c::DEFAULT,
-        c::BUILTIN,
-        c::KW_GEN,
-    ]);
+    let mut names = crate::program::ident_like_classes();
+    names.push(c::UNDERSCORE);
+    let name_colon = a.s(&names);
     let ellipsis = a.s(&[c::ELLIPSIS]);
     a.comma_group(s.eof, s.comma, |a| {
         a.when(s.attr_start, |a| a.call(g.r.attrs));
@@ -156,6 +147,13 @@ pub fn define(a: &mut Asm, g: &G) {
     a.open(k::TY_REF);
     a.adv();
     a.when(s.lifetime, |a| a.leaf(k::LIFETIME));
+    // `&pin mut T` / `&pin const T` (pin_ergonomics): `Pin<&mut T>` / `Pin<&T>`.
+    let (pin_s, mut_const) = (a.s(&[c::PIN]), a.s(&[c::KW_MUT, c::KW_CONST]));
+    a.when((pin_s, mut_const), |a| {
+        a.flag(k::F_TY_PIN);
+        a.adv();
+        a.when(s.kw_const, |a| a.adv());
+    });
     a.when(s.kw_mut, |a| {
         a.flag(k::F_PTR_MUT);
         a.adv();

@@ -108,7 +108,10 @@ kernel void syn_parse(
                 pc = w & 0xFFFu; ctx = w >> 12; break;
             }
             case OP_CTX: ctx = (ctx & ~b) | (a & b); pc++; break;
-            case OP_BLKMARK: if (a != 0u) blkpos = NONE; else if ((ctx & CTX_STMT) != 0u) blkpos = pos; pc++; break;
+            case OP_BLKMARK:
+                if (a == 1u) blkpos = NONE;
+                else if ((ctx & CTX_STMT) != 0u && (a == 0u || (ctx & CTX_ARM) == 0u)) blkpos = pos;
+                pc++; break;
             case OP_IF: case OP_IFN: {
                 uint c0 = cls_w(cls, win, wbase, pos, end);
                 bool ok = in_set(sets, a, c0);

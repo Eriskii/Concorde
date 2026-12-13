@@ -30,6 +30,9 @@ classes! {
     // `dyn` in a 2015 crate (`TokenFlags::WEAK`): an identifier, and in a type the start of a trait object when a
     // bound follows (`ty`, rustc's `can_begin_dyn_bound_in_edition_2015`).
     DYN_2015 = 106,
+    // Contextual keywords that are pre-seeded names (`sym::S_REUSE`, `sym::S_PIN`), identifiers everywhere: `reuse`
+    // starts a delegation item when a path or `impl` follows, `pin` makes `&pin mut T` / `&pin const T`.
+    REUSE = 107, PIN = 108,
     EOF = 127,
 }
 

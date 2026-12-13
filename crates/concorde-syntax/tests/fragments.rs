@@ -39,7 +39,8 @@ fn parse_edition(frags: &[(&str, u32)], edition: u16) -> (Vec<Vec<u16>>, Vec<u16
     while i < a.n_nodes {
         let f = out.file_token_start.partition_point(|&s| s <= a.tok_lo.as_slice()[i]) - 1;
         roots[f].push((a.head.as_slice()[i] & 0xFFFF) as u16);
-        i += a.size.as_slice()[i] as usize;
+        // A unit with an error can leave nodes of size 0 (or -1): step past them, never stand still.
+        i = i.saturating_add((a.size.as_slice()[i] as usize).max(1));
     }
     let all = (0..a.n_nodes).map(|i| (a.head.as_slice()[i] & 0xFFFF) as u16).collect();
     (roots, all, r.errors.len())
@@ -189,4 +190,66 @@ fn edition_keywords() {
     assert_eq!(errors24, 0);
     assert!(all24.contains(&E_AWAIT));
     assert_eq!(roots24[1], vec![TY_REF]);
+}
+
+/// Fn delegation: `reuse path [as name] [{ target }]` is a `REUSE` (path `E_PATH`, rename `NAME`, target `FN_BODY`),
+/// lists hold `REUSE_ITEM`s, `::*` is `F_REUSE_GLOB`, and `reuse impl Tr for T { target }` an `IMPL` with
+/// `F_REUSE_IMPL` whose `ITEM_LIST` holds one glob `REUSE`; also as statements. `reuse` stays an identifier.
+#[test]
+fn fn_delegation() {
+    let (roots, all, errors) = parse_edition(
+        &[
+            ("reuse a::f as g { self + 1 } reuse <F as Tr>::* { self.0 } reuse Tr::{a, b as c};", ENTRY_FILE),
+            ("reuse impl Tr for W { self.0 } reuse impl<X> Tr for V<X>;", ENTRY_ITEMS),
+            ("{ #[inline] reuse to::foo; let reuse = 1; reuse::m!(); reuse + 1 }", ENTRY_EXPR),
+        ],
+        2024,
+    );
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![FILE]);
+    assert_eq!(roots[1], vec![IMPL, IMPL]);
+    assert_eq!(roots[2], vec![E_BLOCK]);
+    assert_eq!(all.iter().filter(|&&k| k == REUSE).count(), 6);
+    assert_eq!(all.iter().filter(|&&k| k == REUSE_ITEM).count(), 2);
+    assert_eq!(all.iter().filter(|&&k| k == NAME).count(), 2);
+}
+
+/// Ergonomic clones (`use ||` closures, `x.use`), pin ergonomics (`&pin mut T`, `&pin const x`), `for await`,
+/// return-type notation, and a brace macro call that does not end a match arm's expression.
+#[test]
+fn closures_pins_for_await_rtn_arms() {
+    let (roots, all, errors) = parse_edition(
+        &[
+            ("use |a| a.use", ENTRY_EXPR),
+            ("&pin mut x", ENTRY_EXPR),
+            ("&'a pin const T", ENTRY_TYPE),
+            ("&pin", ENTRY_EXPR),
+            ("for await x in s {}", ENTRY_EXPR),
+            ("impl Tr<foo(..): Send>", ENTRY_TYPE),
+            ("match x { X if false => unit! {} | X, X if false => if true {} | X if false => {} X => {} }", ENTRY_EXPR),
+            // In statement position a brace macro call does end the statement: `|x| x` is a closure.
+            ("{ unit! {} |x| x }", ENTRY_EXPR),
+        ],
+        2024,
+    );
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_CLOSURE]);
+    assert!(all.contains(&E_USE));
+    assert_eq!(roots[1], vec![E_REF]);
+    assert_eq!(roots[2], vec![TY_REF]);
+    assert_eq!(roots[4], vec![E_FOR]);
+    assert!(all.contains(&ASSOC_BINDING));
+    // Four arms: `unit! {} | X` is one expression, `if true {} | X if false => {}` starts the next arm.
+    assert_eq!(all.iter().filter(|&&k| k == ARM).count(), 4);
+    assert!(all.contains(&E_BINARY));
+    assert!(all.contains(&STMT_MACRO) && all.contains(&E_CLOSURE));
+}
+
+/// Malformed input ends with a parse error (and the arena walk above ends): after a statement-position brace macro
+/// call, `| X }` is a closure whose parameter list never closes. (This input once made the test's walk loop on a
+/// node of size 0 left by the failed unit.)
+#[test]
+fn malformed_closure_after_brace_macro_is_an_error() {
+    let (_, _, errors) = parse_edition(&[("{ unit! {} | X }", ENTRY_EXPR), ("x.use.", ENTRY_EXPR)], 2024);
+    assert_eq!(errors, 2);
 }

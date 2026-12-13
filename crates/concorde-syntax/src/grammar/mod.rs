@@ -211,6 +211,7 @@ pub struct Rules {
     pub continue_expr: Rule,
     pub closure_expr: Rule,
     pub const_arg_inline: Rule,
+    pub reuse_impl_head: Rule,
 }
 
 pub struct G {
@@ -286,6 +287,7 @@ fn declare(a: &mut Asm) -> Rules {
         continue_expr: a.rule(),
         closure_expr: a.rule(),
         const_arg_inline: a.rule(),
+        reuse_impl_head: a.rule(),
     }
 }
 

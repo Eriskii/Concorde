@@ -142,7 +142,7 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `UNION` 9 | like a named struct | vis; `NAMED`; name |
 | `ENUM` 10 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], [`WHERE`], `VARIANT*` | vis; name |
 | `TRAIT` 11 | `ATTR*`, [`VIS_PATH`], [`IMPL_RESTRICT`], [`GENERICS`], bound*, [`WHERE`], [`ITEM_LIST`] | vis, `UNSAFE`, `CONST`, `AUTO` (10), `ALIAS` (11, then no `ITEM_LIST`); name |
-| `IMPL` 12 | `ATTR*`, [`GENERICS`], [trait `TY_PATH`] if `TRAIT`, self type, [`WHERE`], `ITEM_LIST` | `UNSAFE`, `CONST`, `DEFAULT`, `NEG` (10), `TRAIT` (11) |
+| `IMPL` 12 | `ATTR*`, [`GENERICS`], [trait `TY_PATH`] if `TRAIT`, self type, [`WHERE`], `ITEM_LIST` | `UNSAFE`, `CONST`, `DEFAULT`, `NEG` (10), `TRAIT` (11), `REUSE_IMPL` (12: `reuse impl Trait for T { target }`, rustc's `impl Trait for T { reuse Trait::* { target } }`: the `ITEM_LIST` holds one glob `REUSE` without a path, all three over the `{ .. }`) |
 | `TYPE_ALIAS` 13 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], bound*, [`WHERE`], [type], [`WHERE`] | vis, `DEFAULT`, `HAS_TYPE` (10); name |
 | `CONST` 14 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], type, [`CONST_INIT`], [`WHERE`] | vis, `DEFAULT`, `HAS_INIT` (11), `TYPE_CONST` (12: written `type const`, min_generic_const_args); name (`_` = `UNDERSCORE`) |
 | `STATIC` 15 | `ATTR*`, [`VIS_PATH`], type, [`CONST_INIT`] | vis, `SAFE`/`UNSAFE`, `MUT` (10), `HAS_INIT` (11); name |
@@ -150,6 +150,8 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `MACRO_CALL` 17 | `ATTR*`, `PATH_SEG+`, `DELIM` | `GLOBAL`; item-position invocation |
 | `MACRO_RULES` 18 | `ATTR*`, `DELIM` | name |
 | `MACRO2` 19 | `ATTR*`, [`VIS_PATH`], [`DELIM` args], `DELIM` body | name (`macro name(..) {..}`) |
+| `REUSE` 39 | `ATTR*`, [`VIS_PATH`], [`E_PATH`], [`NAME`] or `REUSE_ITEM*`, [`FN_BODY`] | fn delegation `reuse path [as name] [{ target }];`: the callee path (`<T as Trait>::` allowed; no path in the glob of a `reuse impl`), the rename, the target block; `HAS_BODY` (10), `REUSE_GLOB` (11, `prefix::*`), `REUSE_LIST` (12, `prefix::{a, b as c}`) |
+| `REUSE_ITEM` 47 | [`NAME`] | one suffix of a `REUSE_LIST`; name, `NAME` = its rename |
 
 ### Item parts
 
@@ -161,7 +163,7 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `ABI` 23 | none | payload = token index of the string literal, or NONE for bare `extern` |
 | `PARAMS` 24 | `PARAM`/`SELF_PARAM`* | covers `( .. )` |
 | `PARAM` 25 | `ATTR*`, pattern, type | `VARIADIC` (12): `...` or `pat: ...`, then no type |
-| `SELF_PARAM` 26 | `ATTR*`, [`LIFETIME`], [type] | `REF` (0), `SELF_MUT` (1), `TYPED` (2) |
+| `SELF_PARAM` 26 | `ATTR*`, [`LIFETIME`], [type] | `REF` (0), `SELF_MUT` (1), `TYPED` (2), `SELF_PIN` (3: `&pin mut self` / `&pin const self`) |
 | `FIELDS` 27 | `FIELD*` | `NAMED` / `TUPLE`; covers the braces or parens |
 | `FIELD` 28 | `ATTR*`, [`VIS_PATH`], type, [`CONST_INIT` default] | vis; name or NONE (tuple field) |
 | `VARIANT` 29 | `ATTR*`, [`FIELDS`], [`DISCR`] | `NAMED`/`TUPLE`; name |
@@ -179,9 +181,9 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 
 | kind | children | flags / payload |
 | ---- | -------- | --------------- |
-| `PATH_SEG` 40 | with `ANGLE`: generic args (`LIFETIME`, type, `CONST_ARG`, `ASSOC_BINDING`); with `PAREN_ARGS`: input types then [return type] | `ANGLE` (0), `PAREN_ARGS` (1), `TURBOFISH` (2), `HAS_RET` (3); payload = symbol (`self`, `Self`, `super`, `crate` are symbols too). Plain segments are leaves |
+| `PATH_SEG` 40 | with `ANGLE`: generic args (`LIFETIME`, type, `CONST_ARG`, `ASSOC_BINDING`); with `PAREN_ARGS`: input types then [return type] | `ANGLE` (0), `PAREN_ARGS` (1), `TURBOFISH` (2), `HAS_RET` (3), `RTN` (4: `method(..)`, return-type notation, with `PAREN_ARGS` and no children); payload = symbol (`self`, `Self`, `super`, `crate` are symbols too). Plain segments are leaves |
 | `LIFETIME` 41 | none | payload = name without `'` |
-| `ASSOC_BINDING` 42 | [`GENERIC_ARGS`], then type or `CONST_ARG` (`Name = ..`) or bound* (`Name: ..`) | `ASSOC_BOUND` (0), `HAS_ARGS` (1); name |
+| `ASSOC_BINDING` 42 | [`GENERIC_ARGS`], then type or `CONST_ARG` (`Name = ..`) or bound* (`Name: ..`) | `ASSOC_BOUND` (0), `HAS_ARGS` (1), `ASSOC_RTN` (2: `method(..): Bounds`); name |
 | `GENERIC_ARGS` 43 | args | GAT arguments |
 | `TRAIT_BOUND` 44 | [`BINDER`], `PATH_SEG+` | `MAYBE` (0) `?`, `TILDE_CONST` (1), `BRACKET_CONST` (2) `[const]`, `CONST` (3), `ASYNC` (4), `NEG` (5), `PAREN` (6); `GLOBAL` |
 | `LIFETIME_BOUND` 45 | none | payload = lifetime |
@@ -192,7 +194,7 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | kind | children | flags |
 | ---- | -------- | ----- |
 | `TY_PATH` 50 | with `QSELF`: type, then `PATH_SEG+` (trait segments first); else `PATH_SEG+` | `GLOBAL`, `QSELF`; with `QSELF` payload = number of segments belonging to the trait path |
-| `TY_REF` 51 | [`LIFETIME`], type | `PTR_MUT` (0) |
+| `TY_REF` 51 | [`LIFETIME`], type | `PTR_MUT` (0), `TY_PIN` (2: `&pin mut T` / `&pin const T`, pin_ergonomics, meaning `Pin<&mut T>` / `Pin<&T>`) |
 | `TY_PTR` 52 | type | `PTR_MUT` (0) / `PTR_CONST` (1) |
 | `TY_SLICE` 53 | type | |
 | `TY_ARRAY` 54 | type, `ARRAY_LEN` | |
@@ -261,17 +263,17 @@ Children in source order; payload = symbol or token index as noted.
 | `E_INDEX` 120 | base, index | |
 | `E_RANGE` 121 | [lo], [hi] | `RANGE_INCL` (0), `RANGE_LO` (1), `RANGE_HI` (2): which children are present |
 | `E_CAST` 122 | expr, type | |
-| `E_REF` 123 | operand | `REF_MUT` (0), `REF_RAW` (1): `&raw const` is `RAW`, `&raw mut` is `RAW | MUT` |
+| `E_REF` 123 | operand | `REF_MUT` (0), `REF_RAW` (1): `&raw const` is `RAW`, `&raw mut` is `RAW | MUT`; `REF_PIN` (2): `&pin mut x` / `&pin const x` |
 | `E_TRY` 124, `E_AWAIT` 125 | operand | |
 | `E_BLOCK` 126 | [`LIFETIME` label], `ATTR*` (inner), stmt* | `UNSAFE` (5), `CONST` (3), `ASYNC` (4), `GEN` (9), `MOVE` (10), `BLOCK_LABEL` (11), `TRY` (12) |
 | `E_LOOP` 127 | [label], `E_BLOCK` | `LABEL` (0): the first child is the `LIFETIME` |
 | `E_WHILE` 128 | [label], cond, `E_BLOCK` | `LABEL`; the condition may contain `E_LET` operands (let chains) |
-| `E_FOR` 129 | [label], pattern, iterator, `E_BLOCK` | `LABEL` |
+| `E_FOR` 129 | [label], pattern, iterator, `E_BLOCK` | `LABEL`, `FOR_AWAIT` (2: `for await x in stream`) |
 | `E_IF` 130 | (cond, `E_BLOCK`)+, [else `E_BLOCK`] | `HAS_ELSE` (1). An `else if` chain is one node: pairs, then the final else block |
 | `E_LET` 131 | pattern, scrutinee | `let` inside conditions |
 | `E_MATCH` 132 | scrutinee, `ATTR*` (inner), `ARM`* | |
 | `ARM` 133 | `ATTR*`, pattern, [guard], body | `HAS_GUARD` (0) |
-| `E_CLOSURE` 134 | [`BINDER`], `PARAM`*, [return type], body | `CONST` (3), `ASYNC` (4), `MOVE` (10), `CL_STATIC` (11), `CL_RET` (12), `CL_BINDER` (13); `PARAM` = `ATTR*`, pattern, [type] with `HAS_TY` (10) |
+| `E_CLOSURE` 134 | [`BINDER`], `PARAM`*, [return type], body | `CONST` (3), `ASYNC` (4), `MOVE` (10), `CL_STATIC` (11), `CL_RET` (12), `CL_BINDER` (13), `CL_USE` (14: `use || ..`, ergonomic_clones); `PARAM` = `ATTR*`, pattern, [type] with `HAS_TY` (10) |
 | `E_RETURN` 135, `E_YIELD` 138 | [value] | `HAS_VALUE` (1) |
 | `E_BREAK` 136 | [`LIFETIME`], [value] | `LABEL` (0), `HAS_VALUE` (1) |
 | `E_CONTINUE` 137 | [`LIFETIME`] | `LABEL` |
@@ -285,12 +287,21 @@ Children in source order; payload = symbol or token index as noted.
 | `E_MACRO` 147 | `PATH_SEG+`, `DELIM` | `GLOBAL` |
 | `E_BUILTIN` 148 | `DELIM` | `builtin # name(..)`; payload = name symbol |
 | `E_INFER` 149 | none | `_` as an expression |
+| `E_USE` 151 | operand | `x.use` (ergonomic_clones): a clone when the type is `UseCloned`, else the value |
 | `E_FORMAT_ARGS` 150 | argument expressions | reserved by concorde-expand (`format_args!`, see `concorde-expand/FORMAT.md`); payload = index of its record. The parser never produces it |
 
 Precedence (lowest first): assignment (right assoc.) < `..`/`..=` < `||` < `&&` < comparisons < `|` < `^` < `&` < `<<` `>>` <
 `+` `-` < `*` `/` `%` < `as` < unary operators < postfix. Statement-position rules follow rustc: a block-like expression
 (`if`, `match`, `loop`, `while`, `for`, blocks, brace macros) ends an expression statement unless `.` or `?` follows;
-`(` and `[` after it start a new statement. `if`/`while`/`match`/`for` heads parse without struct literals.
+`(` and `[` after it start a new statement. A match arm's expression ends the same way, except after a brace macro call
+(`X => m! {} | Y` is a `|`, rustc's `expr_is_complete` under `STMT_EXPR`; `CTX_ARM`). An interpolated `$e:expr` that is
+block-like does not end either here (its invisible parentheses make an `E_PAREN`; rustc looks through them).
+`if`/`while`/`match`/`for` heads parse without struct literals.
+
+Contextual keywords that are pre-seeded names (`sym::S_REUSE`, `sym::S_PIN`) have classes of their own (`REUSE`,
+`PIN`), identifiers everywhere: `reuse` starts an item when a path that does not start with `::`, a `<` or `impl`
+follows (rustc's `is_reuse_item`), `pin` makes a pinned reference when `mut` or `const` follows `&pin`. A statement
+`use || ..` / `use move |x| ..` is a closure, not a `use` item (`is_use_closure`).
 
 ## Nightly and recent syntax
 

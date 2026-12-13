@@ -260,7 +260,8 @@ impl W<'_, '_> {
 /// The canonical form of `key` (named in `tcx`, whose first `p` entries every shard shares), or `None` if it has none.
 pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
     let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
-    w.push(key.kind as u32)?;
+    // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
+    w.push(key.kind as u32 | (key.inh as u32) << 8)?;
     match key.kind {
         kind::ITEM
         | kind::CLOSURE
@@ -505,7 +506,11 @@ impl Rd<'_, '_> {
 /// written against). `None` if the form is malformed.
 pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
     let mut r = Rd { tcx, f: form, i: 0 };
-    let kind = u8::try_from(r.word()?).ok()?;
+    let word = r.word()?;
+    let (kind, inh) = (u8::try_from(word & 0xFF).ok()?, word >> 8 == 1);
+    if word >> 8 > 1 {
+        return None;
+    }
     let def = match kind {
         kind::ITEM
         | kind::CLOSURE
@@ -526,7 +531,7 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
     for _ in 0..n {
         args.push(r.arg(0)?);
     }
-    (r.i == form.len()).then_some(Key { kind, def, args })
+    (r.i == form.len()).then_some(Key { kind, def, args, inh })
 }
 
 #[cfg(test)]
@@ -561,8 +566,8 @@ mod tests {
         let dy = x.mk(tk::DYN, dl, 0);
         let keys = [
             Key::item(12, vec![fp, dy, 3]),
-            Key { kind: kind::DROP, def: dy, args: vec![] },
-            Key { kind: kind::CLOSURE, def: 5, args: vec![tup, CONST_TAG | len] },
+            Key::new(kind::DROP, dy, vec![]),
+            Key::new(kind::CLOSURE, 5, vec![tup, CONST_TAG | len]),
             Key::item(13, vec![]),
         ];
         for k in &keys {

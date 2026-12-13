@@ -33,6 +33,8 @@ pub struct Cfg {
     pub overflow_checks: bool,
     /// `-Z ub-checks` (default: as debug assertions): the user crate's `ub_checks` cfg.
     pub ub_checks: bool,
+    /// `-C opt-level` above 0 (`-O`): what LLVM's optimizations make observable (`LibKrate::optimize`).
+    pub optimize: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.
@@ -363,13 +365,16 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
         root: abs.clone(),
         overflow_checks: cfg.overflow_checks,
         disambiguator: crate::libs::disambiguator(name, &cfg.metadata),
+        optimize: cfg.optimize,
     };
     let lib_krates: Arc<[concorde_lower::inst::LibKrate]> = std::iter::once(user_entry)
         .chain(graph.libs.iter().zip(&lib_ids).filter_map(|(m, id)| {
             let krate = (*id)?;
             let (file, root, overflow_checks) = (m.given.clone(), m.root.clone(), m.overflow_checks);
             let disambiguator = crate::libs::disambiguator(&m.name, &m.metadata);
-            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator })
+            // (A library takes the user crate's optimization level.)
+            let optimize = cfg.optimize;
+            Some(concorde_lower::inst::LibKrate { krate, file, root, overflow_checks, disambiguator, optimize })
         }))
         .collect();
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();

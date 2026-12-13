@@ -239,6 +239,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
         debug_assertions: true,
         ub_checks: true,
         overflow_checks: true,
+        optimize: false,
         // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
         // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not
         // keep the macros that work from running (the number is reported).

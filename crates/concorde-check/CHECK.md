@@ -30,8 +30,8 @@ final report of the task that built it; reproduce with the example below).
    pending items. 2. A round: `drain` equalities, then every live item is tried against the **snapshot** (items only push
    equalities / new items; applied at the end of the round, so order inside a round does not matter). 3. Until nothing
    fires. Then phase 1 (coercion sites with unknown source and target become unification, patterns without a known type
-   stop waiting), integer/float fallback (`i32`/`f64`), phase 2 (remaining items may report errors). Never-type fallback
-   is the 2024 one: nothing is unified with `!` implicitly.
+   stop waiting), integer/float fallback (`i32`/`f64`) and the never-type fallback, phase 2 (remaining items may
+   report errors).
 
 Recorded per wave (`WaveStats`): rounds, live items at the start of each round and how many fired, items created and
 still stuck per kind, unify steps / passes / longest pass / longest variable chain, solver calls, budget overflow.
@@ -49,7 +49,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 * `if`/`match` arms and array elements are coercion sites to the node's variable (first known arm decides, like
   rustc's LUB for the common cases).
 * Diverging type variables (targets of a never-to-any coercion that were unknown then) still unknown at the integer
-  fallback become `()`, like rustc's fallback (a `match` whose arms all diverge, `{ panic_fmt(..); }` arms).
+  fallback become `()`, or `!` in a body of edition 2024, like rustc's fallback (a `match` whose arms all diverge,
+  `{ panic_fmt(..); }` arms; `docs/TYPES.md` rule 320).
 * Operators: builtin when both sides are scalars (class variables count), otherwise the trait path with a fresh `Rhs`
   variable that the selection binds; an unresolved general variable on either side waits (rustc has checked both operands
   by then).

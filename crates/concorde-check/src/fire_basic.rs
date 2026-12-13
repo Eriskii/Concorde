@@ -192,7 +192,7 @@ impl Chk<'_> {
                 self.never_to.insert(p.node, p.b);
             }
             if self.is_unresolved_var(to) {
-                self.diverging.push(p.b);
+                self.diverging.push((p.b, p.body));
             }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
@@ -794,7 +794,7 @@ impl Chk<'_> {
             self.push_proj(bi, alias, out);
             let t = self.ty[p.node as usize];
             self.unify(t, out);
-            self.diverging.push(out);
+            self.diverging.push((out, bi as u32));
             return Fire::Done;
         }
         let args = self.list(e[2]);
@@ -803,7 +803,7 @@ impl Chk<'_> {
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
         if self.is_unresolved_var(args[0]) {
-            self.diverging.push(args[0]);
+            self.diverging.push((args[0], bi as u32));
         }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);

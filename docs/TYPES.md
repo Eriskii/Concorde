@@ -1469,6 +1469,14 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
     `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
 
+### Checker and solver items of the sweep (agent "check7", 2026-12-12; rules 320-339 are check7's)
+
+320. **Never-type fallback by edition** (`round.rs`, `fallback`; `Chk::diverging` holds `(variable, body)`): a
+    diverging type variable (the unknown target of a never-to-any coercion, the output of a `?` nothing else decides)
+    still unknown at the fallback becomes `()` in a body of edition 2015-2021 and `!` in a body of edition 2024
+    (rustc's `diverging_fallback_behavior`): `print_return_type_of(|| panic!())` prints `!` in 2024. The std graph
+    is edition 2024; the oracle is unchanged (no std body leaves such a variable to the fallback).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are

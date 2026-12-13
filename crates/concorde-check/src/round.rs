@@ -282,13 +282,13 @@ impl<'w> Chk<'w> {
     }
 
     /// Between phases 1 and 2 (`gpu::driver::Stepper` runs it too): integer and float variables, then diverging
-    /// type variables fall back to `()` (rustc's fallback for edition 2021).
+    /// type variables fall back to `()`, or to `!` in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
     pub(crate) fn fallback(&mut self) {
         let _p = prof::span(sp::FALLBACK);
         self.int_fallback();
-        for v in std::mem::take(&mut self.diverging) {
+        for (v, bi) in std::mem::take(&mut self.diverging) {
             if self.is_unresolved_var(v) {
-                self.unify(v, ty::UNIT);
+                self.unify(v, if self.edition(bi as usize) >= 2024 { ty::NEVER } else { ty::UNIT });
             }
         }
     }

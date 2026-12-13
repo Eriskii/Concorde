@@ -289,13 +289,21 @@ pub fn prepare_flat(
     let flat: Vec<Vec<Option<Body>>> = std::thread::scope(|s| {
         let spare = SendPtr(bodies.as_mut_ptr().cast::<u8>());
         let bytes = picked.len() * std::mem::size_of::<Body>();
-        s.spawn(move || {
-            // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte may stand
-            // there.
-            for off in (0..bytes).step_by(concorde_cpu::page_size()) {
-                unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
-            }
-        });
+        // In four parts: on one thread the faults (22 MB on the std graph) took longer than the take itself on the
+        // pool (2.2 ms each under load), and the scope waits for them.
+        const PARTS: usize = 4;
+        let page = concorde_cpu::page_size();
+        let per = bytes.div_ceil(PARTS).next_multiple_of(page);
+        for part in 0..PARTS {
+            let (lo, hi) = ((part * per).min(bytes), ((part + 1) * per).min(bytes));
+            s.spawn(move || {
+                // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte may
+                // stand there.
+                for off in (lo..hi).step_by(page) {
+                    unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
+                }
+            });
+        }
         par_blocks(&picked, threads, TAKE_BLOCK, |pk| {
             let &(d, fnode, leaf) = pk;
             match pre.and_then(|p| p.take(fnode, leaf, d)) {

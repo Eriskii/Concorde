@@ -1932,6 +1932,17 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     when its initializer is one of literals, else `[UNEVAL, item, 0, CONST_ITEM]`. Impls are rewritten before the
     other defs, and `Self` paths and the self parameters of their items take the new self type. M4
     `f90_impl_header_const_len`.
+704. **A reference coercion with an unknown source pointee waits through the first half of phase 1 too**
+    (`fire_basic.rs`, `fire_coerce`): the closure bodies that waited through phase 0 for their return types (a
+    reference body) decide them there first, and what depends on them is typed before the coercion takes the
+    target's pointee (rule 569 then decides in order in the second half). displaydoc's `display`: `let joined =
+    literals.map(|lit| ..).collect::<Option<Vec<_>>>()..join(" ")` over `attrs.iter().map(|attr| &..)` knew `joined`
+    only after the inner closure's body met its return type, and `LitStr::new(&joined, span)` made it a `str` ("fat
+    pointer value of type &str is Sc"; the macro host of every crate using displaydoc trapped). M4
+    `f90_ref_coercion_after_closures`.
+705. **A trait declared in a const's or static's body is in scope in the items beside it** (`prep/mod.rs`,
+    `body_traits`, as for a fn's body): displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
+    for E { .. a.__displaydoc_display() .. } }` was "method not found". M4 `f90_trait_in_const_body`.
 
 ## T5: const eval
 

@@ -206,6 +206,21 @@ impl<'a> Flattener<'a> {
         }
         // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
         if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || kd == k::REUSE {
+            // An attribute macro or custom derive on it that expanded to statements (`concorde-expand`
+            // `driver/attrs.rs`): an attribute's replace the item, a derive's follow it.
+            if let Some(&e) = ex.exp_of.get(&(i as u32))
+                && let root = ex.expansions[e as usize].root
+                && root != NONE
+                && a.kind(root as usize) != k::FILE
+            {
+                if ex.expansions[e as usize].macro_id == NONE {
+                    self.b.n_items += 1;
+                }
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.emit(r, parent);
+                }
+                return;
+            }
             self.b.n_items += 1;
             return;
         }

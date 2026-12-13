@@ -37,6 +37,17 @@ impl Cx<'_> {
         Some(out)
     }
 
+    /// The expansion of item `i` if its output is a list of statements (an attribute macro or custom derive on an
+    /// item in statement position, `concorde-expand` `driver/attrs.rs`): its roots hang off the item, no `FILE`.
+    pub(super) fn stmt_exp(&self, i: u32) -> Option<u32> {
+        let e = self.exp_at[i as usize];
+        if e == NONE {
+            return None;
+        }
+        let root = self.ex.expansions[e as usize].root;
+        (root != NONE && self.ex.arena.kind(root as usize) != k::FILE).then_some(e)
+    }
+
     /// Emits what the expansions queued while emitting a body's items: the items they made, under `parent`.
     fn drain(&mut self, mut queue: Queue, parent: u32) {
         while let Some(Reverse((_, e))) = queue.pop() {
@@ -65,9 +76,25 @@ impl Cx<'_> {
         }
         let kd = a.kind(iu);
         if is_item(kd) {
+            // An attribute macro or custom derive on an item among statements expanded to statements: an
+            // attribute's replace the item, a derive's follow it.
+            let stmts = self.stmt_exp(i);
+            if let Some(e) = stmts
+                && ex.expansions[e as usize].macro_id != NONE
+            {
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.body(r, parent);
+                }
+                return;
+            }
             let mut q = Queue::new();
             self.item(i, parent, &mut q);
             self.drain(q, parent);
+            if stmts.is_some() {
+                for r in self.exp_roots(i).unwrap_or_default() {
+                    self.body(r, parent);
+                }
+            }
             return;
         }
         if matches!(kd, k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO)

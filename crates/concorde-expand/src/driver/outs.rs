@@ -31,6 +31,9 @@ pub(crate) struct Out {
     /// of its path; `node` is `NONE` until the parsed tree is searched for the call.
     pub chain_of: u32,
     pub path_tok: u32,
+    /// The output is a list of statements (an attribute macro or custom derive on an item in statement position,
+    /// `attrs.rs`), parsed with `ENTRY_STMTS`; its roots hang off `node`.
+    pub stmts: bool,
 }
 
 impl Out {
@@ -49,6 +52,7 @@ impl Out {
             scope: node,
             chain_of: NONE,
             path_tok: NONE,
+            stmts: false,
         }
     }
 }

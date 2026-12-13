@@ -4,7 +4,7 @@
 //! `#[derive]` attributes themselves.
 
 use super::*;
-use crate::arena::{NONE as NO_NODE, k};
+use crate::arena::k;
 use crate::driver::Expander;
 use crate::tok::*;
 
@@ -161,12 +161,6 @@ impl Expander {
             Some(c) if b"~!@#$%^&*-=+|;:,.<>/?".contains(c) => spacing::JOINT,
             Some(_) => spacing::JOINT_HIDDEN,
         }
-    }
-
-    /// The input of a derive on `item`: its tokens, configured, without its `#[derive]` attributes.
-    pub(crate) fn pm_derive_input(&self, item: usize) -> Vec<PmTok> {
-        let pieces = self.pm_configured(item, true, NO_NODE);
-        self.pm_tokens(&pieces)
     }
 
     /// The tokens of `node` as pieces. `deep` (a derive's input, configured as rustc's `cfg_eval` does): dead subtrees

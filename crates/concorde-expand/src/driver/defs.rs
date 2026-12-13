@@ -184,14 +184,29 @@ impl Expander {
                 let id = self.macros.len() as u32;
                 let mid = self.prog.append(&p);
                 debug_assert_eq!(mid, id);
-                self.macros.push(MacroInfo {
+                let info = |exported: bool, builtin: u32| MacroInfo {
                     name: d.name,
                     crate_id: d.crate_id,
                     def_node: d.node,
-                    exported: d.exported,
-                    builtin: d.builtin,
+                    exported,
+                    builtin,
                     opaque: d.macro2,
-                });
+                    attr: NONE,
+                    derive: NONE,
+                };
+                self.macros.push(info(d.exported, d.builtin));
+                // The macros of its attribute and derive rules follow (`compile::compile_macro`).
+                for (j, rec) in p.macros.iter().enumerate().skip(1) {
+                    let tid = id + j as u32;
+                    if rec[2] & MF_ATTR != 0 {
+                        self.macros[id as usize].attr = tid;
+                        self.attr_rule_names.insert(d.name);
+                    } else if rec[2] & MF_DERIVE != 0 {
+                        self.macros[id as usize].derive = tid;
+                        self.derive_rule_names.insert(d.name);
+                    }
+                    self.macros.push(info(false, 0));
+                }
                 self.by_name.entry(d.name).or_default().push(id);
                 if d.exported {
                     self.exports.insert((d.crate_id, d.name), id);

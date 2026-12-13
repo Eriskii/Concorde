@@ -274,11 +274,11 @@ impl Expander {
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
-        // Proc macros (`crate::procmacro`): attribute macros first (the items they consume expand nothing else).
+        // Attribute macros first (the items they consume expand nothing else): `attrs.rs`.
         let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
-        if self.pm.is_some() {
-            self.pm_attrs(&mut outs, &mut st);
-        }
+        self.expand_attrs(&mut outs, &mut st);
+        // The items they replaced take no derive any more (their expansions are recorded at the end of the round).
+        let replaced: std::collections::HashSet<u32> = outs.iter().map(|o| o.node).collect();
         let span = trace::span("expand: resolve calls");
         for node in calls {
             if self.dead[node as usize] != 0 {
@@ -348,16 +348,16 @@ impl Expander {
         let span = trace::span("expand: derives");
         let derives: Vec<u32> = derives
             .into_iter()
-            .filter(|&n| self.dead[n as usize] == 0 && (self.pm.is_none() || !self.exp_of.contains_key(&n)))
+            .filter(|&n| self.dead[n as usize] == 0 && !self.exp_of.contains_key(&n) && !replaced.contains(&n))
             .collect();
-        let (pm_derives, derives) = self.pm_split_derives(derives);
+        let (custom, derives) = self.split_custom_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
             st.failed += self.derives_on_cpu(&derives, &mut outs);
             st.derives += outs.len() - before;
         }
-        if !pm_derives.is_empty() {
-            self.pm_derives(&pm_derives, &mut outs, &mut st);
+        if !custom.is_empty() {
+            self.custom_derives(&custom, &mut outs, &mut st);
         }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         drop(span);
@@ -376,29 +376,45 @@ impl Expander {
 
         let t1 = std::time::Instant::now();
         let span = trace::span("expand: parse outputs");
-        let parsed = syn.parse_items(&self.toks, round_lo, round_hi, &starts)?;
+        // Items (a `FILE` root per output), and the statement lists of attribute macros and custom derives on items
+        // in statement position (`attrs.rs`): one parse per run of outputs of one kind, in order.
+        let mut runs: Vec<(usize, usize, crate::parse::Parsed)> = vec![];
+        let mut j = 0;
+        while j < outs.len() {
+            let stmts = outs[j].stmts;
+            let e = (j..outs.len()).find(|&x| outs[x].stmts != stmts).unwrap_or(outs.len());
+            let (lo, hi) = (starts[j] as usize, if e < outs.len() { starts[e] as usize } else { round_hi });
+            let parsed = if stmts {
+                let entries = vec![crate::parse::ENTRY_STMTS; e - j];
+                syn.parse_fragments(&self.toks, lo, hi, &starts[j..e], &entries)?
+            } else {
+                syn.parse_items(&self.toks, lo, hi, &starts[j..e])?
+            };
+            runs.push((j, lo, parsed));
+            j = e;
+        }
         st.parse_ms = t1.elapsed().as_secs_f64() * 1e3;
         drop(span);
-        st.parse_errors = parsed.errors.len();
-        for e in &parsed.errors {
-            let node = jobs.get(e.file).map_or(NONE, |j| j.0);
-            self.syntax_errors.push(SyntaxError {
-                token: e.token + round_lo as u32,
-                call: node,
-                message: e.message.clone(),
-            });
-            self.diags.push(Diag {
-                node,
-                msg: format!("parse error in expansion: {} (token {})", e.message, e.token + round_lo as u32),
-            });
+        for (first, lo, parsed) in &runs {
+            st.parse_errors += parsed.errors.len();
+            for e in &parsed.errors {
+                let node = jobs.get(first + e.file).map_or(NONE, |j| j.0);
+                let token = e.token + *lo as u32;
+                self.syntax_errors.push(SyntaxError { token, call: node, message: e.message.clone() });
+                self.diags.push(Diag { node, msg: format!("parse error in expansion: {} (token {token})", e.message) });
+            }
         }
 
         let t2 = std::time::Instant::now();
         let span = trace::span("expand: append");
-        let base = self.append_parsed(parsed.arena.seg(), round_lo as u32, NONE);
+        let base = self.arena.len();
+        for (_, lo, parsed) in &runs {
+            self.append_parsed(parsed.arena.seg(), *lo as u32, NONE);
+            st.nodes += parsed.arena.len();
+        }
+        drop(runs);
         drop(span);
         let span = trace::span("expand: link outputs");
-        st.nodes = parsed.arena.len();
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
         let mut i = base;
         while i < self.arena.len() {
@@ -412,9 +428,12 @@ impl Expander {
         }
         // Chained calls: find each one in the tree of the expansion that holds it (parents come first). An
         // expansion with no tokens has no tree but its call must be found all the same.
+        // An output's first root (a statement list has several).
         let mut root_of: Vec<u32> = vec![NONE; outs.len()];
         for &(j, root) in &exp_roots {
-            root_of[j] = root as u32;
+            if root_of[j] == NONE {
+                root_of[j] = root as u32;
+            }
         }
         // One scan of each parent's tree finds all the calls it holds.
         let mut by_parent: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
@@ -474,8 +493,8 @@ impl Expander {
             self.push_defers(exp, o.lo, std::mem::take(&mut o.defers), &o.stack);
             self.push_derive_defers(exp, o.node, &o.derive_defers);
         }
-        for (j, root) in exp_roots {
-            self.expansions[first_exp + j].root = root as u32;
+        for (j, &root) in root_of.iter().enumerate() {
+            self.expansions[first_exp + j].root = root;
         }
         drop(span);
         let _span = trace::span("expand: cfg and scan");

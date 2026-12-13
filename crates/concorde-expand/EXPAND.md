@@ -183,6 +183,36 @@ interpolated `expr` is wrapped in invisible parentheses; the nodes they make car
 field of type `pattern_type!(..)`), which the scan queues with the calls of bodies but no body round takes: the front
 calls it after the item rounds.
 
+## Attribute macros and custom derives (`driver/attrs.rs`)
+
+One path for the attribute and derive rules of `macro_rules!` (`#![feature(macro_attr, macro_derive)]`: `attr(ARGS)
+BODY => ..`, `derive() BODY => ..`) and for proc macros. A definition compiles to the macro of its `!` rules (possibly
+none) followed by one macro of its attribute rules and one of its derive rules if it has any (`compile_macro`, flagged
+`MF_ATTR` / `MF_DERIVE`, sharing the definition's context classes; `MacroInfo::attr` / `derive` name them, and their
+own `MacroInfo` entries are found by no name lookup), so a `!` call only ever tries `!` rules. Their matcher is the
+two groups `( ARGS ) { BODY }`, whatever delimiters the rule wrote, and an invocation is matched against the
+normalized input `( args ) { item }` (`attr_input`: the attribute's arguments, none for a derive, and the item's tokens
+without that attribute; a derive's item configured as for a proc macro, without its `#[derive]`s, `pm_configured`).
+The input is appended to the token buffer and dropped once the output has moved down over it (`Toks::move_down`;
+nothing is deferred), so the round's outputs stay contiguous.
+
+The scan queues items with an attribute whose path ends in an attribute macro's name (`attr_scan`; `attr_rule_names`
+and the proc macros' names; nothing when there are none, as for std; every scanned node again when a new name
+appears, since an exported macro may be named by path before its definition). A round expands them first
+(`expand_attrs`; the first attribute that resolves through `resolve_path` to a macro with attribute rules or to an
+attribute proc macro, `attr_macro_of`): the item's insides are marked dead, its derives are skipped, and the output
+replaces it. A derive list naming custom derives (`custom_derives_of`) gives one expansion of the item: the builtin
+derives' output, then each custom derive's in list order (`custom_derives`).
+
+**Statement position** (`stmt_position`: an item in a block, or among the statements a body macro's or an attribute's
+output made): the output is a statement list (`Out::stmts`), parsed with `ENTRY_STMTS` (a round parses each run of
+outputs of one kind with one call: items with `parse_items`, statements with `parse_fragments`), its roots hanging off
+the item (`Exp::root` is the first). `concorde-front`'s splice (`splice/body.rs`) and `concorde-check`'s flattener put
+an attribute's statements in the item's place and a derive's after the item. So `#[attr] struct S;` in `fn main` may
+expand to `println!(..);`, for proc-macro attributes too. Not done: the order of a `#[derive]` written before an
+attribute macro (rustc expands the derive first, with the attribute still on the item); attribute macros on
+statements and expressions (agent "pm2").
+
 ## Test harness (`--test`)
 
 `concorde build --test` builds a program as `rustc --test` does (rustc's `rustc_builtin_macros::test` and
@@ -228,12 +258,12 @@ arm decides the `if`'s type; `let e = if c { &s() } else { "" };` with `s() -> S
 ## Proc macros (`procmacro/`)
 
 `docs/ARCHITECTURE.md`, "Proc macros", has the model. The expander's part: `Expander::pm_setup` (before `start`) takes
-the host (`PmHost`) and the macros of each stub crate; the scan queues items carrying an attribute that names an
-attribute macro (`pm_scan`, after `kill_scan`'s events; a symbol-set test before resolving the path); a round expands
-those first (`pm_attrs`: the item's insides are marked dead, its expansion has the stub's macro id, which the splice
-reads as "replaced"), then function-like calls resolved to a stub's macro (`pm_calls`), then derives: items with a
-proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the proc-macro names out) followed by each
-proc-macro derive's output, one `Out` per item. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
+the host (`PmHost`) and the macros of each stub crate; attributes and derives go through the path shared with
+`macro_rules!` attribute and derive rules (above: `attr_scan`, `expand_attrs` calling `pm_attr`, `custom_derives`
+calling `pm_derive`): a round expands attribute macros first (the item's insides are marked dead, its expansion has
+the stub's macro id, which the splice reads as "replaced"), then function-like calls resolved to a stub's macro
+(`pm_calls`), then derives: items with a proc-macro derive get `derives_on_cpu`'s builtin part (`generate` leaves the
+custom names out) followed by each custom derive's output, one `Out` per item. Body rounds (`calls.rs`) predict `CTXS` (2) contexts for a proc-macro
 call and expand it in place. Input tokens (`input.rs`): spacing from the text after the token where it was lexed,
 invisible parentheses as `Delimiter::None`, `$crate`, doc comments; a derive's item configured (`pm_configured`).
 Output (`output.rs`): operators split, invisible groups, negative numbers, `mark_edition`, text at the span when the

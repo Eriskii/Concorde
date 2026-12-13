@@ -1,0 +1,321 @@
+//! Attribute macros on items and custom derives, for both kinds of macro that have them: the attribute and derive
+//! rules of a `macro_rules!` (`macro_attr`, `macro_derive`: `attr(args) {body} => ..`, `derive() {body} => ..`,
+//! compiled as macros of their own, `compile::compile_macro`) and proc macros (`crate::procmacro`).
+//!
+//! * The scan queues every item with an attribute whose path ends in the name of an attribute macro (`attr_scan`;
+//!   nothing when no such name exists, as in a build of std). A round expands them first (`expand_attrs`): the first
+//!   attribute that resolves to an attribute macro (`attr_macro_of`) is the invocation, the item's insides are marked
+//!   dead, and the output replaces the item (its expansion has the macro's id; the splice reads that as "replaced").
+//! * Derives: an item whose derive list names a custom derive (`custom_derives_of`) gets the builtin derives' output
+//!   followed by each custom derive's output, in list order, as one expansion of the item (`custom_derives`).
+//! * A `macro_rules!` attribute or derive is matched against the normalized input `( args ) { item }`
+//!   (`attr_input`): the attribute's arguments (none for a derive) and the item without that attribute (a derive's
+//!   item configured as rustc's `cfg_eval` does, without its `#[derive]`s; `pm_configured`). The input tokens are
+//!   dropped once the output is written (it moves down over them), so the round's outputs stay contiguous.
+//! * **Statement position.** On an item inside a block (or among the statements a macro's output or an attribute's
+//!   output made: `stmt_position`) the output is a list of statements (`Out::stmts`), parsed with
+//!   `ENTRY_STMTS`: `#[attr] struct S;` in `fn main` may expand to `println!(..);`. Its roots hang off the item as a
+//!   body macro's do off its node; the splice and the checker's flattener put them where the item was (an
+//!   attribute's) or after it (a derive's).
+//!
+//! The entry points other kinds of attribute macro can share: `attr_macro_of` (what an item's attribute invokes),
+//! `stmt_position`, and `Out::stmts` for an output that holds statements.
+
+use super::*;
+use crate::builtins::{Call, split_commas};
+use crate::procmacro::{ATTR, DERIVE, Piece};
+
+/// Node kinds an attribute macro may stand on (items of modules, blocks, impls, traits and extern blocks).
+pub(crate) fn is_item_kind(kd: u16) -> bool {
+    (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE
+}
+
+/// The macro an attribute or a derive names.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Custom {
+    /// The attribute or derive rules of a `macro_rules!`: the macro they were compiled to (`MacroInfo::attr`,
+    /// `MacroInfo::derive`).
+    Rules(u32),
+    /// A proc macro of a stub crate (its stub macro).
+    Pm(u32),
+}
+
+impl Expander {
+    /// Whether an attribute whose path ends in `name` may invoke an attribute macro.
+    fn attr_name(&self, name: u32) -> bool {
+        self.attr_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.attr_names.contains(&name))
+    }
+
+    /// Whether a derive path ending in `name` may name a custom derive.
+    fn derive_name(&self, name: u32) -> bool {
+        self.derive_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.derive_names.contains(&name))
+    }
+
+    fn any_attr_names(&self) -> bool {
+        !self.attr_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.attr_names.is_empty())
+    }
+
+    fn any_derive_names(&self) -> bool {
+        !self.derive_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.derive_names.is_empty())
+    }
+
+    /// The first attribute of item `n` that invokes an attribute macro: `(attribute node, macro, the content's token
+    /// range)`.
+    pub(crate) fn attr_macro_of(&self, n: usize) -> Option<(u32, Custom, (usize, usize))> {
+        let a = &self.arena;
+        for c in a.children(n) {
+            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            // A quick test first: some identifier of the attribute is the name of an attribute macro.
+            let (tlo, thi) = (a.tok_lo[c] as usize, (a.tok_hi[c] as usize).min(self.toks.len()));
+            if !(tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && self.attr_name(self.toks.aux[i])) {
+                continue;
+            }
+            for (lo, hi) in self.attr_effective(c) {
+                let (segs, global, _) = self.pm_attr_path(lo, hi);
+                let Some(&(last, _)) = segs.last() else { continue };
+                if !self.attr_name(last) {
+                    continue;
+                }
+                let Some(m) = self.resolve_path(n as u32, &segs, global) else { continue };
+                if self.pm_decl(m).is_some_and(|d| d.kind == ATTR) {
+                    return Some((c as u32, Custom::Pm(m), (lo, hi)));
+                }
+                if self.macros[m as usize].attr != NONE {
+                    return Some((c as u32, Custom::Rules(self.macros[m as usize].attr), (lo, hi)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether item `n` stands among statements: in a block, among the statements a body macro's output made, or
+    /// among those an attribute or derive on an item in statement position made (their roots hang off that item).
+    /// Its attribute macros and custom derives then expand to statements.
+    pub(crate) fn stmt_position(&self, n: usize) -> bool {
+        let p = self.arena.parent[n];
+        if p == NONE {
+            return false;
+        }
+        match self.arena.kind(p as usize) {
+            k::E_BLOCK | k::E_MACRO | k::STMT_MACRO => true,
+            kd => is_item_kind(kd) && self.exp_of.contains_key(&p),
+        }
+    }
+
+    /// Queues the items among the node ranges just scanned that carry an attribute macro (`kill_scan`). When the
+    /// names of attribute macros grew since the last scan (a `macro_rules!` with attribute rules was defined), every
+    /// node scanned so far is looked at again: an exported macro may be used by path before its definition.
+    pub(crate) fn attr_scan(&mut self, ranges: &[(usize, usize)]) {
+        if !self.any_attr_names() {
+            return;
+        }
+        let names = self.attr_rule_names.len();
+        let all = [(0, self.arena.len())];
+        let ranges = if names != self.attr_names_scanned { &all[..] } else { ranges };
+        self.attr_names_scanned = names;
+        let mut found = vec![];
+        for &(lo, hi) in ranges {
+            for n in lo..hi.min(self.arena.len()) {
+                if self.dead[n] != 0 || !is_item_kind(self.arena.kind(n)) {
+                    continue;
+                }
+                if self.attr_macro_of(n).is_some() {
+                    found.push(n as u32);
+                }
+            }
+        }
+        self.attr_pending.extend(found);
+    }
+
+    /// The attribute macros queued by the scan, in node order: each item's output replaces it. An item whose
+    /// attribute names no macro yet (defined later) stays queued.
+    pub(crate) fn expand_attrs(&mut self, outs: &mut Vec<Out>, st: &mut RoundStats) {
+        if self.attr_pending.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.attr_pending);
+        items.sort_unstable();
+        items.dedup();
+        for item in items {
+            let n = item as usize;
+            if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
+                continue;
+            }
+            let Some((attr, m, content)) = self.attr_macro_of(n) else {
+                self.attr_pending.push(item);
+                continue;
+            };
+            let stmts = self.stmt_position(n);
+            let r = match m {
+                Custom::Pm(m) => self.pm_attr(item, attr, m, content),
+                Custom::Rules(m) => self.rules_attr(item, attr, m, content),
+            };
+            match r {
+                Ok(mut o) => {
+                    o.stmts = stmts;
+                    outs.push(o);
+                    st.invocations += 1;
+                }
+                Err(msg) => {
+                    self.diags.push(Diag { node: item, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+    }
+
+    /// The attribute `attr` of `item` (content `lo..hi`) invoking the attribute rules `m` of a `macro_rules!`.
+    fn rules_attr(&mut self, item: u32, attr: u32, m: u32, (lo, hi): (usize, usize)) -> Result<Out, String> {
+        let n = item as usize;
+        let (segs, _, path_end) = self.pm_attr_path(lo, hi);
+        // `#[attr(args)]`: the arguments inside the delimiters; `#[attr]`: none.
+        let args = if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
+            Some((path_end + 1, hi - 1))
+        } else if path_end < hi {
+            return Err("an attribute macro takes its arguments in a delimited group".into());
+        } else {
+            None
+        };
+        let pieces = self.pm_configured(n, false, attr);
+        // The item is consumed: nothing inside it is expanded any more.
+        let end = self.arena.end(n);
+        self.dead[n + 1..end].fill(1);
+        let path_tok = segs.first().map_or(lo as u32, |s| s.1);
+        self.rules_custom(item, m, args, &pieces, path_tok)
+    }
+
+    /// Expands the attribute or derive rules `m` on the normalized input made of `args` and `pieces`: the output
+    /// appended where the input was.
+    fn rules_custom(
+        &mut self,
+        item: u32,
+        m: u32,
+        args: Option<(usize, usize)>,
+        pieces: &[Piece],
+        path_tok: u32,
+    ) -> Result<Out, String> {
+        let (in_lo, in_hi) = self.attr_input(args, pieces, path_tok);
+        let call = Call { node: item, args: (in_lo, in_hi), path_tok };
+        match self.expand_call(m, &call, None, false) {
+            Ok(arm) => {
+                let l = std::mem::take(&mut self.last);
+                // The output takes the input's place (the input is not wanted any more: no body was deferred).
+                self.toks.move_down(in_hi, in_lo);
+                Ok(Out::new(in_lo as u32, self.toks.len() as u32, item, m, arm, l.ctx_base, (0, 0)))
+            }
+            Err(msg) => {
+                self.truncate_toks(in_lo);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Appends the normalized input of an attribute or derive rule, `( args ) { pieces }`, and returns its token
+    /// range. The delimiters are written at the place of `at` (the attribute's or the derive's path) in its context;
+    /// only the matcher sees them.
+    fn attr_input(&mut self, args: Option<(usize, usize)>, pieces: &[Piece], at: u32) -> (usize, usize) {
+        let at = at as usize;
+        let (plo, phi, ctx) = (self.toks.lo[at], self.toks.hi[at], self.toks.ctx[at]);
+        let start = self.toks.len();
+        let t = &mut self.toks;
+        t.push(kind::OPEN_PAREN, 0, plo, phi, b'(' as u32, ctx);
+        if let Some((a, b)) = args {
+            t.copy_range(a, b);
+        }
+        t.push(kind::CLOSE_PAREN, 0, plo, phi, b')' as u32, ctx);
+        t.push(kind::OPEN_BRACE, 0, plo, phi, b'{' as u32, ctx);
+        for p in pieces {
+            match *p {
+                Piece::Run(a, b) => t.copy_range(a, b),
+                Piece::Attr { pound, content: (a, b) } => {
+                    // `#[content]`, at the `cfg_attr`'s `#`.
+                    let (lo, hi, c) = (t.lo[pound], t.hi[pound], t.ctx[pound]);
+                    t.push(kind::PUNCT, F_JOINT, lo, hi, b'#' as u32, c);
+                    t.push(kind::OPEN_BRACKET, 0, lo, hi, b'[' as u32, c);
+                    t.copy_range(a, b);
+                    t.push(kind::CLOSE_BRACKET, 0, lo, hi, b']' as u32, c);
+                }
+            }
+        }
+        t.push(kind::CLOSE_BRACE, 0, plo, phi, b'}' as u32, ctx);
+        (start, self.toks.len())
+    }
+
+    /// The custom derives of `item`: `(index in its derive list, macro, first token of the path)`.
+    pub(crate) fn custom_derives_of(&self, item: usize) -> Vec<(u32, Custom, u32)> {
+        if !self.any_derive_names() {
+            return vec![];
+        }
+        let t = &self.toks;
+        let mut out = vec![];
+        let mut k = 0u32;
+        for (lo, hi) in self.effective_attrs(item) {
+            let Some(name) = self.derive_head(lo, hi) else { continue };
+            for (a, b) in split_commas(t, name + 2, hi - 1) {
+                if !(a..b).any(|i| t.kind[i] == kind::IDENT) {
+                    continue;
+                }
+                let (segs, global, _) = self.pm_attr_path(a, b);
+                if let Some(&(last, _)) = segs.last()
+                    && self.derive_name(last)
+                    && let Some(m) = self.resolve_path(item as u32, &segs, global)
+                {
+                    if self.pm_decl(m).is_some_and(|d| d.kind == DERIVE) {
+                        out.push((k, Custom::Pm(m), a as u32));
+                    } else if self.macros[m as usize].derive != NONE {
+                        out.push((k, Custom::Rules(self.macros[m as usize].derive), segs[0].1));
+                    }
+                }
+                k += 1;
+            }
+        }
+        out
+    }
+
+    /// The derives of a round split into the items with a custom derive and the others.
+    pub(crate) fn split_custom_derives(&self, items: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+        if !self.any_derive_names() {
+            return (vec![], items);
+        }
+        items.into_iter().partition(|&i| !self.custom_derives_of(i as usize).is_empty())
+    }
+
+    /// The derives of `items` (each with a custom derive): the builtin derives' output (`derives_on_cpu`, which
+    /// leaves the custom ones out), then each custom derive's output in list order, as one expansion of the item.
+    pub(crate) fn custom_derives(&mut self, items: &[u32], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        for &item in items {
+            let before = outs.len();
+            let failed = self.derives_on_cpu(&[item], outs);
+            let mut o = if outs.len() > before {
+                outs.pop().unwrap()
+            } else {
+                let at = self.toks.len() as u32;
+                Out::new(at, at, item, NONE, 0, 0, (0, 0))
+            };
+            debug_assert_eq!(o.hi as usize, self.toks.len());
+            let mut ok = failed == 0;
+            let pieces = self.pm_configured(item as usize, true, NONE);
+            for (_, c, path_tok) in self.custom_derives_of(item as usize) {
+                let r = match c {
+                    Custom::Pm(m) => self.pm_derive(item, m, path_tok, &pieces),
+                    Custom::Rules(m) => self.rules_custom(item, m, None, &pieces, path_tok).map(|_| ()),
+                };
+                match r {
+                    Ok(()) => st.derives += 1,
+                    Err(msg) => {
+                        self.diags.push(Diag { node: item, msg });
+                        ok = false;
+                    }
+                }
+            }
+            o.hi = self.toks.len() as u32;
+            o.stmts = self.stmt_position(item as usize);
+            if !ok {
+                st.failed += 1;
+            }
+            outs.push(o);
+        }
+    }
+}

@@ -21,6 +21,7 @@ mod services;
 
 use std::collections::HashMap;
 
+pub(crate) use input::Piece;
 pub use input::literal_parts;
 pub use output::lit_text;
 pub use services::span_text;
@@ -167,8 +168,6 @@ pub struct ProcMacros {
     /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
     pub attr_names: std::collections::HashSet<u32>,
     pub derive_names: std::collections::HashSet<u32>,
-    /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
-    pub(crate) attr_pending: Vec<u32>,
     /// Invocations sent to the host.
     pub invocations: usize,
     /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
@@ -218,15 +217,8 @@ impl crate::driver::Expander {
                 _ => true,
             };
         }
-        self.pm = Some(Box::new(ProcMacros {
-            host,
-            crates,
-            attr_names,
-            derive_names,
-            attr_pending: vec![],
-            invocations: 0,
-            ext_pos: vec![],
-        }));
+        self.pm =
+            Some(Box::new(ProcMacros { host, crates, attr_names, derive_names, invocations: 0, ext_pos: vec![] }));
     }
 
     /// The effective attributes of the attribute node `attr` (a `cfg_attr` gives what it holds when its predicate

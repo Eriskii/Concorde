@@ -7,6 +7,7 @@
 //! stays; `exp_of` maps it to its expansion. Document order is the lexicographic order of ancestor chains
 //! (file modules are linked to their `mod` declaration the same way), which is what macro scoping uses.
 
+mod attrs;
 mod body;
 mod calls;
 mod chain;
@@ -70,6 +71,11 @@ pub struct MacroInfo {
     /// `crate::builtins::BI_*`, 0 for an ordinary macro.
     pub builtin: u32,
     pub opaque: bool,
+    /// The macros of the definition's attribute rules and derive rules (`compile::compile_macro`; `NONE`: it has
+    /// none). Those macros have entries of their own here (same name, crate and definition, not exported), which
+    /// no name lookup finds: an attribute or derive path resolves to the definition's macro, then takes these.
+    pub attr: u32,
+    pub derive: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +207,14 @@ pub struct Expander {
     pub(crate) lexer1: Option<concorde_lex::cpu::CpuLexer>,
     /// Proc macros (`crate::procmacro`): the host and the stub crates, when the program has any.
     pub pm: Option<Box<crate::procmacro::ProcMacros>>,
+    /// Names of the `macro_rules!` with attribute rules and with derive rules (`attrs.rs`: a quick test before
+    /// resolving an attribute's or a derive's path).
+    pub(crate) attr_rule_names: std::collections::HashSet<u32>,
+    pub(crate) derive_rule_names: std::collections::HashSet<u32>,
+    /// `attr_rule_names.len()` when the scan last looked for attribute macros (`attr_scan`).
+    attr_names_scanned: usize,
+    /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
+    pub(crate) attr_pending: Vec<u32>,
 }
 
 pub struct ExpandInput {
@@ -272,6 +286,10 @@ impl Expander {
             lexer: None,
             lexer1: None,
             pm: None,
+            attr_rule_names: Default::default(),
+            derive_rule_names: Default::default(),
+            attr_names_scanned: 0,
+            attr_pending: vec![],
         }
     }
 

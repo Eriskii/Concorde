@@ -281,13 +281,6 @@ impl Drop for Idle {
     }
 }
 
-/// A span that already happened, from `start` (a value of [`now`]) until now.
-pub fn span_since(name: &str, start: u64) {
-    if enabled() {
-        push("span", tid(), name.to_string(), start, now());
-    }
-}
-
 /// A point in time on the calling thread.
 pub fn mark(name: &str) {
     if enabled() {
@@ -345,12 +338,6 @@ pub fn start_sampler() {
             std::thread::sleep(Duration::from_micros(500));
         }
     });
-}
-
-/// User plus system time of the whole process, in nanoseconds.
-pub fn cpu_ns() -> u64 {
-    let (user, sys, _) = rusage();
-    (user + sys) * 1000
 }
 
 /// User and system time (microseconds) and page reclaims of the whole process.

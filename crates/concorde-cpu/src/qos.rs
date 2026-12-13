@@ -88,13 +88,10 @@ static BOOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Notes that the Metal device and the libraries registered at process start are made (`concorde_gpu::boot`, or the
 /// front once it has its context): workers kept at `Utility` so as not to delay them may go up to [`after_boot`]'s
-/// class from now on. `CONCORDE_POOL_QOS=utility` keeps everything at `Utility` (it never notes).
+/// class from now on.
 pub fn note_boot_done() {
     use std::sync::atomic::Ordering;
-    if BOOT_DONE.load(Ordering::Relaxed) {
-        return;
-    }
-    if std::env::var_os("CONCORDE_POOL_QOS").is_none_or(|v| v != "utility") && !BOOT_DONE.swap(true, Ordering::AcqRel) {
+    if !BOOT_DONE.load(Ordering::Relaxed) && !BOOT_DONE.swap(true, Ordering::AcqRel) {
         crate::trace::mark("boot done: pools leave the utility class");
     }
 }

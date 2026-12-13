@@ -12,10 +12,9 @@
 //!
 //! `CONCORDE_CRASH_TRACE` also installs both before `main` ([`install_early`], from the boot constructor), with a
 //! Mach exception port whose thread reports what no signal handler can: a thread whose stack is unusable, or one that
-//! is not ours (see `exceptions`). That is how the soak crashes of 2026-12-10 were found to come from outside the
-//! compiler: threads with no pthread, `lr` and `fp` zero, at the same absolute addresses in every process, started by
-//! a code injector that targets Python processes and lost the race with the test runner's fork and `exec`
-//! (`docs/SPEED.md`, "Memory").
+//! is not ours (see `exceptions`): such as the threads a code injector that targets Python processes starts in a
+//! forked child (no pthread, `lr` and `fp` zero, the same absolute addresses in every process; `docs/SPEED.md`,
+//! "Memory").
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};

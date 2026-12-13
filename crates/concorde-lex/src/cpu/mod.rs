@@ -1,12 +1,12 @@
 //! A multithreaded CPU lexer whose output is byte-identical to the GPU lexer's.
 //!
 //! Why it exists: creating the Metal device takes 25-30 ms per process and the GPU can do nothing before it, while
-//! every CPU core is idle (`docs/ARCHITECTURE.md`, "CPU exceptions"). During that window the CPU reads the files
-//! and lexes them into page-aligned memory ([`CpuLexOutput`]), which is wrapped as Metal buffers without a copy
-//! once the device exists ([`CpuLexOutput::wrap_no_copy`]). Everything after the lexer cannot tell which of the two
-//! produced the tokens: same `kind`/`flags`/`lo`/`hi`/`aux` arrays, same symbol ids (pre-seeded ones fixed, the
-//! rest by rank of first occurrence), same symbol table, same `n_tokens` and status words, same overflow
-//! behaviour. `tests/cpu_vs_gpu.rs` enforces this on all of rust-src and on the fuzz corpus.
+//! every CPU core is idle (`docs/ARCHITECTURE.md`, "CPU exceptions"). During that window the CPU reads the files and
+//! lexes them into page-aligned memory ([`CpuLexOutput`]), which can be wrapped as Metal buffers without a copy once
+//! the device exists (`concorde_gpu::MetalContext::wrap_pages`). Everything after the lexer cannot tell which of the
+//! two produced the tokens: same `kind`/`flags`/`lo`/`hi`/`aux` arrays, same symbol ids (pre-seeded ones fixed, the
+//! rest by rank of first occurrence), same symbol table, same `n_tokens` and status words, same overflow behaviour.
+//! `tests/cpu_vs_gpu.rs` enforces this on all of rust-src and on the fuzz corpus.
 //!
 //! Design.
 //! - A file is the unit of work (the biggest file of core+alloc+std is 1.5% of the whole; one huge file would be

@@ -372,8 +372,16 @@ program's (its libraries, a stub crate per proc-macro crate, the user crate), lo
   thread), maps the defs the host's check made up (its opaque types by parent and node, its closures to numbers no
   checker gives out), and rewrites the bodies and signature consts on threads; only the program's own bodies are
   prepared and checked, with param envs of their own. `CONCORDE_PM_SHARE=front` checks everything again.
-- *Lowering, code generation.* As for any program: every non-generic body of the linked crates is a root (the std
-  graph is lowered for the host and again for the program). Not shared yet (docs/SPEED.md, "One world").
+- *Lowering.* The program's lowering starts from the host's (docs/LOWER.md, "On the macro host's lowering",
+  `concorde_lower::prior`): the host's merged module is its base (as lowering left it: what the host's code generation
+  changed in it is undone), a key the host lowered is the host's function (found by its canonical form, written in the
+  host's terms), and only the program's roots and the instances the host does not have are lowered; the replay of what
+  `main` reaches and the strip plan run over both. The host's typed bodies are rewritten into the program's interner
+  only when lowering reads one (`remap::LazyBodies`). Every std body is still lowered once per run, and the program's
+  executable keeps what it reaches (its data image holds the host's data too). `CONCORDE_PM_SHARE=check` lowers
+  everything again (a program whose `#[panic_handler]`, `#[global_allocator]`, exported fns, `-C panic` or overflow
+  checks differ from the host's does too).
+- *Code generation.* As for any program, over the whole module.
 
 `CONCORDE_PM_SHARE_CHECK=1` compares the host's world with the start of the whole world (nodes, defs, collect's types).
 

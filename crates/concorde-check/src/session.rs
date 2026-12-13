@@ -28,6 +28,8 @@ pub struct Session<'w> {
     pub prep_ms: f64,
     /// Every body was checked up front (`fill`): `ensure` prepares nothing.
     pub closed: bool,
+    /// Bodies of another world, rewritten into this one on first use (`body`; `remap::LazyBodies`).
+    pub lazy: Option<Arc<crate::remap::LazyBodies>>,
 }
 
 /// `Session::check_sig_consts` without a session, for a thread of the check's own (`exec::run_typed_shared`'s
@@ -76,6 +78,15 @@ impl<'w> Session<'w> {
             ms: 0.0,
             prep_ms: 0.0,
             closed: false,
+            lazy: None,
+        }
+    }
+
+    /// The typed body of `def`: this session's, else the other world's (`lazy`).
+    pub fn body(&self, def: u32) -> Option<Arc<TypedBody>> {
+        match self.typed.get(&def) {
+            Some(tb) => Some(tb.clone()),
+            None => self.lazy.as_ref()?.get(def),
         }
     }
 
@@ -161,6 +172,7 @@ impl<'w> Session<'w> {
         s.closures = self.closures.clone();
         s.sig_consts = self.sig_consts.clone();
         s.closed = self.closed;
+        s.lazy = self.lazy.clone();
         s
     }
 

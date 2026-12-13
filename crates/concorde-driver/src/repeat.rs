@@ -33,6 +33,7 @@ pub(crate) fn lower_repeat(
             overflow_checks: env.overflow_checks,
             ctx: env.ctx,
             adts: env.adts.clone(),
+            prior: None,
         };
         let Ok(m) = ModuleBuf::new(ctx, LOWER_CAPS) else { return };
         let o = concorde_lower::Opts {
@@ -41,6 +42,7 @@ pub(crate) fn lower_repeat(
             shards: lo.shards,
             threads: lo.threads,
             import_check: lo.import_check,
+            keep: false,
         };
         let c0 = cpu_ms();
         let t0 = Instant::now();

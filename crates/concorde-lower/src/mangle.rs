@@ -75,6 +75,8 @@ pub struct SymCx<'c, 'a> {
     /// Closure stand-in def -> (owner, node), and the typed bodies (`Session::closures`, `Session::typed`).
     pub closures: &'c FxMap<u32, (u32, u32)>,
     pub typed: &'c FxMap<u32, Arc<TypedBody>>,
+    /// Bodies of another world (`Session::lazy`), for owners `typed` does not have.
+    pub lazy: Option<&'c concorde_check::remap::LazyBodies>,
     pub fn_once: u32,
     pub panic_handler: Option<u32>,
     pub user_krate: u32,
@@ -85,7 +87,7 @@ pub struct SymCx<'c, 'a> {
 impl Cx<'_> {
     /// The symbol of instance `key` (`SymCx::symbol`).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
-        let (closures, typed) = (self.sess.closures.clone(), self.sess.typed.clone());
+        let (closures, typed, lazy) = (self.sess.closures.clone(), self.sess.typed.clone(), self.sess.lazy.clone());
         let libs = self.libs.clone();
         SymCx {
             tcx: &mut self.lc.tcx.solver.tcx,
@@ -95,6 +97,7 @@ impl Cx<'_> {
             prov: self.prov,
             closures: &closures,
             typed: &typed,
+            lazy: lazy.as_deref(),
             fn_once: self.sess.lang.fn_once,
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
@@ -105,6 +108,14 @@ impl Cx<'_> {
 }
 
 impl<'a> SymCx<'_, 'a> {
+    /// The typed body of `def` (`Session::body`).
+    fn body(&self, def: u32) -> Option<Arc<TypedBody>> {
+        match self.typed.get(&def) {
+            Some(tb) => Some(tb.clone()),
+            None => self.lazy?.get(def),
+        }
+    }
+
     /// The symbol of instance `key` as the symbol table spells it (with the Mach-O underscore).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
         if key.kind == kind::ITEM
@@ -234,7 +245,7 @@ impl<'a> SymCx<'_, 'a> {
             Some(ix) => ix.clone(),
             None => {
                 let mut ix: FxMap<u32, (u32, u32)> = FxMap::default();
-                if let Some(tb) = self.typed.get(&owner) {
+                if let Some(tb) = self.body(owner) {
                     let b = &tb.body;
                     let mut count: FxMap<u32, u32> = FxMap::default();
                     // Nodes are in source order (a node before its children), as rustc creates closures' defs.
@@ -490,7 +501,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     /// The parameter types of closure `def` with its owner's arguments `args`.
     fn closure_inputs(&mut self, def: u32, args: &[u32]) -> Option<Vec<u32>> {
         let &(owner, node) = self.cx.closures.get(&def)?;
-        let tb = self.cx.typed.get(&owner)?.clone();
+        let tb = self.cx.body(owner)?;
         let c = tb.closures.iter().find(|c| c.node == node)?;
         Some(c.params.iter().map(|&p| self.cx.tcx.subst(p, args)).collect())
     }

@@ -101,6 +101,9 @@ pub struct Cx<'a> {
     pub coro: crate::coro::CoroCx,
     /// What naming the instances looks up more than once (`mangle.rs`).
     pub mangle: crate::mangle::Cache,
+    /// A prior lowering of the same world whose module this one starts from (`prior.rs`): a key it lowered is its
+    /// function. Set aside during const evaluation (a scratch module holds none of its functions).
+    pub prior: Option<&'a crate::prior::OnPrior>,
 }
 
 /// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.
@@ -138,6 +141,13 @@ impl<'a> Cx<'a> {
             self.log_func(f);
             return f;
         }
+        if let Some(p) = self.prior
+            && let Some(f) = p.find(&self.lc.tcx.solver.tcx, &key)
+        {
+            self.fids.insert(key, f);
+            self.log_func(f);
+            return f;
+        }
         let id = m.declare_func();
         let root = key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
@@ -157,14 +167,17 @@ impl<'a> Cx<'a> {
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
         let _p = crate::prof::span(crate::prof::sp::BODY_OF);
-        if !self.sess.typed.contains_key(&def) {
-            let t = std::time::Instant::now();
-            let tcx = &mut self.lc.tcx.solver.tcx;
-            self.sess.ensure(tcx, &mut self.prov, &[def])?;
-            self.check_ms += t.elapsed().as_secs_f64() * 1e3;
-            self.bodies += 1;
-        }
-        let tb = self.sess.typed.get(&def).cloned().ok_or_else(|| format!("no body for {}", self.path(def)))?;
+        let tb = match self.sess.body(def) {
+            Some(tb) => tb,
+            None => {
+                let t = std::time::Instant::now();
+                let tcx = &mut self.lc.tcx.solver.tcx;
+                self.sess.ensure(tcx, &mut self.prov, &[def])?;
+                self.check_ms += t.elapsed().as_secs_f64() * 1e3;
+                self.bodies += 1;
+                self.sess.body(def).ok_or_else(|| format!("no body for {}", self.path(def)))?
+            }
+        };
         if let Some(u) = &tb.unsupported {
             return Err(format!("{}: checker: {u}", self.path(def)));
         }
@@ -333,6 +346,12 @@ impl<'a> Cx<'a> {
     /// name, `#[export_name = ".."]`): the program defines what it imports (rustc's linker binds the import to it),
     /// so a call goes there.
     pub fn exported_fn(&mut self, def: u32) -> Option<u32> {
+        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
+        self.exports().get(&sym).copied()
+    }
+
+    /// The exported fns of the user crate and its libraries by symbol (`exported_fn`).
+    pub fn exports(&mut self) -> &HashMap<String, u32> {
         if self.exported.is_none() {
             let mut m = HashMap::new();
             for d in 0..self.w.defs.len() as u32 {
@@ -347,8 +366,7 @@ impl<'a> Cx<'a> {
             }
             self.exported = Some(m);
         }
-        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
-        self.exported.as_ref()?.get(&sym).copied()
+        self.exported.get_or_insert_default()
     }
 
     /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate

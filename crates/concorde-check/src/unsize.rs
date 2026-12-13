@@ -160,7 +160,14 @@ impl Chk<'_> {
             } else if self.w.gen_total[owner as usize] == 1 {
                 vec![from]
             } else {
-                continue;
+                // A supertrait with parameters of its own (`dyn FnMut(&str) -> Option<_>`: `Output` is
+                // `FnOnce<(&str,)>`'s): its arguments from the principal's supertraits. derive_more's `alt(&mut
+                // [&mut map(..), ..])` unsizes opaque `impl FnMut(&str) -> Option<O>` parsers.
+                let pargs: Vec<u32> = std::iter::once(from).chain(l[parts.args.clone()].iter().copied()).collect();
+                match self.s.elaborate(parts.principal, &pargs).into_iter().find(|(t, _)| *t == owner) {
+                    Some((_, a)) => a,
+                    None => continue,
+                }
             };
             let alias = self.s.tcx.alias(item, &alias_args);
             self.push_proj(bi, alias, term);

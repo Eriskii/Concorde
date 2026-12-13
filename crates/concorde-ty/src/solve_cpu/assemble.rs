@@ -73,7 +73,7 @@ impl Solver<'_> {
     }
 
     /// The trait ref `args[0]: tr<..>` and all its supertraits (a worklist, no recursion).
-    pub(crate) fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    pub fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
         let mut out: Vec<(u32, Vec<u32>)> = vec![(tr, args.to_vec())];
         let mut seen: HashSet<(u32, Vec<u32>)> = HashSet::new();
         seen.insert(out[0].clone());

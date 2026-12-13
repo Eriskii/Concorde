@@ -1,4 +1,4 @@
-//! The CPU's units, measured: `cargo run --release -p concorde-hw --example hw_cpu -- [clock|neon|lexer|sme|share]...`
+//! The CPU's units, measured: `cargo run --release -p concorde-hw --example hw_cpu -- [clock|neon|lexer|intern|sme|share]...`
 //! (all of them without arguments). CPU only; nothing touches the GPU.
 
 use concorde_hw::util::{
@@ -21,6 +21,9 @@ fn main() {
     }
     if want("lexer") {
         lexer();
+    }
+    if want("intern") {
+        intern();
     }
     if want("sme") {
         sme_rates();
@@ -191,6 +194,60 @@ fn lexer() {
             m * 1e9 * threads as f64 / toks.max(1) as f64
         );
     }
+}
+
+/// Today's interner (`concorde-lex` `SymTab`, one table, one thread) over every identifier of std's sources, and the
+/// part of it that is hashing (`text_key`'s arithmetic, copied).
+fn intern() {
+    let (src, _) = std_sources();
+    let ids = concorde_hw::util::identifiers(&src);
+    println!("\n## interning {} identifiers of std's sources, one thread (ns per identifier, median of 7)", ids.len());
+    let mut distinct = 0;
+    let t = median(&times(7, || {
+        let mut tab = concorde_lex::cpu::stream::SymTab::empty();
+        tab.init();
+        for &(lo, len) in &ids {
+            std::hint::black_box(tab.intern(&src, lo as usize, len as usize));
+        }
+        distinct = tab.keys.len();
+    }));
+    let h = median(&times(7, || {
+        let mut acc = 0u32;
+        for &(lo, len) in &ids {
+            acc ^= key_hash(&src, lo as usize, len as usize);
+        }
+        std::hint::black_box(acc);
+    }));
+    println!(
+        "  intern (hash, probe, compare, insert): {:.2} ns; the hash alone {:.2} ns; {distinct} distinct texts",
+        t * 1e9 / ids.len() as f64,
+        h * 1e9 / ids.len() as f64
+    );
+}
+
+/// `concorde-lex` `cpu/symtab.rs` `text_key`'s hash (copied for timing).
+fn key_hash(b: &[u8], lo: usize, len: usize) -> u32 {
+    let load8 = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let w0 = if lo + 8 <= b.len() {
+        let w = load8(lo);
+        if len >= 8 { w } else { w & ((1u64 << (8 * len)) - 1) }
+    } else {
+        0
+    };
+    let w1 = if len <= 8 { 0 } else { load8(lo + len - 8) };
+    let mut x = (w0 ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (w1.wrapping_add(len as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    if len > 16 {
+        let mut i = lo + 8;
+        let end = lo + len - 8;
+        while i < end {
+            x = (x ^ load8(i)).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+            i += 8;
+        }
+    }
+    x ^= x >> 32;
+    x = x.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    (x >> 32) as u32
 }
 
 fn sme_rates() {

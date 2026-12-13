@@ -80,6 +80,10 @@ differ are dropped).
 | first of two bytes, over everything (the lexer's `find2`) | 3.5 | 55.8 (71.8 four at a time) |
 | first of two bytes in 4 KiB windows, 355k scans | 207 ns a scan | 18.2 ns |
 
+Today's interner (`concorde-lex` `SymTab`, one table, one thread) over the 3.54M identifiers of the same sources
+(comments and strings included; 78,269 distinct): 6.2-6.4 ns an identifier, of which the hash (`text_key`, two
+multiplies) is 2.2-2.4 ns; the rest is the probe and the key compare.
+
 Today's CPU lexer on the same sources: 68.8 ms on one thread (2.0 ns a byte, 12.1 ns a token, 5.69M tokens), 18.2 ms
 on 6, 16.1 ms on 16 (under load 25: the barriers wait for descheduled threads). It already scans long runs with NEON
 (`concorde-lex` `cpu/simd.rs`); its cost is the per-token automaton and the writes, 8 cycles a byte, against 0.25
@@ -193,7 +197,7 @@ numbers are from above; everything marked "estimate" is not measured.
 | stage | main operations | best unit | why, and the saving |
 | --- | --- | --- | --- |
 | load: lex | classify bytes, find token ends, intern | CPU cores, **NEON** | Today 2.0 ns a byte (63 ms of CPU for 25 MB). Classification is 0.06 ns a byte on NEON, so a lexer that finds token boundaries with bitmasks (simdjson's two stages, byte-identical output) could reach about 0.6 ns a byte (estimate): about 45 ms of CPU less, 2-3 ms of wall in the boot window. Not SME (branchy), not the GPU (already the opt-in GPU lexer's job), not the engine (the CPU packing alone costs more). |
-| load: interning | hash 2-16 byte keys, probe | CPU scalar | Today's `text_key` is two multiplies a key; NEON has no 64-bit multiply; CRC and AES hashing are silicon's to measure. |
+| load: interning | hash 2-16 byte keys, probe | CPU scalar (NEON at most for the hash) | Today 6.2-6.4 ns an identifier on one core, the hash 2.2-2.4 ns of it. NEON has no 64-bit multiply; hashing four identifiers at once with 32-bit multiplies could take about 1.5 ns off (estimate: about 5 ms of CPU for the build's 3.7M tokens); the probe is a cache access either way. CRC and AES hashing are silicon's to measure. |
 | expansion, body parse | matcher, transcription, parser interpreter | CPU cores | Branchy, pointer-chasing: no SIMD or matrix shape. NEON for token-kind scans at most. |
 | resolve, collect | latency-bound walks over tables | GPU shaders (FLOOR) | Matrix units have nothing dense here. |
 | type check | per-node rules, unification, trait solving | CPU cores (GPU co-checker, FLOOR task 7) | Supertrait questions (`is_supertrait`) are a closure over a few thousand traits: components on the CPU, as below. |
@@ -329,7 +333,7 @@ Agent-sized, with the files each touches:
 From the worktree, `export PATH="$(dirname $(rustup which cargo)):$PATH"`, release builds; at most one GPU process at a
 time, `ls "${TMPDIR}concorde-gpu.tripped"` before and after:
 
-- `cargo run --release -p concorde-hw --example hw_cpu -- [clock|neon|lexer|sme|share]` (CPU only);
+- `cargo run --release -p concorde-hw --example hw_cpu -- [clock|neon|lexer|intern|sme|share]` (CPU only);
 - `cargo run --release -p concorde-hw --example hw_ane -- [tiny|floor|peak|closure N K]` (the Neural Engine);
 - `CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-hw --example hw_gpu [-- cold]`;
 - `CONCORDE_GPU_MAX_MS=100 cargo run --release -p concorde-hw --example hw_all [-- SECONDS]`;

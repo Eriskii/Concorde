@@ -3,7 +3,6 @@
 
 use super::Corpus;
 use crate::consts::{NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, pf, res, seg, slot};
-use crate::output::Def;
 use crate::query::Query;
 use crate::tables::Resolved;
 use concorde_gpu::MetalContext;
@@ -441,6 +440,3 @@ impl Compare<'_> {
 pub fn shown(v: &[String]) -> impl Iterator<Item = &String> {
     v.iter().filter(|s| !s.is_empty())
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Def) {}

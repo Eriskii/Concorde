@@ -222,10 +222,6 @@ impl<'w> Solver<'w> {
         self.raw.clear();
     }
 
-    pub fn n_goals(&self) -> usize {
-        self.nodes.len()
-    }
-
     fn node_for(&mut self, key: Key) -> (u32, bool) {
         if let Some(&i) = self.cache.get(&key) {
             return (i, false);

@@ -236,6 +236,12 @@ impl Fx<'_, '_, '_> {
         let r = self.scrutinee(scr, false);
         self.extending = ext;
         let (pl, sty, origin) = r?;
+        // A scrutinee of type `!` (`match return () { () => .. }`) did not finish: the arms are unreachable.
+        if self.cx.tkind(sty) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(self.finish_result(dst, &tl));
+        }
         let end = self.b.new_block();
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {

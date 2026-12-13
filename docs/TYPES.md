@@ -2160,6 +2160,14 @@ corpus (all 46 programs, `cargo_corpus.py`): 32 pass with main adbeec2's binary 
     numbered in its chunk before the import renumbers it, by the worker's history, so `{closure def120812}` in a
     verdict's message (std's `Map<FromFn<{closure ..}>, ..>: Iterator` undecided) differed between runs: gates.sh's
     check repeats under `CONCORDE_CHAOS` (main's, met at the merge) gave 6 distinct hashes in 6 runs, now 1.
+666. Solver: **a global where-clause loses to an impl** (`assemble.rs`; rustc drops where-bounds that name no
+    parameter when an impl applies, `candidate_preference`): zerocopy-derive's `impl KnownLayout for Header where u16:
+    KnownLayout, ..` made `u16: KnownLayout` an environment candidate, which beat the impl, and `<u16 as
+    KnownLayout>::PointerMetadata` had no projection clause: "cannot normalize" in the derived `raw_from_ptr_len`, the
+    cargo corpus's `p04_zerocopy` rejected at the merge with main (main built it: the error was silent there). A clause
+    is global when none of its arguments holds a parameter, a variable, a projection, an opaque type or an error (a const
+    argument keeps it out): an opaque type's bounds, clauses of its environment, are rustc's alias bounds, which beat
+    blanket impls (m4 `f90_ambiguous_open_impl_params`).
 
 ### Real crates, continued (agent "corpus2", 2026-12-13; rules 560-579 are corpus2's)
 

@@ -404,6 +404,12 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.path(key.def, &key.args);
                 self.ident(0, "reify");
             }
+            // A by-value `self` method's vtable slot: rustc's `VTableShim`, `<T as Tr>::f::{shim:vtable#0}`.
+            kind::VSHIM => {
+                self.sc.out.push_str("NS");
+                self.path(key.def, &key.args);
+                self.ident(0, "vtable");
+            }
             // A vtable's `call_once` of a fn item or closure: rustc's `VTableShim` around the shim,
             // `<F as FnOnce<A>>::call_once::{shim:vtable#0}`. `call` and `call_mut` are the shims themselves, and so is
             // any of a fn pointer (rustc's `FnPtrShim`, which calls through generic `F: Fn*` code also use).

@@ -367,6 +367,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
             kind::TRACK => Fx::lower_track_shim(cx, m, key, fid),
+            kind::VSHIM => Fx::lower_vtable_shim(cx, m, key, fid),
             kind::CORO => Fx::lower_coro(cx, m, key, fid),
             kind::CORO_SHIM | kind::CORO_MOVE_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             kind::CORO_MOVE => Fx::lower_coro_move(cx, m, key, fid),

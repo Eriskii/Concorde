@@ -510,6 +510,14 @@ impl Fx<'_, '_, '_> {
             let (d, m) = self.ptr_parts(v, t)?;
             return Ok((d, m.ok_or("virtual call on a thin pointer")?));
         }
+        // The object by value (`self` of a method of `dyn Tr`, `unsized_fn_params`): its place; the slot is a vtable
+        // shim that moves the value out of it (`kind::VSHIM`).
+        if let V::Mem(p) = v
+            && let Some(m) = p.meta
+            && self.cx.tkind(t) == tk::DYN
+        {
+            return Ok((self.addr(p), m));
+        }
         let tl = self.tl(t)?;
         let mut p = match v {
             V::Mem(p) => p,

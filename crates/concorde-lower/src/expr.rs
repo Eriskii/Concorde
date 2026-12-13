@@ -57,7 +57,8 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn load_v(&mut self, p: Pl, tl: &TL) -> V {
-        if tl.size == 0 {
+        // (An unsized value, `unsized_fn_params`' `self` of a `dyn` method, is its place, with its metadata.)
+        if tl.size == 0 && !(p.meta.is_some() && tl.l.is_unsized()) {
             V::Zst
         } else if let Some(ty) = tl.sc {
             V::Sc(self.ld(p, ty), ty)

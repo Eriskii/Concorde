@@ -894,7 +894,7 @@ Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`
 
 ### Promoted constants, statics as data ("lower4", 2026-12-12)
 
-Regression programs `tests/m4/f39`-`f41`, `tests/m7/d32`, `d33`.
+Regression programs `tests/m4/f39`-`f42`, `tests/m7/d32`, `d33`.
 
 - **Promoted constants of run-time functions are evaluated at compile time** (`expr_cast.rs` `promoted_const`,
   `ceval.rs` `eval_promoted`): the operand of a promoted `&` (`&0u8`, `&[1, 2, 3]`, `&CONST`, `&(3 + N)`, and the
@@ -928,6 +928,12 @@ Regression programs `tests/m4/f39`-`f41`, `tests/m7/d32`, `d33`.
 - **An `if let` guard's let chain** (`stmt.rs` `guard`) keeps its bindings and scrutinee temporaries in creation order
   (each `let` a scope of its own, as an `if let` chain's in 2024); its temporaries went before all of its bindings
   (`drop-order-comparisons-let-chains`).
+- **A method that takes `self` by value, called on a `dyn` value** (`unsized_fn_params`; `closure.rs`
+  `lower_vtable_shim`, instance kind `VSHIM`, `dynobj.rs`, `call.rs` `dyn_receiver`): the receiver `*boxed` is its
+  place (an unsized value keeps its place and metadata, `load_v`), the call passes the data pointer as any virtual call
+  does, and the vtable slot is rustc's `VTableShim`, which moves the value out and calls the method (mangled
+  `..::{shim:vtable#0}`), the caller's location last when the trait declaration tracks
+  (`unsized-locals/track-caller-vtable-shim`). A closure's slot keeps its body (it takes its environment by pointer).
 - **A static's value is data** (`ceval.rs` `static_value`, called by `Cx::static_data` when it makes a static's room):
   the initializer is evaluated at compile time (as consts are; reading other statics as before) and written into the
   room, its pointers relocations: functions, rodata strings, other statics' rooms (made, and given their values, the

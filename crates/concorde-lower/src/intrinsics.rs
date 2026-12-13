@@ -11,8 +11,8 @@ impl Fx<'_, '_, '_> {
     /// `type_id::<T>().trait_info_of::<U>()`, the const block of `any::try_as_dyn`: rustc evaluates it at compile time
     /// through the `#[rustc_comptime]` `trait_info_of_trait_type_id` (reflection intrinsics, never code). The receiver
     /// names `T`: `None` for an unsized `T` or one that does not implement `U`'s trait, else `Some` of the vtable of `T`
-    /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`). Lifetimes are not compared: an impl for a
-    /// higher-ranked fn pointer type also matches a fn pointer with `'static` arguments (rustc says `None`).
+    /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`); an impl that constrains lifetimes does
+    /// not apply (`Cx::implements_dyn_reflect`).
     pub fn trait_info_of(&mut self, def: u32, args: &[u32], argn: &[u32], ret: u32) -> R<Option<V>> {
         if self.cx.name_of(def) != "trait_info_of" || !self.cx.path(def).starts_with("core::any::") {
             return Ok(None);
@@ -46,7 +46,7 @@ impl Fx<'_, '_, '_> {
         // always `None`).
         let lid = self.cx.ent(u)[1];
         let autos = !self.cx.list(lid)[concorde_ty::solve_cpu::tcx::dyn_parts(&self.cx.list(lid)).autos].is_empty();
-        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn(t, u) {
+        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn_reflect(t, u) {
             let off = self.cx.vtable(self.b.m, t, u)?;
             self.b.global_addr(p, false, off);
         } else {

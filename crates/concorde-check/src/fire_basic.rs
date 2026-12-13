@@ -560,9 +560,21 @@ impl Chk<'_> {
     }
 
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
+    /// Whether the ADT `def` has a `CoerceUnsized` impl (`Box`, `Rc`, `Pin`, a program's own smart pointer): only such
+    /// an ADT coerces by unsizing what it points at. For any other (`ThinBox<?D>` to `ThinBox<dyn Error>`) the
+    /// coercion is a unification, which decides the variable.
+    fn adt_coerces(&self, def: u32) -> bool {
+        let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
+        let Some(&[a, _, e]) = self.w.tseg.get(tr as usize) else { return true };
+        (a..e).any(|i| {
+            let st = self.w.impls[self.w.tent[i as usize][2] as usize].self_ty;
+            self.s.tcx.kind(st) == tk::ADT && self.s.tcx.ent(st)[1] == def
+        })
+    }
+
     fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] {
+        if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
         let (af, at) = (self.list(ef[2]), self.list(et[2]));
@@ -582,7 +594,7 @@ impl Chk<'_> {
     /// `Box<[T]>`, `Box<S<A16>>` to `Box<S<dyn Tr>>`), so it waits for the source.
     fn waits_for_unsize_source(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[1] != et[1] {
+        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
         let (af, at) = (self.list(ef[2]), self.list(et[2]));
@@ -598,7 +610,7 @@ impl Chk<'_> {
     /// `Box<[T; N]>` to `Box<[T]>` (a smart pointer of an array to the same of a slice).
     fn is_array_unsize_adt(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[1] != et[1] {
+        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
         let (af, at) = (self.list(ef[2]), self.list(et[2]));

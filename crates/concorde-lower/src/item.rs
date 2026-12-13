@@ -63,20 +63,22 @@ impl Cx<'_> {
             };
             let (t, tl) = tl;
             let init = match self.eval_key(Key::item(d, vec![]), t) {
-                // A thread-local's template has no relocations.
-                Ok(v) if !v.ptrs.is_empty() => {
-                    failed.push((d, "its initial value holds a pointer".into()));
-                    None
-                }
                 Ok(v) => Some(v),
                 Err(e) => {
                     failed.push((d, e));
                     None
                 }
             };
-            let init = init.filter(|v| v.bytes.iter().any(|&x| x != 0));
+            let init = init.filter(|v| !v.ptrs.is_empty() || v.bytes.iter().any(|&x| x != 0));
             let i = m.add_tlv(init.as_ref().map(|v| &v.bytes[..]), tl.size, tl.align.min(16));
             self.statics.insert(d, TLV | i);
+            // Its pointers (`&42`, a string) are relocations of the template, which dyld rebases.
+            if let Some(v) = init.filter(|v| !v.ptrs.is_empty()) {
+                let off = m.tlvs[i as usize].off;
+                if let Err(e) = self.relocate_into(m, off, &v, true) {
+                    failed.push((d, e));
+                }
+            }
         }
         failed
     }
@@ -360,6 +362,19 @@ impl Fx<'_, '_, '_> {
     /// computed where it is used, by a call of its initializer).
     pub fn const_evaluated(&mut self, key: Key, t: u32) -> R<Option<V>> {
         let Ok(cv) = self.cx.eval_key(key, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// An inline `const { .. }` block (node `n`, of type `t`) as rustc has it: evaluated at compile time, as an
+    /// anonymous const of this body (`const_evaluated`). `None` when the evaluation fails (it is computed in place).
+    pub fn const_block_evaluated(&mut self, n: u32, t: u32) -> R<Option<V>> {
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_anon(self.tb.def, n, &args, t) else { return Ok(None) };
+        self.cval_value(&cv, t)
+    }
+
+    /// The value `cv` (of type `t`) evaluated at compile time: a constant, or a copy of the data it is placed in.
+    fn cval_value(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, t: u32) -> R<Option<V>> {
         let tl = self.tl(t)?;
         if tl.size == 0 {
             return Ok(Some(V::Zst));
@@ -376,7 +391,7 @@ impl Fx<'_, '_, '_> {
             let s = if ty == TY_I128 { self.konst128(x) } else { self.konst(ty, x as u64) };
             return Ok(Some(V::Sc(s, ty)));
         }
-        let off = self.cx.install(self.b.m, &cv)?;
+        let off = self.cx.install(self.b.m, cv)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         let src = Pl { b: Base::Ptr(p), off: 0, meta: None };

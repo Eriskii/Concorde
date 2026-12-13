@@ -284,6 +284,10 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     for r in &rels[k..] {
         follow(&mut w, r.1);
     }
+    // The thread-local template's pointers are roots too.
+    for r in &m.tdata_relocs {
+        follow(&mut w, r.target);
+    }
     // Functions are taken in the order they were found (the prefetches then have time to arrive).
     let mut next = 0;
     loop {

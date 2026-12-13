@@ -49,7 +49,11 @@ impl Fx<'_, '_, '_> {
             return Ok(Some(self.load_v(out, &rtl)));
         }
         let vt = vals[0].1;
-        let (et, n) = self.lanes(vt)?;
+        // The first argument of `simd_select_bitmask` is an integer or byte array mask (`simd_lanes.rs`).
+        let (et, n) = match self.lanes(vt) {
+            Ok(x) => x,
+            Err(e) => return self.simd_lanes(op, vals, ret)?.map_or(Err(e), |v| Ok(Some(v))),
+        };
         let etl = self.tl(et)?;
         let (esz, ety) = (etl.size, etl.sc.ok_or("simd lane of a non-scalar")?);
         let signed = self.tint(et).is_some_and(|x| x.1);
@@ -160,6 +164,33 @@ impl Fx<'_, '_, '_> {
                 self.b.store(ety, p, x, 0);
                 return Ok(Some(self.load_v(out, &vtl)));
             }
+            // `simd_funnel_shl(a, b, s)`: the high half of `a:b` shifted left by `s % bits`; `_shr`: the low half
+            // of `a:b` shifted right. A shift of zero is `a` (`b`): the other part is shifted in two steps.
+            "funnel_shl" | "funnel_shr" if !float => {
+                let (b, c) = (self.v_place(vals[1].0, &vtl), self.v_place(vals[2].0, &vtl));
+                let bits = crate::expr_ops::bits(ety);
+                let out = self.obj(rtl.size, rtl.align);
+                for i in 0..n {
+                    let (x, y, k) = (self.lane(a, i, esz, ety), self.lane(b, i, esz, ety), self.lane(c, i, esz, ety));
+                    let m = self.konst(ety, bits as u64 - 1);
+                    let s = self.b.bin_new(OP_AND, ety, k, m);
+                    let rest = self.b.bin_new(OP_SUB, ety, m, s);
+                    let one = self.konst(ety, 1);
+                    let d = if op == "funnel_shl" {
+                        let hi = self.b.bin_new(OP_SHL, ety, x, s);
+                        let y1 = self.b.bin_new(OP_LSHR, ety, y, one);
+                        let lo = self.b.bin_new(OP_LSHR, ety, y1, rest);
+                        self.b.bin_new(OP_OR, ety, hi, lo)
+                    } else {
+                        let lo = self.b.bin_new(OP_LSHR, ety, y, s);
+                        let x1 = self.b.bin_new(OP_SHL, ety, x, one);
+                        let hi = self.b.bin_new(OP_SHL, ety, x1, rest);
+                        self.b.bin_new(OP_OR, ety, hi, lo)
+                    };
+                    self.st(out.at(i as u32 * esz), ety, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
             "neg" => {
                 let out = self.obj(rtl.size, rtl.align);
                 for i in 0..n {
@@ -236,11 +267,13 @@ impl Fx<'_, '_, '_> {
             _ => {}
         }
         if let Some(red) = op.strip_prefix("reduce_") {
+            // `simd_reduce_{add,mul}_ordered(x, acc)` starts from `acc`.
+            let start = if red.ends_with("_ordered") && vals.len() > 1 { Some(self.sc(vals[1].0, ety)?) } else { None };
             let red = red.trim_end_matches("_ordered").trim_end_matches("_unordered");
             let acc = self.tmp(ety);
             let first = self.lane(a, 0, esz, ety);
-            self.b.copy(ety, acc, first);
-            for i in 1..n {
+            self.b.copy(ety, acc, start.unwrap_or(first));
+            for i in if start.is_some() { 0 } else { 1 }..n {
                 let x = self.lane(a, i, esz, ety);
                 match red {
                     "add" | "mul" | "and" | "or" | "xor" | "all" | "any" => {

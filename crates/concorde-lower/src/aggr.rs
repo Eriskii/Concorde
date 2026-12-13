@@ -258,6 +258,15 @@ impl Fx<'_, '_, '_> {
         match class {
             lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
                 let ty = tl.sc.ok_or("integer literal of a non-scalar type")?;
+                // An integer literal of a float type (`1f16`, `3f128`): the float of that value.
+                if class == lit::INT && self.is_f16(t) {
+                    return Ok(V::Sc(self.konst(TY_I16, crate::half::f16_bits(val as f64) as u64), TY_I16));
+                }
+                if class == lit::INT && self.is_f128(t) {
+                    let v = self.lit128(n).unwrap_or(val as u128);
+                    let b = crate::quad::float_bits(&v.to_string(), 112, 15).ok_or("f128 literal")?;
+                    return Ok(V::Sc(self.konst128(b), TY_I128));
+                }
                 if ty == TY_F32 || ty == TY_F64 {
                     let f = val as f64;
                     return Ok(V::Sc(

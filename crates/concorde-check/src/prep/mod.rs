@@ -360,7 +360,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             deleg::synth_deleg(dump, &w.resolved, &w.ex, &w.merged_old, &mut facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
-            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &mut sworld, &mut tcx, threads);
+            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
             drop(sp);
             match early {
                 Some((cell, pick)) => {

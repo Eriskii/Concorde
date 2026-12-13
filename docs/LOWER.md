@@ -827,6 +827,70 @@ the same, so a `VaList` passes to C too.
 - **`va_arg`** (the intrinsic behind `VaList::next_arg`): loads the value at the pointer (16-aligned first for a 16-byte
   one) and moves the pointer past it; `va_copy` and `va_end` are their bodies (a copy of the pointer, nothing).
 
+### Compile-time consts and the remaining groups ("lower3", 2026-12-12)
+
+Regression programs `tests/m4/f32`-`f38`, `m5/s02`, `m5/q03`, `m6/u16`, `m7/d31`; checker rules 160-165 in `TYPES.md`.
+
+- **Consts are evaluated at compile time** (`ceval.rs`, `interp.rs`, `item.rs` `const_evaluated`): a use of a const
+  item (or an associated const) is its value as rustc has it, not a call of its initializer. `eval_key` lowers the
+  initializer into a scratch module and runs it with the IR interpreter as before; what comes back is a `CVal`: the
+  bytes and, for each pointer in them, what it points at (`CTarget`: a function by its instance key, a rodata string,
+  a static by def, or memory of its own: a promoted constant, a const heap allocation, a vtable, a `Location`, read
+  recursively). The interpreter's fake addresses are high and region-aligned (`Word::of`), so a word of a value is a
+  pointer exactly when it falls in a region (rustc's evaluation rejects pointer-to-integer conversions). A use places
+  the value in the module (`Cx::install`: an immutable `CONTENT` data item, once per value and module, which the merge
+  keeps once per content across shards, so equal values share an address) and copies it (a scalar without pointers is
+  a `Const`). An evaluation that fails (an unsupported op or import, a trap: what rustc reports as an error) falls back
+  to the call of the initializer and is not tried again (`Scratch::failed`); `CONCORDE_CEVAL_LOG=1` prints the
+  failures, `=2` every value. Std hello: 7,766 evaluations over 16 shards, none failing; lowering time unchanged within
+  noise (35-39 ms under load).
+- **What const evaluation means differently** (`intrinsics.rs` `ceval_intrinsic`, lowered so only in a scratch
+  module, `Scratch::mode`): `const_eval_select` calls its const arm; `const_allocate` is the interpreter's const heap
+  (`#const_allocate`; the fallback body's null remains what a call at run time returns), `const_deallocate` does
+  nothing, `const_make_global` keeps the pointer; `ptr_guaranteed_cmp` (`#guaranteed_cmp`) answers as rustc's
+  evaluator (integers compare; a pointer is not null; two pointers into statics compare by static and offset;
+  anything else is 2, unknown); a promoted zero-sized value is an allocation of its own (`ZST_BASE`), which becomes its
+  alignment again in the value. The interpreter reads statics: each static the scratch code addresses gets its value,
+  evaluated the same way, before the run continues (a static that refers to itself fails and falls back). It runs the
+  `f16` conversion instructions of `half.rs` (`fcvt`, `fmov`).
+- **Inline `const { .. }` blocks** are evaluated at compile time as anonymous consts of their body
+  (`const_block_evaluated`), else where they stand: `ThinBox::new_unsize_zst`'s block allocates its metadata on the
+  const heap (it wrote through null). The flat walk stops at a non-zero-sized const block.
+- **Enum discriminants given by any const expression** (`ty.rs` `fix_discriminants`, before the shards share the
+  ADT table): those the table cannot read from their tokens are evaluated as the anonymous consts the checker made of
+  them (rule 161); the token reader follows a variant named by an earlier one to the nearest written discriminant
+  (`X = Boo::Y as isize * 2, Y = 9`).
+- **Generic const expressions** (`ceval.rs` `eval_consts`): a signature's anonymous const with arguments (rule 162)
+  is evaluated with them, each first made concrete in the instance (`make_array::<{ N * 2 }>()`).
+- **SIMD** (`simd.rs`, `simd_lanes.rs`): ordered reductions start from their accumulator; `simd_scatter` stores its
+  first argument's lanes (it took the mask's lane width: pointer lanes were cut to 32 bits);
+  `simd_select_bitmask` keeps the third argument where a bit is clear and takes an integer or byte-array mask; funnel
+  shifts.
+- **`try_as_dyn`** (`dynobj.rs` `implements_dyn_reflect`): rustc's reflection mode takes only impls that hold for any
+  lifetimes; types here have none, so the selected impl's header is read: a `'static`, a `for<..>` binder or a
+  reference in a fn pointer type makes the answer `None`.
+- **Match guards on or-patterns** (`stmt.rs` `match_arm`): a guarded arm whose pattern is an or-pattern is a candidate
+  per alternative (the guard runs, and its temporaries drop, once for each alternative that matches; the arm is
+  lowered once per alternative). Nested or-patterns under a guard still run it once.
+- **Float patterns and literals** (`pat.rs`, `aggr.rs`): `f128` literal and range patterns compare with
+  compiler_builtins' comparisons (a literal from its text, or exactly from the `f64` when a macro wrote it; a const
+  bound with all 128 bits: it was cut to 64); an integer literal of type `f16` or `f128` (`1f16`) is that float (it
+  was the integer's bits). The flat walk stops at such a literal.
+- **Drop glue of an enum whose `Drop::drop` unwinds** (`drop.rs` `drop_fields`, `Fx::fields_only`): its active
+  variant's fields are still dropped (one drop entry drops the fields without `Drop::drop`); structs had this.
+  `drop-trait-enum` waited forever on a channel whose sender was never dropped.
+- **Thread-locals whose value holds pointers** (`item.rs` `thread_locals`; codegen `ModuleBuf::tdata_relocs`,
+  `macho_fixups::plan_data`, `strip.rs`): the template gets relocations, rebased by dyld like the data image's, and
+  each thread copies it (`#[thread_local] static A: &u8 = &42`).
+- **Not done**: `super let` tail temporaries (`drop/super-let-tail-expr-drop-order`), the let-chain drop
+  comparisons, `issue-90752` and `drop-trait-enum` (timeout); `let-else-drop-order` is a specialization miss in the
+  solver (`ZipImpl::get_unchecked` resolves to its default body); `ptr_fragments` is a checker inference of
+  `&mut x as *mut _ as *mut _` (the casts' variables unified); `mir_raw_fat_ptr` needs promoted constants of runtime
+  functions evaluated at compile time and shared by content (`&0u8` twice is one address in rustc); const parameters
+  of non-scalar types (`adt_const_params`: `shuffle.rs`, `monomorphize-shuffle-index`, `slice-const-param`); inherent
+  impls that differ only in a const argument (`impl Foo<true>` and `impl Foo<false>`: the checker picks the first);
+  static initializers still run before `main` rather than being data.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
@@ -836,7 +900,7 @@ the same, so a `VaList` passes to C too.
   `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
   (`unwind.rs`: a catching landing pad), `abort`, `unreachable`, `assume`, `likely`,
   `black_box`, and
-  `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
+  `const_eval_select` picking the runtime arm; its const arm in const evaluation). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
 - **`FnPtr::addr`** (`call.rs`, `shim_call`, builtin `fn_ptr_addr`; 2026-12-12, "complete2"): the solver's builtin
   `FnPtr` candidate of a fn pointer resolves `addr` to a shim, which is the pointer itself as `*const ()` (fn pointer

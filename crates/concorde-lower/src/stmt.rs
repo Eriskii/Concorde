@@ -224,7 +224,44 @@ impl Fx<'_, '_, '_> {
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
         for arm in arms {
             let ak = self.kids(arm);
-            let (pat, body) = (ak[0], *ak.last().unwrap());
+            let pat = ak[0];
+            // rustc runs a guard once for each alternative of an or-pattern that matches (`_ | _ if let _ = f() && g`):
+            // each alternative is a candidate of its own, with the guard and, when it holds, the arm.
+            let mut top = pat;
+            while self.nk(top) == k::PAT_PAREN {
+                top = self.kids(top)[0];
+            }
+            if self.fl(arm) & k::F_HAS_GUARD != 0 && self.nk(top) == k::PAT_OR {
+                self.or_link(top);
+                for alt in self.kids(top) {
+                    self.match_arm(arm, alt, pl, sty, origin.clone(), dst, end)?;
+                }
+                continue;
+            }
+            self.match_arm(arm, pat, pl, sty, origin.clone(), dst, end)?;
+        }
+        self.b.trap();
+        self.b.block();
+        self.b.place(end);
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    /// Arm `arm` of a match with pattern `pat` (the arm's, or one alternative of it): its test, guard, bindings and
+    /// body (into `dst`, then to `end`); to the next candidate when it does not apply.
+    #[allow(clippy::too_many_arguments)]
+    fn match_arm(
+        &mut self,
+        arm: u32,
+        pat: u32,
+        pl: crate::fx::Pl,
+        sty: u32,
+        origin: Option<crate::pat::Origin>,
+        dst: Option<crate::fx::Pl>,
+        end: Block,
+    ) -> R<()> {
+        let ak = self.kids(arm);
+        let body = *ak.last().unwrap();
+        {
             let next = self.b.new_block();
             self.test_pat(pat, pl, sty, next)?;
             self.push_scope();
@@ -249,10 +286,7 @@ impl Fx<'_, '_, '_> {
             self.goto(end);
             self.b.place(next);
         }
-        self.b.trap();
-        self.b.block();
-        self.b.place(end);
-        Ok(self.finish_result(dst, &tl))
+        Ok(())
     }
 
     /// A match arm's guard `g` (to `next` when false). As in rustc, the arm's by-value bindings name the matched place

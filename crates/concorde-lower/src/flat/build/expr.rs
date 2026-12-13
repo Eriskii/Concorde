@@ -357,7 +357,8 @@ impl Fb<'_, '_, '_> {
         let sc = l.sc;
         let bits = match class {
             lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
-                if sc == NO_SC || sc == TY_I128 as u32 {
+                // (`1f16`: `Fx::lit` makes the float.)
+                if sc == NO_SC || sc == TY_I128 as u32 || self.is_half_or_quad(t) {
                     return Err(bail!());
                 }
                 if sc == TY_F32 as u32 || sc == TY_F64 as u32 {

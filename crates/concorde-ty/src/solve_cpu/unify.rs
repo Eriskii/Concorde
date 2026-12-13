@@ -72,7 +72,12 @@ fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32) -> bool {
         if n > 4096 {
             return true;
         }
-        let x = if x & CONST_TAG != 0 { continue } else { shallow(tcx, st, x) };
+        // A const: the arguments of an `UNEVAL` (a generic signature's anonymous const) may hold the variable.
+        if x & CONST_TAG != 0 {
+            stack.extend(tcx.uneval_args(x));
+            continue;
+        }
+        let x = shallow(tcx, st, x);
         if x == UNSET || x == 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
             continue;
         }

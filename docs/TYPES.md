@@ -1434,11 +1434,41 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
    `poll_fn` polls it the same way, so the existing `.await`, closures and coroutines carry it). Flattening has no
    defs: its paths hold placeholders that `resolve_flat` replaces (`Body::wk`).
 
+### Checker-side rules of the const-evaluation groups (agent "lower3", 2026-12-12)
+
+160. **A closure bound by a `let` without a type takes its kind from its body** (`capture.rs`,
+    `expected_kind_applies`): rustc takes an expected kind only from the type expected at the closure expression, so
+    a later `apply(&mut c)` with `F: FnMut` (through `impl FnMut for &mut F`) must not make `let mut c = |x| x + k`
+    `FnMut` (its `Box<dyn Fn>` had a null `call` slot). Other closures keep the kinds the obligations on them demand.
+161. **Enum discriminants are anonymous consts** (`prep/anon.rs`, `prep/bodies.rs`; the expander materializes `DISCR`
+    leaves like `ARRAY_LEN`): a variant whose discriminant is not an expression of literals gets a signature const
+    keyed `(variant, DISCR node)`, checked with the enum's discriminant type (`repr(int)`, else `isize`) as its result.
+    Lowering evaluates those the ADT table could not read from their tokens (`LOWER.md`, "lower3").
+162. **Anonymous consts of generic signatures carry their parameters** (`prep/anon.rs`; `fold.rs`,
+    `fold_uneval_args`): the `UNEVAL` of an array length or const argument in a generic fn's signature (or a generic
+    ADT's field) has the def's identity arguments as its `args`, and every fold goes into them, so substituting the
+    signature at a call gives the const the callee's arguments (`Foo<{ N > 10 }>` of `test::<12>()` is evaluated with
+    `N = 12`; before, it was evaluated in the caller's instance). A const parameter whose argument is still a type
+    variable becomes the error const there as elsewhere (a trait method called through `dyn Foo<N>` is still wrong).
+163. **Only an ADT with a `CoerceUnsized` impl coerces by unsizing its pointee** (`fire_basic.rs`, `adt_coerces`):
+    `ThinBox<?D>` to `ThinBox<dyn Error>` is a unification (it waited for `?D`, then recorded an unsizing that never
+    decided it). `Box`, `Rc`, `Arc`, `Pin` and a program's own smart pointers keep the unsizing rules.
+164. **`<S as Pointee>::Metadata` of a struct is its tail's when the tail is unsized by itself** (`builtin.rs`,
+    `tail_maybe_unsized`): `struct Qux { f: dyn Tr }`, `struct Bar { a: u8, f: [u16] }`, `CStr`. Only a generic
+    argument that may be unsized counted (a concrete `dyn Tr` or `[u8]` has no flags for `maybe_unsized` to see), so
+    those were `()` and `ptr::from_raw_parts::<Qux>` made a thin pointer.
+165. **The occurs checks look into an `UNEVAL`'s arguments** (`unify.rs`, `infer.rs`, `Tcx::uneval_args`), since rule
+    162 puts types there; a fold of them stops at 64 nested levels (a cycle a binding did not see kept folding:
+    `iter().map(|r| r.iter().collect_array()).collect_array()` with `-> [A; N]` overflowed the stack).
+
 ## T5: const eval
 
-Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by
-an interpreter over typed bodies, in rounds, since evaluation can depend on other consts. `const fn` calls are
-evaluated by the same interpreter, with the `const_eval_select` / `const_heap` intrinsics std needs.
+Array lengths, const generic arguments, enum discriminants that need it, consts and inline `const { .. }` blocks are
+evaluated at compile time (`concorde-lower` `ceval.rs`, `LOWER.md`, "lower3"): the initializer is lowered with the
+ordinary lowering into a scratch module and run by the IR interpreter (`interp.rs`), lazily lowering what it calls;
+`const_eval_select` takes its const arm there, `const_allocate` allocates on a const heap, `ptr_guaranteed_cmp`
+answers as rustc's evaluator. The value comes back with its pointers (`CVal`) and is placed as data where it is used.
+Static initializers still run before `main` (their values are evaluated at compile time only when a const reads them).
 
 ## Layout (feeds concorde-mir)
 

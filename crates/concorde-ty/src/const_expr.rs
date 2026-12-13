@@ -30,7 +30,8 @@ struct P<'a> {
     name: &'a dyn Fn(&str) -> Option<i128>,
 }
 
-fn prec(op: &str) -> Option<u8> {
+/// Binding power of a binary operator.
+pub(crate) fn prec(op: &str) -> Option<u8> {
     Some(match op {
         "|" => 1,
         "^" => 2,

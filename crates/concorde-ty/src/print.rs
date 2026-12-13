@@ -89,7 +89,8 @@ impl<'a> Printer<'a> {
         s
     }
 
-    fn arg_list(&self, elems: &[u32], open: &str, close: &str, out: &mut String) {
+    /// `open`, the elements separated by `, `, `close`; nothing for no elements.
+    pub(crate) fn arg_list(&self, elems: &[u32], open: &str, close: &str, out: &mut String) {
         self.kids_at(elems, 0, open, close, out, &[]);
     }
 

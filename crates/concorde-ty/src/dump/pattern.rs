@@ -8,6 +8,7 @@
 //! initializer is evaluated the same way with `+ - * / % << >> & | ^` and parentheses.
 
 use super::Dump;
+use crate::const_expr::prec;
 use crate::consts::tk;
 use concorde_resolve::consts::{NONE, dk};
 use concorde_syntax::ast;
@@ -96,19 +97,6 @@ fn scope_module(d: &Dump, node: u32) -> u32 {
 struct Cx<'a, 'b> {
     d: &'b Dump<'a>,
     scope: u32,
-}
-
-/// Binding power of a binary operator.
-fn prec(op: &str) -> Option<u8> {
-    Some(match op {
-        "|" => 1,
-        "^" => 2,
-        "&" => 3,
-        "<<" | ">>" => 4,
-        "+" | "-" => 5,
-        "*" | "/" | "%" => 6,
-        _ => return None,
-    })
 }
 
 impl Cx<'_, '_> {

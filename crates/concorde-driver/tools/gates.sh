@@ -38,6 +38,7 @@ for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
     line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
     echo "$set: ${line:-no summary line (see $OUT/$set.log)} $(grep -E '^  FAIL' "$OUT/$set.log" | awk '{print $2}' | tr '\n' ' ')"
+    echo "$line" | awk '{exit !($1 == "passed" && $2 == $4)}' || fail=1
 done
 
 tripped
@@ -86,5 +87,11 @@ case "$gpu_tests$det$cg" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1
 echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (front_timing --digest lines hashed; see $OUT/digest.log)"
+# Every program built by both compilers is 1-2 GB a run (gate runs filled the disk once): when every gate passed, only
+# the logs stay, unless CONCORDE_GATES_KEEP is set.
+if [ "$fail" = 0 ] && [ -z "${CONCORDE_GATES_KEEP:-}" ]; then
+    for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11; do rm -rf "$OUT/$set"; done
+    rm -rf "$OUT/a" "$OUT/b" "$OUT/t4" "$OUT/flat-hello"
+fi
 tripped
 exit "$fail"

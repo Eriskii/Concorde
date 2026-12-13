@@ -83,6 +83,10 @@ non-negotiable.
   minutes). Use `/bin/ls` (or `find`) in commands.
 - **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
   wipes `/private/tmp`).
+- **Disk:** the disk filled up on 2026-12-13 (agents' scratch folders had reached ~180 GB; a gate run's binaries are
+  1-2 GB, a full extra release build several GB). Reuse one gates directory (`gates.sh` now deletes the binaries of a
+  passing run), delete probe and baseline builds when you have your numbers, and check `df -h /System/Volumes/Data`
+  before making another full build. Never delete what another agent's process is using.
 - **The user runs no commands.** Don't ask them to.
 
 ## Quality bar

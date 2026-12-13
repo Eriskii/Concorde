@@ -2,7 +2,7 @@
 //! `resolve_headers`. Not the twin of a kernel: `concorde-check` resolves the callee of each fn delegation (`reuse
 //! path`, `prep/deleg.rs`) with it, a path the header pass leaves alone (it is not a type path). It resolves as the body
 //! resolver resolves the paths in the header of an item declared in a body: the items and `use`s of the blocks around
-//! the item (innermost first), then the item's generics and its module.
+//! the item (innermost first, up to a module declared in a body), then the item's generics and its module.
 
 use super::bodies::{Arena, BODY_BLOCKS, kk};
 use super::look::Tab;
@@ -40,6 +40,10 @@ pub fn resolve_item_path(r: &Resolved, a: &Arena<'_>, item: u32, path: u32, extr
         f += 1;
         if f > fuel::UP {
             o |= ovf::FUEL;
+            break;
+        }
+        // A module declared in a body starts a new scope: the blocks around it are not.
+        if a.kind(q) == kk(k::MOD) {
             break;
         }
         if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, &mut m) {

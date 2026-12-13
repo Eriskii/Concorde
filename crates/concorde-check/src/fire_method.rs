@@ -1,7 +1,7 @@
 //! `recv.name::<..>(args)`: probe once the receiver's head is known, then instantiate the method.
 
 use crate::ast::k;
-use crate::cx::{Callee, Chk};
+use crate::cx::{Callee, Chk, pk};
 use crate::fire::Fire;
 use concorde_ty::consts::tk;
 use concorde_ty::print::Printer;
@@ -83,7 +83,9 @@ impl Chk<'_> {
         // The method's obligations go first, so they are selected before the arguments coerce (rustc's
         // `resolve_vars_with_obligations` at each argument): `T: Borrow<?Q>` decides `?Q = T` before `&small_next`
         // (`&&T`) meets `&?Q` in `large_set.contains(&small_next)`, which would make `?Q` the reference.
+        let n0 = self.pend.len();
         self.register_preds(bi, item, &fargs);
+        let n1 = self.pend.len();
         // The arguments are the inputs after the receiver (a splatted `self` is the receiver itself).
         // (A C-variadic method, `extern "C" fn add(&self, a: i32, ap: ...)`, keeps its variadic bit.)
         let full = self.sig_hdr(item);
@@ -92,8 +94,35 @@ impl Chk<'_> {
             _ => 0,
         } | (full & concorde_ty::consts::fnh::VARIADIC);
         self.call_args(bi, g, args, &ins[1..], out, hdr);
+        self.args_wait_for_selection(n0, n1);
         let _ = tk::INFER;
         self.callee.insert(g, Callee { def: item, args: fargs });
         Fire::Done
+    }
+
+    /// An argument whose formal type is a parameter of the method that one of its obligations names as a trait
+    /// argument (`fn join<Separator>(&self, sep: Separator) where Self: Join<Separator>`) waits in phase 0 for the
+    /// obligation's selection to decide it, then coerces (rustc selects the pending obligations before it checks the
+    /// arguments): `als.join(&val_sep)` with `val_sep: String` on a `Vec<String>` whose element type a later round
+    /// decides is `Join<&str>`, and `&String` deref-coerces (clap's `HelpTemplate::spec_vals`). `n0..n1` are the
+    /// method's obligations, the coercion sites follow them.
+    fn args_wait_for_selection(&mut self, n0: usize, n1: usize) {
+        for j in n1..self.pend.len() {
+            let q = self.pend[j];
+            if q.kind != pk::COERCE || q.c != 0 {
+                continue;
+            }
+            let to = self.shallow(q.b);
+            if !self.is_unresolved_var(to) {
+                continue;
+            }
+            let named = (n0..n1).any(|k| {
+                let o = self.pend[k];
+                o.kind == pk::OBLIG && self.list(o.b).into_iter().skip(1).any(|x| self.shallow(x) == to)
+            });
+            if named {
+                self.pend[j].c = 3;
+            }
+        }
     }
 }

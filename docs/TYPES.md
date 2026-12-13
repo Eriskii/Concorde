@@ -878,7 +878,8 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
 220. **`#[rustc_splat]`** (`feature(splat)`; `prep/synth.rs` `synth_splat`, `fire_call.rs` `call_args`, `lower_ty.rs`):
    a splatted input's index + 1 is in its signature's header (`fnh::SPLAT_SHIFT`, bits 2..8; the ABI stays at bit 8),
    so `fn(#[rustc_splat] (u32, i8))` and `fn((u32, i8))` are different types, as in rustc. `synth_splat` marks the fns
-   of the crates that enable the feature (the header kernel leaves parameter attributes alone); a fn pointer type in a
+   of the crates that enable the feature (the header kernel leaves parameter attributes alone; the attributes on inputs
+   are found by `prep/tail.rs` `input_attr_sites` beside the solver world's build); a fn pointer type in a
    body reads the attribute before a parameter's type. At a call (a fn item, a fn pointer, a method, a trait item called
    as a path) the arguments at the splatted input's place, as many as the other inputs leave, are checked against a
    tuple of fresh variables that the input unifies with, so `T: Tuple` is inferred from them (`foo.method(42,
@@ -1915,6 +1916,34 @@ closures' signatures; signatures longer than 12 positions of 10 steps are one `[
     without an explicit binding on the object it stayed rigid ("alias stays rigid" in the layout of syn's
     `punctuated::Iter`'s `next`). The principal and its supertraits are walked (bounded) through `super_projs`.
 
+(Rules 640-659: agent "tail1".)
+
+640. **Autoref specialization waits for the receiver** (`probe.rs`, `trait_status`, `later_trait_fits`): in phase 0,
+    when the only trait candidate at a probe position fits by an ambiguous evaluation (its impl's where-clauses may
+    hold through the receiver's unknowns) and another trait candidate fits a later position (an autoref, a later
+    step), the probe is ambiguous and waits, as rule 465 does for inherent candidates: rustc has checked the receiver
+    before the call. `(&Wrapper(__local_bind0)).try_capture(&mut __capture0)` of `assert!` under `generic_assert`
+    (`core::asserting`: `TryCapturePrintable` for `Wrapper<&E>` where `E: Copy + Debug`, `TryCaptureGeneric` for
+    `&Wrapper<&E>`) took the printable impl for a `Wrapper<?E>` whose `?E` was a `String` one round later, and the
+    lowering found no `Debug` for the capture.
+641. **Pin ergonomics in bodies** (pin_ergonomics; `lower_ty.rs`, `genr.rs`, `fire_basic.rs` `pin_coerce`, `probe.rs`
+    mode 4): `&pin mut T` / `&pin const T` are `Pin<&mut T>` / `Pin<&T>` (`Chk::pin_`), `&pin mut x` borrows as `&mut
+    x` with that type. A coercion site between a reference and a `Pin` of one (`&mut T` to `Pin<&mut T>` or
+    `Pin<&T>`, `&T` to `Pin<&T>`, back, and `Pin<&mut T>` to `Pin<&T>`) unifies the pointees and records no adjustment:
+    `Pin` is a transparent wrapper of the pointer, so lowering keeps the value. The `Unpin` requirement is not checked
+    (rustc rejects such programs). A method probe of a crate with the feature tries `Pin<&T>` for a `Pin<&mut T>`
+    step after the autorefs (rustc's `ReborrowPin`; no adjustment either), so `fn o(self: Pin<&SmartPtr2<Self>>)` is
+    found on a `Pin<&mut SmartPtr2<A>>` (tests/ui `self/arbitrary_self_types_niche_deshadowing.rs`). In a fn's
+    parameter and return types the header kernels lower `&pin` as the plain reference (`OP_REF` reads only the
+    mutability); `prep/pin_sig.rs` rebuilds those signature types with `Pin<..>` around each pinned reference reached
+    through references and parentheses (tests/ui `pin-ergonomics/pin-coercion.rs`). Not done (the splice's
+    `header_pin` fails the build): `&pin` in a field, an alias, a generic argument or an `fn` pointer type, and `&pin
+    mut self`.
+642. **Type ascription** (`type_ascribe!(e, T)`; `concorde-expand` `builtins/types.rs`, `prep/flatten.rs`, `genr.rs`):
+    the expansion `(e) as T` becomes an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`; its type is `T`, unified
+    with `e`'s (rustc's `check_expr_with_hint` and `demand_eqtype`, not a coercion), and lowering reads it as the
+    parenthesized `e` (a place stays a place: `type_ascribe!(v, Vec<u8>) = vec![..]`).
+
 (Rules 420-439: agent "lower5".)
 
 420. **A tuple's expected type reaches it through a borrow, an enclosing tuple and a const's or static's initializer**
@@ -2127,6 +2156,133 @@ corpus (all 46 programs, `cargo_corpus.py`): 32 pass with main adbeec2's binary 
     Iterator>::Item` in core's `spec_fold`, which an impl normalizes). The std graph's results are unchanged
     (`CONCORDE_CHECK_REPEAT` hash); strsim's own bodies are clean (`CONCORDE_TYPE_ERRORS` of the cargo corpus's
     `c14_strsim_heck`). m4 `f80_never_scrutinee_and_ref_item_bounds`.
+665. **Error messages print a closure as `{closure}`** (`errors.rs`, `anon_closures`): a closure's stand-in def is
+    numbered in its chunk before the import renumbers it, by the worker's history, so `{closure def120812}` in a
+    verdict's message (std's `Map<FromFn<{closure ..}>, ..>: Iterator` undecided) differed between runs: gates.sh's
+    check repeats under `CONCORDE_CHAOS` (main's, met at the merge) gave 6 distinct hashes in 6 runs, now 1.
+
+### Real crates, continued (agent "corpus2", 2026-12-13; rules 560-579 are corpus2's)
+
+560. **An array pattern without `..` fixes an array length that is not a value** (`fire_pat.rs`, `PAT_SLICE`; rustc's
+    `check_array_pat_len`, which equates the pattern's array type with the expected one): `tokens.last_chunk()`
+    against `Some([TokenTree::Punct(p), TokenTree::Punct(q)])` (thiserror-impl's `follows_path_sep`) left the callee's
+    `const N` a const variable ("array length of [u8; {const-error}] is not a value"). M4
+    `f62_bool_const_args_slice_pattern_len`. (Const generics are agent "constgen"'s from here on.)
+561. **`true` / `false` as a const argument are `bool` values on both sides** (`lower_ty.rs`, `len_const`; concorde-lower
+    `ceval.rs`, `eval_consts`): the header lowering writes them `[VALUE, bool, 0/1]` (`const_leaf`), a body path's
+    `HasIterator::<false>` (also `{ false }`, braces peeled as the header does) was an anonymous const that unifies
+    with anything, so `HasIterator<false> | HasIterator<true>` matched all four of quote's `BitOr` impls and every
+    `quote!` repetition's `has_iter` stayed a variable ("layout of _" in thiserror's `to_tokens`, `impl_enum`,
+    `fields_pat`). Lowering's value of a `bool` const item or anonymous const is `bool`-typed too (it was `usize`, so
+    `impl Check<true> for Has<true>` did not match `Has<F>`). A const item as the argument is still not evaluated by
+    the checker (`Has::<F> | Has::<T>` stays ambiguous).
+562. **A pattern under a peeled reference waits for the type it matches** (`fire_pat.rs`): rustc resolves the
+    expected type structurally at every peel, so after peeling a known `&` an unknown inner type makes the pattern
+    wait (phase 0 and the first half of phase 1), as deref patterns already did. `match it.peek() { Some(E::A(_)) .. }`
+    on `fields.iter().map(|f| &f.member).peekable()` unified the closure's return variable with `E` (the `Item` under
+    `peek`'s `&`), so the scrutinee was `Option<&E>`, not `Option<&&E>`: the match read a pointer as the discriminant
+    (thiserror-impl's `fields_pat` took the `Named` arm for a tuple variant; the macro host died with SIGBUS).
+563. **Phase 1 runs twice, patterns of an unknown type held in the first** (`round.rs`, `Chk::pat_hold`; the GPU
+    driver's `Stepper` the same): what phase 1 decides about expressions (a closure body's coercion to its return
+    variable, which waits through phase 0 when the body is a reference) comes before a pattern of an unknown type
+    takes its own type, as rustc checks a scrutinee before its patterns. `match it.next() { Some(E::A(_)) .. }` on
+    `iter().map(|f| &f.m)` made the closure return `E`. M4 `f62_pattern_under_peeled_reference`.
+564. **An argument-position `impl Trait` in an associated-type binding of another is a synthetic parameter of its own**
+    (`prep/synth.rs`, `synth_params`): `items: impl IntoIterator<Item = impl Into<OsString>>` (clap_lex's `insert`) has
+    two, the inner after the outer ones; the outer's projection row names the inner parameter (rustc's nested universal
+    `impl Trait`). The inner one stayed an error type ("layout of [{unsupported:impl-trait}; 1]"). M4
+    `f62_nested_impl_trait_args`.
+565. **A type-relative path on a type parameter looks at the traits of its where-clauses first** (`fire_path.rs`,
+    `pathrel_on`, `param_bound_traits`; rustc's inherent candidates from the param env): `T::from(32u8)` with `T:
+    PrimInt` is `NumCast::from`, not the prelude's `From::from` that `impl<T> From<T> for T` also offers (num-bigint's
+    `biguint_shl`: "method not found: .unwrap on T"). M4 `f62_param_bound_items_first`.
+566. **So does a method call on a receiver whose autoderef chain holds a type parameter** (`probe.rs`, `param_cands`):
+    the methods of the parameter's where-clauses (elaborated) are candidates before the traits in scope, with `Self`
+    that parameter (`self.endian()` on `&mut Self` is `<Self as Reader>`, not `<&mut Self as Reader>`). In
+    `TypedValueParser::parse_ref_`'s default body, `self.parse_ref(..)` took `AnyValueParser::parse_ref`, the method of
+    a trait in scope that clap's blanket `impl<P: TypedValueParser<Value = T>> AnyValueParser for P` gives every
+    parser: the default method returned an `AnyValue` where its callers read a `u8` (SIGTRAP). M4
+    `f62_default_method_own_trait`.
+567. **A trait method whose impl only the receiver's unknowns may make apply waits while another trait in scope has a
+    method of that name** (`probe.rs`, `trait_applies`): in phase 0, a pick whose `trait: Ambig` evaluation is not
+    proven, on a receiver with variables, is ambiguous when `tcands` holds another trait. The nested repetition of
+    `quote!` (`$($($a)*)*`) called `quote_into_iter` on `RepInterp<?X>` and took `RepIteratorExt` by value through
+    `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was `&[u8; 2]`, which only `RepAsIteratorExt` takes
+    (tests/ui `proc-macro/quote/basic.rs`; M12 `p19_quote_nested_repetition`).
+568. **An argument whose formal type is a method parameter its obligations name as a trait argument waits for their
+    selection** (`fire_method.rs`, `args_wait_for_selection`; `fire_basic.rs`, `c = 3`): `fn join<S>(&self, sep: S)
+    where Self: Join<S>` with `sep: &String` waits in phase 0 and the first half of phase 1 (rule 563) for `[String]:
+    Join<?S>` to select `Join<&str>`, then deref-coerces (rustc selects pending obligations before it checks the
+    arguments). Unified at once, `?S = &String` made `Output` a `Vec<String>` (clap's `spec_vals`; "Display::fmt for
+    Vec<String>"). M4 `f62_argument_waits_for_selection`.
+569. **From phase 1 on, a reference coercion with an unknown source pointee decides it at once** (`fire_basic.rs`,
+    `unify_now`): the drain takes the last pair first, so of `m.fill(&mut g); m.take(&g)` (`&mut Vec<Id>`, `&[Id]`;
+    both waited through phase 0 for `g = Default::default()`) the later site decided `g` (`[Id]`, clap's
+    `_do_parse`). Now the first site in order does, as rustc checks them. M4 `f62_source_decided_in_order`.
+570. **A non-generic type alias in a field's or signature's type takes the alias's own rewritten type** (`prep/anon.rs`,
+    `Rw::walk`; aliases first, up to four rounds for aliases of aliases): the header lowering expands the alias, so
+    `state: consts::State512` with `type State512 = [u64; STATE_LEN]` had the error const of the alias's length,
+    which the field's own syntax (a path) cannot pair with an `ARRAY_LEN` (sha2: "array lengths of field state do not
+    match its type"). M4 `f62_alias_array_fields`.
+
+571. **References to arrays of different lengths as `if` / `match` arms wait for the expression's expectation**
+    (`fire_basic.rs`, `ref_arm_lub`): rustc's `CoerceMany` coerces them to the expected type (without one they are a
+    mismatch). They wait through phase 0 and the first half of phase 1, where the consumer (an argument's coercion
+    site, `writer.write_all(if first { b"\n" } else { b",\n" })`) decides the `if`'s type; unified with the first arm,
+    `b",\n"` was a `&[u8; 1]` and serde_json's pretty printer lost its newlines. M4 `f62_array_ref_arms_expected`.
+572. **A cast of a fn item to a fn pointer type with holes fills them from the item's signature** (`fire_basic.rs`,
+    `fire_cast`): `field_i as fn(_) -> _` (serde_derive's `deserialize_seq`) left the output a variable when the
+    item was not generic. M4 `f62_fn_pointer_cast_holes`.
+573. **`?` on a `Result` whose error type is unknown, in a fn whose error type is known, registers `F: From<E>`**
+    (`fire_basic.rs`, `fire_try`; rustc's `FromResidual` impl for `Result`): its selection decides `E` when one impl
+    applies (`impl<T> From<T> for T` for a rigid `M::Error`; the reservation impl `From<!>` is no candidate).
+    serde's derived `visit_map` writes `missing_field("x")?`. M4 `f62_question_mark_from_selection`.
+574. **A solver binding that is a projection without parameters is normalized before it is applied** (`sig.rs`,
+    `norm_open_aliases`): the trait argument of `impl<A: Arr> Extend<A::Item> for TinyVec<A>` binds `<[u8; 4] as
+    Arr>::Item`, which an integer variable met as a type that is no integer (`t.extend([4, 5, 6])` took `[i32; 3]`,
+    and `Vec::extend` had no impl for it: SIGTRAP in tinyvec). M4 `f62_alias_trait_arg_binding`.
+
+
+### Real crates, third round (agent "corpus3", 2026-12-13; rules 700-719 are corpus3's)
+
+700. **An evaluation that leaves impl parameters open is ambiguous while the goal has inference variables**
+    (concorde-ty `solve_cpu/step_trait.rs`, `step_cand.rs` `cand_answer`): a lone impl whose evaluation is ambiguous,
+    or holds with an impl parameter bound only to a variable of the candidate (a projection of the goal's variables,
+    `<?I as Stream>::Token`, normalized to one), was an error (`Why::Unbound`), which the method probe read as "not
+    applicable". With variables in the goal it is now `Ambig` with the candidate's bindings of the goal's variables
+    (rustc's ambiguous evaluation); without, it stays the error (T1 lowered something short). winnow's tuple impl
+    `Parser<I, (O1, O2), E> for (P1, P2)` with `P1` the opaque type of `opt(b"..")` or `opt(one_of(..))`: toml_edit's
+    `(..).void()` and `(..).take()` were "method not found". M4 `f90_ambiguous_open_impl_params`.
+701. **`?` waits for a closure's return type** (`fire_basic.rs`, `fire_try`): when the operand is a `Result` whose
+    error type is unknown and the target (the closure's return type) is still a variable, the item waits through
+    phase 0, then meets the target's error type (directly, or through `F: From<E>`, rule 573), as rustc's
+    `FromResidual` obligation waits for the return type. winnow's `dispatch!` closure (`let c = peek(any)
+    .parse_next(i)?; match c { .. }`, arms of `Result<_, ErrMode<ContextError>>`) left `Result<u8, _>`. M4
+    `f90_try_in_closure_waits`.
+702. **An opaque type's environment has its supertraits' bindings, and autoderef steps through its `Deref` bound**
+    (concorde-ty `solve_cpu/opaque.rs`, `env_with_opaques`, as `env.rs` elaborates where-clauses with `super_projs`;
+    `fire_basic.rs`, `deref_step`): zerocopy's `fn as_byte_slice(&self) -> &impl ByteSlice` with `trait ByteSlice:
+    Deref<Target = [u8]>`: `b.deref().as_ptr()` was "method not found: .cast on _" (rand_chacha through ppv-lite86,
+    zerocopy) and `b.len()` found nothing. M4 `f90_opaque_supertrait_binding`.
+703. **An impl header's array length that names a const item** (`prep/anon.rs`, `len_item`, `item_value`): the header
+    lowering leaves `impl From<Hash> for [u8; OUT_LEN]` an error const (the header resolver has no `Res` for the
+    tokens of an `ARRAY_LEN` leaf), so the impl took no part in selection and its items' `Self`, `&self` had no
+    layout (blake3: "layout of [u8; {unsupported:const-expr}]"). The leaf's one identifier is looked up as a value
+    entry of the impl's module (a `use`d name is one; glob imports and preludes are not looked at); the const's value
+    when its initializer is one of literals, else `[UNEVAL, item, 0, CONST_ITEM]`. Impls are rewritten before the
+    other defs, and `Self` paths and the self parameters of their items take the new self type. M4
+    `f90_impl_header_const_len`.
+704. **A reference coercion with an unknown source pointee waits through the first half of phase 1 too**
+    (`fire_basic.rs`, `fire_coerce`): the closure bodies that waited through phase 0 for their return types (a
+    reference body) decide them there first, and what depends on them is typed before the coercion takes the
+    target's pointee (rule 569 then decides in order in the second half). displaydoc's `display`: `let joined =
+    literals.map(|lit| ..).collect::<Option<Vec<_>>>()..join(" ")` over `attrs.iter().map(|attr| &..)` knew `joined`
+    only after the inner closure's body met its return type, and `LitStr::new(&joined, span)` made it a `str` ("fat
+    pointer value of type &str is Sc"; the macro host of every crate using displaydoc trapped). M4
+    `f90_ref_coercion_after_closures`.
+705. **A trait declared in a const's or static's body is in scope in the items beside it** (`prep/mod.rs`,
+    `body_traits`, as for a fn's body): displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
+    for E { .. a.__displaydoc_display() .. } }` was "method not found". M4 `f90_trait_in_const_body`.
 
 ## T5: const eval
 

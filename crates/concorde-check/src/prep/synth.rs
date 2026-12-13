@@ -79,6 +79,9 @@ fn assoc_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32) -> Op
 /// How deep associated-type bounds nest (`I: Iterator<Item: IntoIterator<IntoIter: Clone>>` is 2).
 const MAX_ASSOC_BOUND_DEPTH: u32 = 4;
 
+/// Synthetic parameters of one fn's argument-position `impl Trait`s, nested ones included (a bound on the walk).
+const MAX_NESTED_IMPLS: usize = 64;
+
 /// The trait-ref list of the bound `b` (`[Self, args..]`) with `self_ty` for `Self`, and for the defaults that are
 /// `Self` (`Rhs = Self`): the header lowering gives a bound without a self type of its own (in `impl Trait`, in an
 /// associated-type bound) the error type there.
@@ -328,16 +331,38 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         }
         let explicit = f.param_defs.get(&d).map_or(0, |v| v.len()) as u32;
         let own_off = w.gen_total[d as usize].saturating_sub(w.gen_own[d as usize]);
-        if w.gen_own[d as usize] < explicit + impls.len() as u32 {
-            w.gen_own[d as usize] = explicit + impls.len() as u32;
+        // An `impl Trait` in an associated-type binding of another (`impl IntoIterator<Item = impl Into<OsString>>`,
+        // clap_lex's `insert`) is a synthetic parameter of its own, after the outer ones, that the binding names
+        // (rustc's nested universal `impl Trait`). `order[j]` is the node of parameter `j`, `inner[j]` the slots of
+        // the ones written in its bindings, in order.
+        let mut order: Vec<u32> = impls.clone();
+        let mut inner: Vec<std::ops::Range<usize>> = vec![];
+        let mut q = 0;
+        while q < order.len() && order.len() < MAX_NESTED_IMPLS {
+            let start = order.len();
+            impl_nodes(dump, order[q], &mut order);
+            inner.push(start..order.len());
+            q += 1;
+        }
+        inner.resize(order.len(), 0..0);
+        if w.gen_own[d as usize] < explicit + order.len() as u32 {
+            w.gen_own[d as usize] = explicit + order.len() as u32;
             w.gen_total[d as usize] = own_off + w.gen_own[d as usize];
             f.gen_total[d as usize] = w.gen_total[d as usize];
         }
-        let mut repl: Vec<u32> =
-            (0..impls.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
+        let params: Vec<u32> =
+            (0..order.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
+        let mut repl: Vec<u32> = params[..impls.len()].to_vec();
         let mut rows: Vec<Pred> = vec![];
-        for (j, &im) in impls.iter().enumerate() {
-            rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
+        for (j, &im) in order.iter().enumerate() {
+            let mut own = bound_rows(dump, &paths, w, tcx, im, params[j], fn_once_output, ppk::TAG_PRED, 0);
+            if !inner[j].is_empty() {
+                let mut next = 0;
+                for r in own.iter_mut().filter(|r| r.kind == ppk::PROJ) {
+                    r.b = replace_in_order(tcx, r.b, leaf, &params[inner[j].clone()], &mut next);
+                }
+            }
+            rows.extend(own);
             // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
             // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
             // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
@@ -359,7 +384,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             if !explicit {
                 let tr = sizedness[relaxed as usize];
                 if tr != u32::MAX {
-                    let la = tcx.intern_list(&[repl[j]]);
+                    let la = tcx.intern_list(&[params[j]]);
                     rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
                 }
             }
@@ -392,7 +417,8 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
 /// `async fn f(..) -> T` and `gen fn f(..) -> T` return an opaque `impl Future<Output = T>` (`impl Iterator<Item =
 /// T>`): its hidden type is the body's, an `async move` (`gen move`) block (`flatten_fn`, `coroutine.rs`). The header
 /// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
-pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx) {
+/// `sites`: `tail::async_sites(dump)`.
+pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
     let size = dump.c.parsed.ast.size.as_slice();
     let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
     let (iter, item) =
@@ -405,10 +431,7 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
         return;
     }
     let impl_sym = f.impl_sym;
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
-            continue;
-        }
+    for def in sites.iter().map(|&i| &dump.defs[i as usize]) {
         let fl = dump.flags(def.node);
         let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
             (true, false) => (fut, output),
@@ -476,30 +499,30 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx)
 
 /// `#[rustc_splat]` inputs (`feature(splat)`): in the crates that enable the feature, a fn whose parameter (or `self`)
 /// carries the attribute gets that input's index in its signature's header (`fnh::SPLAT_SHIFT`), which calls read
-/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone.
-pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
+/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone. `sites`:
+/// `tail::input_attr_sites(dump)`.
+pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[(u32, u32, u32)]) {
     let crates: Vec<u32> = (0..f.crate_features.len() as u32)
         .filter(|&k| f.crate_features[k as usize].iter().any(|x| x == "splat"))
         .collect();
     if crates.is_empty() {
         return;
     }
-    let is_splat =
-        |n: u32| dump.kind(n) == k::ATTR && f.syms.get(dump.payload(n) as usize).is_some_and(|s| s == "rustc_splat");
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || !crates.contains(&def.krate) {
+    let is_splat = |sym: u32| f.syms.get(sym as usize).is_some_and(|s| s == "rustc_splat");
+    // The first splatted input of each fn (the sites are in def order, inputs ascending).
+    let mut last = u32::MAX;
+    for &(di, i, sym) in sites {
+        let def = &dump.defs[di as usize];
+        if di == last || !crates.contains(&def.krate) || !is_splat(sym) {
             continue;
         }
-        let Some(params) = dump.children(def.node).into_iter().find(|&c| dump.kind(c) == k::PARAMS) else { continue };
-        let ps: Vec<u32> =
-            dump.children(params).into_iter().filter(|&c| matches!(dump.kind(c), k::PARAM | k::SELF_PARAM)).collect();
-        let Some(i) = ps.iter().position(|&p| dump.children(p).into_iter().any(is_splat)) else { continue };
+        last = di;
         let sig = w.ty_of[def.id as usize];
         if sig == 0 || tcx.kind(sig) != tk::FN_PTR || i + 1 > 0x3F {
             continue;
         }
         let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
-        l[0] = (l[0] & !fnh::SPLAT_MASK) | ((i as u32 + 1) << fnh::SPLAT_SHIFT);
+        l[0] = (l[0] & !fnh::SPLAT_MASK) | ((i + 1) << fnh::SPLAT_SHIFT);
         let nl = tcx.intern_list(&l);
         w.ty_of[def.id as usize] = tcx.mk(tk::FN_PTR, nl, 0);
     }

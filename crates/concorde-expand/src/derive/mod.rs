@@ -67,14 +67,21 @@ fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
                 start = a.tok_hi[c] as usize;
             }
         }
+        // Outside generic arguments too: petgraph's `Null: Nullable<Wrapped = E> = Option<E>`.
         let mut end = hi;
         let mut i = start;
+        let mut angle = 0u32;
+        let punct = |i: usize, c: u8| ex.toks.kind[i] == kind::PUNCT && ex.toks.aux[i] == c as u32;
         while i < hi {
             if kind::is_open(ex.toks.kind[i]) {
                 i = group_end(&ex.toks.view(), i, hi) + 1;
                 continue;
             }
-            if ex.toks.kind[i] == kind::PUNCT && ex.toks.aux[i] == b'=' as u32 {
+            if punct(i, b'<') {
+                angle += 1;
+            } else if punct(i, b'>') && !(i > start && punct(i - 1, b'-')) {
+                angle = angle.saturating_sub(1);
+            } else if punct(i, b'=') && angle == 0 {
                 end = i;
                 break;
             }

@@ -295,7 +295,7 @@ impl Chk<'_> {
             }
             let r = c.resolve(t);
             let r = c.norm_now(bi, r);
-            Printer::new(c.s.tcx.view(), c.f).ty(r)
+            anon_closures(Printer::new(c.s.tcx.view(), c.f).ty(r))
         };
         let path = |c: &Self, d: u32| c.f.paths.get(d as usize).cloned().unwrap_or_else(|| format!("def{d}"));
         match e.kind & !ek::LENIENT {
@@ -339,6 +339,25 @@ impl Chk<'_> {
             k => ek::NAMES.get(k as usize).copied().unwrap_or("?").to_string(),
         }
     }
+}
+
+/// `{closure def120812}` printed as `{closure}`: a closure's stand-in def is numbered in its chunk before the import
+/// renumbers it, by the worker's history, so the number differs between runs (a verdict's message is a result, which
+/// must not depend on timing: gates.sh's check repeats with `CONCORDE_CHAOS`).
+fn anon_closures(s: String) -> String {
+    const PAT: &str = "{closure def";
+    if !s.contains(PAT) {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find(PAT) {
+        out.push_str(&rest[..i]);
+        out.push_str("{closure");
+        rest = rest[i + PAT.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether type `t` holds a construct the header lowering left unsupported: `tf::HAS_UNSUPPORTED` (the GPU's

@@ -37,6 +37,7 @@ mod rss;
 mod rustc;
 mod score;
 mod sig;
+mod tables;
 
 concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
 
@@ -375,6 +376,8 @@ fn main() {
         // SAFETY: ends the launcher, which started nothing else.
         unsafe { libc::_exit(code) };
     }
+    // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
+    concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
     let main_ns = concorde_cpu::trace::uptime_ns();
     // A report on stderr if the process dies of a fault (`CONCORDE_CRASH_TRACE=1` names the frames).

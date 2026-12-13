@@ -284,7 +284,7 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     let p = self.v_place(v, &tl);
-                    let a = self.addr_as(p, crate::coro_live::EV_USE);
+                    let a = self.addr_deferred(p, crate::coro_live::EV_USE);
                     let (n, each) = match c.split_once('x') {
                         Some((_, n)) => {
                             (n.parse::<u8>().map_err(|_| "bad class")?, tl.size / n.parse::<u32>().unwrap())

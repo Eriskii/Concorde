@@ -56,19 +56,18 @@ impl Base {
     }
 }
 
-/// A copy of the base module `m` in a module of capacity `caps` (a shard's starting point).
+/// A shard's starting point from the base module `m`, in a module of capacity `caps`: the base's function ids are
+/// taken (`n_funcs`), its images, imports, relocations and thread-locals copied, but none of its ops or blocks. A shard
+/// only appends functions, and no function names a block of another, so the shard's ops and blocks start at 0 and the
+/// merge places them after the base's (to the merge, a shard's base has no ops or blocks). A base of another build's
+/// whole module (`prior.rs`) is not copied a function at a time per shard.
 pub fn fork(
     ctx: &concorde_gpu::MetalContext,
     m: &ModuleBuf,
     caps: concorde_codegen::ir::Caps,
 ) -> Result<ModuleBuf, String> {
     let mut n = ModuleBuf::new(ctx, caps)?;
-    n.ops.as_mut_slice()[..m.n_ops].copy_from_slice(&m.ops.as_slice()[..m.n_ops]);
-    n.func_first_op.as_mut_slice()[..m.n_funcs].copy_from_slice(&m.func_first_op.as_slice()[..m.n_funcs]);
-    n.block_first_op.as_mut_slice()[..m.n_blocks].copy_from_slice(&m.block_first_op.as_slice()[..m.n_blocks]);
-    n.n_ops = m.n_ops;
     n.n_funcs = m.n_funcs;
-    n.n_blocks = m.n_blocks;
     n.entry_func = m.entry_func;
     n.bound_words = m.bound_words;
     n.rodata = m.rodata.clone();
@@ -439,6 +438,11 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                 OP_BR => op.a = block(op.a),
                 OP_JMPNZ | OP_JMPZ => op.b = block(op.b),
                 OP_JMP_EQ..=OP_JMP_SLE => op.d = block(op.d),
+                // The address an import is bound to (an extern static): an import as a `CallExt`'s.
+                OP_GLOBALADDR if op.flags & 7 == 2 => {
+                    op.a = imports[op.a as usize];
+                    exts.push(new_op + k as u32);
+                }
                 OP_GLOBALADDR => {
                     addrs.push(new_op + k as u32);
                     // A data address is a reference; its merged offset comes in `point_data`.

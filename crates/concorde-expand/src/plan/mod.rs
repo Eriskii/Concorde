@@ -28,6 +28,9 @@ pub const MAX_FUEL: u32 = 1 << 24;
 pub const VF_PATH_PREFIX: u32 = 1;
 /// Flag of `T_VAR`: an empty `vis` fragment here is written as an empty invisible group (`compile::transcriber`).
 pub const VF_EMPTY_GROUP: u32 = 2;
+/// Flag of `T_VAR`: the variable is followed by `<` (`1 as $t << n`): a `ty` fragment there keeps rustc's invisible
+/// group, so the `<` cannot open generic arguments of its last segment.
+pub const VF_LT_AFTER: u32 = 4;
 
 /// A function body that the transcriber left out (`T_BODY` with deferral on): the output holds the two braces, and
 /// this says how to produce what goes between them. See `driver::defer`.
@@ -223,11 +226,17 @@ fn run(
         match op(&i) {
             T_COPY => ok!(p.copy(P_COPY_DEF, i[1], i[2], ctx_base + i[3])),
             T_VAR => {
-                let [lo, hi] = match tab.lookup(prog, i[1], &idx[..depth]) {
+                let [lo, mut hi] = match tab.lookup(prog, i[1], &idx[..depth]) {
                     Ok(r) => r,
                     Err(e) => return lookup_err(e),
                 };
                 let fk = prog.bind_info(arm, i[1]).frag;
+                // An empty `vis` another macro passed on (`VF_EMPTY_GROUP`, the invisible group `skip_vis` matched) is
+                // empty again: nothing (pin-project-lite's `$proj_vis fn project` of a private struct), or a new group
+                // before a closing delimiter.
+                if fk == FK_VIS && hi == lo + 2 && wrap::empty_group(t, lo as usize) {
+                    hi = lo;
+                }
                 let w = wrap_for(fk, flags(&i), t, lo as usize, hi as usize);
                 let at = lo.min(t.len() as u32 - 1);
                 match w {

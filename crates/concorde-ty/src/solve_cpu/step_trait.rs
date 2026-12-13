@@ -178,7 +178,14 @@ impl Solver<'_> {
         let env = key.0[2];
         if let Some(a) = e {
             // Parameters nothing determined (T1 does not lower associated bounds like `I: Iterator<Item: Tr<X = U>>`).
+            // With inference variables in the goal that is only ambiguous, as rustc's evaluation is, and the
+            // candidate's bindings of the goal's variables stand (rule 700): winnow's `(P1, P2): Parser<?I, ?O, ?E>`
+            // with `P1` the opaque type of `opt(b"..")`, whose output `<I as Stream>::Slice` waits for `?I`, leaves
+            // the impl's `O1` open (toml_edit's `(..).void()` was "method not found").
             if a.status == Status::Ambig && self.tcx.list(a.args).contains(&UNSET) {
+                if goal.iter().any(|&x| self.tcx.arg_flags(x) & crate::consts::tf::HAS_INFER != 0) {
+                    return Step::Done(Answer { flags: 0, ..a });
+                }
                 return Step::Done(Answer::err(Why::Unbound));
             }
         }

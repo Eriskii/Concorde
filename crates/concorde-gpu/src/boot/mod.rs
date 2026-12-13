@@ -2,8 +2,9 @@
 //!
 //! Device creation is the largest fixed cost of a cold run (about 6 ms hot and 13 ms on an idle machine with
 //! `select_device`; 20 and 38 ms with `MTLCreateSystemDefaultDevice`) and the GPU can do nothing before it. This
-//! module starts it on a thread of its own from a constructor that runs right after dyld, before `main`, together
-//! with:
+//! module makes a thread for it in a constructor that runs right after dyld's image initializers, before `main`, and
+//! the thread starts at `main` (`main_entered`: work on another thread while dyld still runs initializers races it,
+//! `threads.rs`), together with:
 //!
 //! - four helper threads that prime system services device creation would otherwise wait for in turn (`helpers`:
 //!   1.7 ms hot, 3 ms idle),
@@ -23,6 +24,7 @@
 //! ```ignore
 //! concorde_gpu::boot_at_start!(concorde_gpu::all_specs); // top level of the binary; the argument is optional
 //! fn main() {
+//!     concorde_gpu::boot::main_entered(); // the boot threads start their work
 //!     // ... read files, lex on the CPU: the device is being created meanwhile ...
 //!     let mut ctx = concorde_gpu::MetalContext::empty()?; // blocks until the boot device exists
 //!     concorde_gpu::register_all(&mut ctx)?;
@@ -108,13 +110,23 @@ pub fn is_started() -> bool {
     STARTED.load(Ordering::Acquire)
 }
 
-/// Starts boot if nobody has: the device thread first, then the helper tasks. Returns immediately. Idempotent.
+/// Starts boot if nobody has: the device thread first, then the helper tasks. Returns immediately. Idempotent. Also
+/// lets the threads the constructor made run (`main_entered`): it is only called after `main`.
 pub fn start() {
+    threads::open_gate();
     start_with(None);
 }
 
+/// Called first thing in `main` by a binary with `boot_at_start!`: the threads the constructor made start their work
+/// (device creation, the helper tasks) now, when dyld has finished starting the process (`threads.rs`, "The gate").
+/// Without the call they start at the first `start`, `device`, `prewarm` or `pump_start`.
+pub fn main_entered() {
+    threads::open_gate();
+}
+
 /// The constructor entry point of `boot_at_start!`: boots unless `CONCORDE_BOOT=0` or `when` says the run will not use
-/// the GPU.
+/// the GPU. The boot threads are made here but do their work only from `main` on (`main_entered`; `threads.rs`, "The
+/// gate").
 #[doc(hidden)]
 pub fn __ctor(specs: Option<SpecsFn>, when: Option<fn() -> bool>) {
     concorde_cpu::crash::install_early();

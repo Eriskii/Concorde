@@ -26,10 +26,16 @@ CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 # script dependency with a `let` struct pattern (memoffset), a static's length naming a const of its fn (crossbeam),
 # arrays without an expectation (either), an 8064-element static (unicode-ident), `Lazy<T, F>`'s deref obligation
 # (once_cell), and a `Log` impl (log); and (agent "pm2") a proc-macro crate (its manifest under rustc's dylib name, the
-# program's build with its macro host).
+# program's build with its macro host); and (agent "corpus2") syn-based derives in macro hosts (thiserror, serde_derive
+# with serde and serde_json), clap's builder, num-bigint and tinyvec; and (agent "corpus3") nom's 44-parameter tuple impls,
+# rayon's thread pool, rand_chacha (zerocopy's opaque `&impl ByteSlice`), blake3 (an impl header's const length),
+# petgraph with ordered-float (derive defaults with bindings, `self.0.$method`), smallvec's unions with arrayvec, and
+# env_logger.
 GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", "c02_ryu", "c03_memchr", "c05_bitflags",
         "c06_either", "c10_hashbrown", "c12_hex_base64", "c15_unicode", "c16_once_cell_lazy_static", "c26_log",
-        "p01_proc_macro"]
+        "p01_proc_macro", "p01_thiserror", "p02_serde_derive", "c30_serde_json", "c33_clap", "c31_num_bigint",
+        "c18_tinyvec", "c25_nom", "c37_rayon", "c43_rand_chacha", "c45_blake3", "c55_petgraph_ordered_float",
+        "c53_smallvec_arrayvec", "c48_env_logger"]
 
 
 def cargo_path():

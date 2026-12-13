@@ -305,7 +305,7 @@ impl<'w> Solver<'w> {
                 continue;
             }
             if steps >= self.cfg.step_budget {
-                self.stats.overflows += 1;
+                self.stats.note_overflow(false);
                 self.mark(super::probe::rf::OVER);
                 for &s in &stack {
                     if self.nodes[s as usize].st != St::Done {
@@ -336,7 +336,7 @@ impl<'w> Solver<'w> {
                             continue;
                         }
                         if stack.len() >= self.cfg.max_depth {
-                            self.stats.depth_overflows += 1;
+                            self.stats.note_overflow(true);
                             self.mark(super::probe::rf::OVER);
                             self.finish(c, Answer::err(Why::Depth));
                             self.nodes[c as usize].cyc = true;

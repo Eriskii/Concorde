@@ -29,7 +29,7 @@ concorde_resolve::twin::resolve_item_path(&Resolved, ..)         a value path in
 | input | meaning | who produces it |
 | --- | --- | --- |
 | `ArenaView` | `head, parent, size, tok_lo, tok_hi, payload` of the AST arena + node count (`Len::Host` or a GPU count) | concorde-syntax / concorde-expand |
-| `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
+| `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does; concorde-front adds the crate root's `extern crate` items, which the resolver's `dyn_ext` table also collects: a row per extern prelude entry, at least 32 (`Limits::dyn_ext`); past it, `OVERFLOW` bit 32 and the run is repeated with a larger table), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
 | `ModFile[]` | `(decl MOD node without body, FILE node of its file)`, sorted by `file_node` | concorde-load |
 | `dead` | per arena node, nonzero = stripped by cfg (subtree is dead) | concorde-load |
 | `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional; with `n_ctx > 0`, `ctx_crate[n_ctx + ctx]` is the arena node of the definition of the innermost `macro` (2.0) the context went through | concorde-expand (the front) |
@@ -157,7 +157,10 @@ the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_pani
 `MacroDefinition` rib),
 paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
-a leading `::`.
+a leading `::`, a module declared in a body as a scope of its own (2026-12-13, agent "corpus2": the paths in the
+headers of its items resolve in it, `self` and `super` relative to it, without the blocks around it, and the walk up
+from a body's owner for those blocks stops at a module: `twin::scope::module_scope`, in `res_head_paths` and
+`res_body_paths` alike; syn's `custom_keyword!` in thiserror's `fn parse_error_attribute() { mod kw { .. } }`).
 
 **Determinacy.** Imports resolve in place by rounds. A lookup never acts on an undetermined fact: it answers FOUND, ABSENT,
 INDET (an unresolved single import of that name that the asker can see) or WEAK (an unresolved glob), so the fixpoint does not

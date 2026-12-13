@@ -22,8 +22,12 @@ impl Cx<'_> {
     /// room holds its value, evaluated at compile time (`static_value`), or zeros until its initializer runs before
     /// `main`.
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
-        // An implemented EII declaration is its implementation (one address).
-        let def = self.eii_impl(def).unwrap_or(def);
+        // An implemented EII declaration is its implementation (one address); an extern static the program defines
+        // (`#[no_mangle]`) is that static.
+        let (def, t) = match self.exported_static(def) {
+            Some(d) => (d, self.static_ty(d)?),
+            None => (self.eii_impl(def).unwrap_or(def), t),
+        };
         if let Some(&o) = self.statics.get(&def) {
             if o & TLV == 0 {
                 self.log_static(def);
@@ -241,7 +245,9 @@ impl Fx<'_, '_, '_> {
         }
         let block =
             body.kids(0).into_iter().rev().find(|&c| fx.nk(c) == k::E_BLOCK).ok_or("function without a body block")?;
-        let (v, vt) = fx.expr_t(block)?;
+        // (The value is made where the caller wants it, when it is returned through memory.)
+        let dst = fx.ret_place()?;
+        let (v, vt) = fx.expr_dest(block, dst)?;
         fx.emit_return(Some((v, vt)))?;
         fx.finish()?;
         Ok(())
@@ -459,8 +465,36 @@ impl Fx<'_, '_, '_> {
         Ok(Some(V::Mem(dst)))
     }
 
-    pub fn special_item(&mut self, _def: u32, _args: &[u32], _vals: &[(V, u32)], _ret: u32) -> R<Option<V>> {
-        Ok(None)
+    /// Calls lowered in place. `core::mem::zeroed::<T>()` (`#[inline(always)]`: `MaybeUninit::zeroed().assume_init()`)
+    /// zeroes the result's place (`sret_dst` when the caller gives one): unoptimized, the call holds two copies of
+    /// the value on the stack (`init-large-type`, a `[u8; 1 << 20]` in a thread of 2 MiB; `vec![zeroed::<[u8; N]>()]`
+    /// on a smaller stack than the array). Its body's `assert_zero_valid::<T>()` runs first, as there (`init_check`:
+    /// rustc's panic for a type zeroes do not make valid, `mem::zeroed::<&i32>()`).
+    pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        if !vals.is_empty() || args.len() != 1 || self.in_coro() || !crate::expr::dest_on() {
+            return Ok(None);
+        }
+        let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
+            let d = self.cx.f.def("core::mem::zeroed");
+            d.filter(|&d| self.cx.w.kind(d) == dk::FN)
+        });
+        if Some(def) != zeroed {
+            return Ok(None);
+        }
+        self.init_check("assert_zero_valid", ret)?;
+        let tl = self.tl(ret)?;
+        if tl.size == 0 {
+            return Ok(Some(V::Zst));
+        }
+        let p = match self.sret_dst {
+            Some((t, d)) if t == ret => {
+                self.sret_dst = None;
+                d
+            }
+            _ => self.obj(tl.size, tl.align),
+        };
+        self.zero(p, tl.size);
+        Ok(Some(self.load_v(p, &tl)))
     }
 }
 
@@ -481,6 +515,20 @@ impl Cx<'_> {
     }
 }
 
+impl Cx<'_> {
+    /// The `#[used]` statics of the program in section `__DATA,__mod_init_func` (constructors), in def order.
+    pub fn init_func_statics(&self) -> Vec<u32> {
+        (0..self.w.defs.len() as u32)
+            .filter(|&d| {
+                self.w.kind(d) == dk::STATIC
+                    && self.in_user_crates(d)
+                    && self.item_attr(d, "used")
+                    && self.attr_str(d, "link_section").is_some_and(|s| s.starts_with("__DATA,__mod_init_func"))
+            })
+            .collect()
+    }
+}
+
 impl Fx<'_, '_, '_> {
     /// rustc's generated C `main(argc, argv)`: `lang_start::<T>(main, argc as isize, argv, sigpipe::DEFAULT)`, its
     /// result as the exit status.
@@ -493,6 +541,20 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
+        // `#[used]` statics in `__DATA,__mod_init_func` (constructors, the `ctor` crate's way: dyld calls each function
+        // pointer in the section before the program's `main`): called first, in def order.
+        for d in fx.cx.init_func_statics() {
+            let t = fx.cx.static_ty(d)?;
+            let n = fx.tl(t)?.size / 8;
+            let off = fx.cx.static_data(fx.b.m, d, t)?;
+            let p = fx.tmp(TY_PTR);
+            fx.b.global_addr(p, false, off);
+            for i in 0..n {
+                let f = fx.tmp(TY_PTR);
+                fx.b.load(TY_PTR, f, p, 8 * i);
+                fx.b.call_ind(f, &[], None);
+            }
+        }
         let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
         let fp = fx.tmp(TY_PTR);
         fx.b.func_addr(fp, mf);

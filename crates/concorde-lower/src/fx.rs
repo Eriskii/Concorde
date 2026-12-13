@@ -22,6 +22,9 @@ pub enum Base {
     /// (the coroutine, or the frame) is decided when the body is finished (`coro_live.rs`); every access computes its
     /// address with an op `finish` patches.
     Obj(u32),
+    /// An object of 16 MiB or more at this offset into the huge area, which `finish` puts above the far area (the
+    /// frame may pass 4 GiB: `huge-stacks`' `[u8; u32::MAX as usize]`); reached by `FrameAddr`.
+    Huge(u32),
 }
 
 /// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
@@ -213,6 +216,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub far_size: u32,
     pub far_align: u32,
     pub far_ops: Vec<usize>,
+    /// The huge area (`Base::Huge`): its size and alignment, and the `FrameAddr` ops that address it.
+    pub huge_size: u64,
+    pub huge_align: u32,
+    pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
@@ -279,6 +286,15 @@ pub struct Fx<'c, 'a, 'm> {
     pub terminate: [Option<Block>; 2],
     /// A coroutine body (`coro.rs`).
     pub coro: Option<Box<CoroFx>>,
+    /// Where the value of the node being lowered next is built (`expr_dest`): (node, place, size). An aggregate, a
+    /// block, `if`, `match` or loop, or a call's result is made there instead of in an object of its own that is then
+    /// copied (`take_dest`).
+    pub dest: Option<(u32, Pl, u32)>,
+    /// The result place of the call being emitted (`call_node`: its arguments are evaluated): (result type, place).
+    /// The call's callee writes its result there (`emit_call`).
+    pub sret_dst: Option<(u32, Pl)>,
+    /// Call arguments built in the copy the callee owns (`eval_args`): `emit_call` passes them without another copy.
+    pub built_args: Vec<Pl>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -302,6 +318,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         let init_blk = b.new_block();
         let body_blk = b.new_block();
         let unwinds = b.m.personality.is_some();
+        // Lowered again for colouring (`colour.rs`): its objects are tracked, its control flow rebuilt at the end.
+        let coro = cx.colour_retry.then(|| {
+            b.placed = Some(vec![]);
+            Box::new(CoroFx::colour())
+        });
         Fx {
             cx,
             b,
@@ -338,6 +359,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             far_size: 0,
             far_align: 16,
             far_ops: vec![],
+            huge_size: 0,
+            huge_align: 16,
+            huge_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
             fid,
@@ -366,13 +390,53 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             level_stack: vec![],
             nounwind: false,
             terminate: [None; 2],
-            coro: None,
+            coro,
+            dest: None,
+            sret_dst: None,
+            built_args: vec![],
         }
     }
 
-    /// Lowers instance `key` into function `fid` (`with_far_retry`).
+    /// Lowers instance `key` into function `fid` (`with_far_retry`). A function (no coroutine body) whose frame objects
+    /// pass `colour::colour_min` is lowered again for colouring (`colour.rs`), and a third time as before if that fails.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let far0 = std::mem::take(&mut cx.far_peak);
+        let r = Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid));
+        let far = std::mem::replace(&mut cx.far_peak, far0);
+        let colour = r.is_ok()
+            && !cx.ceval.mode
+            && !matches!(key.kind, kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM)
+            && crate::colour::colour_min().is_some_and(|min| far >= min)
+            && std::env::var("CONCORDE_COLOUR_ONLY").ok().is_none_or(|p| {
+                let name = crate::worklist::describe(cx, &key);
+                if p.contains('|') { p.split('|').any(|x| x == name) } else { name.contains(&p) }
+            });
+        if !colour {
+            return r;
+        }
+        // (The references the plain lowering logged stay: the same, in the same order, `refs.rs`.)
+        (m.n_ops, m.n_blocks, m.bound_words) = saved;
+        cx.colour_retry = true;
+        let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+        }));
+        cx.colour_retry = false;
+        match rc {
+            Ok(Ok(())) => Ok(()),
+            e => {
+                if std::env::var_os("CONCORDE_COLOUR_LOG").is_some() {
+                    let why = match &e {
+                        Ok(Err(e)) => e.clone(),
+                        Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".into()),
+                        _ => String::new(),
+                    };
+                    eprintln!("[colour] {}: not coloured: {why}", crate::worklist::describe(cx, &key));
+                }
+                (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+            }
+        }
     }
 
     /// Runs `f`, which lowers one function into `m`. A function whose slots end up out of direct reach (more than
@@ -425,9 +489,26 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         cx.ovf = cx.overflow_checks(&key);
         let ctx = cx.inherit_ctx(&key);
         let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
+        let dkey = frame_log().map(|_| key.clone());
         let r = Self::lower_key_dispatch(cx, m, key, fid);
         cx.ovf = ovf;
         cx.inh_ctx = inh;
+        if let (Some(min), Some(k), true) = (frame_log(), dkey, r.is_ok() && cx.const_active.is_empty()) {
+            let fsz = m.ops.as_slice()[m.func_first_op.as_slice()[fid.0 as usize] as usize].a;
+            if fsz >= min {
+                let name = crate::worklist::describe(cx, &k);
+                eprintln!("frame {fsz} {name}");
+                if std::env::var("CONCORDE_FRAME_DUMP").is_ok_and(|p| name.contains(&p)) {
+                    let first = m.func_first_op.as_slice()[fid.0 as usize] as usize;
+                    for (i, op) in m.ops.as_slice()[first..m.n_ops].iter().enumerate() {
+                        if i > 0 && op.code == OP_PROLOGUE {
+                            break;
+                        }
+                        eprintln!("  {i:5} op{:<3} t{} f{} d{} a{} b{}", op.code, op.ty, op.flags, op.d, op.a, op.b);
+                    }
+                }
+            }
+        }
         r
     }
 
@@ -473,7 +554,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         let _p = crate::prof::span(crate::prof::sp::FINISH);
         self.b.trap();
         self.b.block();
-        if self.coro.is_some() {
+        if self.in_coro() {
             self.coro_dispatch()?;
         }
         self.emit_panics()?;
@@ -488,13 +569,23 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.b.br(self.body_blk);
         self.b.block();
+        self.cx.far_peak = self.cx.far_peak.max(self.far_size);
         if self.far_size > 0 {
             let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
             for &i in &self.far_ops {
                 self.b.m.ops.as_mut_slice()[i].a += base;
             }
         }
-        if self.coro.is_some() {
+        if self.huge_size > 0 {
+            let base = self.b.reserve_huge(self.huge_size, self.huge_align);
+            for &i in &self.huge_ops {
+                let op = &mut self.b.m.ops.as_mut_slice()[i];
+                op.a = u32::try_from(base + op.a as u64).map_err(|_| "a frame address past 4 GiB")?;
+            }
+        }
+        if self.colouring() {
+            self.colour_finish()?;
+        } else if self.coro.is_some() {
             self.coro_finish()?;
         }
         self.b.finish();
@@ -582,6 +673,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 fn call_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// Debugging aid (`CONCORDE_FRAME_LOG=bytes`): prints every lowered function whose frame is at least that large.
+fn frame_log() -> Option<u32> {
+    static ON: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CONCORDE_FRAME_LOG").ok().and_then(|v| v.parse().ok()))
 }
 
 thread_local! {

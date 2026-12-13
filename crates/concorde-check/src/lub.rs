@@ -52,6 +52,25 @@ impl Chk<'_> {
         {
             return Many::Ty(e);
         }
+        // References to arrays of different lengths meet only in what the arms are expected to be (rustc's
+        // `CoerceMany` towards the expectation; without one, they are a mismatch): they wait through phase 0 and the
+        // first half of phase 1 for the expression's consumer to decide it (serde_json's `writer.write_all(if first {
+        // b"\n" } else { b",\n" })` against `&[u8]` wrote one byte of `",\n"`; main's rule from `ref_arm_lub`).
+        if self.phase == 0 || self.pat_hold {
+            let lens: Vec<Option<u64>> = srcs
+                .iter()
+                .map(|&s| {
+                    if !matches!(self.kind(s), tk::REF | tk::REF_MUT) {
+                        return None;
+                    }
+                    let pt = self.shallow(self.ent(s)[1]);
+                    self.array_len_of(pt)
+                })
+                .collect();
+            if lens.len() >= 2 && lens.iter().all(|l| l.is_some()) && lens.windows(2).any(|w| w[0] != w[1]) {
+                return Many::Wait;
+            }
+        }
         let mut m = srcs[0];
         for k in 1..srcs.len() {
             let t = srcs[k];

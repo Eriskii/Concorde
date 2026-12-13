@@ -174,7 +174,8 @@ impl Chk<'_> {
             // A type parameter, a rigid projection or an opaque type whose where-clauses (bounds) make it `Deref`:
             // `<P as Deref>::Target` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`, `Pin::as_ref`'s `&*self.pointer`;
             // PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`: it was unified with the target, and
-            // `Pin::deref_mut` returned the address of the pointer).
+            // `Pin::deref_mut` returned the address of the pointer; zerocopy's `b.len()` on `b: &impl ByteSlice`,
+            // `trait ByteSlice: Deref<Target = [u8]>`).
             tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
                 if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
             {
@@ -296,8 +297,11 @@ impl Chk<'_> {
             let may_coerce =
                 matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
-            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
-            if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
+            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
+            // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
+            // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
+            // (`vec!["p", "q"].join(&dash)`: the array's element type is decided there, then `Join<&str>`).
+            if (p.c == 1 || p.c == 3) && (self.phase == 0 || (p.c == 3 && self.pat_hold)) && may_coerce {
                 return Fire::Wait;
             }
             // A target a pending projection decides (an input `<<T::A as Tr2>::B as Tr3>::C` that normalizes to `fn()
@@ -322,6 +326,12 @@ impl Chk<'_> {
             self.unify(from, to);
             return Fire::Done;
         }
+        // pin_ergonomics: `&mut T` / `&T` to `Pin<&mut T>` / `Pin<&T>` and back, `Pin<&mut T>` to `Pin<&T>` (the same
+        // pointer: no adjustment).
+        if let Some((a, b)) = self.pin_coerce(from, to) {
+            self.unify(a, b);
+            return Fire::Done;
+        }
         match (fk, tk_) {
             (tk::REF | tk::REF_MUT, tk::REF | tk::REF_MUT) => {
                 // rustc reborrows: `deref(builtin)` of the reference, then the autoref (`borrow`) of the target's mutability.
@@ -331,8 +341,12 @@ impl Chk<'_> {
                 // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
                 // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
                 // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
-                // checked the source before it coerces.
-                if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
+                // checked the source before it coerces. Also through the first half of phase 1 (rule 704), where the
+                // closure bodies that waited for their return types decide them first: `let joined = lits.map(|lit|
+                // ..).collect::<Option<Vec<_>>>()..join(" ")` over `v.iter().map(|x| x)` (displaydoc's `display`)
+                // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
+                // a `str`.
+                if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
                     return Fire::Wait;
                 }
                 // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
@@ -387,9 +401,11 @@ impl Chk<'_> {
                 // the object's trait decides it (`unsize_hint`) or the fallback does.
                 let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
                 if self.heads_compatible(sa, sb) && !arr_slice && !lit_to_dyn {
-                    if self.is_infer(sb) {
-                        // The target pointee is decided here: the next sites of this round see it, as rustc checks
-                        // arguments in order.
+                    if self.is_infer(sb) || self.is_infer(sa) {
+                        // The target pointee (or, from phase 1 on, the source's) is decided here: the next sites of
+                        // this round see it, as rustc checks arguments in order (the drain takes the last pair first:
+                        // `let mut g = Default::default(); m.fill(&mut g); m.take(&g)` made `g` the `[Id]` of `take`'s
+                        // `&[Id]`, not `fill`'s `Vec<Id>`; clap's `_do_parse`).
                         self.unify_now(a, b);
                     } else {
                         self.unify(a, b);
@@ -654,10 +670,34 @@ impl Chk<'_> {
         }
     }
 
+    /// A pin coercion (pin_ergonomics) from `from` to `to`, each a reference or a `Pin` of one, at least one a `Pin`,
+    /// not both of the same form: the pointees `(T, U)` to unify.
+    fn pin_coerce(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
+        let pin = self.lang.pin;
+        if pin == crate::ast::NONE || !matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::ADT) {
+            return None;
+        }
+        // (pointee, pinned, mutable) of a reference or a `Pin` of a reference.
+        let parts = |s: &mut Self, t: u32| -> Option<(u32, bool, bool)> {
+            let e = s.ent(t);
+            let (r, pinned) = if e[0] == tk::ADT && e[1] == pin {
+                let r = *s.list(e[2]).first()?;
+                (s.shallow(r), true)
+            } else {
+                (t, false)
+            };
+            let k = s.kind(r);
+            matches!(k, tk::REF | tk::REF_MUT).then(|| (s.ent(r)[1], pinned, k == tk::REF_MUT))
+        };
+        let (a, pa, ma) = parts(self, from)?;
+        let (b, pb, mb) = parts(self, to)?;
+        ((pa || pb) && (pa, ma) != (pb, mb)).then_some((a, b))
+    }
+
     /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
     fn pin_unsize(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
         let (ef, et) = (self.ent(from), self.ent(to));
-        let pin = self.f.lookup("core::pin::Pin");
+        let pin = self.lang.pin;
         if ef[1] != et[1] || ef[1] != pin || pin == crate::ast::NONE {
             return None;
         }
@@ -917,10 +957,14 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's.
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
+        // the pointer's holes are the item's (`field_i as fn(_) -> _`, serde_derive's `deserialize_seq`).
         if self.kind(target) == tk::FN_PTR {
             let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
-            if self.kind(from) == tk::FN_DEF && self.s.tcx.arg_flags(from) & concorde_ty::consts::tf::HAS_INFER != 0 {
+            let infer = concorde_ty::consts::tf::HAS_INFER;
+            if self.kind(from) == tk::FN_DEF
+                && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
+            {
                 let e = self.ent(from);
                 let args = self.list(e[2]);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
@@ -1024,6 +1068,15 @@ impl Chk<'_> {
         let args = self.list(e[2]);
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
+        // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
+        // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
+        // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
+        if e[1] == self.lang.result && self.phase == 0 && self.is_unresolved_var(args[1]) {
+            let ret = self.try_target_of(bi, n);
+            if self.is_unresolved_var(ret) {
+                return Fire::Wait;
+            }
+        }
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
         if self.is_unresolved_var(args[0]) {
@@ -1038,9 +1091,38 @@ impl Chk<'_> {
                 let ev = self.shallow(ra[1]);
                 if self.is_infer(ev) {
                     self.unify(ev, args[1]);
+                } else if self.is_unresolved_var(args[1]) {
+                    // The operand's error type unknown, the function's known: `?` converts through `F: From<E>`
+                    // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
+                    // (serde's `missing_field(..)?` in a derived `visit_map`: `E` is `__A::Error` through `impl<T>
+                    // From<T> for T`).
+                    let from = self.f.lookup("core::convert::From");
+                    if from != u32::MAX {
+                        let l = self.s.tcx.intern_list(&[ev, args[1]]);
+                        self.push(crate::cx::Pending {
+                            kind: pk::OBLIG,
+                            body: bi as u32,
+                            node: NONE,
+                            a: from,
+                            b: l,
+                            c: 0,
+                            seen: 0,
+                            alive: true,
+                        });
+                        self.stats.created[pk::OBLIG as usize] += 1;
+                    }
                 }
             }
         }
         Fire::Done
+    }
+
+    /// The length of an array type whose length is a known value.
+    pub(crate) fn array_len_of(&self, t: u32) -> Option<u64> {
+        if self.kind(t) != tk::ARRAY {
+            return None;
+        }
+        let c = self.s.tcx.list(self.ent(t)[2] & !concorde_ty::consts::CONST_TAG);
+        (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
     }
 }

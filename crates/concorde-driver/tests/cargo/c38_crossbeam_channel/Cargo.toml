@@ -1,0 +1,11 @@
+[package]
+name = "c38_crossbeam_channel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crossbeam-channel = "=0.5.17"
+
+# Not a member of the Concorde workspace.
+[workspace]

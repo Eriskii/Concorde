@@ -190,9 +190,27 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.paypos();
     a.adv();
     a.close();
+    // `x.0.$m(..)`: before a `$` the lexer makes `0.` a float, as rustc's does (ordered-float's `self.0.$method(
+    // other.0)`): the field, then the method or field the `.` ends in.
+    let (fmethod, ffield_name) = (a.label(), a.label());
+    a.if_((s.ident, s.cc), fmethod);
+    a.if_((s.ident, s.lparen), fmethod);
+    a.if_(s.ident, ffield_name);
     a.wrap(k::E_TUPLE_FIELD);
     a.flag(k::F_TF_SECOND);
     a.paypos_back(1);
+    a.close();
+    a.jmp(top);
+    a.bind(fmethod);
+    a.wrap(k::E_METHOD);
+    a.call(r.path_seg_mod);
+    a.call(r.call_args);
+    a.close();
+    a.jmp(top);
+    a.bind(ffield_name);
+    a.wrap(k::E_FIELD);
+    a.paytok();
+    a.adv();
     a.close();
     a.jmp(top);
     let _ = x;

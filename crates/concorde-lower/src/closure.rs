@@ -395,7 +395,8 @@ impl Fx<'_, '_, '_> {
             fx.bind_param(pat, pl, t)?;
         }
         let body = *kids.last().unwrap();
-        let (v, vt) = fx.expr_t(body)?;
+        let dst = fx.ret_place()?;
+        let (v, vt) = fx.expr_dest(body, dst)?;
         fx.emit_return(Some((v, vt)))?;
         fx.finish()?;
         Ok(())
@@ -497,7 +498,7 @@ impl Fx<'_, '_, '_> {
     /// The place of capture `i` of the closure whose environment `env_ptr` points at (field offsets `offs`); in a
     /// coroutine body, its upvar object (`Base::Obj`: the layout places it).
     pub fn cap_field(&self, env_ptr: Slot, offs: &[u32], i: usize) -> Pl {
-        if self.coro.is_some() {
+        if self.in_coro() {
             Pl { b: Base::Obj(i as u32), off: 0, meta: None }
         } else {
             Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None }

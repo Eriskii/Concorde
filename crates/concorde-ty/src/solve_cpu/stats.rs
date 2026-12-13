@@ -1,5 +1,19 @@
 //! Counters of the solver. The per-root maxima are what a future GPU kernel's budgets are derived from.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Process-wide: roots that ran out of their step budget, goals past `MAX_DEPTH`, and the deepest goal stack of any
+/// root (`overflow_counts`). A root that overflows gets an error answer, and whether it overflows can depend on what
+/// the solver's cache already holds (a warm cache answers subgoals without pushing them), so a build whose solvers
+/// overflow may depend on which solver met which goal first.
+static OVERFLOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// `(budget overflows, depth overflows, deepest goal stack)` of every solver of the process so far.
+pub fn overflow_counts() -> (usize, usize, usize) {
+    let g = |i: usize| OVERFLOWS[i].load(Ordering::Relaxed);
+    (g(0), g(1), g(2))
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
     pub roots: usize,
@@ -28,6 +42,9 @@ pub struct Stats {
 
 impl Stats {
     pub fn record_root(&mut self, steps: u32, queue: usize, rounds: u32, goals: usize, _op: u32) {
+        if queue > OVERFLOWS[2].load(Ordering::Relaxed) {
+            OVERFLOWS[2].fetch_max(queue, Ordering::Relaxed);
+        }
         self.roots += 1;
         self.steps += steps as u64;
         self.max_steps = self.max_steps.max(steps);
@@ -42,6 +59,15 @@ impl Stats {
         let mut v: Vec<u32> = self.log.iter().map(|r| r[col]).collect();
         v.sort_unstable();
         if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] }
+    }
+
+    pub(crate) fn note_overflow(&mut self, depth: bool) {
+        if depth {
+            self.depth_overflows += 1;
+        } else {
+            self.overflows += 1;
+        }
+        OVERFLOWS[depth as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn hit_rate(&self) -> f64 {

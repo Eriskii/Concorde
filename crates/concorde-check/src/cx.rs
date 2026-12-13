@@ -50,6 +50,8 @@ pub struct Lang {
     pub string: u32,
     pub boxed: u32,
     pub sized: u32,
+    /// `core::pin::Pin` (pin_ergonomics' `&pin` types, coercions and receivers).
+    pub pin: u32,
 }
 
 impl Lang {
@@ -131,6 +133,7 @@ impl Lang {
             string: l("alloc::string::String"),
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
+            pin: l("core::pin::Pin"),
         }
     }
 }
@@ -256,6 +259,10 @@ pub struct Chk<'w> {
     pub has_break: Vec<bool>,
     /// 0 normal rounds; 1.. fallback phases (see `round`).
     pub phase: u8,
+    /// Phase 1 runs twice: first with patterns of an unknown type still waiting (`true`), so that what phase 1
+    /// decides about the expressions they match (a closure's return type, a coercion's) comes first, as rustc checks a
+    /// scrutinee before its patterns; then with them released.
+    pub pat_hold: bool,
     pub const_seen: bool,
     /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
     pub const_vars: Vec<u32>,
@@ -270,8 +277,10 @@ pub struct Chk<'w> {
     /// `solve_trait` registers the where-clauses of the impl it selected that still hold inference variables as
     /// obligations of the body (`nested_obligations`; registered obligations set it).
     pub register_nested: bool,
-    /// Distinguishes closure def ids of different chunks run by one worker.
-    pub closure_salt: u32,
+    /// Closure stand-in defs are given out in order from this one (`Some`) by a check whose results no import renumbers
+    /// (the signature consts', checked into the interner the chunks are imported into: its closures take the numbers
+    /// the import would give next), else from the process-wide counter (`closure.rs`).
+    pub closure_next: Option<u32>,
     /// Closure node -> its return type variable; fake closure defs and their printed paths.
     pub closure_ret: FxMap<u32, u32>,
     /// The body block of an `async` closure with a return type (`async |x| -> T { .. }`) -> `T`, its value's type.
@@ -353,6 +362,13 @@ impl<'w> Chk<'w> {
     }
     pub fn ref_(&mut self, t: u32, m: bool) -> u32 {
         self.s.tcx.mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
+    }
+    /// `Pin<r>`: `&pin mut T` is `Pin<&mut T>`, `&pin const T` `Pin<&T>` (pin_ergonomics).
+    pub fn pin_(&mut self, r: u32) -> u32 {
+        match self.lang.pin {
+            u32::MAX => r,
+            pin => self.adt(pin, &[r]),
+        }
     }
     pub fn tuple(&mut self, e: &[u32]) -> u32 {
         self.s.tcx.tuple(e)

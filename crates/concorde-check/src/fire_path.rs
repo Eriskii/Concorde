@@ -258,26 +258,14 @@ impl Chk<'_> {
             self.use_item(bi, g, item, Some((imp, sr)), last);
             return Fire::Done;
         }
-        // Then traits.
-        let traits = self.traits_for(bi, g);
-        let mut hits = vec![];
-        for tr in traits {
-            if let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
-            {
-                let ng = self.w.gen_total[tr as usize] as usize;
-                let mut args = vec![sr];
-                for j in 1..ng {
-                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
-                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
-                    args.push(a);
-                }
-                self.use_eval = true;
-                let st = self.solve_trait(bi, tr, &args, false);
-                self.use_eval = false;
-                if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
-                    hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
-                }
-            }
+        // Then traits: on a type parameter, the traits of its where-clauses (elaborated) first, as rustc's probe
+        // takes them as inherent candidates (`T::from(x)` with `T: PrimInt` is `NumCast::from`, not the prelude's
+        // `From::from` through `impl<T> From<T> for T`: num-bigint's `biguint_shl`); then the traits in scope.
+        let param_traits = self.param_bound_traits(bi, sr);
+        let mut hits = self.trait_item_hits(bi, sr, name, param_traits);
+        if hits.is_empty() {
+            let traits = self.traits_for(bi, g);
+            hits = self.trait_item_hits(bi, sr, name, traits);
         }
         // On a type parameter, the items of its where-clauses' traits (supertraits included) come first: rustc's
         // probe takes them as inherent candidates (`T::from(n)` with `T: NumCast` is `NumCast::from`, not the
@@ -315,6 +303,50 @@ impl Chk<'_> {
                 Fire::Done
             }
         }
+    }
+
+    /// The value items named `name` of the traits `traits` that `sr` implements or may implement: `(proven, item)`.
+    fn trait_item_hits(&mut self, bi: usize, sr: u32, name: u32, traits: Vec<u32>) -> Vec<(bool, u32)> {
+        let mut hits = vec![];
+        for tr in traits {
+            if let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
+            {
+                let ng = self.w.gen_total[tr as usize] as usize;
+                let mut args = vec![sr];
+                for j in 1..ng {
+                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
+                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+                    args.push(a);
+                }
+                self.use_eval = true;
+                let st = self.solve_trait(bi, tr, &args, false);
+                self.use_eval = false;
+                if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
+                    hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
+                }
+            }
+        }
+        hits
+    }
+
+    /// The traits of the where-clauses (elaborated) of body `bi` whose self type is the type parameter `sr` (none for
+    /// another type).
+    pub(crate) fn param_bound_traits(&mut self, bi: usize, sr: u32) -> Vec<u32> {
+        if sr & concorde_ty::consts::CONST_TAG != 0 || self.kind(sr) != tk::PARAM {
+            return vec![];
+        }
+        let env = self.bi[bi].env;
+        let mut out = vec![];
+        for c in self.s.env_list(env) {
+            if let concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args } = *c
+                && self.s.tcx.list(args).first() == Some(&sr)
+                && !out.contains(&trait_def)
+            {
+                out.push(trait_def);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The arguments after `Self` of the one where-clause `sr: tr<..>` of the body's env, for `sr` a type parameter

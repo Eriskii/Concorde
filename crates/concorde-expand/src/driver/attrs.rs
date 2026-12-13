@@ -6,6 +6,8 @@
 //!   nothing when no such name exists, as in a build of std). A round expands them first (`expand_attrs`): the first
 //!   attribute that resolves to an attribute macro (`attr_macro_of`) is the invocation, the item's insides are marked
 //!   dead, and the output replaces the item (its expansion has the macro's id; the splice reads that as "replaced").
+//!   Derives written before that attribute expand first, on the item with the attribute still on it (rustc's order):
+//!   their output, then the attribute's, is the item's expansion, and the attribute's input lacks them.
 //! * Derives: an item whose derive list names a custom derive (`custom_derives_of`) gets the builtin derives' output
 //!   followed by each custom derive's output, in list order, as one expansion of the item (`custom_derives`).
 //! * A `macro_rules!` attribute or derive is matched against the normalized input `( args ) { item }`
@@ -169,13 +171,27 @@ impl Expander {
                 self.attr_pending.push(item);
                 continue;
             };
+            // `#[derive(..)]` written before the attribute: rustc expands the derives first, on the item with the
+            // attribute still on it; their output comes before the attribute's, in one expansion of the item.
+            let derives = self.derives_before(n, attr);
+            if !derives.is_empty() && !pm_turn && self.has_pm_derive(item) {
+                self.attr_pending.push(item);
+                continue;
+            }
             let stmts = self.stmt_position(n);
+            let derived = (!derives.is_empty()).then(|| self.derive_first(item, &derives, outs, st)).flatten();
             let r = match m {
                 Custom::Pm(m) => self.pm_attr(item, attr, m, content),
                 Custom::Rules(m) => self.rules_attr(item, attr, m, content),
             };
             match r {
                 Ok(mut o) => {
+                    if let Some(d) = derived
+                        && d.hi == o.lo
+                    {
+                        o.lo = d.lo;
+                        o.derive_defers = d.derive_defers;
+                    }
                     o.stmts = stmts;
                     outs.push(o);
                     st.invocations += 1;
@@ -186,6 +202,41 @@ impl Expander {
                 }
             }
         }
+    }
+
+    /// The `#[derive]` attributes of item `n` when all of them come before its attribute `attr` (none otherwise: a
+    /// derive after the attribute is part of the attribute's input).
+    fn derives_before(&self, n: usize, attr: u32) -> Vec<u32> {
+        let (mut before, mut after) = (vec![], false);
+        for c in self.arena.children(n) {
+            if self.arena.kind(c) != k::ATTR || self.arena.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            let eff = self.attr_effective(c);
+            if !eff.is_empty() && eff.iter().all(|&(x, y)| self.derive_head(x, y).is_some()) {
+                if (c as u32) < attr {
+                    before.push(c as u32);
+                } else {
+                    after = true;
+                }
+            }
+        }
+        if after { vec![] } else { before }
+    }
+
+    /// The derives `derives` of `item` before its attribute macro: their output (bodies not deferred: the attribute
+    /// consumes the item they would be made from later), then the derive attributes are consumed (dead: neither the
+    /// attribute's input nor a later derive pass sees them).
+    fn derive_first(&mut self, item: u32, derives: &[u32], outs: &mut Vec<Out>, st: &mut RoundStats) -> Option<Out> {
+        let defer = std::mem::replace(&mut self.opts.defer_bodies, false);
+        let before = outs.len();
+        self.custom_derives(&[item], outs, st);
+        self.opts.defer_bodies = defer;
+        for &d in derives {
+            let end = self.arena.end(d as usize);
+            self.dead[d as usize..end].fill(1);
+        }
+        (outs.len() > before).then(|| outs.pop()).flatten()
     }
 
     /// The attribute `attr` of `item` (content `lo..hi`) invoking the attribute rules `m` of a `macro_rules!`.

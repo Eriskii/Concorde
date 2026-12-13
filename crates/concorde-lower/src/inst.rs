@@ -101,4 +101,7 @@ pub struct Env<'a> {
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
     /// `AdtTable::build(dump, sworld)` done ahead (while the bodies are checked, say); `None` builds it here.
     pub adts: Option<concorde_layout::AdtTable>,
+    /// A prior lowering of the same world (the macro host's, for a program in one world with it) whose module the
+    /// module given to `lower_all` is: its functions are not lowered again (`prior.rs`).
+    pub prior: Option<crate::prior::OnPrior>,
 }

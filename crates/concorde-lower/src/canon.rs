@@ -20,6 +20,10 @@ use concorde_ty::consts::{CONST_TAG, UNSET, ck, tk};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
 
+mod read;
+pub use read::decanon;
+pub(crate) use read::{OldsIn, decanon_with};
+
 /// Longest canonical form written (words); longer keys are not shared.
 const MAX_WORDS: usize = 4096;
 /// Longest form `type_hash` writes for one type (its nested types take four words each).
@@ -55,9 +59,47 @@ impl Prefix {
     }
 }
 
-struct W<'a, 'm> {
+/// How a canonical form names what it does not spell out: the "old" types and lists (written by id) and the defs.
+pub(crate) trait Olds {
+    /// `Some(id)`: type `t` (of the interner being read) is written as old, by `id`.
+    fn ty(&self, tcx: &Tcx, t: u32) -> Option<u32>;
+    /// `Some(id)`: list `l` (a const without its tag), read as `lk`, is written as old, by `id`.
+    fn list(&self, tcx: &Tcx, l: u32, lk: Lk) -> Option<u32>;
+    /// The def `d` as the form writes it (`None`: the key has no form).
+    fn def(&self, d: u32) -> Option<u32>;
+}
+
+/// How the elements of a list are read (a list's meaning: `remap.rs`'s `Lk`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lk {
+    Args,
+    FnPtr,
+    Dyn,
+    Words,
+    Const,
+}
+
+/// The shards' own forms: the ids of a shared prefix of their interners are old.
+impl Olds for Prefix {
+    #[inline]
+    fn ty(&self, _: &Tcx, t: u32) -> Option<u32> {
+        (t == UNSET || t < self.types).then_some(t)
+    }
+
+    #[inline]
+    fn list(&self, _: &Tcx, l: u32, _: Lk) -> Option<u32> {
+        (l == 0 || l == UNSET || l < self.pool).then_some(l)
+    }
+
+    #[inline]
+    fn def(&self, d: u32) -> Option<u32> {
+        Some(d)
+    }
+}
+
+struct W<'a, 'm, O: Olds> {
     tcx: &'a Tcx,
-    p: Prefix,
+    o: &'a O,
     out: Vec<u32>,
     /// `type_hash`: the hashes of the types seen so far. Every type below the one being written (the first `ty` call,
     /// while `top` is set) goes in by its hash.
@@ -65,7 +107,7 @@ struct W<'a, 'm> {
     top: bool,
 }
 
-impl W<'_, '_> {
+impl<O: Olds> W<'_, '_, O> {
     fn push(&mut self, w: u32) -> Option<()> {
         let max = if self.hashes.is_some() { MAX_HASHED_WORDS } else { MAX_WORDS };
         (self.out.len() < max).then(|| self.out.push(w))
@@ -76,9 +118,9 @@ impl W<'_, '_> {
     }
 
     fn ty(&mut self, t: u32, d: u32) -> Option<()> {
-        if t == UNSET || t < self.p.types {
+        if let Some(o) = self.o.ty(self.tcx, t) {
             self.push(tag::OLD_TY)?;
-            return self.push(t);
+            return self.push(o);
         }
         if d > MAX_DEPTH || t as usize >= self.tcx.ents.len() {
             return None;
@@ -97,7 +139,11 @@ impl W<'_, '_> {
         self.push(tag::TY)?;
         self.push(k)?;
         match k {
-            tk::BOOL..=tk::FLOAT | tk::FOREIGN | tk::PARAM | tk::INFER | tk::ERROR => {
+            tk::FOREIGN => {
+                self.push(self.o.def(a)?)?;
+                self.push(b)
+            }
+            tk::BOOL..=tk::FLOAT | tk::PARAM | tk::INFER | tk::ERROR => {
                 self.push(a)?;
                 self.push(b)
             }
@@ -120,7 +166,7 @@ impl W<'_, '_> {
             | tk::ALIAS_OPAQUE
             | tk::ALIAS_INHERENT
             | tk::ALIAS_FREE => {
-                self.push(a)?;
+                self.push(self.o.def(a)?)?;
                 self.list(b, d)
             }
             tk::FN_PTR => {
@@ -135,11 +181,22 @@ impl W<'_, '_> {
         }
     }
 
+    /// List `l` (read as `lk`) as old, if it is (`Olds::list`).
+    fn old_list(&mut self, l: u32, lk: Lk) -> Option<bool> {
+        match self.o.list(self.tcx, l, lk) {
+            Some(o) => {
+                self.push(tag::OLD_POOL)?;
+                self.push(o)?;
+                Some(true)
+            }
+            None => Some(false),
+        }
+    }
+
     /// A list of plain words, or 0 (a binder signature: `for<'a> fn(&'a u8)` and `fn(&'static u8)` differ only there).
     fn words(&mut self, l: u32) -> Option<()> {
-        if l == 0 || l == UNSET || l < self.p.pool {
-            self.push(tag::OLD_POOL)?;
-            return self.push(l);
+        if self.old_list(l, Lk::Words)? {
+            return Some(());
         }
         let elems = self.tcx.list(l).to_vec();
         self.push(tag::WORDS)?;
@@ -152,9 +209,8 @@ impl W<'_, '_> {
 
     /// A list of generic arguments.
     fn list(&mut self, l: u32, d: u32) -> Option<()> {
-        if l == 0 || l == UNSET || l < self.p.pool {
-            self.push(tag::OLD_POOL)?;
-            return self.push(l);
+        if self.old_list(l, Lk::Args)? {
+            return Some(());
         }
         let elems = self.tcx.list(l).to_vec();
         self.push(tag::LIST)?;
@@ -167,9 +223,8 @@ impl W<'_, '_> {
 
     /// `[header, inputs.., output]`.
     fn fn_sig(&mut self, l: u32, d: u32) -> Option<()> {
-        if l == 0 || l == UNSET || l < self.p.pool {
-            self.push(tag::OLD_POOL)?;
-            return self.push(l);
+        if self.old_list(l, Lk::FnPtr)? {
+            return Some(());
         }
         let elems = self.tcx.list(l).to_vec();
         self.push(tag::FN_SIG)?;
@@ -184,9 +239,8 @@ impl W<'_, '_> {
 
     /// `[principal, n, autos.., n, args.., n, (assoc item, arg)..]`.
     fn dyn_list(&mut self, l: u32, d: u32) -> Option<()> {
-        if l == 0 || l == UNSET || l < self.p.pool {
-            self.push(tag::OLD_POOL)?;
-            return self.push(l);
+        if self.old_list(l, Lk::Dyn)? {
+            return Some(());
         }
         let elems = self.tcx.list(l).to_vec();
         if elems.len() < 4 {
@@ -198,15 +252,17 @@ impl W<'_, '_> {
         }
         self.push(tag::DYN)?;
         self.push(elems.len() as u32)?;
-        for &w in &elems[..parts.args.start] {
-            self.push(w)?;
+        // The principal trait and the auto traits are defs; the counts are not.
+        for (j, &w) in elems[..parts.args.start].iter().enumerate() {
+            let def = j == 0 || (j >= 2 && j + 1 < parts.args.start);
+            self.push(if def { self.o.def(w)? } else { w })?;
         }
         for &e in &elems[parts.args.clone()] {
             self.arg(e, d + 1)?;
         }
         self.push(elems[parts.args.end])?;
         for pair in elems[parts.binds].chunks(2) {
-            self.push(pair[0])?;
+            self.push(self.o.def(pair[0])?)?;
             self.arg(pair[1], d + 1)?;
         }
         Some(())
@@ -215,9 +271,8 @@ impl W<'_, '_> {
     /// A const (`CONST_TAG` stripped): `[VALUE, type, lo, hi]`, `[PARAM, index, name, 0]`, `[UNEVAL, node, args, 0]`,
     /// `[ERROR, reason, 0, 0]`.
     fn konst(&mut self, c: u32, d: u32) -> Option<()> {
-        if c == 0 || c < self.p.pool {
-            self.push(tag::OLD_POOL)?;
-            return self.push(c);
+        if self.old_list(c, Lk::Const)? {
+            return Some(());
         }
         let l = self.tcx.list(c).to_vec();
         self.push(tag::CONST)?;
@@ -259,7 +314,13 @@ impl W<'_, '_> {
 
 /// The canonical form of `key` (named in `tcx`, whose first `p` entries every shard shares), or `None` if it has none.
 pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
-    let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
+    canon_key_with(tcx, &p, key)
+}
+
+/// `canon_key` with the old ids and the defs named by `o` (`prior.rs`: a key of one world in the terms of another's
+/// forms).
+pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec<u32>> {
+    let mut w = W { tcx, o, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
     // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
     w.push(key.kind as u32 | (key.inh as u32) << 8)?;
     match key.kind {
@@ -274,7 +335,7 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
         | kind::VSHIM
         | kind::VIRT
         | kind::CORO_MOVE
-        | kind::CORO_MOVE_SHIM => w.push(key.def)?,
+        | kind::CORO_MOVE_SHIM => w.push(o.def(key.def)?)?,
         kind::DROP => w.ty(key.def, 0)?,
         _ => return None,
     }
@@ -299,7 +360,8 @@ fn hash_at(tcx: &Tcx, t: u32, d: u32, hs: &mut FxMap<u32, u128>) -> Option<u128>
     if let Some(&h) = hs.get(&t) {
         return Some(h);
     }
-    let mut w = W { tcx, p: Prefix { types: 0, pool: 0 }, out: vec![], hashes: Some(&mut *hs), top: true };
+    let none = Prefix { types: 0, pool: 0 };
+    let mut w = W { tcx, o: &none, out: vec![], hashes: Some(&mut *hs), top: true };
     w.ty(t, d)?;
     let h = words_hash(&w.out);
     hs.insert(t, h);
@@ -319,221 +381,6 @@ fn words_hash(words: &[u32]) -> u128 {
         h.finish()
     };
     (half(0x9e37_79b9_7f4a_7c15) as u128) << 64 | half(0x6a09_e667_f3bc_c909) as u128
-}
-
-/// Reads canonical forms (`canon_key`) back.
-struct Rd<'a, 'f> {
-    tcx: &'a mut Tcx,
-    f: &'f [u32],
-    i: usize,
-}
-
-impl Rd<'_, '_> {
-    fn word(&mut self) -> Option<u32> {
-        let w = *self.f.get(self.i)?;
-        self.i += 1;
-        Some(w)
-    }
-
-    fn peek(&self) -> Option<u32> {
-        self.f.get(self.i).copied()
-    }
-
-    fn arg(&mut self, d: u32) -> Option<u32> {
-        match self.peek()? {
-            tag::OLD_POOL | tag::CONST => Some(CONST_TAG | self.konst(d)?),
-            _ => self.ty(d),
-        }
-    }
-
-    fn ty(&mut self, d: u32) -> Option<u32> {
-        if d > MAX_DEPTH + 1 {
-            return None;
-        }
-        match self.word()? {
-            tag::OLD_TY => self.word(),
-            tag::TY => {
-                let k = self.word()?;
-                let (a, b) = match k {
-                    tk::BOOL..=tk::FLOAT | tk::FOREIGN | tk::PARAM | tk::INFER | tk::ERROR => {
-                        (self.word()?, self.word()?)
-                    }
-                    tk::TUPLE => (self.list(d)?, self.word()?),
-                    tk::ARRAY => {
-                        let e = self.arg(d + 1)?;
-                        let c = if self.peek()? == 0 {
-                            self.i += 1;
-                            0
-                        } else {
-                            self.konst(d + 1)?
-                        };
-                        (e, c)
-                    }
-                    tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.arg(d + 1)?, self.word()?),
-                    tk::FN_DEF
-                    | tk::CLOSURE
-                    | tk::ADT
-                    | tk::ALIAS_PROJ
-                    | tk::ALIAS_OPAQUE
-                    | tk::ALIAS_INHERENT
-                    | tk::ALIAS_FREE => {
-                        let a = self.word()?;
-                        (a, self.list(d)?)
-                    }
-                    tk::FN_PTR => (self.fn_sig(d)?, self.words()?),
-                    tk::DYN => (self.dyn_list(d)?, self.words()?),
-                    _ => return None,
-                };
-                Some(self.tcx.mk(k, a, b))
-            }
-            _ => None,
-        }
-    }
-
-    fn list(&mut self, d: u32) -> Option<u32> {
-        match self.word()? {
-            tag::OLD_POOL => self.word(),
-            tag::LIST => {
-                let n = self.word()? as usize;
-                let mut e = Vec::with_capacity(n.min(MAX_WORDS));
-                for _ in 0..n {
-                    e.push(self.arg(d + 1)?);
-                }
-                Some(self.tcx.intern_list(&e))
-            }
-            _ => None,
-        }
-    }
-
-    fn words(&mut self) -> Option<u32> {
-        match self.word()? {
-            tag::OLD_POOL => self.word(),
-            tag::WORDS => {
-                let n = self.word()? as usize;
-                let mut e = Vec::with_capacity(n.min(MAX_WORDS));
-                for _ in 0..n {
-                    e.push(self.word()?);
-                }
-                Some(self.tcx.intern_list(&e))
-            }
-            _ => None,
-        }
-    }
-
-    fn fn_sig(&mut self, d: u32) -> Option<u32> {
-        match self.word()? {
-            tag::OLD_POOL => self.word(),
-            tag::FN_SIG => {
-                let n = self.word()? as usize;
-                let mut e = vec![self.word()?];
-                for _ in 1..n {
-                    e.push(self.arg(d + 1)?);
-                }
-                Some(self.tcx.intern_list(&e))
-            }
-            _ => None,
-        }
-    }
-
-    /// `[principal, n, autos.., n, args.., n, (assoc item, arg)..]`.
-    fn dyn_list(&mut self, d: u32) -> Option<u32> {
-        match self.word()? {
-            tag::OLD_POOL => self.word(),
-            tag::DYN => {
-                let n = self.word()? as usize;
-                let mut e = vec![self.word()?];
-                let autos = self.word()?;
-                e.push(autos);
-                for _ in 0..autos {
-                    e.push(self.word()?);
-                }
-                let nargs = self.word()?;
-                e.push(nargs);
-                for _ in 0..nargs {
-                    e.push(self.arg(d + 1)?);
-                }
-                let nb = self.word()?;
-                e.push(nb);
-                for _ in 0..nb {
-                    e.push(self.word()?);
-                    e.push(self.arg(d + 1)?);
-                }
-                (e.len() == n).then(|| self.tcx.intern_list(&e))
-            }
-            _ => None,
-        }
-    }
-
-    fn konst(&mut self, d: u32) -> Option<u32> {
-        match self.word()? {
-            tag::OLD_POOL => self.word(),
-            tag::CONST => {
-                let n = self.word()? as usize;
-                let k = self.word()?;
-                let mut l = vec![k];
-                match k {
-                    ck::VALUE => {
-                        l.push(self.ty(d + 1)?);
-                        for _ in 2..n {
-                            l.push(self.word()?);
-                        }
-                    }
-                    ck::UNEVAL => {
-                        l.push(self.word()?);
-                        let args = match self.peek()? {
-                            tag::OLD_POOL | tag::LIST => self.list(d)?,
-                            _ => self.word()?,
-                        };
-                        l.push(args);
-                        for _ in 3..n {
-                            l.push(self.word()?);
-                        }
-                    }
-                    ck::PARAM | ck::ERROR => {
-                        for _ in 1..n {
-                            l.push(self.word()?);
-                        }
-                    }
-                    _ => return None,
-                }
-                (l.len() == n).then(|| self.tcx.intern_list(&l))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// The key whose canonical form is `form`, interned into `tcx` (whose first `Prefix` entries are those `form` was
-/// written against). `None` if the form is malformed.
-pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
-    let mut r = Rd { tcx, f: form, i: 0 };
-    let word = r.word()?;
-    let (kind, inh) = (u8::try_from(word & 0xFF).ok()?, word >> 8 == 1);
-    if word >> 8 > 1 {
-        return None;
-    }
-    let def = match kind {
-        kind::ITEM
-        | kind::CLOSURE
-        | kind::CTOR
-        | kind::REIFY
-        | kind::ONCE
-        | kind::CORO
-        | kind::CORO_SHIM
-        | kind::TRACK
-        | kind::VSHIM
-        | kind::VIRT
-        | kind::CORO_MOVE
-        | kind::CORO_MOVE_SHIM => r.word()?,
-        kind::DROP => r.ty(0)?,
-        _ => return None,
-    };
-    let n = r.word()? as usize;
-    let mut args = Vec::with_capacity(n.min(MAX_WORDS));
-    for _ in 0..n {
-        args.push(r.arg(0)?);
-    }
-    (r.i == form.len()).then_some(Key { kind, def, args, inh })
 }
 
 #[cfg(test)]

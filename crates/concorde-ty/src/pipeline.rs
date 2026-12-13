@@ -603,9 +603,20 @@ impl Prep<'_> {
         {
             let no = Len::device(&l.co, lim.no);
             let ol = Launch::plan(ctx, b, no)?;
-            let lsc = ctx.scratch::<u32>(b, lim.no * crate::LK)?;
+            // The lists' room: `LK` words per owner on average, so a list may be as long as rustc allows (nom's and
+            // winnow's tuple impls have 44 parameters).
+            let cap = lim.no * crate::LK;
+            let lsc = ctx.scratch::<u32>(b, cap)?;
             let lreq = ctx.scratch::<[u32; 2]>(b, lim.no)?;
             let lres = ctx.scratch::<u32>(b, lim.no)?;
+            let (len, off) = (ctx.scratch::<u32>(b, lim.no)?, ctx.scratch::<u32>(b, lim.no)?);
+            let tot = ctx.scratch::<u32>(b, 1)?;
+            ol.run(ctx, b, "ty_ident_len", 3, |b| {
+                b.set_buffer(0, &l.olist);
+                b.set_buffer(1, &l.ginfo);
+                b.set_buffer(2, &len);
+            });
+            scan::encode_scan_u32_total(ctx, b, &len, &off, &tot, no)?;
             ol.run(ctx, b, "ty_ident_req", 9, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, a.head);
@@ -616,6 +627,8 @@ impl Prep<'_> {
                 b.set_buffer(6, &lreq);
                 b.set_buffer(7, &lsc);
                 b.set_buffer(8, &l.status);
+                b.set_buffer(10, &off);
+                b.set_bytes(11, &(cap as u32));
                 it.bind_fuel(b, "ty_ident_req");
             });
             l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, no)?;

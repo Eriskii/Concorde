@@ -99,8 +99,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after expand3: M1 30/30, M2 18/18, M3 9/9, M4 140/140, M5 15/15 (SIMD, f16, f128, i128), M6 23/23 (unwinding), M7 69/69 (drop order), M8 23/23 (coroutines, async), M10 12/12 (several crates), M11 14/14 (test programs, `--test`), M12 17/17 (proc macros), cargo 14/14 (real crates, `tools/cargo_corpus.py`), hello identical,
-  flat 0 different, oracle 10724 / 99.46% / semantic 117, digest 29c24d14909389a7 (expand3: nested format_args! flattened as rustc's; before it corpus's doc attrs, hrfn's binder types, expand2's F_ALONE moved it)):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-13, after pmshare2's fix and tail1: M1 30/30, M2 18/18, M3 9/9, M4 164/164, M5 15/15 (SIMD, f16, f128, i128), M6 23/23 (unwinding), M7 69/69 (drop order), M8 24/24 (coroutines, async), M10 13/13 (several crates), M11 14/14 (test programs, `--test`), M12 20/20 (proc macros), cargo 20/20 (real crates, `tools/cargo_corpus.py`), hello identical,
+  flat 0 different, oracle 10724 / 99.46% / semantic 117, digest 9bac4be4b088a5a8 (tail1: assert! messages printed as rustc's AST printer; before it corpus2's #[test] removal, expand3's format_args! flattening, corpus's doc attrs, hrfn's binder types, expand2's F_ALONE)):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
@@ -116,6 +116,11 @@ non-negotiable.
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
     --bodies --digest` prints the same hashes before and after unless the change is meant to alter them. A changed
     digest is fine when the change needs it: say why, and show the behavior is unchanged (gates, M4, oracle).
+  - **Determinism** (gates.sh's `determinism:` line, 2026-12-13): m4 f12 and f34 built 4 times each on 16, 4, 1 and the
+    default threads (`tools/determinism.py`: executables and every stage's hash equal, "0 of 2 program(s) differ"),
+    std hello's check and lowering repeated under `CONCORDE_CHAOS` (one hash each) and the front repeated (one
+    digest). For a change to threads, pools, shards or the boot: `tools/determinism.py --set m4 --runs 4` and
+    `--launches 20000` (docs/SPEED.md, "Determinism").
   - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
     the flat path walks must equal the lowerer's ("0 different"). The walk (`concorde-lower/src/flat/build/`) mirrors
     the lowerer's paths it covers: a change there either goes into the walk too or makes the walk stop at it.

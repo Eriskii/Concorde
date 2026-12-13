@@ -272,7 +272,10 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     let exe = dir.join("host");
     let (tx, rx) = std::sync::mpsc::channel();
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
-    let host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), Some(tx));
+    let mut host_cfg = host_cfg(cfg, &root, &exe, externs.collect(), Some(tx));
+    // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
+    // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
+    host_cfg.remap = vec![(format!("{}/", dir.display()), "concorde_pm_host/".into())];
     let shared = Arc::new(Shared {
         state: Mutex::new(State::Building),
         ready: Condvar::new(),

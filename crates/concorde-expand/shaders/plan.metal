@@ -5,6 +5,7 @@
 #define PLAN_FUEL (1u << 24)
 #define VF_PATH_PREFIX 1u
 #define VF_EMPTY_GROUP 2u
+#define VF_LT_AFTER 4u
 
 struct PlanP {
     uint n_jobs;
@@ -125,6 +126,8 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
         }
         return (atomic || block_like(rec, kind, aux, lo, hi)) ? 0u : 1u;
     }
+    // `1 as $t << n`: the invisible group ends the type (CPU twin: `plan/wrap.rs`).
+    if (fk == FK_TY && (flags_ & VF_LT_AFTER) != 0 && n > 0) return 1u;
     if (fk == FK_TY) {
         bool plain = n > 0 && kind[lo] == K_IDENT &&
                      !(aux[lo] == SYM_DYN || aux[lo] == SYM_IMPL || aux[lo] == SYM_FN || aux[lo] == SYM_FOR ||
@@ -147,6 +150,12 @@ inline uint wrap_for(uint fk, uint flags_, device const uchar* kind, device cons
     if (fk == FK_LITERAL && n == 2 && kind[lo] == K_PUNCT) return 1u;
     if (fk == FK_VIS && n == 0 && (flags_ & VF_EMPTY_GROUP) != 0) return 1u;
     return 0u;
+}
+
+// Whether tokens lo, lo + 1 are an empty invisible group (an empty `vis` passed on); CPU twin `wrap::empty_group`.
+inline bool empty_group(device const uchar* kind, device const uchar* flg, uint lo) {
+    return kind[lo] == K_OPEN_PAREN && (flg[lo] & F_INVIS) != 0 && kind[lo + 1u] == K_CLOSE_PAREN &&
+           (flg[lo + 1u] & F_INVIS) != 0;
 }
 
 inline uint num_off(uint k) {
@@ -180,6 +189,7 @@ inline uint plan_run(thread PCx& c, thread Emit& e, device const uchar* kind, de
             uint2 r;
             if (t_lookup(c, ins.y, idx, depth, r) != 0) return PS_BAD_REPEAT;
             uint fk = bi_frag(c, ins.y);
+            if (fk == FK_VIS && r.y == r.x + 2u && empty_group(kind, flg, r.x)) r.y = r.x;
             uint w = wrap_for(fk, fl, kind, flg, aux, r.x, r.y);
             uint at = min(r.x, total_toks - 1);
             if (w == 1u) {

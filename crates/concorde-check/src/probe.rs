@@ -13,7 +13,8 @@ pub struct Pick {
     pub item: u32,
     /// Index of the autoderef step the method is found at.
     pub step: usize,
-    /// 0 by value, 1 `&`, 2 `&mut`, 3 `*mut T` as `*const T` (rustc's `ToConstPtr`).
+    /// 0 by value, 1 `&`, 2 `&mut`, 3 `*mut T` as `*const T` (rustc's `ToConstPtr`), 4 `Pin<&mut T>` as `Pin<&T>`
+    /// (`ReborrowPin`).
     pub mode: u8,
     pub adjusted: u32,
     pub trait_: Option<u32>,
@@ -59,6 +60,7 @@ impl Chk<'_> {
             0 => s,
             1 => self.ref_(s, false),
             2 => self.ref_(s, true),
+            4 => self.pin_reborrow(s).unwrap_or(s),
             _ => {
                 let ss = self.shallow(s);
                 let pointee = self.ent(ss)[1];
@@ -92,7 +94,62 @@ impl Chk<'_> {
         Some(pb.into_iter().map(|t| if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) }).collect())
     }
 
+    /// `Pin<&T>` for a `Pin<&mut T>` (pin_ergonomics' reborrow of a pinned receiver, rustc's `ReborrowPin`).
+    fn pin_reborrow(&mut self, s: u32) -> Option<u32> {
+        let ss = self.shallow(s);
+        let e = self.ent(ss);
+        if e[0] != tk::ADT || e[1] != self.lang.pin {
+            return None;
+        }
+        let r = self.shallow(*self.list(e[2]).first()?);
+        if self.kind(r) != tk::REF_MUT {
+            return None;
+        }
+        let t = self.ent(r)[1];
+        let shared = self.ref_(t, false);
+        Some(self.pin_(shared))
+    }
+
+    /// Whether the crate of body `bi` enables `#![feature(name)]`.
+    fn feature_on(&self, bi: usize, name: &str) -> bool {
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == name))
+    }
+
     fn trait_applicable(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> bool {
+        self.trait_applies(bi, tr, pbind).is_some()
+    }
+
+    /// Whether a trait candidate other than `hit` fits a later probe position than step `si`, mode `mode` (an
+    /// autoref of the same step, or a later step).
+    fn later_trait_fits(
+        &mut self,
+        bi: usize,
+        steps: &[(u32, bool)],
+        si: usize,
+        mode: u8,
+        hit: (u32, u32),
+        tcands: &[(u32, u32)],
+    ) -> bool {
+        for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
+            let first = if sj == si { mode + 1 } else { 0 };
+            for m2 in first..3 {
+                let adj2 = self.adjusted_ty(s, m2);
+                for &(tr, item) in tcands {
+                    if (tr, item) != hit
+                        && let Some(pb) = self.xform_matches(item, adj2)
+                        && self.trait_applicable(bi, tr, &pb)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
+    fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
         let ng = self.w.gen_total[tr as usize] as usize;
         let mut args = vec![];
         for i in 0..ng {
@@ -110,12 +167,17 @@ impl Chk<'_> {
         }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         self.use_eval = true;
-        let st = self.solve_trait(bi, tr, &args, false);
+        let ans = self.solve_trait_ans(bi, tr, &args, false);
+        let st = ans.status;
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::DEBUG) {
-            eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
+            eprintln!("  applicable {} -> {st:?} ({:?})", self.f.paths[tr as usize], ans.why);
         }
-        matches!(st, Status::Ok | Status::Ambig)
+        match st {
+            Status::Ok => Some(true),
+            Status::Ambig => Some(false),
+            _ => None,
+        }
     }
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
@@ -172,12 +234,26 @@ impl Chk<'_> {
         let mut inh_all: Vec<(u32, u32)> = vec![];
         let mut assembly: Vec<u32> = steps.iter().map(|&(s, _)| s).collect();
         assembly.extend(self.receiver_steps(bi, &steps));
-        for s in assembly {
+        // So are the methods of the where-clauses on a type parameter of the chain (rustc's
+        // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
+        // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
+        // gives every `TypedValueParser` (clap's `AnyValueParser`).
+        let mut param_cands: Vec<(u32, u32, u32)> = vec![];
+        for &s in &assembly {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
             for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
                 if !inh_all.contains(&c) {
                     inh_all.push(c);
+                }
+            }
+            if self.kind(ss) == tk::PARAM {
+                for tr in self.param_bound_traits(bi, ss) {
+                    for &(t, item) in self.f.methods_by_name.get(&name).into_iter().flatten() {
+                        if t == tr && !param_cands.contains(&(t, item, ss)) {
+                            param_cands.push((t, item, ss));
+                        }
+                    }
                 }
             }
         }
@@ -189,10 +265,12 @@ impl Chk<'_> {
                 return None;
             }
             let inh = inh_all.clone();
-            for mode in 0..4u8 {
-                // A `*mut T` receiver also tries `*const T` (`fn f(self: *const Self)`), after the autorefs.
-                if mode == 3 && self.kind(ss) != tk::PTR_MUT {
-                    break;
+            let pin_mut = self.pin_reborrow(ss).is_some() && self.feature_on(bi, "pin_ergonomics");
+            for mode in 0..5u8 {
+                // A `*mut T` receiver also tries `*const T` (`fn f(self: *const Self)`), after the autorefs, and a
+                // `Pin<&mut T>` one `Pin<&T>` under pin_ergonomics (`fn f(self: Pin<&Self>)`, the same pointer).
+                if (mode == 3 && self.kind(ss) != tk::PTR_MUT) || (mode == 4 && !pin_mut) {
+                    continue;
                 }
                 let adj = self.adjusted_ty(s, mode);
                 let mut inh_hits = vec![];
@@ -244,6 +322,16 @@ impl Chk<'_> {
                     }
                     return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                 }
+                // (Their `Self` is that parameter: `self.endian()` on `&mut Self` is not `<&mut Self as Reader>`.)
+                for &(tr, item, param) in &param_cands {
+                    if self
+                        .xform_matches(item, adj)
+                        .is_some_and(|pb| pb.first().is_some_and(|&x| self.shallow(x) == param))
+                    {
+                        let pbind = vec![];
+                        return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps, pbind });
+                    }
+                }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
                 // candidate of an array before 2021, nor of a boxed slice before 2024: `array.into_iter()` iterates by
                 // reference there (the autoref'd `&[T; N]` impl).
@@ -252,17 +340,34 @@ impl Chk<'_> {
                     (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
                 };
                 let mut hits: Vec<(u32, u32)> = vec![];
+                let mut unproven = vec![];
                 for &(tr, item) in &tcands {
                     if skip_into_iter && tr == self.lang.into_iterator {
                         continue;
                     }
                     if let Some(pb) = self.xform_matches(item, adj)
-                        && self.trait_applicable(bi, tr, &pb)
+                        && let Some(proven) = self.trait_applies(bi, tr, &pb)
                     {
                         hits.push((tr, item));
+                        if !proven {
+                            unproven.push(tr);
+                        }
                     }
                 }
                 self.shadow_supertraits(&mut hits);
+                // Autoref specialization (rule 640): a trait whose impl only may hold through the receiver's unknowns
+                // (`Wrapper<&?E>: TryCapturePrintable` needs `?E: Copy + Debug`) while another trait fits a later
+                // autoref is not decided yet: rustc has checked the receiver before the call, so it knows which.
+                // (Beside rule 567's wait below, for an unproven pick while another trait has the method.)
+                if hits.len() == 1
+                    && !unproven.is_empty()
+                    && self.phase < 1
+                    && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                    && self.later_trait_fits(bi, &steps, si, mode, hits[0], &tcands)
+                {
+                    self.probe_ambiguous = true;
+                    return None;
+                }
                 // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
                 // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
                 if hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {
@@ -287,6 +392,19 @@ impl Chk<'_> {
                     if hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.phase < 1
+                    {
+                        self.probe_ambiguous = true;
+                        return None;
+                    }
+                    // A trait whose impl only the receiver's unknowns may make apply, while another trait in scope
+                    // has a method of this name: which one applies is not known yet (rustc has checked the receiver
+                    // by then). quote's `x.quote_into_iter()` on `RepInterp<?X>` took `RepIteratorExt` by value
+                    // through `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was the `&[u8; 2]` that only
+                    // `RepAsIteratorExt` takes (nested repetitions).
+                    if unproven.contains(&tr)
+                        && self.phase < 1
+                        && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                        && tcands.iter().any(|&(t2, _)| t2 != tr)
                     {
                         self.probe_ambiguous = true;
                         return None;
@@ -480,6 +598,8 @@ impl Chk<'_> {
         }
         if pick.mode == 3 {
             self.record_adj(node, Adj::MutToConst);
+        } else if pick.mode == 4 {
+            // `Pin<&mut T>` as `Pin<&T>`: the same pointer.
         } else if pick.mode > 0 {
             self.record_adj(node, Adj::Borrow { mutable: pick.mode == 2 });
         } else if matches!(self.kind(last), tk::REF | tk::REF_MUT) {

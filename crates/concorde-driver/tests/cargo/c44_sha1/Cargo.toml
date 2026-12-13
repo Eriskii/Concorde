@@ -1,0 +1,11 @@
+[package]
+name = "c44_sha1"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sha1 = "=0.10.7"
+
+# Not a member of the Concorde workspace.
+[workspace]

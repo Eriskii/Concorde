@@ -11,7 +11,10 @@ use concorde_ty::solve_cpu::fold::{Fold, Folder};
 struct AliasToVar<'a> {
     inf: &'a mut crate::infer::Infer,
     found: Vec<(u32, u32)>,
-    /// Only projections that mention inference variables (the others are rigid or normalize the same later).
+    /// Only projections that mention inference variables or no parameter at all (those with parameters are rigid
+    /// or normalize the same later; a concrete one normalizes now: a solver binding of the trait argument of `impl<A:
+    /// Arr> Extend<A::Item> for TinyVec<A>` is `<[u8; 4] as Arr>::Item`, which an integer variable met as a type
+    /// that is no integer, so `t.extend([4, 5, 6])` took `[i32; 3]`; tinyvec).
     open_only: bool,
 }
 
@@ -22,7 +25,9 @@ impl Folder for AliasToVar<'_> {
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         if t & concorde_ty::consts::CONST_TAG == 0
             && tcx.kind(t) == tk::ALIAS_PROJ
-            && (!self.open_only || tcx.flags(t) & tf::HAS_INFER != 0)
+            && (!self.open_only
+                || tcx.flags(t) & tf::HAS_INFER != 0
+                || tcx.flags(t) & (tf::HAS_PARAM | tf::HAS_OPAQUE | tf::HAS_ERROR) == 0)
         {
             let v = self.inf.fresh(tcx, CLASS_ANY);
             self.found.push((t, v));
@@ -82,13 +87,10 @@ impl Chk<'_> {
         self.alias_vars(bi, t, false)
     }
 
-    /// Like `norm_aliases`, for the projections whose arguments still have inference variables: a solver answer
-    /// (`(<?A as Iterator>::Item, ..)` for `Zip<?A, ?B>`) never binds a variable to one, which would make it look
-    /// rigid (a method probe on it took `<Self as Clone>::clone` with `Self` the alias).
+    /// Like `norm_aliases`, for the projections whose arguments still have inference variables or no parameter: a
+    /// solver answer (`(<?A as Iterator>::Item, ..)` for `Zip<?A, ?B>`) never binds a variable to one, which would make
+    /// it look rigid (a method probe on it took `<Self as Clone>::clone` with `Self` the alias).
     pub fn norm_open_aliases(&mut self, bi: usize, t: u32) -> u32 {
-        if self.s.tcx.arg_flags(t) & tf::HAS_INFER == 0 {
-            return t;
-        }
         self.alias_vars(bi, t, true)
     }
 

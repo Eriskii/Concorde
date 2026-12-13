@@ -186,6 +186,14 @@ impl Tcx {
         id
     }
 
+    /// The list equal to `elems`, if interned (`EMPTY_LIST` for none).
+    pub fn lookup_list(&self, elems: &[u32]) -> Option<u32> {
+        if elems.is_empty() {
+            return Some(EMPTY_LIST);
+        }
+        self.find_list(list_hash(elems), elems)
+    }
+
     /// The list equal to `elems` (whose `list_hash` is `h`), if interned.
     #[inline]
     fn find_list(&self, h: u64, elems: &[u32]) -> Option<u32> {

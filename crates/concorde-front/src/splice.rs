@@ -308,7 +308,12 @@ impl Cx<'_> {
             }
         }
         // A delegated fn is an `FN` (`deleg.rs`).
-        let (head, payload) = deleg::as_fn(ex, old).unwrap_or((a.head[i], a.payload[i]));
+        let (mut head, payload) = deleg::as_fn(ex, old).unwrap_or((a.head[i], a.payload[i]));
+        // A `mod name;` a macro wrote, whose file the expander parsed (`Expander::mod_root`): an inline module here.
+        let mod_file = if kd == k::MOD { ex.mod_root.get(&old).copied() } else { None };
+        if mod_file.is_some() {
+            head |= concorde_syntax::ast::F_INLINE << 16;
+        }
         let (ri, new) = self.push([head, parent, 0, a.tok_lo[i], a.tok_hi[i], payload, old, 0, 1]);
         if let Some(b) = base {
             self.item(b, new, queue);
@@ -328,6 +333,12 @@ impl Cx<'_> {
             self.body(root, new);
         } else {
             self.children(a.children(i), new);
+        }
+        if let Some(root) = mod_file {
+            let r = root as usize;
+            let (li, list) = self.push([k::ITEM_LIST as u32, new, 0, a.tok_lo[r], a.tok_hi[r], NONE, root, 0, 1]);
+            self.children(a.children(r), list);
+            self.rows[li][2] = self.n - list;
         }
         // A glob delegation: an `FN` per fn of its trait (`deleg.rs`), after its own children.
         if deleg::is_glob(ex, i) {
@@ -524,7 +535,9 @@ pub fn splice(
                         bad.fetch_min(b as usize + at, Ordering::Relaxed);
                         return;
                     }
-                    if let Some(at) = head.iter().position(|&h| unsupported(h).is_some()) {
+                    let unsupported_at =
+                        |(at, &h): (usize, &u32)| unsupported(h).is_some() || header_pin(head, parent, b as usize, at);
+                    if let Some(at) = head.iter().enumerate().position(unsupported_at) {
                         unsup.fetch_min(b as usize + at, Ordering::Relaxed);
                     }
                     head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
@@ -545,7 +558,8 @@ pub fn splice(
     let unsup = unsup.into_inner();
     if unsup != usize::MAX {
         let o = old[unsup] as usize;
-        let what = unsupported(ex.arena.head[o]).unwrap_or("syntax");
+        let what =
+            unsupported(ex.arena.head[o]).unwrap_or("pin ergonomics (`&pin mut T` / `&pin const T` in a signature)");
         let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
         return Err(format!("unsupported: {what}{at}"));
@@ -643,11 +657,50 @@ fn unsupported(head: u32) -> Option<&'static str> {
     use concorde_syntax::ast as k;
     let (kind, flags) = (k::kind_of(head), k::flags_of(head));
     match kind {
-        k::TY_REF if flags & k::F_TY_PIN != 0 => Some("pin ergonomics (`&pin mut T` / `&pin const T`)"),
-        k::E_REF if flags & k::F_REF_PIN != 0 => Some("pin ergonomics (`&pin mut x` / `&pin const x`)"),
         k::SELF_PARAM if flags & k::F_SELF_PIN != 0 => Some("pin ergonomics (`&pin mut self`)"),
         _ => None,
     }
+}
+
+/// `&pin mut T` / `&pin const T` where no stage makes it `Pin<&mut T>`: `concorde-check` does in bodies and, through
+/// references and parentheses only, in a fn's parameter and return types (`prep/pin_sig.rs`); the header kernels lower
+/// it as the plain reference elsewhere (a field, an alias, a generic argument). `at` and `parent` are local to a file
+/// placed at `base`.
+fn header_pin(head: &[u32], parent: &[u32], base: usize, at: usize) -> bool {
+    use concorde_syntax::ast as k;
+    if k::kind_of(head[at]) != k::TY_REF || k::flags_of(head[at]) & k::F_TY_PIN == 0 {
+        return false;
+    }
+    let mut i = at;
+    // Whether only references and parentheses lie between the pinned reference and the node reached.
+    let mut plain = true;
+    // Up to the item or the statement / expression the type is in (bounded by the arena's depth).
+    for _ in 0..head.len() {
+        let p = parent[i];
+        if p == u32::MAX || (p as usize) < base || p as usize - base >= head.len() {
+            return true;
+        }
+        i = p as usize - base;
+        match k::kind_of(head[i]) {
+            k::FN_BODY | k::CONST_INIT | k::STMT_LET..=k::E_USE => return false,
+            k::TY_REF | k::TY_PAREN => {}
+            // A parameter's type (`PARAM` under `PARAMS` under the `FN`), or the return type (a child of the `FN`).
+            k::PARAM => {
+                let params = (parent[i] as usize).checked_sub(base).filter(|&x| x < head.len());
+                let fn_ = params.and_then(|x| (parent[x] as usize).checked_sub(base)).filter(|&x| x < head.len());
+                if params.is_some_and(|x| k::kind_of(head[x]) == k::PARAMS)
+                    && fn_.is_some_and(|x| k::kind_of(head[x]) == k::FN)
+                {
+                    return !plain;
+                }
+                // A closure's parameter: the walk reaches the closure (a body).
+            }
+            k::FN => return !plain,
+            kd if kd <= k::MACRO2 || kd == k::REUSE => return true,
+            _ => plain = false,
+        }
+    }
+    true
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

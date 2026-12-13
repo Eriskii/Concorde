@@ -74,7 +74,9 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    owns the item, all from resolver tables (`assoc.metal`).
 2. **Generics.** `ginfo[node] = (own count, parent owner, total, trait?)` (lifetimes are erased; `Self` is index 0 of a
    trait; synthetic `impl Trait` parameters are counted), `pidx[param node]`, `pout[param node]` (the parameter's type or
-   const), `gident[owner]` (identity argument list).
+   const), `gident[owner]` (identity argument list: its `total` elements, placed in the scratch by a scan of the totals,
+   `ty_ident_len`, so an owner may have any number of parameters; the scratch holds `LK` words per owner on average,
+   and a run whose lists do not fit sets status bit 1 and runs again with doubled limits).
 3. **Instances** (`inst.metal`, CPU twin `inst.rs`, equal on the std graph: `concorde-front/tests/inst_twin.rs`). A use
    site gets a copy of a template range of static W nodes whose parameter paths read the use site's arguments
    (`wenv`); sizes are static, allocated by scan, three rounds for nesting. Use sites: a path to an alias with

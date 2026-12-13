@@ -39,16 +39,24 @@ pub type EnvLater = OnceLock<Option<(Tcx, crate::gpu::env::EnvTable)>>;
 
 /// Work for the import thread on the interner the results are in, at a fixed point of the import (after the middle
 /// chunk's, so the interner's ids do not depend on timing), while it has time to spare (the driver's signature consts'
-/// check): the interner, and the env table the workers read when it is not installed in the world.
-pub type AfterImport<'w> = dyn Fn(&mut Tcx, Option<concorde_ty::solve_cpu::EnvTable<'w>>) + Sync + 'w;
+/// check): the interner, the env table the workers read when it is not installed in the world, and the closure def
+/// the import gives out next, which a check there takes its closures' numbers from and moves past them
+/// (`Chk::closure_next`: the process-wide counter's numbers depend on how far the workers are, and the import's own
+/// renumbering gives out the same range).
+pub type AfterImport<'w> = dyn Fn(&mut Tcx, Option<concorde_ty::solve_cpu::EnvTable<'w>>, &mut u32) + Sync + 'w;
 
 /// Runs `after` (if any) on `dst`; returns how many type and list words it added.
-fn after_import<'w>(after: Option<&AfterImport<'w>>, dst: &mut Tcx, later: Option<&'w EnvLater>) -> usize {
+fn after_import<'w>(
+    after: Option<&AfterImport<'w>>,
+    dst: &mut Tcx,
+    later: Option<&'w EnvLater>,
+    next_closure: &mut u32,
+) -> usize {
     let Some(a) = after else { return 0 };
     let _span = concorde_cpu::trace::span("check: work after the middle chunk's import");
     let n0 = dst.ents.len() + dst.pool.len();
     let table = later.and_then(|l| l.get()).and_then(|x| x.as_ref()).map(|(_, t)| t.view());
-    a(dst, table);
+    a(dst, table, next_closure);
     dst.ents.len() + dst.pool.len() - n0
 }
 
@@ -331,7 +339,7 @@ impl ImportCx<'_, '_> {
         self.fin.push(job);
         st.ms += t.elapsed().as_secs_f64() * 1e3;
         if c == self.ranges.len() / 2 {
-            st.sig_words = after_import(self.after, &mut st.dst, self.later);
+            st.sig_words = after_import(self.after, &mut st.dst, self.later, st.imp.next_closure_mut());
         }
     }
 }
@@ -461,6 +469,7 @@ pub fn run_typed_shared<'w>(
                     // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
                     // results. Imported chunks waiting to be finished go first.
                     loop {
+                        concorde_cpu::chaos::pause();
                         if let Some(j) = fin.try_pop() {
                             fin.run(j);
                             continue;
@@ -539,7 +548,7 @@ pub fn run_typed_shared<'w>(
                 sig_words: 0,
             };
             if n_chunks == 0 {
-                st.sig_words = after_import(after, &mut st.dst, later);
+                st.sig_words = after_import(after, &mut st.dst, later, st.imp.next_closure_mut());
                 fin.close();
             }
             *icx.state.lock().unwrap() = Some(st);
@@ -549,8 +558,10 @@ pub fn run_typed_shared<'w>(
             (n_before, shared)
         })
     };
-    let Imports { dst, verdicts, stats, ms: import_ms, sig_words, .. } =
+    let Imports { dst, verdicts, stats, ms: import_ms, sig_words, imp, .. } =
         icx.state.into_inner().unwrap().expect("the import's destination");
+    // Closures the process makes from now on get numbers past those the import gave out.
+    crate::closure::note_closures_used(imp.closures_taken());
     let new_types = dst.ents.len() + dst.pool.len() - n_before - sig_words;
     let check_ms = match check_ns.load(Ordering::Relaxed) {
         0 => t0.elapsed().as_secs_f64() * 1e3,

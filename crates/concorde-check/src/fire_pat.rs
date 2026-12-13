@@ -90,7 +90,7 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if self.phase >= 1 || never => {
+                    None if never || (self.phase >= 1 && !self.pat_hold) => {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -142,7 +142,7 @@ impl Chk<'_> {
         // (The diverging variable of a `!` scrutinee is the patterns' to decide: they do not wait for it.)
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if never || self.phase > u8::from(dp) => self.shallow(x),
+            None if never || (self.phase > u8::from(dp) && !self.pat_hold) => self.shallow(x),
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -181,8 +181,10 @@ impl Chk<'_> {
         }
         // A reference peeled down to a type still unknown (`match &y { Registry => .. }` before the parameter `y`'s
         // type is in): the pattern waits as for an unknown matched type, else it would take the peeled type for the
-        // pattern's and miss the next layer (`&Registry` unified with `Registry`).
-        if peeled > 0 && self.phase == 0 && self.is_unresolved_var(xs) {
+        // pattern's and miss the next layer (`&Registry` unified with `Registry`). Through the first half of phase 1
+        // too (rustc resolves the type structurally at every peel): `Some(E::A(_))` against `Option<&?I>` (`peek()` of
+        // a `map(|f| &f.m)` whose closure decides `?I = &E`) must not make `?I` an `E`.
+        if peeled > 0 && (self.phase == 0 || self.pat_hold) && self.is_infer(xs) {
             return Fire::Wait;
         }
         if peeled > 0 {

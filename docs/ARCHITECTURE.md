@@ -257,9 +257,11 @@ source, as `concorde build` does, and writes its dep-info. Build scripts are pro
 passes what they print (`rustc-cfg` as `--cfg`, `rustc-env` in the environment the manifest records, `OUT_DIR` files read
 by `include!(concat!(env!("OUT_DIR"), ..))`). As a stable compiler, a crate root's `#![feature]` (also through a
 `cfg_attr` that holds) is E0554 unless `RUSTC_BOOTSTRAP` allows it, which is what nightly probes like anyhow's test.
-Errors go out as JSON diagnostics under `--error-format=json`. What is not modelled: a library is checked only when a
-program that links it is built, so a probe (autocfg's `--emit=llvm-ir` of a snippet on stdin) always succeeds unless the
-feature gate fails; `cargo check` builds the program (that is the check); proc-macro crates are the proc-macro work's.
+Errors go out as JSON diagnostics under `--error-format=json`. A library's manifest goes under rustc's file name for its
+crate type (`libfoo-H.rlib`; a proc-macro crate's `libfoo-H.dylib`, which Cargo names in the program's `--extern`), so a
+program with proc-macro dependencies builds its macro host as `concorde build` does (below). What is not modelled: a
+library is checked only when a program that links it is built, so a probe (autocfg's `--emit=llvm-ir` of a snippet on
+stdin) always succeeds unless the feature gate fails; `cargo check` builds the program (that is the check).
 The corpus of real crates is `crates/concorde-driver/tests/cargo/` (`tools/cargo_corpus.py`, results in its
 `RESULTS.md`).
 

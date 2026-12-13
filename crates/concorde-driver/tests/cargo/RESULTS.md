@@ -39,6 +39,7 @@ Concorde compiles the whole std graph in every program build by design; rustc li
 | c21_aho_corasick | BUILD failed: error: lowering aho_corasick::packed::teddy::generic::{impl#15}::from_teddy: aho_corasick::packed::teddy::generic::{impl#15}::from_teddy: checker: associated item not found (instance <{invalid}, core: | | | | |
 | c22_regex | BUILD failed: error: lowering aho_corasick::packed::teddy::generic::{impl#11}::new: aho_corasick::packed::teddy::generic::{impl#11}::new: checker: associated item not found (instance <{invalid}>) | | | | |
 | c25_nom | BUILD failed: error: lowering tables still overflow after 4 retries | | | | |
+| p01_proc_macro (added later by "pm2", one run) | same output | 373 | 1135 | 19 | 16 |
 
 ## What the failures are (2026-12-13)
 

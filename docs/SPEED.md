@@ -1760,7 +1760,10 @@ bodies, and the rest of the build. Interleaved A/B builds against main (f350c1c)
 | 11-16 | hand-written impls | 239.4 | 235.3 |
 | 11-16 | `#[derive(Describe)]` | 486.1 | 451.3 |
 
-So 35-41 ms (8-10%) off, the hand-written build the same. The host's build got 14 ms slower (211 -> 225 ms) from the
+Again at the end of the branch (medians of 7, load 12-16; std hello added): hand-written 229.2 -> 228.0 ms, derive 463.0
+-> 426.8, std hello 223.8 -> 221.4 (unchanged within the noise). So 35-41 ms (8-10%) off, the hand-written build and std
+hello the same. After the host is up (a traced build): the ten derives 10 ms, the rest of the front 40 ms (splice,
+resolve, collect over the whole graph), the back end 100 ms; the host's start (exec, its macro list) 6-7 ms. The host's build got 14 ms slower (211 -> 225 ms) from the
 program's front beside it. Tried and not kept (single runs, so only indicative): the program's front at the default
 class (the host's build 40 ms slower, no gain); starting it only when the host's front is done (the same as starting
 at the list; under load the front at `Utility` then did not finish before the host was up). The GPU's clocks drop

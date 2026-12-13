@@ -280,17 +280,24 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             let _span = trace::span("proc-macro host (build and start)");
             let th = Instant::now();
             let mut cfg = host_cfg;
-            let r = crate::pipeline::build_host(&cfg, t0)
-                .map_err(|e| format!("building the proc-macro host: {e}"))
-                .and_then(|_| host::Host::start(&exe, &env))
-                .and_then(|h| {
-                    let has: Vec<(u32, u8, String)> =
-                        h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
-                    match sh.listed.get() {
-                        Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),
-                        _ => Ok(h),
-                    }
-                });
+            // A panic of the build fails it as an error does (the program's build waits for this thread's answer).
+            let built =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::pipeline::build_host(&cfg, t0)));
+            let r = match built {
+                Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}")),
+                Err(p) => {
+                    let msg =
+                        p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                    Err(format!("building the proc-macro host: the compiler panicked: {}", msg.unwrap_or_default()))
+                }
+            };
+            let r = r.and_then(|_| host::Host::start(&exe, &env)).and_then(|h| {
+                let has: Vec<(u32, u8, String)> = h.decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
+                match sh.listed.get() {
+                    Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),
+                    _ => Ok(h),
+                }
+            });
             // Nothing more is listed (a build that failed before its list ends the program's wait for it).
             cfg.pm_decls = None;
             *sh.host_ms.lock().unwrap_or_else(|e| e.into_inner()) = th.elapsed().as_secs_f64() * 1e3;

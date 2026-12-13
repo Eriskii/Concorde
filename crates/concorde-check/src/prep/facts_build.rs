@@ -29,7 +29,11 @@ pub fn facts(d: &Dump<'_>) -> Facts {
     f.names = d.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
     let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
-    for x in d.defs.iter().filter(|x| x.kind == dk::FIELD && x.vis != PUBLIC) {
+    let in_impl = |x: &concorde_resolve::output::Def| {
+        matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
+            && d.defs.get(x.parent as usize).is_some_and(|p| p.kind == dk::IMPL)
+    };
+    for x in d.defs.iter().filter(|x| (x.kind == dk::FIELD || in_impl(x)) && x.vis != PUBLIC) {
         if let Some(&m) = cont_def.get(&x.vis) {
             f.field_vis.insert(x.id, m);
         }

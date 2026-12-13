@@ -199,6 +199,11 @@ impl Chk<'_> {
                 // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
                 let mut unstable_hits = vec![];
                 for &(_imp, item) in &inh {
+                    // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
+                    // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
+                    if !self.field_visible(bi, item) {
+                        continue;
+                    }
                     if self.xform_matches(item, adj).is_some() {
                         if self.unstable_here(bi, item) {
                             unstable_hits.push(item);

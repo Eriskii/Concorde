@@ -627,7 +627,11 @@ impl Fx<'_, '_, '_> {
         let kids = self.kids(n);
         let lt = self.ety(kids[0])?;
         let rt = self.ety(kids[1])?;
-        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+        // Builtin only where the checker saw scalars: rustc decides at type-check time, so `x += y` on a
+        // `T: AddAssign` is `AddAssign::add_assign` (left operand first) even in the instance where `T` is `i32`
+        // (a builtin compound assignment evaluates the right one first).
+        let (raw_l, raw_r) = (self.tb.ty[kids[0] as usize], self.tb.ty[kids[1] as usize]);
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt) && self.is_scalar_ty(raw_l) && self.is_scalar_ty(raw_r)) {
             return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
         }
         let (rv, _) = self.expr_t(kids[1])?;

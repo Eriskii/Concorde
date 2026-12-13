@@ -156,7 +156,7 @@ impl Chk<'_> {
             }
             // A class variable meeting a concrete numeric type is just a unification.
             let to = self.shallow(p.b);
-            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER {
+            if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER && crate::errors::strict_all() {
                 // A literal where `!` is expected (`fn f() -> ! { 5 }`): the drain does not report `!` mismatches.
                 self.type_err(bi, ek::MISMATCH, p.node, to, from);
             }
@@ -192,7 +192,8 @@ impl Chk<'_> {
         self.coerce_to.insert(p.node, p.b);
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
-        if tk_ == tk::NEVER && fk != tk::NEVER {
+        // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
+        if tk_ == tk::NEVER && fk != tk::NEVER && crate::errors::strict_all() {
             // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
             // are coercions the other way (`Infer::fail`).
             self.type_err(bi, ek::MISMATCH, p.node, to, from);

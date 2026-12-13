@@ -60,8 +60,10 @@ impl Chk<'_> {
         let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
         let (pa, pb) = (dyn_parts(&la), dyn_parts(&lb));
         let (aa, ab) = (&la[pa.autos.clone()], &lb[pb.autos.clone()]);
-        if pa.principal != pb.principal
-            || aa == ab
+        // (Dropping the principal too, `dyn Any + Send` to `dyn Send`, keeps the pointer: rustc allows it.)
+        let no_principal = |p: u32| p == 0 || p == u32::MAX;
+        if (pa.principal != pb.principal && !no_principal(pb.principal))
+            || (aa == ab && pa.principal == pb.principal)
             || !ab.iter().all(|t| aa.contains(t))
             || pa.args.len() != pb.args.len()
             || pa.binds.len() != pb.binds.len()

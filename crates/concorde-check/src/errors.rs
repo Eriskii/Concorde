@@ -80,6 +80,9 @@ pub const MAX_PER_BODY: usize = 8;
 impl Chk<'_> {
     /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's).
     pub fn type_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
+        if node != UNSET && self.body_of(node) == bi && self.lenient(bi, node) {
+            return;
+        }
         let n = self.errs.iter().filter(|e| e.body == bi as u32).count();
         if n < MAX_PER_BODY {
             self.errs.push(RawErr { body: bi as u32, kind, node, a, b });

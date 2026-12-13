@@ -1010,6 +1010,15 @@ impl Chk<'_> {
         let args = self.list(e[2]);
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
+        // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
+        // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
+        // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
+        if e[1] == self.lang.result && self.phase == 0 && self.is_unresolved_var(args[1]) {
+            let ret = self.try_target_of(bi, n);
+            if self.is_unresolved_var(ret) {
+                return Fire::Wait;
+            }
+        }
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
         if self.is_unresolved_var(args[0]) {

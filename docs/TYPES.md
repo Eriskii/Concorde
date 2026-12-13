@@ -1538,6 +1538,10 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     is still unknown after phase 0 unifies it with the target's (rustc's `coerce_unsized` fails on an unresolved
     `?T: Unsize<dyn ..>` unless `?T` must be sized: `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>` against
     `PtrWrapper<dyn Fn(u32) -> u32>`).
+333. **A method's overloaded autoderef steps are obligations** (`fire_method.rs`): after the pick, each overloaded step
+    up to it whose type has unknowns selects `T: Deref` with its bindings applied (rustc registers the autoderef's
+    obligations): `Bar<_>` with only `impl Deref for Bar<u8>` becomes `Bar<u8>` when the method is found on the
+    target.
 
 ## T5: const eval
 

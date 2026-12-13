@@ -31,6 +31,8 @@ pub struct Cfg {
     /// `-C overflow-checks` (default: as debug assertions): the user crate's `overflow_checks` cfg, and whether the
     /// arithmetic of its functions and of std's `#[rustc_inherit_overflow_checks]` ones checks for overflow.
     pub overflow_checks: bool,
+    /// `-Z ub-checks` (default: as debug assertions): the user crate's `ub_checks` cfg.
+    pub ub_checks: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.
@@ -138,7 +140,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         name,
         root: abs.clone(),
         edition: cfg.edition,
-        // rustc's `debug_assertions`, `overflow_checks` and `ub_checks` (which follows debug assertions), one by one.
+        // rustc's `debug_assertions`, `overflow_checks` and `ub_checks`, one by one.
         debug: false,
         features: vec![],
         cfgs: cfg
@@ -148,7 +150,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             .chain(cfg.panic_abort.then(|| "panic=abort".to_string()))
             .chain(cfg.debug_assertions.then(|| "debug_assertions".to_string()))
             .chain(cfg.overflow_checks.then(|| "overflow_checks".to_string()))
-            .chain(cfg.debug_assertions.then(|| "ub_checks".to_string()))
+            .chain(cfg.ub_checks.then(|| "ub_checks".to_string()))
             .collect(),
     });
     opts.user_given = Some(cfg.file.clone());

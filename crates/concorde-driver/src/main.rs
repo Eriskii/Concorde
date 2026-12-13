@@ -54,8 +54,8 @@ fn default_threads() -> usize {
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
-/// The values of a rustc flag given as `-X value` or `-Xvalue`, in order, without a `KIND=` prefix (`-L native=dir`,
-/// `-l static=name`) or a `:rename` suffix (`-l name:other`).
+/// The values of a rustc flag given as `-X value` or `-Xvalue`, in order; for `-L` and `-l` without a `KIND=` prefix
+/// (`-L native=dir`, `-l static=name`) or a `:rename` suffix (`-l name:other`).
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     let mut v = vec![];
     let mut i = 0;
@@ -67,8 +67,14 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
             args[i].strip_prefix(flag).filter(|s| !s.is_empty()).map(str::to_string)
         };
         if let Some(val) = val {
-            let val = val.split_once('=').map_or(val.as_str(), |(_, x)| x);
-            let val = if flag == "-l" { val.split(':').next().unwrap_or(val) } else { val };
+            let val = match flag {
+                "-L" => val.split_once('=').map_or(val.as_str(), |(_, x)| x),
+                "-l" => {
+                    let v = val.split_once('=').map_or(val.as_str(), |(_, x)| x);
+                    v.split(':').next().unwrap_or(v)
+                }
+                _ => val.as_str(),
+            };
             v.push(val.to_string());
         }
         i += 1;
@@ -266,6 +272,15 @@ fn main() {
         })
         .collect();
     let cg = codegen_opts(&args);
+    // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
+    let ub_checks = flag_values(&args, "-Z")
+        .iter()
+        .rev()
+        .find_map(|z| {
+            let (k, v) = z.split_once('=').unwrap_or((z.as_str(), "yes"));
+            (k.replace('_', "-") == "ub-checks").then(|| !matches!(v, "n" | "no" | "off" | "false"))
+        })
+        .unwrap_or_else(|| cg.debug_assertions());
     let mut cfg = pipeline::Cfg {
         file: String::new(),
         out: String::new(),
@@ -274,6 +289,7 @@ fn main() {
         // rustc's `-C panic=abort` (`-Cpanic=abort`).
         panic_abort: cg.iter().any(|(k, v)| k == "panic" && v.as_deref() == Some("abort")),
         debug_assertions: cg.debug_assertions(),
+        ub_checks,
         overflow_checks: cg.overflow_checks(),
         keep_going: false,
         edition,

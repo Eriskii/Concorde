@@ -298,7 +298,6 @@ const Z_IGNORED: &[&str] = &[
     "threads",
     "thinlto",
     "trim-diagnostic-paths",
-    "ub-checks",
     "unleash-the-miri-inside-of-you",
     "unstable-options",
     "validate-mir",
@@ -386,6 +385,14 @@ pub fn plan(case: &TestCase, o: &Options, src: &str, helpers: Result<&Path, &str
             };
             match name.as_str() {
                 n if Z_IGNORED.contains(&n) => {}
+                // The driver takes `-Z ub-checks` (the user crate's `ub_checks` cfg).
+                "ub-checks" => {
+                    args.push("-Z".to_string());
+                    args.push(match val {
+                        Some(v) => format!("{name}={v}"),
+                        None => name.clone(),
+                    });
+                }
                 "crate-attr" if val.as_deref().is_some_and(|a| a.starts_with("feature(")) => {}
                 n => return Err(format!("flag: -Z {n}")),
             }
@@ -630,6 +637,13 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
         // cwd at the corpus root and the path as given, like the reference: `file!()` and panic locations match.
         c.current_dir(&root).arg("build").arg(&case.path).arg("-o").arg(&exe).args(&args);
         c.env("CONCORDE_STUB_TRACE", "1");
+        // The compiler's environment as compiletest gives it (`rustc-env`: `env!` / `option_env!` read it).
+        for (k, v) in &o.rustc_env {
+            c.env(k, v);
+        }
+        for k in &o.unset_rustc_env {
+            c.env_remove(k);
+        }
         let b = proc::run(&mut c, cfg.build_timeout);
         tripwire();
         b

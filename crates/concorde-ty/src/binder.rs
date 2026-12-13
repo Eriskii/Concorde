@@ -26,8 +26,6 @@ pub const R_BOUND: u32 = R | 0xFFFF;
 pub const MAX_ENTRIES: usize = 12;
 pub const MAX_STEPS: usize = 10;
 pub const OVERFLOW: u32 = u32::MAX;
-/// The longest list (words).
-pub const MAX_WORDS: usize = MAX_ENTRIES * (1 + MAX_STEPS);
 
 /// Loop budgets (steps of one loop; the walk ends a loop past it and the signature counts as overflowing).
 pub const BUDGET: u32 = 1 << 16;

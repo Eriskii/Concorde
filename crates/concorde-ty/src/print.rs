@@ -1,7 +1,7 @@
 //! The canonical type syntax of `crates/concorde-oracle/FORMAT.md`, regions erased, so dumps diff against
 //! `concorde-oracle --sigs` (after the same erasure of the oracle's text).
 
-use crate::consts::{ABI_NAMES, CONST_TAG, FLOAT_NAMES, INT_NAMES, UINT_NAMES, ck, err, fnh, tf, tk, ty};
+use crate::consts::{ABI_NAMES, CONST_TAG, FLOAT_NAMES, INT_NAMES, UINT_NAMES, ck, err, fnh, tk, ty};
 use crate::interner::TyView;
 
 /// Names the printer needs (implemented by the harness over the symbol table and the resolver's defs).
@@ -449,10 +449,5 @@ impl<'a> Printer<'a> {
                 }
             }
         }
-    }
-
-    /// Whether the type contains a construct that was not lowered (`tf::HAS_UNSUPPORTED`).
-    pub fn unsupported(&self, id: u32) -> bool {
-        id != 0 && id & CONST_TAG == 0 && self.view.flags(id) & tf::HAS_UNSUPPORTED != 0
     }
 }

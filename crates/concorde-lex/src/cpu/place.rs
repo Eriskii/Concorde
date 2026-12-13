@@ -188,9 +188,6 @@ pub fn read_files(cx: &Ctx, id: usize) {
         let f = cx.order[i] as usize;
         prepare(f);
         cx.ready[f].store(true, Release);
-        if cx.trace {
-            cx.read_done.fetch_max((cx.t0.elapsed().as_nanos() as u64).max(1), Relaxed);
-        }
     }
 }
 
@@ -283,7 +280,6 @@ pub fn lex_files(cx: &Ctx, id: usize, w: &mut Worker) {
             }
         };
         lex_file(Src { b: cx.src, fe }, a, &mut out, &mut w.tab);
-        w.files += 1;
         let n = out.n;
         cx.state[f].store(LOCAL | n as u64, Release);
         if let Loc::Arena(_) = loc {
@@ -294,15 +290,6 @@ pub fn lex_files(cx: &Ctx, id: usize, w: &mut Worker) {
             top = 0;
         }
     }
-    if cx.trace {
-        w.marks[0] = cx.t0.elapsed().as_secs_f64() * 1e3;
-    }
     merge::scatter(w, cx.workers.len());
-    if cx.trace {
-        w.marks[1] = cx.t0.elapsed().as_secs_f64() * 1e3;
-    }
     drain(cx, w, arena, &mut pending);
-    if cx.trace {
-        w.marks[2] = cx.t0.elapsed().as_secs_f64() * 1e3;
-    }
 }

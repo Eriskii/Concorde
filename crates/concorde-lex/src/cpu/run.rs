@@ -138,7 +138,6 @@ pub fn lex(
         ready: (0..if prepare.is_some() { n_files } else { 0 }).map(|_| AtomicBool::new(false)).collect(),
         next_read: AtomicUsize::new(0),
         poison: pool.poisoned(),
-        read_done: AtomicU64::new(0),
         token_cap,
         sym_cap,
         out: &regions,
@@ -154,28 +153,15 @@ pub fn lex(
         workers: (0..threads).map(|_| Owned::new(Worker::new())).collect(),
         ranked: Owned::new(Vec::new()),
         total_tokens: AtomicU64::new(0),
-        t0,
-        trace: std::env::var_os("CONCORDE_LEX_TRACE").is_some(),
     };
     let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let trace = cx.trace;
-    let marks: Vec<std::sync::Mutex<[f64; 6]>> =
-        (0..if trace { threads } else { 0 }).map(|_| std::sync::Mutex::new([0.0; 6])).collect();
-    let mark = |id: usize, k: usize| {
-        if trace {
-            marks[id].lock().unwrap()[k] = t0.elapsed().as_secs_f64() * 1e3;
-        }
-    };
     let lex_done = std::sync::Mutex::new(0.0f64);
     pool.run(&|id| {
-        mark(id, 0);
         let w = unsafe { cx.workers[id].get() };
         place::read_files(&cx, id);
         place::prefault(&cx, id, threads);
         place::lex_files(&cx, id, w);
-        mark(id, 1);
         pool.barrier();
-        mark(id, 2);
         let total = if n_files == 0 { 0 } else { (cx.state[n_files - 1].load(Acquire) & ((1 << 62) - 1)) as usize };
         let cut = cx.cut_lo.load(Relaxed);
         if id == 0 {
@@ -188,12 +174,10 @@ pub fn lex(
             merge::alloc_ranked(&env);
         }
         pool.barrier();
-        mark(id, 3);
         merge::place_ranked(&env, id, cut);
         pool.barrier();
         merge::assign(&env, id);
         pool.barrier();
-        mark(id, 4);
         merge::fill_maps(&env, id);
         if id == 0 {
             merge::write_header(&cx, total, cut);
@@ -201,30 +185,7 @@ pub fn lex(
         pool.barrier();
         // SAFETY: the tokens of the ranges this worker placed are its own to rewrite.
         unsafe { merge::remap(&env, cx.aux_ptr(), id) };
-        mark(id, 5);
     });
-    if trace {
-        eprintln!("last file read at {:.3} ms (readers: {})", cx.read_done.load(Relaxed) as f64 / 1e6, cx.readers);
-        eprintln!("worker: start, lexed, merged, assigned, filled, remapped (ms from lex start)");
-        for (i, m) in marks.iter().enumerate() {
-            let m = m.lock().unwrap();
-            let w = unsafe { cx.workers[i].get() };
-            eprintln!(
-                "  w{i:02}: {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}  | files-done {:.3} scattered {:.3} placed {:.3} | {} files, {} keys",
-                m[0],
-                m[1],
-                m[2],
-                m[3],
-                m[4],
-                m[5],
-                w.marks[0],
-                w.marks[1],
-                w.marks[2],
-                w.files,
-                w.tab.keys.len()
-            );
-        }
-    }
     let lex_ms = *lex_done.lock().unwrap();
     let total_ms = t0.elapsed().as_secs_f64() * 1e3;
     let n = (cx.total_tokens.load(Relaxed) as usize).min(token_cap);

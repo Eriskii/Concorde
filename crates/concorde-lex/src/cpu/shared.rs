@@ -37,9 +37,6 @@ pub struct Worker {
     pub map: Vec<u32>,
     /// This worker's share of the merge (the symbols whose hash falls in its partition).
     pub part: Part,
-    pub files: usize,
-    /// Trace marks (ms from the start of the lex): files done, symbols scattered, everything placed.
-    pub marks: [f64; 3],
 }
 
 impl Default for Worker {
@@ -50,15 +47,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Self {
-            tab: SymTab::empty(),
-            placed: Vec::new(),
-            out: Vec::new(),
-            map: Vec::new(),
-            part: Part::default(),
-            files: 0,
-            marks: [0.0; 3],
-        }
+        Self { tab: SymTab::empty(), placed: Vec::new(), out: Vec::new(), map: Vec::new(), part: Part::default() }
     }
 }
 
@@ -76,8 +65,6 @@ pub struct Ctx<'a> {
     pub next_read: AtomicUsize,
     /// The pool's panic flag, checked by the spin waits.
     pub poison: &'a std::sync::atomic::AtomicBool,
-    /// Trace: nanoseconds from the start of the lex until the last file was read.
-    pub read_done: AtomicU64,
     pub token_cap: usize,
     pub sym_cap: usize,
     pub out: &'a Regions,
@@ -102,8 +89,6 @@ pub struct Ctx<'a> {
     /// The ranked symbols of all partitions, grouped by bucket of first occurrence (see `merge`).
     pub ranked: Owned<Vec<RankEnt>>,
     pub total_tokens: AtomicU64,
-    pub t0: std::time::Instant,
-    pub trace: bool,
 }
 
 // SAFETY: the output regions and scratch slots are written in disjoint ranges by the threads.

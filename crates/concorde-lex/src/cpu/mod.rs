@@ -34,8 +34,6 @@
 //! - [`stream`] has the per-file pieces (a worker's symbol table, lexing one file, the symbol merge steps) for
 //!   callers that schedule files themselves: `concorde-load` lexes files as it finds them and merges the symbols once.
 //!
-//! Debugging: `CONCORDE_LEX_TRACE=1` prints every thread's timeline of one lex to stderr.
-//!
 //! Limits: waits are spins, so a thread that is descheduled for long (an oversubscribed machine) delays the
 //! barriers of the merge, whose work is statically partitioned.
 

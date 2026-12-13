@@ -46,6 +46,10 @@ numbered! {
     // b/h/s/d/q, F32/F64 s/d), the same for SVE (`ZLd`/`ZSt`: `ty` I128 = z register, I8 = p register), and one raw
     // instruction word (`Insn`: the word in `a`).
     OP_VLD = 107, OP_VST = 108, OP_INSN = 109, OP_ZLD = 110, OP_ZST = 111,
+    // Tail calls (`become`): the arguments in x0.. (`Arg`), then the epilogue and a jump to function `a` / the pointer
+    // in slot `a`, whose return goes to this function's caller. A terminator. Stack arguments and pointers into this
+    // frame do not survive it.
+    OP_TAILCALL = 112, OP_TAILCALLIND = 113,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

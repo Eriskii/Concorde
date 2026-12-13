@@ -282,6 +282,11 @@ impl Expander {
         st.parse_errors = parsed.errors.len();
         for e in &parsed.errors {
             let node = jobs.get(e.file).map_or(NONE, |j| j.0);
+            self.syntax_errors.push(SyntaxError {
+                token: e.token + round_lo as u32,
+                call: node,
+                message: e.message.clone(),
+            });
             self.diags.push(Diag {
                 node,
                 msg: format!("parse error in expansion: {} (token {})", e.message, e.token + round_lo as u32),

@@ -144,7 +144,18 @@ fn define_item(a: &mut Asm, g: &G) {
         (
             q_unsafe,
             c::KW_UNSAFE,
-            vec![c::KW_FN, c::KW_EXTERN, c::KW_IMPL, c::KW_TRAIT, c::AUTO, c::KW_ASYNC, c::KW_CONST, c::KW_GEN],
+            // `unsafe static` in an `unsafe extern` block.
+            vec![
+                c::KW_FN,
+                c::KW_EXTERN,
+                c::KW_IMPL,
+                c::KW_TRAIT,
+                c::AUTO,
+                c::KW_ASYNC,
+                c::KW_CONST,
+                c::KW_GEN,
+                c::KW_STATIC,
+            ],
             k::F_UNSAFE,
         ),
         (q_safe, c::SAFE, vec![c::KW_FN, c::KW_STATIC, c::KW_UNSAFE, c::KW_EXTERN], k::F_SAFE),
@@ -259,7 +270,22 @@ fn define_item(a: &mut Asm, g: &G) {
         a.adv();
         a.call(r.ty);
     });
+    // Contract clauses (`contract_requires { .. }`, `contract_ensures { .. }`, contracts_internals): an identifier
+    // and a block can only be one here. They make no node: checks are off (`-Zcontract-checks` is not taken), where
+    // rustc evaluates nothing of them either.
+    let contract = (s.ident, s.lbrace);
+    let skip_contracts = |a: &mut Asm| {
+        let (top, done) = (a.label(), a.label());
+        a.bind(top);
+        a.ifn(contract, done);
+        a.adv();
+        a.skipg();
+        a.jmp(top);
+        a.bind(done);
+    };
+    skip_contracts(a);
     a.when(s.kw_where, |a| a.call(r.where_clause));
+    skip_contracts(a);
     a.when_else(
         s.lbrace,
         |a| {
@@ -377,8 +403,12 @@ fn define_item(a: &mut Asm, g: &G) {
     a.call(r.item_list_body);
     a.jmp(end);
 
-    // type alias / associated type
+    // type alias / associated type; `type const NAME: T = v;` (min_generic_const_args) is a `CONST` with
+    // `F_TYPE_CONST`
     a.bind(type_l);
+    let type_const = a.label();
+    let (kw_type, kw_const) = (kw(a, &[c::KW_TYPE]), kw(a, &[c::KW_CONST]));
+    a.if_((kw_type, kw_const), type_const);
     a.setk(k::TYPE_ALIAS);
     a.adv();
     a.paytok();
@@ -414,6 +444,9 @@ fn define_item(a: &mut Asm, g: &G) {
     a.exp(s.semi);
     a.jmp(end);
 
+    a.bind(type_const);
+    a.flag(k::F_TYPE_CONST);
+    a.adv();
     // const
     a.bind(const_l);
     a.setk(k::CONST);

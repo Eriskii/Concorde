@@ -37,10 +37,17 @@ pub fn collect_errors(
             continue;
         }
         let message = unit_error_message(program, code, stack_words);
-        errors.push(ParseError { unit, unit_range: (u.desc[0], u.desc[1]), file: file_of(pos), token: pos, message });
+        let file = file_of(at_unit(pos, u.desc[0], u.desc[1]));
+        errors.push(ParseError { unit, unit_range: (u.desc[0], u.desc[1]), file, token: pos, message });
     }
     errors.sort_by_key(|e| (e.file, e.token));
     errors
+}
+
+/// The token that names the file of an error at `pos` in the unit `[lo, hi)`: an error at the unit's end (the input
+/// ended too early) is at the first token of the next file, but belongs to the unit's own (the last token's).
+pub fn at_unit(pos: u32, lo: u32, hi: u32) -> u32 {
+    if pos >= hi && hi > lo { hi - 1 } else { pos }
 }
 
 /// How the message of a unit out of its instruction budget (`ERR_FUEL`) starts.

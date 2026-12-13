@@ -264,7 +264,12 @@ impl<'a> Flattener<'a> {
             self.b.lit[me as usize] = c;
             self.b.suffix[me as usize] = s;
             let v = self.lit_value(t, c);
-            self.b.litval[me as usize] = if neg { v.wrapping_neg() } else { v };
+            // A float's negation flips its sign bit (its value is the `f64` bit pattern).
+            self.b.litval[me as usize] = match (neg, c) {
+                (true, crate::ast::lit::FLOAT) => v ^ (1 << 63),
+                (true, _) => v.wrapping_neg(),
+                (false, _) => v,
+            };
         }
         if kd == k::E_LIT {
             let (c, s) = self.lit_class(a.payload[i]);

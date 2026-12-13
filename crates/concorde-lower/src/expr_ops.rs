@@ -331,6 +331,35 @@ impl Fx<'_, '_, '_> {
         }
         let (lv, _) = self.expr_t(kids[0])?;
         let (rv, _) = self.expr_t(kids[1])?;
+        // Fat raw pointers compare as (address, metadata) pairs, the address first.
+        if (k::B_EQ..=k::B_GE).contains(&op) && self.cx.is_fat(lt) && self.cx.is_fat(rt) {
+            let (la, lm) = self.ptr_parts(lv, lt)?;
+            let (ra, rm) = self.ptr_parts(rv, rt)?;
+            let (lm, rm) = (lm.ok_or("fat pointer without metadata")?, rm.ok_or("fat pointer without metadata")?);
+            let u = concorde_ty::consts::ty::UINT0 + 5;
+            let ea = self.b.cmp_new(OP_ICMP_EQ, TY_I64, la, ra);
+            let by_meta = self.compare(op, u, lm, rm)?;
+            let by_addr = self.compare(op, u, la, ra)?;
+            let (bm, ba) = (self.sc(by_meta, TY_I8)?, self.sc(by_addr, TY_I8)?);
+            let res = self.tmp(TY_I8);
+            let (eq_blk, ne_blk, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+            self.b.jmp_nz(ea, eq_blk);
+            self.goto(ne_blk);
+            self.b.place(eq_blk);
+            self.b.copy(TY_I8, res, bm);
+            self.goto(done);
+            self.b.place(ne_blk);
+            // Different addresses: `==` is false, `!=` true, the others order by address.
+            if op == k::B_EQ || op == k::B_NE {
+                let c = self.konst(TY_I8, (op == k::B_NE) as u64);
+                self.b.copy(TY_I8, res, c);
+            } else {
+                self.b.copy(TY_I8, res, ba);
+            }
+            self.goto(done);
+            self.b.place(done);
+            return Ok(V::Sc(res, TY_I8));
+        }
         let sty = self.tl(lt)?.sc.ok_or("scalar")?;
         let rty = self.tl(rt)?.sc.ok_or("scalar")?;
         let (l, r) = (self.sc(lv, sty)?, self.sc(rv, rty)?);
@@ -418,24 +447,29 @@ impl Fx<'_, '_, '_> {
             k::E_TUPLE => {
                 let ftys = self.field_tys(t, 0)?;
                 let kids = self.kids(lhs);
-                if kids.len() != ftys.len() {
-                    return Err("`..` in a tuple assignee".into());
-                }
-                for (i, c) in kids.into_iter().enumerate() {
+                let at = self.rest_fields(&kids, ftys.len())?;
+                for (i, &fi) in at.iter().enumerate() {
                     let fp = self.field_pl(pl, t, 0, i)?;
-                    self.destructure(c, fp, ftys[i], left)?;
+                    match fi {
+                        Some(c) => self.destructure(c, fp, ftys[i], left)?,
+                        None if self.cx.needs_drop(ftys[i]) => left.push((fp, ftys[i])),
+                        None => {}
+                    }
                 }
                 Ok(())
             }
             k::E_ARRAY => {
                 let (et, len) = self.array_parts(t)?;
                 let kids = self.kids(lhs);
-                if kids.len() as u64 != len {
-                    return Err("`..` in an array assignee".into());
-                }
+                let at = self.rest_fields(&kids, len as usize)?;
                 let es = self.tl(et)?.size;
-                for (i, c) in kids.into_iter().enumerate() {
-                    self.destructure(c, pl.at(i as u32 * es), et, left)?;
+                for (i, &fi) in at.iter().enumerate() {
+                    let ep = pl.at(i as u32 * es);
+                    match fi {
+                        Some(c) => self.destructure(c, ep, et, left)?,
+                        None if self.cx.needs_drop(et) => left.push((ep, et)),
+                        None => {}
+                    }
                 }
                 Ok(())
             }
@@ -450,9 +484,15 @@ impl Fx<'_, '_, '_> {
                 let ftys = self.field_tys(t, vi)?;
                 let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
                 let mut given = vec![false; ftys.len()];
-                for (j, &c) in kids[1..].iter().enumerate() {
+                // A tuple struct's `..` (`T(a, .., b) = ..`): the parts after it are the last fields.
+                let pos: Vec<Option<u32>> =
+                    if self.nk(lhs) == k::E_CALL { self.rest_fields(&kids[1..], ftys.len())? } else { vec![] };
+                for &c in kids[1..].iter() {
+                    if self.nk(lhs) == k::E_CALL && self.is_rest(c) {
+                        continue;
+                    }
                     let (fi, target) = if self.nk(lhs) == k::E_CALL {
-                        (j, c)
+                        (pos.iter().position(|&p| p == Some(c)).ok_or("field out of range in an assignee")?, c)
                     } else if self.nk(c) == k::E_FIELD_INIT {
                         let name = self.tb.body.payload[c as usize];
                         let fi = fields
@@ -484,6 +524,31 @@ impl Fx<'_, '_, '_> {
             }
             _ => self.assign_part(lhs, pl, t),
         }
+    }
+
+    /// `..` in an assignee (`(a, .., b) = ..`).
+    fn is_rest(&self, c: u32) -> bool {
+        self.nk(c) == k::E_RANGE && self.kids(c).is_empty()
+    }
+
+    /// The assignee part of each of `n` fields of a tuple, array or tuple struct assignee with parts `kids` (one may be
+    /// `..`: the parts after it are the last fields); `None` for a field `..` skips.
+    fn rest_fields(&self, kids: &[u32], n: usize) -> R<Vec<Option<u32>>> {
+        let mut at = vec![None; n];
+        match kids.iter().position(|&c| self.is_rest(c)) {
+            None if kids.len() == n => kids.iter().enumerate().for_each(|(i, &c)| at[i] = Some(c)),
+            Some(r) if kids.len() - 1 <= n => {
+                for (i, &c) in kids[..r].iter().enumerate() {
+                    at[i] = Some(c);
+                }
+                let after = &kids[r + 1..];
+                for (j, &c) in after.iter().enumerate() {
+                    at[n - after.len() + j] = Some(c);
+                }
+            }
+            _ => return Err(format!("an assignee of {} parts for {n}", kids.len())),
+        }
+        Ok(at)
     }
 
     /// `target = <the part at pl>`: moves the part out of the temporary into the place `target` names.

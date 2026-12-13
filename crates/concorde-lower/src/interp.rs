@@ -346,8 +346,8 @@ impl<'m> Interp<'m> {
                     }
                 }
                 OP_ARGF => self.s.f[sub as usize] = self.rd(ty, a)? as u64,
-                OP_CALL | OP_CALLIND => {
-                    let callee = if op.code == OP_CALL {
+                OP_CALL | OP_CALLIND | OP_TAILCALL | OP_TAILCALLIND => {
+                    let callee = if matches!(op.code, OP_CALL | OP_TAILCALL) {
                         a
                     } else {
                         let p = self.rd(TY_PTR, a)? as u64;
@@ -361,11 +361,18 @@ impl<'m> Interp<'m> {
                         self.s.pc = pc;
                         return Ok(Outcome::Need(callee));
                     }
-                    // `stp x29, x30, [sp, -16]!` happens in the callee's prologue; save x29 where it would be.
-                    self.write(self.s.sp - 16, 8, self.s.fp as u128)?;
-                    self.s.frames.push(Frame { ret_pc: pc + 1, caller_sp: self.s.sp });
-                    if self.s.frames.len() > 10_000 {
-                        return Err("const eval: call depth".into());
+                    if matches!(op.code, OP_TAILCALL | OP_TAILCALLIND) {
+                        // The epilogue first (`Ret`'s): the callee returns to this function's caller.
+                        self.s.sp = self.s.fp + 16;
+                        self.s.fp = self.read(self.s.sp - 16, 8)? as u64;
+                        self.write(self.s.sp - 16, 8, self.s.fp as u128)?;
+                    } else {
+                        // `stp x29, x30, [sp, -16]!` happens in the callee's prologue; save x29 where it would be.
+                        self.write(self.s.sp - 16, 8, self.s.fp as u128)?;
+                        self.s.frames.push(Frame { ret_pc: pc + 1, caller_sp: self.s.sp });
+                        if self.s.frames.len() > 10_000 {
+                            return Err("const eval: call depth".into());
+                        }
                     }
                     self.s.pc = self.func_pc(callee)?;
                 }

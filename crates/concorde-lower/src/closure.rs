@@ -181,6 +181,84 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
+    /// `kind::TRACK`: the `#[track_caller]` fn `key` called with the parameters and the location of its definition
+    /// (where the item starts, after its attributes: rustc's `def_span`).
+    pub fn lower_track_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let def = key.def;
+        let tb = cx.body_of(def)?;
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        let ret = fx.mono(tb.ret)?;
+        fx.ret_ty = ret;
+        let pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let mut vals = vec![];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let byte = fx.def_site_byte();
+        let (file, line, col) = fx.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
+        let off = fx.cx.location_data(fx.b.m, &file, line, col)?;
+        let p = fx.tmp(TY_PTR);
+        fx.b.global_addr(p, false, off);
+        vals.push((V::Sc(p, TY_PTR), fx.cx.loc_ref_ty()?));
+        let f = fx.cx.func_id(fx.b.m, Key::item(def, key.args));
+        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
+    }
+
+    /// The byte where the body's item starts after its attributes and doc comments (rustc's `def_span`: the
+    /// visibility, qualifiers or `fn`).
+    fn def_site_byte(&self) -> u32 {
+        let start = self.tb.body.span[0][0];
+        let base = &self.cx.prov.ex.src.base;
+        let mut i = start as usize;
+        let at = |i: usize, s: &[u8]| base.get(i..i + s.len()) == Some(s);
+        while i < base.len() {
+            if base[i].is_ascii_whitespace() {
+                i += 1;
+            } else if at(i, b"//") {
+                while i < base.len() && base[i] != b'\n' {
+                    i += 1;
+                }
+            } else if at(i, b"/*") {
+                i += 2;
+                while i < base.len() && !at(i, b"*/") {
+                    i += 1;
+                }
+                i += 2;
+            } else if at(i, b"#[") || at(i, b"#![") {
+                // To the matching `]`, past string literals.
+                let mut depth = 0;
+                while i < base.len() {
+                    match base[i] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        b'"' => {
+                            i += 1;
+                            while i < base.len() && base[i] != b'"' {
+                                i += if base[i] == b'\\' { 2 } else { 1 };
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else {
+                return i as u32;
+            }
+        }
+        start
+    }
+
     pub fn lower_closure(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
         let tb = cx.body_of(owner)?;

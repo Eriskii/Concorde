@@ -80,6 +80,13 @@ bounds the offset by access size, and the GPU reports an error naming the op whe
 | 4 bytes | < 16384 |
 | 8, 16 bytes | < 32768 |
 
+**Far slots** (`far.rs`): a builder that allows them (`FuncBuilder::allow_far`, reserving a 256-byte scratch area in
+reach) may hand out slots past these limits; `finish` rewrites each op with such an operand to use a scratch copy
+(`FrameAddr` of the far slot into a scratch pointer, `Load`s before the op, `Store`s after), keeping ops that pass
+values in registers (`Arg*`, calls, `RetVal*`, `Param*`, `VLd`/`VSt`/`ZLd`/`ZSt`/`Insn`) together with the copies around
+the run, and turns a `CopyN` with a side past 4 KiB into `Memcpy`. Lowering uses it only on the retry of a function
+whose slots did not fit.
+
 Frontend contract: assign small values (bool, u8) the lowest offsets, then 2-byte, 4-byte, then 8/16-byte values,
 and keep big aggregates above (reach them with `FrameAddr`, which reaches 16 MiB, and `Load`/`Store`/`Memcpy`
 through the pointer, whose own offsets are bounded by the pointee access size only). `FuncBuilder::slot_bytes`
@@ -168,6 +175,8 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `ZLd` | I128 (z), I8 (p) | - | s(ptr) | byte off < 4096 | SVE register `z<sub>` / `p<sub>` = the bytes at `a + b` (the current vector length's worth) |
 | `ZSt` | I128 (z), I8 (p) | s(ptr) | - | byte off < 4096 | the bytes at `d + b` = SVE register `z<sub>` / `p<sub>` |
 | `Insn` | - | - | word | - | one raw instruction word (hole kind `K_WORD`) |
+| `TailCall` | - | - | F | - | tail call (`become`): `Ret`'s epilogue, then `b` to the function; a terminator, arguments in registers only |
+| `TailCallInd` | - | - | s(ptr) | - | the same through a function pointer (`ldr x16` before the epilogue, `br x16`) |
 
 Atomics: `sub` is the memory ordering: `ORD_RELAXED` 0, `ORD_ACQUIRE` 1, `ORD_RELEASE` 2, `ORD_ACQREL` 3 (use 3 for both AcqRel and SeqCst: on arm64 `ldar`/`stlr`/`...al` are sequentially consistent). Orderings invalid for an op (acquire store, release load) have no stencil and are reported as errors. For `AtomicCas` pass the success ordering with acquire added when the failure ordering is Acquire/SeqCst (`cas` has one ordering); weak and strong are the same instruction. Addresses must be naturally aligned (the frontend guarantees it). Builder helpers: `atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cas`, `fence`.
 

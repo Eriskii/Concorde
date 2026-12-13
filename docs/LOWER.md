@@ -605,8 +605,10 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   below); `binding/pat-ranges.rs` crashed the compiler after 0.09 s with SIGSEGV in `concorde_front::splice`. The
   splice wrote 4,285,536 rows into columns of 2,947,420 (the arena's subtree sizes of that file overlap, so a run copies
   nodes twice): heap corruption, which explains the earlier "build failed without an error line" and plausibly the
-  5 s GPU wait. The splice now stops with an internal error at that check (the cause in the front is open). The skip
-  list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
+  5 s GPU wait. The splice now stops with an internal error at that check. The cause (agent "front3"): a parse error
+  the front never reported (`::NUM1 ... ::m::NUM2`, a range pattern with a global bound), whose unclosed nodes have
+  sizes 0 and -1; fixed in the grammar, every parse error now fails the build, and the splice checks that its rows
+  nest (`concorde-front/FRONT.md`, "front3"). The skip list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
 - **Sweep changes** (`concorde-testkit`): unwinding cases are attempted (`needs-unwind`, `catch_unwind`: 104 cases, 87
   attempted, 44 passed in round 1); `-C panic=abort` goes to the driver (it has the flag now); the standard
   library's source directory is masked in compared output (`/rustc/<commit>/library/` and the `rust-src` copy are
@@ -648,22 +650,89 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   | 32 | [expand: complete] unexpanded macros and `STMT_MACRO`, `${count}` / `${len}` metavariable expressions, hygiene, `stringify!` spacing |
   | 21 | [front + checker] fn delegation (`reuse`): no `main` |
   | 14 | [lowering] crashes: `dyn`/slice tails in DSTs (`dst/`), SIMD, `ThinBox` (`<_ as Pointee>::Metadata` rigid) |
-  | 14 | [front] items lost so no `main` (min_generic_const_args, associated const bindings, `use .. as main`) |
+  | 14 | [front] items lost so no `main` (min_generic_const_args, associated const bindings, `use .. as main`) (front3: `type const` parses, 3 pass; the rest fail in the checker, see FRONT.md) |
   | 13 | [codegen: strip] frame slot out of direct reach |
   | 13 | [checker + lowering] `builtin # offset_of` (its arguments are an unparsed token tree) |
   | 13 | [checker] `splat` (tuple splatting) |
   | 12 | [drops] drop order and temporaries (`drop/` let chains, if-let guards, `super let` tails, or-patterns, `let else`) |
   | 12 | [checker + lowering] explicit tail calls (`become`) |
-  | 10 | [front] contracts' internal machinery: no `main` |
+  | 10 | [front] contracts' internal machinery: no `main` (front3: the clauses are skipped, 10 pass) |
   | 9 | [lowering] `try_as_dyn`: the intrinsics `type_id_vtable`, `type_of`, `size_of_type_id` |
   | 8 | [lowering + merge] trait upcasting (`&dyn Sub` to `&dyn Super`): the vtable of a `dyn` type as another `dyn` has null slots; a fix needs a vtable that points at its supertraits' vtables, and the shard merge refuses a data item that points at another new one |
-  | 7 | [front] externally implementable items (`eii`) |
+  | 7 | [front] externally implementable items (`eii`) (front3: `concorde-lower` `eii.rs`, 7 pass) |
   | 5 | inline `asm!` (unowned) |
 
   Drop-order cases for "drops": `drop/drop-order-comparisons-let-chains`, `drop/drop-trait-enum` (timeout),
   `drop/if-let-guards#e2021`, `#e2024`, `drop/issue-23338-ensure-param-drop-order`, `drop/issue-23611-enum-swap-in-drop`
   (crash), `drop/issue-90752-raw-ptr-shenanigans`, `drop/move-closure-drop-on-unwind`, `drop/or-pattern-drop-order`,
   `drop/super-let-tail-expr-drop-order#e2021`, `#e2024`, `let-else/let-else-drop-order`.
+
+### The lowering groups of the 2026-12-12 sweep ("lower2")
+
+Regression programs `tests/m4/f24`-`f31`. What was built, by group of the root-cause table above:
+
+- **Trait upcasting** (`dynobj.rs`, `merge_data.rs`; concorde-ty `resolve.rs`): `vtable_segments` is rustc's
+  `prepare_vtable_segments`, shared by slot numbering and upcasting: supertrait refs normalized (`Middle<<() as
+  Id>::Out>`'s `Supertrait<()>` is one segment with `Supertrait<()>`), a vptr only for a segment with vtable entries of
+  its own or of a supertrait, and only after a segment with entries was emitted (it was: after the first leaf, markers
+  like `Send` included). A vtable gets each vptr as a relocation to the vtable of the type as `dyn Super` (made first:
+  `dyn_of` builds the object type of a trait ref). `&dyn Sub` to `&dyn Super` (references, raw pointers, `Box`, any
+  `CoerceUnsized` struct) keeps the pointer when the target's vtable is a prefix, else loads the vptr
+  (`upcast_meta`); a method-less target (`dyn MetaSized`) keeps it. The checker records it as an unsizing (`TYPES.md`
+  rule 100). **The merge** places data items that point at other new ones in layers after their targets
+  (`merge_data::layout`, `NEW` targets: a relocation to an item of the same shard is resolved once that item is
+  placed; one copy per content in merged terms, in hash and content order); everything else keeps its place, so
+  programs without such items are laid out as before.
+- **A `Box` local unsized by value is moved** (`expr.rs`, `Adj::Unsize`): `let f: Box<dyn Tr> = b;` left `b`'s flag set,
+  so it was dropped twice.
+- **`become`** (`expr_ctl.rs` `become_expr`, `call.rs` `tail_call`): typed like `return` (rule 101). The call's
+  arguments are marshalled, every live local and temporary is dropped (rustc's order: before the call), then codegen's
+  `TailCall` / `TailCallInd` (the epilogue, then `b` / `br`: the callee returns to this function's caller; `IR.md`)
+  replaces the frame: 10 million self- or mutually recursive calls run in constant stack. When an argument would live in
+  the frame (a by-pointer copy, a stack word) or the result would (an sret the caller did not give), it is an ordinary
+  call without a landing pad whose result is returned. Merge, strip and the const interpreter know the new ops.
+- **`try_as_dyn`** (`intrinsics.rs` `trait_info_of`): rustc runs `TypeId::trait_info_of_trait_type_id` only at compile
+  time (reflection intrinsics); `type_id::<T>().trait_info_of::<U>()` in `try_as_dyn`'s const block is lowered as the
+  vtable of `T` as `U` when `T` is sized and implements `U`'s principal trait, else null (`None`). An object type with
+  auto traits is always `None`, as rustc's `TypingMode::Reflection`. Not modelled: lifetimes (an impl for `for<'a>
+  fn(&'a T)` also matches `fn(&'static T)`: the two soundness tests).
+- **Frame slots out of direct reach** (codegen `far.rs`, `FuncBuilder::allow_far`; `fx.rs` `with_far_retry`): the
+  retry of a function whose slots do not fit (a pool of 3,328 bytes for narrow slots, a 256-byte scratch area below it)
+  no longer fails when slots still fall out of reach: `finish` rewrites every op with an operand out of its access's
+  reach to work on a scratch copy (`FrameAddr` of the far slot, `Load`s before, `Store`s after), register-passing runs
+  (arguments, call, results; parameters; machine-instruction runs) as one unit, and `CopyN` with a far side as
+  `Memcpy`. The entry wrapper (statics initialized before `main`) gets the same retry. The flat walk never covers such
+  functions (its 4 KiB budget).
+- **`#[track_caller]` shims** (instance kind `TRACK`, `closure.rs` `lower_track_shim`): a fn pointer to a tracking fn
+  and the vtable slot of a method that tracks where its trait declaration does not call a shim passing the location
+  of the definition (rustc's `def_span`: after the attributes, at the visibility or `fn`); a virtual call of a method
+  whose trait declaration tracks passes the call site's location through the vtable.
+- **Consts and statics** (`refs.rs` `init_order`, `expr_cast.rs`, `place_expr.rs`): a static's initializer runs after
+  the initializers of the statics it reads (post-order over the statics each initializer addresses; in both the
+  replay and phase A). `&CONST[i]` indexes a promoted copy of the array; operators of primitive constants and const
+  parameters are promotable (`&(3 + N)`; not `/`, `%`, `&&`, `||`); a promoted zero-sized value's address is its
+  alignment (`&()` is 1, `&[] as &[u32]` 4); `size_of` reads the layout's 64-bit size (`[u8; 1 << 47]`); a signed
+  discriminant widens with its sign (`Neg::One as i128`); `[C as T; 0]` of a constant drops nothing.
+- **Patterns and assignees** (`pat_bind.rs`, `pat.rs`, `expr_ops.rs`): an irrefutable or-pattern nothing tested (`let
+  (Ok(y) | Err(y)) = x`) binds the first alternative that matches; every alternative binds the same local, also where
+  the body's alias table does not link them (pattern parameters: `or_alias`); `..` in tuple, array and tuple-struct
+  assignees; float range patterns compare as floats (NaN matches none) and negative float literal patterns are negated
+  by their sign bit (rule 103); an unsized tail field in a pattern keeps the value's metadata (`Foo { ref inner, .. }`).
+  A declared-only or-pattern (`let (x, Ok(y) | Err(y));`) declares the first alternative's bindings; `let _ = x;` of a
+  local reads and moves nothing (a closure's does not capture `x`).
+- **Others**: a diverging operand (`if (return) {}`, `true || return false`) used as a scalar is a dead slot
+  (`Fx::sc`); fat raw pointers compare as (address, metadata); an explicit `*x` in a mutable context is
+  `DerefMut::deref_mut`; `&T` and `&S<T>` coerce to `*const dyn Tr` and `*const S<dyn Tr>` (rule 102).
+- **Not done** (by cause): `asm!` expands to nothing (`concorde-expand`, `builtins/items.rs`); 8 attempted cases use it
+  (3 pass), the 5 failing ones need `mov` with register and `const` operands, `b`/`bl` to labels and `fcvt`: an asm node
+  through the expander and checker, operand registers, and an assembler for the template text (rustc's is LLVM's), so
+  not built. Generic const expressions (`Foo<{ N > 10 }>` in signatures: the anonymous const carries no arguments, so
+  it is evaluated in the caller's instance), discriminants given by arbitrary expressions (layout), const heap
+  (`const_allocate` runs at run time here and returns null, as rustc's runtime fallback; consts are not evaluated at
+  compile time), `const_eval_select` and `guaranteed_eq` in const context, `ThinBox` (`<_ as Pointee>::Metadata`
+  rigid), deref patterns, track_caller closures. `let b: Box<dyn Tr> = v.clone();` (a method call coerced) unifies the
+  method's return variable with the target in the checker's phase 1, before the probe decides it (trait-upcasting
+  `struct.rs`, `lifetime.rs`; checker).
 
 ## Intrinsics, shims and runtime pieces
 

@@ -87,7 +87,9 @@ impl Fx<'_, '_, '_> {
         match v {
             V::Sc(s, _) => Ok(s),
             V::Mem(p) => Ok(self.ld(p, ty)),
-            V::Zst => Err("scalar expected, got a zero-sized value".into()),
+            // In a well-typed body only a diverging expression (`if (return) {}`, `true || return false`, `while break
+            // 'a {}`: of type `!`, never coerced) gives no value where a scalar is used; what uses it is unreachable.
+            V::Zst => Ok(self.tmp(ty)),
         }
     }
 
@@ -313,7 +315,8 @@ impl Fx<'_, '_, '_> {
                     other => {
                         let Some(target) = target else { return Err("unsize without a target".into()) };
                         let target = self.mono(target)?;
-                        let (v, t) = self.state_value(other, None)?;
+                        // A place unsized by value moves out of it (`let f: Box<dyn Tr> = b;`).
+                        let (v, t) = self.state_value(other, Some(n))?;
                         let v = self.unsize_value(v, t, target)?;
                         Ok(St::Vl(v, target))
                     }
@@ -459,6 +462,7 @@ impl Fx<'_, '_, '_> {
             k::E_MATCH => self.match_expr(n),
             k::E_LOOP | k::E_WHILE | k::E_FOR => self.loop_expr(n),
             k::E_RETURN => self.return_expr(n),
+            k::E_BECOME => self.become_expr(n),
             k::E_BREAK => self.break_expr(n),
             k::E_CONTINUE => self.continue_expr(n),
             k::E_TUPLE => self.tuple_expr(n),

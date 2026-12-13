@@ -107,16 +107,21 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
 
     // After a `.`
     a.bind(dot);
-    let (method, field, await_l, tfield, ffield, bad) =
-        (a.label(), a.label(), a.label(), a.label(), a.label(), a.label());
+    let (method, field, await_l, tfield, ffield, bad, pmatch) =
+        (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label());
     let dot_s = a.s(&[c::DOT]);
     let await_s = a.s(&[c::KW_AWAIT]);
+    let match_s = a.s(&[c::KW_MATCH]);
+    let yield_s = a.s(&[c::KW_YIELD]);
+    let pyield = a.label();
     let int_s = a.s(&[c::LIT_INT]);
     let float_s = a.s(&[c::LIT_FLOAT]);
     a.if_((dot_s, s.ident, s.cc), method);
     a.if_((dot_s, s.ident, s.lparen), method);
     a.if_((dot_s, s.ident), field);
     a.if_((dot_s, await_s), await_l);
+    a.if_((dot_s, match_s, s.lbrace), pmatch);
+    a.if_((dot_s, yield_s), pyield);
     a.if_((dot_s, int_s), tfield);
     a.if_((dot_s, float_s), ffield);
     a.jmp(bad);
@@ -138,6 +143,25 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(top);
     a.bind(await_l);
     a.wrap(k::E_AWAIT);
+    a.adv();
+    a.adv();
+    a.close();
+    a.jmp(top);
+    // `x.match { arms }` (postfix_match): the `E_MATCH` of `match x { arms }`, the receiver its scrutinee.
+    a.bind(pmatch);
+    a.wrap(k::E_MATCH);
+    a.adv();
+    a.adv();
+    a.enter();
+    a.call(r.inner_attrs);
+    a.call(r.arms);
+    a.exit();
+    a.close();
+    a.jmp(top);
+    // `x.yield` (postfix yield): the `E_YIELD` of `yield x`.
+    a.bind(pyield);
+    a.wrap(k::E_YIELD);
+    a.flag(k::F_HAS_VALUE);
     a.adv();
     a.adv();
     a.close();

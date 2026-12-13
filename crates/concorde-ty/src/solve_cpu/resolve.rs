@@ -61,15 +61,61 @@ impl Solver<'_> {
             .collect()
     }
 
-    /// Vtable slot of `method` of the trait ref `(parent, targs)` (`targs` with `Self` first) in the vtable of `dyn
-    /// principal`: rustc's segment order (`prepare_vtable_segments`). Slots 0..3 are drop glue, size and alignment.
-    /// Supertraits come depth first, each trait ref once (a trait with other arguments is another segment), each
-    /// followed by its own methods; a supertrait reached after the first leaf was emitted also gets a slot for its
-    /// vptr. A method whose trait ref matches no segment exactly takes the first segment of its trait.
-    fn vtable_slot(&mut self, dyn_ty: u32, method: u32, targs: &[u32]) -> Option<u32> {
+    /// Whether `t` or one of its supertraits has methods in a vtable.
+    fn has_vtable_entries(&mut self, t: u32) -> bool {
+        let mut seen = vec![t];
+        let mut i = 0;
+        while i < seen.len() {
+            let d = seen[i];
+            i += 1;
+            if !self.vtable_methods(d).is_empty() {
+                return true;
+            }
+            for p in self.w.preds_of(d) {
+                if p.kind == crate::consts::pk::TRAIT
+                    && !p.neg
+                    && p.tags & crate::consts::pk::TAG_SUPER != 0
+                    && !seen.contains(&p.b)
+                {
+                    seen.push(p.b);
+                }
+            }
+        }
+        false
+    }
+
+    /// The supertrait refs of `(t, args)` (`super_refs`) with their arguments normalized, as rustc elaborates them:
+    /// `Middle<<() as Id>::Out>`'s `Supertrait<<() as Id>::Out>` is `Supertrait<()>`.
+    pub fn super_refs_norm(&mut self, t: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
+        let mut v = self.super_refs(t, args);
+        for (_, a) in &mut v {
+            for x in a.iter_mut() {
+                if *x & crate::consts::CONST_TAG != 0 || self.tcx.arg_flags(*x) & crate::consts::tf::HAS_PROJ == 0 {
+                    continue;
+                }
+                let sol = self.normalize(*x, 0);
+                if matches!(sol.ans.status, Status::Ok | Status::Rigid) && sol.ans.term != u32::MAX && sol.ans.term != 0
+                {
+                    *x = self.term(&sol);
+                }
+            }
+        }
+        v
+    }
+
+    /// The segments of the vtable of `dyn_ty` in rustc's order (`prepare_vtable_segments`): each trait ref (`Self` =
+    /// `dyn_ty`) once, supertraits depth first, each followed by its own methods; a supertrait with methods (its own or
+    /// its supertraits') reached after one with methods was emitted also gets a slot for its vptr (rustc's `TraitVPtr`).
+    /// Per segment: the trait ref, its first method slot (slots 0..3 are drop glue, size and alignment) and its vptr
+    /// slot, if any.
+    pub fn vtable_segments(&mut self, dyn_ty: u32) -> Vec<((u32, Vec<u32>), u32, Option<u32>)> {
         let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
         let parts = super::tcx::dyn_parts(&l);
         let principal = parts.principal;
+        let mut out = vec![];
+        if principal == u32::MAX || principal == 0 {
+            return out;
+        }
         let mut pargs = vec![dyn_ty];
         pargs.extend_from_slice(&l[parts.args]);
         struct Frame {
@@ -82,9 +128,8 @@ impl Solver<'_> {
         let mut visited = vec![root.clone()];
         let mut flag = false;
         let mut slot = 3;
-        let sup = self.super_refs(root.0, &root.1);
+        let sup = self.super_refs_norm(root.0, &root.1);
         let mut stack = vec![Frame { t: root, emit: false, sup, next: 0 }];
-        let mut first = None;
         loop {
             // Dive to an unvisited trait without unvisited supertraits.
             loop {
@@ -101,7 +146,7 @@ impl Solver<'_> {
                 }
                 match pushed {
                     Some(s) => {
-                        let sup = self.super_refs(s.0, &s.1);
+                        let sup = self.super_refs_norm(s.0, &s.1);
                         stack.push(Frame { t: s, emit: flag, sup, next: 0 });
                     }
                     None => break,
@@ -109,30 +154,43 @@ impl Solver<'_> {
             }
             // Emit it, and its ancestors until one has an unvisited sibling left.
             loop {
-                let Some(fr) = stack.pop() else { return first };
-                let own = fr.t.1 == targs;
-                for m in self.vtable_methods(fr.t.0) {
-                    if m == method {
-                        if own {
-                            return Some(slot);
-                        }
-                        first.get_or_insert(slot);
-                    }
+                let Some(fr) = stack.pop() else { return out };
+                let first = slot;
+                slot += self.vtable_methods(fr.t.0).len() as u32;
+                // A trait without entries of its own or of its supertraits (a marker like `Send`) has no vptr, and only
+                // a trait with entries makes the later ones need theirs (rustc's `prepare_vtable_segments`).
+                let has = self.has_vtable_entries(fr.t.0);
+                let vptr = (fr.emit && has).then_some(slot);
+                if vptr.is_some() {
                     slot += 1;
                 }
-                if fr.emit {
-                    slot += 1;
-                }
-                let Some(parent) = stack.last_mut() else { return first };
+                flag |= has;
+                out.push((fr.t, first, vptr));
+                let Some(parent) = stack.last_mut() else { return out };
                 while parent.next < parent.sup.len() && visited.contains(&parent.sup[parent.next]) {
                     parent.next += 1;
                 }
                 if parent.next < parent.sup.len() {
-                    flag = true;
                     break;
                 }
             }
         }
+    }
+
+    /// Vtable slot of `method` of the trait ref `(parent, targs)` (`targs` with `Self` first) in the vtable of `dyn
+    /// principal` (`vtable_segments`). A method whose trait ref matches no segment exactly takes the first segment of
+    /// its trait.
+    fn vtable_slot(&mut self, dyn_ty: u32, method: u32, targs: &[u32]) -> Option<u32> {
+        let mut first = None;
+        for (t, at, _) in self.vtable_segments(dyn_ty) {
+            if let Some(i) = self.vtable_methods(t.0).iter().position(|&m| m == method) {
+                if t.1 == targs {
+                    return Some(at + i as u32);
+                }
+                first.get_or_insert(at + i as u32);
+            }
+        }
+        first
     }
 
     /// Resolves `item<args>` (full argument list, parent first) the way codegen does, with `env` as param env.

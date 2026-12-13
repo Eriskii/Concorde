@@ -340,6 +340,70 @@ parser's results are read in place, the bodies flattened ahead are taken on thre
 `World::into_ctx` lets the driver free the front's world beside codegen (exit 27 -> 20 ms). Measured and dropped: more
 loader workers, the big files' walk split across workers, the body counting pass committed after collect.
 
+**Status (2026-12-12, agent "front3").** The splice's heap corruption (tests/ui `binding/pat-ranges.rs`: 4.29M rows
+written into columns of 2.95M) came from a parse error the front never reported. `::NUM1 ... ::m::NUM2` is a range
+pattern whose lower bound is a global path; the parser's `Look::Range` (CPU twin and `parse_look.metal`) did not
+accept a leading `::`, so the bound was read as a lone path and the `...` was an error. A unit that fails to parse
+leaves the nodes it had open with `tok_hi` unset, and the relocation's sizes `S[tok_hi] - (S[tok_lo] + j)` come out 0
+and -1; the splice took a node of size -1 as a run. With one such statement the body was an `E_BLOCK` of size 0: `main`
+ran empty and "passed". The other GPU trip of the sweep (`pattern/match-struct-var-having-boxed-field.rs`, fixed in
+the grammar earlier) was the same class. Now:
+- `Look::Range` accepts `::` (GPU equal to the twin on a snippet with global, qualified and half-open bounds,
+  `concorde-syntax/tests/cpu_bodies.rs`; `fragments.rs`, m4 `f26_range_patterns`, `tests/replay.rs`).
+- **Any parse error fails the front** (`run.rs`): the loader's (`Loaded::diags`, right after the load) and the
+  expander's (`Expander::syntax_errors`: bodies, and the outputs of item and body macros, after the item rounds and
+  after the bodies), with `file:line:col` (an output's error names the macro call). Before, the driver never looked at
+  them: a header error lost the items after it ("no `main`"), a body error ran an empty body, an output error ended in
+  a solver panic. `tests/syntax_errors.rs`. A unit's error at its end (the input ended too early) is counted in the
+  unit's own file, not the next one (`concorde-syntax` `cpu::errors::at_unit`, GPU path the same).
+- **The splice checks what it placed** (`splice::nested`, per file on the pass-2 workers): every node lies in the
+  file, has a subtree of at least itself, and its parent is the innermost subtree that holds it. A mismatch, and more
+  rows than columns, are errors (`splice` returns `Result`), not a panic or corruption; resolve, collect and the body
+  resolver index the GPU columns with these parents and sizes. Cost not measurable (splice 8.1 vs 8.7 ms, medians of
+  11 interleaved std hello builds at load 9-10, the check on in the first). The expander's `scan` steps at least one
+  node past a dead one and its cfg kills are clamped, so a broken arena cannot spin it before the front's check.
+
+Front-side sweep groups, same session (`docs/LOWER.md`, "M4 sweep of 2026-12-12"; m4 `f27_items_new_syntax`):
+- `type const NAME: T [= v];` (min_generic_const_args) parses as a `CONST` item flagged `F_TYPE_CONST` (AST.md), in
+  traits, impls and modules: 3 of its 12 cases pass; the rest fail later (the checker's associated const bindings
+  `Foo<N = 3>` and `supertrait_item_shadowing`'s choice of the subtrait's item; lowering of an ADT const parameter).
+- Contract clauses (`contract_requires { .. }`, `contract_ensures { .. }`) between a fn's signature and its body are
+  skipped by the grammar: no node. Exact with contract checks off (rustc's default, and the sweep drops
+  `-Zcontract-checks`); with checks on, a contract that fails does not abort here. 10 of 10.
+- Externally implementable items: lowering's `eii.rs` (agent "front3"): 7 of 7.
+- The entry point is the root module's `main` (`concorde-lower` `worklist::user_fn`): a `main` of a nested module or
+  impl that came first in def order was taken (`mod a { pub fn main() {} } fn main() {}` ran `a::main`); without one,
+  a `use` at the root that names `main` (`use self::app::{start::run as main};`, `worklist::imported_main`: the
+  path's def path from the crate root; globs and re-exports are not followed). m4 `f28_imported_main`.
+- `x.match { arms }` (postfix_match) parses as the `E_MATCH` of `match x { arms }` (`primary.rs`; GPU equal to the
+  twin on a chained snippet, `cpu_bodies.rs`; `fragments.rs`).
+
+Full tests/ui run-pass sweep with all of the above (`corpus/results/front3-full.*`, 18:20-18:43, other agents on the
+machine) against round 3: 2,684 -> 2,699 pass of 3,411 counted (78.69% -> 79.13%), 22 gained (contracts 10, eii 7,
+`type const` 3, `binding/pat-ranges.rs`, `entry-point/imported_main_from_inner_mod.rs`), 7 lost. Six of the lost
+"passed" with a body the parser had failed on: the error was dropped and the function ran without the code it
+could not parse, so nothing it asserted ran. They now fail with the parse error: `x.match` (now parsed), `use ||`
+closures (ergonomic_clones, 2), `&pin mut self` (pin_ergonomics), `reuse` in a body (fn delegation), `try` as an
+identifier in edition 2015 (the parser has no editions). The seventh, `threads-sendsync/comm.rs`, prints from two
+threads in an order the OS picks.
+
+**Grammar check (2026-12-12, agent "front3", second round).** `concorde-syntax`'s `examples/grammar_check.rs` parses
+files with the CPU parser (header pass and every body, CPU only) and lists each parse error with its line and tokens.
+Over the 3,280 tests/ui run-pass files rustc accepts: 39 with errors, then 37 after `x.yield` (postfix yield, the
+`E_YIELD` of `yield x`) and `unsafe static` in an `unsafe extern` block (GPU equal to the twin, `cpu_bodies.rs`;
+`fragments.rs`; `coroutine/postfix-yield.rs` passes). The gaps left, by construct (macro bodies are token trees here,
+so what macros make is not checked):
+- fn delegation, `reuse PATH [as NAME] [{ target }|;]`, `reuse Trait::{a, b}`, `reuse <F as Trait>::*`, `reuse impl
+  Trait for S { .. }`, as items and as statements: 25 files;
+- `try` as an identifier in edition 2015 (`let try`, `fn try()`, the `try!` macro): 3 files; the parser has no
+  editions (`async`, `await`, `dyn`, `try`, `gen` differ by edition);
+- ergonomic clones, `use || ..` closures and `x.use`: 3 files;
+- pin ergonomics, `&pin mut T` / `&pin const T` types and `&pin mut x`: 2 files;
+- `for await` loops: 2 files;
+- return-type notation `foo(..): Bound` in generic arguments: 1 file;
+- a brace macro call ending a match arm's body is not a statement boundary there (`X if c => unit! {} | X,` is a
+  `|` of the arm's value, `parser/macro/statement-boundaries.rs`): 1 file.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

@@ -76,6 +76,16 @@ pub struct Diag {
     pub msg: String,
 }
 
+/// A parse error of a body or of a macro's output.
+#[derive(Clone, Debug)]
+pub struct SyntaxError {
+    /// Global token where the parser stopped (for an output, it may be past the output's last token).
+    pub token: u32,
+    /// The macro call whose output failed to parse; `NONE` for a body.
+    pub call: u32,
+    pub message: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Exp {
     /// The expanded node.
@@ -141,6 +151,9 @@ pub struct Expander {
     pub expansions: Vec<Exp>,
     pub exp_of: concorde_cpu::FxMap<u32, u32>,
     pub diags: Vec<Diag>,
+    /// The parse errors among `diags`: a unit that fails to parse leaves nodes whose subtree sizes are not
+    /// consistent, so an arena with any of these must not be spliced (`concorde-front` stops).
+    pub syntax_errors: Vec<SyntaxError>,
     pub stats: Vec<RoundStats>,
     /// `format_args!` records; `E_FORMAT_ARGS` nodes index into it.
     pub formats: Vec<crate::builtins::FormatArgs>,
@@ -217,6 +230,7 @@ impl Expander {
             expansions: vec![],
             exp_of: Default::default(),
             diags: vec![],
+            syntax_errors: vec![],
             stats: vec![],
             formats: vec![],
             last_format: None,

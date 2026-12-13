@@ -441,6 +441,14 @@ impl Fb<'_, '_, '_> {
     fn ref_expr(&mut self, n: u32) -> B<u32> {
         let opn = self.kid(n, 0)?;
         let promoted = self.fl(n) & k::F_REF_MUT == 0 && self.promotable(opn)?;
+        // (`&CONST[i]` may promote the array: not covered.)
+        let mut e = opn;
+        while self.nk(e) == k::E_PAREN {
+            e = self.kid(e, 0)?;
+        }
+        if !promoted && self.nk(e) == k::E_INDEX {
+            return Err(bail!());
+        }
         let st = self.adjusted(opn)?;
         let pl = match st {
             Sv { place: false, .. } if self.promote || promoted => self.promoted_place(st)?,
@@ -457,6 +465,10 @@ impl Fb<'_, '_, '_> {
     /// `Fx::promoted_place`: room in the data image, the value stored there.
     fn promoted_place(&mut self, v: Sv) -> B<Sv> {
         let l = self.tl(v.t)?;
+        // (A zero-sized one is its alignment as an address: not covered.)
+        if l.size == 0 {
+            return Err(bail!());
+        }
         let off = self.m.add_data(&vec![0u8; l.size.max(1) as usize], l.align.max(1) as usize);
         let f = self.cx.cur_fn;
         self.cx.log_item(off, l.size.max(1) as usize, l.align.max(1) as usize, crate::merge::ik::OWNED, f);
@@ -481,6 +493,18 @@ impl Fb<'_, '_, '_> {
         let kids: Vec<u32> = self.tb.body.children(n).filter(|&c| self.nk(c) != k::ATTR).collect();
         match self.nk(n) {
             k::E_LIT => true,
+            // `Fx::promotable_expr`'s operators of primitive constants.
+            k::E_BINARY => {
+                let op = self.fl(n) & k::F_OP_MASK;
+                let prim = |c: u32| {
+                    matches!(
+                        self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[c as usize]),
+                        tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR
+                    )
+                };
+                !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
+                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c))
+            }
             k::E_PATH => {
                 let def = match self.tb.callee.get(&n) {
                     Some(&(d, _)) => d,
@@ -494,7 +518,7 @@ impl Fb<'_, '_, '_> {
                 };
                 matches!(
                     self.cx.w.kind(def),
-                    dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
+                    dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
                 )
             }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),

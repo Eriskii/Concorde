@@ -160,6 +160,7 @@ fn start_cx<'a>(
         panic_handler: ph.panic_handler,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
+        eii: None,
         locs: ph.locs.clone(),
         line_starts: FxMap::default(),
         const_vals: HashMap::new(),
@@ -177,6 +178,7 @@ fn start_cx<'a>(
         ceval: Default::default(),
         items: vec![],
         cur_fn: u32::MAX,
+        static_refs: vec![],
     }
 }
 

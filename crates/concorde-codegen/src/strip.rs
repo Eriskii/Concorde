@@ -312,7 +312,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
         let (s, e) = (f.starts[i as usize], f.starts.get(i as usize + 1).copied().unwrap_or(n));
         for op in &ops[s as usize..e as usize] {
             match op.code {
-                OP_CALL | OP_FUNCADDR => w.func(id(op.a), f),
+                OP_CALL | OP_TAILCALL | OP_FUNCADDR => w.func(id(op.a), f),
                 OP_GLOBALADDR if op.flags & 1 == 0 => w.item(item_of(op.a)),
                 _ => {}
             }

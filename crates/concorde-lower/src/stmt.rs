@@ -72,6 +72,14 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(());
         }
+        // `let _ = place;` reads nothing and moves nothing (a closure's `let _ = x;` does not even capture `x`).
+        if let Some(e) = init
+            && self.nk(pat) == k::PAT_WILD
+            && else_blk.is_none()
+            && self.is_plain_local_path(e)
+        {
+            return Ok(());
+        }
         let Some(e) = init else {
             // `let (a, b);`: the bindings are declared, each assigned later.
             return self.declare_uninit(pat);
@@ -152,6 +160,19 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// A path to a local (through parentheses) without adjustments.
+    fn is_plain_local_path(&self, e: u32) -> bool {
+        match self.nk(e) {
+            k::E_PAREN => self.is_plain_local_path(self.kids(e)[0]),
+            k::E_PATH => {
+                concorde_resolve::consts::res::class(self.tb.body.res[e as usize])
+                    == concorde_resolve::consts::res::LOCAL
+                    && self.tb.adj.get(&e).is_none_or(|a| a.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Declares the bindings of a `let` pattern without an initializer (identifiers inside tuples and parentheses).
     fn declare_uninit(&mut self, pat: u32) -> R<()> {
         match self.nk(pat) {
@@ -161,6 +182,30 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_TUPLE | k::PAT_PAREN => self.kids(pat).into_iter().try_for_each(|p| self.declare_uninit(p)),
             k::PAT_WILD => Ok(()),
+            // `let (x, Ok(y) | Err(y));`: the first alternative's bindings, in its order, which the others' share.
+            k::PAT_OR => {
+                let alts = self.kids(pat);
+                let mut first = vec![];
+                self.pat_names(alts[0], &mut first);
+                for &(_, node) in &first {
+                    let t = self.nty(node)?;
+                    let r = self.binding_root(node);
+                    self.declare_local(r, t)?;
+                }
+                for &a in &alts[1..] {
+                    let mut names = vec![];
+                    self.pat_names(a, &mut names);
+                    for (nm, node) in names {
+                        if let Some(&(_, n0)) = first.iter().find(|x| x.0 == nm) {
+                            let (r0, r) = (self.binding_root(n0), self.binding_root(node));
+                            if r != r0 {
+                                self.or_alias.insert(r, r0);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
         }
     }

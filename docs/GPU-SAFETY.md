@@ -367,6 +367,14 @@ the header pass and the body passes go to the twin where they run out, and the t
 both finish (`concorde-front/tests/chain.rs`, `body_twin.rs`, `head_pass.rs` are unchanged and pass). Results unchanged:
 the front digest is identical.
 
+## The arena the kernels index (2026-12-12, agent "front3")
+
+Resolve, the header pass, the body resolver and collect walk the spliced arena by its `parent` and `size` columns.
+A unit that fails to parse leaves nodes of size 0 and -1 (`tests/ui/binding/pat-ranges.rs` made the splice write 4.29M
+rows into columns of 2.95M, after a 5 s GPU wait in an earlier sweep), so now every parse error stops the front before
+the splice, and the splice checks per file that every node nests in its parent (`concorde-front/src/splice.rs`,
+`nested`) before anything is uploaded.
+
 ## Tests
 
 - `crates/concorde-syntax/tests/fuel_bound.rs`: a program that never ends (32,768 units out of fuel: 11 ms wall; 64

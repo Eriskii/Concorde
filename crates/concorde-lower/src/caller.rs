@@ -62,6 +62,10 @@ impl Cx<'_> {
                 b = self.has_attr(m, "track_caller");
             }
         }
+        // An EII implementation takes the location its `#[track_caller]` declaration's callers pass.
+        if !b && let Some(d) = self.eii_decl(def) {
+            b = self.has_attr(d, "track_caller");
+        }
         self.tc.insert(def, b);
         b
     }

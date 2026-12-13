@@ -104,6 +104,18 @@ pub fn define(g: &mut Gen) {
     a.hole(K_PAGEOFF3, S_GOT_A);
     a.blr(16);
     g.def(OP_CALLEXT, TY_I64, 0, a);
+    // Tail calls: the epilogue (`Ret`'s), then a jump; the callee returns to this function's caller.
+    let mut a = Asm::new();
+    a.mov_sp_from(SP, FP);
+    a.pop_frame();
+    a.b_hole(S_FUNC_A);
+    g.def(OP_TAILCALL, TY_I64, 0, a);
+    let mut a = Asm::new();
+    a.ld(3, Ext::Zero, 16, SP, S_A);
+    a.mov_sp_from(SP, FP);
+    a.pop_frame();
+    a.br(16);
+    g.def(OP_TAILCALLIND, TY_I64, 0, a);
     g.each_ty(OP_RETVAL, &ALL_TYS, |ty, a| stv(a, ty, 0, S_D));
     for &ty in &[TY_F32, TY_F64] {
         let mut a = Asm::new();

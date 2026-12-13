@@ -878,7 +878,8 @@ From agent "complete5" (2026-12-12; rules 220-239 are this agent's range):
 220. **`#[rustc_splat]`** (`feature(splat)`; `prep/synth.rs` `synth_splat`, `fire_call.rs` `call_args`, `lower_ty.rs`):
    a splatted input's index + 1 is in its signature's header (`fnh::SPLAT_SHIFT`, bits 2..8; the ABI stays at bit 8),
    so `fn(#[rustc_splat] (u32, i8))` and `fn((u32, i8))` are different types, as in rustc. `synth_splat` marks the fns
-   of the crates that enable the feature (the header kernel leaves parameter attributes alone); a fn pointer type in a
+   of the crates that enable the feature (the header kernel leaves parameter attributes alone; the attributes on inputs
+   are found by `prep/tail.rs` `input_attr_sites` beside the solver world's build); a fn pointer type in a
    body reads the attribute before a parameter's type. At a call (a fn item, a fn pointer, a method, a trait item called
    as a path) the arguments at the splatted input's place, as many as the other inputs leave, are checked against a
    tuple of fresh variables that the input unifies with, so `T: Tuple` is inferred from them (`foo.method(42,

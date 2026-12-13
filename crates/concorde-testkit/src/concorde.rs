@@ -616,7 +616,8 @@ fn sweep_one(case: &TestCase, cfg: &SweepCfg, ocfg: &oracle::Config, lock: &Mute
     }
     let root = paths::rust_tests_dir();
     let src = fs::read_to_string(root.join(&case.path)).unwrap_or_default();
-    let out_dir = paths::work_dir().join(format!("sweep-{}", &expected.key[..24]));
+    // Per process too: two sweeps of the same case at once (other agents') removed each other's directory mid-build.
+    let out_dir = paths::work_dir().join(format!("sweep-{}-{}", &expected.key[..24], std::process::id()));
     let o = Options::from_case(case, &root, &out_dir);
     let helpers = test_helpers_dir();
     let args = match plan(case, &o, &src, helpers.as_deref().map_err(String::as_str)) {

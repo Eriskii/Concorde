@@ -186,7 +186,7 @@ impl Fx<'_, '_, '_> {
         let mut b = [0u8; 8];
         b[..n].copy_from_slice(&bytes[..n]);
         let v = u64::from_le_bytes(b);
-        let signed = self.tint(t).is_none_or(|x| x.1);
+        let signed = self.cx.tint(t).is_none_or(|x| x.1);
         let sh = 64 - 8 * n as u32;
         Ok(if signed && sh > 0 { ((v << sh) as i64) >> sh } else { v as i64 })
     }
@@ -271,7 +271,7 @@ impl Fx<'_, '_, '_> {
                 "x" => {
                     let ty = tl.sc.ok_or_else(|| format!("`{link}`: integer argument of an aggregate type"))?;
                     let s = self.sc(v, ty)?;
-                    let signed = self.tint(t).is_some_and(|x| x.1);
+                    let signed = self.cx.tint(t).is_some_and(|x| x.1);
                     let code = if signed && matches!(ty, TY_I8 | TY_I16) { OP_ARGS } else { OP_ARG };
                     loads.push((code, ty, ngrn, s, 0));
                     ngrn += 1;

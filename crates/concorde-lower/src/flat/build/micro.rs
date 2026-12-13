@@ -69,11 +69,11 @@ impl Fb<'_, '_, '_> {
             op::CALL | op::CALL_IND => {
                 let n = w[5] as usize;
                 for j in 0..n {
-                    if matches!(Self::abi(w[7 + 3 * j]), 1 | 2) && k(6 + 3 * j) == vk::ZST {
+                    if matches!(crate::flat::twin::abi_of(w[7 + 3 * j]), 1 | 2) && k(6 + 3 * j) == vk::ZST {
                         return Err(bail!());
                     }
                 }
-                match (w[4] != 0, Self::abi(w[1])) {
+                match (w[4] != 0, crate::flat::twin::abi_of(w[1])) {
                     (true, _) | (_, 0) => vk::ZST,
                     (_, 3) => vk::PL,
                     _ if w[3] != NO_SC => vk::SC,

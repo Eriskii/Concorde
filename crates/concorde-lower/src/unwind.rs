@@ -1,4 +1,4 @@
-//! Unwinding (`LOWER.md`, "Panics", phase 2): landing pads for calls, `catch_unwind`, and the panic runtime.
+//! Unwinding (`LOWER.md`, "Unwinding"): landing pads for calls, `catch_unwind`, and the panic runtime.
 //!
 //! Only a module with a personality unwinds (`ModuleBuf::set_personality`: std's `rust_eh_personality`, so programs
 //! that link std); without one nothing here emits anything. A call that may unwind while drop entries are live
@@ -13,6 +13,7 @@
 use crate::R;
 use crate::fx::{DropEnt, Fx, Pl};
 use crate::inst::Key;
+use crate::nodes::Body;
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::ir::{Block, LPAD_CATCH, Slot};
 use concorde_codegen::opcodes::*;
@@ -159,7 +160,7 @@ impl<'m> Fx<'_, '_, 'm> {
     /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
     fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
         use crate::expr::V;
-        if self.in_coro() || !crate::expr::dest_on() || !self.takes_dest(a) {
+        if self.in_coro() || !self.takes_dest(a) {
             return self.expr_t(a);
         }
         let t = self.nty(a)?;

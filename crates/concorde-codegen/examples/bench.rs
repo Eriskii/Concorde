@@ -1,7 +1,8 @@
-//! One fresh-process measurement: `bench <prog> <outdir>` with prog in hello|fib|tree300|tree50k|opcheck.
-//! Prints stage timings; run it repeatedly from outside for cold-process wall times.
-//! Env: CONCORDE_SALT=<unique alnum> defeats the system shader cache, CONCORDE_TOUCH=0 skips the dirty-page touch,
-//! CONCORDE_STAGES=1 times every stage in its own command buffer, CONCORDE_REPORT=1 prints concorde-gpu's per-library report.
+//! One fresh-process measurement of the GPU back end: `bench <prog> <outdir> [--salt S] [--no-touch] [--stages]
+//! [--report]` with prog in hello|fib|tree300|tree50k|opcheck. Prints stage timings; run it repeatedly from outside for
+//! cold-process wall times. `--salt` (a unique alphanumeric word) defeats the system shader cache, `--no-touch` skips
+//! the dirty-page touch, `--stages` times every stage in its own command buffer, `--report` prints concorde-gpu's
+//! per-library report.
 
 use std::time::Instant;
 
@@ -12,14 +13,17 @@ use concorde_gpu::MetalContext;
 
 fn main() {
     let t0 = Instant::now();
-    let prog = std::env::args().nth(1).unwrap_or_else(|| "hello".into());
-    let dir = std::env::args().nth(2).unwrap_or_else(|| "/tmp".into());
-    let salt = std::env::var("CONCORDE_SALT").ok();
-    let touch = std::env::var("CONCORDE_TOUCH").map(|v| v != "0").unwrap_or(true);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let salt = args.iter().position(|a| a == "--salt").and_then(|i| args.get(i + 1)).cloned();
+    let mut plain = args.iter().filter(|a| !a.starts_with("--") && Some(*a) != salt.as_ref());
+    let prog = plain.next().cloned().unwrap_or_else(|| "hello".into());
+    let dir = plain.next().cloned().unwrap_or_else(|| "/tmp".into());
+    let touch = !flag("--no-touch");
     let mut ctx = MetalContext::empty().unwrap();
     let dev_ms = t0.elapsed().as_secs_f64() * 1e3;
     let (mut be, setup) = Backend::new(&mut ctx, salt.as_deref()).unwrap();
-    be.split_stages = std::env::var_os("CONCORDE_STAGES").is_some();
+    be.split_stages = flag("--stages");
     let t = Instant::now();
     let m = match prog.as_str() {
         "hello" => demos::hello(&ctx),
@@ -53,7 +57,7 @@ fn main() {
         tm.finish_ms,
         tm.total_ms,
     );
-    if std::env::var_os("CONCORDE_REPORT").is_some() {
+    if flag("--report") {
         println!("{}", ctx.report());
     }
     if !tm.stage_ms.is_empty() {

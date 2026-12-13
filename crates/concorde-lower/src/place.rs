@@ -25,10 +25,6 @@ impl Pl {
     pub fn at(self, off: u32) -> Pl {
         Pl { off: self.off + off, meta: None, ..self }
     }
-    pub fn unsized_(mut self, meta: Slot) -> Pl {
-        self.meta = Some(meta);
-        self
-    }
 }
 
 impl Fx<'_, '_, '_> {
@@ -208,10 +204,6 @@ impl Fx<'_, '_, '_> {
     pub fn store_fat(&mut self, p: Pl, data: Slot, meta: Slot) {
         self.st(p, TY_PTR, data);
         self.st(p.at(8), TY_I64, meta);
-    }
-
-    pub fn ok_unit(&self) -> R<()> {
-        Ok(())
     }
 
     /// The place `*b` names for a `Box` at `pl` of type `t` (builtin, as in rustc): the box's pointer is its first

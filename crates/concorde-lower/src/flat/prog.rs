@@ -183,11 +183,6 @@ impl Prog {
         self.words.len() as u32 - self.cur_lo
     }
 
-    /// Value table entries of the batch (every function's instructions).
-    pub fn n_vals(&self) -> u32 {
-        self.fns.last().map_or(0, |f| f.vals_lo + f.n_instr)
-    }
-
     /// Appends an instruction; returns its index (its value table entry).
     #[inline]
     pub fn ins(&mut self, opc: u32, operands: &[u32]) -> u32 {

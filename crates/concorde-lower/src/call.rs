@@ -72,9 +72,12 @@ impl Fx<'_, '_, '_> {
             self.become_call = None;
         }
         let mut args: Vec<(u8, Slot)> = vec![];
-        let rpl = if tail && rabi == Abi::Ind && self.sret.is_some() {
+        let rpl = if tail
+            && rabi == Abi::Ind
+            && let Some(sret) = self.sret
+        {
             // The callee writes the result where this function's caller wants it.
-            args.push((TY_PTR, self.sret.unwrap()));
+            args.push((TY_PTR, sret));
             None
         } else if rabi == Abi::Ind {
             // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call): where `call_node`
@@ -353,7 +356,7 @@ impl Fx<'_, '_, '_> {
     /// A tuple struct or variant constructor called with its result's place `dst` given: each field is made in its
     /// place (`struct_expr`).
     fn ctor_into(&mut self, def: u32, t: u32, argn: &[u32], dst: Pl) -> R<V> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
         self.set_variant(dst, t, vi)?;
         let ftys = self.field_tys(t, vi)?;
@@ -449,7 +452,7 @@ impl Fx<'_, '_, '_> {
         let (pl0, t0) = (pl, t);
         // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
         // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
-        // the reference itself (peeling it reached `Drain`, which has none: `[T; N]::map` was a stub).
+        // the reference itself (peeled, it would reach `Drain`, which has none: `[T; N]::map`).
         let own_ref_impl = match self.tb.callee.get(&n).cloned() {
             Some((_, a)) if !a.is_empty() && matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) => {
                 let s = self.mono(a[0])?;
@@ -825,35 +828,6 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// The field of a struct with one field that is not zero-sized (`Pin<P>`), repeatedly; other values as they are.
-    pub fn unwrap_newtype(&mut self, v: V, t: u32) -> R<(V, u32)> {
-        let (mut v, mut t) = (v, t);
-        for _ in 0..4 {
-            if self.cx.tkind(t) != tk::ADT || self.cx.box_inner(t).is_some() || self.cx.is_fat(t) {
-                break;
-            }
-            let concorde_layout::tycx::Kind::Adt(a) = self.cx.kind_of(t) else { break };
-            if a.kind != concorde_layout::tycx::AdtKind::Struct || a.variants.len() != 1 {
-                break;
-            }
-            let fs = self.field_tys(t, 0)?;
-            let mut nz = vec![];
-            for (i, &f) in fs.iter().enumerate() {
-                if self.tl(f)?.size != 0 {
-                    nz.push(i);
-                }
-            }
-            let [i] = nz[..] else { break };
-            let tl = self.tl(t)?;
-            let p = self.v_place(v, &tl);
-            let fp = self.field_pl(p, t, 0, i)?;
-            let ftl = self.tl(fs[i])?;
-            v = self.load_v(fp, &ftl);
-            t = fs[i];
-        }
-        Ok((v, t))
-    }
-
     fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         let name = self.cx.name_of(method);
         match builtin {
@@ -959,7 +933,7 @@ impl Fx<'_, '_, '_> {
 
     /// Builds a tuple struct / variant value from constructor arguments.
     pub fn build_ctor(&mut self, def: u32, t: u32, vals: &[(V, u32)]) -> R<V> {
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
         let p = self.obj(tl.size, tl.align);
         self.set_variant(p, t, vi)?;
@@ -1028,7 +1002,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The panic runtime's entry points. A program that unwinds calls the definitions in `panic_unwind` and std
-    /// (`internal_symbol`). Otherwise phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after the
+    /// (`internal_symbol`). Otherwise (`LOWER.md`, "Unwinding") nothing unwinds, so starting a panic (after the
     /// hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
     /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
     fn panic_runtime(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {

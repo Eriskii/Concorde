@@ -361,13 +361,16 @@ struct Mangler<'m, 'c, 'a> {
     pact: Vec<(u32, Vec<u32>)>,
 }
 
+/// Bound regions below a type: `(variable, steps)` relative to it (`SymCx::act`).
+type Bound = [(u32, Vec<u32>)];
+
 /// The bound regions of kid `i` of a type whose bound regions are `here`.
-fn kid_steps(here: &[(u32, Vec<u32>)], i: u32) -> Vec<(u32, Vec<u32>)> {
+fn kid_steps(here: &Bound, i: u32) -> Vec<(u32, Vec<u32>)> {
     here.iter().filter(|(_, s)| s.len() > 1 && s[0] == i).map(|(v, s)| (*v, s[1..].to_vec())).collect()
 }
 
 /// The variable bound at region slot `slot` of a type whose bound regions are `here`.
-fn slot_var(here: &[(u32, Vec<u32>)], slot: u32) -> Option<u32> {
+fn slot_var(here: &Bound, slot: u32) -> Option<u32> {
     here.iter().find(|(_, s)| s[..] == [slot]).map(|e| e.0)
 }
 
@@ -416,7 +419,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     }
 
     /// Writes `f` with `act` set to kid `i`'s bound regions (of a type whose bound regions are `here`).
-    fn at_kid(&mut self, here: &[(u32, Vec<u32>)], i: u32, f: impl FnOnce(&mut Self)) {
+    fn at_kid(&mut self, here: &Bound, i: u32, f: impl FnOnce(&mut Self)) {
         let kid = if here.is_empty() { vec![] } else { kid_steps(here, i) };
         self.act = kid;
         f(self);
@@ -820,7 +823,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.give(a);
             }
             tk::FOREIGN => self.path(e[1], &[]),
-            tk::FN_PTR => self.fn_sig(e[1]),
+            tk::FN_PTR => self.fn_sig(e[1], None),
             _ => self.dyn_ty(e[1]),
         }
         self.depth -= 1;
@@ -878,7 +881,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             }
             tk::FN_PTR => {
                 self.nbound += count;
-                self.fn_sig_bound(e[1], &here, count);
+                self.fn_sig(e[1], Some((&here, count)));
             }
             tk::DYN => {
                 self.nbound += count;
@@ -907,38 +910,8 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
     }
 
-    /// `fn_sig` with a binder: `F G<count - 1> ..`, the inputs and output with their bound regions.
-    fn fn_sig_bound(&mut self, list: u32, here: &[(u32, Vec<u32>)], count: u32) {
-        let l = self.take_list(list);
-        let hdr = l[0];
-        self.sc.out.push('F');
-        self.binder(count);
-        if hdr & fnh::UNSAFE != 0 {
-            self.sc.out.push('U');
-        }
-        let abi = ABI_NAMES.get((hdr >> fnh::ABI_SHIFT) as usize).copied().unwrap_or("Rust");
-        match abi {
-            "Rust" => {}
-            "C" => self.sc.out.push_str("KC"),
-            a => {
-                self.sc.out.push('K');
-                self.ident(0, &a.replace('-', "_"));
-            }
-        }
-        let n = l.len() - 1;
-        for (i, &x) in l[1..n].iter().enumerate() {
-            self.at_kid(here, i as u32, |m| m.ty(x));
-        }
-        if hdr & fnh::VARIADIC != 0 {
-            self.sc.out.push('v');
-        }
-        self.sc.out.push('E');
-        self.at_kid(here, (n - 1) as u32, |m| m.ty(l[n]));
-        self.give(l);
-    }
-
     /// `dyn_ty` with a binder and bound regions: `D G<count - 1> <principal> .. E <region bound>`.
-    fn dyn_ty_bound(&mut self, list: u32, here: &[(u32, Vec<u32>)], count: u32) {
+    fn dyn_ty_bound(&mut self, list: u32, here: &Bound, count: u32) {
         let l = self.take_list(list);
         let p = dyn_parts(&l);
         self.sc.out.push('D');
@@ -991,11 +964,15 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         self.lifetime(rb);
     }
 
-    /// `F [U] [K <abi>] <inputs> [v] E <output>`.
-    fn fn_sig(&mut self, list: u32) {
+    /// `F [G <count - 1>] [U] [K <abi>] <inputs> [v] E <output>`; `bound`: the bound regions of the signature's binder
+    /// (`here`, which `at_kid` hands each part) and their count.
+    fn fn_sig(&mut self, list: u32, bound: Option<(&Bound, u32)>) {
         let l = self.take_list(list);
         let hdr = l[0];
         self.sc.out.push('F');
+        if let Some((_, count)) = bound {
+            self.binder(count);
+        }
         if hdr & fnh::UNSAFE != 0 {
             self.sc.out.push('U');
         }
@@ -1008,14 +985,19 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.ident(0, &a.replace('-', "_"));
             }
         }
-        for &x in &l[1..l.len() - 1] {
-            self.ty(x);
+        let part = |m: &mut Self, i: usize, x: u32| match bound {
+            Some((here, _)) => m.at_kid(here, i as u32, |m| m.ty(x)),
+            None => m.ty(x),
+        };
+        let n = l.len() - 1;
+        for (i, &x) in l[1..n].iter().enumerate() {
+            part(self, i, x);
         }
         if hdr & fnh::VARIADIC != 0 {
             self.sc.out.push('v');
         }
         self.sc.out.push('E');
-        self.ty(l[l.len() - 1]);
+        part(self, n - 1, l[n]);
         self.give(l);
     }
 

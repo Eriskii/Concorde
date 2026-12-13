@@ -1,5 +1,6 @@
-//! Concorde v2 back end prototype: copy-and-patch ARM64 code generation on the GPU, a Mach-O writer and
-//! GPU-computed code signature. See `IR.md` for the IR contract.
+//! The back end: copy-and-patch ARM64 code generation from the stack-slot IR (`IR.md`) to a signed Mach-O executable,
+//! on the CPU (`cpu`, the default, which dead-strips) or on the GPU (`compile`, `CONCORDE_CG=gpu`; the CPU's output
+//! without stripping, byte for byte). `demos`, `opcheck` and `randir` make the test programs.
 
 pub mod builder;
 pub mod builder_ext;

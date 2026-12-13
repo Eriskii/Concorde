@@ -3,7 +3,8 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::Fx;
-use concorde_check::ast::{NONE, k};
+use crate::nodes::Body;
+use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
@@ -455,7 +456,7 @@ impl Fx<'_, '_, '_> {
     /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.
     /// rustc's desugaring is `{ let result = match into_iter(head) { mut iter => loop { .. } }; result }`: the head's
     /// temporaries are dropped when the loop ends, by that `let`, also when the loop is a block's tail before edition
-    /// 2024 (they were dropped after the block's locals, as a tail's are).
+    /// 2024 (not after the block's locals, as a tail's are).
     #[allow(clippy::too_many_arguments)]
     pub fn for_loop(
         &mut self,
@@ -498,7 +499,7 @@ impl Fx<'_, '_, '_> {
         {
             let ik = self.kids(inner);
             let et = self.ety(ik[0])?;
-            if let Some((ir, signed)) = self.tint(et)
+            if let Some((ir, signed)) = self.cx.tint(et)
                 && ir != TY_I128
                 && self.cx.tkind(et) != tk::CHAR
                 && !self.tb.adj.contains_key(&iter)
@@ -635,6 +636,3 @@ impl Fx<'_, '_, '_> {
         Ok(self.finish_result(dst, &tl))
     }
 }
-
-#[allow(dead_code)]
-const _N: u32 = NONE;

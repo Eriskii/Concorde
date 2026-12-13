@@ -2,8 +2,6 @@
 //! so a test can assemble the text with clang and compare words (encoder check). Holes are recorded against the
 //! last pushed word; its immediate field is left zero.
 
-#![allow(dead_code)]
-
 use crate::opcodes::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -23,7 +21,6 @@ pub struct Asm {
 pub const SP: u32 = 31;
 pub const ZR: u32 = 31;
 pub const FP: u32 = 29;
-pub const LR: u32 = 30;
 
 pub const EQ: u32 = 0;
 pub const NE: u32 = 1;
@@ -31,8 +28,6 @@ pub const HS: u32 = 2;
 pub const LO: u32 = 3;
 pub const MI: u32 = 4;
 pub const VS: u32 = 6;
-pub const VC: u32 = 7;
-pub const HI: u32 = 8;
 pub const LS: u32 = 9;
 pub const GE: u32 = 10;
 pub const LT: u32 = 11;
@@ -296,12 +291,6 @@ impl Asm {
     pub fn cmp_asr(&mut self, rnn: u32, rm: u32, sh: u32) -> &mut Self {
         let w = 0xEB80_001F | (rm << 16) | (sh << 10) | (rnn << 5);
         self.raw(w, format!("cmp x{rnn}, x{rm}, asr #{sh}"))
-    }
-
-    /// `cmp xn, wm, sxtw`
-    pub fn cmp_sxtw(&mut self, rnn: u32, rm: u32) -> &mut Self {
-        let w = 0xEB20_C01F | (rm << 16) | (rnn << 5);
-        self.raw(w, format!("cmp x{rnn}, w{rm}, sxtw"))
     }
 
     pub fn ccmp(&mut self, rnn: u32, rm: u32, nzcv: u32, cond: u32) -> &mut Self {

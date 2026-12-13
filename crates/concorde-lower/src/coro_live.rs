@@ -28,6 +28,14 @@ use concorde_layout::calc_coro::{CoroLayout, CoroShape, SavedLocal, coroutine_la
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
+/// Debugging aid (`CONCORDE_CORO_DEBUG`): `1` prints each coroutine's layout, saved locals and conflicts and each
+/// coloured function's objects, room, conflicts and events (and why a function was not coloured, `colour.rs`); `2` also
+/// a coroutine's ops with their events and folded branches (and on an analysis error); `3` the conflict observations.
+pub fn debug_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("CONCORDE_CORO_DEBUG").map_or(0, |v| v.parse().unwrap_or(1)))
+}
+
 /// A read of the object.
 pub const EV_USE: u8 = 0;
 /// A write of all of it.
@@ -293,7 +301,7 @@ impl Fx<'_, '_, '_> {
         let an = match Analysis::run(self, &flow, entry) {
             Ok(a) => a,
             Err(e) => {
-                if std::env::var_os("CONCORDE_CORO_DEBUG").is_some_and(|v| v == "2") {
+                if debug_level() == 2 {
                     for (i, op) in flow.ops.iter().enumerate() {
                         let blk = flow.blocks.iter().position(|b| b.0 == i).map_or(String::new(), |b| format!("B{b}:"));
                         let ev: Vec<String> = c_events_at(self, flow.base + i);
@@ -330,9 +338,9 @@ impl Fx<'_, '_, '_> {
             ul.push(self.tl(u)?.l.clone());
         }
         let lay = coroutine_layout(&ul, &shape).map_err(|e| format!("coroutine layout: {e}"))?;
-        if let Some(v) = std::env::var_os("CONCORDE_CORO_DEBUG") {
+        if debug_level() > 0 {
             an.debug(self, &lay);
-            if v == "2" {
+            if debug_level() == 2 {
                 for (i, op) in flow.ops.iter().enumerate() {
                     let blk = flow.blocks.iter().position(|b| b.0 == i).map_or(String::new(), |b| format!("B{b}:"));
                     let ev: Vec<String> = c_events_at(self, flow.base + i);
@@ -1023,7 +1031,7 @@ impl Analysis {
         }
         let saved_list: Vec<usize> = (fixed..n_objs).filter(|&o| any_obj[o]).collect();
         if !saved_list.is_empty() {
-            let dbg3 = std::env::var_os("CONCORDE_CORO_DEBUG").is_some_and(|v| v == "3");
+            let dbg3 = debug_level() == 3;
             let observe = |rs: &[u64], conflicts: &mut Vec<u64>| {
                 let cur: Vec<usize> = saved_list.iter().copied().filter(|&o| bit(rs, o)).collect();
                 if dbg3 && cur.len() > 1 {

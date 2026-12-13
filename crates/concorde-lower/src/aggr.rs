@@ -163,7 +163,7 @@ impl Fx<'_, '_, '_> {
                 None => self.cx.ent(t)[1],
             },
         };
-        let vi = self.variant_of_def(def);
+        let vi = self.cx.variant_of_def(def);
         let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
         let ftys = self.field_tys(t, vi)?;
         let p = self.dest_or_obj(n, &tl);

@@ -3,6 +3,7 @@
 
 use super::{B, Fb, Sv, bail};
 use crate::flat::prog::{NO_SC, NONE, op};
+use crate::nodes::Body;
 use concorde_check::ast::{k, lit};
 use concorde_check::cx::Adj;
 use concorde_codegen::opcodes::*;
@@ -12,24 +13,6 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 
 impl Fb<'_, '_, '_> {
-    pub(super) fn is_place(&self, n: u32) -> bool {
-        match self.nk(n) {
-            k::E_FIELD_INIT if self.tb.body.children(n).any(|c| self.nk(c) != k::ATTR) => false,
-            k::E_PATH | k::E_FIELD_INIT => {
-                let r = self.tb.body.res[n as usize];
-                match res::class(r) {
-                    res::LOCAL => true,
-                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
-                    _ => false,
-                }
-            }
-            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => true,
-            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
-            k::E_PAREN => self.kid(n, 0).is_ok_and(|c| self.is_place(c)),
-            _ => false,
-        }
-    }
-
     fn raw_state(&mut self, n: u32) -> B<Sv> {
         if self.is_place(n) {
             self.place_raw(n)
@@ -187,7 +170,7 @@ impl Fb<'_, '_, '_> {
     pub(super) fn expr_dest(&mut self, n: u32, dst: u32) -> B<(Sv, bool)> {
         let saved = self.dest.take();
         let mut set = false;
-        if dst != NONE && crate::expr::dest_on() && self.tb.adj.get(&n).is_none_or(|a| a.is_empty()) {
+        if dst != NONE && self.tb.adj.get(&n).is_none_or(|a| a.is_empty()) {
             let t = self.nty(n)?;
             let l = self.tl(t)?;
             if l.sc == NO_SC && l.size > 0 {
@@ -212,19 +195,6 @@ impl Fb<'_, '_, '_> {
         }
     }
 
-    /// `Fx::takes_dest`.
-    pub(super) fn takes_dest(&self, n: u32) -> bool {
-        match self.nk(n) {
-            k::E_CALL | k::E_METHOD | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_IF | k::E_MATCH => {
-                true
-            }
-            k::E_LOOP => true,
-            k::E_BLOCK => self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0,
-            k::E_PAREN => self.kid(n, 0).is_ok_and(|c| self.takes_dest(c)),
-            _ => false,
-        }
-    }
-
     fn place_raw(&mut self, n: u32) -> B<Sv> {
         match self.nk(n) {
             k::E_PAREN => {
@@ -237,7 +207,7 @@ impl Fb<'_, '_, '_> {
                 if res::class(r) != res::LOCAL {
                     return Err(bail!());
                 }
-                let var = self.binding_root(res::payload(r));
+                let var = self.alias_root(res::payload(r));
                 let &(i, t) = self.sc.locals.get(&var).ok_or(bail!())?;
                 Ok(Sv { i, t, place: true })
             }
@@ -306,27 +276,12 @@ impl Fb<'_, '_, '_> {
             };
             if let Some(tys) = tys
                 && fi + 1 == tys.len()
-                && self.dyn_tail(tys[fi])
+                && self.cx.dyn_tail(tys[fi])
             {
                 return Err(bail!());
             }
         }
         Ok(off)
-    }
-
-    fn dyn_tail(&mut self, t: u32) -> bool {
-        let mut t = t;
-        for _ in 0..64 {
-            match self.cx.kind_of(t) {
-                Kind::Dyn => return true,
-                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
-                    t = *a.variants[0].last().unwrap()
-                }
-                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
-                _ => return false,
-            }
-        }
-        false
     }
 
     pub(super) fn expr_raw(&mut self, n: u32) -> B<u32> {
@@ -597,119 +552,5 @@ impl Fb<'_, '_, '_> {
         let pl = self.ins(op::DEREF, &[p, 0], 0)?;
         self.ins(op::STORE_V, &[pl, v.i, l.size], 32)?;
         Ok(Sv { i: pl, t: v.t, place: true })
-    }
-
-    fn promotable(&mut self, n: u32) -> B<bool> {
-        let mut nested = vec![];
-        if !self.promotable_expr(n, &mut nested) {
-            return Ok(false);
-        }
-        // `Fx::promotable`: the operand and each nested `&`'s, nor through a field of a value that needs drop.
-        for m in std::iter::once(n).chain(nested) {
-            let t = self.nty(m)?;
-            if self.cx.needs_drop(t) || !self.freeze(t) {
-                return Ok(false);
-            }
-            let mut b = m;
-            while matches!(self.nk(b), k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
-                b = self.kid(b, 0)?;
-                let bt = self.nty(b)?;
-                if self.cx.needs_drop(bt) {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
-        // `Fx::promotable_expr`'s adjustments: reify, unsize, the reborrow of a shared reference.
-        if let Some(a) = self.tb.adj.get(&n) {
-            // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
-            let shared = self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[n as usize]) == tk::REF;
-            let mut derefs = 0u32;
-            for x in a {
-                match x {
-                    Adj::Reify | Adj::Unsize => {}
-                    Adj::Deref { overloaded: false } if shared => derefs += 1,
-                    Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
-                    _ => return false,
-                }
-            }
-            if derefs != 0 {
-                return false;
-            }
-        }
-        let kids: Vec<u32> = self.tb.body.children(n).filter(|&c| self.nk(c) != k::ATTR).collect();
-        match self.nk(n) {
-            k::E_LIT => true,
-            k::E_REF => {
-                nested.push(kids[0]);
-                self.fl(n) & (k::F_REF_MUT | k::F_REF_RAW) == 0 && self.promotable_expr(kids[0], nested)
-            }
-            // `Fx::promotable_expr`'s operators of primitive constants.
-            k::E_BINARY => {
-                let op = self.fl(n) & k::F_OP_MASK;
-                let prim = |c: u32| {
-                    matches!(
-                        self.cx.lc.tcx.solver.tcx.kind(self.tb.ty[c as usize]),
-                        tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR
-                    )
-                };
-                !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
-                    && kids.iter().all(|&c| prim(c) && self.promotable_expr(c, nested))
-            }
-            k::E_PATH => {
-                let def = match self.tb.callee.get(&n) {
-                    Some(&(d, _)) => d,
-                    None => {
-                        let r = self.tb.body.res[n as usize];
-                        if res::class(r) != res::DEF {
-                            return false;
-                        }
-                        res::payload(r)
-                    }
-                };
-                matches!(
-                    self.cx.w.kind(def),
-                    dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
-                )
-            }
-            // A pointer, reference or fn cast to an integer exposes an address: never a constant (rustc promotes no
-            // `PointerExposeProvenance`; `&(square as usize)` gave the const evaluator's fake address).
-            k::E_CAST if crate::expr_cast::exposes_address(&self.cx.lc.tcx.solver.tcx, &self.tb.ty, n, kids[0]) => {
-                false
-            }
-            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0], nested),
-            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0], nested),
-            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c, nested)),
-            k::E_REPEAT => self.promotable_expr(kids[0], nested),
-            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c, nested)),
-            k::E_STRUCT => {
-                self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
-            }
-            k::E_CALL => {
-                let r = self.tb.body.res[kids[0] as usize];
-                let def = match self.tb.callee.get(&kids[0]) {
-                    Some(&(d, _)) => Some(d),
-                    None => (res::class(r) == res::DEF).then(|| res::payload(r)),
-                };
-                def.is_some_and(|d| {
-                    matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
-                        || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN)
-                            && self.cx.has_attr(d, "rustc_promotable"))
-                }) && kids[1..].iter().all(|&c| self.promotable_expr(c, nested))
-            }
-            _ => false,
-        }
-    }
-
-    fn freeze(&mut self, t: u32) -> bool {
-        match self.cx.kind_of(t) {
-            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
-            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
-            Kind::Array(e, _) => self.freeze(e),
-            _ => true,
-        }
     }
 }

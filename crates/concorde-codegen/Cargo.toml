@@ -1,7 +1,7 @@
 [package]
 name = "concorde-codegen"
 version = "0.1.0"
-description = "Copy-and-patch ARM64 codegen on the GPU, Mach-O writer and GPU code signing (back-end prototype)"
+description = "Copy-and-patch ARM64 codegen from the stack-slot IR to a signed Mach-O executable, on the CPU or the GPU"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

@@ -9,8 +9,8 @@
 //! has none, and is never shared.
 //!
 //! `decanon` reads a form back into another shard's interner (whose first `Prefix` entries are the same): prefix ids as
-//! they are, the rest built with `mk` / `intern_list`. The rounds of `shards.rs` deal an instance one shard asked for to
-//! another this way.
+//! they are, the rest built with `mk` / `intern_list`: a shard that takes another shard's claim reads its key back this
+//! way (`shards/claim.rs`).
 //!
 //! `type_hash` is the same walk with no prefix at all: a hash of a type's whole structure, which no interner id enters
 //! (`TypeId`s).

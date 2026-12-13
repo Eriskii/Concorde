@@ -1,7 +1,7 @@
 //! Build-time stencil generator: one machine-code template per (opcode, type, variant), with holes.
 //!
-//! Runs from `build.rs` (and from tests / the `dump_stencils` example). The output table is uploaded to the GPU,
-//! where the emit kernel copies a stencil per IR op and patches its holes.
+//! Runs from `build.rs` (and from its tests). The output table is uploaded to the GPU, where the emit kernel copies a
+//! stencil per IR op and patches its holes.
 
 pub mod asm;
 mod asm_atomic;
@@ -92,11 +92,6 @@ impl Gen {
             self.def(code, ty, 0, a);
         }
     }
-}
-
-/// Alias class used for plain data movement: floats move like same-sized integers, pointers like i64.
-pub fn move_sz(ty: u8) -> u32 {
-    TY_LOG2[ty as usize] as u32
 }
 
 pub const INT_TYS: [u8; 4] = [TY_I8, TY_I16, TY_I32, TY_I64];

@@ -222,7 +222,6 @@ pub struct Fx<'c, 'a, 'm> {
     pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
-    pub fid: FuncId,
     /// A const or static initializer: `&rvalue` points into the data image, not the frame (rustc evaluates the
     /// initializer at compile time, so the referent outlives it; the frame of a run initializer does not).
     pub promote: bool,
@@ -370,7 +369,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             huge_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
-            fid,
             promote: false,
             temp_moved: FxMap::default(),
             box_temps: Vec::new(),
@@ -406,7 +404,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     /// Lowers instance `key` into function `fid` (`with_far_retry`). A function (no coroutine body) whose frame objects
-    /// pass `colour::colour_min` is lowered again for colouring (`colour.rs`), and a third time as before if that fails.
+    /// pass `colour::COLOUR_MIN` is lowered again for colouring (`colour.rs`), and a third time as before if that fails.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
         let far0 = std::mem::take(&mut cx.far_peak);
@@ -415,11 +413,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         let colour = r.is_ok()
             && !cx.ceval.mode
             && !matches!(key.kind, kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM)
-            && crate::colour::colour_min().is_some_and(|min| far >= min)
-            && std::env::var("CONCORDE_COLOUR_ONLY").ok().is_none_or(|p| {
-                let name = crate::worklist::describe(cx, &key);
-                if p.contains('|') { p.split('|').any(|x| x == name) } else { name.contains(&p) }
-            });
+            && far >= crate::colour::COLOUR_MIN;
         if !colour {
             return r;
         }
@@ -433,7 +427,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         match rc {
             Ok(Ok(())) => Ok(()),
             e => {
-                if std::env::var_os("CONCORDE_COLOUR_LOG").is_some() {
+                if crate::coro_live::debug_level() > 0 {
                     let why = match &e {
                         Ok(Err(e)) => e.clone(),
                         Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".into()),
@@ -497,26 +491,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         cx.ovf = cx.overflow_checks(&key);
         let ctx = cx.inherit_ctx(&key);
         let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
-        let dkey = frame_log().map(|_| key.clone());
         let r = Self::lower_key_dispatch(cx, m, key, fid);
         cx.ovf = ovf;
         cx.inh_ctx = inh;
-        if let (Some(min), Some(k), true) = (frame_log(), dkey, r.is_ok() && cx.const_active.is_empty()) {
-            let fsz = m.ops.as_slice()[m.func_first_op.as_slice()[fid.0 as usize] as usize].a;
-            if fsz >= min {
-                let name = crate::worklist::describe(cx, &k);
-                eprintln!("frame {fsz} {name}");
-                if std::env::var("CONCORDE_FRAME_DUMP").is_ok_and(|p| name.contains(&p)) {
-                    let first = m.func_first_op.as_slice()[fid.0 as usize] as usize;
-                    for (i, op) in m.ops.as_slice()[first..m.n_ops].iter().enumerate() {
-                        if i > 0 && op.code == OP_PROLOGUE {
-                            break;
-                        }
-                        eprintln!("  {i:5} op{:<3} t{} f{} d{} a{} b{}", op.code, op.ty, op.flags, op.d, op.a, op.b);
-                    }
-                }
-            }
-        }
         r
     }
 
@@ -678,15 +655,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
 /// Debugging aid (`CONCORDE_CALL_TRACE=1`, off by default): every lowered function writes `> <name>` to stderr when it
 /// is entered, so the last lines before a crash name where it happened.
-fn call_trace() -> bool {
+pub(crate) fn call_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
-}
-
-/// Debugging aid (`CONCORDE_FRAME_LOG=bytes`): prints every lowered function whose frame is at least that large.
-fn frame_log() -> Option<u32> {
-    static ON: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CONCORDE_FRAME_LOG").ok().and_then(|v| v.parse().ok()))
 }
 
 thread_local! {

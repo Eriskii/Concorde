@@ -1,4 +1,4 @@
-//! Flat lowering, the road to lowering on the GPU (`docs/LOWER.md`, "GPU lowering").
+//! Flat lowering, the road to lowering on the GPU (`docs/LOWER.md`, "Flat lowering").
 //!
 //! The lowerer walks a typed body and emits ops as it goes, allocating slots and blocks on the way. The flat path splits
 //! that in two:
@@ -14,8 +14,9 @@
 //! would have put them (`merge.rs`), so the executable is the same byte for byte.
 //!
 //! `CONCORDE_FLAT`: `0` (or unset) off; `check` lowers everything with the lowerer and compares the flat path's ops
-//! with it function by function (`CONCORDE_FLAT_CHECK_LOG=<file>` lists the differences); `twin` lowers what the walk
-//! covers through the CPU twin; `gpu` through the Metal kernels; `gpucheck` through both, compared batch by batch.
+//! with it function by function (`CONCORDE_LOWER_TRACE` lists the differences); `twin` lowers what the walk covers
+//! through the CPU twin; `gpu` through the Metal kernels; `gpucheck` through both, compared batch by batch
+//! (`CONCORDE_FLAT_GPU_ALL=1`: the last batch too, which `gpu` leaves to the twin).
 
 pub mod build;
 pub mod emit;
@@ -77,7 +78,7 @@ pub struct FlatOut {
 /// A function of a batch once emitted: its id, and its ops and blocks (`lo..hi`) in the output.
 pub type Placed = (u32, (u32, u32), (u32, u32));
 
-/// What `check` mode found, and where the flat path's time went (`CONCORDE_FLAT_TIME=1` prints it).
+/// What `check` mode found, and where the flat path's time went (`CONCORDE_LOWER_TRACE` prints it).
 #[derive(Default, Clone, Debug)]
 pub struct CheckStats {
     pub compared: usize,
@@ -262,12 +263,12 @@ impl Shard {
         }
     }
 
-    /// Flat mode, at the end of a round: the programs walked in it, for the emitter (`emit.rs`).
+    /// Flat mode, once the shard's work is done: the programs it walked, for the emitter (`emit.rs`).
     pub fn seal(&mut self) -> Option<emit::Sealed> {
         if self.fids.is_empty() {
             return None;
         }
-        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+        if crate::worklist::trace_on() {
             self.measure_maxima();
         }
         Some(emit::Sealed { prog: std::mem::take(&mut self.prog), fids: std::mem::take(&mut self.fids) })
@@ -320,7 +321,7 @@ pub fn report_check(all: &[CheckStats]) {
             t.compared, t.equal, t.mismatched, t.failed
         );
     }
-    if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+    if crate::worklist::trace_on() {
         let ms = |i: usize| t.ns[i] as f64 / 1e6;
         eprintln!(
             "flat time (summed over shards): walks covering {:.1} ms, walks stopped {:.1} ms, emission {:.1} ms, \
@@ -342,8 +343,8 @@ pub fn report_check(all: &[CheckStats]) {
         for ((f, l), (n, ns)) in b.into_iter().take(25) {
             eprintln!("  stopped at {f}:{l}: {n} walks, {:.1} ms", *ns as f64 / 1e6);
         }
-    }
-    if let Ok(p) = std::env::var("CONCORDE_FLAT_CHECK_LOG") {
-        let _ = std::fs::write(p, t.notes.join("\n"));
+        for n in &t.notes {
+            eprintln!("  {n}");
+        }
     }
 }

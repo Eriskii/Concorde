@@ -138,7 +138,11 @@ impl Fx<'_, '_, '_> {
             res::DEF if matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT | dk::UNION) => {
                 res::payload(r)
             }
-            _ => self.cx.ent(t)[1],
+            // A type-relative path (`Self::Variant { .. }`, `T::Assoc { .. }`): what the checker resolved it to.
+            _ => match self.tb.callee.get(&path) {
+                Some(c) => c.0,
+                None => self.cx.ent(t)[1],
+            },
         };
         let vi = self.variant_of_def(def);
         let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
@@ -152,10 +156,8 @@ impl Fx<'_, '_, '_> {
             kids[1..].iter().copied().filter(|&c| Some(c) != base && self.nk(c) == k::E_FIELD_INIT).collect();
         let mark = self.arg_ents.len();
         for (ii, &c) in inits.iter().enumerate() {
-            let name = self.tb.body.payload[c as usize];
-            let fi = fields
-                .iter()
-                .position(|&f| self.cx.w.defs[f as usize].name == name)
+            let fi = (self.tb.body)
+                .field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
                 .ok_or("unknown field in a struct literal")?;
             let (v, _) = self.expr_t(c)?;
             let fp = self.field_pl(p, t, vi, fi)?;

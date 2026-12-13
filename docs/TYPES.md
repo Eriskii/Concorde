@@ -1492,6 +1492,19 @@ arena (`concorde-front/src/splice/deleg.rs`), so it has a def and a name like an
     `Chk::new`): the traits in scope of a module keep trait aliases (`use inner::Bar` with `trait Bar = Foo;`, a
     `trait Two = two::A;` declared there), and each body's list adds their supertrait bounds (through aliases of
     aliases), so `q.foo()` is `Foo::foo` and `u8::foo()` is `A::foo`.
+325. **Numeric field names** (`prep/flatten.rs`; `Body::field_pos`): a field init `S { 1: x }` and a pattern field
+    `S { 0: a, .. }` name a field by position (flattening sets `litval` to the number plus one), in the checker
+    (`gen_struct`, struct patterns, captures) and the lowering (literals, patterns, destructuring assignments, the
+    fields a literal leaves to its base).
+326. **Struct literals and struct patterns through type-relative paths and aliases** (`fire_path.rs`, `rel_prefix`
+    taken out of `pathrel`, `rel_struct`; `gen_misc.rs`, `gen_struct`; `fire_pat.rs`): `Self::Variant { .. }`,
+    `Alias::Variant { .. }` and `T::Assoc { .. }` (an associated type that normalizes to a struct) name the variant or
+    struct, recorded (`callee`) on the path node, where the lowering's `struct_expr` and `pat_def` read it; a pattern
+    `Bar { x }` with `type Bar = Foo<u32>` (or `S4::<u8> { .. }` with `type S4<U> = S3<U, char>`) matches the aliased
+    struct with the alias's arguments, which decide the matched type; a qualified path as a pattern
+    (`<i32 as Foo>::NUM`) is an associated const, typed like the expression (`gen_qself_path`) and not peeling
+    references. `Self { .. }` takes the impl's struct only without type-relative segments (`Self::Baz { i }` took the
+    enum).
 
 ## T5: const eval
 

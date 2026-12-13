@@ -92,8 +92,10 @@ impl Chk<'_> {
         // Everything else peels references off the matched type.
         let no_peel = match kd {
             k::PAT_LIT => matches!(b.lit[n as usize], lit::STR | lit::BYTESTR),
+            // A qualified path (`<i32 as Foo>::NUM`) names an associated const.
             k::PAT_PATH => {
-                path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
+                b.fl(n) & k::F_QSELF != 0
+                    || path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
             }
             _ => path_def.is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)),
         };
@@ -139,6 +141,12 @@ impl Chk<'_> {
                 self.relate_seq(bi, &kids, &elems, rest, mode);
                 self.unify(t, pt);
             }
+            // `<i32 as Foo>::NUM`: typed and recorded (`callee`) like the expression.
+            k::PAT_PATH if b.fl(n) & k::F_QSELF != 0 => {
+                self.gen_qself_path(bi, n);
+                let tg = self.ty[g as usize];
+                self.unify(pt, tg);
+            }
             k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_PATH | k::PAT_IDENT => {
                 let d = match path_def.or_else(|| path_def_of(b, &kids, n)) {
                     Some(d) => d,
@@ -160,21 +168,31 @@ impl Chk<'_> {
                             .is_some_and(|&c| b.kind[c as usize] == k::PAT_PATH && b.rest[c as usize] & 0xFF != 0) =>
                     {
                         let gc = self.g(bi, kids[0]);
-                        match self.pathrel(bi, gc, None) {
-                            Fire::Done => match self.callee.get(&gc).cloned() {
-                                // The prefix's arguments hold for the matched type (`AlwaysBreak::Break(b)` with
-                                // `type AlwaysBreak<B> = ControlFlow<B, Infallible>`).
-                                Some(c) => {
-                                    let at = self.adt(self.adt_of(c.def), &c.args);
-                                    self.unify(pt, at);
-                                    c.def
-                                }
-                                None => {
-                                    self.unsupported(bi, "pattern path");
-                                    return Fire::Done;
-                                }
-                            },
-                            f => return f,
+                        // `T::A { a, b }` with an associated type that is a struct (and variants, as below).
+                        if kd == k::PAT_STRUCT
+                            && let Some((d, at)) = self.rel_struct(bi, kids[0])
+                        {
+                            let args = self.list(self.ent(at)[2]);
+                            self.callee.insert(gc, Callee { def: d, args });
+                            self.unify(pt, at);
+                            d
+                        } else {
+                            match self.pathrel(bi, gc, None) {
+                                Fire::Done => match self.callee.get(&gc).cloned() {
+                                    // The prefix's arguments hold for the matched type (`AlwaysBreak::Break(b)` with
+                                    // `type AlwaysBreak<B> = ControlFlow<B, Infallible>`).
+                                    Some(c) => {
+                                        let at = self.adt(self.adt_of(c.def), &c.args);
+                                        self.unify(pt, at);
+                                        c.def
+                                    }
+                                    None => {
+                                        self.unsupported(bi, "pattern path");
+                                        return Fire::Done;
+                                    }
+                                },
+                                f => return f,
+                            }
                         }
                     }
                     // `Self { iter, predicate }` / `Self(a, b)` in an impl of a struct.
@@ -204,6 +222,8 @@ impl Chk<'_> {
                         return Fire::Done;
                     }
                 };
+                let mut d = d;
+                let mut via_alias = false;
                 match self.w.kind(d) {
                     dk::CONST | dk::ASSOC_CONST | dk::STATIC => {
                         let ct = self.w.ty_of[d as usize];
@@ -212,6 +232,29 @@ impl Chk<'_> {
                         return Fire::Done;
                     }
                     dk::STRUCT | dk::VARIANT | dk::UNION => {}
+                    // `Bar { x }` with `type Bar = Foo<u32>`, `S4::<u8> { x, y }` with `type S4<U> = S3<U, char>`: the
+                    // aliased struct with the alias's arguments, recorded (`callee`) on the path for the lowering.
+                    dk::TY_ALIAS if kd == k::PAT_STRUCT => {
+                        let pn = kids[0];
+                        let segs: Vec<u32> = b.children(pn).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+                        let given = match segs.last() {
+                            Some(&s) if b.fl(s) & k::F_ANGLE != 0 => self.seg_args(bi, s).unwrap_or_default(),
+                            _ => vec![],
+                        };
+                        let args = self.complete_args_infer(d, &given);
+                        let at = self.s.tcx.subst(self.w.ty_of[d as usize], &args);
+                        let at = self.norm_aliases(bi, at);
+                        let at = self.resolve(at);
+                        let e = self.ent(at);
+                        if e[0] != tk::ADT || !matches!(self.w.kind(e[1]), dk::STRUCT | dk::UNION) {
+                            self.unsupported(bi, "pattern path through an alias");
+                            return Fire::Done;
+                        }
+                        self.unify(pt, at);
+                        let gc = self.g(bi, pn);
+                        self.callee.insert(gc, Callee { def: e[1], args: self.list(e[2]) });
+                        (d, via_alias) = (e[1], true);
+                    }
                     _ => {
                         self.unsupported(bi, "pattern path def");
                         return Fire::Done;
@@ -220,7 +263,7 @@ impl Chk<'_> {
                 let adt = self.adt_of(d);
                 // Arguments written in the path (`Foo::<i32>(a, b)`, `None::<u8>`, `Option::<u8>::None`) hold for
                 // the matched type.
-                let given = self.pat_path_args(bi, &kids, n, d);
+                let given = if via_alias { vec![] } else { self.pat_path_args(bi, &kids, n, d) };
                 if !given.is_empty() {
                     let a = self.complete_args_infer(adt, &given);
                     let at = self.adt(adt, &a);
@@ -250,8 +293,7 @@ impl Chk<'_> {
                         if b.kind[c as usize] != k::PAT_FIELD {
                             continue;
                         }
-                        let name = b.payload[c as usize];
-                        let Some(fi) = fields.iter().position(|&f| self.w.defs[f as usize].name == name) else {
+                        let Some(fi) = b.field_pos(c, &fields, |f| self.w.defs[f as usize].name) else {
                             self.unsupported(bi, "pattern field");
                             continue;
                         };

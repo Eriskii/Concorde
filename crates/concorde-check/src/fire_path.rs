@@ -113,6 +113,30 @@ impl Chk<'_> {
             return Fire::Done;
         }
         // The prefix type.
+        let Some(s) = self.rel_prefix(bi, n, prefix_seg) else {
+            self.unsupported(bi, "type-relative prefix");
+            return Fire::Done;
+        };
+        let s = if rest == 2 {
+            let mid = b.payload[segs[segs.len() - 2] as usize];
+            match self.assoc_ty_on(bi, s, mid) {
+                Some(t) => t,
+                None => {
+                    self.unsupported(bi, "associated type in a type-relative path");
+                    return Fire::Done;
+                }
+            }
+        } else {
+            s
+        };
+        self.pathrel_on(bi, g, s, name, last)
+    }
+
+    /// The type the resolved prefix of the type-relative path node `n` names (`Self`, `Alias::<A>`, `T`, a primitive):
+    /// `prefix_seg` is the prefix's last segment (its generic arguments). `None` for a prefix of another kind.
+    pub fn rel_prefix(&mut self, bi: usize, n: u32, prefix_seg: Option<u32>) -> Option<u32> {
+        let b = self.bodies[bi];
+        let r = b.res[n as usize];
         let s = match res::class(r) {
             res::PRIM => crate::lower_ty::prim_ty(res::payload(r)),
             res::SELF_TY_PARAM => ty::SELF_PARAM,
@@ -166,30 +190,43 @@ impl Chk<'_> {
                             at
                         }
                     }
-                    _ => {
-                        self.unsupported(bi, "type-relative prefix");
-                        return Fire::Done;
-                    }
+                    _ => return None,
                 }
             }
-            _ => {
-                self.unsupported(bi, "type-relative prefix");
-                return Fire::Done;
-            }
+            _ => return None,
         };
-        let s = if rest == 2 {
-            let mid = b.payload[segs[segs.len() - 2] as usize];
-            match self.assoc_ty_on(bi, s, mid) {
-                Some(t) => t,
-                None => {
-                    self.unsupported(bi, "associated type in a type-relative path");
-                    return Fire::Done;
-                }
+        Some(s)
+    }
+
+    /// The struct or variant that the type-relative path node `pn` of a struct literal or struct pattern names, with
+    /// the ADT type: a variant through `Self` or an alias (`Self::Baz { i }`, `Alias::<T>::V { x }`), or a struct an
+    /// associated type normalizes to (`T::A { a, b }` with `T: Tr<A = S<u8>>`). `None` when the prefix is not known yet
+    /// or names neither.
+    pub fn rel_struct(&mut self, bi: usize, pn: u32) -> Option<(u32, u32)> {
+        let b = self.bodies[bi];
+        if b.rest[pn as usize] & 0xFF != 1 || b.fl(pn) & k::F_QSELF != 0 {
+            return None;
+        }
+        let segs: Vec<u32> = b.children(pn).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let name = b.payload[*segs.last()? as usize];
+        let prefix_seg = (segs.len() > 1).then(|| segs[segs.len() - 2]);
+        let s = self.rel_prefix(bi, pn, prefix_seg)?;
+        let sr = self.resolve(s);
+        if self.kind(sr) == tk::ADT {
+            let e = self.ent(sr);
+            if let Some(vs) = self.f.variants.get(&e[1])
+                && let Some(&v) = vs.iter().find(|&&v| self.w.defs[v as usize].name == name)
+            {
+                return Some((v, sr));
             }
-        } else {
-            s
-        };
-        self.pathrel_on(bi, g, s, name, last)
+        }
+        if self.is_infer(sr) {
+            return None;
+        }
+        let at = self.assoc_ty_on(bi, s, name)?;
+        let at = self.resolve(at);
+        let e = self.ent(at);
+        (e[0] == tk::ADT && matches!(self.w.kind(e[1]), dk::STRUCT | dk::UNION)).then_some((e[1], at))
     }
 
     /// `S::name` for the type `s`: variants, inherent items, then items of traits in scope that `s` implements.

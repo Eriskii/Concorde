@@ -107,8 +107,7 @@ impl Vis<'_, '_> {
                 let Some(d) = self.b.first_of(pat, k::PAT_PATH).and_then(|p| self.pat_def(p)) else { return };
                 let fields = self.c.f.fields.get(&d).cloned().unwrap_or_default();
                 for f in b.children(pat).filter(|&c| b.kind[c as usize] == k::PAT_FIELD).collect::<Vec<_>>() {
-                    let name = b.payload[f as usize];
-                    let Some(i) = fields.iter().position(|&x| self.c.w.defs[x as usize].name == name) else { continue };
+                    let Some(i) = b.field_pos(f, &fields, |x| self.c.w.defs[x as usize].name) else { continue };
                     let Some(p) = self.variant_field(&place, d, i) else { continue };
                     if b.fl(f) & k::F_SHORTHAND != 0 {
                         out.push((p, f));

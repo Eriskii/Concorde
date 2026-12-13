@@ -203,7 +203,7 @@ impl Chk<'_> {
                 let args = self.complete_args_infer(adt, &given);
                 (d, self.adt(adt, &args))
             }
-            res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+            res::SELF_TY_ALIAS if rest == 0 && self.w.kind(res::payload(r)) == dk::IMPL => {
                 let st = self.w.ty_of[res::payload(r) as usize];
                 if self.kind(st) != tk::ADT {
                     return self.unsupported(bi, "Self struct literal");
@@ -224,7 +224,17 @@ impl Chk<'_> {
                 }
                 (self.ent(at)[1], at)
             }
-            _ => return self.unsupported(bi, "struct literal path"),
+            // `Self::Variant { .. }`, `Alias::Variant { .. }`, `T::Assoc { .. }`: recorded (`callee`) on the path,
+            // where the lowering looks for the variant.
+            _ => match self.rel_struct(bi, pn) {
+                Some((d, at)) => {
+                    let args = self.list(self.ent(at)[2]);
+                    let gp = self.g(bi, pn);
+                    self.callee.insert(gp, crate::cx::Callee { def: d, args });
+                    (d, at)
+                }
+                None => return self.unsupported(bi, "struct literal path"),
+            },
         };
         self.unify(t, at);
         let args = self.list(self.ent(at)[2]);
@@ -239,9 +249,7 @@ impl Chk<'_> {
             }
             match b.kind[c as usize] {
                 k::E_FIELD_INIT => {
-                    let name = b.payload[c as usize];
-                    let numeric = b.fl(c) & k::F_FI_NUMERIC != 0;
-                    let fd = fields.iter().copied().find(|&f| !numeric && self.w.defs[f as usize].name == name);
+                    let fd = b.field_pos(c, &fields, |f| self.w.defs[f as usize].name).map(|i| fields[i]);
                     let Some(fd) = fd else {
                         self.unsupported(bi, "unknown or numeric field in a struct literal");
                         continue;

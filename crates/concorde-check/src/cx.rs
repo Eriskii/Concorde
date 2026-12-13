@@ -281,7 +281,7 @@ pub struct Chk<'w> {
     pub tail_coerce: Vec<bool>,
     /// Blocks, `if`s and `match`es checked against an expected type that a coercion site gives them later: the
     /// operand of a borrow (`&mut { Box::new(x) }`, rule 780), an argument, a field's value, an array element
-    /// (`tuple_expected`, rule 781). Their tail or arms wait in phase 0 for that type when they could unsize
+    /// (`in_expected_position`, rule 781). Their tail or arms wait in phase 0 for that type when they could unsize
     /// (`fire_coerce`), and the site gives it to them first.
     pub ref_expect: FxMap<u32, ()>,
     /// Per node: pattern adjustments (references peeled by default binding modes).

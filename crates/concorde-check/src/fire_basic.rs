@@ -10,60 +10,6 @@ use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
 
 impl Chk<'_> {
-    /// Does the block node `g` end in a tail expression (rustc then types it by the coercion of the tail)?
-    /// Whether node `g` is a borrow (through parentheses) whose operand waits for the borrow's expected referent
-    /// (`Chk::ref_expect`, rule 780).
-    fn borrow_of_ref_operand(&self, g: u32) -> bool {
-        if g == NONE {
-            return false;
-        }
-        let bi = self.body_of(g);
-        let b = self.bodies[bi];
-        let base = self.bi[bi].base;
-        let mut n = g - base;
-        while b.kind[n as usize] == k::E_PAREN {
-            n = b.kid_list(n)[0];
-        }
-        if b.kind[n as usize] != k::E_REF || b.fl(n) & k::F_REF_RAW != 0 {
-            return false;
-        }
-        let mut o = b.kid_list(n)[0];
-        while b.kind[o as usize] == k::E_PAREN {
-            o = b.kid_list(o)[0];
-        }
-        self.ref_expect.contains_key(&(base + o))
-    }
-
-    /// A call (through parentheses) whose arguments waited for its expected output (rule 782) meets an unsizing site
-    /// that decides nothing of them: they decide.
-    fn release_expected_call(&mut self, g: u32) {
-        if g == NONE || self.ref_expect.is_empty() {
-            return;
-        }
-        let bi = self.body_of(g);
-        let b = self.bodies[bi];
-        let base = self.bi[bi].base;
-        let mut n = g - base;
-        while b.kind[n as usize] == k::E_PAREN {
-            n = b.kid_list(n)[0];
-        }
-        if matches!(b.kind[n as usize], k::E_CALL | k::E_METHOD) {
-            self.ref_expect.remove(&(base + n));
-        }
-    }
-
-    /// Whether node `g` is an argument of a call whose arguments wait for its expected output (rule 782).
-    fn arg_of_expected_call(&self, g: u32) -> bool {
-        if g == NONE || self.ref_expect.is_empty() {
-            return false;
-        }
-        let bi = self.body_of(g);
-        let b = self.bodies[bi];
-        let base = self.bi[bi].base;
-        let p = b.parent[(g - base) as usize];
-        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && self.ref_expect.contains_key(&(base + p))
-    }
-
     /// Whether the pointer `t` (a reference, raw pointer or pointer-like ADT) points at a `dyn`, a slice or a `str`
     /// (its first type argument for an ADT).
     fn points_to_unsized(&mut self, t: u32) -> bool {
@@ -79,42 +25,7 @@ impl Chk<'_> {
         matches!(self.kind(p), tk::DYN | tk::SLICE | tk::STR)
     }
 
-    /// Whether node `g` (through parentheses) is a block, `if` or `match` in an expected position (rule 781), or a
-    /// call whose arguments wait for its expected output (rule 782).
-    fn expected_node(&self, g: u32) -> bool {
-        if g == NONE || self.ref_expect.is_empty() {
-            return false;
-        }
-        let bi = self.body_of(g);
-        let b = self.bodies[bi];
-        let base = self.bi[bi].base;
-        let mut n = g - base;
-        while b.kind[n as usize] == k::E_PAREN {
-            n = b.kid_list(n)[0];
-        }
-        self.ref_expect.contains_key(&(base + n))
-    }
-
-    /// Whether node `g` is an arm of an `if` / `match` that waits for its expected type (rules 780, 781).
-    fn arm_of_ref_operand(&self, g: u32) -> bool {
-        if g == NONE || self.ref_expect.is_empty() {
-            return false;
-        }
-        let bi = self.body_of(g);
-        let b = self.bodies[bi];
-        let base = self.bi[bi].base;
-        let mut p = b.parent[(g - base) as usize];
-        if p != NONE && b.kind[p as usize] == k::ARM {
-            p = b.parent[p as usize];
-        }
-        // (A `break` value of a labeled block in an expected position: its arms are the `break`s and the tail.)
-        if p != NONE && b.kind[p as usize] == k::E_BREAK {
-            let tg = self.target[(base + p) as usize];
-            return tg != NONE && self.ref_expect.contains_key(&tg);
-        }
-        p != NONE && matches!(b.kind[p as usize], k::E_IF | k::E_MATCH) && self.ref_expect.contains_key(&(base + p))
-    }
-
+    /// Whether the block node `g` ends in a tail expression (rustc then types it by the coercion of the tail).
     pub fn block_has_tail(&self, g: u32) -> bool {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
@@ -261,32 +172,6 @@ impl Chk<'_> {
             tk::TUPLE => self.s.tcx.list(ex[1]).len() == self.s.tcx.list(ey[1]).len(),
             _ => true,
         }
-    }
-
-    /// The type a `let` annotation gives the call whose argument is node `arg` (`let b: Big = take(&mut x)`), through
-    /// parentheses; `None` for any other call.
-    fn let_expectation(&mut self, arg: u32) -> Option<u32> {
-        let bi = self.body_of(arg);
-        let base = self.bi[bi].base;
-        let b = &self.bodies[bi];
-        let call = b.parent[(arg - base) as usize];
-        if call == NONE || b.kind[call as usize] != k::E_CALL {
-            return None;
-        }
-        let mut c = call;
-        let mut p = b.parent[c as usize];
-        while p != NONE && b.kind[p as usize] == k::E_PAREN {
-            c = p;
-            p = b.parent[c as usize];
-        }
-        if p == NONE || b.kind[p as usize] != k::STMT_LET || b.fl(p) & k::F_HAS_TY == 0 {
-            return None;
-        }
-        let kids = b.kid_list(p);
-        if kids.get(2) != Some(&c) {
-            return None;
-        }
-        Some(self.ty[(base + kids[0]) as usize])
     }
 
     /// Whether some deref steps of `t` (builtin or overloaded) reach a type of `target`'s head (a literal's

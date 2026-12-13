@@ -131,6 +131,13 @@ impl Body {
     pub fn fl(&self, n: u32) -> u32 {
         self.flags[n as usize]
     }
+    /// `n` with the parentheses around it peeled: the expression they hold.
+    pub fn unparen(&self, mut n: u32) -> u32 {
+        while self.kind[n as usize] == k::E_PAREN {
+            n = self.kid_list(n)[0];
+        }
+        n
+    }
 }
 
 /// The children of a node (`Body::kid_list`): a slice, inline up to `INLINE` elements.

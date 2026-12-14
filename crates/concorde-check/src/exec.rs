@@ -64,7 +64,8 @@ pub(crate) fn chunks_by_krate(bodies: &[Body], krate: &[u32], max_nodes: usize, 
 }
 
 /// Node-budgeted single-crate contiguous chunk ranges for `run_typed_shared`:
-/// - caps multi-body chunks at `max_nodes.min(1024)` AST nodes and `max_bodies.min(64)` bodies,
+/// - caps multi-body chunks at `max_nodes.min(3072)` AST nodes and `96` bodies (respecting explicit small caller
+///   body caps `< 64` such as unit tests), keeping `std` at ~750 chunks to minimize serial `ImportCx`/`Finish` cost,
 /// - isolates giant bodies (`>= 512` AST nodes) into solo 1-body chunks so LPT dispatch starts them first without
 ///   packing multiple huge bodies (e.g. `regex_automata` DFAs) into one straggler chunk,
 /// - splits on crate boundaries so `Solver::set_krate` never clears its cache mid-chunk.
@@ -74,9 +75,12 @@ pub(crate) fn chunks_by_krate_budgeted(
     max_nodes: usize,
     max_bodies: usize,
 ) -> Vec<std::ops::Range<usize>> {
-    let node_cap = max_nodes.clamp(1, 1024);
-    let body_cap = max_bodies.clamp(1, 64);
-    let solo_nodes = 512.min(node_cap);
+    const MAX_NODES: usize = 3072;
+    const MAX_BODIES: usize = 96;
+    const GIANT_BODY_NODES: usize = 512;
+    let node_cap = max_nodes.clamp(1, MAX_NODES);
+    let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
+    let solo_nodes = GIANT_BODY_NODES.min(node_cap);
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut start, mut count, mut nodes, mut ck) = (0usize, 0usize, 0usize, None);
     for (i, b) in bodies.iter().enumerate() {
@@ -425,10 +429,15 @@ mod tests {
         let ranges = chunks_by_krate_budgeted(&bodies, &krate, 4000, 64);
         assert_eq!(ranges, vec![0..2, 2..3, 3..4, 4..5, 5..6, 6..7]);
 
-        // Verify node cap (<= 1024) and body cap (<= 64) on small bodies.
-        let krate2 = vec![0; 100];
-        let small: Vec<Body> = (0..100).map(|i| sized_body(i, 10)).collect();
+        // Verify default body cap lifts to 96, node cap respects <= 3072, and small caller caps stay intact.
+        let krate2 = vec![0; 120];
+        let small: Vec<Body> = (0..120).map(|i| sized_body(i, 10)).collect();
         let ranges2 = chunks_by_krate_budgeted(&small, &krate2, 4000, 64);
-        assert_eq!(ranges2, vec![0..64, 64..100]);
+        assert_eq!(ranges2, vec![0..96, 96..120]);
+        let ranges3 = chunks_by_krate_budgeted(&small[..10], &krate2[..10], 4000, 4);
+        assert_eq!(ranges3, vec![0..4, 4..8, 8..10]);
+        let med: Vec<Body> = (0..10).map(|i| sized_body(i, 400)).collect();
+        let ranges4 = chunks_by_krate_budgeted(&med, &krate2[..10], 4000, 64);
+        assert_eq!(ranges4, vec![0..7, 7..10]);
     }
 }

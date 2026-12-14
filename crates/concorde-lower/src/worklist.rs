@@ -202,12 +202,14 @@ pub fn lower_all<'a>(
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
     };
     let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
+    let is_pm_host = !opts.keep && env.user_file.contains("concorde-pm-");
     let mut cx = Cx {
         user_krate: env.user_krate,
         libs: env.libs,
         user_file: env.user_file,
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
+        is_pm_host,
         ceval: scratch.unwrap_or_default(),
         static_vals: Some(Default::default()),
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)

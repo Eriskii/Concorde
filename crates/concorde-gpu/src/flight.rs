@@ -230,7 +230,7 @@ pub(crate) fn kernels_of(id: u64) -> Option<String> {
     r.live.iter().chain(r.recent.iter()).find(|f| f.id == id).map(|f| f.kernel_names())
 }
 
-fn retire(id: u64) {
+pub(crate) fn retire(id: u64) {
     let mut r = lock(&FLIGHTS);
     if let Some(i) = r.live.iter().position(|f| f.id == id) {
         let f = r.live.remove(i);

@@ -138,7 +138,10 @@ impl<V: Clone> Stripes<V> {
 
     /// Puts `v` under `key` unless a value is there already (every shard's is the same).
     pub fn put(&self, key: &[u32], v: V) {
-        self.stripe(key).lock().unwrap_or_else(|e| e.into_inner()).entry(key.into()).or_insert(v);
+        let mut g = self.stripe(key).lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains_key(key) {
+            g.insert(key.into(), v);
+        }
     }
 }
 

@@ -720,7 +720,12 @@ impl CpuBackend {
                 let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
                 let op_i = with_far_call(ops[i], far_calls);
                 let (id, _, skip) = measure_op_at(ops, tab, &bh, i, far_calls);
-                let st = emit::emit_op_id(&ctx, &op_i, id, skip, words, text_vm + 4 * w0 as u64);
+                let mov_b = if !skip && i > 0 && !is_bit(&bh, i) {
+                    tab.forward_b_mov(&ops[i - 1], &op_i, id)
+                } else {
+                    0
+                };
+                let st = emit::emit_op_id(&ctx, &op_i, id, skip, mov_b, words, text_vm + 4 * w0 as u64);
                 if st.bad_id {
                     bad.push((i as u32, BAD_ID_MSG, true));
                 }
@@ -778,7 +783,12 @@ impl CpuBackend {
                             };
                             let op_i = with_far_call(ops[i], unit_far);
                             let (id, skip) = ids[i - s];
-                            let st = emit::emit_op_id(&lctx, &op_i, id, skip, words, text_vm + 4 * w0 as u64);
+                            let mov_b = if !skip && i > s && !is_bit(&bh, i) {
+                                tab.forward_b_mov(&ops[i - 1], &op_i, id)
+                            } else {
+                                0
+                            };
+                            let st = emit::emit_op_id(&lctx, &op_i, id, skip, mov_b, words, text_vm + 4 * w0 as u64);
                             if st.bad_id {
                                 bad.push((i as u32, BAD_ID_MSG, live));
                             }

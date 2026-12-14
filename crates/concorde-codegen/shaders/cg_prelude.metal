@@ -74,26 +74,48 @@ inline uint op_words(device const uint* blob, Op op) {
     return (id == NO_STENCIL) ? 0u : stencil_words(blob, id);
 }
 
-// Store-to-load register forwarding: 0 none, 1 `str w0, [sp, #d]` (zero-extended `x0`), 2 `str x0, [sp, #d]`.
+// Store-to-load forwarding kind: 0 none, 1 byte-clean `strb w0`, 2 half-clean `strh w0`, 3 zero-ext `str w0`,
+// 4 `str x0`, 5 `str s0`, 6 `str d0`.
+inline uint fwd_scale(uint kind) {
+    return (kind <= 4u) ? (kind - 1u) : (kind - 3u);
+}
+
 inline uint op_prod_kind(device const uint* blob, Op op) {
     if (op.code == OP_CONST) {
-        if (op.ty == 2u || op.ty == 5u) return 1u;
-        if (op.ty == 3u || op.ty == 6u || op.ty == 7u) return 2u;
+        if (op.ty == 0u) return 1u;
+        if (op.ty == 1u) return 2u;
+        if (op.ty == 2u || op.ty == 5u) return 3u;
+        if (op.ty == 3u || op.ty == 6u || op.ty == 7u) return 4u;
         return 0u;
     }
     if (op.code == OP_COPYN || op.code == OP_MEMCPY) return 0u;
     uint id = stencil_id(blob, op);
-    return (id == NO_STENCIL) ? 0u : ((blob[blob[3] + 2u * id + 1u] >> 16) & 3u);
+    return (id == NO_STENCIL) ? 0u : ((blob[blob[3] + 2u * id + 1u] >> 16) & 7u);
 }
 
-// Whether `curr` (stencil `curr_id`) can skip its leading `ldr x0/w0, [sp, #a]` because `prev` just stored that exact
-// register and width into slot `prev.d == curr.a` (twin: `Tables::can_forward`).
+// Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just stored
+// that exact register and width into slot `prev.d == curr.a` (twin: `Tables::can_forward`).
 inline bool can_forward(device const uint* blob, Op prev, Op curr, uint curr_id) {
     if (curr_id == NO_STENCIL) return false;
-    uint cons = (blob[blob[3] + 2u * curr_id + 1u] >> 18) & 3u;
+    uint cons = (blob[blob[3] + 2u * curr_id + 1u] >> 19) & 7u;
     if (cons == 0u) return false;
     uint prod = op_prod_kind(blob, prev);
     if (prod != cons || prev.d != curr.a) return false;
-    uint s = cons + 1u;
+    uint s = fwd_scale(cons);
     return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
+}
+
+// Zero-word-delta `S_B` forwarding: returns the `mov r1, r0` / `fmov r1, r0` word to emit at `out[0]` (moving `sw[0]`
+// to `out[1]` and dropping `sw[1]`) when `prev` just stored `curr.b` into `r0`, else `0` (twin: `Tables::forward_b_mov`).
+inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_id) {
+    if (curr_id == NO_STENCIL) return 0u;
+    uint cons_b = (blob[blob[3] + 2u * curr_id + 1u] >> 22) & 7u;
+    if (cons_b == 0u) return 0u;
+    uint prod = op_prod_kind(blob, prev);
+    if (prod != cons_b || prev.d != curr.b || curr.a == curr.b) return 0u;
+    uint s = fwd_scale(cons_b);
+    if ((curr.b & ((1u << s) - 1u)) != 0u || (curr.b >> s) >= 4096u) return 0u;
+    if (cons_b <= 3u) return 0x2A0003E1u;
+    if (cons_b == 4u) return 0xAA0003E1u;
+    return (cons_b == 5u) ? 0x1E204001u : 0x1E604001u;
 }

@@ -21,6 +21,16 @@ pub struct Meta {
     pub n_holes: usize,
 }
 
+/// Whether ARM64 instruction `w` writes `w0` with bits `8..63` provably `0` (`ldrb w0` or `cset w0`).
+fn writes_w0_byte_clean(w: u32) -> bool {
+    (w & 0xFFC0_001F) == 0x3940_0000 || (w & 0xFFFF_0FFF) == 0x1A9F_07E0
+}
+
+/// Whether ARM64 instruction `w` writes `w0` with bits `16..63` provably `0` (`ldrb`/`ldrh w0` or `cset w0`).
+fn writes_w0_half_clean(w: u32) -> bool {
+    (w & 0xFFC0_001F) == 0x7940_0000 || writes_w0_byte_clean(w)
+}
+
 /// Whether ARM64 instruction `w` writes 32-bit `w0` (zero-extending bits 32..63 of `x0`).
 fn writes_w0_zero_ext(w: u32) -> bool {
     if (w & 31) != 0 {
@@ -36,6 +46,17 @@ fn writes_w0_zero_ext(w: u32) -> bool {
     (w >> 31) == 0 && matches!(op0, 0b1000 | 0b1001 | 0b0101 | 0b1101)
 }
 
+/// Whether word `w` with hole `kind` is an unsigned-offset `sp`-relative load into register 0 (`w0`/`x0`/`s0`/`d0`).
+fn is_sp_load_r0(w: u32, kind: u8) -> bool {
+    matches!(
+        (w, kind),
+        (0x3940_03E0 | 0x3980_03E0 | 0x39C0_03E0, K_LDST0)
+            | (0x7940_03E0 | 0x7980_03E0 | 0x79C0_03E0, K_LDST1)
+            | (0xB940_03E0 | 0xB980_03E0 | 0xBD40_03E0, K_LDST2)
+            | (0xF940_03E0 | 0xFD40_03E0, K_LDST3)
+    )
+}
+
 /// Whether ARM64 instruction `w` is a PC-relative branch (`b`, `bl`, `b.cond`, `cbz`, `cbnz`, `tbz`, `tbnz`).
 fn is_branch_word(w: u32) -> bool {
     let top = (w >> 26) & 0x3F;
@@ -45,9 +66,12 @@ fn is_branch_word(w: u32) -> bool {
         || (w & 0x7E00_0000) == 0x3600_0000
 }
 
-/// Store-to-load forwarding metadata packed into `info1[16..20]`:
-/// - bits 16..18 (`prod_kind`): 0 none, 1 ends with `str w0, [sp, #d]` (zero-extended `x0`), 2 ends with `str x0, [sp, #d]`.
-/// - bits 18..20 (`cons_kind`): 0 none, 1 begins with `ldr w0, [sp, #a]`, 2 begins with `ldr x0, [sp, #a]`.
+/// Store-to-load forwarding metadata packed into `info1[16..25]` (kind codes: 0 none, 1 byte-clean `w0`,
+/// 2 half-clean `w0`, 3 zero-extended `w0`, 4 `x0`, 5 `s0`, 6 `d0`):
+/// - bits 16..19 (`prod_kind`): stencil ends with `str{b,h,w,x,s,d} r0, [sp, #d]` (clean zero-ext for sub-64b GPR).
+/// - bits 19..22 (`cons_kind`): stencil begins with `ldr{b,h,w,x,s,d} r0, [sp, #a]` (`S_A`).
+/// - bits 22..25 (`cons_b_kind`): word 0 is `ldr* r0, [sp, #a]` (`S_A`) and word 1 is `ldr{b,h,w,x,s,d} r1, [sp, #b]`
+///   (`S_B`), enabling zero-word-delta `mov r1, r0; ldr* r0, [sp, #a]` forwarding when `prev.d == curr.b`.
 fn peephole_flags(s: &super::Stencil) -> u32 {
     let nw = s.words.len();
     if nw == 0 {
@@ -62,11 +86,15 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             && h.src == S_D
         {
             let lw = s.words[last];
-            if lw == 0xF900_03E0 && h.kind == K_LDST3 {
-                prod = 2;
-            } else if lw == 0xB900_03E0 && h.kind == K_LDST2 && nw >= 2 && writes_w0_zero_ext(s.words[nw - 2]) {
-                prod = 1;
-            }
+            prod = match (lw, h.kind) {
+                (0x3900_03E0, K_LDST0) if nw >= 2 && writes_w0_byte_clean(s.words[nw - 2]) => 1,
+                (0x7900_03E0, K_LDST1) if nw >= 2 && writes_w0_half_clean(s.words[nw - 2]) => 2,
+                (0xB900_03E0, K_LDST2) if nw >= 2 && writes_w0_zero_ext(s.words[nw - 2]) => 3,
+                (0xF900_03E0, K_LDST3) => 4,
+                (0xBD00_03E0, K_LDST2) => 5,
+                (0xFD00_03E0, K_LDST3) => 6,
+                _ => 0,
+            };
         }
     }
     let has_back_branch = s.words.iter().any(|&w| {
@@ -75,24 +103,46 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             || ((w & 0xFC00_0000) == 0x1400_0000 && (w & (1 << 25)) != 0)
     });
     let mut cons = 0u32;
+    let mut cons_b = 0u32;
     if !has_back_branch {
         let mut h0 = s.holes.iter().filter(|h| h.word == 0);
         if let (Some(h), None) = (h0.next(), h0.next())
             && h.src == S_A
         {
             let fw = s.words[0];
-            if fw == 0xF940_03E0 && h.kind == K_LDST3 {
-                cons = 2;
-            } else if fw == 0xB940_03E0 && h.kind == K_LDST2 {
-                cons = 1;
+            cons = match (fw, h.kind) {
+                (0x3940_03E0, K_LDST0) => 1,
+                (0x7940_03E0, K_LDST1) => 2,
+                (0xB940_03E0, K_LDST2) => 3,
+                (0xF940_03E0, K_LDST3) => 4,
+                (0xBD40_03E0, K_LDST2) => 5,
+                (0xFD40_03E0, K_LDST3) => 6,
+                _ => 0,
+            };
+            if nw >= 2 && is_sp_load_r0(fw, h.kind) {
+                let mut h1 = s.holes.iter().filter(|h| h.word == 1);
+                if let (Some(h1), None) = (h1.next(), h1.next())
+                    && h1.src == S_B
+                {
+                    cons_b = match (s.words[1], h1.kind) {
+                        (0x3940_03E1, K_LDST0) => 1,
+                        (0x7940_03E1, K_LDST1) => 2,
+                        (0xB940_03E1, K_LDST2) => 3,
+                        (0xF940_03E1, K_LDST3) => 4,
+                        (0xBD40_03E1, K_LDST2) => 5,
+                        (0xFD40_03E1, K_LDST3) => 6,
+                        _ => 0,
+                    };
+                }
             }
         }
     }
-    (prod << 16) | (cons << 18)
+    (prod << 16) | (cons << 19) | (cons_b << 22)
 }
 
 /// Layout (all `u32` words): header | lut (u16 packed) | info (2 words each) | code words | holes | rules (u8 packed).
-/// `info[2i] = word_off | n_words << 16 | n_holes << 24`, `info[2i+1] = hole_off | prod << 16 | cons << 18`.
+/// `info[2i] = word_off | n_words << 16 | n_holes << 24`,
+/// `info[2i+1] = hole_off | prod << 16 | cons << 19 | cons_b << 22`.
 /// A hole is `word_idx | kind << 8 | src << 16`.
 pub fn serialize(t: &Table) -> (Vec<u32>, Meta) {
     let mut words = Vec::new();

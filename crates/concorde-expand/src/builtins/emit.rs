@@ -42,25 +42,6 @@ impl BuiltinPlan {
         BuiltinPlan { base, ..Default::default() }
     }
 
-    /// Shifts this plan's synthesized expansion context from `self.base` to `new_base` so a pre-planned builtin stays
-    /// valid when an earlier call in the same round changes `hyg.ctx.len()` (tokens with context `0` or an older
-    /// `call_ctx < self.base` are untouched).
-    pub(crate) fn rebase(&mut self, new_base: u32) {
-        let old_base = self.base;
-        if old_base == new_base {
-            return;
-        }
-        self.base = new_base;
-        for t in &mut self.toks {
-            match t {
-                PTok::Tok(_, _, _, _, _, ctx) | PTok::Sym(_, _, _, _, _, ctx) if *ctx == old_base => {
-                    *ctx = new_base;
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Text `k` (an index into `texts`) for `bytes`.
     fn text(&mut self, intern: bool, bytes: &[u8]) -> u32 {
         let lo = self.bytes.len() as u32;
@@ -77,13 +58,22 @@ impl BuiltinPlan {
         self.toks.push(t);
     }
 
-    /// Writes the output at token `at` of `dst`, with `res[k]` what text `k` became (`(symbol, 0)` or `(lo, hi)`),
-    /// copying from `src`.
+    /// Writes the output at token `at` of `dst`, shifting any token whose context equals `old_base` to `new_base`
+    /// on the fly (so rebasing runs in parallel with writing).
     ///
     /// # Safety
     /// `at..at + n_tok` is in bounds of `dst`, written by this caller only, and every copied range is in `src`.
-    pub(crate) unsafe fn write_raw(&self, res: &[(u32, u32)], src: &Toks, dst: &crate::plan::Cols, at: usize) {
+    pub(crate) unsafe fn write_raw_rebased(
+        &self,
+        res: &[(u32, u32)],
+        src: &Toks,
+        dst: &crate::plan::Cols,
+        at: usize,
+        old_base: u32,
+        new_base: u32,
+    ) {
         let mut d = at;
+        let remap = |c: u32| if old_base != new_base && c == old_base { new_base } else { c };
         let mut put = |kind_: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32| {
             // SAFETY: the caller's contract.
             unsafe {
@@ -98,8 +88,8 @@ impl BuiltinPlan {
         };
         for &t in &self.toks {
             match t {
-                PTok::Tok(k, f, lo, hi, aux, ctx) => put(k, f, lo, hi, aux, ctx),
-                PTok::Sym(k, f, lo, hi, text, ctx) => put(k, f, lo, hi, res[text as usize].0, ctx),
+                PTok::Tok(k, f, lo, hi, aux, ctx) => put(k, f, lo, hi, aux, remap(ctx)),
+                PTok::Sym(k, f, lo, hi, text, ctx) => put(k, f, lo, hi, res[text as usize].0, remap(ctx)),
                 PTok::Src(k, text) => {
                     let (lo, hi) = res[text as usize];
                     put(k, 0, lo, hi, NO_SYM, 0)
@@ -111,6 +101,16 @@ impl BuiltinPlan {
                 }
             }
         }
+    }
+
+    /// Writes the output at token `at` of `dst`, with `res[k]` what text `k` became (`(symbol, 0)` or `(lo, hi)`),
+    /// copying from `src`.
+    ///
+    /// # Safety
+    /// `at..at + n_tok` is in bounds of `dst`, written by this caller only, and every copied range is in `src`.
+    pub(crate) unsafe fn write_raw(&self, res: &[(u32, u32)], src: &Toks, dst: &crate::plan::Cols, at: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { self.write_raw_rebased(res, src, dst, at, 0, 0) }
     }
 }
 

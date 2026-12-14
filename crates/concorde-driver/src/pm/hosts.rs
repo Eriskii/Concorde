@@ -179,24 +179,44 @@ pub struct Hosts {
     size: usize,
 }
 
-/// The most hosts a turn runs on: `CONCORDE_PM_HOSTS`, else half the cores the machine reports (the other half for
-/// the compiler's own work beside the turn: the macro host's lowering of the rest, `back::Handoff`).
+/// The most hosts a turn runs on: `CONCORDE_PM_HOSTS`, else up to 16 parallel hosts matching the machine's CPU thread
+/// count so large proc-macro turns (e.g. 4,389 derives in Bevy) saturate all cores while the driver waits.
 fn size() -> usize {
     match std::env::var("CONCORDE_PM_HOSTS").ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(n) => n.max(1),
-        None => (concorde_cpu::Capabilities::global().cpu_threads / 2).max(1),
+        None => concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16),
     }
 }
 
+/// Relative runtime multiplier for known heavy derive/attribute proc macros so they dispatch at `t = 0` (LPT).
+fn macro_weight(name: &str) -> usize {
+    match name {
+        "Logos" => 32,
+        "ShaderType" | "Reflect" | "FromBytes" | "IntoBytes" | "TryFromBytes" | "Pod" | "Deserialize" | "Serialize"
+        | "Bundle" | "Component" => 8,
+        _ => 1,
+    }
+}
+
+/// Estimated cost of a proc-macro job (`PmTok` is already a flat stream including all nested group tokens).
+fn job_weight(job: &PmJob, decls: &[(u32, PmDecl)]) -> usize {
+    let base = 64 + job.input.len() + job.attr.as_ref().map_or(0, Vec::len);
+    let mult = decls.get(job.index as usize).map_or(1, |(_, d)| macro_weight(&d.name));
+    base.saturating_mul(mult)
+}
+
 impl Hosts {
-    /// Starts the hosts of `exe` and waits for the first: the others start on a thread of their own meanwhile, so
-    /// they are up when the first turn needs them (a host's start costs 2-5 ms: exec, its code signature, its list).
+    /// Starts the hosts of `exe` and waits for the first: the remaining `size - 1` hosts start immediately on a
+    /// background thread so all hosts are already spawned by the time the first proc-macro turn begins.
     /// `env` is what `proc_macro::tracked::env_var` sees first (`--env-set`); `crates` holds per-crate Cargo envs.
     pub fn start(exe: &std::path::Path, env: &[(String, String)], crates: CrateEnvs) -> Result<Hosts, String> {
         let first = Host::spawn(exe)?;
         let (exe, env, size) = (exe.to_path_buf(), env.to_vec(), size());
         let mut h = Hosts { hosts: vec![first], ready: vec![false], arriving: None, planned: 1, exe, env, crates, size };
         h.handshake(0)?;
+        if size > 1 {
+            h.grow(size);
+        }
         Ok(h)
     }
 
@@ -307,7 +327,8 @@ impl PmHost for Hosts {
         if n <= 1 {
             return self.expand_many_single(jobs, &job_crates, cx);
         }
-        Turn::new(jobs, &job_crates, n).run(self, cx)
+        let decls = &self.hosts[0].decls;
+        Turn::new(jobs, &job_crates, decls, n).run(self, cx)
     }
 }
 
@@ -336,16 +357,22 @@ struct Run {
     t0: Instant,
 }
 
-/// One turn on `n` hosts.
+/// One turn on `n` hosts using dynamic 1-at-a-time LPT (heaviest job first) work-stealing dispatch.
 struct Turn<'a> {
     jobs: &'a [PmJob],
     /// Per job: crate index into `Hosts::crates`.
     job_crates: &'a [usize],
-    /// Per host: its share of the jobs not sent yet, in order.
-    queue: Vec<VecDeque<usize>>,
+    /// Shared priority queue of remaining job indices, sorted descending by `job_weight` (LPT). Entries lazily skipped
+    /// via `in_pending` when `prefix` is pulled early for `changes_state` deadlock-freedom.
+    pending: VecDeque<usize>,
+    in_pending: Vec<bool>,
     cur: Vec<Option<Run>>,
     /// Per host: a request that changes the compiler's state, waiting until every earlier job has its output.
     parked: Vec<Option<Vec<u8>>>,
+    /// Per host: failed to start or died mid-turn (never dispatched to again).
+    dead: Vec<bool>,
+    /// Number of non-dead host slots (`0..n`).
+    live: usize,
     res: Vec<Option<Result<PmOut, String>>>,
     /// Jobs `0..prefix` have their outputs.
     prefix: usize,
@@ -355,20 +382,21 @@ struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    fn new(jobs: &'a [PmJob], job_crates: &'a [usize], n: usize) -> Turn<'a> {
-        let mut load = vec![0usize; n];
-        let mut queue: Vec<VecDeque<usize>> = (0..n).map(|_| VecDeque::new()).collect();
-        for (j, job) in jobs.iter().enumerate() {
-            let h = (0..n).min_by_key(|&h| (load[h], h)).unwrap_or(0);
-            load[h] += 64 + job.input.len() + job.attr.as_ref().map_or(0, Vec::len);
-            queue[h].push_back(j);
-        }
+    fn new(jobs: &'a [PmJob], job_crates: &'a [usize], decls: &[(u32, PmDecl)], n: usize) -> Turn<'a> {
+        let mut order: Vec<(usize, usize)> =
+            jobs.iter().enumerate().map(|(j, job)| (job_weight(job, decls), j)).collect();
+        // Descending weight, tie-break by ascending original index for deterministic dispatch order.
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let pending: VecDeque<usize> = order.into_iter().map(|(_, j)| j).collect();
         Turn {
             jobs,
             job_crates,
-            queue,
+            pending,
+            in_pending: vec![true; jobs.len()],
             cur: (0..n).map(|_| None).collect(),
             parked: vec![None; n],
+            dead: vec![false; n],
+            live: n,
             res: (0..jobs.len()).map(|_| None).collect(),
             prefix: 0,
             log: std::env::var_os("CONCORDE_PM_LOG").is_some(),
@@ -376,19 +404,62 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// Removes stale tombstones from the front of `pending` and reports whether any undispatched jobs remain.
+    fn has_pending(&mut self) -> bool {
+        while let Some(&j) = self.pending.front() {
+            if self.in_pending[j] {
+                return true;
+            }
+            self.pending.pop_front();
+        }
+        false
+    }
+
+    /// Pops the next job for an idle host: heaviest remaining job (LPT), except pulls `self.prefix` in O(1) whenever
+    /// any host is parked on `changes_state` or this is the last unbusy live host (guaranteeing `self.prefix` always
+    /// makes forward progress and `changes_state` can never deadlock).
+    fn take_next(&mut self) -> Option<usize> {
+        let running = self.cur.iter().filter(|c| c.is_some()).count();
+        let any_parked = self.parked.iter().any(Option::is_some);
+        if self.prefix < self.jobs.len()
+            && self.in_pending[self.prefix]
+            && (any_parked || running + 1 >= self.live)
+        {
+            self.in_pending[self.prefix] = false;
+            return Some(self.prefix);
+        }
+        while let Some(j) = self.pending.pop_front() {
+            if std::mem::replace(&mut self.in_pending[j], false) {
+                return Some(j);
+            }
+        }
+        None
+    }
+
     fn run(mut self, all: &mut Hosts, cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
         let n = self.cur.len();
         let t0 = Instant::now();
         // A host still starting is waited for as long as an invocation may take.
         let start_by = t0 + all.hosts[0].timeout();
+        if let Some(e) = all.arrivals(None) {
+            self.unstarted(all, n, &e);
+        }
         for h in 0..n.min(all.hosts.len()) {
-            if all.ready[h] {
+            if !self.dead[h] && all.ready[h] {
                 self.next(h, &mut all.hosts[h], &all.crates);
             }
         }
         while self.prefix < self.jobs.len() {
             if let Some(e) = all.arrivals(None) {
                 self.unstarted(all, n, &e);
+            }
+            // Feed any idle ready host (e.g. if `arrivals` reduced `live` or another host failed).
+            if self.has_pending() {
+                for h in 0..n.min(all.hosts.len()) {
+                    if !self.dead[h] && all.ready[h] && self.cur[h].is_none() {
+                        self.next(h, &mut all.hosts[h], &all.crates);
+                    }
+                }
             }
             // The state-changing request of the lowest job without an output (its host is running it).
             for h in 0..n.min(all.hosts.len()) {
@@ -397,15 +468,26 @@ impl<'a> Turn<'a> {
                     self.answer(h, &mut all.hosts[h], &m, cx);
                 }
             }
-            // The hosts running a job (but those waiting for their turn), and those starting with a share.
+            let more = self.has_pending();
+            // The hosts running a job (but those waiting for their turn), and those starting while work remains.
             let who: Vec<usize> = (0..n.min(all.hosts.len()))
                 .filter(|&h| {
-                    (self.cur[h].is_some() && self.parked[h].is_none()) || (!all.ready[h] && !self.queue[h].is_empty())
+                    !self.dead[h]
+                        && ((self.cur[h].is_some() && self.parked[h].is_none()) || (!all.ready[h] && more))
                 })
                 .collect();
-            let coming = all.hosts.len() < n && all.arriving.is_some();
+            let coming = more && all.hosts.len() < n && all.arriving.is_some();
             if who.is_empty() {
                 if !coming {
+                    // Fallback: if all other hosts died leaving a single parked host, unpark the lowest-job one.
+                    if let Some(h) = (0..n.min(all.hosts.len()))
+                        .filter(|&h| !self.dead[h] && self.parked[h].is_some())
+                        .min_by_key(|&h| self.cur[h].as_ref().map_or(usize::MAX, |r| r.job))
+                    {
+                        let m = self.parked[h].take().unwrap();
+                        self.answer(h, &mut all.hosts[h], &m, cx);
+                        continue;
+                    }
                     break;
                 }
                 if let Some(e) = all.arrivals(Some(start_by.saturating_duration_since(Instant::now()))) {
@@ -453,7 +535,7 @@ impl<'a> Turn<'a> {
                             self.next(h, &mut all.hosts[h], &all.crates);
                         }
                         Err(e) => {
-                            self.to_first(h, &mut all.hosts[0], &all.crates, &e);
+                            self.mark_dead(h, &e);
                         }
                     }
                     continue;
@@ -480,6 +562,9 @@ impl<'a> Turn<'a> {
                             eprintln!("[pm] {name} (invocation {j} of {}) on host {h}: {ms:.3} ms", self.jobs.len());
                         }
                         self.res[j] = Some(Ok(out));
+                        while self.prefix < self.jobs.len() && self.res[self.prefix].is_some() {
+                            self.prefix += 1;
+                        }
                         self.next(h, &mut hosts[h], crates);
                     }
                 }
@@ -495,9 +580,9 @@ impl<'a> Turn<'a> {
         self.res.into_iter().map(|r| r.unwrap_or_else(|| Err("proc-macro host: no output".into()))).collect()
     }
 
-    /// Sends host `h` its next job (updating its per-crate Cargo env if the crate changed).
+    /// Sends host `h` its next dynamically-claimed LPT job (updating its per-crate Cargo env if the crate changed).
     fn next(&mut self, h: usize, host: &mut Host, crates: &CrateEnvs) {
-        let Some(j) = self.queue[h].pop_front() else { return };
+        let Some(j) = self.take_next() else { return };
         let job = &self.jobs[j];
         let c = self.job_crates[j];
         let t0 = Instant::now();
@@ -524,32 +609,36 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// The hosts `all` could not start (`e`): their shares go to the first host.
+    /// Marks host slot `h` dead so remaining live hosts continue pulling from the shared `pending` queue.
+    fn mark_dead(&mut self, h: usize, e: &str) {
+        if !std::mem::replace(&mut self.dead[h], true) {
+            self.live = self.live.saturating_sub(1);
+            if self.log {
+                eprintln!("[pm] host {h} unavailable ({e}): remaining {live} hosts continue", live = self.live);
+            }
+        }
+    }
+
+    /// Marks any host slots `all` could not start as dead so live hosts take all remaining work.
     fn unstarted(&mut self, all: &mut Hosts, n: usize, e: &str) {
         for h in all.hosts.len()..n {
-            self.to_first(h, &mut all.hosts[0], &all.crates, e);
+            self.mark_dead(h, e);
         }
     }
 
-    /// Host `h` did not start (`e`): its share goes to the first host, merged in invocation order (a host's share
-    /// stays in order, so the turn still ends).
-    fn to_first(&mut self, h: usize, first: &mut Host, crates: &CrateEnvs, e: &str) {
-        if self.log {
-            eprintln!("[pm] host {h} did not start ({e}): its share goes to host 0");
-        }
-        let mut q: Vec<usize> = std::mem::take(&mut self.queue[h]).into_iter().chain(self.queue[0].drain(..)).collect();
-        q.sort_unstable();
-        self.queue[0] = q.into();
-        if self.cur[0].is_none() {
-            self.next(0, first, crates);
-        }
-    }
-
-    /// Host `h` failed (`e`): its job and the rest of its share fail with it.
+    /// Host `h` failed (`e`): fail its in-flight job, mark `h` dead, and if no live hosts remain fail pending jobs.
     fn fail(&mut self, h: usize, e: String) {
         self.parked[h] = None;
-        for j in self.cur[h].take().map(|r| r.job).into_iter().chain(self.queue[h].drain(..)) {
-            self.res[j] = Some(Err(e.clone()));
+        if let Some(run) = self.cur[h].take() {
+            self.res[run.job] = Some(Err(e.clone()));
+        }
+        self.mark_dead(h, &e);
+        if self.live == 0 {
+            while let Some(j) = self.pending.pop_front() {
+                if std::mem::replace(&mut self.in_pending[j], false) {
+                    self.res[j] = Some(Err(e.clone()));
+                }
+            }
         }
     }
 }
@@ -656,5 +745,43 @@ mod tests {
             Some(std::fs::canonicalize(&fallback_dir).unwrap().to_string_lossy().as_ref())
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dynamic_lpt_dispatches_logos_first_and_prevents_prefix_deadlock() {
+        let decl = |index: u32, name: &str| {
+            (0u32, PmDecl { name: name.into(), kind: 0, index, attrs: vec![] })
+        };
+        let decls = vec![decl(0, "Debug"), decl(1, "Reflect"), decl(2, "Logos")];
+        let mk_job = |index: u32, n_toks: usize| PmJob {
+            index,
+            globals: [PmSpan::default(); 3],
+            attr: None,
+            input: vec![PmTok::default(); n_toks],
+            node: 0,
+        };
+        // Job 0: tiny Debug, Job 1: medium Reflect, Job 2: big Logos, Job 3: small Debug.
+        let jobs = vec![mk_job(0, 10), mk_job(1, 50), mk_job(2, 200), mk_job(3, 20)];
+        let crates = vec![0; jobs.len()];
+        let mut turn = Turn::new(&jobs, &crates, &decls, 3);
+        let now = Instant::now();
+        // Host 0 gets Logos (job 2) immediately at t = 0!
+        let j0 = turn.take_next().unwrap();
+        assert_eq!(j0, 2);
+        turn.cur[0] = Some(Run { job: j0, deadline: now, t0: now });
+        // Host 1 gets Reflect (job 1).
+        let j1 = turn.take_next().unwrap();
+        assert_eq!(j1, 1);
+        turn.cur[1] = Some(Run { job: j1, deadline: now, t0: now });
+        // Host 2 is the last live host (running + 1 == live == 3): must pull prefix (job 0) so `changes_state` cannot
+        // deadlock even if jobs 2 and 1 both call `expand_expr`.
+        let j2 = turn.take_next().unwrap();
+        assert_eq!(j2, 0);
+        turn.cur[2] = Some(Run { job: j2, deadline: now, t0: now });
+        // Once a host finishes, it picks up the remaining job 3 (skipping tombstoned job 0).
+        turn.cur[2] = None;
+        assert_eq!(turn.take_next(), Some(3));
+        assert_eq!(turn.take_next(), None);
+        assert!(!turn.has_pending());
     }
 }

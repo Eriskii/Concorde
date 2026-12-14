@@ -304,8 +304,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_call_dst: Option<(u32, Slot)>,
     /// Call arguments built in the copy the callee owns (`eval_args`): `emit_call` passes them without another copy.
     pub built_args: Vec<Pl>,
-    /// Active leaf-inlined callee defs (`inline.rs`: guards against recursion and caps depth <= 3).
-    pub inline_stack: Vec<u32>,
+    /// Active leaf-inlined callee defs (`inline.rs`: fixed stack guarding against cycles and capping depth).
+    pub inline_stack: [u32; 4],
+    pub inline_depth: u8,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -407,7 +408,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sret_dst: None,
             sc_call_dst: None,
             built_args: vec![],
-            inline_stack: vec![],
+            inline_stack: [0; 4],
+            inline_depth: 0,
         }
     }
 

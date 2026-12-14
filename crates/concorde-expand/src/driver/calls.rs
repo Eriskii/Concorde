@@ -24,12 +24,12 @@ use super::outs::Out;
 use super::*;
 use crate::builtins::{self, BuiltinPlan, Call};
 use crate::parse::FragParser;
-use crate::plan::{Cols, PlanOut, write_plan_raw};
+use crate::plan::{Cols, PlanOut, write_plan_raw_rebased};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Calls planned in one pass: keeps peak transient `PlanOut` memory bounded on 380-crate graphs while still planning
 /// the entire std graph's first body round (7,333 calls) in a single pass.
-const PLAN_CHUNK: usize = 1 << 13;
+const PLAN_CHUNK: usize = 1 << 14;
 
 /// Outputs of fewer tokens than this are written on the calling thread (`flush`).
 const FLUSH_PAR_TOKENS: usize = 1 << 15;
@@ -72,10 +72,10 @@ enum CallPlan {
 }
 
 /// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
-/// builtin's plan with what its texts became).
+/// rule plan or a builtin plan with its resolved texts and `(old_base, new_base)` context rebase applied in parallel).
 pub(super) enum Placed {
-    Rules(PlanOut),
-    Builtin(Box<BuiltinPlan>, Vec<(u32, u32)>),
+    Rules(PlanOut, u32, u32),
+    Builtin(Box<BuiltinPlan>, Vec<(u32, u32)>, u32, u32),
 }
 
 /// What a macro node of a round is: dead or expanded already, a call whose macro is not defined yet, or a call.
@@ -176,19 +176,43 @@ impl Expander {
         }
         let lo = self.toks.len();
         drop(span);
-        let mut starts: Vec<u32> = vec![];
-        let mut entries: Vec<u32> = vec![];
-        let mut jobs: Vec<(u32, u32, u32, Option<u32>)> = vec![]; // (node, macro, arm, format record)
+        let mut starts: Vec<u32> = Vec::with_capacity(calls.len());
+        let mut entries: Vec<u32> = Vec::with_capacity(calls.len());
+        let mut jobs: Vec<(u32, u32, u32, Option<u32>)> = Vec::with_capacity(calls.len()); // (node, macro, arm, format record)
+        self.hyg.expn.reserve(calls.len());
+        self.hyg.ctx.reserve(calls.len());
+        // Pre-batch all body proc-macro calls across all hosts in one parallel `expand_many` call instead of
+        // running them one-by-one serially inside the commit loop.
+        let mut pm_pre: concorde_cpu::FxMap<usize, (crate::procmacro::PmDecl, Result<crate::procmacro::PmOut, String>)> =
+            Default::default();
+        if self.pm.is_some() {
+            let mut pm_idxs: Vec<usize> = vec![];
+            let mut pm_batch: Vec<(u32, u32, Call, u32)> = vec![];
+            for (idx, c) in calls.iter().enumerate() {
+                if self.pm_is(c.m) {
+                    pm_idxs.push(idx);
+                    pm_batch.push((c.node, c.m, c.call, c.attr));
+                }
+            }
+            if pm_batch.len() >= 2 {
+                let _span = concorde_cpu::trace::span_with(|| format!("bodies: proc macros ({})", pm_batch.len()));
+                for (idx, entry) in pm_idxs.into_iter().zip(self.pm_run_body_batch(&pm_batch)) {
+                    if let Some(v) = entry {
+                        pm_pre.insert(idx, v);
+                    }
+                }
+            }
+        }
         // Builtins look symbols up while they are planned.
         self.syms.prepare(&self.src);
         let mut k = 0;
         // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits all of them in order. When an earlier call
         // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
-        // rebase their synthesized context base in O(ops) instead of throwing away and replanning the chunk.
+        // rebase their synthesized context base in parallel during `flush` instead of mutating plans serially.
         while k < calls.len() {
             let t = std::time::Instant::now();
             let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
-            let (mut plans, bases) = self.plan_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)]);
+            let (mut plans, bases) = self.plan_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre);
             drop(span);
             st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
             st.planned_passes += 1;
@@ -198,29 +222,39 @@ impl Expander {
             let mut end = self.toks.len();
             let from = k;
             for (i, c) in calls[from..from + plans.len()].iter().enumerate() {
+                let global_i = from + i;
                 k += 1;
                 let start = end;
                 self.last_format = None;
                 let r = if self.pm_is(c.m) {
-                    // A proc macro: in place, after the outputs placed before it are written.
+                    // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
                     self.flush(&mut placed, end);
-                    let r = match c.attr {
-                        NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
-                        attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
+                    let r = if let Some((decl, out)) = pm_pre.remove(&global_i) {
+                        self.pm_commit_body_batched(c.node, c.attr, decl, out).map(|_| 0)
+                    } else {
+                        match c.attr {
+                            NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
+                            attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
+                        }
                     };
                     end = self.toks.len();
                     r
                 } else if self.macros[c.m as usize].builtin != 0 {
                     match plans[i].take() {
                         Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
-                            if p.begin.is_some() {
-                                p.rebase(self.hyg.ctx.len() as u32);
-                            }
+                            let old_base = p.base;
+                            let new_base = if p.begin.is_some() {
+                                let nb = self.hyg.ctx.len() as u32;
+                                p.base = nb;
+                                nb
+                            } else {
+                                old_base
+                            };
                             let res = self.apply_effects(&mut p);
                             // A failed call's tokens are dropped (as an expansion in place truncates them).
                             r.map(|()| {
                                 end += p.n_tok as usize;
-                                placed.push((start, Placed::Builtin(p, res)));
+                                placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
                                 0
                             })
                         }
@@ -235,12 +269,9 @@ impl Expander {
                 } else {
                     let base = self.begin_rules(c.m, &c.call);
                     match plans[i].take() {
-                        Some(CallPlan::Rules(Planned::Done { arm, mut plan })) => {
-                            if base != bases[i] {
-                                plan.rebase(bases[i], base);
-                            }
+                        Some(CallPlan::Rules(Planned::Done { arm, plan })) => {
                             end += plan.n_tok as usize;
-                            placed.push((start, Placed::Rules(plan)));
+                            placed.push((start, Placed::Rules(plan, bases[i], base)));
                             Ok(arm)
                         }
                         _ => {
@@ -348,7 +379,12 @@ impl Expander {
 
     /// The plans of `calls` (`None` for the item-position builtins), made on the pool with the context base each is
     /// predicted to get (see the module comment), and those bases.
-    fn plan_calls(&self, calls: &[BodyCall]) -> (Vec<Option<CallPlan>>, Vec<u32>) {
+    fn plan_calls(
+        &self,
+        calls: &[BodyCall],
+        from: usize,
+        pm_pre: &concorde_cpu::FxMap<usize, (crate::procmacro::PmDecl, Result<crate::procmacro::PmOut, String>)>,
+    ) -> (Vec<Option<CallPlan>>, Vec<u32>) {
         let mut next = self.hyg.ctx.len() as u32;
         let mut bases = Vec::with_capacity(calls.len());
         let mut jobs: Vec<RuleJob> = vec![];
@@ -357,9 +393,11 @@ impl Expander {
         for (i, c) in calls.iter().enumerate() {
             bases.push(next);
             let info = &self.macros[c.m as usize];
-            // A proc macro is expanded in place, after its `CTXS` contexts (`crate::procmacro`).
+            // A proc macro is expanded in place (or already had its `CTXS` contexts allocated in `pm_run_body_batch`).
             if self.pm_is(c.m) {
-                next += crate::procmacro::CTXS;
+                if !pm_pre.contains_key(&(from + i)) {
+                    next += crate::procmacro::CTXS;
+                }
                 continue;
             }
             if info.builtin != 0 {
@@ -444,13 +482,18 @@ impl Expander {
             let start = end;
             let r = match plan {
                 Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
-                    if p.begin.is_some() {
-                        p.rebase(self.hyg.ctx.len() as u32);
-                    }
+                    let old_base = p.base;
+                    let new_base = if p.begin.is_some() {
+                        let nb = self.hyg.ctx.len() as u32;
+                        p.base = nb;
+                        nb
+                    } else {
+                        old_base
+                    };
                     let res = self.apply_effects(&mut p);
                     r.map(|()| {
                         end += p.n_tok as usize;
-                        placed.push((start, Placed::Builtin(p, res)));
+                        placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
                         0
                     })
                 }
@@ -499,14 +542,23 @@ impl Expander {
             // sizes, ending at `end`); the copied tokens are older than `base`.
             unsafe {
                 match w {
-                    Placed::Rules(plan) => write_plan_raw(&plan.ops, src, &cols, at - base),
-                    Placed::Builtin(p, res) => p.write_raw(res, src, &cols, at - base),
+                    Placed::Rules(plan, old_base, new_base) => {
+                        write_plan_raw_rebased(&plan.ops, src, &cols, at - base, *old_base, *new_base);
+                    }
+                    Placed::Builtin(p, res, old_base, new_base) => {
+                        p.write_raw_rebased(res, src, &cols, at - base, *old_base, *new_base);
+                    }
                 }
             }
         });
         // SAFETY: every token of `base..end` was written by exactly one output.
         unsafe { self.toks.set_len(end) };
-        placed.clear();
+        if placed.len() >= 2048 {
+            let old = std::mem::take(placed);
+            std::thread::spawn(move || drop(old));
+        } else {
+            placed.clear();
+        }
     }
 
     pub(super) fn call_of_node(&self, node: u32) -> Option<Call> {

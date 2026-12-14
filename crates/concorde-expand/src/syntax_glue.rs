@@ -64,6 +64,38 @@ impl Syn {
         }
     }
 
+    /// Spawns a background deep parse of token columns using this parser's grammar on `threads` dedicated worker
+    /// threads, returning a handle that yields the `Parsed` result (`Early::start_cpu`).
+    pub fn parse_cols_bg(
+        &self,
+        kind: Vec<u8>,
+        flags: Vec<u8>,
+        aux: Vec<u32>,
+        starts: Vec<u32>,
+        entries: Vec<u32>,
+        threads: usize,
+    ) -> std::thread::JoinHandle<Result<Parsed, String>> {
+        let (program, mut opts) = (self.program, self.opts.clone());
+        std::thread::spawn(move || {
+            let _span = concorde_cpu::trace::span("early bodies on the CPU twin (bg)");
+            let n = kind.len();
+            let iota: Vec<u32> = (0..n as u32).collect();
+            let mut fs = starts;
+            fs.push(n as u32);
+            let toks = Tokens { kind: &kind, flags: &flags, lo: &iota, aux: &aux, file_start: &fs };
+            let pool = Pool::new(threads.max(1));
+            let parser = CpuParser::new(program)?;
+            opts.file_entry = entries;
+            let out = parser.parse_deep(&pool, &toks, &opts)?.0;
+            let errors = out
+                .errors
+                .iter()
+                .map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() })
+                .collect();
+            Ok(Parsed { arena: ParsedArena::Cpu(Box::new(out)), errors })
+        })
+    }
+
     /// Puts the workers of this parser's pool in `qos` (the calling thread keeps its class).
     pub fn set_qos(&self, qos: concorde_cpu::Qos) {
         self.pool.get().set_qos_others(qos);

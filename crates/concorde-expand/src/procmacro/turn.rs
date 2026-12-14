@@ -69,13 +69,74 @@ impl Expander {
         }
         let mut p = Prep::default();
         self.pm_prep_attrs(&mut p);
-        for (node, m, call) in calls {
-            let step = self.pm_prep_bang(&mut p, *node, *m, call);
-            p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
+        if calls.len() >= 32 {
+            let _span = concorde_cpu::trace::span("pm_turn: prep bang inputs (parallel)");
+            const BLOCK: usize = 16;
+            let n_blocks = calls.len().div_ceil(BLOCK);
+            let slots: Vec<std::sync::Mutex<Vec<Option<Vec<PmTok>>>>> =
+                (0..n_blocks).map(|_| Default::default()).collect();
+            let this: &Expander = &*self;
+            this.par_each(n_blocks, calls.len() * 4, |b| {
+                let lo = b * BLOCK;
+                let hi = (lo + BLOCK).min(calls.len());
+                *slots[b].lock().unwrap() = calls[lo..hi]
+                    .iter()
+                    .map(|&(_, m, ref call)| {
+                        this.pm_decl_ref(m)
+                            .is_some_and(|d| d.kind == BANG)
+                            .then(|| this.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]))
+                    })
+                    .collect();
+            });
+            let inputs = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
+            for ((node, m, call), input) in calls.iter().zip(inputs) {
+                let step = self.pm_prep_bang_with(&mut p, *node, *m, call, input);
+                p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
+            }
+        } else {
+            for (node, m, call) in calls {
+                let step = self.pm_prep_bang(&mut p, *node, *m, call);
+                p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
+            }
         }
-        for &item in derives {
-            let u = self.pm_prep_derive(&mut p, item, false);
-            p.units.push(u);
+        if derives.len() >= 32 {
+            let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
+            self.prescan_uses();
+            const BLOCK: usize = 16;
+            let n_blocks = derives.len().div_ceil(BLOCK);
+            type DerivePrep = (Vec<(u32, u32)>, Vec<PmTok>);
+            let slots: Vec<std::sync::Mutex<Vec<DerivePrep>>> = (0..n_blocks).map(|_| Default::default()).collect();
+            let this: &Expander = &*self;
+            this.par_each(n_blocks, derives.len() * 4, |b| {
+                let lo = b * BLOCK;
+                let hi = (lo + BLOCK).min(derives.len());
+                *slots[b].lock().unwrap() = derives[lo..hi]
+                    .iter()
+                    .map(|&item| {
+                        let pieces = this.pm_configured(item as usize, true, NO_NODE);
+                        let pm_list: Vec<(u32, u32)> = this
+                            .custom_derives_of(item as usize)
+                            .into_iter()
+                            .filter_map(|(_, c, path_tok)| match c {
+                                Custom::Pm(m) => Some((m, path_tok)),
+                                Custom::Rules(_) => None,
+                            })
+                            .collect();
+                        let base_input = if pm_list.is_empty() { vec![] } else { this.pm_tokens(&pieces) };
+                        (pm_list, base_input)
+                    })
+                    .collect();
+            });
+            let prepped = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
+            for (&item, (pm_list, base_input)) in derives.iter().zip(prepped) {
+                let u = self.pm_finish_derive(&mut p, item, pm_list, base_input, false);
+                p.units.push(u);
+            }
+        } else {
+            for &item in derives {
+                let u = self.pm_prep_derive(&mut p, item, false);
+                p.units.push(u);
+            }
         }
         let mut results: Vec<Option<Result<PmOut, String>>> = if p.jobs.is_empty() {
             vec![]
@@ -171,16 +232,28 @@ impl Expander {
         (p.job(d, job), g[2].ctx)
     }
 
-    /// `pm_bang`, prepared.
-    fn pm_prep_bang(&mut self, p: &mut Prep, node: u32, m: u32, call: &Call) -> Step {
+    /// `pm_bang`, prepared (using a pre-converted input token stream when provided).
+    fn pm_prep_bang_with(
+        &mut self,
+        p: &mut Prep,
+        node: u32,
+        m: u32,
+        call: &Call,
+        pre_input: Option<Vec<PmTok>>,
+    ) -> Step {
         let Some(d) = self.pm_decl(m) else { return Step::Failed("not a proc macro".into()) };
         let g = self.pm_begin(m, call.path_tok, call.args.1 as u32);
         if d.kind != BANG {
             return Step::Failed(format!("`{}` is not a function-like proc macro", d.name));
         }
-        let input = self.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]);
+        let input = pre_input.unwrap_or_else(|| self.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]));
         let index = d.index;
         p.job(d, PmJob { index, globals: g, attr: None, input, node })
+    }
+
+    /// `pm_bang`, prepared.
+    fn pm_prep_bang(&mut self, p: &mut Prep, node: u32, m: u32, call: &Call) -> Step {
+        self.pm_prep_bang_with(p, node, m, call, None)
     }
 
     /// `custom_derives` of one item, prepared: its proc-macro derives' jobs, in list order.
@@ -195,6 +268,19 @@ impl Expander {
             })
             .collect();
         let base_input = if pm_list.is_empty() { vec![] } else { self.pm_tokens(&pieces) };
+        self.pm_finish_derive(p, item, pm_list, base_input, eager)
+    }
+
+    /// Allocates hygiene contexts sequentially in exact derive order for an item whose `pm_list` and `base_input`
+    /// were already prepared.
+    fn pm_finish_derive(
+        &mut self,
+        p: &mut Prep,
+        item: u32,
+        pm_list: Vec<(u32, u32)>,
+        base_input: Vec<PmTok>,
+        eager: bool,
+    ) -> Unit {
         let mut steps = Vec::with_capacity(pm_list.len());
         let last = pm_list.len().saturating_sub(1);
         let mut base_input = Some(base_input);

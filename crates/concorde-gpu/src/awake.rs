@@ -157,6 +157,7 @@ impl Drop for Awake {
 fn wait_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>, flight: u64) -> Result<(), String> {
     let _watch = WaitWatch::start(flight);
     cmd.waitUntilCompleted();
+    crate::flight::retire(flight);
     if cmd.status() == MTLCommandBufferStatus::Error {
         let msg = cmd.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
         return Err(format!("Metal command buffer failed: {msg}"));

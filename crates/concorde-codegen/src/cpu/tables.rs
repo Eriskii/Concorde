@@ -72,13 +72,15 @@ impl Tables {
     }
 
     /// Store-to-load forwarding producer kind (twin of `op_prod_kind` in `cg_prelude.metal`):
-    /// 0 none, 1 `str w0, [sp, #d]` (zero-extended `x0`), 2 `str x0, [sp, #d]`.
+    /// 0 none, 1 byte-clean `strb w0`, 2 half-clean `strh w0`, 3 zero-ext `str w0`, 4 `str x0`, 5 `str s0`, 6 `str d0`.
     #[inline]
     pub fn op_prod_kind(&self, op: &Op) -> u32 {
         if op.code == OP_CONST {
             return match op.ty {
-                TY_I32 | TY_F32 => 1,
-                TY_I64 | TY_F64 | TY_PTR => 2,
+                TY_I8 => 1,
+                TY_I16 => 2,
+                TY_I32 | TY_F32 => 3,
+                TY_I64 | TY_F64 | TY_PTR => 4,
                 _ => 0,
             };
         }
@@ -86,17 +88,17 @@ impl Tables {
             return 0;
         }
         let id = self.stencil_id(op);
-        if id == NO_STENCIL { 0 } else { (self.info(id).1 >> 16) & 3 }
+        if id == NO_STENCIL { 0 } else { (self.info(id).1 >> 16) & 7 }
     }
 
-    /// Whether `curr` (stencil `curr_id`) can skip its leading `ldr x0/w0, [sp, #a]` because `prev` just stored that
-    /// exact register and width into slot `prev.d == curr.a` (twin of `can_forward` in `cg_prelude.metal`).
+    /// Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just
+    /// stored that exact register and width into slot `prev.d == curr.a` (twin of `can_forward` in `cg_prelude.metal`).
     #[inline]
     pub fn can_forward(&self, prev: &Op, curr: &Op, curr_id: u32) -> bool {
         if curr_id == NO_STENCIL {
             return false;
         }
-        let cons = (self.info(curr_id).1 >> 18) & 3;
+        let cons = (self.info(curr_id).1 >> 19) & 7;
         if cons == 0 {
             return false;
         }
@@ -104,9 +106,45 @@ impl Tables {
         if prod != cons || prev.d != curr.a {
             return false;
         }
-        let s = cons + 1;
+        let s = fwd_scale(cons);
         (curr.a & ((1u32 << s) - 1)) == 0 && (curr.a >> s) < 4096
     }
+
+    /// Zero-word-delta `S_B` forwarding: returns the `mov r1, r0` / `fmov r1, r0` word to emit at `out[0]` (moving
+    /// `sw[0]` to `out[1]` and dropping `sw[1]`) when `prev` just stored `curr.b` into `r0`, else `0` (twin of
+    /// `forward_b_mov` in `cg_prelude.metal`).
+    #[inline]
+    pub fn forward_b_mov(&self, prev: &Op, curr: &Op, curr_id: u32) -> u32 {
+        if curr_id == NO_STENCIL {
+            return 0;
+        }
+        let cons_b = (self.info(curr_id).1 >> 22) & 7;
+        if cons_b == 0 {
+            return 0;
+        }
+        let prod = self.op_prod_kind(prev);
+        if prod != cons_b || prev.d != curr.b || curr.a == curr.b {
+            return 0;
+        }
+        let s = fwd_scale(cons_b);
+        if (curr.b & ((1u32 << s) - 1)) != 0 || (curr.b >> s) >= 4096 {
+            return 0;
+        }
+        if cons_b <= 3 {
+            0x2A00_03E1
+        } else if cons_b == 4 {
+            0xAA00_03E1
+        } else if cons_b == 5 {
+            0x1E20_4001
+        } else {
+            0x1E60_4001
+        }
+    }
+}
+
+#[inline]
+fn fwd_scale(kind: u32) -> u32 {
+    if kind <= 4 { kind - 1 } else { kind - 3 }
 }
 
 pub fn const_value(op: &Op) -> u64 {

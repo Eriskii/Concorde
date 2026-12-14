@@ -17,13 +17,32 @@ use concorde_expand::parse::{ENTRY_BLOCK, ENTRY_EXPR, Parsed, SynError};
 use concorde_expand::syntax_glue::Syn;
 use concorde_syntax::frags::{FragTokens, PendingFrags};
 
-/// The early batch: what it holds and the parse in flight.
+/// Percent of `early` body tokens routed to the background CPU twin (the longest functions) so GPU deep parse depth
+/// drops dramatically and finishes well before `deferred` / `late` body batches submit.
+const EARLY_CPU_SHARE: usize = 32;
+
+/// Background CPU twin half of the early batch (the longest `EARLY_CPU_SHARE`% of early body tokens).
+enum EarlyCpu {
+    Queued {
+        kind: Vec<u8>,
+        flags: Vec<u8>,
+        aux: Vec<u32>,
+        starts: Vec<u32>,
+        entries: Vec<u32>,
+    },
+    Running(std::thread::JoinHandle<Result<Parsed, String>>),
+}
+
+/// The early batch: what it holds and the parses in flight (GPU short/medium bodies + optional CPU long bodies).
 pub struct Early {
-    /// `(leaf, its piece in the batch, the token range the piece copies)`, by leaf.
-    pieces: Vec<(u32, u32, (u32, u32))>,
-    /// First token of each piece in the batch, and the end.
+    /// `(leaf, on_cpu, its piece index in that batch, the token range the piece copies)`, by leaf.
+    pieces: Vec<(u32, bool, u32, (u32, u32))>,
+    /// First token of each piece in the GPU batch, and the end.
     at: Vec<u32>,
+    /// First token of each piece in the CPU batch, and the end.
+    cpu_at: Vec<u32>,
     pending: PendingFrags,
+    cpu: Option<EarlyCpu>,
     /// Wall ms of `start` (finding the leaves, gathering their tokens, the upload and the commit).
     start_ms: f64,
 }
@@ -38,33 +57,71 @@ fn entry_of(ex: &Expander, leaf: u32) -> Option<u32> {
 }
 
 impl Early {
-    /// Gathers the tokens of the leaves that are live and linked now and commits their parse. `None` if there are
-    /// too few of them or if expansion already left bodies out (`defer`).
+    /// Gathers the tokens of the leaves that are live and linked now, commits the short/medium majority to the GPU,
+    /// and prepares the longest ~32% for `start_cpu`. `None` if there are too few tokens or if expansion already
+    /// deferred bodies.
     pub fn start(ex: &Expander, gpu: Gpu) -> Result<Option<Early>, String> {
         if !ex.deferred.is_empty() {
             return Ok(None);
         }
         let t0 = std::time::Instant::now();
         let _span = concorde_cpu::trace::span("early body batch: gather + commit");
-        let (mut ranges, mut entries, mut pieces) = (vec![], vec![], vec![]);
+        let mut all: Vec<(u32, u32, (u32, u32))> = vec![];
         for leaf in unparsed_leaves(ex, 0) {
             let Some(entry) = entry_of(ex, leaf) else { continue };
             let (a, b) = (ex.arena.tok_lo[leaf as usize], ex.arena.tok_hi[leaf as usize]);
-            pieces.push((leaf, ranges.len() as u32, (a, b)));
-            ranges.push((a, b));
-            entries.push(entry);
+            all.push((leaf, entry, (a, b)));
+        }
+        let total: usize = all.iter().map(|x| (x.2.1 - x.2.0) as usize).sum();
+        if total < GPU_MIN_TOKENS {
+            return Ok(None);
+        }
+        let workers = concorde_cpu::Capabilities::global().default_worker_threads();
+        let to_cpu: Vec<bool> = if total >= GPU_MIN_TOKENS * 2 && workers >= 8 {
+            let idxs: Vec<usize> = (0..all.len()).collect();
+            cpu_share(&idxs, |i| (all[i].2.1 - all[i].2.0) as usize, total, EARLY_CPU_SHARE)
+        } else {
+            vec![false; all.len()]
+        };
+        let (mut gpu_ranges, mut gpu_entries) = (vec![], vec![]);
+        let (mut cpu_ranges, mut cpu_entries) = (vec![], vec![]);
+        let mut pieces = Vec::with_capacity(all.len());
+        for (i, &(leaf, entry, range)) in all.iter().enumerate() {
+            if to_cpu[i] {
+                pieces.push((leaf, true, cpu_ranges.len() as u32, range));
+                cpu_ranges.push(range);
+                cpu_entries.push(entry);
+            } else {
+                pieces.push((leaf, false, gpu_ranges.len() as u32, range));
+                gpu_ranges.push(range);
+                gpu_entries.push(entry);
+            }
         }
         // In arena order already (`unparsed_leaves`).
         if !pieces.is_sorted_by_key(|p| p.0) {
             pieces.sort_by_key(|p| p.0);
         }
-        if ranges.iter().map(|r| (r.1 - r.0) as usize).sum::<usize>() < GPU_MIN_TOKENS {
-            return Ok(None);
-        }
-        let (toks, mut at, n) = gather(ex, gpu.0, &ranges)?;
-        let Some(pending) = gpu.1.begin_frags_in(gpu.0, toks, n, &at, &entries, None)? else { return Ok(None) };
+        let (toks, mut at, n) = gather(ex, gpu.0, &gpu_ranges)?;
+        let Some(pending) = gpu.1.begin_frags_in(gpu.0, toks, n, &at, &gpu_entries, None)? else { return Ok(None) };
         at.push(n as u32);
-        Ok(Some(Early { pieces, at, pending, start_ms: t0.elapsed().as_secs_f64() * 1e3 }))
+        let (cpu, cpu_at) = if !cpu_ranges.is_empty() {
+            let (kind, flags, aux, starts, cpu_n) = gather_cpu(ex, &cpu_ranges);
+            let mut cat = starts.clone();
+            cat.push(cpu_n as u32);
+            (Some(EarlyCpu::Queued { kind, flags, aux, starts, entries: cpu_entries }), cat)
+        } else {
+            (None, vec![0u32])
+        };
+        Ok(Some(Early { pieces, at, cpu_at, pending, cpu, start_ms: t0.elapsed().as_secs_f64() * 1e3 }))
+    }
+
+    /// Launches the background CPU parse of the longest early bodies once heavy item round 0 has finished, overlapping
+    /// it with the lightly-loaded later item rounds and `body::stage`.
+    pub fn start_cpu(&mut self, syn: &Syn) {
+        let Some(EarlyCpu::Queued { kind, flags, aux, starts, entries }) = self.cpu.take() else { return };
+        let workers = concorde_cpu::Capabilities::global().default_worker_threads();
+        let threads = (workers / 3).clamp(3, 6);
+        self.cpu = Some(EarlyCpu::Running(syn.parse_cols_bg(kind, flags, aux, starts, entries, threads)));
     }
 
     /// Parses the pieces staged in `st` (`copies` from `StagePlan::copies`) and appends their nodes to the arena, in
@@ -103,11 +160,11 @@ impl Early {
             } else {
                 ep.binary_search_by_key(&leaf, |p| p.0).ok()
             };
-            if let Some((_, p, range)) = hit.map(|h| ep[h])
+            if let Some((_, on_cpu, p, range)) = hit.map(|h| ep[h])
                 && copy == Some(range)
                 && st.order[i] == leaf
             {
-                src.push((0, p as usize));
+                src.push((if on_cpu { 4 } else { 0 }, p as usize));
                 continue;
             }
             if let Some(dfr) = deferred.as_ref()
@@ -169,6 +226,15 @@ impl Early {
         let ta_cpu = std::time::Instant::now();
         let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
         let bc = lc.blocks(ex.pool);
+        let early_cpu = match self.cpu {
+            Some(EarlyCpu::Running(h)) => Some(h.join().map_err(|_| "early CPU body parse thread panicked")??),
+            Some(EarlyCpu::Queued { kind, flags, aux, starts, entries }) => {
+                Some(syn.parse_cols(&kind, &flags, &aux, &starts, &entries, true)?)
+            }
+            None => None,
+        };
+        let pe_cpu = early_cpu.as_ref().map_or_else(|| Part::empty(&self.cpu_at), |p| Part::cpu(p, &self.cpu_at));
+        let be_cpu = pe_cpu.blocks(ex.pool);
         let assemble_cpu = ta_cpu.elapsed().as_secs_f64() * 1e3;
         // Wait for the early batch (committed before item expansion, already done) and scan its piece blocks BEFORE
         // waiting on the deferred batch so that CPU work overlaps any remaining GPU time on `deferred` and `late_gpu`.
@@ -217,11 +283,11 @@ impl Early {
         let t = std::time::Instant::now();
         let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
         let bg = lg.blocks(ex.pool);
-        let parts = [pe, lg, lc, ld];
+        let parts = [pe, lg, lc, ld, pe_cpu];
         if let Some(r) = room {
             r.join();
         }
-        let (base, first_roots) = assemble(ex, st, &src, &parts, &[be, bg, bc, bd]);
+        let (base, first_roots) = assemble(ex, st, &src, &parts, &[be, bg, bc, bd, be_cpu]);
         es.assemble_ms = assemble_early + t.elapsed().as_secs_f64() * 1e3;
         Ok((base, first_roots, errors(st, &src, &parts), es))
     }

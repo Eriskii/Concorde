@@ -1,7 +1,7 @@
 //! Post-unification verification and `TypedBody` materialization for `gpu2::co_check`.
 
 use super::ty::{is_closed, is_coercion_trivial, is_ref_reborrow_trivial, scalar_kind_closed};
-use super::{CoerceMode, PackedBody, PostCheck};
+use super::{CLAIMED, CoerceMode, PackedBody, PostCheck, UNCLAIMED};
 use crate::ast::{Body, k};
 use crate::cx::Adj;
 use crate::exec::typed_node;
@@ -10,6 +10,84 @@ use crate::infer::{CLASS_FLOAT, CLASS_INT};
 use crate::typed::TypedBody;
 use concorde_ty::consts::{UNSET, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+/// Claims the next unclaimed chunk from the front (`0, 1, 2, ...`) for a CPU worker.
+pub fn claim_front(states: &[AtomicU8], cpu_next: &AtomicUsize) -> Option<usize> {
+    loop {
+        let c = cpu_next.fetch_add(1, Ordering::Relaxed);
+        if c >= states.len() {
+            return None;
+        }
+        if states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Some(c);
+        }
+    }
+}
+
+/// Claims up to `max_chunks` unclaimed chunks from the back (`n - 1, n - 2, ...`) for the GPU feeder.
+/// Stops immediately once the two ends meet.
+pub fn claim_back_batch(states: &[AtomicU8], gpu_next: &AtomicUsize, max_chunks: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(max_chunks);
+    while out.len() < max_chunks {
+        let cur = gpu_next.load(Ordering::Acquire);
+        if cur == 0 {
+            break;
+        }
+        if gpu_next.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
+        }
+        let c = cur - 1;
+        if states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            out.push(c);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Adaptive back claim for the GPU feeder: skips unsuitable chunks, tapers `16 -> 8 -> 4 -> 1` as the ends
+/// converge, and stops at `rem <= min_remain` so the feeder finishes slightly ahead of the last CPU workers.
+pub fn claim_back_gpu(
+    states: &[AtomicU8],
+    suitable: &[bool],
+    cpu_next: &AtomicUsize,
+    gpu_next: &AtomicUsize,
+    max_chunks: usize,
+    min_remain: usize,
+) -> Vec<usize> {
+    let rem = gpu_next.load(Ordering::Acquire).saturating_sub(cpu_next.load(Ordering::Acquire));
+    if rem <= min_remain {
+        return Vec::new();
+    }
+    let avail = rem - min_remain;
+    let q = (max_chunks / 4).max(1);
+    let want = if avail >= min_remain * 4 {
+        max_chunks
+    } else if avail >= min_remain * 2 {
+        (max_chunks / 2).max(1)
+    } else if avail >= min_remain {
+        q
+    } else {
+        (avail / 4).clamp(1, q)
+    };
+    let mut out = Vec::with_capacity(want);
+    while out.len() < want {
+        let cur = gpu_next.load(Ordering::Acquire);
+        if cur <= cpu_next.load(Ordering::Acquire).saturating_add(min_remain) {
+            break;
+        }
+        if gpu_next.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
+        }
+        let c = cur - 1;
+        if suitable[c] && states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// Applies literal fallback, resolves all node types and generic callee arguments, verifies cleanliness, operator /
 /// deref / field / cast / divergence / coercion exactness, and materializes a `TypedBody` identical to

@@ -93,8 +93,8 @@ pub struct SharedCache {
     type_bits: Box<[AtomicU8]>,
     def_bits: Box<[AtomicU8]>,
     sigs: [Mutex<FxMap<u32, Arc<crate::sig::Sig>>>; 64],
-    pub all_drop_adts: FxMap<u32, ()>,
-    pub unsafe_cell: Option<u32>,
+    all_drop_adts: OnceLock<FxMap<u32, ()>>,
+    unsafe_cell: OnceLock<Option<u32>>,
     sym_promotable: OnceLock<Option<u32>>,
 }
 
@@ -122,8 +122,8 @@ impl SharedCache {
             type_bits: zeroed_atomics(len),
             def_bits: zeroed_atomics(defs_len),
             sigs: std::array::from_fn(|_| Mutex::new(FxMap::default())),
-            all_drop_adts: crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed),
-            unsafe_cell: cx.f.def("core::cell::UnsafeCell"),
+            all_drop_adts: OnceLock::new(),
+            unsafe_cell: OnceLock::new(),
             sym_promotable: OnceLock::new(),
         }
     }
@@ -240,6 +240,16 @@ impl SharedCache {
     }
 
     #[inline]
+    pub fn all_drop_adts(&self, cx: &Cx<'_>) -> &FxMap<u32, ()> {
+        self.all_drop_adts.get_or_init(|| crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed))
+    }
+
+    #[inline]
+    pub fn unsafe_cell(&self, cx: &Cx<'_>) -> Option<u32> {
+        *self.unsafe_cell.get_or_init(|| cx.f.def("core::cell::UnsafeCell"))
+    }
+
+    #[inline]
     pub fn sym_promotable(&self, cx: &Cx<'_>) -> Option<u32> {
         *self
             .sym_promotable
@@ -306,6 +316,8 @@ pub(crate) struct B<'a, 'c> {
     pub reachable: bool,
     /// Body node of a binding -> its local (NONE: none yet).
     pub local_of: Vec<u32>,
+    /// Indices written into `local_of` for this body (sparse O(bindings) reset).
+    pub local_dirty: Vec<u32>,
     /// Per body node: it has adjustments (a lookup in `TypedBody::adj` only then).
     pub has_adj: Vec<bool>,
     /// The scopes' locals, innermost last: `scope_locals[scope_marks[i]..]` are scope `i`'s and its inner ones'.
@@ -508,7 +520,10 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 let r = b.res[i];
                 if concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::LOCAL {
                     let d = alias_root(concorde_resolve::consts::res::payload(r));
-                    let lt = tb.ty.get(d as usize).copied().unwrap_or(0);
+                    let mut lt = tb.ty.get(d as usize).copied().unwrap_or(0);
+                    if lt == 0 {
+                        lt = tb.pexp.get(d as usize).copied().unwrap_or(0);
+                    }
                     if (lt != 0 && !copy_ok(lt, copy_memo)) || (t != 0 && t != lt && !copy_ok(t, copy_memo)) {
                         has_non_copy_local = true;
                         if non_copy_locals[..n_non_copy_locals].contains(&d)
@@ -704,17 +719,21 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         sc.copy.clear();
     }
     let mut keep = std::mem::take(&mut sc.keep);
-    keep.local_of.clear();
-    keep.local_of.resize(tb.body.len(), NONE);
+    let body_len = tb.body.len();
+    if keep.local_of.len() < body_len {
+        keep.local_of.resize(body_len, NONE);
+    }
+    keep.local_dirty.clear();
     keep.scope_locals.clear();
     keep.scope_marks.clear();
     keep.stmt_temps.clear();
     keep.stmt_marks.clear();
     keep.exits.clear();
     keep.pending.clear();
-    keep.has_adj.clear();
     if !tb.adj.is_empty() {
-        keep.has_adj.resize(tb.body.len(), false);
+        if keep.has_adj.len() < body_len {
+            keep.has_adj.resize(body_len, false);
+        }
         for &n in tb.adj.keys() {
             if let Some(x) = keep.has_adj.get_mut(n as usize) {
                 *x = true;
@@ -743,6 +762,7 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         cur: 0,
         reachable: true,
         local_of: std::mem::take(&mut keep.local_of),
+        local_dirty: std::mem::take(&mut keep.local_dirty),
         has_adj: std::mem::take(&mut keep.has_adj),
         scope_locals: std::mem::take(&mut keep.scope_locals),
         scope_marks: std::mem::take(&mut keep.scope_marks),
@@ -759,7 +779,19 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
     };
     let r = b.body();
     let errors = std::mem::take(&mut b.errors);
+    for &n in &b.local_dirty {
+        b.local_of[n as usize] = NONE;
+    }
+    b.local_dirty.clear();
+    if !tb.adj.is_empty() {
+        for &n in tb.adj.keys() {
+            if let Some(x) = b.has_adj.get_mut(n as usize) {
+                *x = false;
+            }
+        }
+    }
     keep.local_of = std::mem::take(&mut b.local_of);
+    keep.local_dirty = std::mem::take(&mut b.local_dirty);
     keep.has_adj = std::mem::take(&mut b.has_adj);
     keep.scope_locals = std::mem::take(&mut b.scope_locals);
     keep.scope_marks = std::mem::take(&mut b.scope_marks);
@@ -783,6 +815,7 @@ pub struct Keep {
     pub(crate) exits: Vec<Exit>,
     pub pending: Vec<(u32, u32)>,
     pub local_of: Vec<u32>,
+    pub local_dirty: Vec<u32>,
     pub has_adj: Vec<bool>,
     pub path_ix: FxMap<Place, u32>,
     pub closures: FxMap<u32, usize>,
@@ -975,6 +1008,9 @@ impl B<'_, '_> {
         self.ir.paths.push(Place::local(l));
         self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false, temp: TempKind::None });
         if (node as usize) < self.local_of.len() {
+            if self.local_of[node as usize] == NONE {
+                self.local_dirty.push(node);
+            }
             self.local_of[node as usize] = l;
         }
         l
@@ -1165,7 +1201,7 @@ impl B<'_, '_> {
                     return;
                 }
             }
-            if e[0] == tk::ADT && self.shared.all_drop_adts.contains_key(&e[1]) {
+            if e[0] == tk::ADT && self.shared.all_drop_adts(self.cx).contains_key(&e[1]) {
                 self.errors.push(crate::Error {
                     code: 509,
                     node,

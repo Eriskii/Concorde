@@ -275,6 +275,9 @@ impl PendingBatch {
 
     fn finish(mut self) -> Result<f64, String> {
         self.watch = None;
+        // Retire synchronously now that the command buffer has completed so `release_lock_when_idle()` does not wait
+        // on Metal's async completion-handler GCD queue (`flight::retire` is idempotent).
+        flight::retire(self.flight);
         self.pool.borrow_mut().release(self.leases.take_all());
         if self.cmd.status() == MTLCommandBufferStatus::Error {
             let msg = self.cmd.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
@@ -318,7 +321,9 @@ impl MetalContext {
         startup: StartupReport,
     ) -> Self {
         boot::note_device_ready();
-        guard::acquire_process_lock();
+        if !guard::defer_process_lock() {
+            guard::acquire_process_lock();
+        }
         Self {
             device,
             queue,

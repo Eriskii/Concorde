@@ -83,16 +83,31 @@ fn wants_gpu() -> bool {
             return false;
         }
         apply_units(&args);
-        if !concorde_cpu::Capabilities::global().has_gpu() {
+        let caps = concorde_cpu::Capabilities::global();
+        if !caps.has_gpu() {
             return false;
         }
         if is_cargo_build_script(&rargs) {
             BUILD_SCRIPT.store(true, std::sync::atomic::Ordering::Relaxed);
-            if std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_none() {
-                // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
-                // worker thread spawns, so setting `CONCORDE_CHECK_CPU_ONLY=1` lets `build_script_build` release the
-                // cross-process GPU lock right after `front` and run CPU `check` + CPU `codegen` without lock wait.
-                unsafe { std::env::set_var("CONCORDE_CHECK_CPU_ONLY", "1") };
+            // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`) spawns so
+            // 6 concurrent Cargo `build_script_build` processes share the machine cleanly (`6 * 3 = 18` cores)
+            // instead of spawning ~288 threads thrashing the cores and VM locks.
+            let mut bs_caps = caps;
+            bs_caps.cpu_threads = (caps.cpu_threads / 6).clamp(2, 3);
+            bs_caps.pinned = true;
+            concorde_cpu::Capabilities::set_global(bs_caps);
+            // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
+            // worker thread spawns. Setting these defaults (when unset) keeps lex, body parse, check, and codegen
+            // on CPU and defers `concorde-gpu.lock` until `resolve`+`collect` (~22 ms instead of ~180 ms).
+            for (k, v) in [
+                ("CONCORDE_LOAD_LEX", "cpu"),
+                ("CONCORDE_BODY_PARSE", "cpu"),
+                ("CONCORDE_CHECK_CPU_ONLY", "1"),
+                ("CONCORDE_DEFER_GPU_LOCK", "1"),
+            ] {
+                if std::env::var_os(k).is_none() {
+                    unsafe { std::env::set_var(k, v) };
+                }
             }
         }
         // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
@@ -319,8 +334,9 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
     let (libs, frameworks) = parse_link_libs(args);
     let build_script = is_cargo_build_script(args);
     let threads = std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-        if build_script {
-            (concorde_cpu::Capabilities::global().cpu_threads / 4).clamp(3, 6)
+        let caps = concorde_cpu::Capabilities::global();
+        if build_script && !caps.pinned {
+            (caps.cpu_threads / 6).clamp(2, 3)
         } else {
             default_threads()
         }

@@ -15,7 +15,7 @@ mod pack_expr;
 mod pack_ext;
 mod ty;
 
-pub use finish::finish_body;
+pub use finish::{claim_back_batch, claim_back_gpu, claim_front, finish_body};
 pub use pack::pack_body;
 pub(crate) use ty::is_chunk_gpu_suitable;
 
@@ -30,7 +30,7 @@ use crate::merge::{Base, Export};
 use crate::stats::WaveStats;
 use crate::typed::TypedBody;
 use concorde_ty::solve_cpu::{EnvTable, Solver, Tcx, World};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
@@ -48,73 +48,6 @@ pub const MAX_BODY_NODES: usize = 1024;
 pub fn enabled() -> bool {
     concorde_cpu::Capabilities::global().has_gpu()
         && !std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
-}
-
-/// Claims the next unclaimed chunk from the front (`0, 1, 2, ...`) for a CPU worker.
-pub fn claim_front(states: &[AtomicU8], cpu_next: &AtomicUsize) -> Option<usize> {
-    loop {
-        let c = cpu_next.fetch_add(1, Ordering::Relaxed);
-        if c >= states.len() {
-            return None;
-        }
-        if states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Some(c);
-        }
-    }
-}
-
-/// Claims up to `max_chunks` unclaimed chunks from the back (`n - 1, n - 2, ...`) for the GPU feeder.
-/// Stops immediately once the two ends meet.
-pub fn claim_back_batch(states: &[AtomicU8], gpu_next: &AtomicUsize, max_chunks: usize) -> Vec<usize> {
-    let mut out = Vec::with_capacity(max_chunks);
-    while out.len() < max_chunks {
-        let cur = gpu_next.load(Ordering::Acquire);
-        if cur == 0 {
-            break;
-        }
-        if gpu_next.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            continue;
-        }
-        let c = cur - 1;
-        if states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            out.push(c);
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-/// Adaptive back claim for the GPU feeder: skips chunks marked unsuitable, shrinks batch size as the ends converge,
-/// and stops once `<= min_remain` chunks remain between `cpu_next` and `gpu_next` so the feeder never straggles.
-pub fn claim_back_gpu(
-    states: &[AtomicU8],
-    suitable: &[bool],
-    cpu_next: &AtomicUsize,
-    gpu_next: &AtomicUsize,
-    max_chunks: usize,
-    min_remain: usize,
-) -> Vec<usize> {
-    let rem = gpu_next.load(Ordering::Acquire).saturating_sub(cpu_next.load(Ordering::Acquire));
-    if rem <= min_remain {
-        return Vec::new();
-    }
-    let want = ((rem - min_remain) / 2).clamp(1, max_chunks);
-    let mut out = Vec::with_capacity(want);
-    while out.len() < want {
-        let cur = gpu_next.load(Ordering::Acquire);
-        if cur <= cpu_next.load(Ordering::Acquire).saturating_add(min_remain) {
-            break;
-        }
-        if gpu_next.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            continue;
-        }
-        let c = cur - 1;
-        if suitable[c] && states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Coercion verification policy recorded at each coercion site in `pack_body`.

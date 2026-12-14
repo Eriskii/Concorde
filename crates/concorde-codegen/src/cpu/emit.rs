@@ -136,9 +136,9 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
 }
 
 /// Emit op into `out` (its words, starting at op offset `w0`) with its stencil id (`Tables::stencil_id`) already
-/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`) when store-to-load
-/// register forwarding elides a redundant leading load. `pc0` is its virtual address.
-pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, out: &mut [u32], pc0: u64) -> OpStatus {
+/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`) or forwarding `S_B`
+/// via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`). `pc0` is its virtual address.
+pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, mov_b: u32, out: &mut [u32], pc0: u64) -> OpStatus {
     let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
@@ -227,14 +227,27 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, out: &mut [u3
         let nw = ((info0 >> 16) & 0xFF) as usize;
         let nh = (info0 >> 24) as usize;
         let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
-        out[..nw - skip].copy_from_slice(&b[sw + skip..sw + nw]);
+        if mov_b != 0 {
+            out[0] = mov_b;
+            out[1] = b[sw];
+            out[2..nw].copy_from_slice(&b[sw + 2..sw + nw]);
+        } else {
+            out[..nw - skip].copy_from_slice(&b[sw + skip..sw + nw]);
+        }
         let hs = b[5] as usize + (info1 & 0xFFFF) as usize;
         for &h in &b[hs..hs + nh] {
             let wi = (h & 0xFF) as usize;
-            if wi < skip {
-                continue;
-            }
-            let dst_i = wi - skip;
+            let dst_i = if mov_b != 0 {
+                if wi == 1 {
+                    continue;
+                }
+                if wi == 0 { 1 } else { wi }
+            } else {
+                if wi < skip {
+                    continue;
+                }
+                wi - skip
+            };
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
             // (As `cg_emit`: a bad id is reported, and its value is 0.)

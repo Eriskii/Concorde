@@ -442,10 +442,15 @@ pub fn run_typed_shared<'w>(
                 max_body = bl;
             }
         }
-        if max_body >= 256 {
-            heavy_scored.push((max_body >= 512, max_body, total_nodes, c));
+        if max_body >= 512 {
+            heavy_scored.push((true, total_nodes, max_body, c));
         } else {
-            gpu_suitable[c] = crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
+            let gpu_ok = max_body < 256 && crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
+            if total_nodes >= 2048 && !gpu_ok {
+                heavy_scored.push((false, total_nodes, max_body, c));
+            } else {
+                gpu_suitable[c] = gpu_ok;
+            }
         }
     }
     heavy_scored.sort_unstable_by(|a, b| {
@@ -590,13 +595,14 @@ pub fn run_typed_shared<'w>(
                             fin.run(j);
                             continue;
                         }
+                        let min_remain = (threads * 2).min(n_chunks / 2);
                         let claimed = co_check::claim_back_gpu(
                             states,
                             gpu_suitable,
                             cpu_next,
                             gpu_next,
                             co_check::GPU_BATCH_CHUNKS,
-                            threads,
+                            min_remain,
                         );
                         if claimed.is_empty() {
                             break;

@@ -147,10 +147,15 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     }
     // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
     // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
-    // them.
+    // them. Skipped when `CONCORDE_DEFER_GPU_LOCK` is set so the GPU lock isn't acquired until `resolve`.
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some();
     let need = splice_need(&ex);
     let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(need), ex.crates.len() + 1)?;
-    let resolve_warm = upload::make_resident(&ctx, &[], &[], resolve_reserve.buffers())?;
+    let resolve_warm = if defer_gpu_lock {
+        None
+    } else {
+        Some(upload::make_resident(&ctx, &[], &[], resolve_reserve.buffers())?)
+    };
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
     let mut cols = cols;
@@ -171,7 +176,9 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     let t = Instant::now();
     let span = trace::span("front: stage inputs");
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
-    resolve_warm.wait()?;
+    if let Some(rw) = resolve_warm {
+        rw.wait()?;
+    }
     drop(span);
     // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
     // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down

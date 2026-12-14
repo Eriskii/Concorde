@@ -541,8 +541,11 @@ impl<'w> Solver<'w> {
             self.last_taint = taint;
             return Solution { ans, vars, taint };
         }
+        let steps_before = self.stats.steps;
         let g = self.drive(key);
-        if let Some(sk) = sk {
+        if let Some(sk) = sk
+            && self.stats.steps - steps_before >= 4
+        {
             let n = &self.nodes[g as usize];
             self.shared_put(sk, n.ans, n.taint, n.cyc);
         }
@@ -591,8 +594,11 @@ impl<'w> Solver<'w> {
             }
             return Solution { ans, vars, taint };
         }
+        let steps_before = self.stats.steps;
         let g = self.drive(key);
-        if let Some(sk) = sk {
+        if let Some(sk) = sk
+            && self.stats.steps - steps_before >= 4
+        {
             let n = &self.nodes[g as usize];
             self.shared_put(sk, n.ans, n.taint, n.cyc);
         }
@@ -712,32 +718,41 @@ mod tests {
         };
         w.lang_def[lk::SIZED as usize - 1] = 1;
 
-        // Two frozen clones share the 64-stripe `SharedGoalCache`: s1 solves `u8: Sized`, s2 hits cache directly.
+        // Trivial < 4-step goals (`u8: Sized`, 3 steps) are cost-gated out of `SharedGoalCache`.
         let mut s1 = Solver::new(&w, tcx.clone());
         let mut s2 = Solver::new(&w, tcx.clone());
         let r1 = s1.eval(1, &[u8_ty], 0);
         assert_eq!(r1.ans.status, Status::Ok);
-        assert_eq!(s1.stats.root_hits, 0);
-        assert!(s1.stats.goals > 0);
+        assert!(s1.stats.steps < 4);
+        assert_eq!(tcx.shared_goals.len(), 0);
 
-        let r2 = s2.eval(1, &[u8_ty], 0);
-        assert_eq!(r2.ans, r1.ans);
+        // Non-trivial >= 4-step impl goal (`u8: MyTr`, 5 steps) IS cached and shared across frozen clones.
+        let steps0 = s1.stats.steps;
+        let m1 = s1.eval(2, &[u8_ty], 0);
+        assert_eq!(m1.ans.status, Status::Ok);
+        assert!(s1.stats.steps - steps0 >= 4);
+        assert_eq!(tcx.shared_goals.len(), 1);
+        let m2 = s2.eval(2, &[u8_ty], 0);
+        assert_eq!(m2.ans, m1.ans);
         assert_eq!(s2.stats.root_hits, 1);
         assert_eq!(s2.stats.goals, 0);
 
-        // Crate visibility isolation: crate 1 sees `impl MyTr for u8` (Ok), crate 0 does not (No).
+        // Crate visibility isolation: crate 1 sees `impl MyTr for u8` (Ok, cached), crate 0 does not (No).
         s1.set_krate(Some(1));
         assert_eq!(s1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(tcx.shared_goals.len(), 2);
         s2.set_krate(Some(0));
         assert_eq!(s2.eval(2, &[u8_ty], 0).ans.status, Status::No);
         let mut s3 = Solver::new(&w, tcx.clone());
         s3.set_krate(Some(1));
         assert_eq!(s3.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(s3.stats.root_hits, 1);
         assert_eq!(s3.stats.goals, 0);
 
         // Non-base type interned privately on s1 is never cached into `SharedGoalCache`.
         let priv_ty = s1.tcx.mk(tk::SLICE, u8_ty, 0);
         assert!(!s1.tcx.is_base_ty(priv_ty));
         assert_eq!(s1.eval(1, &[priv_ty], 0).ans.status, Status::No);
+        assert_eq!(tcx.shared_goals.len(), 2);
     }
 }

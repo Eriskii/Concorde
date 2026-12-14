@@ -718,9 +718,10 @@ impl Cx<'_> {
                 return Ok(x);
             }
         }
-        // 64-stripe canonical layout cache for shard-local monomorphized compound types (`t >= shared_below`).
+        // 64-stripe canonical layout cache strictly for shard-local monomorphized ADTs (`t >= shared_below`).
+        // Non-ADT compounds (tuples, arrays, slices, closures) compute locally in ~10 ns without lock traffic.
         let mut canon_ok = false;
-        if compound
+        if k == tk::ADT
             && self.coro.placeholders.is_empty()
             && self.lc.tcx.shared_index(t).is_none()
             && self.lc.tcx.unpat(t) == t

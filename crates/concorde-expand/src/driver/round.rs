@@ -290,10 +290,10 @@ impl Expander {
     /// Allocates the hygiene contexts of an expansion of the `macro_rules!`/`macro` macro `m`.
     pub(super) fn begin_rules(&mut self, m: u32, call: &Call) -> u32 {
         let opaque = self.prog.macros[m as usize][2] & MF_OPAQUE != 0;
-        let classes: Vec<u32> = self.prog.macro_classes(m).to_vec();
+        let classes = self.prog.macro_classes(m);
         let call_ctx = self.toks.ctx[call.path_tok as usize];
         let transp = if opaque { crate::hygiene::TRANSP_OPAQUE } else { crate::hygiene::TRANSP_SEMI };
-        self.hyg.begin(m, transp, &classes, call.path_tok, call_ctx).1
+        self.hyg.begin(m, transp, classes, call.path_tok, call_ctx).1
     }
 
     /// One round on the CPU. Returns `None` when nothing was expandable.

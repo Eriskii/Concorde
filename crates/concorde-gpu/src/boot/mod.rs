@@ -214,7 +214,9 @@ fn device_thread(t0: Instant) {
         Ok(gpu) => {
             note_device_ready();
             prewarm::device_ready(gpu);
-            wake(gpu);
+            if !crate::guard::defer_process_lock() {
+                wake(gpu);
+            }
         }
         Err(e) => prewarm::device_failed(e),
     }

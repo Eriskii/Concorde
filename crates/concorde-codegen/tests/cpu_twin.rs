@@ -1112,3 +1112,211 @@ fn store_to_load_forwarding_shrinks_text_and_matches_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "fwd_strip: ok={ok} out={out:?}");
 }
+
+/// Extended store-to-load forwarding (`TY_I8`/`TY_I16`/`TY_F32`/`TY_F64`, `OP_ICMP_*`/`OP_FCMP_*` -> `OP_JMPZ`/`OP_JMPNZ`,
+/// `OP_CONST` producers, narrow overflow non-clean guards) and zero-word-delta `S_B` forwarding (`mov w1, w0`,
+/// `mov x1, x0`, `fmov s1, s0`, `fmov d1, d0` on `OP_SUB`/`OP_PTRIDX`/`OP_FSUB`) must shrink `.text`, emit all 4
+/// register-forwarding moves, stay byte-identical between GPU and CPU (whole & stripped), and execute accurately.
+#[test]
+fn extended_forwarding_and_sb_mov_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::{
+        OP_ADD, OP_FADD, OP_FCMP_LT, OP_FMUL, OP_FPTOSI, OP_FSUB, OP_ICMP_SLT, OP_JMP_EQ, OP_PTRIDX, OP_SUB, OP_ZEXT,
+        TY_F32, TY_F64, TY_I8, TY_I16, TY_I32, TY_I64, TY_PTR,
+    };
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 4, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let dead = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let mut b = FuncBuilder::new(&mut m, dead, 0);
+        let x = b.konst_new(TY_I64, 1);
+        b.ret_val(TY_I64, x);
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        // 1. `OP_ICMP_SLT` (`cset w0; strb w0`) -> `OP_JMPZ` / `OP_JMPNZ` (`ldrb w0` elided).
+        let neg5 = b.konst_new(TY_I64, (-5i64) as u64);
+        let three = b.konst_new(TY_I64, 3);
+        let c_true = b.cmp_new(OP_ICMP_SLT, TY_I64, neg5, three); // S_B mov x1, x0
+        b.jmp_z(c_true, trap); // S_A elides ldrb w0
+        let ten = b.konst_new(TY_I64, 10);
+        let c_false = b.cmp_new(OP_ICMP_SLT, TY_I64, ten, three);
+        b.jmp_nz(c_false, trap); // S_A elides ldrb w0
+
+        // 2. `TY_I8` clean forwarding (`OP_CONST -> OP_COPY -> OP_ZEXT`) + overflow non-clean guard (`0xFF + 2`).
+        let b_aa = b.konst_new(TY_I8, 0xAA);
+        let b_cp = b.slot(TY_I8);
+        b.copy(TY_I8, b_cp, b_aa); // S_A elides ldrb w0
+        let b_ext = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, b_ext, b_cp, 0); // S_A elides ldrb w0
+        let want_aa = b.konst_new(TY_I64, 0xAA);
+        let ok_b1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, b_ext, want_aa, ok_b1);
+        b.br(trap);
+        b.place(ok_b1);
+
+        let b_ff = b.konst_new(TY_I8, 0xFF);
+        let b_two = b.konst_new(TY_I8, 2);
+        let b_ovf = b.bin_new(OP_ADD, TY_I8, b_ff, b_two); // w0 = 0x101 (NOT byte-clean!)
+        let b_ovf_ext = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, b_ovf_ext, b_ovf, 0); // MUST reload via ldrb w0 -> 1
+        let want_1 = b.konst_new(TY_I64, 1);
+        let ok_b2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, b_ovf_ext, want_1, ok_b2);
+        b.br(trap);
+        b.place(ok_b2);
+
+        // 3. `TY_I16` clean forwarding (`OP_CONST 0xFFFF -> OP_COPY -> OP_ZEXT`) + overflow non-clean guard.
+        let h_ff = b.konst_new(TY_I16, 0xFFFF);
+        let h_cp = b.slot(TY_I16);
+        b.copy(TY_I16, h_cp, h_ff); // S_A elides ldrh w0
+        let h_ext = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I16 as u16, h_ext, h_cp, 0); // S_A elides ldrh w0
+        let want_ffff = b.konst_new(TY_I64, 0xFFFF);
+        let ok_h1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, h_ext, want_ffff, ok_h1);
+        b.br(trap);
+        b.place(ok_h1);
+
+        let h_two = b.konst_new(TY_I16, 2);
+        let h_ovf = b.bin_new(OP_ADD, TY_I16, h_ff, h_two); // w0 = 0x1_0001 (NOT half-clean!)
+        let h_ovf_ext = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I16 as u16, h_ovf_ext, h_ovf, 0); // MUST reload via ldrh w0 -> 1
+        let ok_h2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, h_ovf_ext, want_1, ok_h2);
+        b.br(trap);
+        b.place(ok_h2);
+
+        // 4. `TY_F32` S_A + S_B (`fmov s1, s0`) + `OP_FCMP_LT` -> `OP_JMPZ`.
+        let fa = b.konst_new(TY_F32, 1.5f32.to_bits() as u64);
+        let fb = b.konst_new(TY_F32, 2.5f32.to_bits() as u64);
+        let fc = b.konst_new(TY_F32, 3.0f32.to_bits() as u64);
+        let fab = b.bin_new(OP_FADD, TY_F32, fa, fb); // 4.0 in s0
+        let fmul = b.bin_new(OP_FMUL, TY_F32, fab, fc); // S_A elides ldr s0 -> 12.0 in s0
+        let fsub = b.bin_new(OP_FSUB, TY_F32, fc, fmul); // S_B emits fmov s1, s0 -> -9.0 in s0
+        let flt = b.cmp_new(OP_FCMP_LT, TY_F32, fsub, fa); // S_A elides ldr s0 -> 1 in w0
+        b.jmp_z(flt, trap); // S_A elides ldrb w0
+        let fsub_i = b.slot(TY_I64);
+        b.op(OP_FPTOSI, TY_I64, 0, fsub_i, fsub, 0);
+        let want_m9 = b.konst_new(TY_I64, (-9i64) as u64);
+        let ok_f32 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, fsub_i, want_m9, ok_f32);
+        b.br(trap);
+        b.place(ok_f32);
+
+        // 5. `TY_F64` S_B (`fmov d1, d0`) + S_A (`ldr d0` elided).
+        let da = b.konst_new(TY_F64, 1.5f64.to_bits());
+        let db = b.konst_new(TY_F64, 2.5f64.to_bits());
+        let dc = b.konst_new(TY_F64, 10.0f64.to_bits());
+        let dab = b.bin_new(OP_FADD, TY_F64, da, db); // 4.0 in d0
+        let dsub = b.bin_new(OP_FSUB, TY_F64, dc, dab); // S_B emits fmov d1, d0 -> 6.0 in d0
+        let dmul = b.bin_new(OP_FMUL, TY_F64, dsub, da); // S_A elides ldr d0 -> 9.0 in d0
+        let dmul_i = b.slot(TY_I64);
+        b.op(OP_FPTOSI, TY_I64, 1, dmul_i, dmul, 0); // S_A elides ldr d0
+        let want_9 = b.konst_new(TY_I64, 9);
+        let ok_f64 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, dmul_i, want_9, ok_f64);
+        b.br(trap);
+        b.place(ok_f64);
+
+        // 6. Integer S_B forwarding (`mov x1, x0` on `OP_SUB`/`OP_PTRIDX`, `mov w1, w0` on 32-bit `OP_SUB`) + `a == b`.
+        let lhs64 = b.konst_new(TY_I64, 100);
+        let rhs64 = b.konst_new(TY_I64, 58); // evaluated LAST -> x0
+        let diff64 = b.bin_new(OP_SUB, TY_I64, lhs64, rhs64); // S_B mov x1, x0 -> 100 - 58 = 42
+        let want_42 = b.konst_new(TY_I64, 42);
+        let ok_sub64 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, diff64, want_42, ok_sub64);
+        b.br(trap);
+        b.place(ok_sub64);
+
+        let lhs32 = b.konst_new(TY_I32, 50);
+        let rhs32 = b.konst_new(TY_I32, 8); // evaluated LAST -> w0
+        let diff32 = b.bin_new(OP_SUB, TY_I32, lhs32, rhs32); // S_B mov w1, w0 -> 50 - 8 = 42
+        let want_42_32 = b.konst_new(TY_I32, 42);
+        let ok_sub32 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I32, diff32, want_42_32, ok_sub32);
+        b.br(trap);
+        b.place(ok_sub32);
+
+        let arr = b.slot_bytes(32, 8);
+        let base_p = b.slot(TY_PTR);
+        b.frame_addr(base_p, arr);
+        let v777 = b.konst_new(TY_I64, 777);
+        b.store(TY_I64, base_p, v777, 24);
+        let idx3 = b.konst_new(TY_I64, 3); // evaluated LAST -> x0
+        let elem_p = b.slot(TY_PTR);
+        b.op(OP_PTRIDX, TY_I64, 3, elem_p, base_p, idx3); // S_B mov x1, x0 -> base_p + (3 << 3)
+        let loaded = b.slot(TY_I64);
+        b.load(TY_I64, loaded, elem_p, 0);
+        let ok_ptr = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, loaded, v777, ok_ptr);
+        b.br(trap);
+        b.place(ok_ptr);
+
+        // `op.a == op.b`: must take S_A elision, NOT S_B swap.
+        let k21 = b.konst_new(TY_I64, 21);
+        let dbl = b.bin_new(OP_ADD, TY_I64, k21, k21);
+        let ok_same = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, dbl, want_42, ok_same);
+        b.br(trap);
+        b.place(ok_same);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let raw_words: u32 = {
+        let sc = StencilCheck::new();
+        m.ops().iter().map(|op| sc.op_words(op)).sum()
+    };
+    let (g, c) = dirs();
+    let tm = cpu.compile(&m, &format!("{c}/fwd_ext_ref")).unwrap();
+    let actual_words = (tm.text_bytes / 4) as u32;
+    assert!(
+        actual_words + 12 <= raw_words,
+        "expected >= 12 extended forwarded loads elided, got raw={raw_words} actual={actual_words}"
+    );
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "fwd_ext_whole").expect("fwd_ext_whole compiles");
+    let bin = std::fs::read(&path).unwrap();
+    let has_word = |w: u32| bin.chunks_exact(4).any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == w);
+    assert!(has_word(0xAA00_03E1), "expected `mov x1, x0` (S_B 64-bit forwarding)");
+    assert!(has_word(0x2A00_03E1), "expected `mov w1, w0` (S_B 32-bit forwarding)");
+    assert!(has_word(0x1E20_4001), "expected `fmov s1, s0` (S_B f32 forwarding)");
+    assert!(has_word(0x1E60_4001), "expected `fmov d1, d0` (S_B f64 forwarding)");
+    assert!(codesign_ok(&path), "fwd_ext_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "fwd_ext_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/fwd_ext_strip"), format!("{c}/fwd_ext_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "fwd_ext_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "fwd_ext_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "fwd_ext_strip: ok={ok} out={out:?}");
+}

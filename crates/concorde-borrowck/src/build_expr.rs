@@ -48,7 +48,7 @@ impl B<'_, '_> {
     }
 
     fn apply_adjs(&mut self, n: u32, o: Op) -> Result<Op, Gave> {
-        if self.has_adj.is_empty() || !self.has_adj.get(n as usize).copied().unwrap_or(false) {
+        if self.tb.adj.is_empty() || !self.has_adj.get(n as usize).copied().unwrap_or(false) {
             return Ok(o);
         }
         let tb = self.tb;
@@ -890,8 +890,8 @@ impl B<'_, '_> {
         let e = self.cx.tys.ent(t);
         e[0] == tk::ADT
             && (e[1] == self.cx.tys.boxed
-                || self.shared.all_drop_adts.contains_key(&e[1])
-                || self.shared.unsafe_cell == Some(e[1]))
+                || self.shared.all_drop_adts(self.cx).contains_key(&e[1])
+                || self.shared.unsafe_cell(self.cx) == Some(e[1]))
     }
 
     #[inline]

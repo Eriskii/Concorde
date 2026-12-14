@@ -96,15 +96,16 @@ pub struct Tys<'a> {
 /// drop-liveness; std's containers mark their `Drop` `#[may_dangle]` and have no lifetime parameters of their own).
 pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> FxMap<u32, ()> {
     let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
-    let mut m: FxMap<u32, ()> = FxMap::default();
     if drop == 0 || drop == u32::MAX {
-        return m;
+        return FxMap::default();
     }
     if let Some(&seg) = w.tseg.get(drop as usize)
         && seg[0] < seg[2]
         && (seg[2] as usize) <= w.tent.len()
     {
-        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
+        let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(slice.len().min(lifetimes.len()), Default::default());
+        for entry in slice {
             let r = &w.impls[entry[2] as usize];
             if (r.self_ty as usize) < ents.len() {
                 let e = ents[r.self_ty as usize];
@@ -115,6 +116,7 @@ pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> Fx
         }
         return m;
     }
+    let mut m: FxMap<u32, ()> = FxMap::default();
     for r in &w.impls {
         if r.trait_def != drop || r.self_ty as usize >= ents.len() {
             continue;
@@ -131,15 +133,16 @@ pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> Fx
 /// out of a value of one of these is `E0509`, and values of these types are not implicitly rvalue-promoted.
 pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()> {
     let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
-    let mut m: FxMap<u32, ()> = FxMap::default();
     if drop == 0 || drop == u32::MAX {
-        return m;
+        return FxMap::default();
     }
     if let Some(&seg) = w.tseg.get(drop as usize)
         && seg[0] < seg[2]
         && (seg[2] as usize) <= w.tent.len()
     {
-        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
+        let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(slice.len(), Default::default());
+        for entry in slice {
             let r = &w.impls[entry[2] as usize];
             if (r.self_ty as usize) < ents.len() {
                 let e = ents[r.self_ty as usize];
@@ -150,6 +153,7 @@ pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()>
         }
         return m;
     }
+    let mut m: FxMap<u32, ()> = FxMap::default();
     for r in &w.impls {
         if r.trait_def != drop || r.self_ty as usize >= ents.len() {
             continue;
@@ -164,34 +168,47 @@ pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()>
 
 /// The `Copy` impls of `w` by the ADT their self type names.
 pub fn copy_impls(w: &World, ents: &[[u32; 4]]) -> FxMap<u32, Vec<u32>> {
+    use std::collections::hash_map::Entry;
     let copy = w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
-    let mut m: FxMap<u32, Vec<u32>> = FxMap::default();
     if copy == 0 || copy == u32::MAX {
-        return m;
+        return FxMap::default();
     }
     if let Some(&seg) = w.tseg.get(copy as usize)
         && seg[0] < seg[2]
         && (seg[2] as usize) <= w.tent.len()
     {
-        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
+        let mut m: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(slice.len(), Default::default());
+        for entry in slice {
             let idx = entry[2];
             let r = &w.impls[idx as usize];
             if (r.self_ty as usize) < ents.len() {
                 let e = ents[r.self_ty as usize];
                 if e[0] == tk::ADT {
-                    m.entry(e[1]).or_default().push(idx);
+                    match m.entry(e[1]) {
+                        Entry::Vacant(v) => {
+                            v.insert(vec![idx]);
+                        }
+                        Entry::Occupied(mut o) => o.get_mut().push(idx),
+                    }
                 }
             }
         }
         return m;
     }
+    let mut m: FxMap<u32, Vec<u32>> = FxMap::default();
     for (i, r) in w.impls.iter().enumerate() {
         if r.trait_def != copy || r.self_ty as usize >= ents.len() {
             continue;
         }
         let e = ents[r.self_ty as usize];
         if e[0] == tk::ADT {
-            m.entry(e[1]).or_default().push(i as u32);
+            match m.entry(e[1]) {
+                Entry::Vacant(v) => {
+                    v.insert(vec![i as u32]);
+                }
+                Entry::Occupied(mut o) => o.get_mut().push(i as u32),
+            }
         }
     }
     m
@@ -380,10 +397,16 @@ impl Tys<'_> {
         for &i in impls {
             let r = &self.w.impls[i as usize];
             let self_args = self.list(self.ents[r.self_ty as usize][2]);
+            if self_args.len() != args.len() {
+                continue;
+            }
+            if self_args.is_empty() && self.w.pred_count[r.def as usize] == 0 {
+                return Copyness::Yes;
+            }
             // Impl parameter index -> the self type's argument position it stands at (inline for <= 16 params).
             let mut at_inline = [(0u32, 0usize); 16];
             let mut n_at = 0usize;
-            let mut fits = self_args.len() == args.len();
+            let mut fits = true;
             for (j, &a) in self_args.iter().enumerate() {
                 if !fits {
                     break;

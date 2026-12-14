@@ -453,4 +453,112 @@ impl Expander {
         let out = self.pm_run(node, &d, g, Some(attr_toks), input)?;
         self.pm_append(&out, self.crate_of(node)).map(|_| ())
     }
+
+    /// Runs all eligible body proc-macro calls (`pm_bang` and `pm_body_attr`) of a body round in one parallel
+    /// `PmHost::expand_many` batch across all host processes. Real `pm_begin` hygiene contexts are allocated in exact
+    /// call order BEFORE `expand_many` so `Span::mixed_site().parent()` and `Span::def_site()` resolve their real
+    /// parent expansion during host execution.
+    pub(crate) fn pm_run_body_batch(
+        &mut self,
+        batch: &[(u32, u32, Call, u32)],
+    ) -> Vec<Option<(PmDecl, Result<PmOut, String>)>> {
+        let mut results: Vec<Option<(PmDecl, Result<PmOut, String>)>> = (0..batch.len()).map(|_| None).collect();
+        if batch.len() < 2 || self.pm.is_none() {
+            return results;
+        }
+        type PrepItem = (u32, u32, PmDecl, u32, u32, Option<Vec<PmTok>>, Vec<PmTok>);
+        let this: &Expander = &*self;
+        let prep_one = |&(node, m, call, attr): &(u32, u32, Call, u32)| -> Option<PrepItem> {
+            let d = this.pm_decl(m)?;
+            let (call_tok, end_tok, attr_toks, input) = if attr == NO_NODE {
+                if d.kind != BANG {
+                    return None;
+                }
+                let input = this.pm_tokens(&[super::input::Piece::Run(call.args.0, call.args.1)]);
+                (call.path_tok, call.args.1 as u32, None, input)
+            } else {
+                if d.kind != ATTR {
+                    return None;
+                }
+                let (lo, hi) = call.args;
+                let (_, _, path_end) = this.pm_attr_path(lo, hi);
+                let args = if path_end < hi && kind::is_open(this.toks.kind[path_end]) {
+                    vec![super::input::Piece::Run(path_end + 1, hi - 1)]
+                } else {
+                    vec![]
+                };
+                let attr_toks = this.pm_tokens(&args);
+                let input = this.pm_tokens(&this.pm_configured(node as usize, false, attr));
+                (lo as u32, hi as u32, Some(attr_toks), input)
+            };
+            Some((node, m, d, call_tok, end_tok, attr_toks, input))
+        };
+        let prepped: Vec<Option<PrepItem>> = if batch.len() >= 16 {
+            const BLOCK: usize = 8;
+            let n_blocks = batch.len().div_ceil(BLOCK);
+            let slots: Vec<std::sync::Mutex<Vec<Option<PrepItem>>>> =
+                (0..n_blocks).map(|_| Default::default()).collect();
+            this.par_each(n_blocks, batch.len() * 4, |b| {
+                let lo = b * BLOCK;
+                let hi = (lo + BLOCK).min(batch.len());
+                *slots[b].lock().unwrap() = batch[lo..hi].iter().map(prep_one).collect();
+            });
+            slots.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+        } else {
+            batch.iter().map(prep_one).collect()
+        };
+        let mut idx_map: Vec<usize> = Vec::with_capacity(batch.len());
+        let mut decls: Vec<PmDecl> = Vec::with_capacity(batch.len());
+        let mut jobs: Vec<PmJob> = Vec::with_capacity(batch.len());
+        for (i, item) in prepped.into_iter().enumerate() {
+            if let Some((node, m, d, call_tok, end_tok, attr_toks, input)) = item {
+                let globals = self.pm_begin(m, call_tok, end_tok);
+                let index = d.index;
+                idx_map.push(i);
+                decls.push(d);
+                jobs.push(PmJob { index, globals, attr: attr_toks, input, node });
+            }
+        }
+        if jobs.is_empty() {
+            return results;
+        }
+        let host = self.pm.as_ref().expect("proc macros set up").host.clone();
+        self.pm.as_mut().unwrap().invocations += jobs.len();
+        let mut raw = {
+            let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = Services { ex: self, node: NO_NODE };
+            h.expand_many(&jobs, &mut cx)
+        };
+        if raw.len() != jobs.len() {
+            raw = (0..jobs.len()).map(|_| Err("proc-macro host: outputs missing".into())).collect();
+        }
+        for ((orig_i, decl), out) in idx_map.into_iter().zip(decls).zip(raw) {
+            results[orig_i] = Some((decl, out));
+        }
+        results
+    }
+
+    /// Commits one pre-executed body proc-macro call in exact serial call order: marks body-attribute targets dead
+    /// and appends its output tokens (`pm_begin` hygiene contexts were already allocated in `pm_run_body_batch`).
+    pub(crate) fn pm_commit_body_batched(
+        &mut self,
+        node: u32,
+        attr: u32,
+        decl: PmDecl,
+        out: Result<PmOut, String>,
+    ) -> Result<(), String> {
+        if attr != NO_NODE {
+            let end = self.arena.end(node as usize);
+            self.dead[node as usize + 1..end].fill(1);
+            let attr_end = self.arena.end(attr as usize);
+            if !(node as usize..end).contains(&(attr as usize)) {
+                self.dead[attr as usize..attr_end].fill(1);
+            }
+            if let Some(pm) = self.pm.as_mut() {
+                pm.body_targets.remove(&node);
+            }
+        }
+        let toks = self.pm_received(node, &decl, out)?;
+        self.pm_append(&toks, self.crate_of(node)).map(|_| ())
+    }
 }

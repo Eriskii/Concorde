@@ -379,8 +379,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut ctx = MetalContext::empty()?;
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
-    // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits.
-    let mut awake = if caps.has_gpu() { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
+    // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless
+    // `CONCORDE_DEFER_GPU_LOCK` is set (concurrent Cargo `build_script_build` processes defer acquiring the
+    // cross-process GPU lock until `resolve + collect` so expansion/bodies/splice run lock-free in parallel).
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some();
+    let mut awake =
+        if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     tm.ctx = ms(w);
     drop(span);
     // The Metal device is up: promote the shared worker pool (used by `adapt`, expansion, and codegen) out of
@@ -428,9 +432,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
 
     // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
     // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
-    // work, otherwise paid by the type stage's command buffer) while the CPU expands.
+    // work, otherwise paid by the type stage's command buffer) while the CPU expands. Skipped when deferring GPU lock.
     let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
-    let warm_tables = upload::make_resident(&ctx, &[], &[], reserve.buffers())?;
+    let warm_tables = if defer_gpu_lock { None } else { Some(upload::make_resident(&ctx, &[], &[], reserve.buffers())?) };
     let mut reserve = Some(reserve);
 
     let t = Instant::now();
@@ -448,10 +452,11 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    // The body parser (`CONCORDE_BODY_PARSE=cpu` or `!caps.has_gpu()`: its CPU twin parses the bodies), and the bodies
-    // of the files linked already, parsed on the GPU while the items expand (`early.rs`).
+    // The body parser (`CONCORDE_BODY_PARSE=cpu`, `CONCORDE_DEFER_GPU_LOCK`, or `!caps.has_gpu()`: its CPU twin parses
+    // the bodies), and the bodies of the files linked already, parsed on the GPU+CPU while the items expand (`early.rs`).
     let gpu_parser = if !opts.bodies
         || !caps.has_gpu()
+        || defer_gpu_lock
         || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
     {
         None
@@ -459,7 +464,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         concorde_syntax::register(&mut ctx)?;
         Some(concorde_syntax::parse::Parser::new(&ctx)?)
     };
-    let early = match &gpu_parser {
+    let mut early = match &gpu_parser {
         Some(p) => crate::early::Early::start(&ex, (&ctx, p))?,
         None => None,
     };
@@ -486,13 +491,24 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // on every parser thread at once.
     let mut recycling = Some(Recycling::start());
     let (cols, tb) = (prefault.join(), prefault_toks.join());
-    let (tw, tbytes) = tb.columns();
-    let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
-    let warm = upload::make_resident(&ctx, &words, &tbytes, &[])?;
-    drop(words);
+    let warm = match warm_tables {
+        Some(wt) => {
+            let (tw, tbytes) = tb.columns();
+            let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
+            let w = upload::make_resident(&ctx, &words, &tbytes, &[])?;
+            drop(words);
+            Some((w, wt))
+        }
+        None => None,
+    };
     // What the splice and the GPU stages of the (first) world take: the columns, the token buffers, the type stage's
     // tables, and the batches that make them resident.
-    let mut tail = Some(Tail { cols, tb, reserve: reserve.take(), warm: Some((warm, warm_tables)), est });
+    let mut tail = Some(Tail { cols, tb, reserve: reserve.take(), warm, est });
+    // Now that heavy Round 0 is finished, start the background CPU parse of the longest ~32% early bodies so it runs
+    // across the lightly-loaded item rounds 1..N and `body::stage` instead of stalling on the GPU.
+    if let Some(e) = early.as_mut() {
+        e.start_cpu(&syn);
+    }
     let span = trace::span("front: item expansion rounds 1..");
     let mut rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     drop(span);
@@ -506,7 +522,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         ex.pm_hold_crates(None);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
-    let mut early = early;
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
@@ -543,7 +558,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                 host(front, r)?
             };
             (ctx, ld, ex) = (c, l, e);
-            awake = if caps.has_gpu() { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
+            awake = if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
             tail = next.finish(&ctx);
             map = CrateMap::new(&ld);
             tm.host = ms(tw);

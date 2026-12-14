@@ -162,18 +162,31 @@ kernel void cg_emit(
         bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
             && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
         uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
+        uint mov_b = (skip == 0u && can_prev) ? forward_b_mov(blob, ops[gid - 1u], op, id) : 0u;
         uint info0 = blob[blob[3] + 2u * id];
         uint info1 = blob[blob[3] + 2u * id + 1u];
         uint nw = (info0 >> 16) & 0xFFu;
         uint nh = info0 >> 24;
         device const uint* sw = blob + blob[4] + (info0 & 0xFFFFu);
-        for (uint i = skip; i < nw; i++) out[i - skip] = sw[i];
+        if (mov_b != 0u) {
+            out[0] = mov_b;
+            out[1] = sw[0];
+            for (uint i = 2u; i < nw; i++) out[i] = sw[i];
+        } else {
+            for (uint i = skip; i < nw; i++) out[i - skip] = sw[i];
+        }
         device const uint* hs = blob + blob[5] + (info1 & 0xFFFFu);
         for (uint i = 0; i < nh; i++) {
             uint h = hs[i];
             uint wi = h & 0xFFu;
-            if (wi < skip) continue;
-            uint dst_i = wi - skip;
+            uint dst_i;
+            if (mov_b != 0u) {
+                if (wi == 1u) continue;
+                dst_i = (wi == 0u) ? 1u : wi;
+            } else {
+                if (wi < skip) continue;
+                dst_i = wi - skip;
+            }
             uint kind = (h >> 8) & 0xFFu;
             uint src = (h >> 16) & 0xFFu;
             ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);

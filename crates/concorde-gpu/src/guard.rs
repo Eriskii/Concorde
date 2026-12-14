@@ -112,6 +112,13 @@ pub fn quiet_lock_wait() {
     QUIET.store(true, Ordering::Relaxed);
 }
 
+/// When `CONCORDE_DEFER_GPU_LOCK=1`, `MetalContext::from_parts` and `boot::wake` skip grabbing the cross-process GPU
+/// `flock` eagerly; `flight::register` (`begin_commit`) acquires it lazily on the first real GPU batch commit.
+pub(crate) fn defer_process_lock() -> bool {
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    *DEFER.get_or_init(|| std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1"))
+}
+
 /// Takes the process-wide GPU lock (blocking while another process holds it). Re-entrant when already held. Refuses
 /// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
@@ -151,17 +158,19 @@ pub fn release_lock_when_idle() {
     if !st.held {
         return;
     }
+    // Publish `release_pending` BEFORE checking `live_is_empty()` (`SeqCst` pairs with `on_flights_empty()`'s
+    // `SeqCst` load after `flight::retire()` empties `FLIGHTS.live`), preventing a lost unlock if the last command
+    // buffer retires concurrently on Metal's completion queue.
+    st.release_pending = true;
+    RELEASE_PENDING.store(true, Ordering::SeqCst);
     if st.committing == 0 && crate::flight::live_is_empty() {
         unlock_held(&mut st);
-    } else {
-        st.release_pending = true;
-        RELEASE_PENDING.store(true, Ordering::Release);
     }
 }
 
 /// Called by `flight::retire` after `FLIGHTS` is unlocked when the last in-flight command buffer finishes.
 pub(crate) fn on_flights_empty() {
-    if !RELEASE_PENDING.load(Ordering::Acquire) {
+    if !RELEASE_PENDING.load(Ordering::SeqCst) {
         return;
     }
     let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -275,4 +284,31 @@ fn trip(overdue: &[u64]) -> ! {
          before it starves the display. Bound every loop in your kernels.\n{report}"
     );
     std::process::abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_lock_when_idle_unlocks_immediately_when_no_flights() {
+        acquire_process_lock();
+        assert!(LOCK_STATE.lock().unwrap().held);
+        let probe = OpenOptions::new().create(true).truncate(false).write(true).open(lock_path()).unwrap();
+        if lock_fd().is_some() {
+            // While held, a second open file description cannot acquire an exclusive flock.
+            let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_ne!(rc, 0, "expected flock to be held before release_lock_when_idle");
+        }
+        release_lock_when_idle();
+        {
+            let st = LOCK_STATE.lock().unwrap();
+            assert!(!st.held && !st.release_pending, "must unlock immediately when zero flights are live");
+        }
+        if lock_fd().is_some() {
+            let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0, "expected flock to be released immediately after release_lock_when_idle");
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }

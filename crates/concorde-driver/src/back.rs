@@ -97,6 +97,16 @@ pub(crate) fn back(
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
+    // For concurrent Cargo `build_script_build` processes (where body parse, check, and codegen all run on CPU),
+    // release the cross-process GPU lock as soon as `body_paths` finishes inside `tables_and_sources`.
+    if world.bodies.is_some()
+        && sched.caps.has_gpu()
+        && !backend_uses_gpu(sched.caps, cfg.build_script)
+        && std::env::var_os("CONCORDE_BODY_PARSE").as_deref() == Some(std::ffi::OsStr::new("cpu"))
+        && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
+    {
+        concorde_gpu::release_lock_when_idle();
+    }
     drop(span_w);
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);

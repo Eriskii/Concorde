@@ -149,6 +149,9 @@ pub struct Cx<'a> {
     pub panic_abort: bool,
     /// `-C overflow-checks` (`Env::overflow_checks`).
     pub user_ovf: bool,
+    /// Standalone proc-macro host binary (`!opts.keep && user_file.contains("concorde-pm-")`): enables wider
+    /// `#[inline]` inlining (`inline.rs`) to accelerate `-O0` host execution without affecting normal builds.
+    pub is_pm_host: bool,
     /// Whether the function being lowered checks its arithmetic for overflow (`Fx::lower_key`: `overflow_checks`);
     /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
     /// overflow assertions.
@@ -276,6 +279,7 @@ impl<'a> Cx<'a> {
             user_file: String::new(),
             panic_abort: false,
             user_ovf: true,
+            is_pm_host: false,
             ovf: true,
             inh_ctx: false,
             exported: None,

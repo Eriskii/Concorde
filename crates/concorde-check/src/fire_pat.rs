@@ -501,8 +501,31 @@ impl Chk<'_> {
                 self.unify(t, pt);
             }
             k::PAT_SLICE => {
+                // (`rest @ ..` binds the sub-slice below, not an element.)
+                let rest_binding = |c: u32| {
+                    b.kind[c as usize] == k::PAT_IDENT
+                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                };
+                let has_rest = kids.iter().any(|&c| b.kind[c as usize] == k::PAT_REST || rest_binding(c));
                 let e = match self.kind(pt) {
                     tk::SLICE | tk::ARRAY => self.ent(pt)[1],
+                    // A fixed-length `[a, b]` pattern against a still-unknown type (`let [w, h] = v.into();` where
+                    // `Vec2: Into<[f32; 2]>` in `bevy_shape::inset::Rhombus::inset`): once earlier statements and
+                    // slice/reference scrutinees have had their chance (`phase >= 1 && !pat_hold`), constrain the
+                    // scrutinee to `[?elem; N]` so `Into<[?elem; N]>` resolves.
+                    tk::INFER
+                        if !has_rest
+                            && (never
+                                || (self.phase >= 1
+                                    && !self.pat_hold
+                                    && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x)))) =>
+                    {
+                        let elem = self.fresh();
+                        let l = self.const_usize(kids.len() as u64);
+                        let at = self.mk(tk::ARRAY, elem, l);
+                        self.unify(pt, at);
+                        elem
+                    }
                     tk::INFER => return Fire::Wait,
                     _ => {
                         self.stats.mismatches += 1;
@@ -510,15 +533,9 @@ impl Chk<'_> {
                         return Fire::Done;
                     }
                 };
-                // (`rest @ ..` binds the sub-slice below, not an element.)
-                let rest_binding = |c: u32| {
-                    b.kind[c as usize] == k::PAT_IDENT
-                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
-                };
                 // An array whose length is not a value yet (a callee's `const N`: `tokens.last_chunk()` against
                 // `Some([a, b])`) takes the pattern's length when the pattern has no `..` (rustc's
                 // `check_array_pat_len`: the pattern's array type is equated with the expected one).
-                let has_rest = kids.iter().any(|&c| b.kind[c as usize] == k::PAT_REST || rest_binding(c));
                 if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_value(pt).is_none() {
                     let l = self.const_usize(kids.len() as u64);
                     let at = self.mk(tk::ARRAY, e, l);

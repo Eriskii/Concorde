@@ -333,7 +333,40 @@ impl Chk<'_> {
                     }
                 }
             }
-            if self.phase < 1 || (self.phase < 2 && (self.is_unresolved_var(l) || (self.is_lit_var(l) && r_ref))) {
+            // A literal's variable on the left with a concrete non-scalar right operand (`2.0 * vec3`, `2 * duration`
+            // — `impl Mul<Vec3> for f32`, `impl Mul<Duration> for u32`): when exactly one integer/float type satisfies
+            // the operator trait for `r`, unify `l` with it and re-run through the trait path below.
+            if sr.is_none() && self.is_lit_var(l) && !self.is_infer(sr_) {
+                let rr = self.resolve(r);
+                let tr = if assign { self.lang.ops_assign[op as usize] } else { self.lang.ops[op as usize] };
+                if tr != NONE && self.s.tcx.arg_flags(rr) & concorde_ty::consts::tf::HAS_INFER == 0 {
+                    let sl_ = self.shallow(l);
+                    let class = self.ent(sl_)[2];
+                    let tys: Vec<u32> = if class == 1 {
+                        (0..6).flat_map(|k| [ty::INT0 + k, ty::UINT0 + k]).collect()
+                    } else {
+                        (0..4).map(|k| ty::FLOAT0 + k).collect()
+                    };
+                    let mut ok = vec![];
+                    for cand in tys {
+                        self.use_eval = true;
+                        let st = self.solve_trait(bi, tr, &[cand, rr], false);
+                        self.use_eval = false;
+                        if st == Status::Ok {
+                            ok.push(cand);
+                        }
+                    }
+                    if ok.len() == 1 {
+                        self.unify_now(l, ok[0]);
+                        if self.head(l).is_some() {
+                            return self.fire_binop(i);
+                        }
+                    }
+                }
+            }
+            if self.phase < 1
+                || (self.phase < 2 && (self.is_unresolved_var(l) || (self.is_lit_var(l) && (r_ref || sr.is_none()))))
+            {
                 return Fire::Wait;
             }
             self.unify(l, r);

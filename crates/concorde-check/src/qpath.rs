@@ -222,8 +222,22 @@ impl Chk<'_> {
         let mut cands: Vec<(u32, Vec<u32>)> = vec![];
         for &d in owner {
             if self.w.kind(d) == dk::TRAIT && base == concorde_ty::consts::ty::SELF_PARAM {
-                let n = self.w.gen_total[d as usize];
-                let mut a: Vec<u32> = (0..n).map(|i| self.mk(tk::PARAM, i, 0)).collect();
+                // Match `concorde-ty` `env.rs`: trait parameters carry their real name symbols (and `ck::PARAM` for
+                // const params) so `solve_proj` and `env_trait_args` match `Self: Trait<..>` clauses in the env.
+                let w = self.w;
+                let n = w.gen_total[d as usize];
+                let mut a: Vec<u32> = (0..n).map(|i| self.s.tcx.mk(tk::PARAM, i, 0)).collect();
+                for (k, &p) in w.trait_params.get(&d).into_iter().flatten().enumerate() {
+                    let (i, name) = (1 + k as u32, w.defs[p as usize].name);
+                    if i < n {
+                        a[i as usize] = if w.kind(p) == dk::CONST_PARAM {
+                            concorde_ty::consts::CONST_TAG
+                                | self.s.tcx.intern_list(&[concorde_ty::consts::ck::PARAM, i, name, 0])
+                        } else {
+                            self.s.tcx.mk(tk::PARAM, i, name)
+                        };
+                    }
+                }
                 if !a.is_empty() {
                     a[0] = concorde_ty::consts::ty::SELF_PARAM;
                 }

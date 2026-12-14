@@ -884,19 +884,19 @@ impl B<'_, '_> {
         let e = self.cx.tys.ent(t);
         e[0] == tk::ADT
             && (e[1] == self.cx.tys.boxed
-                || self.drop_cache.all_drop_adts.contains_key(&e[1])
-                || self.drop_cache.unsafe_cell == Some(e[1]))
+                || self.shared.all_drop_adts.contains_key(&e[1])
+                || self.shared.unsafe_cell == Some(e[1]))
     }
 
     fn is_promotable_fn(&mut self, d: u32) -> bool {
-        if let Some(&b) = self.drop_cache.promotable_fn.get(&d) {
+        if let Some(&b) = self.promotable_fn.get(&d) {
             return b;
         }
-        let b = self.drop_cache.sym_promotable(self.cx).is_some_and(|sym| {
+        let b = self.shared.sym_promotable(self.cx).is_some_and(|sym| {
             let node = self.cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
             node != u32::MAX && self.cx.ar.has_attr(node, sym)
         });
-        self.drop_cache.promotable_fn.insert(d, b);
+        self.promotable_fn.insert(d, b);
         b
     }
 

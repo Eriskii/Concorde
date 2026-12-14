@@ -592,10 +592,23 @@ fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<
     });
     // Single-threaded loader (0 worker threads spawned): Cargo already parallelizes across crates.
     let loader = concorde_load::Loader::new(1)?;
-    let ld = loader.load(opts)?;
-    let files = ld.files.iter().map(|f| f.path.clone()).collect();
-    let data = ld.data.iter().map(|d| d.path.clone()).collect();
-    Ok((files, data))
+    match loader.load(opts) {
+        Ok(ld) => {
+            let files = ld.files.iter().map(|f| f.path.clone()).collect();
+            let data = ld.data.iter().map(|d| d.path.clone()).collect();
+            Ok((files, data))
+        }
+        // Missing `#[cfg(test)]` / `#[test]` fixtures (e.g. `ruzstd`'s unshipped test corpus) or cfg-gated modules
+        // must never fail `.rlib` manifest creation: fall back to walking existing module files for dep-info.
+        Err(_) => {
+            let include_tests = m.cfgs.iter().any(|c| c == "test");
+            let files = crate::modwalk::crate_files_filtered(&m.root, include_tests)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
+            Ok((files, vec![]))
+        }
+    }
 }
 
 /// A Makefile-style dep-info file, as rustc writes it: one rule per output naming every source, then an empty rule per

@@ -395,3 +395,301 @@ fn locate_proc_macro_output_file_and_line() {
     assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
+
+/// Expands all 12 `half-2.7.1/src/binary16/arch/aarch64.rs` `asm!` blocks and verifies exact 32-bit AArch64 machine
+/// encodings, register assignments, and clean AST parsing of the emitted `__concorde_asm_id` blocks.
+#[test]
+fn inline_asm_assembles_all_half_aarch64_blocks() {
+    use concorde_expand::builtins::asm::{AsmIn, AsmOut, AsmRegClass};
+
+    let code = r#"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+fn f1(i: u16) -> f32 {
+    let result: f32;
+    unsafe { asm!("fcvt {0:s}, {1:h}", out(vreg) result, in(vreg) i, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f2(i: u16) -> f64 {
+    let result: f64;
+    unsafe { asm!("fcvt {0:d}, {1:h}", out(vreg) result, in(vreg) i, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f3(f: f32) -> u16 {
+    let result: u16;
+    unsafe { asm!("fcvt {0:h}, {1:s}", out(vreg) result, in(vreg) f, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f4(f: f64) -> u16 {
+    let result: u16;
+    unsafe { asm!("fcvt {0:h}, {1:d}", out(vreg) result, in(vreg) f, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f5(vec: u64) -> u128 {
+    let result: u128;
+    unsafe { asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) result, in(vreg) vec, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f6(vec: u128) -> u64 {
+    let result: u64;
+    unsafe { asm!("fcvtn {0:v}.4h, {1:v}.4s", out(vreg) result, in(vreg) vec, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f7(vec: u64) -> (u128, u128) {
+    let low: u128;
+    let high: u128;
+    unsafe {
+        asm!(
+            "fcvtl {2:v}.4s, {3:v}.4h",
+            "fcvtl {0:v}.2d, {2:v}.2s",
+            "fcvtl2 {1:v}.2d, {2:v}.4s",
+            lateout(vreg) low,
+            lateout(vreg) high,
+            out(vreg) _,
+            in(vreg) vec,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    (low, high)
+}
+fn f8(low: u128, high: u128) -> u64 {
+    let result: u64;
+    unsafe {
+        asm!(
+            "fcvtn {1:v}.2s, {2:v}.2d",
+            "fcvtn2 {1:v}.4s, {3:v}.2d",
+            "fcvtn {0:v}.4h, {1:v}.4s",
+            lateout(vreg) result,
+            out(vreg) _,
+            in(vreg) low,
+            in(vreg) high,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    result
+}
+fn f9(a: u16, b: u16) -> u16 {
+    let result: u16;
+    unsafe { asm!("fadd {0:h}, {1:h}, {2:h}", out(vreg) result, in(vreg) a, in(vreg) b, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f10(a: u16, b: u16) -> u16 {
+    let result: u16;
+    unsafe { asm!("fsub {0:h}, {1:h}, {2:h}", out(vreg) result, in(vreg) a, in(vreg) b, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f11(a: u16, b: u16) -> u16 {
+    let result: u16;
+    unsafe { asm!("fmul {0:h}, {1:h}, {2:h}", out(vreg) result, in(vreg) a, in(vreg) b, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+fn f12(a: u16, b: u16) -> u16 {
+    let result: u16;
+    unsafe { asm!("fdiv {0:h}, {1:h}, {2:h}", out(vreg) result, in(vreg) a, in(vreg) b, options(pure, nomem, nostack, preserves_flags)); }
+    result
+}
+"#;
+    let (toks, src, syms) = support::lex(code);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src,
+        syms,
+        arena: p.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "half_asm_test".into(),
+            edition: 2021,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect();
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 12);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    assert_eq!(ex.inline_asms.len(), 12);
+
+    assert_eq!(ex.inline_asms[0].insns, vec![0x1EE2_4020]); // fcvt s0, h1
+    assert_eq!(ex.inline_asms[1].insns, vec![0x1EE2_C020]); // fcvt d0, h1
+    assert_eq!(ex.inline_asms[2].insns, vec![0x1E23_C020]); // fcvt h0, s1
+    assert_eq!(ex.inline_asms[3].insns, vec![0x1E63_C020]); // fcvt h0, d1
+    assert_eq!(ex.inline_asms[4].insns, vec![0x0E21_7820]); // fcvtl v0.4s, v1.4h
+    assert_eq!(ex.inline_asms[5].insns, vec![0x0E21_6820]); // fcvtn v0.4h, v1.4s
+    assert_eq!(ex.inline_asms[6].insns, vec![0x0E21_7862, 0x0E61_7840, 0x4E61_7841]);
+    assert_eq!(
+        ex.inline_asms[6].outputs,
+        vec![
+            AsmOut { class: AsmRegClass::Vreg, reg: 0, discard: false },
+            AsmOut { class: AsmRegClass::Vreg, reg: 1, discard: false },
+            AsmOut { class: AsmRegClass::Vreg, reg: 2, discard: true },
+        ]
+    );
+    assert_eq!(ex.inline_asms[6].inputs, vec![AsmIn { class: AsmRegClass::Vreg, reg: 3 }]);
+    assert_eq!(ex.inline_asms[7].insns, vec![0x0E61_6841, 0x4E61_6861, 0x0E21_6820]);
+    assert_eq!(ex.inline_asms[8].insns, vec![0x1EE2_2820]); // fadd h0, h1, h2
+    assert_eq!(ex.inline_asms[9].insns, vec![0x1EE2_3820]); // fsub h0, h1, h2
+    assert_eq!(ex.inline_asms[10].insns, vec![0x1EE2_0820]); // fmul h0, h1, h2
+    assert_eq!(ex.inline_asms[11].insns, vec![0x1EE2_1820]); // fdiv h0, h1, h2
+}
+
+/// Zero-operand `nop` stays a 0-token expansion (preserving `std`'s digest), `inout`/named GP operands assemble
+/// cleanly, and unrecognized mnemonics report a hard error instead of silently succeeding.
+#[test]
+fn inline_asm_nop_inout_and_unknown_mnemonic_error() {
+    use concorde_expand::builtins::asm::{AsmIn, AsmOut, AsmRegClass};
+
+    let code = r#"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+fn hint_nop() {
+    unsafe { asm!("nop", options(nomem, nostack, preserves_flags)); }
+}
+fn add_inout(mut x: u64, y: u64) -> u64 {
+    unsafe { asm!("add {v}, {v}, {rhs}", v = inout(reg) x, rhs = in(reg) y, options(pure, nomem, nostack)); }
+    x
+}
+fn bad(x: u64) {
+    unsafe { asm!("bogus_insn {0}", in(reg) x); }
+}
+"#;
+    let (toks, src, syms) = support::lex(code);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src,
+        syms,
+        arena: p.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "asm_edge_test".into(),
+            edition: 2021,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect();
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 2);
+    assert_eq!(bs.failed, 1, "expected bogus_insn to fail; diags: {:?}", ex.diags);
+    assert!(ex.diags.iter().any(|d| d.msg.contains("bogus_insn")), "diags: {:?}", ex.diags);
+    // `hint_nop` must not record an entry; only `add_inout` records index 0.
+    assert_eq!(ex.inline_asms.len(), 1);
+    assert_eq!(ex.inline_asms[0].insns, vec![0x8B01_0000]); // add x0, x0, x1
+    assert_eq!(
+        ex.inline_asms[0].inputs,
+        vec![AsmIn { class: AsmRegClass::Reg, reg: 0 }, AsmIn { class: AsmRegClass::Reg, reg: 1 }]
+    );
+    assert_eq!(
+        ex.inline_asms[0].outputs,
+        vec![AsmOut { class: AsmRegClass::Reg, reg: 0, discard: false }]
+    );
+}
+
+/// Comment-only barriers (`zmij`, `constant_time_eq`), `compiler-builtins` (`fmadd`, `frintn`, `fsqrt`), and
+/// `constant_time_eq` AArch64 `dit`/`sb`/`cmeq`/`and`/`shrn` + `const` operands all expand cleanly.
+#[test]
+fn inline_asm_barriers_libm_and_constant_time_eq() {
+    let code = r#"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+fn zmij_barriers(mut p: u64, mut v: u128, mut exp: i32) {
+    unsafe {
+        asm!("/*{0}*/", inout(reg) p);
+        asm!("/*{:v}*/", inout(vreg) v);
+        asm!("/*{0:w}*/", inout(reg) exp);
+        asm!("/* {0} */", inlateout(reg) p, options(pure, nomem, preserves_flags, nostack));
+    }
+}
+fn libm_ops(mut f: f32, y: f32, z: f32, mut d: f64, dy: f64, dz: f64, mut h: u16) {
+    unsafe {
+        asm!("fmadd {x:s}, {x:s}, {y:s}, {z:s}", x = inout(vreg) f, y = in(vreg) y, z = in(vreg) z, options(nomem, nostack, pure));
+        asm!("fmadd {x:d}, {x:d}, {y:d}, {z:d}", x = inout(vreg) d, y = in(vreg) dy, z = in(vreg) dz, options(nomem, nostack, pure));
+        asm!("frintn {x:h}, {x:h}", x = inout(vreg) h, options(nomem, nostack, pure));
+        asm!("frintn {x:s}, {x:s}", x = inout(vreg) f, options(nomem, nostack, pure));
+        asm!("frintn {x:d}, {x:d}", x = inout(vreg) d, options(nomem, nostack, pure));
+        asm!("fsqrt {x:d}, {x:d}", x = inout(vreg) d, options(nomem, nostack, pure));
+    }
+}
+fn cteq_dit_neon(a: u128, b: u128) -> u64 {
+    let mut dit: u64;
+    let mut c: u128;
+    let mut mask: u64;
+    unsafe {
+        asm!("mrs {}, dit", lateout(reg) dit, options(nomem, preserves_flags, nostack));
+        asm!("msr dit, #{}", const 1, options(nostack));
+        asm!("sb", options(nostack));
+        asm!("cmeq {c:v}.16b, {a:v}.16b, {b:v}.16b", c = lateout(vreg) c, a = in(vreg) a, b = in(vreg) b, options(pure, nomem, preserves_flags, nostack));
+        asm!("and {c:v}.16b, {a:v}.16b, {b:v}.16b", c = lateout(vreg) c, a = in(vreg) a, b = in(vreg) b, options(pure, nomem, preserves_flags, nostack));
+        asm!("shrn {mask:v}.8b, {a:v}.8h, #{n}", mask = lateout(vreg) mask, a = in(vreg) c, n = const 4, options(pure, nomem, preserves_flags, nostack));
+        asm!("msr dit, {}", in(reg) dit, options(nostack));
+    }
+    mask
+}
+"#;
+    let (toks, src, syms) = support::lex(code);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src,
+        syms,
+        arena: p.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "asm_extra_test".into(),
+            edition: 2021,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect();
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 17);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    // 4 zmij barriers emit 0 entries; 6 libm + 7 cteq = 13 recorded entries.
+    assert_eq!(ex.inline_asms.len(), 13);
+    assert_eq!(ex.inline_asms[0].insns, vec![0x1F01_0800]); // fmadd s0, s0, s1, s2
+    assert_eq!(ex.inline_asms[1].insns, vec![0x1F41_0800]); // fmadd d0, d0, d1, d2
+    assert_eq!(ex.inline_asms[2].insns, vec![0x1EE4_4000]); // frintn h0, h0
+    assert_eq!(ex.inline_asms[3].insns, vec![0x1E24_4000]); // frintn s0, s0
+    assert_eq!(ex.inline_asms[4].insns, vec![0x1E64_4000]); // frintn d0, d0
+    assert_eq!(ex.inline_asms[5].insns, vec![0x1E61_C000]); // fsqrt d0, d0
+    assert_eq!(ex.inline_asms[6].insns, vec![0xD53B_42A0]); // mrs x0, dit
+    assert_eq!(ex.inline_asms[7].insns, vec![0xD503_415F]); // msr dit, #1
+    assert_eq!(ex.inline_asms[8].insns, vec![0xD503_30FF]); // sb
+    assert_eq!(ex.inline_asms[9].insns, vec![0x6E22_8C20]); // cmeq v0.16b, v1.16b, v2.16b
+    assert_eq!(ex.inline_asms[10].insns, vec![0x4E22_1C20]); // and v0.16b, v1.16b, v2.16b
+    assert_eq!(ex.inline_asms[11].insns, vec![0x0F0C_8420]); // shrn v0.8b, v1.8h, #4
+    assert_eq!(ex.inline_asms[12].insns, vec![0xD51B_42A0]); // msr dit, x0
+}

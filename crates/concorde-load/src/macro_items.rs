@@ -150,6 +150,47 @@ impl FileCx<'_> {
         (ranges, i, j)
     }
 
+    /// Whether `j` starts a `fn` item carrying a bare outer `#[test]` / `#[bench]` attribute (including via
+    /// `#[cfg_attr(..., test)]`), matching `concorde-expand`'s `test_attr_strips`.
+    fn is_test_fn_item(&self, ranges: &[(usize, usize)], mut j: usize, hi: usize) -> bool {
+        let t = &self.lv.t;
+        while j < hi {
+            if t.is_ident(j, b"fn") {
+                break;
+            } else if t.is_ident(j, b"const")
+                || t.is_ident(j, b"async")
+                || t.is_ident(j, b"unsafe")
+                || t.is_ident(j, b"default")
+            {
+                j += 1;
+            } else if t.is_ident(j, b"extern") {
+                j += 1;
+                if j < hi && t.is(j, TokenKind::LitStr) {
+                    j += 1;
+                }
+            } else {
+                return false;
+            }
+        }
+        if j >= hi || !t.is_ident(j, b"fn") {
+            return false;
+        }
+        let mut is_test = false;
+        for &(lo, hi) in ranges {
+            if t.is_punct(lo + 1, b'!') {
+                continue;
+            }
+            if let Some(c) = attrs::content(t, lo, hi) {
+                let _ = attrs::effective(t, self.set, c, &mut |e| {
+                    if e.lo + 1 == e.hi && (e.name(t) == b"test" || e.name(t) == b"bench") {
+                        is_test = true;
+                    }
+                });
+            }
+        }
+        is_test
+    }
+
     /// Token ranges of the items in `lo..hi` (and in the inline modules among them) that `cfg` removes, in order.
     /// Items nested in other items (impl and trait members, fields) are not looked at.
     pub fn dead_item_ranges(&self, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
@@ -162,7 +203,12 @@ impl FileCx<'_> {
             if after_attrs >= hi {
                 break;
             }
-            let (keep, _) = self.eval_attrs(&mut scratch, ranges.iter().copied());
+            let (mut keep, _) = self.eval_attrs(&mut scratch, ranges.iter().copied());
+            // Outside `cfg(test)`, bare outer `#[test]` / `#[bench]` removes its `fn` (matching `concorde-expand`'s
+            // `test_attr_strips`), so `include_bytes!` / `include_str!` inside stripped test fns is not loaded.
+            if keep && !self.set.contains(b"test", None) && self.is_test_fn_item(&ranges, j, hi) {
+                keep = false;
+            }
             let end;
             if t.is_ident(j, b"mod") && t.is(j + 1, TokenKind::Ident) && t.is(j + 2, TokenKind::OpenBrace) {
                 let close = t.close(j + 2);

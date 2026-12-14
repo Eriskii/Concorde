@@ -314,6 +314,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     host_cfg.remap = vec![(format!("{}/", dir.display()), "concorde_pm_host/".into())];
     let shared = Arc::new(Shared::new(true));
     let (sh, env) = (shared.clone(), cfg.env_set.clone());
+    let user_root = std::fs::canonicalize(&cfg.file).unwrap_or_else(|_| PathBuf::from(&cfg.file));
+    let crate_envs = hosts::CrateEnvs::from_graph(cfg, &user_root, graph);
     // The host's build runs on a thread of its own, with the driver thread's stack (`main.rs`).
     std::thread::Builder::new()
         .name("proc-macro host build".into())
@@ -331,7 +333,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
                     Err(format!("building the proc-macro host: the compiler panicked: {}", crate::panic_message(&p)))
                 }
             };
-            let r = r.and_then(|_| hosts::Hosts::start(&exe, &env)).and_then(|h| {
+            let r = r.and_then(|_| hosts::Hosts::start(&exe, &env, crate_envs)).and_then(|h| {
                 let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
                 match sh.listed.get() {
                     Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),

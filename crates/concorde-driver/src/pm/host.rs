@@ -148,6 +148,8 @@ pub struct Host {
     rx: Vec<u8>,
     rx_pos: usize,
     rx_len: usize,
+    /// Last crate environment index sent to this host (`b'K'`); `None` before the first invocation.
+    last_crate: Option<usize>,
     timeout: Duration,
     /// `(proc-macro crate index, decl)` in the host's numbering.
     pub decls: Vec<(u32, PmDecl)>,
@@ -185,6 +187,7 @@ impl Host {
             rx: vec![0u8; 8192],
             rx_pos: 0,
             rx_len: 0,
+            last_crate: None,
             timeout: Duration::from_secs(secs),
             decls: vec![],
         })
@@ -229,6 +232,23 @@ impl Host {
     /// The name of macro `index`, for messages.
     pub(super) fn name(&self, index: u32) -> String {
         self.decls.get(index as usize).map_or(String::new(), |d| format!("`{}`", d.1.name))
+    }
+
+    /// Updates the host process's per-crate Cargo environment (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, etc.) when the
+    /// next invocation belongs to a different crate than the previous one on this host; no-op (zero IPC) otherwise.
+    pub(super) fn set_crate_env(&mut self, crate_idx: usize, env: &[(String, String)]) -> Result<(), String> {
+        if self.last_crate == Some(crate_idx) {
+            return Ok(());
+        }
+        let mut w = W(vec![b'K']);
+        w.u32(env.len() as u32);
+        for (k, v) in env {
+            w.str(k);
+            w.str(v);
+        }
+        self.send(&w.0)?;
+        self.last_crate = Some(crate_idx);
+        Ok(())
     }
 
     /// Sends an invocation: macro `index`, the expansion's spans, an attribute's arguments, the input.

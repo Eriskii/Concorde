@@ -179,6 +179,7 @@ pub fn build(
     // Time of the front until the host's world was handed over, and the host's build and start.
     let mut host_at = (0.0, 0.0);
     let mut host_typed = None;
+    let mut crate_envs = Some(hosts::CrateEnvs::from_graph(cfg, &program.abs, graph));
     let (host_cfg, host_cr) = (&host_cfg, &host_cr);
     // The host's back end runs on a thread of its own: it hands the program's front what it goes on with once the
     // host's executable is written (`back::Handoff`), and may lower on for the program's build meanwhile.
@@ -236,7 +237,7 @@ pub fn build(
                 .into_iter()
                 .map(|(k, d)| (k, d.kind, d.name))
                 .collect();
-            let h = hosts::Hosts::start(&exe, &cfg.env_set)?;
+            let h = hosts::Hosts::start(&exe, &cfg.env_set, crate_envs.take().unwrap_or_default())?;
             let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
             if has != listed {
                 return Err("the proc-macro host lists other macros than its build".into());

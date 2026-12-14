@@ -437,11 +437,12 @@ impl Chk<'_> {
             order.rotate_left(3);
         }
         let sync = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
+        let mut sync_may = false;
         for pass in 0..2 {
             // An `Fn*` trait that may hold keeps the `AsyncFn*` ones out (rustc takes the first trait whose obligation
             // may hold): `(&mut self.f)(cx)` with `F: FnMut(&mut Context<'_>) -> Poll<T>` took `AsyncFnMut` through
             // its blanket impl, whose `CallRefFuture` does not normalize.
-            let mut sync_may = false;
+            sync_may = false;
             for (tr, name, out_item) in order {
                 if tr == NONE || out_item == NONE {
                     continue;
@@ -462,6 +463,45 @@ impl Chk<'_> {
             }
             bound_formals = false;
             tup = self.tuple(&ats);
+        }
+        // A call through references/boxes/`Deref` to a fn pointer or fn item that does not implement `Fn*`
+        // (`unsafe fn(...)`, `extern "C" fn(...)`, C-variadic fn — e.g. Bevy's `(runner)(...)` where `runner:
+        // &ObserverRunner` = `&unsafe fn(...)`): call its signature directly instead of failing `Fn*` selection.
+        if chosen.is_none() && !sync_may {
+            let ce = self.ent(callee_ty);
+            if ce[0] == tk::FN_PTR {
+                let l = self.list(ce[1]);
+                let (ins, out) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
+                self.call_args(bi, p.node, args, &ins, out, l[0]);
+                if let Some(last) = steps.iter().rposition(|&ov| ov) {
+                    let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+                    for &ov in &steps[..=last] {
+                        self.record_adj(callee, Adj::Deref { overloaded: ov });
+                    }
+                }
+                return Fire::Done;
+            }
+            if ce[0] == tk::FN_DEF {
+                let fargs = self.list(ce[2]);
+                let ctor = matches!(self.w.kind(ce[1]), dk::STRUCT | dk::VARIANT);
+                let sig = if ctor { self.ctor_sig(bi, ce[1], &fargs) } else { self.inst_sig(bi, ce[1], &fargs) };
+                if let Some((ins, out)) = sig {
+                    let hdr = if ctor { 0 } else { self.sig_hdr(ce[1]) };
+                    let hdr = if !ctor && self.is_variadic(ce[1]) {
+                        hdr | concorde_ty::consts::fnh::VARIADIC
+                    } else {
+                        hdr
+                    };
+                    self.call_args(bi, p.node, args, &ins, out, hdr);
+                    if let Some(last) = steps.iter().rposition(|&ov| ov) {
+                        let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+                        for &ov in &steps[..=last] {
+                            self.record_adj(callee, Adj::Deref { overloaded: ov });
+                        }
+                    }
+                    return Fire::Done;
+                }
+            }
         }
         let Some((name, out_item)) = chosen else {
             if self.phase >= 1 {

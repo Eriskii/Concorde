@@ -83,14 +83,16 @@ impl Cx<'_> {
         let e = self.ent(t);
         if e[0] == tk::ALIAS_OPAQUE {
             let f = self.w.parent(e[1]);
-            let args = self.list(e[2]);
+            // Normalize the opaque's generic arguments first (e.g. `<E as EntityEvent>::Components` in RPITIT
+            // `Bundle::component_ids`) so trait-method resolution sees concrete types instead of unnormalized aliases.
+            let args: Vec<u32> = self.list(e[2]).into_iter().map(|a| self.norm(a)).collect::<R<_>>()?;
             let decl = self.w.ty_of[f as usize];
             let decl_out = (decl != 0 && self.tkind(decl) == tk::FN_PTR).then(|| {
                 let dl = self.ent(decl)[1];
                 *self.list(dl).last().unwrap()
             });
-            // An `impl Trait` in a trait method's output (an `async fn` in a trait): the method the arguments select
-            // (an impl's) returns its own type at that place.
+            // An `impl Trait` in a trait method's output (RPITIT / `async fn` in a trait): the method the arguments
+            // select (an impl's) returns its own type at that place.
             let fp = self.w.parent(f);
             if fp != concorde_ty::consts::UNSET
                 && self.w.kind(fp) == concorde_resolve::consts::dk::TRAIT
@@ -107,6 +109,16 @@ impl Cx<'_> {
                         let h = self.tcx().subst(h, &ga);
                         return self.reveal(h);
                     }
+                }
+                if let Ok(tb) = self.body_of(g) {
+                    let mut hidden = tb.ret;
+                    if let Some(h) = self.opaque_at(dout, tb.ret, e[1]) {
+                        hidden = h;
+                    } else if let Some(h) = self.async_output_opaque(dout, tb.ret, e[1]) {
+                        hidden = h;
+                    }
+                    let h = self.tcx().subst(hidden, &ga);
+                    return self.reveal(h);
                 }
             }
             let tb = self.body_of(f)?;

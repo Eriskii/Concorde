@@ -97,15 +97,40 @@ fn raw_str_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
     (b.get(k + hashes) == Some(&b'"')).then_some((hashes, k + hashes + 1))
 }
 
+/// Whether the attribute tokens starting after `#[` are `cfg(test)` or `cfg(all(..., test, ...))`.
+fn is_cfg_test_attr(t: &[Tok<'_>], at: usize) -> bool {
+    if t.get(at) != Some(&Tok::Word("cfg")) || t.get(at + 1) != Some(&Tok::Punct(b'(')) {
+        return false;
+    }
+    if t.get(at + 2) == Some(&Tok::Word("test")) && t.get(at + 3) == Some(&Tok::Punct(b')')) {
+        return true;
+    }
+    if t.get(at + 2) == Some(&Tok::Word("all")) && t.get(at + 3) == Some(&Tok::Punct(b'(')) {
+        let mut depth = 1usize;
+        let mut k = at + 4;
+        while k < t.len() && depth > 0 {
+            match &t[k] {
+                Tok::Punct(b'(') => depth += 1,
+                Tok::Punct(b')') => depth -= 1,
+                Tok::Word("test") if depth == 1 => return true,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
 /// The files the `mod name;` items of a file with text `src` name (`dir`: where its own module's children live), each
-/// with the directory of its children.
-fn children(dir: &Path, src: &str) -> Vec<(PathBuf, PathBuf)> {
+/// with the directory of its children. When `include_tests` is false, `#[cfg(test)]` modules are skipped.
+fn children(dir: &Path, src: &str, include_tests: bool) -> Vec<(PathBuf, PathBuf)> {
     let t = tokens(src);
     let mut out = vec![];
     // The directories of the inline modules around the current token, and the brace depth each was opened at.
     let mut inline: Vec<(PathBuf, usize)> = vec![];
     let mut depth = 0usize;
     let mut path_attr: Option<&str> = None;
+    let mut cfg_test = false;
     let mut i = 0;
     while i < t.len() {
         match &t[i] {
@@ -116,23 +141,48 @@ fn children(dir: &Path, src: &str) -> Vec<(PathBuf, PathBuf)> {
                     inline.pop();
                 }
                 path_attr = None;
+                cfg_test = false;
             }
-            // `#[path = "x.rs"]` applies to the `mod` item it is on.
+            // `#[path = "x.rs"]` and `#[cfg(test)]` apply to the `mod` item they precede.
             Tok::Punct(b'#') if t.get(i + 1) == Some(&Tok::Punct(b'[')) => {
                 if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
                     (t.get(i + 2), t.get(i + 3), t.get(i + 4))
                 {
                     path_attr = Some(p);
+                } else if is_cfg_test_attr(&t, i + 2) {
+                    cfg_test = true;
                 }
             }
             Tok::Word("mod") => {
                 if let Some(Tok::Word(name)) = t.get(i + 1) {
+                    if cfg_test && !include_tests {
+                        if t.get(i + 2) == Some(&Tok::Punct(b'{')) {
+                            // Skip the entire `#[cfg(test)] mod name { ... }` body.
+                            let mut d = 1usize;
+                            i += 3;
+                            while i < t.len() && d > 0 {
+                                match &t[i] {
+                                    Tok::Punct(b'{') => d += 1,
+                                    Tok::Punct(b'}') => d -= 1,
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                            path_attr = None;
+                            cfg_test = false;
+                            continue;
+                        }
+                        path_attr = None;
+                        cfg_test = false;
+                        i += 1;
+                        continue;
+                    }
                     let name = name.strip_prefix("r#").unwrap_or(name);
                     let here = inline.last().map_or(dir, |x| x.0.as_path());
                     match t.get(i + 2) {
                         Some(Tok::Punct(b';')) => {
                             let found = match path_attr {
-                                Some(p) => Some(here.join(p)),
+                                Some(p) => Some(here.join(p)).filter(|f| f.is_file()),
                                 None => [here.join(format!("{name}.rs")), here.join(name).join("mod.rs")]
                                     .into_iter()
                                     .find(|p| p.is_file()),
@@ -161,8 +211,12 @@ fn children(dir: &Path, src: &str) -> Vec<(PathBuf, PathBuf)> {
                     }
                 }
                 path_attr = None;
+                cfg_test = false;
             }
-            Tok::Punct(b';') => path_attr = None,
+            Tok::Punct(b';') => {
+                path_attr = None;
+                cfg_test = false;
+            }
             _ => {}
         }
         i += 1;
@@ -170,8 +224,15 @@ fn children(dir: &Path, src: &str) -> Vec<(PathBuf, PathBuf)> {
     out
 }
 
-/// The crate's files from its root `root`: the root first, then its modules' files, breadth first.
+/// The crate's files from its root `root`: the root first, then its modules' files (including `#[cfg(test)]` modules),
+/// skipping any missing non-root module files gracefully.
 pub fn crate_files(root: &Path) -> Vec<(PathBuf, String)> {
+    crate_files_filtered(root, true)
+}
+
+/// Like `crate_files`, optionally skipping `#[cfg(test)]` modules when `include_tests` is false (non-`--test` lib
+/// manifests / dep-info). Missing non-root module files are skipped gracefully without failing.
+pub fn crate_files_filtered(root: &Path, include_tests: bool) -> Vec<(PathBuf, String)> {
     let Ok(src) = std::fs::read_to_string(root) else { return vec![] };
     let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut out = vec![(root.to_path_buf(), src)];
@@ -179,7 +240,7 @@ pub fn crate_files(root: &Path) -> Vec<(PathBuf, String)> {
     let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
     seen.insert(root.to_path_buf());
     while let Some((idx, dir)) = queue.pop() {
-        let next = children(&dir, &out[idx].1);
+        let next = children(&dir, &out[idx].1, include_tests);
         for (f, d) in next {
             if out.len() >= MAX_FILES || !seen.insert(f.clone()) {
                 continue;
@@ -231,6 +292,35 @@ mod tests {
         let mut sorted = files.clone();
         sorted.sort();
         assert_eq!(sorted, ["a.rs", "a/b.rs", "c/d.rs", "c/mod.rs", "inl/deep.rs", "lib.rs", "other.rs"], "{files:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn skips_cfg_test_and_missing_modules() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-cfgtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(
+            d.join("lib.rs"),
+            "mod real;\n#[cfg(test)]\nmod missing_tests;\n#[cfg(test)]\nmod tests;\n\
+             #[cfg(all(test, feature = \"std\"))]\nmod inline_t { mod sub; }\n\
+             #[path = \"does_not_exist.rs\"]\n#[cfg(windows)]\nmod win;\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("real.rs"), "").unwrap();
+        std::fs::write(d.join("tests/mod.rs"), "").unwrap();
+        let mut no_test: Vec<String> = crate_files_filtered(&d.join("lib.rs"), false)
+            .iter()
+            .map(|f| f.0.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
+            .collect();
+        no_test.sort();
+        assert_eq!(no_test, ["lib.rs", "real.rs"]);
+        let mut with_test: Vec<String> = crate_files_filtered(&d.join("lib.rs"), true)
+            .iter()
+            .map(|f| f.0.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
+            .collect();
+        with_test.sort();
+        assert_eq!(with_test, ["lib.rs", "real.rs", "tests/mod.rs"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

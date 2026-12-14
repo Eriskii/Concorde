@@ -37,6 +37,7 @@ pub mod fx;
 pub mod gpu_merge;
 pub mod half;
 pub mod init_check;
+pub mod inline_asm;
 pub mod inst;
 pub mod interp;
 pub mod intrinsics;

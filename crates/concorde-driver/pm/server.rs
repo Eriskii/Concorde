@@ -99,6 +99,8 @@ pub fn serve(decls: Vec<Decl>) {
     io.send(&w);
     let log = std::env::var_os("CONCORDE_PM_LOG").is_some();
     let mut env: Vec<(String, String)> = vec![];
+    // Keys of the active crate's environment (`b'K'`), tracked so switching crates unsets stale keys.
+    let mut crate_keys: Vec<String> = vec![];
     loop {
         let m = io.recv();
         let mut r = R::new(&m);
@@ -106,6 +108,23 @@ pub fn serve(decls: Vec<Decl>) {
             b'V' => {
                 let n = r.u32();
                 env = (0..n).map(|_| (r.str().to_string(), r.str().to_string())).collect();
+            }
+            b'K' => {
+                let n = r.u32();
+                let mut next: Vec<(String, String)> = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    next.push((r.str().to_string(), r.str().to_string()));
+                }
+                for old in &crate_keys {
+                    if !next.iter().any(|e| &e.0 == old) {
+                        std::env::remove_var(old);
+                    }
+                }
+                crate_keys.clear();
+                for (k, v) in &next {
+                    std::env::set_var(k, v);
+                    crate_keys.push(k.clone());
+                }
             }
             b'E' => {
                 let d = &decls[r.u32() as usize];

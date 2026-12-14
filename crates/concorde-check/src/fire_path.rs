@@ -166,12 +166,14 @@ impl Chk<'_> {
                         self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
                     }
                     dk::TY_ALIAS => {
-                        // `HalfRep::<F>::ONE`: the alias's own arguments as written.
+                        // `HalfRep::<F>::ONE` uses its written args (and trailing defaults when some args are given);
+                        // `spin::Once::new()` with no written args infers omitted params instead of applying defaults
+                        // like `T = ()`, matching `STRUCT | ENUM | UNION` above.
                         let given = match prefix_seg {
                             Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
                             _ => vec![],
                         };
-                        let args = self.complete_args(d, &given, false);
+                        let args = self.complete_args(d, &given, true);
                         let at = self.w.ty_of[d as usize];
                         let at = self.s.tcx.subst(at, &args);
                         // An alias of a projection (`type ValidRawFd = NotAllOnes<RawFd>`, itself
@@ -272,7 +274,7 @@ impl Chk<'_> {
         // On a type parameter, the items of its where-clauses' traits (supertraits included) come first: rustc's
         // probe takes them as inherent candidates (`T::from(n)` with `T: NumCast` is `NumCast::from`, not the
         // blanket `From<T> for T`).
-        if self.kind(sr) == tk::PARAM && hits.len() > 1 {
+        if matches!(self.kind(sr), tk::PARAM | tk::ALIAS_PROJ) && hits.len() > 1 {
             let env = self.bi[bi].env;
             let bound = |c: &Self, tr: u32| {
                 c.s.env_list(env).iter().any(|cl| {
@@ -331,10 +333,10 @@ impl Chk<'_> {
         hits
     }
 
-    /// The traits of the where-clauses (elaborated) of body `bi` whose self type is the type parameter `sr` (none for
-    /// another type).
+    /// The traits of the where-clauses / item bounds (elaborated) of body `bi` whose self type is `sr` (a type
+    /// parameter or rigid projection like `Self::Prev`).
     pub(crate) fn param_bound_traits(&mut self, bi: usize, sr: u32) -> Vec<u32> {
-        if sr & concorde_ty::consts::CONST_TAG != 0 || self.kind(sr) != tk::PARAM {
+        if sr & concorde_ty::consts::CONST_TAG != 0 || !matches!(self.kind(sr), tk::PARAM | tk::ALIAS_PROJ) {
             return vec![];
         }
         let env = self.bi[bi].env;
@@ -351,10 +353,13 @@ impl Chk<'_> {
         out
     }
 
-    /// The arguments after `Self` of the one where-clause `sr: tr<..>` of the body's env, for `sr` a type parameter
-    /// (none when there is no such clause or several).
+    /// The arguments after `Self` of the one where-clause / item bound `sr: tr<..>` of the body's env, for `sr` a type
+    /// parameter or rigid projection like `Self::Prev` (none when there is no such clause or several).
     fn env_trait_args(&mut self, bi: usize, tr: u32, sr: u32) -> Vec<Option<u32>> {
-        if self.w.kind(tr) != dk::TRAIT || sr & concorde_ty::consts::CONST_TAG != 0 || self.kind(sr) != tk::PARAM {
+        if self.w.kind(tr) != dk::TRAIT
+            || sr & concorde_ty::consts::CONST_TAG != 0
+            || !matches!(self.kind(sr), tk::PARAM | tk::ALIAS_PROJ)
+        {
             return vec![];
         }
         let env = self.bi[bi].env;

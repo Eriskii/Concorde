@@ -166,6 +166,25 @@ pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()>
 pub fn copy_impls(w: &World, ents: &[[u32; 4]]) -> FxMap<u32, Vec<u32>> {
     let copy = w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
     let mut m: FxMap<u32, Vec<u32>> = FxMap::default();
+    if copy == 0 || copy == u32::MAX {
+        return m;
+    }
+    if let Some(&seg) = w.tseg.get(copy as usize)
+        && seg[0] < seg[2]
+        && (seg[2] as usize) <= w.tent.len()
+    {
+        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+            let idx = entry[2];
+            let r = &w.impls[idx as usize];
+            if (r.self_ty as usize) < ents.len() {
+                let e = ents[r.self_ty as usize];
+                if e[0] == tk::ADT {
+                    m.entry(e[1]).or_default().push(idx);
+                }
+            }
+        }
+        return m;
+    }
     for (i, r) in w.impls.iter().enumerate() {
         if r.trait_def != copy || r.self_ty as usize >= ents.len() {
             continue;

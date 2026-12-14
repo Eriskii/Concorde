@@ -624,7 +624,10 @@ impl Fx<'_, '_, '_> {
     fn assign_part(&mut self, target: u32, pl: Pl, t: u32) -> R<()> {
         let tl = self.tl(t)?;
         let v = self.load_v(pl, &tl);
-        let (dpl, dt) = self.place_adj(target)?;
+        // `target` is an assignee place inside `T(a, b) = ..` / `S { a } = ..`: the checker typed the outer
+        // expression as a value and may have recorded a reborrow (`[Deref, Borrow]`) on a reference place, so
+        // `place_adj` would store into a temporary copy instead of `target` itself.
+        let (dpl, dt) = self.place_raw(target)?;
         if self.cx.needs_drop(dt) {
             self.drop_assigned(target, dpl, dt)?;
         }

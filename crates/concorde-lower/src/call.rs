@@ -858,6 +858,33 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(self.load_v(dst, &tl))
             }
+            // `Clone::clone_from(&mut self, source: &Self)` of a builtin Copy/tuple/closure type: `*self = source.clone()`.
+            "clone" if name == "clone_from" => {
+                let st = args[0];
+                let tl = self.tl(st)?;
+                if tl.size == 0 {
+                    return Ok(V::Zst);
+                }
+                let (dv, dt) = vals[0];
+                let (sv, srt) = vals[1];
+                let (dd, _) = self.ptr_parts(dv, dt)?;
+                let (sd, _) = self.ptr_parts(sv, srt)?;
+                let dst = Pl { b: crate::fx::Base::Ptr(dd), off: 0, meta: None };
+                let src = Pl { b: crate::fx::Base::Ptr(sd), off: 0, meta: None };
+                if self.cx.is_copy(st) {
+                    self.copy(dst, src, tl.size);
+                } else {
+                    let clone_m = self.cx.trait_fn(self.cx.w.parent(method), "clone")?;
+                    let cv = self.call_def(clone_m, vec![st], vec![(sv, srt)], st)?;
+                    let old = self.obj(tl.size, tl.align);
+                    self.copy(old, dst, tl.size);
+                    self.store_v(dst, cv, &tl);
+                    if self.cx.needs_drop(st) {
+                        self.drop_value(old, st)?;
+                    }
+                }
+                Ok(V::Zst)
+            }
             // `FnPtr::addr` of a fn pointer (by value): the pointer itself, as `*const ()`.
             "fn_ptr_addr" if name == "addr" => {
                 let v = self.sc(vals[0].0, TY_PTR)?;

@@ -319,7 +319,20 @@ impl Fx<'_, '_, '_> {
                 Ok(St::P(pl2, target))
             }
             Adj::Borrow { mutable } => {
-                let (pl, t) = self.into_place(st)?;
+                // An immutable autoref (`NAME.as_str()`, `const { .. }.method()`) in a const/static initializer (or a
+                // promotable rvalue during const evaluation) promotes its rvalue into the data image, matching
+                // explicit `&rvalue` (`expr_cast.rs::ref_operand`), so the returned reference does not dangle into the
+                // initializer's stack frame.
+                let (pl, t) = match st {
+                    St::Vl(v, t)
+                        if !mutable
+                            && !self.cx.needs_drop(t)
+                            && (self.promote || (self.cx.ceval.mode && self.promotable(n)?)) =>
+                    {
+                        (self.promoted_place(v, t)?, t)
+                    }
+                    _ => self.into_place(st)?,
+                };
                 let rt = self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, t, 0);
                 let a = self.addr(pl);
                 let v = match pl.meta {
@@ -330,10 +343,14 @@ impl Fx<'_, '_, '_> {
             }
             Adj::Unsize => {
                 let target = self.tb.coerce_to.get(&n).copied();
-                // An array value (`[1, 2].iter()`) is unsized in a temporary.
+                // An array value (`[1, 2].iter()`, `[1, 2].as_slice()`) is unsized in a temporary, or promoted in a
+                // const/static initializer when followed by an immutable borrow.
                 let st = match st {
-                    St::Vl(_, t) if self.cx.tkind(t) == tk::ARRAY => {
-                        let (pl, t) = self.into_place(st)?;
+                    St::Vl(v, t) if self.cx.tkind(t) == tk::ARRAY => {
+                        let promote = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: false }))
+                            && !self.cx.needs_drop(t)
+                            && (self.promote || (self.cx.ceval.mode && self.promotable(n)?));
+                        let (pl, t) = if promote { (self.promoted_place(v, t)?, t) } else { self.into_place(st)? };
                         St::P(pl, t)
                     }
                     s => s,

@@ -64,8 +64,9 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             concorde_lex::mark_edition(&t.kind[a..b], &mut t.flags[a..b], &t.aux[a..b], edition);
             Ok(())
         }
+        BI_ASM => super::asm::expand(ex, m, call),
         // Recorded by the driver, no output.
-        BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM => Ok(()),
+        BI_GLOBAL_ASM | BI_NAKED_ASM => Ok(()),
         _ => unreachable!(),
     }
 }

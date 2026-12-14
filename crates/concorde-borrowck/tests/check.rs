@@ -958,13 +958,59 @@ mod e2e {
         a.close(blk);
         assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
 
-        // Body with `&x` borrow must NOT skip full check.
+        // Body with `&x` escaping into `ret` must NOT skip full check.
         let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
         let x = a.add_param(env.ty_i32);
         let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
         let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
         a.local_path(rf, x, env.ty_i32);
         a.close(rf);
+        a.close(blk);
+        assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
+
+        // Body with non-escaping shared `&x` in a `()` fn (`fn(x: i32) { consume(&x); }`) and builtin
+        // `Copy` array index `fn(arr: [i32; 2]) -> i32 { arr[0] }` hit the widened fast path cleanly.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let call = a.push(k::E_CALL, 0, 0, st, env.ty_unit);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+        let rf = a.push(k::E_REF, 0, 0, call, env.ty_ref_i32);
+        a.local_path(rf, x, env.ty_i32);
+        a.close(rf);
+        a.close(call);
+        a.close(st);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let arr = a.add_param(env.ty_arr_i32_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let idx = a.push(k::E_INDEX, 0, 0, blk, env.ty_i32);
+        a.local_path(idx, arr, env.ty_arr_i32_2);
+        a.push(k::E_LIT, 0, 0, idx, env.ty_usize);
+        a.close(idx);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // Body with `let r = &x;` binding a reference must NOT skip full check.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_i32);
+        a.tb.pexp[r as usize] = env.ty_ref_i32;
+        a.tb.bm[r as usize] = 0;
+        let rf = a.push(k::E_REF, 0, 0, st, env.ty_ref_i32);
+        a.local_path(rf, x, env.ty_i32);
+        a.close(rf);
+        a.close(st);
         a.close(blk);
         assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
 
@@ -1190,6 +1236,67 @@ mod e2e {
         a.close(pt);
         a.local_path(st, r, env.ty_ref_pair_noncopy);
         a.close(st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn inline_asm_inout_and_out_blocks_borrowck_clean() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. `inout(reg) x` expansion:
+        //    `fn(mut x: i32) -> i32 { { let _ = (&x,); x = 0; } x }` -> 0 errors (no false E0506).
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let ps = a.push(k::PARAMS, 0, 0, 0, 0);
+        let p = a.push(k::PARAM, 0, 0, ps, 0);
+        let x = a.push(k::PAT_IDENT, k::F_PAT_MUT, 1, p, env.ty_i32);
+        a.tb.pexp[x as usize] = env.ty_i32;
+        a.tb.bm[x as usize] = 0;
+        a.close(p);
+        a.close(ps);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let asm_blk = a.push(k::E_BLOCK, 0, 0, blk, env.ty_unit);
+        // `let _ = (&x,);`
+        let st_in = a.push(k::STMT_LET, k::F_LET_INIT, 0, asm_blk, 0);
+        a.push(k::PAT_WILD, 0, 0, st_in, env.ty_ref_i32);
+        let tup = a.push(k::E_TUPLE, 0, 0, st_in, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, tup, env.ty_ref_i32);
+        a.local_path(rf, x, env.ty_i32);
+        a.close(rf);
+        a.close(tup);
+        a.close(st_in);
+        // `x = 0;`
+        let st_out = a.push(k::STMT_SEMI, 0, 0, asm_blk, 0);
+        let asn = a.push(k::E_ASSIGN, 0, 0, st_out, env.ty_unit);
+        a.local_path(asn, x, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, asn, env.ty_i32);
+        a.close(asn);
+        a.close(st_out);
+        a.close(asm_blk);
+        // tail `x`
+        a.local_path(blk, x, env.ty_i32);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 2. `out(reg) y` expansion on uninitialized immutable binding:
+        //    `fn() -> i32 { let y: i32; { y = 0; } y }` -> 0 errors (no false E0381 / E0384).
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let st_decl = a.push(k::STMT_LET, 0, 0, blk, 0);
+        let y = a.push(k::PAT_IDENT, 0, 2, st_decl, env.ty_i32);
+        a.tb.pexp[y as usize] = env.ty_i32;
+        a.tb.bm[y as usize] = 0;
+        a.close(st_decl);
+        let asm_blk = a.push(k::E_BLOCK, 0, 0, blk, env.ty_unit);
+        let st_out = a.push(k::STMT_SEMI, 0, 0, asm_blk, 0);
+        let asn = a.push(k::E_ASSIGN, 0, 0, st_out, env.ty_unit);
+        a.local_path(asn, y, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, asn, env.ty_i32);
+        a.close(asn);
+        a.close(st_out);
+        a.close(asm_blk);
+        a.local_path(blk, y, env.ty_i32);
         a.close(blk);
         assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
     }

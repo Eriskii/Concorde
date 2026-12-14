@@ -14,8 +14,11 @@ use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
+use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Small inline-up-to-8 `u32` list (zero heap allocation for typical calls, blocks, match arms, patterns).
 #[derive(Default)]
@@ -75,34 +78,100 @@ impl Slots {
     }
 }
 
-/// Per-worker cached facts for `E0509` and temporary `E0515` promotion checks (populated once per worker).
-#[derive(Default)]
-pub struct DropCache {
-    pub ready: bool,
-    /// Every ADT def with a `Drop` impl (excluding `Box`).
+/// Lock-free per-build cache shared across all borrowck workers on the same `Tcx` snapshot.
+///
+/// Packs both `carries` (bits `0..2`: `0=unknown, 1=false, 2=true`) and `is_copy` for parameter-free types
+/// (bits `2..4`: `0=unknown, 1=false, 2=true`) into a single `AtomicU8` per type id, cutting memory/page-faults
+/// 8x across 4 workers and sharing computed type queries lock-free across threads.
+pub struct SharedCache {
+    ents_ptr: usize,
+    ents_len: usize,
+    world_ptr: usize,
+    boxed: u32,
+    type_bits: Box<[AtomicU8]>,
     pub all_drop_adts: FxMap<u32, ()>,
-    /// `core::cell::UnsafeCell` def if present (interior mutability blocks rvalue promotion).
     pub unsafe_cell: Option<u32>,
-    /// Lazily resolved symbol id of `"rustc_promotable"` in `Facts::syms` (`None` = not yet looked up).
-    pub sym_promotable: Option<Option<u32>>,
-    /// Memoized `fn def -> has #[rustc_promotable]`.
-    pub promotable_fn: FxMap<u32, bool>,
+    sym_promotable: OnceLock<Option<u32>>,
 }
 
-impl DropCache {
-    pub fn ensure(&mut self, cx: &Cx<'_>) {
-        if self.ready {
-            return;
+static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
+
+impl SharedCache {
+    fn new(cx: &Cx<'_>) -> SharedCache {
+        let len = cx.tys.ents.len();
+        let type_bits: Box<[AtomicU8]> = (0..len).map(|_| AtomicU8::new(0)).collect();
+        SharedCache {
+            ents_ptr: cx.tys.ents.as_ptr() as usize,
+            ents_len: len,
+            world_ptr: cx.w as *const World as usize,
+            boxed: cx.tys.boxed,
+            type_bits,
+            all_drop_adts: crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed),
+            unsafe_cell: cx.f.def("core::cell::UnsafeCell"),
+            sym_promotable: OnceLock::new(),
         }
-        self.all_drop_adts = crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed);
-        self.unsafe_cell = cx.f.def("core::cell::UnsafeCell");
-        self.ready = true;
     }
 
-    pub fn sym_promotable(&mut self, cx: &Cx<'_>) -> Option<u32> {
+    #[inline]
+    fn matches(&self, cx: &Cx<'_>) -> bool {
+        self.ents_ptr == cx.tys.ents.as_ptr() as usize
+            && self.ents_len == cx.tys.ents.len()
+            && self.world_ptr == cx.w as *const World as usize
+            && self.boxed == cx.tys.boxed
+    }
+
+    /// Returns the shared cache for `cx`, storing it in `sc.shared` (zero locks after the first body on each worker).
+    pub(crate) fn for_scratch<'s>(cx: &Cx<'_>, slot: &'s mut Option<Arc<SharedCache>>) -> &'s Arc<SharedCache> {
+        if slot.as_ref().is_some_and(|c| c.matches(cx)) {
+            return slot.as_ref().unwrap();
+        }
+        // Small synthetic unit tests keep an isolated cache; full builds (`std` has 500k+ types) share lock-free.
+        let arc = if cx.tys.ents.len() < 4096 {
+            Arc::new(SharedCache::new(cx))
+        } else {
+            let mut g = SHARED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = g.as_ref()
+                && existing.matches(cx)
+            {
+                existing.clone()
+            } else {
+                let fresh = Arc::new(SharedCache::new(cx));
+                *g = Some(fresh.clone());
+                fresh
+            }
+        };
+        slot.insert(arc)
+    }
+
+    #[inline]
+    pub fn carries_cached(&self, cx: &Cx<'_>, t: u32, memo: &mut FxMap<u32, bool>) -> bool {
+        let i = t as usize;
+        let b = self.type_bits[i].load(Ordering::Relaxed) & 0b0011;
+        if b != 0 {
+            return b == 2;
+        }
+        let c = cx.tys.carries(t, memo);
+        self.type_bits[i].fetch_or(1 + c as u8, Ordering::Relaxed);
+        c
+    }
+
+    #[inline]
+    pub fn copy_cached(&self, cx: &Cx<'_>, t: u32, memo: &mut FxMap<u32, Copyness>) -> bool {
+        let i = t as usize;
+        let b = (self.type_bits[i].load(Ordering::Relaxed) >> 2) & 0b0011;
+        if b != 0 {
+            return b == 2;
+        }
+        let c = cx.tys.copy(t, &[], memo) == Copyness::Yes;
+        self.type_bits[i].fetch_or((1 + c as u8) << 2, Ordering::Relaxed);
+        c
+    }
+
+    #[inline]
+    pub fn sym_promotable(&self, cx: &Cx<'_>) -> Option<u32> {
         *self
             .sym_promotable
-            .get_or_insert_with(|| cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32))
+            .get_or_init(|| cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32))
     }
 }
 
@@ -155,10 +224,9 @@ pub(crate) struct B<'a, 'c> {
     pub sigs: &'c mut crate::sig::Sigs,
     pub carry_memo: &'c mut FxMap<u32, bool>,
     pub copy_memo: &'c mut FxMap<u32, Copyness>,
-    /// By type id, across bodies: 0 not known, 1 no, 2 yes (`carries`; `is_copy` of types without parameters).
-    pub carry_dense: &'c mut Vec<u8>,
-    pub copy_dense: &'c mut Vec<u8>,
-    pub drop_cache: &'c mut DropCache,
+    /// Shared lock-free per-build type/drop cache (`AtomicU8` carry+copy bits, `all_drop_adts`, `unsafe_cell`).
+    pub shared: &'c SharedCache,
+    pub promotable_fn: &'c mut FxMap<u32, bool>,
     pub env: &'a [Clause],
     /// Whether this body is a function or method (temporary `E0515` applies; not `const`/`static` items).
     pub is_fn_body: bool,
@@ -194,8 +262,8 @@ pub type Gave = &'static str;
 
 /// Sound O(N) pre-check: returns `true` only when `tb` mathematically cannot emit any borrowck error (all types
 /// `Copy` — no `&mut`, no non-`Copy` moves; no mutable borrows, assignments, uninitialized lets, overloaded
-/// deref/index, closures, `ref` bindings, or loan-returning method calls). Skips IR construction and dataflow
-/// completely on trivial scalar/`Copy` bodies.
+/// deref/index, closures, `ref` bindings, escaping shared borrows, or loan-returning method calls). Skips IR
+/// construction and dataflow completely on trivial scalar/`Copy` bodies.
 pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> bool {
     let b = &tb.body;
     let n = b.len();
@@ -227,6 +295,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             }
         }
     }
+    let shared = SharedCache::for_scratch(cx, &mut sc.shared).clone();
     let copy_ok = |t: u32, sc: &mut crate::Scratch| -> bool {
         if t == 0 || !cx.tys.ok(t) {
             return true;
@@ -245,22 +314,10 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             | tk::FN_DEF
             | tk::FN_PTR => true,
             tk::ADT | tk::TUPLE | tk::ARRAY if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 => {
-                let idx = t as usize;
-                if idx >= sc.copy_dense.len() {
-                    sc.copy_dense.resize(cx.tys.ents.len(), 0);
+                if !sc.copy.is_empty() {
+                    sc.copy.clear();
                 }
-                match sc.copy_dense[idx] {
-                    2 => true,
-                    1 => false,
-                    _ => {
-                        if !sc.copy.is_empty() {
-                            sc.copy.clear();
-                        }
-                        let c = cx.tys.copy(t, &[], &mut sc.copy) == Copyness::Yes;
-                        sc.copy_dense[idx] = 1 + c as u8;
-                        c
-                    }
-                }
+                shared.copy_cached(cx, t, &mut sc.copy)
             }
             _ => false,
         }
@@ -282,27 +339,23 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             | tk::PTR_MUT
             | tk::STR
             | tk::FN_DEF
-            | tk::FN_PTR => true,
-            _ => {
-                let idx = t as usize;
-                if idx >= sc.carry_dense.len() {
-                    sc.carry_dense.resize(cx.tys.ents.len(), 0);
-                }
-                match sc.carry_dense[idx] {
-                    1 => true,
-                    2 => false,
-                    _ => {
-                        let c = cx.tys.carries(t, &mut sc.carry);
-                        sc.carry_dense[idx] = 1 + c as u8;
-                        !c
-                    }
-                }
-            }
+            | tk::FN_PTR
+            | tk::DYN
+            | tk::FOREIGN
+            | tk::PARAM
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE
+            | tk::INFER
+            | tk::ERROR => true,
+            _ => !shared.carries_cached(cx, t, &mut sc.carry),
         }
     };
     if !copy_ok(tb.ret, sc) {
         return false;
     }
+    let mut has_shared_ref = false;
+    let mut has_carry_escape = !no_carry(tb.ret, sc);
     for i in 0..n {
         let kd = b.kind[i];
         let fl = b.flags[i];
@@ -311,8 +364,30 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             return false;
         }
         match kd {
-            k::E_ASSIGN | k::E_ASSIGN_OP | k::E_INDEX | k::E_FORMAT_ARGS | k::E_CLOSURE => return false,
-            k::E_REF if fl & k::F_REF_RAW == 0 || fl & k::F_REF_MUT != 0 => return false,
+            k::E_ASSIGN | k::E_ASSIGN_OP | k::E_FORMAT_ARGS | k::E_CLOSURE => return false,
+            k::E_REF => {
+                if fl & k::F_REF_MUT != 0 {
+                    return false;
+                }
+                if fl & k::F_REF_RAW == 0 {
+                    has_shared_ref = true;
+                }
+            }
+            k::E_INDEX => {
+                if tb.callee.contains_key(&(i as u32)) {
+                    return false;
+                }
+                let Some(c) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
+                    return false;
+                };
+                let mut ct = tb.ty.get(c as usize).copied().unwrap_or(0);
+                if cx.tys.kind(ct) == tk::REF {
+                    ct = cx.tys.pointee(ct).unwrap_or(0);
+                }
+                if !matches!(cx.tys.kind(ct), tk::ARRAY | tk::SLICE) {
+                    return false;
+                }
+            }
             k::E_METHOD => {
                 // Allow a method call only when it cannot take `&mut self` and its return type carries no loans
                 // (so any shared autoref borrow dies immediately at the call and cannot conflict or escape).
@@ -340,14 +415,36 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                     return false;
                 }
             }
-            k::E_BLOCK if fl & (k::F_ASYNC | k::F_GEN) != 0 => return false,
+            k::E_BLOCK => {
+                if fl & (k::F_ASYNC | k::F_GEN) != 0 {
+                    return false;
+                }
+                if t != 0 && !no_carry(t, sc) {
+                    has_carry_escape = true;
+                }
+            }
+            k::E_IF | k::E_MATCH | k::E_LOOP | k::E_WHILE | k::E_FOR => {
+                if t != 0 && !no_carry(t, sc) {
+                    has_carry_escape = true;
+                }
+            }
             k::STMT_LET if fl & k::F_LET_INIT == 0 => return false,
-            k::PAT_IDENT | k::PAT_FIELD
-                if fl & k::F_PAT_REF != 0 || matches!(tb.bm.get(i).copied(), Some(1 | 2)) =>
-            {
-                return false;
+            k::PAT_IDENT | k::PAT_FIELD => {
+                if fl & k::F_PAT_REF != 0 || matches!(tb.bm.get(i).copied(), Some(1 | 2)) {
+                    return false;
+                }
+                let p = b.parent[i];
+                if p != concorde_check::ast::NONE && b.kind[p as usize] != k::PARAM {
+                    let pt = tb.pexp.get(i).copied().unwrap_or(0);
+                    if (t != 0 && !no_carry(t, sc)) || (pt != 0 && !no_carry(pt, sc)) {
+                        has_carry_escape = true;
+                    }
+                }
             }
             _ => {}
+        }
+        if has_shared_ref && has_carry_escape {
+            return false;
         }
     }
     for &t in &tb.pexp {
@@ -360,7 +457,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
 
 pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec<crate::Error>, Gave> {
     sc.ir.clear();
-    sc.drop_cache.ensure(cx);
+    let shared = SharedCache::for_scratch(cx, &mut sc.shared).clone();
     let env: &[Clause] = match cx.w.env_of.get(&tb.def) {
         Some(&i) => cx.w.envs.get(i as usize).map_or(&[], |v| v.as_slice()),
         None => &[],
@@ -406,9 +503,8 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         sigs: &mut sc.sigs,
         carry_memo: &mut sc.carry,
         copy_memo: &mut sc.copy,
-        carry_dense: &mut sc.carry_dense,
-        copy_dense: &mut sc.copy_dense,
-        drop_cache: &mut sc.drop_cache,
+        shared: &shared,
+        promotable_fn: &mut sc.promotable_fn,
         env,
         is_fn_body,
         cur: 0,
@@ -526,8 +622,7 @@ impl B<'_, '_> {
         if !self.cx.tys.ok(t) {
             return false;
         }
-        let i = t as usize;
-        match self.cx.tys.ents[i][0] {
+        match self.cx.tys.ents[t as usize][0] {
             tk::REF | tk::REF_MUT => return true,
             tk::BOOL
             | tk::CHAR
@@ -543,22 +638,14 @@ impl B<'_, '_> {
             | tk::DYN
             | tk::FOREIGN
             | tk::PARAM
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE
             | tk::INFER
             | tk::ERROR => return false,
             _ => {}
         }
-        if i >= self.carry_dense.len() {
-            self.carry_dense.resize(self.cx.tys.ents.len(), 0);
-        }
-        match self.carry_dense[i] {
-            1 => false,
-            2 => true,
-            _ => {
-                let c = self.cx.tys.carries(t, self.carry_memo);
-                self.carry_dense[i] = 1 + c as u8;
-                c
-            }
-        }
+        self.shared.carries_cached(self.cx, t, self.carry_memo)
     }
 
     #[inline]
@@ -566,8 +653,7 @@ impl B<'_, '_> {
         if !self.cx.tys.ok(t) {
             return true;
         }
-        let i = t as usize;
-        let e = self.cx.tys.ents[i];
+        let e = self.cx.tys.ents[t as usize];
         match e[0] {
             tk::BOOL
             | tk::CHAR
@@ -584,20 +670,10 @@ impl B<'_, '_> {
             _ => {}
         }
         // A type without parameters is `Copy` or not whatever the param env.
-        let free = e[3] & concorde_ty::consts::tf::HAS_PARAM == 0;
-        if free {
-            if i >= self.copy_dense.len() {
-                self.copy_dense.resize(self.cx.tys.ents.len(), 0);
-            }
-            if self.copy_dense[i] != 0 {
-                return self.copy_dense[i] == 2;
-            }
+        if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
+            return self.shared.copy_cached(self.cx, t, self.copy_memo);
         }
-        let c = self.cx.tys.copy(t, self.env, self.copy_memo) == Copyness::Yes;
-        if free {
-            self.copy_dense[i] = 1 + c as u8;
-        }
-        c
+        self.cx.tys.copy(t, self.env, self.copy_memo) == Copyness::Yes
     }
 
     /// Loans in slot `from` flow into slot `to`.
@@ -856,7 +932,7 @@ impl B<'_, '_> {
                     return;
                 }
             }
-            if e[0] == tk::ADT && self.drop_cache.all_drop_adts.contains_key(&e[1]) {
+            if e[0] == tk::ADT && self.shared.all_drop_adts.contains_key(&e[1]) {
                 self.errors.push(crate::Error {
                     code: 509,
                     node,

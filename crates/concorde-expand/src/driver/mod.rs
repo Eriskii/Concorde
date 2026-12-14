@@ -166,6 +166,8 @@ pub struct Expander {
     /// `format_args!` records; `E_FORMAT_ARGS` nodes index into it.
     pub formats: Vec<crate::builtins::FormatArgs>,
     pub(crate) last_format: Option<u32>,
+    /// Inline `asm!` records; `__concorde_asm_id` blocks index into it.
+    pub inline_asms: Vec<crate::builtins::asm::InlineAsm>,
     pub opts: ExpandOptions,
     /// Worker threads for the parallel phases (the process-wide pool unless replaced).
     pub pool: &'static concorde_cpu::Pool,
@@ -278,6 +280,7 @@ impl Expander {
             stats: vec![],
             formats: vec![],
             last_format: None,
+            inline_asms: vec![],
             opts: ExpandOptions::default(),
             pool: concorde_cpu::shared_pool(),
             last: LastExpand::default(),
@@ -344,6 +347,7 @@ impl Expander {
             stats: vec![],
             formats: self.formats.clone(),
             last_format: self.last_format,
+            inline_asms: self.inline_asms.clone(),
             opts: self.opts,
             pool: self.pool,
             last: LastExpand::default(),

@@ -34,6 +34,35 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
     outb.resize(nb * words, 0);
     let fuel = fuel(nb);
     let mut passes = 0;
+    if words == 1 {
+        loop {
+            if passes >= fuel {
+                return None;
+            }
+            passes += 1;
+            let mut changed = false;
+            for i in 0..nb {
+                let b = if p.backward { nb - 1 - i } else { i };
+                if !p.reach[b] {
+                    continue;
+                }
+                let (lo, hi) = (p.off[b] as usize, p.off[b + 1] as usize);
+                let mut x = 0u64;
+                for &n in &p.adj[lo..hi] {
+                    x |= outb[n as usize];
+                }
+                inb[b] = x;
+                let o = p.gen_[b] | (x & !p.kill[b]);
+                if o != outb[b] {
+                    outb[b] = o;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Some(passes);
+            }
+        }
+    }
     loop {
         if passes >= fuel {
             return None;

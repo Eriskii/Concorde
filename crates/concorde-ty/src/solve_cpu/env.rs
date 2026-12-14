@@ -332,4 +332,43 @@ mod tests {
         assert_eq!(s.env_clauses(2), vec![Clause::Trait { trait_def: 4, args: on_p0 }]);
         assert_eq!(s.env_clauses(3), vec![Clause::Trait { trait_def: 5, args: on_p1 }]);
     }
+
+    /// `trait Pack<C> { type Prev: Pack<C>; const SHIFT: usize = Self::Prev::SHIFT + Self::Prev::LEN; }`:
+    /// `Pack::SHIFT` inherits `Self: Pack<C>` (with `C`'s real name symbol) and elaborates `Pack::Prev`'s item bound
+    /// `<Self as Pack<C>>::Prev: Pack<C>`.
+    #[test]
+    fn assoc_const_inherits_trait_item_bounds() {
+        let mut ents = [[0u32; 4]; ty::SELF_PARAM as usize + 1];
+        ents[ty::SELF_PARAM as usize] = [tk::PARAM, 0, 0, crate::consts::tf::HAS_PARAM];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let c_sym = 42u32;
+        let c_param = tcx.mk(tk::PARAM, 1, c_sym);
+        let pack_self = tcx.intern_list(&[ty::SELF_PARAM, c_param]);
+        let prev_proj = tcx.alias(3, &[ty::SELF_PARAM, c_param]);
+        let prev_pack = tcx.intern_list(&[prev_proj, c_param]);
+        let def = |kind, parent, name| DefInfo { kind, parent, name, ..Default::default() };
+        // 0 mod, 1 trait Pack<C>, 2 ty param C, 3 assoc ty Prev, 4 assoc const SHIFT.
+        let mut w = World {
+            defs: vec![
+                def(dk::MOD, NONE, 0),
+                def(dk::TRAIT, 0, 1),
+                def(dk::TY_PARAM, 1, c_sym),
+                def(dk::ASSOC_TY, 1, 2),
+                def(dk::ASSOC_CONST, 1, 3),
+            ],
+            gen_total: vec![0, 2, 0, 2, 2],
+            gen_own: vec![0, 2, 0, 0, 0],
+            pred_first: vec![0, 0, 0, 0, 1],
+            pred_count: vec![0, 0, 0, 1, 0],
+            preds: vec![Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: prev_pack, b: 1 }],
+            ..Default::default()
+        };
+        w.trait_params.insert(1, vec![2]);
+        w.trait_tys.insert(1, vec![3]);
+        assert_eq!(w.generics_parent(4), 1);
+        let mut s = Solver::new(&w, tcx);
+        let clauses = s.env_clauses(4);
+        assert!(clauses.contains(&Clause::Trait { trait_def: 1, args: pack_self }));
+        assert!(clauses.contains(&Clause::Trait { trait_def: 1, args: prev_pack }));
+    }
 }

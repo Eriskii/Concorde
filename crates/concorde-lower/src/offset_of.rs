@@ -285,9 +285,36 @@ impl Fx<'_, '_, '_> {
                 let segs = self.offset_of_path(p, d)?;
                 if let [(name, args)] = &segs[..]
                     && args.is_empty()
-                    && let Some(t) = prim(name)
                 {
-                    return Ok(t);
+                    if name == "Self" {
+                        let mut cur = self.tb.def;
+                        while cur != concorde_ty::consts::UNSET {
+                            let kd = self.cx.w.kind(cur);
+                            if kd == dk::IMPL {
+                                let st = self.cx.w.ty_of[cur as usize];
+                                return self.mono(st);
+                            }
+                            if kd == dk::TRAIT {
+                                return self.args.first().copied().ok_or_else(|| "offset_of: Self without arg".into());
+                            }
+                            cur = self.cx.w.parent(cur);
+                        }
+                    }
+                    if let Some(t) = prim(name) {
+                        return Ok(t);
+                    }
+                    let mut cur = self.tb.def;
+                    while cur != concorde_ty::consts::UNSET {
+                        if let Some(pds) = self.cx.f.param_defs.get(&cur)
+                            && let Some(&pd) =
+                                pds.iter().find(|&&d| self.cx.w.kind(d) == dk::TY_PARAM && self.cx.name_str(d) == *name)
+                            && let Some(&idx) = self.cx.f.param_index.get(&pd)
+                            && let Some(&at) = self.args.get(idx as usize)
+                        {
+                            return Ok(at);
+                        }
+                        cur = self.cx.w.parent(cur);
+                    }
                 }
                 let (def, args) = self.offset_of_def(&segs, &[dk::STRUCT, dk::UNION, dk::ENUM, dk::TY_ALIAS])?;
                 let n = self.cx.w.gen_total[def as usize] as usize;

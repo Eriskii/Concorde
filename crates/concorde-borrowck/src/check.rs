@@ -136,23 +136,45 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
             set(&mut slot[l.slot as usize * nw..(l.slot as usize + 1) * nw], i);
         }
     }
-    for _ in 0..nslots + 1 {
-        let mut changed = false;
-        for &(a, b) in &ir.edges {
-            let (a, b) = (a as usize, b as usize);
-            if a >= nslots || b >= nslots {
-                continue;
-            }
-            for w in 0..nw {
-                let x = slot[a * nw + w];
-                if x & !slot[b * nw + w] != 0 {
-                    slot[b * nw + w] |= x;
-                    changed = true;
+    if !ir.edges.is_empty() {
+        if nw == 1 {
+            for _ in 0..nslots + 1 {
+                let mut changed = false;
+                for &(a, b) in &ir.edges {
+                    let (a, b) = (a as usize, b as usize);
+                    if a >= nslots || b >= nslots {
+                        continue;
+                    }
+                    let x = slot[a];
+                    if x & !slot[b] != 0 {
+                        slot[b] |= x;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
                 }
             }
-        }
-        if !changed {
-            break;
+        } else {
+            for _ in 0..nslots + 1 {
+                let mut changed = false;
+                for &(a, b) in &ir.edges {
+                    let (a, b) = (a as usize, b as usize);
+                    if a >= nslots || b >= nslots {
+                        continue;
+                    }
+                    for w in 0..nw {
+                        let x = slot[a * nw + w];
+                        if x & !slot[b * nw + w] != 0 {
+                            slot[b * nw + w] |= x;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
     }
     // The carrying values are the live facts (CSR).

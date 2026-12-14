@@ -77,7 +77,7 @@ pub struct LoadOptions {
     /// back to when its discovery on tokens disagrees with the arena's).
     pub stream: bool,
     /// Streaming loader: a file of at least this many bytes is lexed and parsed in pieces on several workers
-    /// (`stream/split.rs`); 0 never splits. Default 512 KiB.
+    /// (`stream/split.rs`); 0 never splits. Default 256 KiB.
     pub split_bytes: usize,
     pub capacity: Capacity,
 }
@@ -95,7 +95,7 @@ impl LoadOptions {
             proc_macro: false,
             test: false,
             stream: true,
-            split_bytes: 512 << 10,
+            split_bytes: 256 << 10,
             capacity: Capacity::default(),
         }
     }

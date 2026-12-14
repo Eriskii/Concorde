@@ -252,6 +252,9 @@ fn tables<
     records_later: bool,
 ) -> (Tables, Option<Result<Option<BodyRes>, E>>) {
     use concorde_cpu::trace::span;
+    if threads > 1 {
+        crate::warm_pool(threads + 1);
+    }
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
     let (wr, dr) = (Ro(w), Ro(dump));

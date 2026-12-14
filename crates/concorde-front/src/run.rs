@@ -340,6 +340,33 @@ fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: &mut Syn, a
     Ok(krate)
 }
 
+/// Joins the background prefault threads (already finished during item expansion) and submits the non-blocking
+/// residency batch for the spliced arena columns and token buffers so the GPU wires them while `bodies` runs.
+fn finish_tail(
+    ctx: &MetalContext,
+    pending: &mut Option<(splice::Prefault, upload::PrefaultToks, Option<concorde_gpu::PendingBatch>)>,
+    reserve: &mut Option<concorde_ty::Reserve>,
+    est: usize,
+    tail: &mut Option<Tail>,
+) -> Result<(), String> {
+    let Some((prefault, prefault_toks, warm_tables)) = pending.take() else {
+        return Ok(());
+    };
+    let (cols, tb) = (prefault.join(), prefault_toks.join());
+    let warm = match warm_tables {
+        Some(wt) => {
+            let (tw, tbytes) = tb.columns();
+            let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
+            let w = upload::make_resident(ctx, &words, &tbytes, &[])?;
+            drop(words);
+            Some((w, wt))
+        }
+        None => None,
+    };
+    *tail = Some(Tail { cols, tb, reserve: reserve.take(), warm, est });
+    Ok(())
+}
+
 fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front, R) -> Result<HostBack, String>>(
     opts: &Options,
     t0: Instant,
@@ -437,6 +464,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
     let warm_tables = if defer_gpu_lock { None } else { Some(upload::make_resident(&ctx, &[], &[], reserve.buffers())?) };
     let mut reserve = Some(reserve);
+    let mut pending_tail = Some((prefault, prefault_toks, warm_tables));
+    let mut tail: Option<Tail> = None;
 
     let t = Instant::now();
     let w = Instant::now();
@@ -495,20 +524,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // (`concorde_cpu::recycle_start`): each round of macro outputs maps its buffers fresh otherwise, and faults them in
     // on every parser thread at once.
     let mut recycling = Some(Recycling::start());
-    let (cols, tb) = (prefault.join(), prefault_toks.join());
-    let warm = match warm_tables {
-        Some(wt) => {
-            let (tw, tbytes) = tb.columns();
-            let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
-            let w = upload::make_resident(&ctx, &words, &tbytes, &[])?;
-            drop(words);
-            Some((w, wt))
-        }
-        None => None,
-    };
-    // What the splice and the GPU stages of the (first) world take: the columns, the token buffers, the type stage's
-    // tables, and the batches that make them resident.
-    let mut tail = Some(Tail { cols, tb, reserve: reserve.take(), warm, est });
+    // Keep the background prefault threads running across item rounds 1..N instead of stalling here; they finish well
+    // before `bodies` starts and `finish_tail` submits their residency batch right before `bodies` (or `world_of`).
     // Now that heavy Round 0 is finished, start the background CPU parse of the longest ~32% early bodies so it runs
     // across the lightly-loaded item rounds 1..N and `body::stage` instead of stalling on the GPU.
     if let Some(e) = early.as_mut() {
@@ -532,6 +549,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
         // host) and what their outputs hold. The order is the same whenever the host comes up.
         if opts.bodies {
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
@@ -551,6 +569,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             tm.expand = ms(t) - tm.bodies;
             // The parser's dropped buffers are not kept past the host's world.
             drop(recycling.take());
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
             let size = crate::world::NextTail::size_after(&ex);
@@ -595,6 +614,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     syntax_errors(&ex)?;
     tm.expand = ms(t) - tm.bodies - tm.host;
     if opts.bodies {
+        finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
@@ -608,6 +628,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         ex.clean_entry_points(krate);
     }
     drop(recycling);
+    finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
     let tail = match tail.take() {
         Some(t) => t,
         None => Tail::fresh(&ctx, &ex)?,

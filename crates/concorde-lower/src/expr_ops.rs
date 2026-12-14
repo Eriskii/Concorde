@@ -136,6 +136,24 @@ impl Fx<'_, '_, '_> {
         Ok(Some(V::Sc(self.konst(ty, val.wrapping_neg() & mask), ty)))
     }
 
+    /// Returns the masked `u32` value of an unadjusted integer literal (through unadjusted parentheses) for direct
+    /// `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` emission.
+    fn int_lit_u32(&self, mut n: u32, ty: u8) -> Option<u32> {
+        while self.nk(n) == k::E_PAREN && !self.tb.adj.contains_key(&n) {
+            n = self.kids(n)[0];
+        }
+        if self.nk(n) != k::E_LIT
+            || self.tb.body.lit[n as usize] != concorde_check::ast::lit::INT
+            || self.tb.adj.contains_key(&n)
+        {
+            return None;
+        }
+        let val = self.tb.body.litval[n as usize];
+        let mask = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
+        let v = val & mask;
+        (v <= u32::MAX as u64).then_some(v as u32)
+    }
+
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
     pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
         self.arith_into(op, lt, l, rt, r, None)
@@ -339,6 +357,45 @@ impl Fx<'_, '_, '_> {
         let rt = self.ety(kids[1])?;
         if !(self.cx.is_scalar_ty(lt) && self.cx.is_scalar_ty(rt)) {
             return self.overloaded_binary(n, op, kids[0], kids[1], lt, rt);
+        }
+        // Direct immediate fast-path: emit `OP_ADDI`/`OP_SUBI` (unchecked `TY_I8..=TY_I64`, `imm <= u32::MAX`) and
+        // `OP_ANDI`/`OP_ORI` (`TY_I8..=TY_I64`, `imm < 65536`) without allocating a temp slot + `OP_CONST`.
+        if lt == rt
+            && matches!(op, k::B_ADD | k::B_SUB | k::B_BITAND | k::B_BITOR)
+            && let Some((ty, _)) = self.cx.tint(lt)
+            && ty <= TY_I64
+        {
+            let raw = self.tb.ty[kids[0] as usize];
+            let ovf = if raw != 0 && !self.cx.is_scalar_ty(raw) {
+                self.cx.user_ovf != self.cx.inh_ctx
+            } else {
+                self.cx.ovf
+            };
+            let (code, lim) = match op {
+                k::B_ADD if !ovf => (OP_ADDI, u32::MAX),
+                k::B_SUB if !ovf => (OP_SUBI, u32::MAX),
+                k::B_BITAND => (OP_ANDI, 65535),
+                k::B_BITOR => (OP_ORI, 65535),
+                _ => (0, 0),
+            };
+            if code != 0 {
+                if let Some(imm) = self.int_lit_u32(kids[1], ty).filter(|&v| v <= lim) {
+                    let (lv, _) = self.expr_t(kids[0])?;
+                    let l = self.sc(lv, ty)?;
+                    let d = self.take_sc_dest(n, ty);
+                    self.b.imm(code, ty, d, l, imm);
+                    return Ok(V::Sc(d, ty));
+                }
+                if op != k::B_SUB
+                    && let Some(imm) = self.int_lit_u32(kids[0], ty).filter(|&v| v <= lim)
+                {
+                    let (rv, _) = self.expr_t(kids[1])?;
+                    let r = self.sc(rv, ty)?;
+                    let d = self.take_sc_dest(n, ty);
+                    self.b.imm(code, ty, d, r, imm);
+                    return Ok(V::Sc(d, ty));
+                }
+            }
         }
         let (lv, _) = self.expr_t(kids[0])?;
         let (rv, _) = self.expr_t(kids[1])?;

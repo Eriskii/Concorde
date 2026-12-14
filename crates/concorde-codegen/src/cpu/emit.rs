@@ -136,15 +136,16 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
 }
 
 /// Emit op into `out` (its words, starting at op offset `w0`) with its stencil id (`Tables::stencil_id`) already
-/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`), forwarding `S_B`
-/// via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`), or forwarding a pointer into `x9` (`fwd_x9`: `mov x9, x0`).
-/// `pc0` is its virtual address.
+/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`), skipping the trailing
+/// store (`skip_store`), forwarding `S_B` via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`), or forwarding a pointer into
+/// `x9` (`fwd_x9`: `mov x9, x0`). `pc0` is its virtual address.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_op_id(
     x: &EmitCtx,
     op: &Op,
     id: u32,
     skip_first: bool,
+    skip_store: bool,
     mov_b: u32,
     fwd_x9: bool,
     out: &mut [u32],
@@ -181,16 +182,18 @@ pub fn emit_op_id(
             };
             n = 1;
         }
-        let s = match op.ty {
-            0 => 0,
-            1 => 1,
-            2 | 5 => 2,
-            _ => 3,
-        };
-        if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
-            bad = true;
+        if !skip_store {
+            let s = match op.ty {
+                0 => 0,
+                1 => 1,
+                2 | 5 => 2,
+                _ => 3,
+            };
+            if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
+                bad = true;
+            }
+            out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
         }
-        out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
     } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
         let n = op.b;
         if op.code == OP_COPYN {
@@ -233,24 +236,29 @@ pub fn emit_op_id(
             return OpStatus { no_stencil: true, bad: false, bad_id: false };
         }
         let skip = usize::from(skip_first);
+        let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
         let nw = ((info0 >> 16) & 0xFF) as usize;
+        let end_w = nw - skip_st;
         let nh = (info0 >> 24) as usize;
         let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
         if mov_b != 0 {
             out[0] = mov_b;
             out[1] = b[sw];
-            out[2..nw].copy_from_slice(&b[sw + 2..sw + nw]);
+            out[2..end_w].copy_from_slice(&b[sw + 2..sw + end_w]);
         } else if fwd_x9 {
             out[0] = 0xAA00_03E9;
-            out[1..nw].copy_from_slice(&b[sw + 1..sw + nw]);
+            out[1..end_w].copy_from_slice(&b[sw + 1..sw + end_w]);
         } else {
-            out[..nw - skip].copy_from_slice(&b[sw + skip..sw + nw]);
+            out[..end_w - skip].copy_from_slice(&b[sw + skip..sw + end_w]);
         }
         let hs = b[5] as usize + (info1 & 0xFFFF) as usize;
         for &h in &b[hs..hs + nh] {
             let wi = (h & 0xFF) as usize;
+            if wi >= end_w {
+                continue;
+            }
             let dst_i = if mov_b != 0 {
                 if wi == 1 {
                     continue;

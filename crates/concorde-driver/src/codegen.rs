@@ -10,10 +10,29 @@ use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
+fn cg_gpu_enabled(has_gpu: bool, build_script: bool, env: Option<&str>) -> bool {
+    if !has_gpu {
+        return false;
+    }
+    match env {
+        Some("cpu") => false,
+        Some("gpu") => true,
+        _ => !build_script,
+    }
+}
+
 /// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
 /// unless `CONCORDE_CG=cpu` selects the CPU twin.
 pub fn on_gpu() -> bool {
-    concorde_cpu::Capabilities::global().has_gpu() && !std::env::var("CONCORDE_CG").is_ok_and(|v| v == "cpu")
+    on_gpu_for(false)
+}
+
+/// Whether code generation runs on the GPU for a build (`build_script` defaults to CPU codegen unless `CONCORDE_CG=gpu`
+/// is set explicitly, so concurrent Cargo build scripts skip compiling the 3 Metal codegen libraries and stay off the
+/// GPU lock during lowering and codegen).
+pub fn on_gpu_for(build_script: bool) -> bool {
+    let env = std::env::var("CONCORDE_CG").ok();
+    cg_gpu_enabled(concorde_cpu::Capabilities::global().has_gpu(), build_script, env.as_deref())
 }
 
 /// Threads that look the imports up in libSystem.
@@ -271,4 +290,18 @@ pub fn compile(
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cg_gpu_enabled;
+
+    #[test]
+    fn build_script_defaults_to_cpu_codegen_and_honors_env() {
+        assert!(cg_gpu_enabled(true, false, None));
+        assert!(!cg_gpu_enabled(true, true, None));
+        assert!(cg_gpu_enabled(true, true, Some("gpu")));
+        assert!(!cg_gpu_enabled(true, false, Some("cpu")));
+        assert!(!cg_gpu_enabled(false, false, Some("gpu")));
+    }
 }

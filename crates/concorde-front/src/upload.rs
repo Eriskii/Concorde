@@ -147,18 +147,43 @@ impl TokBufs {
         Ok(self)
     }
 
-    /// Touches the first `n` tokens and `src` source bytes on a helper thread (during the expansion), so the copies
-    /// after it do not fault the pages in.
+    /// Touches the first `n` tokens and `src` source bytes on helper thread(s) during the expansion, so the copies
+    /// after it do not fault the pages in. Splits disjoint Metal buffers across two threads on wide machines to halve
+    /// prefault wall time with zero VM-object contention.
     pub fn prefault_async(self, n: usize, src: usize) -> PrefaultToks {
         let t = SendToks(self);
         PrefaultToks(std::thread::spawn(move || {
             let mut t = t;
             let b = &mut t.0;
-            touch(b.kind.as_mut_slice(), n);
-            for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
-                touch(c.as_mut_slice(), n);
+            let parallel = !concorde_cpu::is_beside()
+                && concorde_cpu::Capabilities::global().cpu_threads >= 8
+                && n >= (1 << 16);
+            if parallel {
+                let (aux, lo, hi, tok_ctx, kind, src_buf) = (
+                    b.aux.as_mut_slice(),
+                    b.lo.as_mut_slice(),
+                    b.hi.as_mut_slice(),
+                    b.tok_ctx.as_mut_slice(),
+                    b.kind.as_mut_slice(),
+                    b.src.as_mut_slice(),
+                );
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        for c in [aux, lo, hi] {
+                            touch(c, n);
+                        }
+                    });
+                    touch(tok_ctx, n);
+                    touch(kind, n);
+                    touch(src_buf, src);
+                });
+            } else {
+                touch(b.kind.as_mut_slice(), n);
+                for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
+                    touch(c.as_mut_slice(), n);
+                }
+                touch(b.src.as_mut_slice(), src);
             }
-            touch(b.src.as_mut_slice(), src);
             t
         }))
     }

@@ -44,26 +44,30 @@ pub struct PoolConfig {
 
 impl PoolConfig {
     pub fn new(threads: usize) -> Self {
-        Self { threads, ..Self::default() }
+        Self { threads, spin: default_spin(threads), ..Self::default() }
     }
 }
 
 impl Default for PoolConfig {
     fn default() -> Self {
+        let threads = crate::caps::Capabilities::global().cpu_threads;
         Self {
-            threads: crate::caps::Capabilities::global().cpu_threads,
+            threads,
             qos: Some(crate::qos::after_boot()),
-            spin: DEFAULT_SPIN,
+            spin: default_spin(threads),
             name: "concorde-cpu",
         }
     }
 }
 
-/// Idle workers park at once (after about 64 pauses): measured on std hello (`docs/SPEED.md`, "Memory"), parking at
-/// once costs no wall time against 20 ms of yielding and halves the process's system time; spinning longer only takes
-/// cores from the threads at work (several pools are idle at any time): 2 ms of spinning made the front 2.6 times
-/// slower.
-const DEFAULT_SPIN: Duration = Duration::ZERO;
+/// Short spin-before-park window for primary multi-core pools (`> 4` threads and not `beside`), eliminating 60–300 us
+/// kernel park/unpark wakeup latency across back-to-back CPU waves while dropping to 0% CPU after 180 us idle. Small
+/// pools (`<= 4` threads, e.g. concurrent Cargo `build_script_build`s) and `beside` pools park immediately.
+const ACTIVE_SPIN: Duration = Duration::from_micros(180);
+
+fn default_spin(threads: usize) -> Duration {
+    if threads > 4 && !crate::qos::is_beside() { ACTIVE_SPIN } else { Duration::ZERO }
+}
 
 /// `Shared::entry`: the job's generation (its low 31 bits) above `CLAIMED`, then `CLOSED`, then the count of workers
 /// inside a claimed job.
@@ -378,9 +382,12 @@ fn worker(s: Arc<Shared>, id: usize) {
             return;
         }
         // Spin (CPU pauses only: a yield is a system call, and yielding idle workers were 40-50% of the process's
-        // system time) for `spin`, reading the clock every 64 pauses, then park.
+        // system time) for `spin`, reading the clock every 64 pauses, then park. During GPU boot (`!boot_done()`),
+        // utility-class workers park immediately so they never contend with Metal device creation.
         spins = spins.wrapping_add(1);
-        if !spins.is_multiple_of(64) || idle_since.elapsed() < s.cfg.spin {
+        let spin_budget =
+            if s.cfg.qos == Some(Qos::Utility) && !crate::qos::boot_done() { Duration::ZERO } else { s.cfg.spin };
+        if !spins.is_multiple_of(64) || (spin_budget > Duration::ZERO && idle_since.elapsed() < spin_budget) {
             std::hint::spin_loop();
         } else {
             // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
@@ -411,5 +418,21 @@ impl Drop for Pool {
             h.thread().unpark();
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_spin_gates_on_thread_count_and_beside() {
+        crate::qos::set_beside(false);
+        assert_eq!(PoolConfig::new(8).spin, ACTIVE_SPIN);
+        assert_eq!(PoolConfig::new(4).spin, Duration::ZERO);
+        assert_eq!(PoolConfig::new(1).spin, Duration::ZERO);
+        crate::qos::set_beside(true);
+        assert_eq!(PoolConfig::new(8).spin, Duration::ZERO);
+        crate::qos::set_beside(false);
     }
 }

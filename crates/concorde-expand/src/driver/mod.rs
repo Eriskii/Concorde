@@ -36,7 +36,7 @@ pub use files::FileMeta;
 pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
-pub use stage::{DerivedLexed, StagePart, StagePlan};
+pub use stage::{DerivedLexed, DerivedTexts, StagePart, StagePlan};
 
 #[derive(Clone)]
 pub struct CrateInfo {

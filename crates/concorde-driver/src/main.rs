@@ -91,13 +91,15 @@ fn wants_gpu() -> bool {
             bs_caps.pinned = true;
             concorde_cpu::Capabilities::set_global(bs_caps);
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
-            // worker thread spawns. Setting these defaults (when unset) uses burst-locked GPU body parse (`Early`),
-            // `resolve`+`collect`+`body_paths`, and 0.9 ms GPU codegen while releasing `concorde-gpu.lock` across
-            // CPU lex, body macro rounds, check, and lowering.
+            // worker thread spawns. Setting these defaults (when unset) uses burst-locked GPU body parse (`Early`) +
+            // `resolve`+`collect`+`body_paths`, skips compiling the 3 Metal codegen libraries in `boot_specs()` (using
+            // CPU codegen instead), and releases `concorde-gpu.lock` across CPU lex, body macro rounds, check, and
+            // lowering.
             for (k, v) in [
                 ("CONCORDE_LOAD_LEX", "cpu"),
                 ("CONCORDE_CHECK_CPU_ONLY", "1"),
                 ("CONCORDE_DEFER_GPU_LOCK", "1"),
+                ("CONCORDE_CG", "cpu"),
             ] {
                 if std::env::var_os(k).is_none() {
                     unsafe { std::env::set_var(k, v) };

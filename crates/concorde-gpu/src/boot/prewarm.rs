@@ -45,10 +45,20 @@ struct State {
 /// One library being built, shared between the builder threads and whoever waits for it.
 pub(crate) struct LibBuild {
     label: String,
+    source_hash: u64,
     source: String,
     kernels: Vec<String>,
     state: Mutex<State>,
     ready: Condvar,
+}
+
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl LibBuild {
@@ -131,16 +141,26 @@ pub fn prewarm(specs: &[LibrarySpec]) {
 
 /// Like `prewarm`, returning the build of each spec (existing or new) in order.
 pub(crate) fn register(specs: &[LibrarySpec]) -> Vec<Arc<LibBuild>> {
+    let defer_lock = crate::guard::defer_process_lock();
     let mut reg = registry();
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
+        // Under `CONCORDE_DEFER_GPU_LOCK=1` (concurrent Cargo `build_script_build`s), `Awake` is never started,
+        // so skip compiling its shader library on boot threads.
+        if defer_lock && spec.label == crate::awake::SPEC.label {
+            continue;
+        }
         let source = combine(spec, "");
-        if let Some(b) = reg.all.iter().find(|b| b.label == spec.label && b.source == source) {
+        let source_hash = fnv64(source.as_bytes());
+        if let Some(b) =
+            reg.all.iter().find(|b| b.source_hash == source_hash && b.label == spec.label && b.source == source)
+        {
             out.push(b.clone());
             continue;
         }
         let b = Arc::new(LibBuild {
             label: spec.label.to_string(),
+            source_hash,
             source,
             kernels: spec.kernels.iter().map(|k| k.to_string()).collect(),
             state: Mutex::new(State::default()),
@@ -186,11 +206,21 @@ pub(super) fn device_failed(error: &str) {
     concorde_cpu::note_boot_done();
 }
 
+/// Non-blocking lookup of the boot build for this exact library `(label, source)`, if one was registered.
+pub(crate) fn find_build(label: &str, source: &str) -> Option<Arc<LibBuild>> {
+    let source_hash = fnv64(source.as_bytes());
+    registry()
+        .all
+        .iter()
+        .find(|b| b.source_hash == source_hash && b.label == label && b.source == source)
+        .cloned()
+}
+
 /// The finished (or still running, then waited for) build of the library with this label and source, if one was
 /// registered and succeeded.
+#[cfg(test)]
 pub(crate) fn adopt(label: &str, source: &str) -> Option<Built> {
-    let build = registry().all.iter().find(|b| b.label == label && b.source == source)?.clone();
-    build.wait().ok()
+    find_build(label, source)?.wait().ok()
 }
 
 fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {

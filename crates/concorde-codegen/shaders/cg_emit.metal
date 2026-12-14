@@ -88,14 +88,18 @@ kernel void cg_emit(
     constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: far_calls)
     device const uint*  op_live     [[buffer(9)]],
     device const uint*  block_head  [[buffer(10)]],
-    uint gid [[thread_position_in_grid]]
+    constant uint&      base_gid    [[buffer(11)]],
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint gid = base_gid + tid;
     if (gid >= counts.x) return;
     if ((counts.w & 1u) != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
     Op op = ops[gid];
     if ((counts.w & 2u) != 0u && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
         op.flags |= 1u;
     }
+    bool can_next = gid + 1u < counts.x && ((block_head[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) == 0u
+        && ((counts.w & 1u) == 0u || ((op_live[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) != 0u);
     uint w0 = op_off[gid];
     device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
     ulong pc0 = L[LF_TEXT_VM] + 4ul * w0;
@@ -123,9 +127,11 @@ kernel void cg_emit(
             out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u) : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u);
             n = 1u;
         }
-        uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
-        if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
-        out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+        if (!(can_next && can_skip_store(blob, op, ops[gid + 1u]))) {
+            uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
+            if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
+            out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+        }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         uint n = op.b;
         if (op.code == OP_COPYN) {
@@ -162,27 +168,30 @@ kernel void cg_emit(
         bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
             && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
         uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
+        uint skip_st = (can_next && can_skip_store(blob, op, ops[gid + 1u])) ? 1u : 0u;
         uint mov_b = (skip == 0u && can_prev) ? forward_b_mov(blob, ops[gid - 1u], op, id) : 0u;
         bool fwd_x9 = (skip == 0u && mov_b == 0u && can_prev) && can_forward_x9(blob, ops[gid - 1u], op, id);
         uint info0 = blob[blob[3] + 2u * id];
         uint info1 = blob[blob[3] + 2u * id + 1u];
         uint nw = (info0 >> 16) & 0xFFu;
+        uint end_w = nw - skip_st;
         uint nh = info0 >> 24;
         device const uint* sw = blob + blob[4] + (info0 & 0xFFFFu);
         if (mov_b != 0u) {
             out[0] = mov_b;
             out[1] = sw[0];
-            for (uint i = 2u; i < nw; i++) out[i] = sw[i];
+            for (uint i = 2u; i < end_w; i++) out[i] = sw[i];
         } else if (fwd_x9) {
             out[0] = 0xAA0003E9u;
-            for (uint i = 1u; i < nw; i++) out[i] = sw[i];
+            for (uint i = 1u; i < end_w; i++) out[i] = sw[i];
         } else {
-            for (uint i = skip; i < nw; i++) out[i - skip] = sw[i];
+            for (uint i = skip; i < end_w; i++) out[i - skip] = sw[i];
         }
         device const uint* hs = blob + blob[5] + (info1 & 0xFFFFu);
         for (uint i = 0; i < nh; i++) {
             uint h = hs[i];
             uint wi = h & 0xFFu;
+            if (wi >= end_w) continue;
             uint dst_i;
             if (mov_b != 0u) {
                 if (wi == 1u) continue;

@@ -36,17 +36,44 @@ impl Cols {
     }
 
     /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
+    /// Splits the seven disjoint Metal buffers across two threads on wide machines to halve prefault wall time
+    /// without VM-object lock contention.
     pub fn prefault(&mut self, n: usize) {
-        for c in [
-            &mut self.head,
-            &mut self.parent,
-            &mut self.size,
-            &mut self.tok_lo,
-            &mut self.tok_hi,
-            &mut self.payload,
-            &mut self.flags,
-        ] {
-            upload::touch(c.as_mut_slice(), n);
+        let parallel = !concorde_cpu::is_beside()
+            && concorde_cpu::Capabilities::global().cpu_threads >= 8
+            && n >= (1 << 16);
+        if parallel {
+            let (head, parent, size, tok_lo, tok_hi, payload, flags) = (
+                self.head.as_mut_slice(),
+                self.parent.as_mut_slice(),
+                self.size.as_mut_slice(),
+                self.tok_lo.as_mut_slice(),
+                self.tok_hi.as_mut_slice(),
+                self.payload.as_mut_slice(),
+                self.flags.as_mut_slice(),
+            );
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    for col in [tok_hi, payload, flags] {
+                        upload::touch(col, n);
+                    }
+                });
+                for col in [head, parent, size, tok_lo] {
+                    upload::touch(col, n);
+                }
+            });
+        } else {
+            for c in [
+                &mut self.head,
+                &mut self.parent,
+                &mut self.size,
+                &mut self.tok_lo,
+                &mut self.tok_hi,
+                &mut self.payload,
+                &mut self.flags,
+            ] {
+                upload::touch(c.as_mut_slice(), n);
+            }
         }
     }
 }

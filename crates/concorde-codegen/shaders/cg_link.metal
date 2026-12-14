@@ -98,9 +98,10 @@ kernel void cg_image_copy(
     device const uint4* regions [[buffer(1)]],
     device const ulong* L       [[buffer(2)]],
     device uint*        file    [[buffer(3)]],
-    constant uint2&     dims    [[buffer(4)]],   // x = blob words, y = region count
-    uint gid [[thread_position_in_grid]]
+    constant uint4&     dims    [[buffer(4)]],   // x = blob words, y = region count, z = base_gid
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint gid = dims.z + tid;
     if (gid >= dims.x) return;
     uint byte = gid * 4u;
     for (uint r = 0; r < dims.y; r++) {
@@ -149,10 +150,12 @@ inline void sha_block(thread uint* h, thread uint* w) {
 
 // One thread per 4 KiB page of [0, signature offset): SHA-256 into the CodeDirectory hash table.
 kernel void cg_sha_pages(
-    device uint*        file [[buffer(0)]],
-    device const ulong* L    [[buffer(1)]],
-    uint gid [[thread_position_in_grid]]
+    device uint*        file      [[buffer(0)]],
+    device const ulong* L         [[buffer(1)]],
+    constant uint&      base_page [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint gid = base_page + tid;
     ulong nslots = L[LF_NSLOTS];
     if (gid >= nslots) return;
     ulong code_limit = L[LF_SIG_OFF];

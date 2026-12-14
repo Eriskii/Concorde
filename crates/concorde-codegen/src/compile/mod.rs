@@ -112,6 +112,8 @@ pub struct Backend {
     /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
     stencil_steps: u64,
     far_threshold: u32,
+    /// Per-command-buffer GPU worst-case budget (ms) before splitting giant binaries across pipelined command buffers.
+    chunk_target_ms: f64,
     scratch: Mutex<Scratch>,
 }
 
@@ -192,8 +194,8 @@ fn is_near_call(op: &Op) -> bool {
 }
 
 /// Fills the 1-bit-per-op `op_live` mask and `block_head` bitset (from live ops' branch/landing-pad targets and live
-/// function starts) and returns tight live `(bound_words, max_copy, near_calls)`.
-fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -> (u64, u32, u64) {
+/// function starts) and returns tight live `(bound_words, max_copy, total_copy_chunks, near_calls)`.
+fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -> (u64, u32, u64, u64) {
     let ops = m.ops();
     let n = ops.len();
     let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
@@ -204,6 +206,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
     }
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
+    let mut copy_chunks = 0u64;
     let mut near_calls = 0u64;
     let mut scan_range = |lo: usize, hi: usize| {
         if lo >= hi {
@@ -214,6 +217,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             bound_words += op_bound(op) as u64;
             if op.code == OP_COPYN || op.code == OP_MEMCPY {
                 max_copy = max_copy.max(op.b);
+                copy_chunks += crate::ir::copy_chunks(op.b) as u64;
             } else if is_near_call(op) {
                 near_calls += 1;
             }
@@ -246,7 +250,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             }
         }
     }
-    (bound_words, max_copy, near_calls)
+    (bound_words, max_copy, copy_chunks, near_calls)
 }
 
 #[inline]
@@ -298,7 +302,7 @@ impl CompactMap {
 /// Compacts the kept prefix and live functions of `m` into `c_ops[..live_ops]`, remaps function starts into
 /// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, fills `bh` (1-bit-per-op
 /// `block_head` bitset for store-to-load forwarding in O(live) with zero dead-block scans), and computes tight
-/// `(bound_words, max_copy, near_calls)`.
+/// `(bound_words, max_copy, total_copy_chunks, near_calls)`.
 fn compact_live(
     m: &ModuleBuf,
     fs: &Funcs,
@@ -306,7 +310,7 @@ fn compact_live(
     c_ops: &mut [Op],
     c_func_first: &mut [u32],
     bh: &mut [u32],
-) -> (CompactMap, Vec<u32>, u64, u32, u64) {
+) -> (CompactMap, Vec<u32>, u64, u32, u64, u64) {
     let ops = m.ops();
     let n = ops.len();
     bh.fill(0);
@@ -339,6 +343,7 @@ fn compact_live(
     let mut c_blocks = Vec::with_capacity(live_ops / 4);
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
+    let mut copy_chunks = 0u64;
     let mut near_calls = 0u64;
     for &(lo, hi, clo) in &cmap.spans {
         let len = (hi - lo) as usize;
@@ -348,6 +353,7 @@ fn compact_live(
             bound_words += op_bound(op) as u64;
             if op.code == OP_COPYN || op.code == OP_MEMCPY {
                 max_copy = max_copy.max(op.b);
+                copy_chunks += crate::ir::copy_chunks(op.b) as u64;
             } else if is_near_call(op) {
                 near_calls += 1;
             }
@@ -432,7 +438,7 @@ fn compact_live(
             }
         }
     }
-    (cmap, c_blocks, bound_words, max_copy, near_calls)
+    (cmap, c_blocks, bound_words, max_copy, copy_chunks, near_calls)
 }
 
 impl Backend {
@@ -458,6 +464,7 @@ impl Backend {
                 stencils,
                 stencil_steps: stages::stencil_steps(STENCILS),
                 far_threshold: FAR_CALL_WORDS,
+                chunk_target_ms: 35.0,
                 scratch: Mutex::default(),
             },
             SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
@@ -468,6 +475,13 @@ impl Backend {
     /// with `flags & 7 == 0`) are promoted to far `adrp`/`add`/`blr` (`sub = 1`). Defaults to `FAR_CALL_WORDS` (128 MiB).
     pub fn far_call_threshold(mut self, words: u32) -> Self {
         self.far_threshold = words.max(1);
+        self
+    }
+
+    /// Per-command-buffer worst-case GPU budget (ms) before splitting giant binaries across pipelined command buffers.
+    /// Defaults to `35.0` ms (well under `concorde_gpu::safety::TARGET_MS = 50.0` ms).
+    pub fn chunk_budget_ms(mut self, ms: f64) -> Self {
+        self.chunk_target_ms = ms.clamp(0.05, concorde_gpu::safety::TARGET_MS);
         self
     }
 
@@ -542,72 +556,86 @@ impl Backend {
             });
             let prep = (|| -> Result<_, String> {
                 let t_buf = Instant::now();
-                let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls) = if compact {
-                    let f = fs.unwrap();
-                    let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
-                    let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
-                    let bh_words = live_ops.div_ceil(32).max(1);
-                    let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
-                    let (cmap, c_blocks, bw, mc, nc) = compact_live(
-                        m,
-                        f,
-                        live_ops,
-                        c_ops_buf.as_mut_slice(),
-                        c_ffo_buf.as_mut_slice(),
-                        &mut bh_buf.as_mut_slice()[..bh_words],
-                    );
-                    let nb = c_blocks.len();
-                    let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
-                    if nb > 0 {
-                        c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
-                    }
-                    let _ = ensure_cap(sc_op_live, ctx, 1)?;
-                    (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, nc)
-                } else if let Some(f) = fs {
-                    let words = n.div_ceil(32).max(1);
-                    let live_buf = ensure_cap(sc_op_live, ctx, words)?;
-                    let bh_buf = ensure_cap(sc_block_head, ctx, words)?;
-                    let (bw, mc, nc) = fill_live_bits(
-                        m,
-                        f,
-                        &mut live_buf.as_mut_slice()[..words],
-                        &mut bh_buf.as_mut_slice()[..words],
-                    );
-                    (None, n, n, m.n_blocks, true, bw, mc, nc)
-                } else {
-                    let bh_words = n.div_ceil(32).max(1);
-                    let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
-                    let bh = &mut bh_buf.as_mut_slice()[..bh_words];
-                    bh.fill(0);
-                    if n > 0 {
-                        bh[0] |= 1;
-                    }
-                    let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-                    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-                    for &o in ffo {
-                        if (o as usize) < n {
-                            set_bit(bh, o as usize);
+                let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, total_copy_chunks, near_calls) =
+                    if compact {
+                        let f = fs.unwrap();
+                        let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
+                        let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
+                        let bh_words = live_ops.div_ceil(32).max(1);
+                        let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
+                        let (cmap, c_blocks, bw, mc, cc, nc) = compact_live(
+                            m,
+                            f,
+                            live_ops,
+                            c_ops_buf.as_mut_slice(),
+                            c_ffo_buf.as_mut_slice(),
+                            &mut bh_buf.as_mut_slice()[..bh_words],
+                        );
+                        let nb = c_blocks.len();
+                        let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
+                        if nb > 0 {
+                            c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
                         }
-                    }
-                    let mut mc = 0u32;
-                    let mut nc = 0u64;
-                    for o in m.ops() {
-                        if o.code == OP_COPYN || o.code == OP_MEMCPY {
-                            mc = mc.max(o.b);
-                        } else if is_near_call(o) {
-                            nc += 1;
+                        let _ = ensure_cap(sc_op_live, ctx, 1)?;
+                        (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, cc, nc)
+                    } else if let Some(f) = fs {
+                        let words = n.div_ceil(32).max(1);
+                        let live_buf = ensure_cap(sc_op_live, ctx, words)?;
+                        let bh_buf = ensure_cap(sc_block_head, ctx, words)?;
+                        let (bw, mc, cc, nc) = fill_live_bits(
+                            m,
+                            f,
+                            &mut live_buf.as_mut_slice()[..words],
+                            &mut bh_buf.as_mut_slice()[..words],
+                        );
+                        (None, n, n, m.n_blocks, true, bw, mc, cc, nc)
+                    } else {
+                        let bh_words = n.div_ceil(32).max(1);
+                        let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
+                        let bh = &mut bh_buf.as_mut_slice()[..bh_words];
+                        bh.fill(0);
+                        if n > 0 {
+                            bh[0] |= 1;
                         }
-                        if let Some(bid) = crate::cpu::named_block(o)
-                            && let Some(&t) = orig_blocks.get(bid as usize)
-                            && (t as usize) < n
-                        {
-                            set_bit(bh, t as usize);
+                        let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+                        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+                        for &o in ffo {
+                            if (o as usize) < n {
+                                set_bit(bh, o as usize);
+                            }
                         }
-                    }
-                    let _ = ensure_cap(sc_op_live, ctx, 1)?;
-                    (None, n, n, m.n_blocks, false, m.bound_words, mc, nc)
-                };
-                Ok((cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls, t_buf.elapsed().as_secs_f64() * 1e3))
+                        let mut mc = 0u32;
+                        let mut cc = 0u64;
+                        let mut nc = 0u64;
+                        for o in m.ops() {
+                            if o.code == OP_COPYN || o.code == OP_MEMCPY {
+                                mc = mc.max(o.b);
+                                cc += crate::ir::copy_chunks(o.b) as u64;
+                            } else if is_near_call(o) {
+                                nc += 1;
+                            }
+                            if let Some(bid) = crate::cpu::named_block(o)
+                                && let Some(&t) = orig_blocks.get(bid as usize)
+                                && (t as usize) < n
+                            {
+                                set_bit(bh, t as usize);
+                            }
+                        }
+                        let _ = ensure_cap(sc_op_live, ctx, 1)?;
+                        (None, n, n, m.n_blocks, false, m.bound_words, mc, cc, nc)
+                    };
+                Ok((
+                    cmap,
+                    n_ops,
+                    n_scan,
+                    n_blocks,
+                    gpu_strip,
+                    bound_words,
+                    max_copy,
+                    total_copy_chunks,
+                    near_calls,
+                    t_buf.elapsed().as_secs_f64() * 1e3,
+                ))
             })();
             let (img, image_ms) = h.join().expect("image template thread panicked");
             (img, image_ms, prep)
@@ -616,7 +644,8 @@ impl Backend {
         if let Some(e) = &img.error {
             return Err(e.clone());
         }
-        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls, prep_ms) = prep_res?;
+        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, total_copy_chunks, near_calls, prep_ms) =
+            prep_res?;
         let t_buf = Instant::now();
 
         let sizes = ensure_cap(sc_sizes, ctx, n_scan.max(1))?;
@@ -654,40 +683,77 @@ impl Backend {
         };
         tm.buffers_ms = prep_ms + t_buf.elapsed().as_secs_f64() * 1e3;
 
+        let budget = self.chunk_target_ms.min(concorde_gpu::safety::TARGET_MS);
         // If the module could reach `far_threshold` (128 MiB by default), measure and scan once to check whether
         // actual `.text` words cross the ARM64 `BL` range and need `sub = 1` far calls (`adrp`/`add`/`blr`, +-4 GiB).
         // Modules below `far_threshold` stay on the 1-command-buffer fast path with zero extra overhead.
         let (bound_words, far_calls, pre_measured) = if n_ops > 0 && bound_words >= self.far_threshold as u64 {
             let probe_ms = stages::measure_scan_worst_ms(n_ops, live_ops);
-            if probe_ms > concorde_gpu::safety::TARGET_MS {
-                let _ = std::fs::remove_file(path);
-                return Err(format!(
-                    "codegen: the module ({n_ops} ops) could take {probe_ms:.0} ms of GPU time in measure+scan, \
-                     over the {} ms limit (docs/GPU-SAFETY.md)",
-                    concorde_gpu::safety::TARGET_MS
-                ));
-            }
             let ops_ref = if compact { sc_c_ops.as_ref().unwrap() } else { ops_view.as_ref().unwrap_or(&m.ops) };
             let t_enc = Instant::now();
-            let b = ctx.begin_batch()?;
-            self.encode_measure_scan(
-                ctx,
-                ops_ref,
-                &*sizes,
-                &*op_off,
-                &*total,
-                &*status,
-                sc_op_live.as_ref().unwrap(),
-                sc_block_head.as_ref().unwrap(),
-                n_ops,
-                n_scan,
-                gpu_strip,
-                false,
-                &b,
-            )?;
+            let mut probe_pending = Vec::new();
+            if probe_ms <= budget {
+                concorde_gpu::safety::check_budget("cg_measure_scan", probe_ms)?;
+                let b = ctx.begin_batch()?;
+                self.encode_measure_scan(
+                    ctx,
+                    ops_ref,
+                    &*sizes,
+                    &*op_off,
+                    &*total,
+                    &*status,
+                    sc_op_live.as_ref().unwrap(),
+                    sc_block_head.as_ref().unwrap(),
+                    n_ops,
+                    n_scan,
+                    gpu_strip,
+                    false,
+                    &b,
+                )?;
+                probe_pending.push(b.commit());
+            } else {
+                let probe_res: Result<(), String> = (|| {
+                    let m_cap = stages::chunk_cap(budget, 6, 6);
+                    let mut lo = 0usize;
+                    while lo < n_ops {
+                        let hi = (lo + m_cap).min(n_ops);
+                        concorde_gpu::safety::check_budget("cg_measure", stages::steps_ms((hi - lo) as u64 * 6, 6))?;
+                        let b = ctx.begin_batch()?;
+                        self.encode_measure_range(
+                            ctx,
+                            ops_ref,
+                            &*sizes,
+                            &*status,
+                            sc_op_live.as_ref().unwrap(),
+                            sc_block_head.as_ref().unwrap(),
+                            n_ops,
+                            gpu_strip,
+                            false,
+                            lo,
+                            hi - lo,
+                            &b,
+                        );
+                        probe_pending.push(b.commit());
+                        lo = hi;
+                    }
+                    concorde_gpu::safety::check_budget("cg_scan", stages::steps_ms(n_scan as u64 * 3, 9))?;
+                    let b = ctx.begin_batch()?;
+                    concorde_gpu::scan::encode_scan_u32_total(ctx, &b, &*sizes, &*op_off, &*total, n_scan)?;
+                    probe_pending.push(b.commit());
+                    Ok(())
+                })();
+                if let Err(e) = probe_res {
+                    for p in probe_pending {
+                        let _ = p.wait();
+                    }
+                    return Err(e);
+                }
+            }
             tm.encode_ms += t_enc.elapsed().as_secs_f64() * 1e3;
             let t_gpu = Instant::now();
-            tm.gpu_busy_ms += b.commit().wait()?;
+            for p in probe_pending {
+                tm.gpu_busy_ms += p.wait()?;
+            }
             tm.gpu_wall_ms += t_gpu.elapsed().as_secs_f64() * 1e3;
             let exact = total.as_slice()[0];
             if exact >= self.far_threshold {
@@ -783,29 +849,163 @@ impl Backend {
             strip: gpu_strip,
             far_calls,
         };
-        // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
-        // for that is an error naming the limit.
-        let worst = stages::worst_ms(&bufs, n_ops, live_ops, self.stencil_steps, bound, max_copy, zero_words);
-        if worst > concorde_gpu::safety::TARGET_MS {
-            let _ = std::fs::remove_file(path);
-            return Err(format!(
-                "codegen: the module ({n_ops} ops, {bound} bytes) could take {worst:.0} ms of GPU time in one command buffer, \
-                 over the {} ms limit (docs/GPU-SAFETY.md)",
-                concorde_gpu::safety::TARGET_MS
-            ));
-        }
-        tm.worst_ms = worst;
-        let b = ctx.begin_batch()?;
-        if zero_words > 0 {
-            concorde_gpu::ops::encode_fill_u32(ctx, &b, &bufs.out.reinterpret::<u32>(), zero_words as usize, 0)?;
-        }
-        let run_stages = if pre_measured { &Stage::ALL[2..] } else { &Stage::ALL[..] };
-        for &st in run_stages {
-            self.encode(ctx, m, &bufs, st, &b)?;
+        // Normal modules fit in one command buffer (<= `budget`, default 35 ms, well under `TARGET_MS = 50 ms`).
+        // Giant binaries (e.g. 183-690 MB 380-crate Bevy) automatically pipeline across chunked command buffers, each
+        // verified <= `TARGET_MS` before commit (docs/GPU-SAFETY.md).
+        let worst =
+            stages::worst_ms(&bufs, n_ops, live_ops, self.stencil_steps, 2 * total_copy_chunks, max_copy, zero_words);
+        let mut pending = Vec::new();
+        if worst <= budget {
+            concorde_gpu::safety::check_budget("codegen", worst)?;
+            tm.worst_ms = worst;
+            let b = ctx.begin_batch()?;
+            if zero_words > 0 {
+                concorde_gpu::ops::encode_fill_u32(ctx, &b, &bufs.out.reinterpret::<u32>(), zero_words as usize, 0)?;
+            }
+            let run_stages = if pre_measured { &Stage::ALL[2..] } else { &Stage::ALL[..] };
+            for &st in run_stages {
+                self.encode(ctx, m, &bufs, st, &b)?;
+            }
+            pending.push(b.commit());
+        } else {
+            let mut max_cb_ms = 0.0f64;
+            let res: Result<(), String> = (|| {
+                let mut submit = |label: &str, cb_ms: f64, b: concorde_gpu::CommandBatch| -> Result<(), String> {
+                    concorde_gpu::safety::check_budget(label, cb_ms)?;
+                    max_cb_ms = max_cb_ms.max(cb_ms);
+                    pending.push(b.commit());
+                    Ok(())
+                };
+                if !pre_measured {
+                    let m_cap = stages::chunk_cap(budget, 6, 6);
+                    let mut lo = 0usize;
+                    while lo < n_ops {
+                        let hi = (lo + m_cap).min(n_ops);
+                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 6);
+                        let b = ctx.begin_batch()?;
+                        self.encode_measure_range(
+                            ctx,
+                            bufs.ops,
+                            bufs.sizes,
+                            bufs.status,
+                            bufs.op_live,
+                            bufs.block_head,
+                            n_ops,
+                            bufs.strip,
+                            bufs.far_calls,
+                            lo,
+                            hi - lo,
+                            &b,
+                        );
+                        submit("cg_measure", cb_ms, b)?;
+                        lo = hi;
+                    }
+                    let scan_ms = stages::steps_ms(n_scan as u64 * 3, 9);
+                    let b = ctx.begin_batch()?;
+                    self.encode(ctx, m, &bufs, Stage::Scan, &b)?;
+                    submit("cg_scan", scan_ms, b)?;
+                }
+                {
+                    let head_ms = stages::steps_ms(zero_words + bufs.n_patches as u64 * 4 + 16, 16);
+                    let b = ctx.begin_batch()?;
+                    if zero_words > 0 {
+                        concorde_gpu::ops::encode_fill_u32(
+                            ctx,
+                            &b,
+                            &bufs.out.reinterpret::<u32>(),
+                            zero_words as usize,
+                            0,
+                        )?;
+                    }
+                    self.encode(ctx, m, &bufs, Stage::Layout, &b)?;
+                    self.encode(ctx, m, &bufs, Stage::ImagePatch, &b)?;
+                    submit("cg_layout", head_ms, b)?;
+                }
+                let copy_words = blob_len / 4;
+                if copy_words > 0 {
+                    let c_cap = stages::chunk_cap(budget, 6, 48);
+                    let mut lo = 0usize;
+                    while lo < copy_words {
+                        let hi = (lo + c_cap).min(copy_words);
+                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 48);
+                        let b = ctx.begin_batch()?;
+                        self.encode_image_copy_range(ctx, &bufs, lo, hi - lo, &b);
+                        submit("cg_image_copy", cb_ms, b)?;
+                        lo = hi;
+                    }
+                }
+                if n_ops > 0 {
+                    let emit_per_op = 5 + self.stencil_steps;
+                    let emit_long = ((max_copy >> 5) as u64 + 7).max(emit_per_op);
+                    let e_cap = stages::chunk_cap(budget, emit_per_op, emit_long);
+                    let ops_slice = bufs.ops.as_slice();
+                    let mut lo = 0usize;
+                    while lo < n_ops {
+                        let (hi, c_steps) = if total_copy_chunks > 0 {
+                            let max_steps = stages::budget_steps(budget, emit_long);
+                            let mut hi = lo;
+                            let mut steps = 0u64;
+                            while hi < n_ops && hi - lo < e_cap {
+                                let op = &ops_slice[hi];
+                                let add = emit_per_op
+                                    + if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                                        2 * crate::ir::copy_chunks(op.b) as u64
+                                    } else {
+                                        0
+                                    };
+                                if hi > lo && steps + add > max_steps {
+                                    break;
+                                }
+                                steps += add;
+                                hi += 1;
+                            }
+                            (hi, steps)
+                        } else {
+                            let hi = (lo + e_cap).min(n_ops);
+                            (hi, (hi - lo) as u64 * emit_per_op)
+                        };
+                        let cb_ms = stages::steps_ms(c_steps, emit_long);
+                        let b = ctx.begin_batch()?;
+                        self.encode_emit_range(ctx, m, &bufs, lo, hi - lo, &b);
+                        submit("cg_emit", cb_ms, b)?;
+                        lo = hi;
+                    }
+                }
+                if bufs.n_relocs > 0 || bufs.n_unwind > 0 {
+                    let ru_ms = stages::steps_ms(bufs.n_relocs as u64 * 3 + bufs.n_unwind as u64 * 12, 12);
+                    let b = ctx.begin_batch()?;
+                    self.encode(ctx, m, &bufs, Stage::Reloc, &b)?;
+                    self.encode(ctx, m, &bufs, Stage::Unwind, &b)?;
+                    submit("cg_reloc_unwind", ru_ms, b)?;
+                }
+                if bufs.out_pages > 0 {
+                    let s_cap = stages::chunk_cap(budget, 66, 66);
+                    let mut lo = 0usize;
+                    while lo < bufs.out_pages {
+                        let hi = (lo + s_cap).min(bufs.out_pages);
+                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 66, 66);
+                        let b = ctx.begin_batch()?;
+                        self.encode_sha_range(ctx, &bufs, lo, hi - lo, &b);
+                        submit("cg_sha_pages", cb_ms, b)?;
+                        lo = hi;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                for p in pending {
+                    let _ = p.wait();
+                }
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+            tm.worst_ms = max_cb_ms;
         }
         tm.encode_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        tm.gpu_busy_ms += b.commit().wait()?;
+        for p in pending {
+            tm.gpu_busy_ms += p.wait()?;
+        }
         tm.gpu_wall_ms += t.elapsed().as_secs_f64() * 1e3;
 
         let st = status.as_slice();
@@ -839,9 +1039,20 @@ impl Backend {
             if touch {
                 // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
                 // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
-                let base = out.buffer().raw().contents().as_ptr().cast::<u8>();
-                for off in (0..file_size).step_by(16384) {
-                    unsafe { AtomicU8::from_ptr(base.add(off)).fetch_or(0, Ordering::Relaxed) };
+                let base = out.buffer().raw().contents().as_ptr().cast::<u8>() as usize;
+                let pages = file_size.div_ceil(16384);
+                if pages >= 256 {
+                    crate::cpu::par_chunks(concorde_cpu::shared_pool(), pages, 256, &|lo, hi| {
+                        let p = base as *mut u8;
+                        for pg in lo..hi {
+                            unsafe { AtomicU8::from_ptr(p.add(pg * 16384)).fetch_or(0, Ordering::Relaxed) };
+                        }
+                    });
+                } else {
+                    let p = base as *mut u8;
+                    for pg in 0..pages {
+                        unsafe { AtomicU8::from_ptr(p.add(pg * 16384)).fetch_or(0, Ordering::Relaxed) };
+                    }
                 }
             }
             tm.touch_ms = t.elapsed().as_secs_f64() * 1e3;

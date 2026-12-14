@@ -78,7 +78,7 @@ pub(crate) fn generate(
     cfg: &Cfg,
     sc: &mut Score,
     cr: &Crates<'_>,
-    world: concorde_front::World,
+    mut world: concorde_front::World,
     mut lowered: Lowered,
     tables: (concorde_check::facts::Facts, concorde_ty::solve_cpu::World),
     mut typed_out: Option<HostTyped>,
@@ -89,6 +89,18 @@ pub(crate) fn generate(
     let (facts, sworld) = tables;
     let prior = lowered.ls.prior.take().filter(|_| keep);
     let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
+    if !keep && !cfg.pm_host {
+        // Top-level one-shot CLI process exits right after `main()`: shut down any proc-macro host handles cleanly,
+        // run `codegen` with zero background teardown-thread memory contention, and let the OS reclaim pure in-memory
+        // arenas on exit.
+        drop(world.ex.pm.take());
+        let (mut gpu, rest) = world.into_parts();
+        let Teardown { bodies, fn_by_tok } = teardown;
+        let r = codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake);
+        std::mem::forget((bodies, rest, sworld, facts, fn_by_tok, lowered));
+        r?;
+        return Ok((None, None));
+    }
     let (mut gpu, rest) = world.into_parts();
     let (kept, drop_rest) = if keep {
         (Some(rest.into_front()), None)
@@ -113,14 +125,23 @@ pub(crate) fn generate(
     Ok((kept, typed_out))
 }
 
-/// Drops `world`, `sworld`, and `teardown` in parallel on scoped threads (used when borrowck overlapped across
-/// `codegen` and kept `world`/`sworld` live until after `codegen` finished).
-pub(crate) fn drop_all_parallel(
+/// Finishes teardown after `codegen` when borrowck overlapped across it: frees in parallel on in-process host builds
+/// (`free_arenas`), or shuts down any proc-macro host handles and forgets pure in-memory arenas on one-shot CLI exit.
+pub(crate) fn finish_teardown(
     threads: usize,
-    world: concorde_front::World,
+    free_arenas: bool,
+    mut world: concorde_front::World,
+    facts: concorde_check::facts::Facts,
     sworld: concorde_ty::solve_cpu::World,
+    lowered: Lowered,
     teardown: Teardown,
 ) {
+    if !free_arenas {
+        drop(world.ex.pm.take());
+        let (_gpu, rest) = world.into_parts();
+        std::mem::forget((rest, sworld, facts, teardown, lowered));
+        return;
+    }
     let (_gpu, rest) = world.into_parts();
     let drop_rest = DropRest(rest);
     let Teardown { bodies, fn_by_tok } = teardown;
@@ -129,6 +150,7 @@ pub(crate) fn drop_all_parallel(
         scope.spawn(move || drop_rest.free());
         scope.spawn(move || drop((sworld, fn_by_tok)));
     });
+    drop((facts, lowered));
 }
 
 /// Code generation, link and signature of the `lowered` module into `cfg.out`, with the scoreboard's account of
@@ -201,7 +223,7 @@ pub(crate) fn codegen(
                 &mut runs,
                 gpu,
                 undo,
-                crate::codegen::on_gpu(),
+                crate::codegen::on_gpu_for(cfg.build_script),
             )?;
             rejected.extend(cg_rej);
             Ok::<_, String>((rejected, t_imports, runs, used_gpu))

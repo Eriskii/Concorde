@@ -131,3 +131,22 @@ inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_
     uint slot = (cx9 == 1u) ? curr.a : curr.d;
     return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
 }
+
+// Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
+// consumes `r0` via `can_forward` AND either tears down the frame (`ow == 3`: `OP_RETI`) or unconditionally overwrites
+// `[sp, #d]` with >= width without reading `[sp, #d]` via `S_B` (twin: `Tables::can_skip_store`).
+inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
+    if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
+    uint next_id = stencil_id(blob, next);
+    if (!can_forward(blob, curr, next, next_id)) return false;
+    uint info1 = blob[blob[3] + 2u * next_id + 1u];
+    uint ow = (info1 >> 27) & 3u;
+    if (ow == 0u) return false;
+    if (ow == 3u) return true;
+    if (next.d != curr.d) return false;
+    if (ow == 1u) return true;
+    uint cons = (info1 >> 19) & 7u;
+    ulong sz = 1ul << fwd_scale(cons);
+    ulong nb = ulong(next.b), cd = ulong(curr.d);
+    return nb + sz <= cd || nb >= cd + sz;
+}

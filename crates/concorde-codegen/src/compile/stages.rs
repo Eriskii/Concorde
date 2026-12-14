@@ -75,6 +75,35 @@ pub(super) struct Bufs<'a> {
 
 impl Backend {
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_measure_range(
+        &self,
+        ctx: &MetalContext,
+        ops: &GpuBuffer<crate::ir::Op>,
+        sizes: &GpuBuffer<u32>,
+        status: &GpuBuffer<u32>,
+        op_live: &GpuBuffer<u32>,
+        block_head: &GpuBuffer<u32>,
+        n_ops: usize,
+        strip: bool,
+        far_calls: bool,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let flags = (strip as u32) | ((far_calls as u32) << 1);
+        let p = ctx.pipeline("cg_measure");
+        b.bind_pipeline(p);
+        b.set_buffer(0, ops);
+        b.set_buffer(1, &self.stencils);
+        b.set_buffer(2, sizes);
+        b.set_buffer(3, status);
+        b.set_bytes(4, &[n_ops as u32, flags, base_gid as u32, 0u32]);
+        b.set_buffer(5, op_live);
+        b.set_buffer(6, block_head);
+        b.dispatch_threads(count, tg(p));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_measure_scan(
         &self,
         ctx: &MetalContext,
@@ -91,18 +120,69 @@ impl Backend {
         far_calls: bool,
         b: &CommandBatch,
     ) -> Result<(), String> {
-        let flags = (strip as u32) | ((far_calls as u32) << 1);
-        let p = ctx.pipeline("cg_measure");
-        b.bind_pipeline(p);
-        b.set_buffer(0, ops);
-        b.set_buffer(1, &self.stencils);
-        b.set_buffer(2, sizes);
-        b.set_buffer(3, status);
-        b.set_bytes(4, &[n_ops as u32, flags]);
-        b.set_buffer(5, op_live);
-        b.set_buffer(6, block_head);
-        b.dispatch_threads(n_ops, tg(p));
+        self.encode_measure_range(ctx, ops, sizes, status, op_live, block_head, n_ops, strip, far_calls, 0, n_ops, b);
         concorde_gpu::scan::encode_scan_u32_total(ctx, b, sizes, op_off, total, n_scan)
+    }
+
+    pub(super) fn encode_image_copy_range(
+        &self,
+        ctx: &MetalContext,
+        x: &Bufs,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_image_copy");
+        b.bind_pipeline(p);
+        b.set_buffer(0, x.imgbuf);
+        b.set_buffer_offset(1, x.imgbuf, x.regions_off);
+        b.set_buffer(2, x.layout);
+        b.set_buffer(3, x.out);
+        b.set_bytes(4, &[(x.blob_len / 4) as u32, x.n_regions as u32, base_gid as u32, 0u32]);
+        b.dispatch_threads(count, tg(p));
+    }
+
+    pub(super) fn encode_emit_range(
+        &self,
+        ctx: &MetalContext,
+        m: &ModuleBuf,
+        x: &Bufs,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
+        let p = ctx.pipeline("cg_emit");
+        b.bind_pipeline(p);
+        b.set_buffer(0, x.ops);
+        b.set_buffer(1, x.op_off);
+        b.set_buffer(2, &self.stencils);
+        b.set_buffer(3, x.block_first);
+        b.set_buffer(4, x.func_first);
+        b.set_buffer(5, x.layout);
+        b.set_buffer(6, x.out);
+        b.set_buffer(7, x.status);
+        b.set_bytes(8, &[x.n_ops as u32, m.n_funcs as u32, x.n_blocks as u32, flags]);
+        b.set_buffer(9, x.op_live);
+        b.set_buffer(10, x.block_head);
+        b.set_bytes(11, &(base_gid as u32));
+        b.dispatch_threads(count, tg(p));
+    }
+
+    pub(super) fn encode_sha_range(
+        &self,
+        ctx: &MetalContext,
+        x: &Bufs,
+        base_page: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_sha_pages");
+        b.bind_pipeline(p);
+        b.set_buffer(0, x.out);
+        b.set_buffer(1, x.layout);
+        b.set_bytes(2, &(base_page as u32));
+        b.dispatch_threads(count, tg(p));
     }
 
     pub(super) fn encode(
@@ -116,17 +196,9 @@ impl Backend {
         let n = x.n_ops;
         match stage {
             Stage::Measure => {
-                let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
-                let p = ctx.pipeline("cg_measure");
-                b.bind_pipeline(p);
-                b.set_buffer(0, x.ops);
-                b.set_buffer(1, &self.stencils);
-                b.set_buffer(2, x.sizes);
-                b.set_buffer(3, x.status);
-                b.set_bytes(4, &[n as u32, flags]);
-                b.set_buffer(5, x.op_live);
-                b.set_buffer(6, x.block_head);
-                b.dispatch_threads(n, tg(p));
+                self.encode_measure_range(
+                    ctx, x.ops, x.sizes, x.status, x.op_live, x.block_head, n, x.strip, x.far_calls, 0, n, b,
+                );
             }
             Stage::Scan => {
                 concorde_gpu::scan::encode_scan_u32_total(ctx, b, x.sizes, x.op_off, x.total, x.n_scan)?;
@@ -150,31 +222,10 @@ impl Backend {
                 b.dispatch_threads(x.n_patches, tg(p));
             }
             Stage::ImageCopy => {
-                let p = ctx.pipeline("cg_image_copy");
-                b.bind_pipeline(p);
-                b.set_buffer(0, x.imgbuf);
-                b.set_buffer_offset(1, x.imgbuf, x.regions_off);
-                b.set_buffer(2, x.layout);
-                b.set_buffer(3, x.out);
-                b.set_bytes(4, &[(x.blob_len / 4) as u32, x.n_regions as u32]);
-                b.dispatch_threads(x.blob_len / 4, tg(p));
+                self.encode_image_copy_range(ctx, x, 0, x.blob_len / 4, b);
             }
             Stage::Emit => {
-                let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
-                let p = ctx.pipeline("cg_emit");
-                b.bind_pipeline(p);
-                b.set_buffer(0, x.ops);
-                b.set_buffer(1, x.op_off);
-                b.set_buffer(2, &self.stencils);
-                b.set_buffer(3, x.block_first);
-                b.set_buffer(4, x.func_first);
-                b.set_buffer(5, x.layout);
-                b.set_buffer(6, x.out);
-                b.set_buffer(7, x.status);
-                b.set_bytes(8, &[n as u32, m.n_funcs as u32, x.n_blocks as u32, flags]);
-                b.set_buffer(9, x.op_live);
-                b.set_buffer(10, x.block_head);
-                b.dispatch_threads(n, tg(p));
+                self.encode_emit_range(ctx, m, x, 0, n, b);
             }
             // Rebase fixups: one thread per record, after layout and after the data image was copied.
             Stage::Reloc => {
@@ -206,11 +257,7 @@ impl Backend {
             }
             // One thread per 4 KiB page, sized for the worst case; threads past the real page count exit.
             Stage::Sha => {
-                let p = ctx.pipeline("cg_sha_pages");
-                b.bind_pipeline(p);
-                b.set_buffer(0, x.out);
-                b.set_buffer(1, x.layout);
-                b.dispatch_threads(x.out_pages, tg(p));
+                self.encode_sha_range(ctx, x, 0, x.out_pages, b);
             }
         }
         Ok(())
@@ -277,39 +324,52 @@ pub(super) fn stencil_steps(blob: &[u8]) -> u64 {
     (info..words).step_by(2).map(|i| ((w(i) >> 16) & 0xFF) as u64 + 2 * (w(i) >> 24) as u64).max().unwrap_or(0)
 }
 
-/// Worst-case GPU time (ms) for a Measure + Scan pre-pass when checking whether `.text >= FAR_CALL_WORDS`.
-pub(super) fn measure_scan_worst_ms(n_ops: usize, live_ops: usize) -> f64 {
+/// Worst-case GPU time (ms) from total throughput steps and single-thread latency steps.
+pub(super) fn steps_ms(steps: u64, longest_steps: u64) -> f64 {
     use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
-    let dead_ops = n_ops.saturating_sub(live_ops) as u64;
-    let steps = live_ops as u64 * (6 + 3) + dead_ops * 6;
-    steps as f64 / STEPS_PER_US / 1e3 + 9.0 * STEP_NS / 1e6
+    steps as f64 / STEPS_PER_US / 1e3 + longest_steps as f64 * STEP_NS / 1e6
 }
 
-/// The command buffer's worst case in milliseconds by construction (docs/GPU-SAFETY.md): per op `cg_measure` (5 steps),
-/// the scan (3) and `cg_emit` (4 plus the largest stencil's steps); the copies of `COPYN` and `MEMCPY` write at most the
-/// words of the file (`file_bytes`, its bound); 6 steps per image word, 66 per page hashed, 3 per relocation, 12 per
-/// unwind record (two loads, at most 8 byte stores). The longest
-/// threads, one per stage in a row: the module's largest copy (`max_copy` bytes: 32 at a time, then at most 7 smaller
-/// moves) or the largest stencil in `cg_emit`, a page in `cg_sha_pages`, a few steps in the rest.
+/// Throughput steps available in a command buffer of `budget_ms` after subtracting `longest_steps` latency.
+pub(super) fn budget_steps(budget_ms: f64, longest_steps: u64) -> u64 {
+    use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
+    let lat_ms = longest_steps as f64 * STEP_NS / 1e6;
+    ((budget_ms - lat_ms).max(0.0) * STEPS_PER_US * 1e3) as u64
+}
+
+/// Maximum items (>= 1) fitting in `budget_ms` at `steps_per_item` throughput and `longest_steps` latency.
+pub(super) fn chunk_cap(budget_ms: f64, steps_per_item: u64, longest_steps: u64) -> usize {
+    (budget_steps(budget_ms, longest_steps) / steps_per_item.max(1)).max(1) as usize
+}
+
+/// Worst-case GPU time (ms) for a Measure + Scan pre-pass when checking whether `.text >= FAR_CALL_WORDS`.
+pub(super) fn measure_scan_worst_ms(n_ops: usize, live_ops: usize) -> f64 {
+    let dead_ops = n_ops.saturating_sub(live_ops) as u64;
+    let steps = live_ops as u64 * (6 + 3) + dead_ops * 6;
+    steps_ms(steps, 9)
+}
+
+/// The command buffer's worst case in milliseconds by construction (docs/GPU-SAFETY.md): per op `cg_measure` (6 steps),
+/// the scan (3) and `cg_emit` (5 plus the largest stencil's steps); `COPYN`/`MEMCPY` write `copy_steps` exact copy-loop
+/// steps; 6 steps per image word, 66 per page hashed, 3 per relocation, 12 per unwind record.
 pub(super) fn worst_ms(
     x: &Bufs,
     n_ops: usize,
     live_ops: usize,
     stencil_steps: u64,
-    file_bytes: u64,
+    copy_steps: u64,
     max_copy: u32,
     zero_words: u64,
 ) -> f64 {
-    use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
     let dead_ops = n_ops.saturating_sub(live_ops) as u64;
     let steps = live_ops as u64 * (6 + 3 + 5 + stencil_steps)
         + dead_ops * 6
         + zero_words
-        + file_bytes / 8
+        + copy_steps
         + (x.blob_len / 4) as u64 * 6
         + x.out_pages as u64 * 66
         + x.n_relocs as u64 * 3
         + x.n_unwind as u64 * 12;
     let longest = ((max_copy >> 5) as u64 + 7).max(5 + stencil_steps) + 66 + 6 * 8 + 12;
-    steps as f64 / STEPS_PER_US / 1e3 + longest as f64 * STEP_NS / 1e6
+    steps_ms(steps, longest)
 }

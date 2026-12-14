@@ -105,7 +105,9 @@ pub struct Shared {
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
     pub consts: Stripes<crate::ceval_share::Shared>,
-    /// Resolved trait instances whose input and output arguments lie in the shared prefix, by `[item, args..]`.
+    /// Zero-alloc 64-stripe shared cache for 0-arg and 1-arg base trait instances (`((item as u64) << 32) | arg0`).
+    pub base_instances: StripesU64<concorde_ty::solve_cpu::Instance>,
+    /// Resolved multi-arg trait instances whose input and output arguments lie in the shared prefix, by `[item, args..]`.
     pub instances: Stripes<concorde_ty::solve_cpu::Instance>,
     /// Diagnostic origin chain for any instance queued with an unresolved `tk::INFER` type argument (`cx.rs`).
     /// Never locked on normal concrete builds.
@@ -145,6 +147,34 @@ impl<V: Clone> Stripes<V> {
     }
 }
 
+/// A map from `u64` keys to values in 64 cache-line-aligned stripes (zero heap key allocation).
+pub struct StripesU64<V> {
+    stripes: Box<[StripeU64<V>]>,
+}
+
+#[repr(align(128))]
+struct StripeU64<V>(std::sync::Mutex<crate::FxMap<u64, V>>);
+
+impl<V: Clone> StripesU64<V> {
+    fn new() -> StripesU64<V> {
+        StripesU64 { stripes: (0..STRIPES).map(|_| StripeU64(Default::default())).collect() }
+    }
+
+    #[inline]
+    fn stripe(&self, key: u64) -> &std::sync::Mutex<crate::FxMap<u64, V>> {
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &self.stripes[(h >> 58) as usize].0
+    }
+
+    pub fn get(&self, key: u64) -> Option<V> {
+        self.stripe(key).lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+    }
+
+    pub fn put(&self, key: u64, v: V) {
+        self.stripe(key).lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(v);
+    }
+}
+
 impl crate::cx::Cx<'_> {
     /// The shards' common interner prefix, when this context shares the build's tables of it (a lowering shard).
     pub fn shares(&self) -> Option<crate::canon::Prefix> {
@@ -154,8 +184,8 @@ impl crate::cx::Cx<'_> {
         self.sh.prefix.get().copied()
     }
 
-    /// Resolves `item<args>` (with `env = 0`), sharing answers whose inputs and outputs lie in the build's common
-    /// interner prefix across all lowering shards (`Shared::instances`).
+    /// Resolves `item<args>` (with `env = 0`), caching 0-arg and 1-arg resolutions lock-free per shard (`inst_cache_1`)
+    /// backed by zero-alloc `u64` `Shared::base_instances`, and sharing multi-arg base resolutions via `Shared::instances`.
     pub fn resolve_instance(&mut self, item: u32, args: &[u32]) -> concorde_ty::solve_cpu::Instance {
         use concorde_resolve::consts::dk;
         use concorde_ty::consts::UNSET;
@@ -163,6 +193,34 @@ impl crate::cx::Cx<'_> {
         let parent = self.w.parent(item);
         if parent == UNSET || self.w.kind(parent) != dk::TRAIT {
             return Instance::Item { def: item, args: args.to_vec() };
+        }
+        if args.len() <= 1 {
+            let arg0 = args.first().copied().unwrap_or(u32::MAX);
+            let k = ((item as u64) << 32) | (arg0 as u64);
+            if let Some(inst) = self.inst_cache_1.get(&k) {
+                return inst.clone();
+            }
+            let shared_p = self.shares().filter(|&p| crate::ceval_share::old_args(p, args));
+            if shared_p.is_some()
+                && let Some(inst) = self.sh.base_instances.get(k)
+            {
+                self.inst_cache_1.insert(k, inst.clone());
+                return inst;
+            }
+            let inst = self.resolve_instance_uncached(item, args);
+            if let Some(p) = shared_p {
+                let shareable = match &inst {
+                    Instance::Item { args, .. } | Instance::Shim { args, .. } => {
+                        crate::ceval_share::old_args(p, args)
+                    }
+                    Instance::Virtual { .. } | Instance::Unresolved(..) => true,
+                };
+                if shareable {
+                    self.sh.base_instances.put(k, inst.clone());
+                }
+            }
+            self.inst_cache_1.insert(k, inst.clone());
+            return inst;
         }
         let Some(p) = self.shares().filter(|&p| crate::ceval_share::old_args(p, args)) else {
             return self.resolve_instance_uncached(item, args);
@@ -208,6 +266,7 @@ impl Shared {
             canon_layouts: Stripes::new(),
             prefix: OnceLock::new(),
             consts: Stripes::new(),
+            base_instances: StripesU64::new(),
             instances: Stripes::new(),
             infer_origin: Default::default(),
         }

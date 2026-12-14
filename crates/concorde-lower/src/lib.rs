@@ -54,6 +54,7 @@ pub mod offset_of;
 pub mod panic;
 pub mod pat;
 pub mod pat_bind;
+pub mod peephole;
 pub mod place;
 pub mod place_expr;
 pub mod prior;

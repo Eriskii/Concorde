@@ -101,9 +101,9 @@ impl<'a> Lowering<'a> {
 }
 
 /// Whether any back-end stage after `co_check` (lowering GPU merge or GPU codegen) will use the GPU.
-pub(crate) fn backend_uses_gpu(caps: Capabilities) -> bool {
+pub(crate) fn backend_uses_gpu(caps: Capabilities, build_script: bool) -> bool {
     caps.has_gpu()
-        && (crate::codegen::on_gpu()
+        && (crate::codegen::on_gpu_for(build_script)
             || std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")))
 }
 
@@ -307,7 +307,8 @@ pub(crate) fn co_check<'w>(
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
-            let release_early = sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps));
+            let release_early =
+                sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script));
             if release_early {
                 concorde_gpu::release_lock_when_idle();
             }
@@ -323,7 +324,7 @@ pub(crate) fn co_check<'w>(
         },
         move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
     );
-    if sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps)) {
+    if sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script)) {
         concorde_gpu::release_lock_when_idle();
     }
     drop(span);

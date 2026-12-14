@@ -64,10 +64,10 @@ pub(crate) fn chunks_by_krate(bodies: &[Body], krate: &[u32], max_nodes: usize, 
 }
 
 /// Node-budgeted single-crate contiguous chunk ranges for `run_typed_shared`:
-/// - caps multi-body chunks at `max_nodes.min(3072)` AST nodes and `96` bodies (respecting explicit small caller
-///   body caps `< 64` such as unit tests), keeping `std` at ~750 chunks to minimize serial `ImportCx`/`Finish` cost,
-/// - isolates giant bodies (`>= 512` AST nodes) into solo 1-body chunks so LPT dispatch starts them first without
-///   packing multiple huge bodies (e.g. `regex_automata` DFAs) into one straggler chunk,
+/// - caps multi-body chunks at `max_nodes.min(3584)` AST nodes and `96` bodies (respecting explicit small caller
+///   body caps `< 64` such as unit tests), keeping `std` at ~620 crate-contiguous chunks with warm `Solver` caches,
+/// - isolates genuine mega-bodies (`>= 2048` AST nodes, e.g. `regex_automata` DFAs) into solo 1-body chunks so LPT
+///   dispatch starts them at `t = 0` without splitting normal `500–2000`-node `std` bodies across crate boundaries,
 /// - splits on crate boundaries so `Solver::set_krate` never clears its cache mid-chunk.
 pub(crate) fn chunks_by_krate_budgeted(
     bodies: &[Body],
@@ -75,9 +75,9 @@ pub(crate) fn chunks_by_krate_budgeted(
     max_nodes: usize,
     max_bodies: usize,
 ) -> Vec<std::ops::Range<usize>> {
-    const MAX_NODES: usize = 3072;
+    const MAX_NODES: usize = 3584;
     const MAX_BODIES: usize = 96;
-    const GIANT_BODY_NODES: usize = 512;
+    const GIANT_BODY_NODES: usize = 2048;
     let node_cap = max_nodes.clamp(1, MAX_NODES);
     let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
     let solo_nodes = GIANT_BODY_NODES.min(node_cap);
@@ -403,7 +403,7 @@ fn attempt_typed<'w>(
     }
 }
 
-pub use crate::typed_run::{AfterImport, EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared};
+pub use crate::typed_run::{AfterImport, EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared, warm_pool};
 
 #[cfg(test)]
 mod tests {
@@ -418,25 +418,25 @@ mod tests {
     fn budgeted_chunks_isolate_giants_and_respect_caps() {
         let krate = vec![0, 0, 0, 0, 1, 1, 1];
         let bodies = vec![
-            sized_body(0, 300),
-            sized_body(1, 300),
-            sized_body(2, 600), // giant: solo chunk
-            sized_body(3, 500),
-            sized_body(4, 700), // giant in crate 1: solo chunk
-            sized_body(5, 600), // giant in crate 1: solo chunk
-            sized_body(6, 400),
+            sized_body(0, 800),
+            sized_body(1, 800),
+            sized_body(2, 2200), // mega-giant (>= 2048): solo chunk
+            sized_body(3, 1200),
+            sized_body(4, 2500), // mega-giant in crate 1: solo chunk
+            sized_body(5, 2100), // mega-giant in crate 1: solo chunk
+            sized_body(6, 900),
         ];
         let ranges = chunks_by_krate_budgeted(&bodies, &krate, 4000, 64);
         assert_eq!(ranges, vec![0..2, 2..3, 3..4, 4..5, 5..6, 6..7]);
 
-        // Verify default body cap lifts to 96, node cap respects <= 3072, and small caller caps stay intact.
+        // Verify default body cap lifts to 96, node cap respects <= 3584, and small caller caps stay intact.
         let krate2 = vec![0; 120];
         let small: Vec<Body> = (0..120).map(|i| sized_body(i, 10)).collect();
         let ranges2 = chunks_by_krate_budgeted(&small, &krate2, 4000, 64);
         assert_eq!(ranges2, vec![0..96, 96..120]);
         let ranges3 = chunks_by_krate_budgeted(&small[..10], &krate2[..10], 4000, 4);
         assert_eq!(ranges3, vec![0..4, 4..8, 8..10]);
-        let med: Vec<Body> = (0..10).map(|i| sized_body(i, 400)).collect();
+        let med: Vec<Body> = (0..10).map(|i| sized_body(i, 500)).collect();
         let ranges4 = chunks_by_krate_budgeted(&med, &krate2[..10], 4000, 64);
         assert_eq!(ranges4, vec![0..7, 7..10]);
     }

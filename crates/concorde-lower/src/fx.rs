@@ -607,6 +607,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             self.colour_finish()?;
         } else if self.coro.is_some() {
             self.coro_finish()?;
+        } else if self.cx.is_pm_host && !self.cx.ceval.mode {
+            crate::peephole::optimize_fn(self.b.m, self.b.first_op(), self.init_blk.0 as usize);
         }
         self.b.finish();
         Ok(())

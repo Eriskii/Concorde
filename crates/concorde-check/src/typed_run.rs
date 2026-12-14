@@ -387,6 +387,156 @@ pub fn run_typed_beside<'w>(
     (r, dst)
 }
 
+/// Stack size for persistent checker worker threads (64 MiB; avoids 256 MiB × 17 per-build VM churn).
+const CHECK_STACK: usize = 64 << 20;
+const CHECK_FAN: usize = 4;
+
+/// Persistent reusable worker pool for `run_typed_shared` (parked between builds so type checking pays 0 ms of OS
+/// thread creation/destruction and 0 stack `munmap` overhead).
+struct CheckPool {
+    run_lock: Mutex<()>,
+    state: Arc<PoolState>,
+}
+
+struct PoolState {
+    mu: Mutex<PoolInner>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct PoolInner {
+    spawned: usize,
+    epoch: u64,
+    active: usize,
+    remaining: usize,
+    /// `*const &(dyn Fn(usize) + Sync)` valid while `remaining > 0`.
+    job: usize,
+}
+
+impl CheckPool {
+    fn global() -> &'static CheckPool {
+        static POOL: OnceLock<CheckPool> = OnceLock::new();
+        POOL.get_or_init(|| CheckPool {
+            run_lock: Mutex::new(()),
+            state: Arc::new(PoolState { mu: Mutex::default(), wake: Condvar::new(), done: Condvar::new() }),
+        })
+    }
+
+    fn worker_loop(state: Arc<PoolState>, id: usize, mut my_epoch: u64) {
+        loop {
+            let job_addr = {
+                let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while g.epoch == my_epoch {
+                    g = state.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                my_epoch = g.epoch;
+                if id >= g.active {
+                    continue;
+                }
+                g.job
+            };
+            // SAFETY: `run` keeps `&body` and its borrowed environment alive until `remaining` reaches 0 (`FinishGuard`).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let f = &*(job_addr as *const &(dyn Fn(usize) + Sync));
+                f(id);
+            }));
+            let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.remaining -= 1;
+            if g.remaining == 0 {
+                state.done.notify_all();
+            }
+        }
+    }
+
+    fn spawn_range(&self, lo: usize, hi: usize, start_epoch: u64) {
+        if lo >= hi {
+            return;
+        }
+        let count = hi - lo;
+        let fan = CHECK_FAN.min(count);
+        for g in 0..fan {
+            let st = self.state.clone();
+            let first = lo + g;
+            std::thread::Builder::new()
+                .name(format!("concorde-check-{first}"))
+                .stack_size(CHECK_STACK)
+                .spawn(move || {
+                    for id in (first + fan..hi).step_by(fan) {
+                        let st2 = st.clone();
+                        std::thread::Builder::new()
+                            .name(format!("concorde-check-{id}"))
+                            .stack_size(CHECK_STACK)
+                            .spawn(move || Self::worker_loop(st2, id, start_epoch))
+                            .expect("checker thread");
+                    }
+                    Self::worker_loop(st, first, start_epoch);
+                })
+                .expect("checker thread");
+        }
+    }
+
+    fn warm(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let (lo, start_epoch) = {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let old = g.spawned;
+            if n <= old {
+                return;
+            }
+            g.spawned = n;
+            (old, g.epoch)
+        };
+        self.spawn_range(lo, n, start_epoch);
+    }
+
+    fn run<R>(&self, n: usize, body: &(dyn Fn(usize) + Sync), on_wait: impl FnOnce() -> R) -> R {
+        if n == 0 {
+            return on_wait();
+        }
+        struct FinishGuard<'a>(&'a PoolState);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while g.remaining > 0 {
+                    g = self.0.done.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.job = 0;
+            }
+        }
+        let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lo, start_epoch) = {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let old = g.spawned;
+            if n > old {
+                g.spawned = n;
+            }
+            (old, g.epoch)
+        };
+        if n > lo {
+            self.spawn_range(lo, n, start_epoch);
+        }
+        let job_addr = (&body as *const &(dyn Fn(usize) + Sync)) as usize;
+        let _finish = FinishGuard(&self.state);
+        {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.active = n;
+            g.remaining = n;
+            g.job = job_addr;
+            g.epoch = start_epoch + 1;
+            self.state.wake.notify_all();
+        }
+        on_wait()
+    }
+}
+
+/// Ensures at least `threads` persistent type-checker worker threads are spawned and parked ahead of `run_typed`.
+pub fn warm_pool(threads: usize) {
+    CheckPool::global().warm(threads);
+}
+
 /// Claims the next unclaimed heavy/giant chunk from LPT-sorted `heavy` before CPU workers sweep `0..n_chunks`.
 fn claim_heavy(states: &[AtomicU8], heavy: &[usize], next: &AtomicUsize) -> Option<usize> {
     loop {
@@ -426,10 +576,12 @@ pub fn run_typed_shared<'w>(
     after: Option<&AfterImport<'w>>,
 ) -> (TypedRun, Shared, Tcx) {
     let lang = Lang::new(f);
-    // Node-budgeted single-crate contiguous chunks (giant >=512-node bodies isolated as solo chunks).
+    // Node-budgeted single-crate contiguous chunks (mega-bodies >= 2048 nodes isolated as solo chunks).
     let ranges: Vec<Range<usize>> = chunks_by_krate_budgeted(&bodies, &f.krate, max_nodes, max_bodies);
     let n_chunks = ranges.len();
-    let mut heavy_scored: Vec<(bool, usize, usize, usize)> = Vec::new();
+    // Only genuine mega-bodies (`>= 2048` nodes) enter `heavy`, preventing `Solver::set_krate` cache wipes across
+    // normal `std` bodies: `>= 4096` mega-giants go first by size DESC, then `2048..4096` grouped by `krate` ASC.
+    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
     let mut gpu_suitable = vec![false; n_chunks];
     for (c, r) in ranges.iter().enumerate() {
         let slice = &bodies[r.clone()];
@@ -442,22 +594,21 @@ pub fn run_typed_shared<'w>(
                 max_body = bl;
             }
         }
-        if max_body >= 512 {
-            heavy_scored.push((true, total_nodes, max_body, c));
+        if max_body >= 2048 {
+            let kr = f.krate.get(slice[0].def as usize).copied().unwrap_or(u32::MAX);
+            heavy_scored.push((total_nodes >= 4096, kr, total_nodes, c));
         } else {
-            let gpu_ok = max_body < 256 && crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
-            if total_nodes >= 2048 && !gpu_ok {
-                heavy_scored.push((false, total_nodes, max_body, c));
-            } else {
-                gpu_suitable[c] = gpu_ok;
-            }
+            gpu_suitable[c] = max_body < 256 && crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
         }
     }
     heavy_scored.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3))
+        b.0.cmp(&a.0)
+            .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) })
+            .then_with(|| a.3.cmp(&b.3))
     });
     let heavy: Vec<usize> = heavy_scored.into_iter().map(|x| x.3).collect();
     let threads = threads.clamp(1, n_chunks.max(1));
+    let heavy_workers = heavy.len().min(threads / 2);
     let n = bodies.len();
     let states: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(crate::gpu2::co_check::UNCLAIMED)).collect();
     let slots: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..n_chunks).map(|_| None).collect());
@@ -492,6 +643,7 @@ pub fn run_typed_shared<'w>(
     // The workers' solvers (their interner copies and caches: tens of MB each), freed on a thread of their own after
     // the check rather than by the workers on their way out, which the check's end waited for (about 0.8 ms).
     let graves: Mutex<Vec<concorde_ty::solve_cpu::Owned>> = Mutex::new(Vec::with_capacity(2 * (threads + 1)));
+    let gpu_graves: Mutex<Vec<crate::gpu2::co_check::GpuTcx>> = Mutex::new(Vec::new());
     let t0 = Instant::now();
     // When the last worker stopped checking (ns after `t0`).
     let check_ns = AtomicU64::new(0);
@@ -504,7 +656,8 @@ pub fn run_typed_shared<'w>(
         let heavy_next = AtomicUsize::new(0);
         let cpu_next = AtomicUsize::new(0);
         let gpu_next = AtomicUsize::new(n_chunks);
-        let left = AtomicUsize::new(threads + use_gpu as usize);
+        let n_workers = if n_chunks == 0 { 0 } else { threads + use_gpu as usize };
+        let left = AtomicUsize::new(n_workers);
         let (slots, setup, panics, states, heavy, gpu_suitable, heavy_next, cpu_next, gpu_next, left, check_ns) = (
             &slots,
             &setup,
@@ -518,146 +671,139 @@ pub fn run_typed_shared<'w>(
             &left,
             &check_ns,
         );
-        let graves = &graves;
-        std::thread::scope(|sc| {
-            for w_idx in 0..threads {
-                // Even workers drain LPT `heavy` chunks at t=0 (preventing giant-DFA stragglers), while odd workers
-                // immediately sweep `0, 1, 2, ...` so `ImportCx` streams in-order imports from t=0 with zero tail.
-                let heavy_first = w_idx % 2 == 0;
-                let b = std::thread::Builder::new().stack_size(256 << 20);
-                b.spawn_scoped(sc, move || {
-                    let ts = Instant::now();
-                    let span = concorde_cpu::trace::span("check worker");
-                    let mut solver = Some(Solver::new(w, shared.clone()));
-                    *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                    // The interner this worker's solver started from, and the env table it reads, if any.
-                    let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
-                    loop {
-                        concorde_cpu::chaos::pause();
-                        if let Some(j) = fin.try_pop() {
-                            fin.run(j);
-                            continue;
-                        }
-                        let next_c = if heavy_first {
-                            claim_heavy(states, heavy, heavy_next)
-                                .or_else(|| co_check::claim_front(states, cpu_next))
-                        } else {
-                            co_check::claim_front(states, cpu_next)
-                                .or_else(|| claim_heavy(states, heavy, heavy_next))
-                        };
-                        let Some(c) = next_c else {
-                            break;
-                        };
-                        if on.1.is_none()
-                            && let Some(Some((t, table))) = later.and_then(|l| l.get())
-                        {
-                            let ts = Instant::now();
-                            let _span = concorde_cpu::trace::span("check: a solver with the env table");
-                            let s = Solver::with_envs(w, t.clone(), table.view());
-                            // (The solver it replaces is freed after the check, not here: `graves`.)
-                            if let Some(old) = solver.replace(s) {
-                                graves.lock().unwrap().push(old.into_owned());
-                            }
-                            on = (t, Some(table.view()));
-                            *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                        }
-                        let span = concorde_cpu::trace::span("check chunk");
-                        let r = ranges[c].clone();
-                        // SAFETY: chunk `c` was exclusively claimed via `states[c]` CAS; only this worker reads its
-                        // bodies until it hands the chunk's results over below, after which finishing empties them.
-                        let part: &[Body] = unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) };
-                        let local: Vec<usize> = (0..r.len()).collect();
-                        let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
-                        drop(span);
-                        slots.lock().unwrap()[c] = Some(out);
-                        states[c].store(co_check::DONE, Ordering::SeqCst);
-                        // The chunk, and those after it already checked, if it is the next to import.
-                        icx.run();
-                    }
-                    if let Some(s) = solver.take() {
-                        graves.lock().unwrap().push(s.into_owned());
-                    }
-                    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    drop(span);
-                    // The chunks still to finish.
-                    while let Some(j) = fin.pop_wait() {
+        let (graves, gpu_graves) = (&graves, &gpu_graves);
+        let worker = |w_idx: usize| {
+            if w_idx < threads {
+                // Only `heavy_workers` (`<= threads / 2`) drain LPT `heavy` chunks first; the rest immediately sweep
+                // `0, 1, 2, ...` from t=0 so `ImportCx` streams in-order imports with zero tail.
+                let heavy_first = w_idx < heavy_workers;
+                let ts = Instant::now();
+                let span = concorde_cpu::trace::span("check worker");
+                let mut solver = Some(Solver::new(w, shared.clone()));
+                *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
+                // The interner this worker's solver started from, and the env table it reads, if any.
+                let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
+                loop {
+                    concorde_cpu::chaos::pause();
+                    if let Some(j) = fin.try_pop() {
                         fin.run(j);
+                        continue;
                     }
-                })
-                .expect("checker thread");
-            }
-            if use_gpu {
-                let b = std::thread::Builder::new().name("check-gpu-feeder".into()).stack_size(256 << 20);
-                b.spawn_scoped(sc, move || {
-                    let span = concorde_cpu::trace::span("check gpu feeder");
-                    let mut solver: Option<Solver> = None;
-                    let mut gpu_tcx = co_check::GpuTcx::new(shared);
-                    let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
-                    loop {
-                        concorde_cpu::chaos::pause();
-                        if let Some(j) = fin.try_pop() {
-                            fin.run(j);
-                            continue;
+                    let next_c = if heavy_first {
+                        claim_heavy(states, heavy, heavy_next)
+                            .or_else(|| co_check::claim_front(states, cpu_next))
+                    } else {
+                        co_check::claim_front(states, cpu_next)
+                            .or_else(|| claim_heavy(states, heavy, heavy_next))
+                    };
+                    let Some(c) = next_c else {
+                        break;
+                    };
+                    if on.1.is_none()
+                        && let Some(Some((t, table))) = later.and_then(|l| l.get())
+                    {
+                        let ts = Instant::now();
+                        let _span = concorde_cpu::trace::span("check: a solver with the env table");
+                        let s = Solver::with_envs(w, t.clone(), table.view());
+                        // (The solver it replaces is freed after the check, not here: `graves`.)
+                        if let Some(old) = solver.replace(s) {
+                            graves.lock().unwrap().push(old.into_owned());
                         }
-                        let min_remain = (threads * 2).min(n_chunks / 2);
-                        let claimed = co_check::claim_back_gpu(
-                            states,
-                            gpu_suitable,
-                            cpu_next,
-                            gpu_next,
-                            co_check::GPU_BATCH_CHUNKS,
-                            min_remain,
-                        );
-                        if claimed.is_empty() {
-                            break;
-                        }
-                        if on.1.is_none()
-                            && let Some(Some((t, table))) = later.and_then(|l| l.get())
-                        {
-                            let s = Solver::with_envs(w, t.clone(), table.view());
-                            if let Some(old) = solver.replace(s) {
-                                graves.lock().unwrap().push(old.into_owned());
-                            }
-                            let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
-                            std::thread::spawn(move || drop(old_gpu));
-                            on = (t, Some(table.view()));
-                        }
-                        // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
-                        // thread reads or writes its bodies until its results are placed in `slots` below.
-                        let batch: Vec<(usize, &[Body])> = claimed
-                            .iter()
-                            .map(|&c| {
-                                let r = ranges[c].clone();
-                                (c, unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) })
-                            })
-                            .collect();
-                        let done =
-                            co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut gpu_tcx, &mut solver, panics);
-                        {
-                            let mut sl = slots.lock().unwrap();
-                            for (c, out) in done {
-                                sl[c] = Some(out);
-                                states[c].store(co_check::DONE, Ordering::SeqCst);
-                            }
-                        }
-                        icx.run();
+                        on = (t, Some(table.view()));
+                        *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     }
-                    if let Some(s) = solver.take() {
-                        graves.lock().unwrap().push(s.into_owned());
-                    }
-                    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
+                    let span = concorde_cpu::trace::span("check chunk");
+                    let r = ranges[c].clone();
+                    // SAFETY: chunk `c` was exclusively claimed via `states[c]` CAS; only this worker reads its
+                    // bodies until it hands the chunk's results over below, after which finishing empties them.
+                    let part: &[Body] = unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) };
+                    let local: Vec<usize> = (0..r.len()).collect();
+                    let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
                     drop(span);
-                    while let Some(j) = fin.pop_wait() {
+                    slots.lock().unwrap()[c] = Some(out);
+                    states[c].store(co_check::DONE, Ordering::SeqCst);
+                    // The chunk, and those after it already checked, if it is the next to import.
+                    icx.run();
+                }
+                if let Some(s) = solver.take() {
+                    graves.lock().unwrap().push(s.into_owned());
+                }
+                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                drop(span);
+                // The chunks still to finish.
+                while let Some(j) = fin.pop_wait() {
+                    fin.run(j);
+                }
+            } else {
+                let span = concorde_cpu::trace::span("check gpu feeder");
+                let mut solver: Option<Solver> = None;
+                let mut gpu_tcx = co_check::GpuTcx::new(shared);
+                let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
+                loop {
+                    concorde_cpu::chaos::pause();
+                    if let Some(j) = fin.try_pop() {
                         fin.run(j);
+                        continue;
                     }
-                    std::thread::spawn(move || drop(gpu_tcx));
-                })
-                .expect("check gpu feeder thread");
+                    let min_remain = (threads * 2).min(n_chunks / 2);
+                    let claimed = co_check::claim_back_gpu(
+                        states,
+                        gpu_suitable,
+                        cpu_next,
+                        gpu_next,
+                        co_check::GPU_BATCH_CHUNKS,
+                        min_remain,
+                    );
+                    if claimed.is_empty() {
+                        break;
+                    }
+                    if on.1.is_none()
+                        && let Some(Some((t, table))) = later.and_then(|l| l.get())
+                    {
+                        let s = Solver::with_envs(w, t.clone(), table.view());
+                        if let Some(old) = solver.replace(s) {
+                            graves.lock().unwrap().push(old.into_owned());
+                        }
+                        let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
+                        gpu_graves.lock().unwrap().push(old_gpu);
+                        on = (t, Some(table.view()));
+                    }
+                    // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
+                    // thread reads or writes its bodies until its results are placed in `slots` below.
+                    let batch: Vec<(usize, &[Body])> = claimed
+                        .iter()
+                        .map(|&c| {
+                            let r = ranges[c].clone();
+                            (c, unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) })
+                        })
+                        .collect();
+                    let done =
+                        co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut gpu_tcx, &mut solver, panics);
+                    {
+                        let mut sl = slots.lock().unwrap();
+                        for (c, out) in done {
+                            sl[c] = Some(out);
+                            states[c].store(co_check::DONE, Ordering::SeqCst);
+                        }
+                    }
+                    icx.run();
+                }
+                if let Some(s) = solver.take() {
+                    graves.lock().unwrap().push(s.into_owned());
+                }
+                gpu_graves.lock().unwrap().push(gpu_tcx);
+                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                drop(span);
+                while let Some(j) = fin.pop_wait() {
+                    fin.run(j);
+                }
             }
+        };
+        CheckPool::global().run(n_workers, &worker, || {
             // This thread: the import's destination, a copy of the interner the workers read (of the env table's, once
             // it is filled); then the chunks checked meanwhile, and finishing chunks with the workers.
             // The queue is closed however this ends (the workers then stop waiting for jobs).
@@ -706,12 +852,14 @@ pub fn run_typed_shared<'w>(
     };
     // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
     // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).
-    std::thread::spawn(move || drop(bodies));
     let graves = graves.into_inner().unwrap_or_else(|e| e.into_inner());
+    let gpu_graves = gpu_graves.into_inner().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(move || {
         concorde_cpu::Qos::Utility.set_current();
         let _span = concorde_cpu::trace::span("check: free the workers' solvers");
-        drop(graves)
+        drop(bodies);
+        drop(gpu_graves);
+        drop(graves);
     });
     crate::gpu2::co_check::report_stats(n);
     let setup_ms = *setup.lock().unwrap();
@@ -732,7 +880,7 @@ pub fn run_typed_shared<'w>(
 
 #[cfg(test)]
 mod tests {
-    use super::claim_heavy;
+    use super::{CheckPool, claim_heavy, warm_pool};
     use crate::gpu2::co_check;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -787,5 +935,23 @@ mod tests {
             assert_eq!(cnt.load(Ordering::Relaxed), 1, "chunk {c} must be claimed exactly once");
         }
         assert!(gpu_claimed.load(Ordering::Relaxed) > 0, "GPU feeder should claim at least one batch");
+    }
+
+    #[test]
+    fn check_pool_runs_repeatedly_and_warms() {
+        warm_pool(3);
+        for &n in &[0usize, 1, 4, 2, 6] {
+            let sum = AtomicUsize::new(0);
+            let sum_r = &sum;
+            let ret = CheckPool::global().run(
+                n,
+                &|id| {
+                    sum_r.fetch_add(id + 1, Ordering::Relaxed);
+                },
+                || n * 10,
+            );
+            assert_eq!(ret, n * 10);
+            assert_eq!(sum.load(Ordering::Relaxed), n * (n + 1) / 2);
+        }
     }
 }

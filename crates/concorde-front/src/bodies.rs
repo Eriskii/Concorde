@@ -58,7 +58,12 @@ const LEAF_CHUNK: usize = 1 << 16;
 /// `unparsed_leaves` among the nodes `lo..hi`.
 fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usize) -> Vec<u32> {
     let a = &ex.arena;
+    let has_body_roots = !ex.body_root.is_empty();
     let mut out = vec![];
+    // Contiguous methods/consts inside an `impl` or `mod` share the same ancestor `p = a.parent[owner]`; cache its
+    // liveness + root membership to avoid repeating the ancestor walk and `FxSet` lookup for every body leaf.
+    let mut cached_p = NONE;
+    let mut cached_ok = false;
     for i in lo..hi {
         let kd = a.kind(i);
         // An array length, discriminant or const argument of a header that declares a macro (`[u8; { macro_rules!
@@ -67,7 +72,7 @@ fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usi
         let anon =
             (concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG).contains(&kd) && declares_macro(ex, i);
         if !(matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || anon)
-            || ex.body_root.contains_key(&(i as u32))
+            || (has_body_roots && ex.body_root.contains_key(&(i as u32)))
         {
             continue;
         }
@@ -77,18 +82,32 @@ fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usi
         if owner == NONE || !(anon || ok(a.kind(owner as usize))) {
             continue;
         }
-        // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a
-        // valid arena form a forest).
-        let (mut n, mut live, mut steps) = (i as u32, true, 0usize);
-        while a.parent[n as usize] != NONE && steps <= a.len() {
-            if ex.dead[n as usize] != 0 {
-                live = false;
-                break;
-            }
-            n = a.parent[n as usize];
-            steps += 1;
+        if ex.dead[i] != 0 || ex.dead[owner as usize] != 0 {
+            continue;
         }
-        if live && ex.dead[n as usize] == 0 && roots.contains(&n) {
+        let p = a.parent[owner as usize];
+        let live_in_crate = if p == NONE {
+            roots.contains(&owner)
+        } else if p == cached_p {
+            cached_ok
+        } else {
+            // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a
+            // valid arena form a forest).
+            let (mut n, mut live, mut steps) = (p, true, 0usize);
+            while a.parent[n as usize] != NONE && steps <= a.len() {
+                if ex.dead[n as usize] != 0 {
+                    live = false;
+                    break;
+                }
+                n = a.parent[n as usize];
+                steps += 1;
+            }
+            let res = live && ex.dead[n as usize] == 0 && roots.contains(&n);
+            cached_p = p;
+            cached_ok = res;
+            res
+        };
+        if live_in_crate {
             out.push(i as u32);
         }
     }
@@ -130,26 +149,36 @@ fn expand_round(
             r.join();
         }
     })?;
-    // The derived bodies are generated and lexed on a thread of their own (its pool jobs take the pool between this
-    // thread's) while this one plans the deferred template bodies and, with the early batch on the GPU, commits their
-    // parse: all of it only reads the expander.
-    // The symbol index the derived bodies' lookups read (built once; interning keeps it up to date).
+    // Generate derived-body texts on `ex.pool` first (fast ~1 ms) so `lex_derived_texts` (which runs on its own
+    // `CpuLexer` pool with zero `ex.pool` lock usage) overlaps cleanly with `plan_deferred_bodies` + `Deferred::start`
+    // instead of blocking on `ex.pool`'s job lock behind them.
     ex.syms.prepare(&ex.src);
-    let (side, lexed) = std::thread::scope(|s| {
-        let (exr, partr) = (&*ex, &part);
-        let lex = s.spawn(move || exr.derived_lexed(partr));
-        let side = (|| {
-            let plans = exr.plan_deferred_bodies(partr)?;
-            let deferred = match (&early, gpu) {
-                (Some(_), Some(g)) => crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans))?,
-                _ => None,
-            };
-            Ok::<_, String>((plans, deferred))
-        })();
-        (side, lex.join())
-    });
-    let (plans, deferred) = side?;
-    let lexed = lexed.map_err(|_| "the derived bodies' thread panicked".to_string())??;
+    let dtexts = ex.derived_texts(&part)?;
+    let (plans, deferred, lexed) = if dtexts.is_empty() {
+        let plans = ex.plan_deferred_bodies(&part)?;
+        let deferred = match (&early, gpu) {
+            (Some(_), Some(g)) => crate::deferred::Deferred::start(ex, g, &part.deferred_with(&plans))?,
+            _ => None,
+        };
+        (plans, deferred, ex.lex_derived_texts(dtexts)?)
+    } else {
+        let (side, lexed) = std::thread::scope(|s| {
+            let (exr, partr) = (&*ex, &part);
+            let lex = s.spawn(move || exr.lex_derived_texts(dtexts));
+            let side = (|| {
+                let plans = exr.plan_deferred_bodies(partr)?;
+                let deferred = match (&early, gpu) {
+                    (Some(_), Some(g)) => crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans))?,
+                    _ => None,
+                };
+                Ok::<_, String>((plans, deferred))
+            })();
+            (side, lex.join())
+        });
+        let (plans, deferred) = side?;
+        let lexed = lexed.map_err(|_| "the derived bodies' thread panicked".to_string())??;
+        (plans, deferred, lexed)
+    };
     part.set_plans(plans);
     let plan = ex.plan_stage_rest_lexed(part, lexed)?;
     if let Some(r) = toks_room {

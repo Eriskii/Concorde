@@ -622,6 +622,11 @@ impl Fx<'_, '_, '_> {
                 self.drop_exit(depth, marks)?;
                 self.goto(brk);
             }
+            None if self.inline_depth > 0 => {
+                let ret = self.inline_frames[self.inline_depth as usize - 1].ret_ty;
+                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
+                self.emit_inline_return_val(Some(rr))?;
+            }
             None => {
                 // Inside a coroutine body, `self.ret_ty` is the state wrapper (`Poll<Ret>` / `CoroutineState<Y, Ret>`),
                 // while `emit_return` (`coro_complete`) takes the coroutine's logical output `c.value_ty` (`Ret`).

@@ -20,11 +20,11 @@ use concorde_resolve::consts::res;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 const PM_MAX_DEPTH: usize = 4;
-const PM_MAX_NODES: usize = 40;
+const PM_MAX_NODES: usize = 56;
 const PM_MAX_CALLER: usize = 2048;
 const PM_MAX_PARAMS: usize = 6;
-const PM_MAX_STMTS: usize = 10;
-const PM_MAX_BODY_KINDS: usize = 160;
+const PM_MAX_STMTS: usize = 12;
+const PM_MAX_BODY_KINDS: usize = 224;
 
 impl crate::cx::Cx<'_> {
     /// Whether `def` has `#[inline]` / `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
@@ -98,10 +98,10 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Standalone proc-macro host check: up to `40` expression nodes, allowing nested calls, early `return`, `if`,
-/// guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and simple `let`/expression statements
-/// (still rejecting `?`, `break`, `continue`, loops, `let ... else`, `super let`, closures, coroutines, guarded/or
-/// patterns).
+/// Standalone proc-macro host check: up to `56` expression nodes, allowing nested calls, early `return`, `?` (`E_TRY`),
+/// `while`/`loop` with scoped `break`/`continue`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing,
+/// assignments, and simple `let`/expression statements (still rejecting `for`, `if/while let`, `let ... else`,
+/// `super let`, labeled blocks, closures, coroutines, guarded/or patterns).
 fn check_pm_host_body(tb: &TypedBody) -> bool {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
         return false;
@@ -120,7 +120,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
     if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
         return false;
     }
-    let mut stack = [0u32; 128];
+    let mut stack = [0u32; 192];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
@@ -226,6 +226,11 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             | k::E_IF
             | k::E_MATCH
             | k::E_RETURN
+            | k::E_TRY
+            | k::E_WHILE
+            | k::E_LOOP
+            | k::E_BREAK
+            | k::E_CONTINUE
             | k::E_ASSIGN
             | k::E_ASSIGN_OP
             | k::PAT_WILD
@@ -257,7 +262,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
 /// directly assigned to (`param = ...` / `param += ...`) anywhere in `root` (zero heap allocations).
 fn param_slot_addressed(tb: &TypedBody, root: u32, bnode: u32) -> bool {
     let body = &tb.body;
-    let mut stack = [0u32; 128];
+    let mut stack = [0u32; 192];
     let mut top = 1usize;
     stack[0] = root;
     while top > 0 {
@@ -329,31 +334,43 @@ fn active_inline_frame(frames: &[InlineFrame; PM_MAX_DEPTH], depth: u8) -> Optio
 }
 
 impl Fx<'_, '_, '_> {
-    /// Lowers `return [expr]` inside an active inlined callee: stores the return value into the callee's `ret_dst`,
-    /// drops only the callee's own scopes/temporaries/partial args, and jumps to `exit_blk` (preserving the outer
-    /// caller's control flow).
-    pub(crate) fn inline_return_expr(&mut self, n: u32) -> R<V> {
+    /// Emits an early return of `v` from the innermost active inlined callee: stores `v` into the callee's `ret_dst`
+    /// (respecting `parts_in` drop-before-store order), drops only the callee's own scopes/temporaries/partial args,
+    /// and jumps to `exit_blk` (preserving the outer caller's control flow). Used by both `E_RETURN` and `E_TRY` (`?`).
+    pub(crate) fn emit_inline_return_val(&mut self, v: Option<V>) -> R<()> {
         let frame = active_inline_frame(&self.inline_frames, self.inline_depth)
-            .ok_or("inline_return_expr without active inline frame")?;
-        if self.fl(n) & k::F_HAS_VALUE != 0 {
+            .ok_or("emit_inline_return_val without active inline frame")?;
+        if let Some(v) = v
+            && let Some(d) = frame.ret_dst
+        {
             let rtl = self.tl(frame.ret_ty)?;
-            let eval_dst = frame.ret_dst.filter(|&d| !self.parts_in(d, rtl.size));
-            let (v, _) = self.expr_dest(self.kids(n)[0], eval_dst)?;
-            if let Some(d) = frame.ret_dst {
-                if self.parts_in(d, rtl.size) {
-                    self.drop_exit(frame.scope_depth, frame.marks)?;
-                    self.store_v(d, v, &rtl);
-                } else {
-                    self.store_v(d, v, &rtl);
-                    self.drop_exit(frame.scope_depth, frame.marks)?;
-                }
+            if self.parts_in(d, rtl.size) {
+                self.drop_exit(frame.scope_depth, frame.marks)?;
+                self.store_v(d, v, &rtl);
             } else {
+                self.store_v(d, v, &rtl);
                 self.drop_exit(frame.scope_depth, frame.marks)?;
             }
         } else {
             self.drop_exit(frame.scope_depth, frame.marks)?;
         }
         self.goto(frame.exit_blk);
+        Ok(())
+    }
+
+    /// Lowers `return [expr]` inside an active inlined callee (`emit_inline_return_val`).
+    pub(crate) fn inline_return_expr(&mut self, n: u32) -> R<V> {
+        let frame = active_inline_frame(&self.inline_frames, self.inline_depth)
+            .ok_or("inline_return_expr without active inline frame")?;
+        let val = if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let rtl = self.tl(frame.ret_ty)?;
+            let eval_dst = frame.ret_dst.filter(|&d| !self.parts_in(d, rtl.size));
+            let (v, _) = self.expr_dest(self.kids(n)[0], eval_dst)?;
+            Some(v)
+        } else {
+            None
+        };
+        self.emit_inline_return_val(val)?;
         Ok(V::Zst)
     }
 
@@ -454,12 +471,12 @@ impl Fx<'_, '_, '_> {
             }
         }
         let block = body.kids(0).into_iter().rev().find(|&c| body.kind[c as usize] == k::E_BLOCK).unwrap();
-        // Single linear pass over the callee block: reject drop-bearing `STMT_LET` / inline asm, detect `E_RETURN`.
+        // Single linear pass over the callee block: reject drop-bearing `STMT_LET` / inline asm, detect `E_RETURN`/`E_TRY`.
         let mut has_return = false;
         let end = body.end(block) as usize;
         for n in (block as usize)..end {
             let kd = body.kind[n];
-            if kd == k::E_RETURN {
+            if matches!(kd, k::E_RETURN | k::E_TRY) {
                 has_return = true;
             } else if kd == k::STMT_LET {
                 let Some(&pat) = body.kid_list(n as u32).first() else { return Ok(None) };
@@ -541,6 +558,7 @@ impl Fx<'_, '_, '_> {
         let saved_locals = std::mem::replace(&mut self.locals, callee_locals);
         let saved_tmemo = std::mem::take(&mut self.tmemo);
         let saved_lflag = std::mem::take(&mut self.lflag);
+        let saved_loops = std::mem::take(&mut self.loops);
         let saved_clo = self.clo.take();
         let saved_move_cands = self.move_cands.take();
         let saved_site = std::mem::replace(&mut self.site, scan_root);
@@ -641,6 +659,7 @@ impl Fx<'_, '_, '_> {
         self.site = saved_site;
         self.move_cands = saved_move_cands;
         self.clo = saved_clo;
+        self.loops = saved_loops;
         self.lflag = saved_lflag;
         self.tmemo = saved_tmemo;
         self.locals = saved_locals;
@@ -716,12 +735,19 @@ mod tests {
     }
 
     #[test]
-    fn pm_host_inline_accepts_early_return_and_rejects_loops_and_try() {
+    fn pm_host_inline_accepts_early_return_try_and_while_loops() {
         let (ok_tb, blk, pat_x) = build_early_return_body(None);
         assert!(check_pm_host_body(&ok_tb), "early return + let + if must be eligible for pm_host inlining");
         assert!(!param_slot_addressed(&ok_tb, blk, pat_x), "`return x` does not take `x`'s stack address");
 
-        for disallowed in [k::E_TRY, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
+        // `?` (`E_TRY`), `while`, `loop`, `break`, and `continue` are all accepted for `is_pm_host` inlining.
+        for allowed in [k::E_TRY, k::E_WHILE, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
+            let (tb, _, _) = build_early_return_body(Some(allowed));
+            assert!(check_pm_host_body(&tb), "kind {allowed} must be accepted for pm_host inlining");
+        }
+
+        // `for`, `if/while let` (`E_LET`), closures, and `await` remain rejected.
+        for disallowed in [k::E_FOR, k::E_LET, k::E_CLOSURE, k::E_AWAIT] {
             let (bad_tb, _, _) = build_early_return_body(Some(disallowed));
             assert!(!check_pm_host_body(&bad_tb), "kind {disallowed} must be rejected");
         }

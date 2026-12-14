@@ -52,8 +52,8 @@ pub(crate) fn back(
         concorde_syntax::register(&mut world.ctx)?;
     }
     // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; skipped for concurrent Cargo build
-    // scripts so they release the cross-process GPU lock across CPU `check` + `lower` and burst-lock `codegen`.
-    let mut awake = (!cfg.build_script && backend_uses_gpu(sched.caps))
+    // scripts (which use CPU check, lower, and codegen and release the cross-process GPU lock right after `front`).
+    let mut awake = (!cfg.build_script && backend_uses_gpu(sched.caps, cfg.build_script))
         .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())
         .flatten();
     sc.stage("world", ms(t));
@@ -97,7 +97,7 @@ pub(crate) fn back(
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
-    // For concurrent Cargo `build_script_build` processes (burst-locked GPU front + GPU codegen, CPU check + lower),
+    // For concurrent Cargo `build_script_build` processes (burst-locked GPU front, CPU check + lower + codegen),
     // release the cross-process GPU lock immediately once `body_paths` + `prepare_flat_ahead` finish.
     if world.bodies.is_some()
         && cfg.build_script
@@ -200,11 +200,10 @@ pub(crate) fn back(
         let facts = &tables.facts;
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
-        // For concurrent Cargo `build_script_build` processes (where `co_check` runs on CPU), release the
-        // cross-process GPU lock immediately now that `front` + `body_paths` + body parse are done (GPU codegen will
-        // burst-acquire it for ~0.9 ms later).
+        // For concurrent Cargo `build_script_build` processes (where `co_check`, lower, and codegen run on CPU),
+        // release the cross-process GPU lock immediately now that `front` + `body_paths` + body parse are done.
         if sched.caps.has_gpu()
-            && (cfg.build_script || !backend_uses_gpu(sched.caps))
+            && (cfg.build_script || !backend_uses_gpu(sched.caps, cfg.build_script))
             && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
         {
             concorde_gpu::release_lock_when_idle();
@@ -511,7 +510,7 @@ pub(crate) fn back(
     let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
     if bck.as_ref().is_some_and(|b| !b.is_finished()) {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place), then
-        // join right after `codegen` (removing the binary on borrow error in `Mode::On`) and parallel-drop.
+        // join right after `codegen` (removing the binary on borrow error in `Mode::On`).
         let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
         let cg_res = crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake);
         let bck_res = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file);
@@ -528,7 +527,15 @@ pub(crate) fn back(
         }
         drop(dump);
         let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
-        crate::generate::drop_all_parallel(cfg.threads, world, p.sworld, teardown);
+        crate::generate::finish_teardown(
+            cfg.threads,
+            keep || cfg.pm_host,
+            world,
+            p.facts,
+            p.sworld,
+            lowered,
+            teardown,
+        );
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
     let bck_bodies = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;

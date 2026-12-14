@@ -116,6 +116,12 @@ std::thread_local! {
     static BESIDE: std::cell::Cell<Option<Qos>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the calling thread is running in `beside` mode (`set_beside(true)`).
+#[inline]
+pub fn is_beside() -> bool {
+    BESIDE.with(|b| b.get()).is_some()
+}
+
 /// Puts the calling thread in `Utility` (`Some`) or back in `after_boot`'s class (`None`), and makes the pools it starts
 /// meanwhile take that class: for a build that runs beside another one which must not wait for cores (a program's front
 /// beside its proc-macro host's build, `concorde-driver` `pm`).

@@ -45,7 +45,7 @@ use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLResourceOptions,
 };
 
-pub(crate) use prewarm::adopt;
+pub(crate) use prewarm::{Built, LibBuild, find_build};
 pub use prewarm::prewarm;
 
 use crate::build::LibrarySpec;

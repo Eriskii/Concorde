@@ -1457,3 +1457,202 @@ fn pointer_x9_forwarding_and_short_prologue_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "fwd_x9_strip: ok={ok} out={out:?}");
 }
+
+/// Trailing dead-store elision (`skip_store`): `OP_ADD -> OP_RETI`, `OP_ADDI(x, x, 1) -> OP_ADDI(x, x, 2) -> OP_RETI`,
+/// `OP_CONST -> OP_RETI`, and binary overwrite `OP_ADD(x, a, b) -> OP_ADD(x, x, y)` must elide BOTH the trailing `str`
+/// and the following `ldr`, while keeping `str` intact when `next.b == curr.d` (`x = x + x`) or when `next` narrows
+/// width (`OP_ICMP_EQ` 1-byte store into an 8-byte slot). Must match CPU twin byte-for-byte (whole and stripped).
+#[test]
+fn trailing_dead_store_elision_matches_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::{OP_ADD, OP_ADDI, OP_ICMP_EQ, OP_JMP_EQ, TY_I32, TY_I64, TY_PTR};
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let f_add_ret = m.declare_func();
+    let f_chain = m.declare_func();
+    let f_self_add = m.declare_func();
+    let f_narrow_guard = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // 1. `f_add_ret(a, b) = a + b`: `OP_ADD -> OP_RETI` elides both `str x0` and `ldr x0` (-2 words).
+    {
+        let mut b = FuncBuilder::new(&mut m, f_add_ret, 0);
+        let a = b.param(TY_I64, 0);
+        let c = b.param(TY_I64, 1);
+        let s = b.bin_new(OP_ADD, TY_I64, a, c);
+        b.ret_val(TY_I64, s);
+        b.finish();
+    }
+    // 2. `f_chain(x, y)`: `x = x + 1; x = x + 2; x = x + y; return x` -> 3 dead stores + 3 dead loads elided!
+    {
+        let mut b = FuncBuilder::new(&mut m, f_chain, 0);
+        let x = b.param(TY_I64, 0);
+        let y = b.param(TY_I64, 1);
+        b.imm(OP_ADDI, TY_I64, x, x, 1); // skip_store
+        b.imm(OP_ADDI, TY_I64, x, x, 2); // skip_first + skip_store (1 instruction!)
+        b.bin(OP_ADD, TY_I64, x, x, y); // skip_first + skip_store (`y != x`)
+        b.ret_val(TY_I64, x); // skip_first
+        b.finish();
+    }
+    // 3. `f_self_add(a, b)`: `x = a + b; x = x + x; return x` -> `next.b == curr.d` MUST NOT elide `x = a + b`'s store!
+    {
+        let mut b = FuncBuilder::new(&mut m, f_self_add, 0);
+        let a = b.param(TY_I64, 0);
+        let c = b.param(TY_I64, 1);
+        let x = b.konst_new(TY_I64, 999); // stale sentinel in `[sp, #x]`
+        b.bin(OP_ADD, TY_I64, x, a, c); // MUST keep `str x0, [sp, #x]`!
+        b.bin(OP_ADD, TY_I64, x, x, x); // reads `[sp, #x]` via `S_B`!
+        b.ret_val(TY_I64, x);
+        b.finish();
+    }
+    // 4. Narrowing guard: `x = a + b` (8 bytes) followed by `OP_ICMP_EQ` writing 1 byte to `x` MUST NOT elide `str x0`!
+    {
+        let mut b = FuncBuilder::new(&mut m, f_narrow_guard, 0);
+        let a = b.param(TY_I64, 0);
+        let c = b.param(TY_I64, 1);
+        let x = b.konst_new(TY_I64, 0);
+        b.bin(OP_ADD, TY_I64, x, a, c); // writes 0x0000_0000_0000_0100 -> MUST keep 8-byte store!
+        b.op(OP_ICMP_EQ, TY_I64, 0, x, x, c); // overwrites only low byte at `[sp, #x]` with 0
+        b.ret_val(TY_I64, x); // high byte (0x100) must still be present!
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        let a = b.konst_new(TY_I64, 10);
+        let c = b.konst_new(TY_I64, 5);
+
+        let r1 = b.call(f_add_ret, &[(TY_I64, a), (TY_I64, c)], Some(TY_I64)).unwrap();
+        let w15 = b.konst_new(TY_I64, 15);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r1, w15, ok1);
+        b.br(trap);
+        b.place(ok1);
+
+        let r2 = b.call(f_chain, &[(TY_I64, a), (TY_I64, c)], Some(TY_I64)).unwrap();
+        let w18 = b.konst_new(TY_I64, 18);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r2, w18, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        let r3 = b.call(f_self_add, &[(TY_I64, a), (TY_I64, c)], Some(TY_I64)).unwrap();
+        let w30 = b.konst_new(TY_I64, 30);
+        let ok3 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r3, w30, ok3);
+        b.br(trap);
+        b.place(ok3);
+
+        let k256 = b.konst_new(TY_I64, 256);
+        let k0 = b.konst_new(TY_I64, 0);
+        let r4 = b.call(f_narrow_guard, &[(TY_I64, k256), (TY_I64, k0)], Some(TY_I64)).unwrap();
+        let ok4 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r4, k256, ok4);
+        b.br(trap);
+        b.place(ok4);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0); // `OP_CONST -> OP_RETI`: elides both `str` and `ldr`!
+        b.ret_val(TY_I32, rc);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let raw_words: u32 = {
+        let sc = StencilCheck::new();
+        m.ops().iter().map(|op| sc.op_words(op)).sum()
+    };
+    let (g, c) = dirs();
+    let tm = cpu.compile(&m, &format!("{c}/dead_store_ref")).unwrap();
+    let actual_words = (tm.text_bytes / 4) as u32;
+    // At least 14 words saved across dead stores + elided leading loads in f_add_ret/f_chain/f_self_add/main.
+    assert!(
+        actual_words + 14 <= raw_words,
+        "expected >= 14 words elided (loads + dead stores), got raw={raw_words} actual={actual_words}"
+    );
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "dead_store_whole").expect("dead_store_whole compiles");
+    assert!(codesign_ok(&path), "dead_store_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "dead_store_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/dead_store_strip"), format!("{c}/dead_store_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "dead_store_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "dead_store_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "dead_store_strip: ok={ok} out={out:?}");
+}
+
+/// Multi-command-buffer chunked GPU codegen (`chunk_budget_ms`): forces `cg_measure`, `cg_image_copy`, `cg_emit`, and
+/// `cg_sha_pages` across multiple pipelined command buffers (both whole and stripped, plus unwind LSDAs and far-call
+/// promotion) and verifies byte-for-byte identity with `CpuBackend` and live execution.
+#[test]
+fn multi_command_buffer_chunked_gpu_matches_cpu_twin() {
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be_single, _) = Backend::new(&mut ctx, None).unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let be = be.chunk_budget_ms(1.5);
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+    let (g, c) = dirs();
+
+    // 1. `tree50k` (~850k ops, whole & stripped) chunked across multiple command buffers.
+    let tree = demos::tree(&ctx, 50_000).unwrap();
+    let single_tm = be_single.compile(&ctx, &tree, &format!("{g}/chunk_tree_single"), true).unwrap();
+    assert!(single_tm.worst_ms > 3.5, "tree50k single-CB worst_ms should exceed 3.5 ms: {}", single_tm.worst_ms);
+    let (gp, cp) = (format!("{g}/chunk_tree_whole"), format!("{c}/chunk_tree_whole"));
+    let gtm = be.compile(&ctx, &tree, &gp, true).unwrap();
+    cpu.compile(&tree, &cp).unwrap();
+    assert!(
+        gtm.worst_ms <= 1.51 && gtm.worst_ms < single_tm.worst_ms / 2.0,
+        "expected chunked CB worst_ms <= 1.51 and < half of single {}, got {}",
+        single_tm.worst_ms,
+        gtm.worst_ms
+    );
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "chunk_tree_whole: GPU != CPU");
+    assert!(codesign_ok(&gp), "chunk_tree_whole: codesign");
+    let (ok, out) = run(&gp);
+    assert!(ok && out == demos::tree_expected(50_000), "chunk_tree_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/chunk_tree_strip"), format!("{c}/chunk_tree_strip"));
+    let gtm = be.compile_stripped(&ctx, &tree, &gp, true).unwrap();
+    cpu_strip.compile(&tree, &cp).unwrap();
+    assert!(
+        gtm.worst_ms <= 1.51 && gtm.worst_ms < single_tm.worst_ms / 2.0,
+        "expected chunked stripped CB worst_ms <= 1.51 and < half of single {}, got {}",
+        single_tm.worst_ms,
+        gtm.worst_ms
+    );
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "chunk_tree_strip: GPU != CPU");
+    assert!(codesign_ok(&gp), "chunk_tree_strip: codesign");
+    let (ok, out) = run(&gp);
+    assert!(ok && out == demos::tree_expected(50_000), "chunk_tree_strip: ok={ok} out={out:?}");
+
+    // 2. Unwind LSDAs + far-call pre-measure probe under tight chunk budget.
+    let (be_far, _) = Backend::new(&mut ctx, None).unwrap();
+    let be_far = be_far.far_call_threshold(10).chunk_budget_ms(0.25);
+    let cpu_far = CpuBackend::new().far_call_threshold(10);
+    let lp = demos::landing_pads(&ctx).unwrap();
+    let (gp, cp) = (format!("{g}/chunk_lp_far"), format!("{c}/chunk_lp_far"));
+    be_far.compile(&ctx, &lp, &gp, true).unwrap();
+    cpu_far.compile(&lp, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "chunk_lp_far: GPU != CPU");
+}

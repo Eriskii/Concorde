@@ -131,20 +131,73 @@ impl Libraries {
             concorde_cpu::trace::span_with(|| format!("gpu: build or adopt {} kernels ({})", slots.len(), slots[0].0));
         let mut errors = Vec::new();
 
-        // Phase 1: take what `boot::prewarm` built (waiting for it if still running) and compile the rest.
+        // Phase 1: look up per-library boot builds without blocking, wait ONLY on the specific libraries needed for
+        // `names` (never blocking on unrelated background libraries like `concorde-codegen`), and overlap waiting on
+        // boot builds with compiling any non-boot libraries in parallel.
         let mut need: Vec<usize> =
             slots.iter().map(|(_, s)| s.lib).filter(|&l| self.libs[l].lib.get().is_none()).collect();
         need.sort_unstable();
         need.dedup();
-        need.retain(|&l| !self.adopt_boot(l));
-        let sources: Vec<(&str, &str)> = need.iter().map(|&l| (&*self.libs[l].label, &*self.libs[l].source)).collect();
-        for (&l, result) in need.iter().zip(compile_parallel(device, &sources)) {
+        let mut boot_jobs: Vec<(usize, std::sync::Arc<boot::LibBuild>)> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        for l in need {
+            let slot = &self.libs[l];
+            if let Some(b) = boot::find_build(&slot.label, &slot.source) {
+                boot_jobs.push((l, b));
+            } else {
+                fresh.push(l);
+            }
+        }
+        let (boot_results, fresh_results) = if !boot_jobs.is_empty() && !fresh.is_empty() {
+            let fresh_sources: Vec<(&str, &str)> =
+                fresh.iter().map(|&l| (&*self.libs[l].label, &*self.libs[l].source)).collect();
+            std::thread::scope(|s| {
+                let h = s.spawn(move || {
+                    Shared(boot_jobs.into_iter().map(|(l, b)| (l, b.wait())).collect::<Vec<_>>())
+                });
+                let fr = compile_parallel(device, &fresh_sources);
+                (h.join().expect("boot wait thread panicked").0, fr)
+            })
+        } else {
+            let br: Vec<(usize, Result<boot::Built, String>)> =
+                boot_jobs.into_iter().map(|(l, b)| (l, b.wait())).collect();
+            let fr = if fresh.is_empty() {
+                Vec::new()
+            } else {
+                let fresh_sources: Vec<(&str, &str)> =
+                    fresh.iter().map(|&l| (&*self.libs[l].label, &*self.libs[l].source)).collect();
+                compile_parallel(device, &fresh_sources)
+            };
+            (br, fr)
+        };
+        let mut retry: Vec<usize> = Vec::new();
+        for (l, res) in boot_results {
+            if let Ok(built) = res {
+                self.install_boot(l, built);
+            } else {
+                retry.push(l);
+            }
+        }
+        for (&l, result) in fresh.iter().zip(fresh_results) {
             match result {
                 Ok((lib, ms)) => {
                     let _ = self.libs[l].lib.set(lib);
                     self.libs[l].compile_ms.set(ms);
                 }
                 Err(e) => errors.push(e),
+            }
+        }
+        if !retry.is_empty() {
+            let retry_sources: Vec<(&str, &str)> =
+                retry.iter().map(|&l| (&*self.libs[l].label, &*self.libs[l].source)).collect();
+            for (&l, result) in retry.iter().zip(compile_parallel(device, &retry_sources)) {
+                match result {
+                    Ok((lib, ms)) => {
+                        let _ = self.libs[l].lib.set(lib);
+                        self.libs[l].compile_ms.set(ms);
+                    }
+                    Err(e) => errors.push(e),
+                }
             }
         }
 
@@ -172,12 +225,9 @@ impl Libraries {
         if errors.is_empty() { Ok(()) } else { Err(format!("Metal build failed:\n{}", errors.join("\n"))) }
     }
 
-    /// Takes the library with the same label and source that `boot::prewarm` built, together with the pipelines it
-    /// made, waiting if it is still building. False if boot has no such library or it failed to build (the normal
-    /// path then compiles it and reports the error).
-    fn adopt_boot(&self, l: usize) -> bool {
+    /// Installs a finished boot build's library and pipelines into slot `l`.
+    fn install_boot(&self, l: usize, built: boot::Built) {
         let slot = &self.libs[l];
-        let Some(built) = boot::adopt(&slot.label, &slot.source) else { return false };
         let _ = slot.lib.set(built.lib);
         slot.compile_ms.set(built.compile_ms);
         for (name, pso, ms) in built.psos {
@@ -186,7 +236,6 @@ impl Libraries {
                 k.create_ms.set(ms);
             }
         }
-        true
     }
 
     pub(crate) fn prewarm_all(&self, device: &Device) -> Result<(), String> {

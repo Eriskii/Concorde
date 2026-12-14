@@ -66,7 +66,7 @@ fn is_branch_word(w: u32) -> bool {
         || (w & 0x7E00_0000) == 0x3600_0000
 }
 
-/// Store-to-load forwarding metadata packed into `info1[16..27]` (kind codes: 0 none, 1 byte-clean `w0`,
+/// Store-to-load forwarding metadata packed into `info1[16..29]` (kind codes: 0 none, 1 byte-clean `w0`,
 /// 2 half-clean `w0`, 3 zero-extended `w0`, 4 `x0`, 5 `s0`, 6 `d0`):
 /// - bits 16..19 (`prod_kind`): stencil ends with `str{b,h,w,x,s,d} r0, [sp, #d]` (clean zero-ext for sub-64b GPR).
 /// - bits 19..22 (`cons_kind`): stencil begins with `ldr{b,h,w,x,s,d} r0, [sp, #a]` (`S_A`).
@@ -74,6 +74,9 @@ fn is_branch_word(w: u32) -> bool {
 ///   (`S_B`), enabling zero-word-delta `mov r1, r0; ldr* r0, [sp, #a]` forwarding when `prev.d == curr.b`.
 /// - bits 25..27 (`cons_x9`): word 0 is `ldr x9, [sp, #slot]` (`1` for `S_A` like `OP_LOAD`, `2` for `S_D` like
 ///   `OP_STORE`), enabling zero-word-delta `mov x9, x0` pointer forwarding when `prev` wrote 64-bit `x0` to `#slot`.
+/// - bits 27..29 (`ow_kind`): whether consuming `prev` via `cons_kind` makes `prev`'s trailing store dead (`1`: unary
+///   overwrite `next.d == prev.d`, `2`: binary overwrite `next.d == prev.d` & non-overlapping `next.b`, `3`: `OP_RETI`
+///   frame teardown).
 fn peephole_flags(s: &super::Stencil) -> u32 {
     let nw = s.words.len();
     if nw == 0 {
@@ -146,12 +149,47 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             }
         }
     }
-    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25)
+    let mut ow = 0u32;
+    if !any_branch && !has_back_branch && cons != 0 {
+        let cons_scale = if cons <= 4 { cons - 1 } else { cons - 3 };
+        let last = nw - 1;
+        if s.words[last] == 0xD65F_03C0 {
+            ow = 3;
+        } else {
+            let mut h_last = s.holes.iter().filter(|h| h.word as usize == last);
+            if let (Some(hl), None) = (h_last.next(), h_last.next())
+                && hl.src == S_D
+            {
+                let store_scale = match (s.words[last], hl.kind) {
+                    (0x3900_03E0, K_LDST0) => Some(0u32),
+                    (0x7900_03E0, K_LDST1) => Some(1),
+                    (0xB900_03E0 | 0xBD00_03E0, K_LDST2) => Some(2),
+                    (0xF900_03E0 | 0xFD00_03E0, K_LDST3) => Some(3),
+                    _ => None,
+                };
+                if let Some(ss) = store_scale
+                    && ss >= cons_scale
+                {
+                    let is_ldst = |k: u8| (K_LDST0..=K_LDST4).contains(&k);
+                    let no_mid_mem = s.holes.iter().all(|h| h.word == 0 || h.word as usize == last || !is_ldst(h.kind));
+                    if no_mid_mem {
+                        ow = 1;
+                    } else if cons_b != 0
+                        && (if cons_b <= 4 { cons_b - 1 } else { cons_b - 3 }) == cons_scale
+                        && s.holes.iter().all(|h| h.word <= 1 || h.word as usize == last || !is_ldst(h.kind))
+                    {
+                        ow = 2;
+                    }
+                }
+            }
+        }
+    }
+    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25) | (ow << 27)
 }
 
 /// Layout (all `u32` words): header | lut (u16 packed) | info (2 words each) | code words | holes | rules (u8 packed).
 /// `info[2i] = word_off | n_words << 16 | n_holes << 24`,
-/// `info[2i+1] = hole_off | prod << 16 | cons << 19 | cons_b << 22 | cons_x9 << 25`.
+/// `info[2i+1] = hole_off | prod << 16 | cons << 19 | cons_b << 22 | cons_x9 << 25 | ow << 27`.
 /// A hole is `word_idx | kind << 8 | src << 16`.
 pub fn serialize(t: &Table) -> (Vec<u32>, Meta) {
     let mut words = Vec::new();

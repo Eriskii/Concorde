@@ -172,7 +172,7 @@ pub struct StreamStats {
 
 /// Reads allowed at once.
 fn io_permits(threads: usize) -> usize {
-    threads.min(3)
+    threads.min(4)
 }
 
 fn resolve_roots(pending: Vec<Pending>) -> Result<Roots, String> {

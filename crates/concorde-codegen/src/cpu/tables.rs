@@ -161,6 +161,39 @@ impl Tables {
         let slot = if cx9 == 1 { curr.a } else { curr.d };
         prev.d == slot && (slot & 7) == 0 && (slot >> 3) < 4096
     }
+
+    /// Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
+    /// consumes `r0` via `can_forward` AND either tears down the frame (`ow == 3`: `OP_RETI`) or unconditionally
+    /// overwrites `[sp, #d]` with >= width without reading `[sp, #d]` via `S_B` (twin of `can_skip_store` in
+    /// `cg_prelude.metal`).
+    #[inline]
+    pub fn can_skip_store(&self, curr: &Op, next: &Op) -> bool {
+        if matches!(next.code, OP_CONST | OP_COPYN | OP_MEMCPY) {
+            return false;
+        }
+        let next_id = self.stencil_id(next);
+        if !self.can_forward(curr, next, next_id) {
+            return false;
+        }
+        let info1 = self.info(next_id).1;
+        let ow = (info1 >> 27) & 3;
+        if ow == 0 {
+            return false;
+        }
+        if ow == 3 {
+            return true;
+        }
+        if next.d != curr.d {
+            return false;
+        }
+        if ow == 1 {
+            return true;
+        }
+        let cons = (info1 >> 19) & 7;
+        let sz = 1u64 << fwd_scale(cons);
+        let (nb, cd) = (next.b as u64, curr.d as u64);
+        nb + sz <= cd || nb >= cd + sz
+    }
 }
 
 #[inline]

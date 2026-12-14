@@ -1,14 +1,13 @@
-//! 100%-deterministic multi-tier `#[inline]` function inlining across all builds.
+//! 100%-deterministic multi-tier `#[inline]` + "Free Fat-LTO" auto-inlining driven by [`crate::OptPolicy`].
 //!
-//! Each `#[inline]` (non-`#[cold]`, non-`#[inline(never)]`) def's body is classified once per build into a size tier
-//! (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes) cached in `Shared::attr_bits`.
-//! Call sites select `(max_tier, max_depth, max_caller)` solely from `(Cx::is_pm_host, in_user_crates(caller),
-//! !args.is_empty())`:
-//! - Standalone proc-macro hosts (`is_pm_host`): tier `<= 3` (`96` nodes), depth `<= 4`, caller `<= 3072`.
-//! - User/library crates & monomorphized generics: tier `<= 2` (`64` nodes), depth `<= 3`, caller `<= 1536`.
-//! - Non-generic `std` roots: tier `<= 1` (`24` nodes), depth `<= 2`, caller `<= 512`.
-//! Supports cycle-free nested calls, early `return` / `?` (`E_TRY`) via `[InlineFrame; 4]`, `for`/`while`/`loop`,
-//! `let .. else`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and zero-drop `let`.
+//! Each def's body is classified once per build into `(tier, has_panic, tiny_tail, pure_getter)` cached in
+//! `Shared::attr_bits` (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes).
+//! Call sites read their budgets solely from `Cx::opt_policy()` (single source of truth in `worklist.rs`):
+//! - `--fast` (`FAST`): inlining disabled (`inline_max_depth == 0`).
+//! - Default (`DEFAULT`): `<= 16`-node single-tail `#[inline]` (`LEAF_TINY_TAIL`, excluding `fold*`) + `<= 10`-node
+//!   call/branch/arithmetic/index-free non-`#[inline]` getters (`LEAF_PURE_GETTER`), preserving 100% `m9` parity.
+//! - Size (`OS`/`OZ`): `LEAF_TINY_TAIL` + `LEAF_PURE_GETTER` (including small `core`/`alloc` callers).
+//! - Release (`O1..=O3`, `INTENSE_MIN..=250`) & `is_pm_host`: Tier-2/Tier-3 explicit `#[inline]` + Tier-1 Free Fat-LTO.
 
 use crate::R;
 use crate::expr::V;
@@ -18,40 +17,88 @@ use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::Block;
-use concorde_resolve::consts::res;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 const PM_MAX_DEPTH: usize = 4;
+const PURE_GETTER_MAX_NODES: usize = 10;
+const TINY_TAIL_MAX_NODES: usize = 16;
 const TIER1_MAX_NODES: usize = 24;
 const TIER2_MAX_NODES: usize = 64;
 const TIER3_MAX_NODES: usize = 96;
-const PM_MAX_CALLER: usize = 3072;
-const USER_MAX_DEPTH: usize = 3;
-const USER_MAX_CALLER: usize = 1536;
+const CORE_MAX_DEPTH: usize = 2;
+const CORE_MAX_CALLER: usize = 320;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
 const PM_MAX_BODY_KINDS: usize = 384;
 
+/// Cached per-def inline eligibility summary (`Shared::attr_bits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyInfo {
+    pub tier: u32,
+    pub has_panic: bool,
+    pub tiny_tail: bool,
+    pub pure_getter: bool,
+}
+
+#[inline]
+fn is_panic_or_backtrace_path(p: &str) -> bool {
+    p.contains("panic") || p.contains("backtrace") || p.contains("unwrap_failed") || p.contains("expect_failed")
+}
+
+/// Checks whether a candidate non-`#[inline]` Tier-1 body calls or references any panic/backtrace/unwrap helper,
+/// keeping `m9` (`RUST_BACKTRACE=1`) panic call stacks 100% identical to `rustc`.
+fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
+    let body = &tb.body;
+    for n in 0..body.len() {
+        match body.kind[n] {
+            k::E_PATH => {
+                let r = body.res[n];
+                if res::class(r) == res::DEF && is_panic_or_backtrace_path(cx.path_str(res::payload(r))) {
+                    return true;
+                }
+            }
+            k::E_METHOD => {
+                if let Some(sym) = cx.f.syms.get(body.payload[n] as usize)
+                    && (sym.contains("panic")
+                        || sym.contains("unwrap")
+                        || sym.contains("expect")
+                        || sym.contains("backtrace"))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl crate::cx::Cx<'_> {
-    /// Whether `def` has `#[inline]` / `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
-    pub fn is_inline_leaf_attr(&self, def: u32) -> bool {
-        self.item_attr(def, "inline") && !self.item_attr(def, "cold")
-    }
-
-    /// Whether `def` has `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
-    pub fn is_inline_always_attr(&self, def: u32) -> bool {
-        self.item_attr(def, "inline_always") && !self.item_attr(def, "cold")
-    }
-
-    /// Cached per-def structural tier (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes).
-    pub fn inline_body_tier(&self, def: u32, tb: &TypedBody) -> u32 {
+    /// Cached per-def [`BodyInfo`] (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes;
+    /// `tiny_tail` = single-tail, loop/return-free `<= 16`-node expression; `pure_getter` = call/branch/arithmetic/
+    /// index-free `<= 10`-node single-tail getter/wrapper).
+    pub fn inline_body_info(&self, def: u32, tb: &TypedBody) -> BodyInfo {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
-            return (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
+            return BodyInfo {
+                tier: (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT,
+                has_panic: (bits & ab::LEAF_HAS_PANIC) != 0,
+                tiny_tail: (bits & ab::LEAF_TINY_TAIL) != 0,
+                pure_getter: (bits & ab::LEAF_PURE_GETTER) != 0,
+            };
         }
-        let tier = classify_body(tb);
-        self.sh.set_bits(def, ab::LEAF_KNOWN | (tier << ab::LEAF_TIER_SHIFT));
-        tier
+        let (tier, tiny_tail, pure_getter) = classify_body_info(tb);
+        let has_panic = tier == 1 && !pure_getter && body_has_panic_or_backtrace(self, tb);
+        self.sh.set_bits(
+            def,
+            ab::LEAF_KNOWN
+                | (tier << ab::LEAF_TIER_SHIFT)
+                | if has_panic { ab::LEAF_HAS_PANIC } else { 0 }
+                | if tiny_tail { ab::LEAF_TINY_TAIL } else { 0 }
+                | if pure_getter { ab::LEAF_PURE_GETTER } else { 0 },
+        );
+        BodyInfo { tier, has_panic, tiny_tail, pure_getter }
     }
 }
 
@@ -109,34 +156,34 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Classifies `tb` into a deterministic inlining size tier (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64`
-/// nodes, `3` = `<= 96` nodes), allowing nested calls, early `return`, `?` (`E_TRY`), `for`/`while`/`loop` with scoped
-/// `break`/`continue`, `let ... else`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments,
-/// and simple `let`/expression statements (rejecting `if/while let`, `super let`, labeled blocks, closures, coroutines,
-/// guarded/or patterns).
-fn classify_body(tb: &TypedBody) -> u32 {
+/// Classifies `tb` into `(tier, tiny_tail, pure_getter)` (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes,
+/// `3` = `<= 96` nodes; `tiny_tail` = single-tail, loop/return/try-free `<= 16`-node body; `pure_getter` = call-free,
+/// branch-free, arithmetic-free, index-free, overloaded-deref-free `<= 10`-node single-tail getter/wrapper).
+fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
-        return 0;
+        return (0, false, false);
     }
     if !check_simple_params(tb) {
-        return 0;
+        return (0, false, false);
     }
     let body = &tb.body;
     let Some(block) = body.kids(0).into_iter().rev().find(|&c| body.kind[c as usize] == k::E_BLOCK) else {
-        return 0;
+        return (0, false, false);
     };
     if body.flags[block as usize] != 0 || tb.adj.contains_key(&block) {
-        return 0;
+        return (0, false, false);
     }
     let bkids = body.kid_list(block);
     if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
-        return 0;
+        return (0, false, false);
     }
+    let mut is_single_tail = bkids.len() == 1 && body.kind[bkids[0] as usize] == k::STMT_EXPR;
+    let mut is_pure_getter = is_single_tail;
     let mut stack = [0u32; 384];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
-            return 0;
+            return (0, false, false);
         }
         stack[top] = c;
         top += 1;
@@ -151,21 +198,50 @@ fn classify_body(tb: &TypedBody) -> u32 {
         }
         count += 1;
         if count > TIER3_MAX_NODES {
-            return 0;
+            return (0, false, false);
+        }
+        if matches!(
+            kd,
+            k::E_FOR | k::E_WHILE | k::E_LOOP | k::E_RETURN | k::E_TRY | k::E_BREAK | k::E_CONTINUE | k::STMT_LET
+        ) {
+            is_single_tail = false;
+        }
+        if is_pure_getter
+            && (!matches!(
+                kd,
+                k::E_BLOCK
+                    | k::STMT_EXPR
+                    | k::E_PATH
+                    | k::E_LIT
+                    | k::E_PAREN
+                    | k::E_FIELD
+                    | k::E_TUPLE_FIELD
+                    | k::E_REF
+                    | k::E_CAST
+                    | k::E_TUPLE
+                    | k::E_STRUCT
+                    | k::E_FIELD_INIT
+                    | k::E_ARRAY
+            ) || tb
+                .adj
+                .get(&n)
+                .is_some_and(|adjs| adjs.iter().any(|a| matches!(a, Adj::Deref { overloaded: true }))))
+        {
+            is_pure_getter = false;
         }
         let fl = body.flags[n as usize];
         match kd {
             k::E_BLOCK => {
                 if fl & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY | k::F_BLOCK_LABEL) != 0 {
-                    return 0;
+                    return (0, false, false);
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return 0;
+                    return (0, false, false);
                 }
                 for c in ks {
                     if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) {
-                        return 0;
+                        return (0, false, false);
                     }
                     stack[top] = c;
                     top += 1;
@@ -174,7 +250,7 @@ fn classify_body(tb: &TypedBody) -> u32 {
             k::STMT_EXPR | k::STMT_SEMI => {
                 let ks = body.kid_list(n);
                 if ks.len() > 1 || top + ks.len() > stack.len() {
-                    return 0;
+                    return (0, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
@@ -183,16 +259,16 @@ fn classify_body(tb: &TypedBody) -> u32 {
             }
             k::STMT_LET => {
                 if fl & k::F_SUPER != 0 || fl & k::F_LET_INIT == 0 {
-                    return 0;
+                    return (0, false, false);
                 }
                 let ks = body.kid_list(n);
-                let Some(&pat) = ks.first() else { return 0 };
+                let Some(&pat) = ks.first() else { return (0, false, false) };
                 let idx = if fl & k::F_HAS_TY != 0 { 2 } else { 1 };
-                let Some(&init) = ks.get(idx) else { return 0 };
+                let Some(&init) = ks.get(idx) else { return (0, false, false) };
                 if fl & k::F_LET_ELSE != 0 {
-                    let Some(&else_blk) = ks.get(idx + 1) else { return 0 };
+                    let Some(&else_blk) = ks.get(idx + 1) else { return (0, false, false) };
                     if ks.len() != idx + 2 || top + 3 > stack.len() {
-                        return 0;
+                        return (0, false, false);
                     }
                     stack[top] = pat;
                     stack[top + 1] = init;
@@ -204,7 +280,7 @@ fn classify_body(tb: &TypedBody) -> u32 {
                         || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
                         || top >= stack.len()
                     {
-                        return 0;
+                        return (0, false, false);
                     }
                     stack[top] = init;
                     top += 1;
@@ -212,11 +288,11 @@ fn classify_body(tb: &TypedBody) -> u32 {
             }
             k::ARM => {
                 if fl & k::F_HAS_GUARD != 0 {
-                    return 0;
+                    return (0, false, false);
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return 0;
+                    return (0, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
@@ -225,7 +301,7 @@ fn classify_body(tb: &TypedBody) -> u32 {
             }
             k::PAT_IDENT => {
                 if fl & k::F_HAS_SUB != 0 {
-                    return 0;
+                    return (0, false, false);
                 }
             }
             k::E_PATH
@@ -267,23 +343,29 @@ fn classify_body(tb: &TypedBody) -> u32 {
             | k::PAT_REST => {
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return 0;
+                    return (0, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
                     top += 1;
                 }
             }
-            _ => return 0,
+            _ => return (0, false, false),
         }
     }
-    if count <= TIER1_MAX_NODES {
+    let tier = if count <= TIER1_MAX_NODES {
         1
     } else if count <= TIER2_MAX_NODES {
         2
     } else {
         3
-    }
+    };
+    (tier, is_single_tail && count <= TINY_TAIL_MAX_NODES, is_pure_getter && count <= PURE_GETTER_MAX_NODES)
+}
+
+#[cfg(test)]
+fn classify_body(tb: &TypedBody) -> u32 {
+    classify_body_info(tb).0
 }
 
 /// Returns whether binding node `bnode` has its own address taken (`&param` / `&mut param` / autoref borrow) or is
@@ -402,14 +484,30 @@ impl Fx<'_, '_, '_> {
         Ok(V::Zst)
     }
 
-    /// Attempts to inline an eligible `#[inline]` function `d<a..>(vals) -> ret` directly into the caller's
-    /// `FuncBuilder` (100% deterministic across shard counts). Returns `Ok(Some(v))` when inlined, `Ok(None)` to emit
-    /// a normal call.
+    /// Attempts to inline an eligible callee `d<a..>(vals) -> ret` directly into the caller's `FuncBuilder`, driven
+    /// solely by the centralized [`crate::OptPolicy`] (100% deterministic across shard counts).
     pub fn try_inline_leaf(&mut self, d: u32, a: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        let (max_tier, max_depth, max_caller) = if self.cx.is_pm_host {
-            (3u32, PM_MAX_DEPTH, PM_MAX_CALLER)
-        } else if self.cx.in_user_crates(self.tb.def) || !self.args.is_empty() {
-            (2u32, USER_MAX_DEPTH, USER_MAX_CALLER)
+        let policy = self.cx.opt_policy();
+        if policy.inline_max_depth == 0 {
+            return Ok(None);
+        }
+        let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.cx.in_user_crates(self.tb.def) {
+            (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, policy.inline_user_max_caller as usize)
+        } else if !self.args.is_empty() && self.tb.body.kind.len() <= policy.inline_generic_max_caller as usize {
+            (
+                policy.inline_attr_tier as u32,
+                policy.inline_max_depth as usize,
+                policy.inline_generic_max_caller as usize,
+            )
+        } else if policy.inline_core_small
+            && self.cx.in_core_or_alloc(self.tb.def)
+            && self.tb.body.kind.len() <= CORE_MAX_CALLER
+        {
+            (
+                policy.inline_attr_tier.min(1) as u32,
+                (policy.inline_max_depth as usize).min(CORE_MAX_DEPTH),
+                CORE_MAX_CALLER,
+            )
         } else {
             return Ok(None);
         };
@@ -427,32 +525,67 @@ impl Fx<'_, '_, '_> {
         {
             return Ok(None);
         }
-        // Single-atomic-load fast rejection for non-inline and over-tier defs (always deterministic).
+        // Populate `ab::HEADER` once per def (deterministic across shards) and read all header flags in one load.
+        let _ = self.cx.item_attr(d, "inline");
         let bits = self.cx.sh.bits(d);
-        if bits & ab::LEAF_KNOWN != 0 {
-            let tier = (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
-            if tier == 0 || tier > max_tier {
+        if bits & (ab::H_INLINE_NEVER | ab::H_COLD) != 0 {
+            return Ok(None);
+        }
+        let has_inline = (bits & ab::H_INLINE) != 0;
+        let has_inline_always = (bits & ab::H_INLINE_ALWAYS) != 0;
+        let (max_tier, need_tiny, need_pure_getter) = if has_inline {
+            if max_inline_tier == 0 {
                 return Ok(None);
             }
-        }
-        if bits & ab::HEADER != 0 && (bits & ab::H_INLINE == 0 || bits & ab::H_COLD != 0) {
-            return Ok(None);
-        }
-        if !self.cx.is_inline_leaf_attr(d) {
-            return Ok(None);
+            if policy.inline_attr_tiny_only
+                && matches!(self.cx.name_str(d), "fold" | "try_fold" | "rfold" | "try_rfold")
+            {
+                return Ok(None);
+            }
+            (max_inline_tier, policy.inline_attr_tiny_only, false)
+        } else {
+            if policy.inline_auto_mode == 0 {
+                return Ok(None);
+            }
+            if bits & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL) != 0 {
+                return Ok(None);
+            }
+            if self.cx.name_str(d) == "drop" && self.cx.w.kind(self.cx.w.parent(d)) == dk::IMPL {
+                return Ok(None);
+            }
+            if is_panic_or_backtrace_path(self.cx.path_str(d)) {
+                return Ok(None);
+            }
+            (1u32, false, policy.inline_auto_mode == 1)
+        };
+        if bits & ab::LEAF_KNOWN != 0 {
+            let tier = (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
+            if tier == 0
+                || tier > max_tier
+                || (need_tiny && (bits & ab::LEAF_TINY_TAIL) == 0)
+                || (need_pure_getter && (bits & ab::LEAF_PURE_GETTER) == 0)
+                || (!has_inline && (bits & ab::LEAF_HAS_PANIC) != 0)
+            {
+                return Ok(None);
+            }
         }
         // Only inline already-checked bodies (Session is closed before lowering, so `sess.body(d)` is immutable).
         let Some(tb) = self.cx.sess.body(d) else {
             return Ok(None);
         };
-        let tier = self.cx.inline_body_tier(d, &tb);
-        if tier == 0 || tier > max_tier {
+        let info = self.cx.inline_body_info(d, &tb);
+        if info.tier == 0
+            || info.tier > max_tier
+            || (need_tiny && !info.tiny_tail)
+            || (need_pure_getter && !info.pure_getter)
+            || (!has_inline && info.has_panic)
+        {
             return Ok(None);
         }
         let callee_tc = self.cx.track_caller(d);
-        // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when `#[inline(always)]`
-        // (e.g. `Option::unwrap`) or on standalone proc-macro hosts, forwarding the caller's exact `Location` slot.
-        if (callee_tc && !self.cx.is_pm_host && !self.cx.is_inline_always_attr(d))
+        // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when explicitly `#[inline(always)]`
+        // (e.g. `Option::unwrap`) or explicitly `#[inline]` on `is_pm_host`, forwarding caller `Location`.
+        if (callee_tc && !(has_inline && (self.cx.is_pm_host || has_inline_always)))
             || (self.nounwind && !self.cx.cannot_unwind(d))
             || self.cx.legacy_const_generics(d).is_some()
         {
@@ -914,11 +1047,55 @@ mod tests {
             let n = b.len();
             TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() }
         };
-        // `1 + 1 + 2*n_adds` counted nodes:
-        assert_eq!(classify_body(&make_chain(5)), 1, "12 nodes -> tier 1 (<= 24)");
+        // `1 + 1 + 2*n_adds` counted nodes (`E_BINARY` is NOT a `pure_getter` since debug arithmetic can overflow):
+        assert_eq!(classify_body_info(&make_chain(5)), (1, true, false), "12-node single-tail -> tier 1 + tiny_tail");
+        assert_eq!(
+            classify_body_info(&make_chain(8)),
+            (1, false, false),
+            "18-node single-tail -> tier 1, not tiny_tail"
+        );
         assert_eq!(classify_body(&make_chain(20)), 2, "42 nodes -> tier 2 (<= 64)");
         assert_eq!(classify_body(&make_chain(40)), 3, "82 nodes -> tier 3 (<= 96)");
         assert_eq!(classify_body(&make_chain(50)), 0, "102 nodes -> tier 0 (> 96)");
+
+        // Pure field getter `fn get(&self) -> T { &self.f }` (4 nodes) -> `(1, true, true)`.
+        let mut gb = Body::default();
+        let gr = gb.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+        let gp = gb.push(k::PARAMS, 0, 0, gr, [0, 0]);
+        let gs = gb.push(k::SELF_PARAM, 0, 0, gp, [0, 0]);
+        close(&mut gb, gs);
+        close(&mut gb, gp);
+        let gblk = gb.push(k::E_BLOCK, 0, 0, gr, [0, 0]);
+        let gst = gb.push(k::STMT_EXPR, 0, 0, gblk, [0, 0]);
+        let gref = gb.push(k::E_REF, 0, 0, gst, [0, 0]);
+        let gf = gb.push(k::E_FIELD, 0, 0, gref, [0, 0]);
+        let gpath = local_ref(&mut gb, gf, gs);
+        close(&mut gb, gf);
+        close(&mut gb, gref);
+        close(&mut gb, gst);
+        close(&mut gb, gblk);
+        close(&mut gb, gr);
+        let gn = gb.len();
+        let mut gtb = TypedBody { body: gb, ty: vec![0; gn], pexp: vec![0; gn], bm: vec![0; gn], ..Default::default() };
+        assert_eq!(classify_body_info(&gtb), (1, true, true), "field-ref getter must classify as pure_getter");
+        // Overloaded `Deref::deref` can call user code & panic, so it must NOT classify as `pure_getter`.
+        gtb.adj.insert(gpath, vec![Adj::Deref { overloaded: true }]);
+        assert_eq!(
+            classify_body_info(&gtb),
+            (1, true, false),
+            "overloaded Deref must disqualify pure_getter"
+        );
+    }
+
+    #[test]
+    fn free_fat_lto_panic_path_filter_protects_backtraces() {
+        assert!(is_panic_or_backtrace_path("core::panicking::panic_fmt"));
+        assert!(is_panic_or_backtrace_path("std::rt::begin_panic"));
+        assert!(is_panic_or_backtrace_path("std::sys::backtrace::__rust_begin_short_backtrace"));
+        assert!(is_panic_or_backtrace_path("core::option::unwrap_failed"));
+        assert!(is_panic_or_backtrace_path("core::result::expect_failed"));
+        assert!(!is_panic_or_backtrace_path("alloc::collections::btree::search::search_linear"));
+        assert!(!is_panic_or_backtrace_path("core::fmt::Formatter::pad_integral"));
     }
 
     #[test]

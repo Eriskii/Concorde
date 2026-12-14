@@ -331,7 +331,7 @@ pub(crate) fn back(
     }
     let (bck, mut keep_alive) = sched.start_borrowck(
         cfg,
-        host.is_none() && !cfg.pm_host,
+        host.is_none() && !cfg.pm_host && !cfg.no_borrowck,
         ordered,
         &tr.verdicts,
         &p.facts,

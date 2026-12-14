@@ -101,6 +101,8 @@ pub fn define(g: &mut Gen) {
     a.push_frame();
     a.mov_sp_from(FP, SP);
     g.def(OP_PROLOGUE, TY_I64, 3, a);
+    // Variant 4: frameless register-only leaf (0 words; LR stays in `x30`, `sp` unchanged).
+    g.def(OP_PROLOGUE, TY_I64, 4, Asm::new());
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);

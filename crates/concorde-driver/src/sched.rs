@@ -95,8 +95,9 @@ impl<'a> Lowering<'a> {
 
     pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
         let (keep_going, threads) = (self.cfg.keep_going, self.cfg.threads);
+        let opt_mode = if self.cfg.pm_host { concorde_lower::opt_mode::DEFAULT } else { self.cfg.opt_mode };
         let import_check = Some(crate::codegen::missing_of as _);
-        concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep }
+        concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep, opt_mode }
     }
 }
 

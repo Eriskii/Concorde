@@ -152,6 +152,8 @@ pub struct Cx<'a> {
     /// Standalone proc-macro host binary (`!opts.keep && user_file.contains("concorde-pm-")`): enables wider
     /// `#[inline]` inlining (`inline.rs`) to accelerate `-O0` host execution without affecting normal builds.
     pub is_pm_host: bool,
+    /// Whole-world optimization mode (`Opts::opt_mode`, mapped to [`crate::OptPolicy`] via `Cx::opt_policy`).
+    pub opt_mode: u8,
     /// Whether the function being lowered checks its arithmetic for overflow (`Fx::lower_key`: `overflow_checks`);
     /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
     /// overflow assertions.
@@ -286,6 +288,7 @@ impl<'a> Cx<'a> {
             panic_abort: false,
             user_ovf: true,
             is_pm_host: false,
+            opt_mode: crate::worklist::opt_mode::DEFAULT,
             ovf: true,
             inh_ctx: false,
             exported: None,
@@ -672,6 +675,16 @@ impl<'a> Cx<'a> {
         self.f.krate.get(d as usize).is_some_and(|&k| self.is_user_crate(k))
     }
 
+    /// Whether def `d` belongs to `core` or `alloc` (small non-generic helpers like `core::fmt::write` and
+    /// `<u64 as Display>::fmt` benefit from Tier-1 inlining without touching ~37k dead `std`/`gimli`/`object` roots).
+    pub fn in_core_or_alloc(&self, d: u32) -> bool {
+        self.f
+            .krate
+            .get(d as usize)
+            .and_then(|&k| self.prov.refs.corpus.specs.get(k as usize))
+            .is_some_and(|s| matches!(s.name.as_str(), "core" | "alloc"))
+    }
+
     /// The `-C overflow-checks` of crate `k` when it is the user crate or a library compiled with it.
     pub fn user_crate_ovf(&self, k: u32) -> Option<bool> {
         if k == self.user_krate {
@@ -683,6 +696,18 @@ impl<'a> Cx<'a> {
     /// The user crate is built with `-C opt-level` above 0 (`LibKrate::optimize`).
     pub fn optimize(&self) -> bool {
         self.libs.iter().find(|l| l.krate == self.user_krate).is_some_and(|l| l.optimize)
+    }
+
+    /// Centralized pass policy derived from `(self.opt_mode, self.is_pm_host)`, upgrading legacy `DEFAULT` callers
+    /// that only toggled `LibKrate::optimize` to `O2` while always respecting explicit `FAST` / `O1..O3` / `OS` / `OZ`.
+    #[inline]
+    pub fn opt_policy(&self) -> crate::worklist::OptPolicy {
+        let mode = if self.opt_mode == crate::worklist::opt_mode::DEFAULT && self.optimize() {
+            crate::worklist::opt_mode::O2
+        } else {
+            self.opt_mode
+        };
+        crate::worklist::OptPolicy::for_mode(mode, self.is_pm_host)
     }
 
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
@@ -888,6 +913,7 @@ impl<'a> Cx<'a> {
             }
             if inline_never {
                 v &= !(ab::H_INLINE | ab::H_INLINE_ALWAYS);
+                v |= ab::H_INLINE_NEVER;
             }
             v
         })?;

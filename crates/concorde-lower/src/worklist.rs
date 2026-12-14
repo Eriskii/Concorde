@@ -28,6 +28,146 @@ pub(crate) use drain::Drain;
 use entry::{imported_main, rustc_main, user_fn};
 use names::symbols;
 
+/// Whole-world optimization mode (`Opts::opt_mode`, mapped to [`OptPolicy`] via [`OptPolicy::for_mode`]).
+pub mod opt_mode {
+    pub const DEFAULT: u8 = 0;
+    pub const O1: u8 = 1;
+    pub const O2: u8 = 2;
+    pub const O3: u8 = 3;
+    /// Post-release intense optimization tier (`-O4`, `-C opt-level=4..=250` / `max`); currently maps cleanly to the
+    /// `O3` release policy.
+    pub const INTENSE_MIN: u8 = 4;
+    pub const OS: u8 = 253;
+    pub const OZ: u8 = 254;
+    pub const FAST: u8 = 255;
+}
+
+/// Centralized single-source-of-truth optimization pass policy derived from `(opt_mode, is_pm_host)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptPolicy {
+    /// IR peephole + `ICMP+JMP` fusion + `x12..x15` BB cache + frameless register-only leaf promotion.
+    pub peephole: bool,
+    /// Lift Pass-F BB/function size caps in peephole (`is_pm_host`).
+    pub peephole_unlimited: bool,
+    /// Whole-program bottom-up `nounwind` LSDA pruning (clears dead landing pads & unlocks more ICF).
+    pub nounwind_lsda: bool,
+    /// Parallel Safe IR Identical Code Folding (`concorde_codegen::strip::fold_identical`).
+    pub icf: bool,
+    /// Strip non-exported local function symbols (standalone proc-macro host binaries).
+    pub strip_local_syms: bool,
+    /// Max explicit `#[inline]` body tier (`0` = off, `1` = `<= 24`, `2` = `<= 64`, `3` = `<= 96` nodes).
+    pub inline_attr_tier: u8,
+    /// Require explicit `#[inline]` bodies to be `LEAF_TINY_TAIL` (`<= 16`-node single-tail, loop/return-free, never
+    /// `fold*`) so Default & Size modes stay `<= 0 ms` compile-time and 100% `m9` backtrace-exact.
+    pub inline_attr_tiny_only: bool,
+    /// Non-`#[inline]` auto-inlining level: `0` = off, `1` = `LEAF_PURE_GETTER` (`<= 10`-node call/branch/panic-free
+    /// getter/wrapper), `2` = Tier-1 (`<= 24`-node) panic-free Free Fat-LTO.
+    pub inline_auto_mode: u8,
+    /// Allow `#[inline]` inlining inside small (`<= 320`-node) non-generic `core`/`alloc` callers.
+    pub inline_core_small: bool,
+    /// Max nested inline depth (`0..=4`).
+    pub inline_max_depth: u8,
+    /// Max caller AST node count for user/library crates (`0` when inlining disabled).
+    pub inline_user_max_caller: u16,
+    /// Max caller AST node count for demand-instantiated generics (`0` when inlining disabled).
+    pub inline_generic_max_caller: u16,
+}
+
+impl OptPolicy {
+    /// Derives the pass policy for `(mode, is_pm_host)`.
+    pub const fn for_mode(mode: u8, is_pm_host: bool) -> Self {
+        if is_pm_host {
+            return Self {
+                peephole: true,
+                peephole_unlimited: true,
+                nounwind_lsda: true,
+                icf: true,
+                strip_local_syms: true,
+                inline_attr_tier: 3,
+                inline_attr_tiny_only: false,
+                inline_auto_mode: 2,
+                inline_core_small: true,
+                inline_max_depth: 4,
+                inline_user_max_caller: 3072,
+                inline_generic_max_caller: 3072,
+            };
+        }
+        match mode {
+            opt_mode::FAST => Self {
+                peephole: false,
+                peephole_unlimited: false,
+                nounwind_lsda: false,
+                icf: false,
+                strip_local_syms: false,
+                inline_attr_tier: 0,
+                inline_attr_tiny_only: true,
+                inline_auto_mode: 0,
+                inline_core_small: false,
+                inline_max_depth: 0,
+                inline_user_max_caller: 0,
+                inline_generic_max_caller: 0,
+            },
+            opt_mode::DEFAULT => Self {
+                peephole: true,
+                peephole_unlimited: false,
+                nounwind_lsda: true,
+                icf: true,
+                strip_local_syms: false,
+                inline_attr_tier: 1,
+                inline_attr_tiny_only: true,
+                inline_auto_mode: 1,
+                inline_core_small: false,
+                inline_max_depth: 2,
+                inline_user_max_caller: 1024,
+                inline_generic_max_caller: 256,
+            },
+            opt_mode::OS | opt_mode::OZ => Self {
+                peephole: true,
+                peephole_unlimited: false,
+                nounwind_lsda: true,
+                icf: true,
+                strip_local_syms: false,
+                inline_attr_tier: 1,
+                inline_attr_tiny_only: true,
+                inline_auto_mode: 1,
+                inline_core_small: true,
+                inline_max_depth: 2,
+                inline_user_max_caller: 1024,
+                inline_generic_max_caller: 512,
+            },
+            opt_mode::O1 => Self {
+                peephole: true,
+                peephole_unlimited: false,
+                nounwind_lsda: true,
+                icf: true,
+                strip_local_syms: false,
+                inline_attr_tier: 2,
+                inline_attr_tiny_only: false,
+                inline_auto_mode: 2,
+                inline_core_small: true,
+                inline_max_depth: 3,
+                inline_user_max_caller: 2048,
+                inline_generic_max_caller: 2048,
+            },
+            // `O2`, `O3`, and post-release `INTENSE_MIN..=250` (`-O4+` maps cleanly to `O3` today).
+            _ => Self {
+                peephole: true,
+                peephole_unlimited: false,
+                nounwind_lsda: true,
+                icf: true,
+                strip_local_syms: false,
+                inline_attr_tier: 3,
+                inline_attr_tiny_only: false,
+                inline_auto_mode: 2,
+                inline_core_small: true,
+                inline_max_depth: 4,
+                inline_user_max_caller: 3072,
+                inline_generic_max_caller: 3072,
+            },
+        }
+    }
+}
+
 pub struct Opts {
     /// Defs to lower besides what `main` reaches: non-generic fns, assoc fns, consts and statics, in order.
     pub roots: Vec<u32>,
@@ -43,6 +183,8 @@ pub struct Opts {
     pub import_check: Option<ImportCheck>,
     /// Keep what a later lowering of the same world starts from (`Stats::prior`, `prior.rs`).
     pub keep: bool,
+    /// Whole-world optimization mode (`opt_mode::DEFAULT` = `0`, `O1..=O3`, `INTENSE_MIN..=250`, `OS`, `OZ`, `FAST`).
+    pub opt_mode: u8,
 }
 
 /// Which of the named imports the system lacks (`Opts::import_check`).
@@ -210,6 +352,7 @@ pub fn lower_all<'a>(
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
         is_pm_host,
+        opt_mode: opts.opt_mode,
         ceval: scratch.unwrap_or_default(),
         static_vals: Some(Default::default()),
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
@@ -422,7 +565,7 @@ pub fn lower_all<'a>(
     st.what = what;
     st.user = user;
     drop(span);
-    symbols(&mut cx, &mut m, namer, entry, taken.map(|t| t.names));
+    symbols(&mut cx, &mut m, namer, entry, taken.map(|t| t.names), opts.keep);
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.
     if let Some(k) = kept.filter(|_| opts.keep) {
@@ -513,4 +656,37 @@ pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
 
 pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
     what_of(cx, key).name(&cx.f.paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OptPolicy, opt_mode};
+
+    #[test]
+    fn opt_policy_maps_full_mode_ladder_cleanly() {
+        let fast = OptPolicy::for_mode(opt_mode::FAST, false);
+        assert!(!fast.peephole && !fast.nounwind_lsda && !fast.icf && fast.inline_max_depth == 0);
+
+        let def = OptPolicy::for_mode(opt_mode::DEFAULT, false);
+        assert!(def.peephole && def.nounwind_lsda && def.icf && !def.strip_local_syms);
+        assert_eq!((def.inline_attr_tier, def.inline_attr_tiny_only, def.inline_auto_mode), (1, true, 1));
+
+        let o1 = OptPolicy::for_mode(opt_mode::O1, false);
+        assert_eq!((o1.inline_attr_tier, o1.inline_attr_tiny_only, o1.inline_auto_mode), (2, false, 2));
+
+        let o2 = OptPolicy::for_mode(opt_mode::O2, false);
+        let o3 = OptPolicy::for_mode(opt_mode::O3, false);
+        let o4 = OptPolicy::for_mode(opt_mode::INTENSE_MIN, false);
+        assert_eq!(o2, o3);
+        assert_eq!(o3, o4, "-O4+ maps cleanly to O3 release policy until post-release intense passes");
+        assert_eq!((o3.inline_attr_tier, o3.inline_auto_mode, o3.inline_max_depth), (3, 2, 4));
+
+        let os = OptPolicy::for_mode(opt_mode::OS, false);
+        let oz = OptPolicy::for_mode(opt_mode::OZ, false);
+        assert_eq!(os, oz);
+        assert!(os.inline_attr_tiny_only && os.icf && os.nounwind_lsda);
+
+        let pm = OptPolicy::for_mode(opt_mode::FAST, true);
+        assert!(pm.peephole && pm.peephole_unlimited && pm.strip_local_syms && pm.inline_attr_tier == 3);
+    }
 }

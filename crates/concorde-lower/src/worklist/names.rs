@@ -13,12 +13,28 @@ pub(super) fn symbols(
     namer: Option<crate::shards::Namer>,
     entry: FuncId,
     prior: Option<Vec<Box<str>>>,
+    keep: bool,
 ) {
     let span = concorde_cpu::trace::span("lower: what the executable keeps");
-    let plan = concorde_codegen::strip::Funcs::reachable(m);
+    let mut plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
+    let policy = cx.opt_policy();
+    if !keep && cx.prior.is_none() {
+        if policy.nounwind_lsda {
+            let _s = concorde_cpu::trace::span("lower: prune nounwind LSDAs");
+            crate::peephole::prune_nounwind_lsdas(m, &mut plan);
+        }
+        if policy.peephole && !cx.is_pm_host {
+            let _s = concorde_cpu::trace::span("lower: peephole (reachable)");
+            crate::peephole::optimize_reachable(m, &mut plan, policy.peephole_unlimited);
+        }
+        if policy.icf {
+            let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF)");
+            concorde_codegen::strip::fold_identical(m, &mut plan);
+        }
+    }
     let mut names: Vec<Box<str>> = vec![Box::default(); m.n_funcs];
-    if cx.is_pm_host || std::env::var_os("CONCORDE_STRIP_SYMS").is_some() {
+    if policy.strip_local_syms || std::env::var_os("CONCORDE_STRIP_SYMS").is_some() {
         for (name, fid) in &m.exports {
             if let Some(n) = names.get_mut(*fid as usize) {
                 *n = name.as_str().into();
@@ -26,8 +42,12 @@ pub(super) fn symbols(
         }
     } else {
         let mut kept = vec![false; m.n_funcs];
+        let mut seen_r = vec![false; plan.starts.len()];
         for (k, &r) in kept.iter_mut().zip(&plan.of_id) {
-            *k = r != u32::MAX && plan.live[r as usize];
+            if r != u32::MAX && plan.live[r as usize] && !seen_r[r as usize] {
+                seen_r[r as usize] = true;
+                *k = true;
+            }
         }
         let mine: Vec<(Key, u32)> =
             cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();

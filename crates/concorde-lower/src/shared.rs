@@ -28,11 +28,22 @@ pub mod ab {
     pub const INTRINSIC: u32 = 1 << 2;
     pub const PROMOTABLE: u32 = 1 << 3;
     pub const PANIC_HANDLER: u32 = 1 << 4;
+    /// Set alongside `LEAF_KNOWN` when the body is a `<= 10`-node single-tail, call/branch/arithmetic/index-free pure
+    /// getter/wrapper eligible for zero-tax non-`#[inline]` inlining in Default & Size modes (`inline.rs`).
+    pub const LEAF_PURE_GETTER: u32 = 1 << 5;
+    /// Extra header attributes cached under `ab::HEADER` (`#[rustc_std_internal_symbol]`, `#[inline(never)]`).
+    pub const H_STD_INTERNAL: u32 = 1 << 8;
+    pub const H_INLINE_NEVER: u32 = 1 << 9;
+    /// Set alongside `LEAF_KNOWN` when a Tier-1 body calls/names panic or backtrace helpers (`inline.rs`).
+    pub const LEAF_HAS_PANIC: u32 = 1 << 10;
     /// Leaf-inlining size tier cached per def (`inline.rs`): 2-bit tier (`0` = ineligible, `1` = `<= 24` nodes,
     /// `2` = `<= 64` nodes, `3` = `<= 96` nodes) + `LEAF_KNOWN`.
     pub const LEAF_TIER_SHIFT: u32 = 11;
     pub const LEAF_TIER_MASK: u32 = 3 << LEAF_TIER_SHIFT;
     pub const LEAF_KNOWN: u32 = 1 << 13;
+    /// Set alongside `LEAF_KNOWN` when the body is a single-tail, loop-free, return-free `<= 16`-node expression
+    /// eligible for zero-compile-tax debug-mode `#[inline]` inlining (`inline.rs`).
+    pub const LEAF_TINY_TAIL: u32 = 1 << 14;
     /// The arena's bits are set.
     pub const ARENA: u32 = 1 << 15;
     /// In the header AST (`Cx::item_attr`).
@@ -83,6 +94,8 @@ pub mod ab {
             "link_name" => H_LINK_NAME,
             "inline" => H_INLINE,
             "inline_always" => H_INLINE_ALWAYS,
+            "inline_never" => H_INLINE_NEVER,
+            "rustc_std_internal_symbol" => H_STD_INTERNAL,
             "cold" => H_COLD,
             _ => return None,
         })

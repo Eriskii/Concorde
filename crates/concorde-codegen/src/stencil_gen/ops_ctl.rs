@@ -35,10 +35,20 @@ pub fn define(g: &mut Gen) {
     let mut a = Asm::new();
     epilogue(&mut a);
     g.def(OP_RET, TY_I8, 0, a);
+    // Variant 1: frameless leaf return (`ret` only; paired with `OP_PROLOGUE` variant 4).
+    let mut a = Asm::new();
+    a.ret();
+    g.def(OP_RET, TY_I8, 1, a);
     g.each_ty(OP_RETI, &INT_TYS128, |ty, a| {
         ldv(a, ty, Ext::Zero, 0, S_A);
         epilogue(a);
     });
+    for &ty in &INT_TYS128 {
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.ret();
+        g.def(OP_RETI, ty, 1, a);
+    }
     let mut a = Asm::new();
     a.brk(1);
     g.def(OP_TRAP, TY_I8, 0, a);

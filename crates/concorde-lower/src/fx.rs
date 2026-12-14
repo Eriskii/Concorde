@@ -611,13 +611,23 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         } else if self.coro.is_some() {
             self.coro_finish()?;
         } else if !self.cx.ceval.mode && self.cx.small_reserve == 0 && !self.b.needs_far() {
-            crate::peephole::optimize_fn(
-                &mut self.cx.peephole,
-                self.b.m,
-                self.b.first_op(),
-                self.b.first_block(),
-                self.cx.is_pm_host,
-            );
+            let policy = self.cx.opt_policy();
+            if policy.peephole {
+                let fn_start = self.b.first_op();
+                if self.cx.is_pm_host {
+                    crate::peephole::optimize_fn(
+                        &mut self.cx.peephole,
+                        self.b.m,
+                        fn_start,
+                        self.b.first_block(),
+                        policy.peephole_unlimited,
+                    );
+                } else if self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS {
+                    // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `peephole::optimize_reachable`)
+                    // so the ~88% unreachable dead functions pay 0 ms (`OP_PROLOGUE` ignores `op.d` in codegen).
+                    self.b.m.ops.as_mut_slice()[fn_start].d = 1;
+                }
+            }
         }
         self.b.finish();
         Ok(())

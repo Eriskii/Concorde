@@ -365,3 +365,109 @@ fn dead_tlv_relocs_are_pruned_and_live_tlv_relocs_kept() {
     let measured = strip.compile_bytes(&m, "tlv").unwrap().0.bytes().to_vec();
     assert_eq!(unmeasured, measured, "measured vs unmeasured dead TLV strip differ");
 }
+
+/// Safe parallel IR Identical Code Folding (`strip::fold_identical`): folds address-not-taken identical functions
+/// (modulo function-local branch targets and trailing `OP_NOP`s) while preserving `OP_FUNCADDR`-pinned pointer
+/// identity (`p_a != p_b`).
+#[test]
+fn fold_identical_dedups_monomorphs_and_preserves_funcaddr_identity() {
+    use concorde_codegen::strip::{Funcs, fold_identical};
+
+    let ctx = MetalContext::empty().unwrap();
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 16, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    let f_a = m.declare_func();
+    let f_b = m.declare_func();
+    let f_c = m.declare_func();
+    let p_a = m.declare_func();
+    let p_b = m.declare_func();
+    let diff = m.declare_func();
+    m.entry_func = main.0;
+
+    // 3 identical branchy functions (f_c also has trailing NOPs that must trim identically).
+    for (f, trailing_nops) in [(f_a, 0usize), (f_b, 0), (f_c, 2)] {
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let x = b.param(TY_I64, 0);
+        let one = b.konst_new(TY_I64, 1);
+        let hit = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, x, one, hit);
+        let v99 = b.konst_new(TY_I64, 99);
+        b.ret_val(TY_I64, v99);
+        b.place(hit);
+        let v42 = b.konst_new(TY_I64, 42);
+        b.ret_val(TY_I64, v42);
+        for _ in 0..trailing_nops {
+            b.op(OP_NOP, TY_I8, 0, 0, 0, 0);
+        }
+        b.finish();
+    }
+    // 2 identical functions whose addresses ARE taken via `OP_FUNCADDR` (must NOT fold).
+    for f in [p_a, p_b] {
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let v11 = b.konst_new(TY_I64, 11);
+        b.ret_val(TY_I64, v11);
+        b.finish();
+    }
+    // 1 distinct function.
+    {
+        let mut b = FuncBuilder::new(&mut m, diff, 0);
+        let v7 = b.konst_new(TY_I64, 7);
+        b.ret_val(TY_I64, v7);
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        let k1 = b.konst_new(TY_I64, 1);
+        let k0 = b.konst_new(TY_I64, 0);
+        let r1 = b.call(f_a, &[(TY_I64, k1)], Some(TY_I64)).unwrap();
+        let r2 = b.call(f_b, &[(TY_I64, k1)], Some(TY_I64)).unwrap();
+        let r3 = b.call(f_c, &[(TY_I64, k0)], Some(TY_I64)).unwrap();
+        let r4 = b.call(diff, &[], Some(TY_I64)).unwrap();
+        let s12 = b.bin_new(OP_ADD, TY_I64, r1, r2);
+        let s34 = b.bin_new(OP_ADD, TY_I64, r3, r4);
+        let total = b.bin_new(OP_ADD, TY_I64, s12, s34);
+        let want190 = b.konst_new(TY_I64, 190);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, total, want190, ok1);
+        b.br(trap);
+        b.place(ok1);
+
+        let pa = b.slot(TY_PTR);
+        let pb = b.slot(TY_PTR);
+        b.func_addr(pa, p_a);
+        b.func_addr(pb, p_b);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_NE, TY_I64, pa, pb, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let mut plan = Funcs::reachable(&m);
+    let folded = fold_identical(&mut m, &mut plan);
+    assert_eq!(folded, 2, "expected f_b and f_c folded into f_a, keeping p_a and p_b distinct");
+    assert_eq!(m.func_first_op.as_slice()[f_b.0 as usize], m.func_first_op.as_slice()[f_a.0 as usize]);
+    assert_eq!(m.func_first_op.as_slice()[f_c.0 as usize], m.func_first_op.as_slice()[f_a.0 as usize]);
+    assert_ne!(m.func_first_op.as_slice()[p_a.0 as usize], m.func_first_op.as_slice()[p_b.0 as usize]);
+    m.strip_plan = Some(Box::new(plan));
+
+    let strip = CpuBackend::new().dead_strip(true);
+    let path = format!("{}/icf-strip", dir());
+    let tm = strip.compile(&m, &path).unwrap();
+    assert_eq!((tm.kept_funcs, tm.funcs), (5, 7));
+    assert!(Command::new("codesign").args(["-v", "--strict", &path]).output().unwrap().status.success());
+    assert_eq!(run(&path), (0, "ok\n".into()));
+}

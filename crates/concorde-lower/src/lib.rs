@@ -76,7 +76,7 @@ pub use ahead::Ahead;
 pub use gpu_merge::specs;
 pub use inst::Env;
 pub use shards::warm_pool;
-pub use worklist::{Opts, Stats, Stub, class, lower_all};
+pub use worklist::{OptPolicy, Opts, Stats, Stub, class, lower_all, opt_mode};
 
 pub type R<T> = Result<T, String>;
 

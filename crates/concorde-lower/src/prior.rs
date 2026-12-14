@@ -38,6 +38,7 @@ pub struct Settings {
     pub exports: bool,
     pub panic_abort: bool,
     pub user_ovf: bool,
+    pub opt_mode: u8,
 }
 
 /// How a merged function of a prior lowering is named by key: a def (a root, or a function of the base without
@@ -477,6 +478,7 @@ impl crate::cx::Cx<'_> {
             exports: !self.exports().is_empty(),
             panic_abort: self.panic_abort,
             user_ovf: self.user_ovf,
+            opt_mode: self.opt_mode,
         }
     }
 }

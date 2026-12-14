@@ -53,8 +53,8 @@ fn apply_units(args: &[String]) {
     }
 }
 
-/// Honors `-C strip=symbols` / `-C strip=true` by setting `CONCORDE_STRIP_SYMS=1` (when unset) before worker threads
-/// start so `LC_SYMTAB` local symbols are stripped automatically for Cargo `strip = "symbols"` profiles.
+/// Honors `--fast`, `-Oz`, `-C opt-level=fast|z`, and `-C strip=symbols|true` by setting `CONCORDE_STRIP_SYMS=1`
+/// (when unset) before worker threads start so local `LC_SYMTAB` symbols are stripped automatically.
 fn apply_strip_symbols(args: &[String]) {
     if codegen_opts(args).strip_symbols() && std::env::var_os("CONCORDE_STRIP_SYMS").is_none() {
         // SAFETY: called strictly single-threaded in `wants_gpu()` (`__mod_init_func`) or in `main()` before
@@ -257,9 +257,27 @@ fn extern_arg(e: &str) -> (String, Option<String>) {
     (name.to_string(), path)
 }
 
-/// rustc's codegen options as given (`-C name[=value]`, `-Cname[=value]`, `-O` as `opt-level=3`), in order, names with
-/// `_` as `-`.
+/// rustc's codegen options as given (`-C name[=value]`, `-Cname[=value]`, `--codegen`, `-O` / `-O<N|s|z>`, `--fast`),
+/// in order, names with `_` as `-`.
 struct CodegenOpts(Vec<(String, Option<String>)>);
+
+fn parse_opt_mode(val: Option<&str>) -> u8 {
+    use concorde_lower::opt_mode;
+    match val {
+        None | Some("0") => opt_mode::DEFAULT,
+        Some("1") => opt_mode::O1,
+        Some("2") => opt_mode::O2,
+        Some("3") => opt_mode::O3,
+        Some("s" | "S") => opt_mode::OS,
+        Some("z" | "Z") => opt_mode::OZ,
+        Some("fast" | "FAST") => opt_mode::FAST,
+        Some("max" | "MAX") => 250,
+        Some(s) => match s.parse::<u32>() {
+            Ok(n) if n >= opt_mode::INTENSE_MIN as u32 => n.clamp(opt_mode::INTENSE_MIN as u32, 250) as u8,
+            _ => opt_mode::DEFAULT,
+        },
+    }
+}
 
 fn codegen_opts(args: &[String]) -> CodegenOpts {
     let mut v = vec![];
@@ -267,11 +285,18 @@ fn codegen_opts(args: &[String]) -> CodegenOpts {
     while i < args.len() {
         let opt = match args[i].as_str() {
             "-O" => Some("opt-level=3".to_string()),
+            "--fast" => Some("opt-level=fast".to_string()),
             "-C" | "--codegen" => {
                 i += 1;
                 args.get(i).cloned()
             }
-            a => a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen=")).map(str::to_string),
+            a => {
+                if let Some(lvl) = a.strip_prefix("-O").filter(|s| !s.is_empty()) {
+                    Some(format!("opt-level={lvl}"))
+                } else {
+                    a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen=")).map(str::to_string)
+                }
+            }
         };
         if let Some(o) = opt {
             let (k, val) = match o.split_once('=') {
@@ -300,9 +325,16 @@ impl CodegenOpts {
         self.last(name).map(|v| !matches!(v, Some("n" | "no" | "off" | "false")))
     }
 
-    /// rustc's default: debug assertions on at `opt-level=0` (the default level), off at any other.
+    /// The active optimization mode (`concorde_lower::opt_mode::*`, last `-O*` / `--fast` / `-C opt-level=...` wins).
+    fn opt_mode(&self) -> u8 {
+        parse_opt_mode(self.last("opt-level").flatten())
+    }
+
+    /// rustc's default: debug assertions on in Default (`-O0`) and `--fast`, off in `1..=254` (`-O1..3,s,z,4+`).
     fn debug_assertions(&self) -> bool {
-        self.flag("debug-assertions").unwrap_or_else(|| matches!(self.last("opt-level"), None | Some(Some("0"))))
+        self.flag("debug-assertions").unwrap_or_else(|| {
+            matches!(self.opt_mode(), concorde_lower::opt_mode::DEFAULT | concorde_lower::opt_mode::FAST)
+        })
     }
 
     /// rustc's default: overflow checks follow debug assertions.
@@ -310,9 +342,14 @@ impl CodegenOpts {
         self.flag("overflow-checks").unwrap_or_else(|| self.debug_assertions())
     }
 
-    /// Whether `-C strip=symbols` or `-C strip=true` was selected (last `-C strip=...` wins).
+    /// Whether local `LC_SYMTAB` symbols should be stripped: explicit `-C strip=symbols|true`, or automatically in
+    /// `--fast` / `-Oz` (`-C opt-level=fast|z`), unless `-C strip=none|false|debuginfo` explicitly opts out.
     fn strip_symbols(&self) -> bool {
-        matches!(self.last("strip"), Some(Some("symbols" | "true")))
+        match self.last("strip") {
+            Some(Some("symbols" | "true")) => true,
+            Some(Some("none" | "false" | "debuginfo")) => false,
+            _ => matches!(self.opt_mode(), concorde_lower::opt_mode::FAST | concorde_lower::opt_mode::OZ),
+        }
     }
 }
 
@@ -352,6 +389,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             default_threads()
         }
     });
+    let opt_mode = cg.opt_mode();
     pipeline::Cfg {
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
@@ -360,7 +398,9 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         debug_assertions: cg.debug_assertions(),
         ub_checks,
         overflow_checks: cg.overflow_checks(),
-        optimize: !matches!(cg.last("opt-level"), None | Some(Some("0"))),
+        optimize: matches!(opt_mode, 1..=254),
+        opt_mode,
+        no_borrowck: args.iter().any(|a| a == "--no-borrowck"),
         edition,
         cfgs,
         // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
@@ -398,9 +438,9 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg SPEC]... [--test] [-O] \
-         [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] | \
-         concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg SPEC]... [--test] \
+         [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... \
+         [--crate-name N] [--crate-type T] [--out-dir DIR] | concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
@@ -460,7 +500,7 @@ fn main() {
         }
     }
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
-    let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
+    let file_arg = args.get(2..).and_then(rustc::input).filter(|a| a != "-");
     let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
     // The user crate's edition: `--edition`, default 2021 here.
     let mut cfg = cfg_of(&args, 2021);
@@ -614,9 +654,48 @@ mod tests {
         assert!(codegen_opts(&args(&["-C", "strip=true"])).strip_symbols());
         assert!(codegen_opts(&args(&["--codegen", "strip=symbols"])).strip_symbols());
         assert!(codegen_opts(&args(&["--codegen=strip=symbols"])).strip_symbols());
+        assert!(codegen_opts(&args(&["--fast"])).strip_symbols());
+        assert!(codegen_opts(&args(&["-Oz"])).strip_symbols());
+        assert!(codegen_opts(&args(&["-C", "opt-level=fast"])).strip_symbols());
+        assert!(codegen_opts(&args(&["-C", "opt-level=z"])).strip_symbols());
+        assert!(!codegen_opts(&args(&["--fast", "-C", "strip=none"])).strip_symbols());
         assert!(!codegen_opts(&args(&["-C", "strip=debuginfo"])).strip_symbols());
         assert!(!codegen_opts(&args(&["-C", "strip=none"])).strip_symbols());
         assert!(!codegen_opts(&args(&["-C", "strip=symbols", "-C", "strip=none"])).strip_symbols());
         assert!(!codegen_opts(&args(&["-O", "-C", "opt-level=2"])).strip_symbols());
+    }
+
+    #[test]
+    fn parses_opt_mode_ladder_and_defaults() {
+        use concorde_lower::opt_mode;
+        let check = |a: &[&str], want_mode: u8, want_dbg: bool, want_opt: bool| {
+            let c = cfg_of(&args(a), 2021);
+            assert_eq!(c.opt_mode, want_mode, "args={a:?}");
+            assert_eq!(c.debug_assertions, want_dbg, "args={a:?}");
+            assert_eq!(c.overflow_checks, want_dbg, "args={a:?}");
+            assert_eq!(c.optimize, want_opt, "args={a:?}");
+        };
+        check(&[], opt_mode::DEFAULT, true, false);
+        check(&["-O0"], opt_mode::DEFAULT, true, false);
+        check(&["-C", "opt-level=0"], opt_mode::DEFAULT, true, false);
+        check(&["--fast"], opt_mode::FAST, true, false);
+        check(&["-C", "opt-level=fast"], opt_mode::FAST, true, false);
+        check(&["-O1"], opt_mode::O1, false, true);
+        check(&["-O2"], opt_mode::O2, false, true);
+        check(&["-O"], opt_mode::O3, false, true);
+        check(&["-O3"], opt_mode::O3, false, true);
+        check(&["-Os"], opt_mode::OS, false, true);
+        check(&["-C", "opt-level=s"], opt_mode::OS, false, true);
+        check(&["-Oz"], opt_mode::OZ, false, true);
+        check(&["-C", "opt-level=z"], opt_mode::OZ, false, true);
+        check(&["-O4"], 4, false, true);
+        check(&["-C", "opt-level=5"], 5, false, true);
+        check(&["-C", "opt-level=max"], 250, false, true);
+        check(&["-O999"], 250, false, true);
+        check(&["-O3", "--fast"], opt_mode::FAST, true, false);
+        check(&["--fast", "-O2"], opt_mode::O2, false, true);
+
+        assert!(!cfg_of(&args(&["--fast"]), 2021).no_borrowck);
+        assert!(cfg_of(&args(&["--fast", "--no-borrowck"]), 2021).no_borrowck);
     }
 }

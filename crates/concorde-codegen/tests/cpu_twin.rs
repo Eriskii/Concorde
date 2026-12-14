@@ -2015,3 +2015,138 @@ fn reg_cache_random_flags_gpu_matches_cpu_twin() {
     cpu_strip.compile(&m, &cp).unwrap();
     assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "reg_cache_fuzz_strip: GPU vs CPU differ");
 }
+
+/// Frameless register-only leaf stencils (`OP_PROLOGUE` variant 4 = 0 words, `OP_RET`/`OP_RETI` variant 1) +
+/// `ENC_FRAMELESS` compact unwind + safe IR ICF (`strip::fold_identical`): must execute accurately, pass `codesign`,
+/// emit `ENC_FRAMELESS` in `__unwind_info`, and produce 100% byte-identical GPU vs CPU twin executables.
+#[test]
+fn frameless_leaf_and_icf_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::{Caps, Op};
+    use concorde_codegen::opcodes::*;
+    use concorde_codegen::strip::{Funcs, fold_identical};
+    use concorde_codegen::unwind::{ENC_FRAMELESS, plan as unwind_plan};
+
+    let sc = StencilCheck::new();
+    assert_eq!(sc.op_words(&Op { code: OP_PROLOGUE, ty: TY_I64, flags: 4, d: 0, a: 0, b: 0 }), 0);
+    assert_eq!(sc.op_words(&Op { code: OP_RET, ty: TY_I8, flags: 1, d: 0, a: 0, b: 0 }), 1);
+    assert_eq!(sc.op_words(&Op { code: OP_RETI, ty: TY_I64, flags: 1, d: 0, a: 0, b: 0 }), 2);
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 12, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let pers = m.declare_func();
+    let f_void = m.declare_func();
+    let f_inc1 = m.declare_func();
+    let f_inc2 = m.declare_func(); // identical to `f_inc1`: folded by ICF
+    let f_cached = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+    m.set_personality(pers);
+
+    {
+        let mut b = FuncBuilder::new(&mut m, pers, 0);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+    // 1. Frameless void leaf (`0`-word prologue + `1`-word `ret`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_void, 0);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+    // 2. Two identical frameless scalar leaves (`add x0, x0, #1; ret` = 2 words total!), folded by ICF.
+    for f in [f_inc1, f_inc2] {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let p0 = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, FLAG_DEAD_D, p0, 0, 0);
+        b.op(OP_ADDI, TY_I64, FLAG_DEAD_D, out, p0, 1);
+        b.op(OP_RETI, TY_I64, 1, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+    // 3. Frameless register-cached leaf (`x12 = arg0`, `x13 = 10`, `return x12 + x13`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_cached, 0);
+        let p0 = b.slot(TY_I64);
+        let k10 = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, k10, 10, 0);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2) | FLAG_DEAD_D, out, p0, k10);
+        b.op(OP_RETI, TY_I64, 1, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        b.call(f_void, &[], None);
+        let k40 = b.konst_new(TY_I64, 40);
+        let v41 = b.call(f_inc1, &[(TY_I64, k40)], Some(TY_I64)).unwrap();
+        let v42 = b.call(f_inc2, &[(TY_I64, v41)], Some(TY_I64)).unwrap();
+        let v52 = b.call(f_cached, &[(TY_I64, v42)], Some(TY_I64)).unwrap();
+        let want52 = b.konst_new(TY_I64, 52);
+        let ok = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, v52, want52, ok);
+        b.br(trap);
+        b.place(ok);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    // Verify `ENC_FRAMELESS` appears in `__unwind_info` bytes.
+    let all_fs = Funcs::all(&m);
+    let up = unwind_plan(&m, 0, m.personality.unwrap().1, &all_fs);
+    assert!(
+        up.bytes.chunks_exact(4).any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == ENC_FRAMELESS),
+        "expected ENC_FRAMELESS encoding in __unwind_info"
+    );
+
+    // Whole binary: GPU == CPU twin & executes cleanly.
+    let (path, _) = both(&ctx, &be, &cpu, &m, "frameless_whole").expect("frameless_whole compiles");
+    assert!(codesign_ok(&path), "frameless_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "frameless_whole: ok={ok} out={out:?}");
+
+    // Stripped + ICF (`f_inc2` folded into `f_inc1`): GPU == CPU twin byte-for-bit & executes cleanly.
+    let mut plan = Funcs::reachable(&m);
+    assert_eq!(fold_identical(&mut m, &mut plan), 1, "expected f_inc2 folded into f_inc1");
+    m.strip_plan = Some(Box::new(plan));
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/frameless_icf_strip"), format!("{c}/frameless_icf_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "frameless_icf_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "frameless_icf_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "frameless_icf_strip: ok={ok} out={out:?}");
+}

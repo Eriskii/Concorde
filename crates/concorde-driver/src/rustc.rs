@@ -163,7 +163,7 @@ pub fn args_of(args: &[String]) -> Vec<String> {
 }
 
 /// The input file: the one argument that is neither an option nor an option's value (`-` is standard input).
-fn input(args: &[String]) -> Option<String> {
+pub(crate) fn input(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -623,6 +623,25 @@ mod tests {
         assert_eq!(input(&v(&["-", "--crate-name", "___", "--print=file-names"])).as_deref(), Some("-"));
         assert_eq!(input(&v(&["--cfg", "feature=\"x\"", "-L", "d", "-Cfoo=1", "m.rs"])).as_deref(), Some("m.rs"));
         assert_eq!(list(&v(&["--crate-type", "lib,rlib", "--crate-type=bin"]), "--crate-type"), ["lib", "rlib", "bin"]);
+        for flags in [
+            &["--fast", "m.rs"][..],
+            &["--fast", "--no-borrowck", "m.rs"],
+            &["-O0", "m.rs"],
+            &["-O", "m.rs"],
+            &["-O1", "m.rs"],
+            &["-O2", "m.rs"],
+            &["-O3", "m.rs"],
+            &["-O4", "m.rs"],
+            &["-Os", "m.rs"],
+            &["-Oz", "m.rs"],
+            &["-C", "opt-level=5", "m.rs"],
+            &["-C", "opt-level=max", "m.rs"],
+            &["-C", "opt-level=fast", "m.rs"],
+            &["-C", "opt-level=s", "m.rs"],
+            &["-C", "opt-level=z", "m.rs"],
+        ] {
+            assert_eq!(input(&v(flags)).as_deref(), Some("m.rs"), "flags={flags:?}");
+        }
     }
 
     #[test]

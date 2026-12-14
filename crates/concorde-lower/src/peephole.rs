@@ -1,32 +1,36 @@
-//! Zero-allocation epoch-stamped per-function basic-block IR peephole, `OP_NOP` compaction, destination copy
-//! coalescing, single-use `FLAG_DEAD_D` (`0x8000`) stamping, and 4-register (`x12..x15`) basic-block register caching.
+//! Zero-allocation epoch-stamped per-function basic-block IR peephole, fused `OP_ICMP + OP_JMPZ/JMPNZ`, `OP_NOP`
+//! compaction, destination copy coalescing, single-use `FLAG_DEAD_D` (`0x8000`) stamping, 4-register (`x12..x15`)
+//! basic-block register caching, and frameless register-only leaf promotion.
 //!
-//! Runs on ALL non-`ceval`, non-coro, non-colouring functions without far-slot legalization (`Fx::finish`), capped at
-//! `NORMAL_MAX_OPS` (`4,096` ops) on normal builds and unlimited on standalone proc-macro hosts (`is_pm_host`).
+//! - **Normal builds**: deferred via `OP_PROLOGUE.d = 1` in `Fx::finish` and run in parallel strictly on reachable
+//!   live functions in `optimize_reachable` (zero peephole work on the ~88% dead unreached functions!).
+//! - **Standalone proc-macro host builds (`is_pm_host`)**: run inline in `Fx::finish` via `optimize_fn` (unlimited size).
 //!
-//! Passes (100% deterministic across shard counts, reusing `Cx::peephole` `Scratch` with zero per-function heap
-//! allocations):
+//! Passes (100% deterministic across shard counts, zero per-function heap allocations):
 //! - **Pass A**: Clean non-aliased single-width (`1, 2, 4, 8` B) scalar slot detection (`OP_FRAMEADDR`, `OP_COPYN`,
-//!   overlapping widths -> poisoned) and basic-block head marking.
+//!   overlapping widths -> poisoned), BB head marking, and pre-copy-prop destination coalescing.
 //! - **Pass B**: Intra-BB copy propagation and `OP_CONST` -> `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` immediate folding.
-//! - **Pass C**: Function-wide backward pure-scalar DCE (`reads == 0 -> OP_NOP`) + intra-BB destination copy coalescing
-//!   (`t = expr; dst = copy t` -> `dst = expr`).
-//! - **Pass D**: In-place `OP_NOP` compaction + `block_first_op` remapping (restoring 100% adjacency for codegen
-//!   store-to-load forwarding and shrinking `ModuleBuf::n_ops` & `bound_words`).
+//! - **Pass C**: Function-wide backward pure-scalar DCE (`reads == 0 -> OP_NOP`), second destination copy coalescing
+//!   sweep, and fused `OP_ICMP_* + OP_JMPZ/OP_JMPNZ -> OP_JMP_EQ..=OP_JMP_SLE`.
+//! - **Pass D**: In-place `OP_NOP` compaction + `block_first_op` remapping.
 //! - **Pass E**: Adjacent single-use `FLAG_DEAD_D` (`0x8000`) stamping.
 //! - **Pass F**: Intra-BB 4-register (`x12..x15` / `w12..w15`) caching (`FLAG_CA_SHIFT`, `FLAG_CB_SHIFT`,
-//!   `FLAG_FD_SHIFT`, and pinned `FLAG_REG_ONLY_D` when every read of a slot is satisfied from its cached register).
+//!   `FLAG_FD_SHIFT`, and pinned `FLAG_REG_ONLY_D`).
+//! - **Pass G**: Frameless register-only leaf promotion (`OP_PROLOGUE sub=4` = 0 words, `OP_RET`/`OP_RETI sub=1`).
 
-use concorde_codegen::ir::{ModuleBuf, Op, op_bound};
+use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
 use concorde_codegen::opcodes::*;
+use concorde_codegen::strip::Funcs;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
 /// Maximum function op count optimized on normal builds (proc-macro host builds have no cap).
-const NORMAL_MAX_OPS: usize = 4096;
+pub(crate) const NORMAL_MAX_OPS: usize = 4096;
 /// Direct scalar slots always live below 32 KiB (`reach(8) == 32768`); higher offsets belong to `Far`/`Huge` objects.
 const MAX_SLOT_TABLE: usize = 32768;
 
-/// Reusable per-shard scratch buffers for `optimize_fn` (zero per-function heap allocations).
+/// Reusable per-shard / per-worker scratch buffers (zero per-function heap allocations).
 #[derive(Default)]
 pub struct Scratch {
     /// Current per-function generation for `slot_epoch`.
@@ -50,6 +54,9 @@ pub struct Scratch {
     is_head: Vec<bool>,
     /// Compaction index map (`0..=len`) for remapping `block_first_op`.
     remap: Vec<u32>,
+    /// Reusable block-id and block-first-op scratch buffers for `optimize_reachable`.
+    fn_blocks: Vec<u32>,
+    fn_block_ops: Vec<u32>,
 }
 
 impl Scratch {
@@ -527,8 +534,220 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
     }
 }
 
-/// Runs Passes A–F on the function spanning `fn_start..m.n_ops` with blocks `first_blk..m.n_blocks`, compacting
-/// `OP_NOP`s in-place and keeping `m.n_ops`, `m.block_first_op`, and `m.bound_words` exact.
+/// Fuses intra-BB `OP_ICMP_*` (clean single-read bool `d`) + `OP_JMPZ`/`OP_JMPNZ` into `OP_JMP_EQ..=OP_JMP_SLE`.
+fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
+    let len = ops.len();
+    for i in 1..len {
+        let code = ops[i].code;
+        if !(OP_ICMP_EQ..=OP_ICMP_SLE).contains(&code) || !matches!(ops[i].ty, TY_I8..=TY_I64 | TY_PTR) {
+            continue;
+        }
+        let d = ops[i].d;
+        if sc.clean_size(d, max_off) != 1 || sc.reads[d as usize] != 1 {
+            continue;
+        }
+        let mut next = None;
+        for j in (i + 1)..len {
+            if sc.is_head[j] {
+                break;
+            }
+            if ops[j].code != OP_NOP {
+                next = Some(j);
+                break;
+            }
+        }
+        let Some(j) = next else { continue };
+        let jcode = ops[j].code;
+        if !matches!(jcode, OP_JMPNZ | OP_JMPZ) || ops[j].a != d {
+            continue;
+        }
+        let blk = ops[j].b;
+        let cmp_ty = if ops[i].ty == TY_PTR { TY_I64 } else { ops[i].ty };
+        let (a, b) = (ops[i].a, ops[i].b);
+        let (fused_code, lhs, rhs) = if jcode == OP_JMPNZ {
+            (OP_JMP_EQ + (code - OP_ICMP_EQ), a, b)
+        } else {
+            match code {
+                OP_ICMP_EQ => (OP_JMP_NE, a, b),
+                OP_ICMP_NE => (OP_JMP_EQ, a, b),
+                OP_ICMP_ULT => (OP_JMP_ULE, b, a),
+                OP_ICMP_ULE => (OP_JMP_ULT, b, a),
+                OP_ICMP_SLT => (OP_JMP_SLE, b, a),
+                _ => (OP_JMP_SLT, b, a),
+            }
+        };
+        ops[i] = NOP;
+        sc.reads[d as usize] = 0;
+        sc.writes[d as usize] = sc.writes[d as usize].saturating_sub(1);
+        ops[j] = Op { code: fused_code, ty: cmp_ty, flags: 0, d: blk, a: lhs, b: rhs };
+    }
+}
+
+#[inline]
+fn aligned_and_in_reach(slot: u32, kind_1_4: u8) -> bool {
+    let s = (kind_1_4 - 1) as u32;
+    (slot & ((1u32 << s) - 1)) == 0 && (slot >> s) < 4096
+}
+
+/// Conservative exact subset of `concorde_codegen::cpu::tables::Tables::can_forward` on integer/pointer ops.
+#[inline]
+fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
+    if matches!(curr.code, OP_LOAD | OP_ATOMIC_LOAD | OP_STORE | OP_ATOMIC_STORE | OP_ARG) {
+        return false;
+    }
+    let cons = gpr_cons_a_kind(curr);
+    cons != 0 && gpr_prod_kind(prev) == cons && prev.d == curr.a && aligned_and_in_reach(curr.a, cons)
+}
+
+/// Conservative exact subset of `Tables::forward_b_mov` on integer/pointer ops.
+#[inline]
+fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
+    let (cons_b, field) = gpr_cons_b_kind(curr);
+    field == 2
+        && cons_b != 0
+        && gpr_prod_kind(prev) == cons_b
+        && prev.d == curr.b
+        && curr.a != curr.b
+        && aligned_and_in_reach(curr.b, cons_b)
+}
+
+/// Conservative exact subset of `Tables::can_forward_x9` (`1` = `OP_LOAD` ptr `a`, `2` = `OP_STORE` ptr `d`).
+#[inline]
+fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
+    if gpr_prod_kind(prev) != 4 {
+        return 0;
+    }
+    if curr.code == OP_LOAD && prev.d == curr.a && aligned_and_in_reach(curr.a, 4) {
+        1
+    } else if curr.code == OP_STORE && prev.d == curr.d && aligned_and_in_reach(curr.d, 4) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Conservative exact subset of `Tables::can_skip_store`: guarantees codegen omits `curr`'s trailing `str r0, [sp, #d]`.
+#[inline]
+fn exact_can_skip_store(curr: &Op, next: &Op) -> bool {
+    let dead_d = (curr.flags & FLAG_DEAD_D) != 0;
+    if exact_can_forward(curr, next) {
+        if dead_d {
+            let (cb, f) = gpr_cons_b_kind(next);
+            if f != 2 || cb == 0 {
+                return true;
+            }
+            let sz = 1u64 << (cb - 1);
+            let (nb, cd) = (next.b as u64, curr.d as u64);
+            return nb + sz <= cd || nb >= cd + sz;
+        }
+        return next.code == OP_RETI;
+    }
+    if !dead_d {
+        return false;
+    }
+    if exact_forward_b_mov(curr, next) {
+        let (cb, _) = gpr_cons_b_kind(next);
+        let sz = 1u64 << (cb - 1);
+        let (na, cd) = (next.a as u64, curr.d as u64);
+        return na + sz <= cd || na >= cd + sz;
+    }
+    match exact_can_forward_x9(curr, next) {
+        1 => true,
+        2 => {
+            let (na, cd) = (next.a as u64, curr.d as u64);
+            na + 16 <= cd || na >= cd + 8
+        }
+        _ => false,
+    }
+}
+
+/// Promotes a 100% register-only leaf function (`0` stack writes, `0` stack reads, no calls/stack-ops) to frameless
+/// execution: `OP_PROLOGUE(sub=4)` (`0` words) and `OP_RET`/`OP_RETI(sub=1)` (`1`-word `ret` / `2`-word `ldv+ret`).
+fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_off: usize, after_b_finish: bool) {
+    if new_len < 2 || ops[0].code != OP_PROLOGUE || (ops[0].flags & 7) != 0 {
+        return;
+    }
+    // Before `FuncBuilder::finish`, guard frame size so `finish` cannot overwrite `flags = 4` with a stack probe.
+    if !after_b_finish && (max_off >= 8192 || new_len > 64) {
+        return;
+    }
+    for i in 1..new_len {
+        let op = &ops[i];
+        if !matches!(op.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) {
+            return;
+        }
+        let allowed = match op.code {
+            OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_STORE
+            | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_ICMP_EQ..=OP_ICMP_SLE
+            | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_RET | OP_RETI => true,
+            OP_PARAM => (op.flags & 7) == 0 && matches!(op.ty, TY_I64 | TY_PTR),
+            _ => false,
+        };
+        if !allowed {
+            return;
+        }
+        let (acc, n) = op_accesses(op);
+        // 1. Verify zero stack writes: any output slot must be provably elided by `FLAG_REG_ONLY_D` or `can_skip_store`.
+        if n > 0 && !acc[0].input {
+            let fd = (op.flags >> FLAG_FD_SHIFT) & 7;
+            let reg_only_ok = (1..=4).contains(&fd) && (op.flags & FLAG_REG_ONLY_D) != 0 && gpr_prod_kind(op) != 0;
+            let skip_ok = i + 1 < new_len && !is_head[i + 1] && exact_can_skip_store(op, &ops[i + 1]);
+            if !reg_only_ok && !skip_ok {
+                return;
+            }
+        }
+        // 2. Verify zero stack reads: every input slot must be served from `x12..x15` (`CA`/`CB`) or adjacent forwarding.
+        let ca = (op.flags >> FLAG_CA_SHIFT) & 7;
+        let cb = (op.flags >> FLAG_CB_SHIFT) & 7;
+        let prev_ok = i > 1 && !is_head[i];
+        for a in &acc[..n] {
+            if !a.input {
+                continue;
+            }
+            let ok = match a.field {
+                1 => {
+                    if op.code == OP_LOAD {
+                        ((1..=4).contains(&ca) && aligned_and_in_reach(op.a, 4))
+                            || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 1)
+                    } else if op.code == OP_STORE {
+                        let ak = gpr_cons_a_kind(op);
+                        (1..=4).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak)
+                    } else {
+                        let ak = gpr_cons_a_kind(op);
+                        ((1..=4).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak))
+                            || (prev_ok && exact_can_forward(&ops[i - 1], op))
+                    }
+                }
+                2 => {
+                    let (bk, bf) = gpr_cons_b_kind(op);
+                    bf == 2
+                        && bk != 0
+                        && aligned_and_in_reach(op.b, bk)
+                        && ((1..=4).contains(&cb) || (prev_ok && exact_forward_b_mov(&ops[i - 1], op)))
+                }
+                0 => {
+                    op.code == OP_STORE
+                        && aligned_and_in_reach(op.d, 4)
+                        && ((1..=4).contains(&cb) || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 2))
+                }
+                _ => false,
+            };
+            if !ok {
+                return;
+            }
+        }
+    }
+    ops[0].flags = 4;
+    ops[0].a = 0;
+    for op in &mut ops[1..new_len] {
+        if matches!(op.code, OP_RET | OP_RETI) {
+            op.flags = (op.flags & !7) | 1;
+        }
+    }
+}
+
+/// Runs Passes A–G on the function spanning `fn_start..m.n_ops` with blocks `first_blk..m.n_blocks`, compacting
+/// `OP_NOP`s in-place and keeping `m.n_ops`, `m.block_first_op`, and `m.bound_words` exact (used on `is_pm_host`).
 pub fn optimize_fn(sc: &mut Scratch, m: &mut ModuleBuf, fn_start: usize, first_blk: usize, unlimited: bool) {
     let fn_end = m.n_ops;
     let len = fn_end.saturating_sub(fn_start);
@@ -539,19 +758,299 @@ pub fn optimize_fn(sc: &mut Scratch, m: &mut ModuleBuf, fn_start: usize, first_b
     let n_blocks = m.n_blocks;
     let ops = &mut m.ops.as_mut_slice()[fn_start..fn_end];
     let blocks = &mut m.block_first_op.as_mut_slice()[first_blk..n_blocks];
-    let new_len = optimize_ops(sc, ops, blocks, fn_start, unlimited);
+    let new_len = optimize_ops(sc, ops, blocks, fn_start, unlimited, false);
     m.n_ops = fn_start + new_len;
     let new_bound: u64 = m.ops.as_slice()[fn_start..fn_start + new_len].iter().map(|o| op_bound(o) as u64).sum();
     m.bound_words = m.bound_words - old_bound + new_bound;
 }
 
-/// Pure slice implementation of Passes A–F (unit-testable without `MetalContext`); returns compacted `new_len`.
+/// Disjoint mutable op-buffer pointer for parallel `optimize_reachable` (each live function owns `ops[s..e]`).
+#[derive(Clone, Copy)]
+struct OpsPtr(*mut Op);
+unsafe impl Send for OpsPtr {}
+unsafe impl Sync for OpsPtr {}
+impl OpsPtr {
+    #[inline]
+    fn p(self) -> *mut Op {
+        self.0
+    }
+}
+
+/// Collects the distinct block ids referenced by branch or landing-pad ops in `ops`.
+fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
+    out.clear();
+    for op in ops {
+        match op.code {
+            OP_BR => out.push(op.a),
+            OP_JMPNZ | OP_JMPZ => out.push(op.b),
+            OP_JMP_EQ..=OP_JMP_SLE => out.push(op.d),
+            OP_CALL | OP_CALLIND | OP_CALLEXT if op.b & !LPAD_CATCH != 0 => {
+                out.push((op.b & !LPAD_CATCH) - 1);
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Pure slice implementation of whole-program bottom-up `nounwind` LSDA pruning (unit-testable without `MetalContext`).
+///
+/// Marks any reachable live function executing `OP_CALLIND`, `OP_TAILCALLIND`, `OP_CALLEXT`, `OP_INSN`, or calling an
+/// unknown/non-live target as `may_unwind`, propagates `may_unwind` upward through direct `OP_CALL` / `OP_TAILCALL`
+/// edges via a linear CSR reverse call graph, strips `op.b = 0` on direct `OP_CALL` ops targeting provably
+/// `cannot_unwind` callees, and clears `plan.pads[r] = false` whenever zero call ops in `r` retain a landing pad.
+pub(crate) fn prune_nounwind_lsdas_slice(ops: &mut [Op], plan: &mut Funcs) -> usize {
+    let n_ops = ops.len();
+    let nf = plan.starts.len();
+    if nf == 0 || !plan.live.iter().zip(&plan.pads).any(|(&l, &p)| l && p) {
+        return 0;
+    }
+
+    let mut may_unwind = vec![false; nf];
+    let mut worklist: Vec<usize> = Vec::new();
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut fn_callees: Vec<u32> = Vec::new();
+
+    for r in 0..nf {
+        if !plan.live[r] {
+            continue;
+        }
+        let s = plan.starts[r] as usize;
+        let e = plan.end(r, n_ops) as usize;
+        fn_callees.clear();
+        let mut intrinsic = false;
+        for op in &ops[s..e] {
+            match op.code {
+                OP_CALLIND | OP_TAILCALLIND | OP_CALLEXT | OP_INSN => {
+                    intrinsic = true;
+                    break;
+                }
+                OP_CALL | OP_TAILCALL => {
+                    let cr = plan.of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                    if cr == u32::MAX || (cr as usize) >= nf || !plan.live[cr as usize] {
+                        intrinsic = true;
+                        break;
+                    }
+                    if (cr as usize) != r {
+                        fn_callees.push(cr);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if intrinsic {
+            may_unwind[r] = true;
+            worklist.push(r);
+        } else if !fn_callees.is_empty() {
+            fn_callees.sort_unstable();
+            fn_callees.dedup();
+            for &cr in &fn_callees {
+                edges.push((cr, r as u32));
+            }
+        }
+    }
+
+    // Build flat CSR reverse call graph `(callee -> callers)` with zero hash maps.
+    let mut rev_off = vec![0u32; nf + 1];
+    for &(callee, _) in &edges {
+        rev_off[callee as usize + 1] += 1;
+    }
+    for i in 0..nf {
+        rev_off[i + 1] += rev_off[i];
+    }
+    let mut cur = rev_off[..nf].to_vec();
+    let mut rev_callers = vec![0u32; edges.len()];
+    for &(callee, caller) in &edges {
+        let idx = cur[callee as usize] as usize;
+        rev_callers[idx] = caller;
+        cur[callee as usize] += 1;
+    }
+
+    while let Some(u) = worklist.pop() {
+        let lo = rev_off[u] as usize;
+        let hi = rev_off[u + 1] as usize;
+        for &caller in &rev_callers[lo..hi] {
+            let c = caller as usize;
+            if !may_unwind[c] {
+                may_unwind[c] = true;
+                worklist.push(c);
+            }
+        }
+    }
+
+    let mut pruned = 0usize;
+    for r in 0..nf {
+        if !plan.live[r] || !plan.pads[r] {
+            continue;
+        }
+        let s = plan.starts[r] as usize;
+        let e = plan.end(r, n_ops) as usize;
+        let mut still_has_pad = false;
+        for op in &mut ops[s..e] {
+            if op.b & !LPAD_CATCH == 0 {
+                continue;
+            }
+            match op.code {
+                OP_CALL => {
+                    let cr = plan.of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                    if cr != u32::MAX && (cr as usize) < nf && !may_unwind[cr as usize] {
+                        op.b = 0;
+                    } else {
+                        still_has_pad = true;
+                    }
+                }
+                OP_CALLIND | OP_CALLEXT => {
+                    still_has_pad = true;
+                }
+                _ => {}
+            }
+        }
+        if !still_has_pad {
+            plan.pads[r] = false;
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// Whole-program bottom-up `nounwind` LSDA pruning (`OptPolicy::nounwind_lsda`): strips landing pads from calls to
+/// provably non-unwinding callees, omits `__gcc_except_tab` LSDAs for pad-free functions, and unlocks more ICF.
+pub fn prune_nounwind_lsdas(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
+    let n_ops = m.n_ops;
+    let pruned = prune_nounwind_lsdas_slice(&mut m.ops.as_mut_slice()[..n_ops], plan);
+    if pruned > 0
+        && let Some(ms) = m.measured.as_mut()
+    {
+        for mf in &mut ms.funcs {
+            if mf.pads
+                && let Ok(r) = plan.starts.binary_search(&mf.first)
+                && !plan.pads[r]
+            {
+                mf.pads = false;
+            }
+        }
+    }
+    pruned
+}
+
+/// Runs Passes A–G in parallel strictly over reachable live functions marked with `OP_PROLOGUE.d == 1` in `Fx::finish`,
+/// compacting each function into `ops[s..s+new_len]` with trailing `OP_NOP` padding (preserving `plan.starts` and
+/// `func_first_op`), remapping referenced `block_first_op` entries, invalidating `plan.words`/`m.measured`, and
+/// keeping `m.bound_words` exact.
+pub fn optimize_reachable(m: &mut ModuleBuf, plan: &mut Funcs, unlimited: bool) {
+    let n_ops = m.n_ops;
+    let n_blocks = m.n_blocks;
+    let todo: Vec<usize> = {
+        let ops = &m.ops.as_slice()[..n_ops];
+        (0..plan.starts.len())
+            .filter(|&r| {
+                if !plan.live[r] {
+                    return false;
+                }
+                let s = plan.starts[r] as usize;
+                let e = plan.end(r, n_ops) as usize;
+                s < e && ops[s].code == OP_PROLOGUE && ops[s].d == 1
+            })
+            .collect()
+    };
+    if todo.is_empty() {
+        return;
+    }
+    let ops_ptr = OpsPtr(m.ops.as_mut_slice().as_mut_ptr());
+    let bfo: &[u32] = &m.block_first_op.as_slice()[..n_blocks];
+    let starts: &[u32] = &plan.starts;
+    let end_of = |r: usize| starts.get(r + 1).copied().unwrap_or(n_ops as u32) as usize;
+
+    let run_range = |sc: &mut Scratch, lo: usize, hi: usize, delta: &mut i64, b_updates: &mut Vec<(u32, u32)>| {
+        for &r in &todo[lo..hi] {
+            let s = starts[r] as usize;
+            let e = end_of(r);
+            // SAFETY: live functions' `[s, e)` ranges in `plan.starts` are strictly sorted and non-overlapping.
+            let fops = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(s), e - s) };
+            fops[0].d = 0;
+            if fops.len() <= 2 {
+                continue;
+            }
+            let old_b: i64 = fops.iter().map(|o| op_bound(o) as i64).sum();
+            collect_referenced_blocks(fops, &mut sc.fn_blocks);
+            sc.fn_block_ops.clear();
+            for &bid in &sc.fn_blocks {
+                sc.fn_block_ops.push(bfo.get(bid as usize).copied().unwrap_or(u32::MAX));
+            }
+            let mut fn_block_ops = std::mem::take(&mut sc.fn_block_ops);
+            let new_len = optimize_ops(sc, fops, &mut fn_block_ops, s, unlimited, true);
+            if new_len < fops.len() {
+                fops[new_len..].fill(NOP);
+            }
+            let new_b: i64 = fops[..new_len].iter().map(|o| op_bound(o) as i64).sum();
+            *delta += new_b - old_b;
+            for (&bid, &new_op) in sc.fn_blocks.iter().zip(&fn_block_ops) {
+                if let Some(&old_op) = bfo.get(bid as usize)
+                    && new_op != old_op
+                {
+                    b_updates.push((bid, new_op));
+                }
+            }
+            sc.fn_block_ops = fn_block_ops;
+        }
+    };
+
+    const CHUNK: usize = 32;
+    let pool = concorde_cpu::shared_pool();
+    let (total_delta, all_updates) = if todo.len() <= CHUNK || pool.threads() <= 1 {
+        let mut sc = Scratch::default();
+        let mut d = 0i64;
+        let mut u = Vec::new();
+        run_range(&mut sc, 0, todo.len(), &mut d, &mut u);
+        (d, vec![u])
+    } else {
+        let next = AtomicUsize::new(0);
+        let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new()));
+        pool.run(&|_| {
+            let mut sc = Scratch::default();
+            let mut my_delta = 0i64;
+            let mut my_updates = Vec::new();
+            loop {
+                let lo = next.fetch_add(CHUNK, Ordering::Relaxed);
+                if lo >= todo.len() {
+                    break;
+                }
+                let hi = (lo + CHUNK).min(todo.len());
+                run_range(&mut sc, lo, hi, &mut my_delta, &mut my_updates);
+            }
+            let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 += my_delta;
+            if !my_updates.is_empty() {
+                g.1.push(my_updates);
+            }
+        });
+        acc.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+
+    let bfo_mut = m.block_first_op.as_mut_slice();
+    for chunk in all_updates {
+        for (bid, new_op) in chunk {
+            bfo_mut[bid as usize] = new_op;
+        }
+    }
+    for &r in &todo {
+        plan.words[r] = u32::MAX;
+        if let Some(ms) = m.measured.as_mut() {
+            ms.forget(plan.starts[r]);
+        }
+    }
+    m.bound_words = m.bound_words.wrapping_add_signed(total_delta);
+}
+
+/// Pure slice implementation of Passes A–G (unit-testable without `MetalContext`); returns compacted `new_len`.
 pub(crate) fn optimize_ops(
     sc: &mut Scratch,
     ops: &mut [Op],
     block_first_ops: &mut [u32],
     fn_start: usize,
     unlimited: bool,
+    after_b_finish: bool,
 ) -> usize {
     let len = ops.len();
     if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
@@ -793,6 +1292,8 @@ pub(crate) fn optimize_ops(
     }
     // Second coalescing sweep for any `t = expr; dst = copy t` pairs newly exposed by Pass B / DCE.
     coalesce_dest_copies(sc, ops, max_off);
+    // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` into a single `OP_JMP_EQ..=OP_JMP_SLE` before compaction & reg caching.
+    fuse_icmp_jmp(sc, ops, max_off);
 
     // --- Pass D: In-place `OP_NOP` compaction + `block_first_op` remapping ---
     let new_len = if ops[1..len].iter().any(|o| o.code == OP_NOP) {
@@ -1047,6 +1548,9 @@ pub(crate) fn optimize_ops(
         }
     }
 
+    // --- Pass G: Frameless register-only leaf promotion (`OP_PROLOGUE sub=4` + `OP_RET`/`OP_RETI sub=1`) ---
+    promote_frameless_leaf(ops, &sc.is_head, new_len, max_off, after_b_finish);
+
     new_len
 }
 
@@ -1087,7 +1591,7 @@ mod tests {
         // Note: place block at op 1 (param), op 3 (DCE'd const), and op 6 (fn_end); ops 2 & 3 are in the same BB when
         // no block head splits copy/const from add, so test block remap with an extra block at op 5 (`OP_RETI`) & 6.
         let mut blocks = vec![101u32, 105u32, 106u32];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 100, false);
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 100, false, true);
         assert_eq!(new_len, 4, "2 dead ops (copy + const) must be compacted out");
         assert_eq!(blocks, vec![101, 103, 104], "block_first_op must remap past removed NOPs and fn_end");
         assert_eq!(ops[2].code, OP_ADDI);
@@ -1108,12 +1612,14 @@ mod tests {
             op(OP_RETI, TY_I64, 0, 16, 0),
         ];
         let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false);
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
         assert_eq!(new_len, 4, "redundant copy after ADDI must be coalesced and compacted");
         assert_eq!(ops[2].code, OP_ADDI);
         assert_eq!((ops[2].d, ops[2].a, ops[2].b), (16, 16, 1));
         assert_eq!(ops[3].code, OP_RETI);
         assert_eq!(ops[3].a, 16);
+        assert_eq!((ops[0].flags, ops[0].a), (4, 0), "register-only leaf must promote to frameless prologue");
+        assert_eq!(ops[3].flags & 7, 1, "frameless leaf must promote OP_RETI to sub=1");
     }
 
     #[test]
@@ -1129,8 +1635,9 @@ mod tests {
             op(OP_RETI, TY_I64, 0, 40, 0),
         ];
         let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false);
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
         assert_eq!(new_len, 5);
+        assert_eq!(ops[0].flags, 0, "OP_FRAMEADDR must prevent frameless promotion");
         assert_eq!(ops[1], op(OP_CONST, TY_I64, 16, 42, 0));
         assert_eq!(ops[2].flags & FLAG_DEAD_D, FLAG_DEAD_D);
         assert_eq!(ops[3].flags & FLAG_DEAD_D, FLAG_DEAD_D);
@@ -1138,14 +1645,6 @@ mod tests {
 
     #[test]
     fn reg_cache_x12_x15_stamps_fd_reg_only_ca_cb_and_resets_on_clobbers() {
-        // 1: p(16) = param 0 (used 3x in BB -> cached in x12 with FLAG_REG_ONLY_D!)
-        // 2: q(24) = load [p(16)] (reads p via CA=1, used 2x -> cached in x13 with FLAG_REG_ONLY_D!)
-        // 3: s(32) = add q(24), p(16) (CA=2, CB=1 -> adjacent single-use FLAG_DEAD_D into store)
-        // 4: store [p(16)] = s(32) (CB=1 for ptr p(16)!)
-        // 5: t(40) = addi q(24), 5 (CA=2)
-        // 6: tls(48) = tlsaddr 0 (clobbers x12..x15!)
-        // 7: r(56) = add t(40), tls(48) (must NOT stamp CA for t(40) across OP_TLSADDR!)
-        // 8: reti r(56)
         let mut sc = Scratch::default();
         let mut ops = vec![
             op(OP_PROLOGUE, TY_I64, 0, 80, 0),
@@ -1159,71 +1658,205 @@ mod tests {
             op(OP_RETI, TY_I64, 0, 56, 0),
         ];
         let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false);
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
         assert_eq!(new_len, 9);
-        // p(16): cached in r1 (x12) + FLAG_REG_ONLY_D (all 3 reads in this BB hit CA/CB!).
+        assert_eq!(ops[0].flags, 0, "OP_TLSADDR must prevent frameless promotion");
         assert_eq!(fd(ops[1].flags), 1);
         assert_ne!(ops[1].flags & FLAG_REG_ONLY_D, 0);
-        // q(24): reads p(16) via CA=1, cached in r2 (x13) + FLAG_REG_ONLY_D (both reads in this BB hit CA!).
         assert_eq!(ca(ops[2].flags), 1);
         assert_eq!(fd(ops[2].flags), 2);
         assert_ne!(ops[2].flags & FLAG_REG_ONLY_D, 0);
-        // s(32) = add q(24), p(16): CA=2, CB=1, and adjacent single-use FLAG_DEAD_D into OP_STORE.
         assert_eq!(ca(ops[3].flags), 2);
         assert_eq!(cb(ops[3].flags), 1);
         assert_ne!(ops[3].flags & FLAG_DEAD_D, 0);
-        // store [p(16)] = s(32): CB=1 (cached ptr p(16)).
         assert_eq!(cb(ops[4].flags), 1);
-        // t(40) = addi q(24), 5: CA=2, NOT cached (its read is across OP_TLSADDR!).
         assert_eq!(ca(ops[5].flags), 2);
         assert_eq!(fd(ops[5].flags), 0);
         assert_eq!(ops[5].flags & FLAG_REG_ONLY_D, 0);
-        // After OP_TLSADDR: no CA/CB from pre-TLS registers!
         assert_eq!(ca(ops[7].flags), 0);
         assert_eq!(cb(ops[7].flags), 0);
     }
 
     #[test]
     fn reg_cache_pins_reg_only_values_against_eviction_and_guards_block_heads() {
-        // 5 live values in one BB (only 4 cache regs `x12..x15`):
-        // v0..v3 are all read twice (so all 4 get `FLAG_REG_ONLY_D` and are pinned!), v4 MUST NOT evict any of them
-        // before their final reads!
         let mut sc = Scratch::default();
         let mut ops = vec![
             op(OP_PROLOGUE, TY_I64, 0, 128, 0),
-            op(OP_CONST, TY_I64, 16, 10, 0),  // v0 -> r1 (pinned)
-            op(OP_CONST, TY_I64, 24, 20, 0),  // v1 -> r2 (pinned)
-            op(OP_CONST, TY_I64, 32, 30, 0),  // v2 -> r3 (pinned)
-            op(OP_CONST, TY_I64, 40, 40, 0),  // v3 -> r4 (pinned)
-            op(OP_LOAD, TY_I64, 48, 16, 0),   // v4 (reads v0 via CA=1; all 4 regs still pinned -> v4 NOT cached!)
-            op(OP_ADD, TY_I64, 56, 24, 32),   // reads v1(CA=2), v2(CB=3)
-            op(OP_ADD, TY_I64, 64, 40, 48),   // reads v3(CA=4), v4 (CB=0!)
-            op(OP_ADD, TY_I64, 72, 16, 24),   // final read of v0(CA=1), v1(CB=2)
-            op(OP_ADD, TY_I64, 80, 32, 40),   // final read of v2(CA=3), v3(CB=4)
+            op(OP_CONST, TY_I64, 16, 10, 0),
+            op(OP_CONST, TY_I64, 24, 20, 0),
+            op(OP_CONST, TY_I64, 32, 30, 0),
+            op(OP_CONST, TY_I64, 40, 40, 0),
+            op(OP_LOAD, TY_I64, 48, 16, 0),
+            op(OP_MUL, TY_I64, 56, 24, 32),
+            op(OP_MUL, TY_I64, 64, 40, 48),
+            op(OP_MUL, TY_I64, 72, 16, 24),
+            op(OP_MUL, TY_I64, 80, 32, 40),
             op(OP_ADD, TY_I64, 88, 56, 64),
             op(OP_ADD, TY_I64, 96, 72, 80),
             op(OP_ADD, TY_I64, 104, 88, 96),
-            op(OP_ADD, TY_I64, 112, 104, 48), // 2nd read of v4 (must still be from memory, CB=0)
+            op(OP_ADD, TY_I64, 112, 104, 48),
             op(OP_RETI, TY_I64, 0, 112, 0),
         ];
-        // Prevent Pass B from folding v0..v3 into immediate ops by using OP_LOAD / OP_MUL? Wait: Pass B only folds
-        // ADD/SUB/AND/OR! Use OP_MUL on ops 6..9 so v0..v3 stay as register operands!
-        ops[6].code = OP_MUL;
-        ops[7].code = OP_MUL;
-        ops[8].code = OP_MUL;
-        ops[9].code = OP_MUL;
         let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false);
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
         assert_eq!(new_len, 15);
+        assert_eq!(ops[0].flags, 0, "spilled v4 slot must prevent frameless promotion");
         for r in 1..=4 {
             assert_eq!(fd(ops[r].flags), r as u16);
             assert_ne!(ops[r].flags & FLAG_REG_ONLY_D, 0);
         }
-        // v4 (ops[5]) could not evict any pinned reg-only slot!
         assert_eq!(fd(ops[5].flags), 0);
         assert_eq!(ops[5].flags & FLAG_REG_ONLY_D, 0);
-        // Final reads of v0..v3 STILL hit their pinned registers!
         assert_eq!((ca(ops[8].flags), cb(ops[8].flags)), (1, 2));
         assert_eq!((ca(ops[9].flags), cb(ops[9].flags)), (3, 4));
+    }
+
+    #[test]
+    fn fuse_icmp_jmp_fuses_and_inverts_all_comparisons_and_ptr_ty() {
+        let cases = [
+            (OP_ICMP_EQ, TY_I64, OP_JMPZ, OP_JMP_NE, TY_I64, 16, 24),
+            (OP_ICMP_NE, TY_PTR, OP_JMPZ, OP_JMP_EQ, TY_I64, 16, 24),
+            (OP_ICMP_ULT, TY_I64, OP_JMPZ, OP_JMP_ULE, TY_I64, 24, 16),
+            (OP_ICMP_ULE, TY_I32, OP_JMPZ, OP_JMP_ULT, TY_I32, 24, 16),
+            (OP_ICMP_SLT, TY_I64, OP_JMPZ, OP_JMP_SLE, TY_I64, 24, 16),
+            (OP_ICMP_SLE, TY_I64, OP_JMPZ, OP_JMP_SLT, TY_I64, 24, 16),
+            (OP_ICMP_ULT, TY_PTR, OP_JMPNZ, OP_JMP_ULT, TY_I64, 16, 24),
+        ];
+        let mut sc = Scratch::default();
+        for (ic, ty, jc, want_code, want_ty, want_a, want_b) in cases {
+            let mut ops = vec![
+                op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+                op(OP_PARAM, ty, 16, 0, 0),
+                Op { code: OP_PARAM, ty, flags: 1, d: 24, a: 0, b: 0 },
+                op(ic, ty, 32, 16, 24),
+                op(jc, TY_I8, 0, 32, 7),
+                op(OP_RET, TY_I8, 0, 0, 0),
+            ];
+            let mut blocks = vec![5];
+            let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+            assert_eq!(new_len, 5, "ICMP + JMP must fuse into 1 op and compact out");
+            assert_eq!(ops[3].code, want_code);
+            assert_eq!(ops[3].ty, want_ty);
+            assert_eq!((ops[3].d, ops[3].a, ops[3].b), (7, want_a, want_b));
+            assert_eq!(blocks, vec![4], "block_first_op after fused ICMP must shift left by 1");
+        }
+    }
+
+    #[test]
+    fn frameless_leaf_promotes_register_only_leaves_and_rejects_calls_or_param1() {
+        let mut sc = Scratch::default();
+        // 1. Register-only leaf: `fn get_field(p: &S) -> u64 { p.f1 }` (`param 0 -> load [p+8] -> reti`).
+        let mut leaf = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_LOAD, TY_I64, 24, 16, 8),
+            op(OP_RETI, TY_I64, 0, 24, 0),
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut leaf, &mut blocks, 0, false, true);
+        assert_eq!(n, 4);
+        assert_eq!((leaf[0].flags, leaf[0].a), (4, 0), "register-only leaf must get frameless prologue");
+        assert_eq!(leaf[3].flags & 7, 1, "register-only leaf must get frameless OP_RETI(sub=1)");
+
+        // 2. Non-leaf containing `OP_CALL` must stay framed (`flags == 0`).
+        let mut with_call = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
+            op(OP_CALL, TY_I64, 0, 3, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let _ = optimize_ops(&mut sc, &mut with_call, &mut blocks, 0, false, true);
+        assert_eq!(with_call[0].flags, 0);
+        assert_eq!(with_call[2].flags, 0);
+
+        // 3. Multi-param leaf (`OP_PARAM k=1` spills x1 to stack) must stay framed (`flags == 0`).
+        let mut two_param = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
+            op(OP_PARAM, TY_I64, 16, 0, 0),
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            op(OP_ADD, TY_I64, 32, 16, 24),
+            op(OP_RETI, TY_I64, 0, 32, 0),
+        ];
+        let _ = optimize_ops(&mut sc, &mut two_param, &mut blocks, 0, false, true);
+        assert_eq!(two_param[0].flags, 0);
+        assert_eq!(two_param[4].flags & 7, 0);
+    }
+
+    #[test]
+    fn collect_referenced_blocks_tracks_branches_and_landing_pads_and_tail_nop_compaction() {
+        let mut ops = vec![
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 1, a: 64, b: 0 },
+            op(OP_PARAM, TY_I64, 16, 0, 0),
+            op(OP_COPY, TY_I64, 24, 16, 0),
+            op(OP_CONST, TY_I64, 32, 1, 0),
+            op(OP_ICMP_EQ, TY_I64, 40, 24, 32),
+            op(OP_JMPZ, TY_I8, 0, 40, 10),
+            op(OP_CALL, TY_I64, 0, 5, (11 + 1) | LPAD_CATCH),
+            op(OP_BR, TY_I8, 0, 12, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let mut bids = Vec::new();
+        collect_referenced_blocks(&ops, &mut bids);
+        assert_eq!(bids, vec![10, 11, 12]);
+        // Simulate `optimize_reachable` tail-NOP padding + block remapping at `fn_start = 50`.
+        let mut bops = vec![57u32, 58u32, 58u32];
+        let mut sc = Scratch::default();
+        ops[0].d = 0;
+        let new_len = optimize_ops(&mut sc, &mut ops, &mut bops, 50, false, true);
+        ops[new_len..].fill(NOP);
+        assert!(new_len < ops.len(), "copy + fused ICMP must shrink live ops and pad tail with NOPs");
+        assert!(ops[new_len..].iter().all(|o| o.code == OP_NOP));
+        // Block 10 originally targeted op 57 (`OP_BR`), which shifted left by the exact number of compacted ops.
+        let shift = (ops.len() - new_len) as u32;
+        assert_eq!(bops, vec![57 - shift, 58 - shift, 58 - shift]);
+    }
+
+    #[test]
+    fn prune_nounwind_lsdas_strips_nounwind_calls_and_preserves_unwinding_paths() {
+        // Functions:
+        // r0 (fid 0): pure leaf (`cannot_unwind`)
+        // r1 (fid 1): calls r0 directly -> transitive `cannot_unwind`
+        // r2 (fid 2): calls r1 with landing pad -> pad MUST be stripped & `plan.pads[2]` cleared!
+        // r3 (fid 3): calls `OP_CALLEXT` -> intrinsic `may_unwind`
+        // r4 (fid 4): calls r3 directly -> transitive `may_unwind`
+        // r5 (fid 5): calls r1 (pad 10) AND r4 (pad 11) -> r1's pad stripped, r4's pad kept, `plan.pads[5]` stays true!
+        let mut ops = vec![
+            // r0 @ 0..2
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+            // r1 @ 2..5
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CALL, TY_I64, 0, 0, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+            // r2 @ 5..8
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CALL, TY_I64, 0, 1, 8),
+            op(OP_RET, TY_I8, 0, 0, 0),
+            // r3 @ 8..11
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CALLEXT, TY_I64, 0, 0, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+            // r4 @ 11..14
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CALL, TY_I64, 0, 3, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+            // r5 @ 14..18
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CALL, TY_I64, 0, 1, 10),
+            op(OP_CALL, TY_I64, 0, 4, 11),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let mut plan = Funcs::default();
+        plan.starts = vec![0, 2, 5, 8, 11, 14];
+        plan.pads = vec![false, false, true, false, false, true];
+        plan.live = vec![true; 6];
+        plan.words = vec![u32::MAX; 6];
+        plan.of_id = vec![0, 1, 2, 3, 4, 5];
+        let pruned = prune_nounwind_lsdas_slice(&mut ops, &mut plan);
+        assert_eq!(pruned, 1, "only r2 loses all landing pads");
+        assert_eq!(ops[6].b, 0, "r2's call to transitive-nounwind r1 must strip pad");
+        assert!(!plan.pads[2], "r2 must clear plan.pads[2] so LSDA is omitted and ICF is unlocked");
+        assert_eq!(ops[15].b, 0, "r5's call to nounwind r1 must strip pad even though r5 still unwinds");
+        assert_eq!(ops[16].b, 11, "r5's call to may-unwind r4 must preserve landing pad");
+        assert!(plan.pads[5], "r5 must retain plan.pads[5] == true");
     }
 }

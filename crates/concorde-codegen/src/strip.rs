@@ -18,10 +18,12 @@
 //! landing pad outside its own function, and the emit checks it (an op that does is rejected like one without a
 //! stencil).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::cpu::par_chunks;
 use crate::ir::{LPAD_CATCH, Measured, ModuleBuf, Op, REF_DATA, REF_TLV, RelocTarget};
 use crate::opcodes::*;
-use concorde_cpu::shared_pool;
+use concorde_cpu::{FxMap, shared_pool};
 
 /// The functions of a module and which of them the image keeps.
 #[derive(Default)]
@@ -383,4 +385,255 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         }
     }
     (w.live, w.item_live, w.tlv_live)
+}
+
+/// Raw pointer for parallel per-element writes in `fold_identical`.
+#[derive(Clone, Copy)]
+struct HashOut(*mut (u64, u32));
+unsafe impl Send for HashOut {}
+unsafe impl Sync for HashOut {}
+impl HashOut {
+    fn p(self) -> *mut (u64, u32) {
+        self.0
+    }
+}
+
+/// Normalizes one IR op in function `[s, active_end)` by rewriting internal block targets to function-local op offsets.
+/// Returns `None` if a branch names an out-of-range block or a call carries a landing pad.
+#[inline]
+fn normalize_op(mut op: Op, s: u32, active_end: u32, bfo: &[u32]) -> Option<Op> {
+    match op.code {
+        OP_BR => {
+            let t = *bfo.get(op.a as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.a = t - s;
+        }
+        OP_JMPNZ | OP_JMPZ => {
+            let t = *bfo.get(op.b as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.b = t - s;
+        }
+        OP_JMP_EQ..=OP_JMP_SLE => {
+            let t = *bfo.get(op.d as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.d = t - s;
+        }
+        OP_CALL | OP_CALLIND | OP_CALLEXT if op.b != 0 => return None,
+        _ => {}
+    }
+    Some(op)
+}
+
+#[inline]
+fn hash_op(mut h: u64, op: Op) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let w0 = (op.code as u64) | ((op.ty as u64) << 8) | ((op.flags as u64) << 16) | ((op.d as u64) << 32);
+    let w1 = (op.a as u64) | ((op.b as u64) << 32);
+    h = (h.rotate_left(5) ^ w0).wrapping_mul(K);
+    (h.rotate_left(5) ^ w1).wrapping_mul(K)
+}
+
+#[inline]
+fn funcs_equal(ops: &[Op], bfo: &[u32], s1: usize, s2: usize, len: usize) -> bool {
+    let (s1u, e1u) = (s1 as u32, (s1 + len) as u32);
+    let (s2u, e2u) = (s2 as u32, (s2 + len) as u32);
+    for k in 0..len {
+        let Some(a) = normalize_op(ops[s1 + k], s1u, e1u, bfo) else {
+            return false;
+        };
+        let Some(b) = normalize_op(ops[s2 + k], s2u, e2u, bfo) else {
+            return false;
+        };
+        if a != b {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safe parallel IR Identical Code Folding (ICF): deduplicates address-not-taken, landing-pad-free live functions with
+/// identical normalized IR bodies (modulo function-local branch target offsets and trailing `OP_NOP`s), redirecting
+/// folded `FuncId`s in `m.func_first_op` and `plan.of_id` to the canonical lowest-index function and marking duplicates
+/// dead in `plan.live`. Returns the number of folded functions.
+pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
+    let nf = plan.starts.len();
+    let n_funcs = m.n_funcs;
+    if nf < 2 || plan.of_id.len() != n_funcs {
+        return 0;
+    }
+    let n_ops = m.n_ops;
+    let ops = m.ops();
+    let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+
+    // Address-taken / ABI-rooted `FuncId`s cannot be folded without changing pointer identity (`fn_a as usize == fn_b`).
+    let pinned_fid: Vec<AtomicBool> = (0..n_funcs).map(|_| AtomicBool::new(false)).collect();
+    let pin = |f: u32| {
+        if let Some(slot) = pinned_fid.get(f as usize) {
+            slot.store(true, Ordering::Relaxed);
+        }
+    };
+    pin(m.entry_func);
+    if let Some((f, _)) = m.personality {
+        pin(f.0);
+    }
+    for &(_, f) in &m.exports {
+        pin(f);
+    }
+    for r in m.relocs.iter().chain(&m.tdata_relocs) {
+        if let RelocTarget::Func(f) = r.target {
+            pin(f.0);
+        }
+    }
+
+    let pre = plan.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
+    for op in &ops[..pre] {
+        if op.code == OP_FUNCADDR {
+            pin(op.a);
+        }
+    }
+    let live_rs: Vec<usize> = (0..nf).filter(|&r| plan.live[r]).collect();
+    if live_rs.len() < 2 {
+        return 0;
+    }
+    par_chunks(shared_pool(), live_rs.len(), 256, &|lo, hi| {
+        for &r in &live_rs[lo..hi] {
+            let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
+            for op in &ops[s..e] {
+                if op.code == OP_FUNCADDR
+                    && let Some(slot) = pinned_fid.get(op.a as usize)
+                {
+                    slot.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+
+    // Reverse index `r -> [fid...]` in CSR form (O(n_funcs), zero per-function Vecs) and per-function pin flags.
+    let ffo = &m.func_first_op.as_slice()[..n_funcs];
+    let mut pinned_r = vec![false; nf];
+    let mut counts = vec![0u32; nf];
+    for (fid, &r_u32) in plan.of_id.iter().enumerate() {
+        if r_u32 == u32::MAX {
+            continue;
+        }
+        let r = r_u32 as usize;
+        if r >= nf {
+            continue;
+        }
+        if pinned_fid[fid].load(Ordering::Relaxed) || ffo[fid] != plan.starts[r] {
+            pinned_r[r] = true;
+        }
+        counts[r] += 1;
+    }
+    let mut fid_off = Vec::with_capacity(nf + 1);
+    let mut acc = 0usize;
+    for &c in &counts {
+        fid_off.push(acc);
+        acc += c as usize;
+    }
+    fid_off.push(acc);
+    let mut cursor = fid_off[..nf].to_vec();
+    let mut fid_list = vec![0u32; acc];
+    for (fid, &r_u32) in plan.of_id.iter().enumerate() {
+        if r_u32 == u32::MAX {
+            continue;
+        }
+        let r = r_u32 as usize;
+        if r < nf {
+            fid_list[cursor[r]] = fid as u32;
+            cursor[r] += 1;
+        }
+    }
+
+    let elig: Vec<usize> = live_rs
+        .into_iter()
+        .filter(|&r| {
+            let s = plan.starts[r] as usize;
+            let e = plan.end(r, n_ops) as usize;
+            !plan.pads[r] && !pinned_r[r] && s < e && ops[s].code == OP_PROLOGUE
+        })
+        .collect();
+    if elig.len() < 2 {
+        return 0;
+    }
+
+    // Parallel normalized-body hashing.
+    let mut hashes = vec![(0u64, 0u32); elig.len()];
+    let out = HashOut(hashes.as_mut_ptr());
+    par_chunks(shared_pool(), elig.len(), 256, &|lo, hi| {
+        for (i, &r) in elig.iter().enumerate().take(hi).skip(lo) {
+            let s = plan.starts[r] as usize;
+            let mut active_end = plan.end(r, n_ops) as usize;
+            while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
+                active_end -= 1;
+            }
+            let (su, eu) = (s as u32, active_end as u32);
+            let mut h = (active_end - s) as u64;
+            let mut ok = true;
+            for op in &ops[s..active_end] {
+                match normalize_op(*op, su, eu, bfo) {
+                    Some(norm) => h = hash_op(h, norm),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            // SAFETY: each chunk writes its own disjoint index `i`.
+            unsafe { *out.p().add(i) = if ok { (h, (active_end - s) as u32) } else { (0, 0) } };
+        }
+    });
+
+    // Deterministic grouping in ascending `r` order + exact normalized equality verification.
+    let mut first_by_key: FxMap<(u64, u32), u32> = FxMap::with_capacity_and_hasher(elig.len(), Default::default());
+    let mut extra_by_key: FxMap<(u64, u32), Vec<u32>> = Default::default();
+    let mut folds: Vec<(usize, usize)> = Vec::new();
+    for (&r, &(h, len)) in elig.iter().zip(&hashes) {
+        if len == 0 {
+            continue;
+        }
+        let key = (h, len);
+        match first_by_key.get(&key) {
+            None => {
+                first_by_key.insert(key, r as u32);
+            }
+            Some(&r1) => {
+                let s1 = plan.starts[r1 as usize] as usize;
+                let s2 = plan.starts[r] as usize;
+                if funcs_equal(ops, bfo, s1, s2, len as usize) {
+                    folds.push((r, r1 as usize));
+                } else {
+                    let extras = extra_by_key.entry(key).or_default();
+                    if let Some(&rp) = extras
+                        .iter()
+                        .find(|&&rp| funcs_equal(ops, bfo, plan.starts[rp as usize] as usize, s2, len as usize))
+                    {
+                        folds.push((r, rp as usize));
+                    } else {
+                        extras.push(r as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    if folds.is_empty() {
+        return 0;
+    }
+    let ffo_mut = m.func_first_op.as_mut_slice();
+    for &(r2, r1) in &folds {
+        let target_start = plan.starts[r1];
+        for &fid in &fid_list[fid_off[r2]..fid_off[r2 + 1]] {
+            ffo_mut[fid as usize] = target_start;
+            plan.of_id[fid as usize] = r1 as u32;
+        }
+        plan.live[r2] = false;
+    }
+    folds.len()
 }

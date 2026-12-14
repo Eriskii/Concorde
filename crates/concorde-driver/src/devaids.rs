@@ -305,6 +305,7 @@ pub(crate) fn lower_repeat(
             threads: lo.threads,
             import_check: lo.import_check,
             keep: false,
+            opt_mode: lo.opt_mode,
         };
         let c0 = cpu_ms();
         let t0 = Instant::now();

@@ -25,8 +25,14 @@ pub struct Cfg {
     pub overflow_checks: bool,
     /// `-Z ub-checks` (default: as debug assertions): the user crate's `ub_checks` cfg.
     pub ub_checks: bool,
-    /// `-C opt-level` above 0 (`-O`): what LLVM's optimizations make observable (`LibKrate::optimize`).
+    /// `-C opt-level` in `1..=254` (`-O`, `-O1..3,s,z,4+`): what LLVM's optimizations make observable (`LibKrate::optimize`).
     pub optimize: bool,
+    /// Optimization mode passed to lowering (`concorde_lower::opt_mode::*`: `0` = Aggressive Default `-O0`, `1..=3` =
+    /// `-O1..3`, `4..=250` = `-O4+` intense, `253`/`254` = `-Os`/`-Oz`, `255` = `--fast`).
+    pub opt_mode: u8,
+    /// `--no-borrowck`: explicitly skip NLL borrow checking (for raw unchecked prototyping; `--fast` alone keeps
+    /// borrowck ON).
+    pub no_borrowck: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.

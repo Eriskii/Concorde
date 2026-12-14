@@ -70,6 +70,43 @@ impl Tables {
         let id = self.stencil_id(op);
         (id, if id == NO_STENCIL { 0 } else { self.stencil_words(id) })
     }
+
+    /// Store-to-load forwarding producer kind (twin of `op_prod_kind` in `cg_prelude.metal`):
+    /// 0 none, 1 `str w0, [sp, #d]` (zero-extended `x0`), 2 `str x0, [sp, #d]`.
+    #[inline]
+    pub fn op_prod_kind(&self, op: &Op) -> u32 {
+        if op.code == OP_CONST {
+            return match op.ty {
+                TY_I32 | TY_F32 => 1,
+                TY_I64 | TY_F64 | TY_PTR => 2,
+                _ => 0,
+            };
+        }
+        if op.code == OP_COPYN || op.code == OP_MEMCPY {
+            return 0;
+        }
+        let id = self.stencil_id(op);
+        if id == NO_STENCIL { 0 } else { (self.info(id).1 >> 16) & 3 }
+    }
+
+    /// Whether `curr` (stencil `curr_id`) can skip its leading `ldr x0/w0, [sp, #a]` because `prev` just stored that
+    /// exact register and width into slot `prev.d == curr.a` (twin of `can_forward` in `cg_prelude.metal`).
+    #[inline]
+    pub fn can_forward(&self, prev: &Op, curr: &Op, curr_id: u32) -> bool {
+        if curr_id == NO_STENCIL {
+            return false;
+        }
+        let cons = (self.info(curr_id).1 >> 18) & 3;
+        if cons == 0 {
+            return false;
+        }
+        let prod = self.op_prod_kind(prev);
+        if prod != cons || prev.d != curr.a {
+            return false;
+        }
+        let s = cons + 1;
+        (curr.a & ((1u32 << s) - 1)) == 0 && (curr.a >> s) < 4096
+    }
 }
 
 pub fn const_value(op: &Op) -> u64 {

@@ -111,6 +111,45 @@ pub(super) fn no_preds(w: &World, def: u32) -> bool {
     true
 }
 
+/// Fast O(1)-per-body pre-filter for GPU-feeder chunk eligibility: true when at least half of `bodies` have closed,
+/// predicate-free signatures within `MAX_BODY_NODES`, so the single GPU feeder avoids generic/trait-heavy chunks that
+/// would fall back to serial CPU checking.
+pub(crate) fn is_chunk_gpu_suitable(f: &Facts, w: &World, tcx: &Tcx, bodies: &[Body]) -> bool {
+    if bodies.is_empty() {
+        return false;
+    }
+    let need = (bodies.len() / 2).max(1);
+    let mut ok = 0usize;
+    for b in bodies {
+        let len = b.len();
+        if len == 0
+            || len > super::MAX_BODY_NODES
+            || b.n_unexpanded != 0
+            || b.wk
+            || b.ret_override == UNSET
+            || f.deleg.contains_key(&b.def)
+            || (b.def as usize) >= w.ty_of.len()
+            || !no_preds(w, b.def)
+        {
+            continue;
+        }
+        let closed = if b.ret_override != 0 {
+            is_closed(tcx, b.ret_override)
+        } else {
+            let kd = w.kind(b.def);
+            matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+                && is_closed(tcx, w.ty_of[b.def as usize])
+        };
+        if closed {
+            ok += 1;
+            if ok >= need {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True if `def` or any enclosing generic scope defines const generic parameters.
 pub(super) fn has_const_params(f: &Facts, w: &World, def: u32) -> bool {
     let mut d = def;

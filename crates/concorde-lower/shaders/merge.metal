@@ -254,7 +254,8 @@ kernel void lower_merge_blocks(
     GpuFnSpan f = all_fns[p.fn_off + (lo - 1u)];
     uint j = gid - f.cum_blks;
     uint raw = src_blks[f.src_blk_lo + j];
-    dst_blks[f.dst_blk_lo + j] = raw - f.src_op_lo + f.dst_op_lo;
+    dst_blks[f.dst_blk_lo + j] =
+        (raw < f.src_op_lo || raw > f.src_op_hi) ? 0xFFFFFFFFu : (raw - f.src_op_lo + f.dst_op_lo);
 }
 
 // Shifts and copies one shard's function start offsets into `dst_ffo`.

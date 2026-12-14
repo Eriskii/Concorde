@@ -11,9 +11,17 @@ use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
 /// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
-/// unless `CONCORDE_CG=cpu` selects the CPU twin.
-pub fn on_gpu() -> bool {
-    concorde_cpu::Capabilities::global().has_gpu() && !std::env::var("CONCORDE_CG").is_ok_and(|v| v == "cpu")
+/// except for unpinned Cargo `build_script_build` binaries (which use fast CPU codegen so concurrent build scripts
+/// release the cross-process GPU lock right after `front`), unless `CONCORDE_CG=gpu|cpu` overrides explicitly.
+pub fn on_gpu_for(build_script: bool) -> bool {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return false;
+    }
+    match std::env::var("CONCORDE_CG").as_deref() {
+        Ok("cpu") => false,
+        Ok("gpu") => true,
+        _ => !build_script,
+    }
 }
 
 /// Threads that look the imports up in libSystem.
@@ -204,6 +212,7 @@ pub fn compile(
     runs: &mut Vec<f64>,
     gpu: &mut concorde_gpu::MetalContext,
     mut undo: Option<&mut Undo>,
+    use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
     // and unlinked on a thread of its own, joined before the end (`join_unlinks`).
@@ -212,9 +221,9 @@ pub fn compile(
         let h = std::thread::spawn(move || std::fs::remove_file(old));
         UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
-    // On the GPU first (`on_gpu`): dead-stripped single command buffer, worst case checked under the budget before
+    // On the GPU first (`use_gpu`): dead-stripped single command buffer, worst case checked under the budget before
     // commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly to the CPU twin.
-    if on_gpu() {
+    if use_gpu {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
         let r = concorde_codegen::compile::Backend::new(gpu, None)

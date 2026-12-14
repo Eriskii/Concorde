@@ -146,6 +146,8 @@ pub struct Tcx {
     /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
     /// found without hashing.
     infer_ids: Vec<[u32; 3]>,
+    /// Build-wide 64-stripe goal cache shared across frozen clones (check workers + lowering shards).
+    pub(crate) shared_goals: Arc<super::shared_cache::SharedGoalCache>,
 }
 
 impl Clone for Tcx {
@@ -163,6 +165,7 @@ impl Clone for Tcx {
                 snap: Mutex::new(None),
                 scratch: Default::default(),
                 infer_ids: self.infer_ids.clone(),
+                shared_goals: Arc::clone(&self.shared_goals),
             };
         }
         let n_ents = self.n_ents();
@@ -193,6 +196,8 @@ impl Clone for Tcx {
             snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: self.infer_ids.clone(),
+            // Unfrozen clone snapshots private `own_*` entries that other workers lack: isolate its shared cache.
+            shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
         }
     }
 }
@@ -219,6 +224,7 @@ impl Tcx {
             snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: Vec::new(),
+            shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
         };
         let mut p = 0usize;
         while p < t.base_pool.len() {
@@ -258,6 +264,26 @@ impl Tcx {
     #[inline]
     pub fn pool_len(&self) -> usize {
         self.base_pool.len() + self.own_pool.len()
+    }
+
+    /// Whether type (or tagged const) `t` lives strictly inside the immutable frozen base tables (valid across every
+    /// clone of this `Tcx`).
+    #[inline]
+    pub fn is_base_ty(&self, t: u32) -> bool {
+        if t == 0 || t == UNSET {
+            return true;
+        }
+        if t & CONST_TAG != 0 {
+            self.is_base_list(t & !CONST_TAG)
+        } else {
+            (t as usize) < self.base_ents.len()
+        }
+    }
+
+    /// Whether list `l` lives strictly inside the immutable frozen base list pool (valid across every clone).
+    #[inline]
+    pub fn is_base_list(&self, l: u32) -> bool {
+        l == 0 || l == UNSET || (l as usize) <= self.base_pool.len()
     }
 
     #[inline]

@@ -63,10 +63,15 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Utility` to
+    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Default` to
     /// `Qos::UserInitiated`.
     pub(crate) fn promote(&self) {
         self.lower_done.store(true, Ordering::Release);
+    }
+
+    /// Whether the borrowck thread has already finished (joining it will not block).
+    pub(crate) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
     }
 }
 
@@ -218,8 +223,8 @@ pub(crate) fn start(
 }
 
 /// Runs `concorde_borrowck::check_body` across `threads` work-stealing workers (64-body chunks with reusable `Scratch`),
-/// starting at `Qos::Utility` (E-cores, avoiding P-core contention against lowering shards) and promoting to
-/// `Qos::UserInitiated` as soon as `lower_done` is set.
+/// starting at `Qos::Default` (avoiding throttled E-core pinning) and promoting to `Qos::UserInitiated` as soon as
+/// `lower_done` is set.
 fn check_all_qos(
     cx: &Cx<'_>,
     bodies: &[Arc<TypedBody>],
@@ -235,7 +240,7 @@ fn check_all_qos(
         if promoted {
             Qos::UserInitiated.set_current();
         } else {
-            Qos::Utility.set_current();
+            Qos::Default.set_current();
         }
         let mut sc = Scratch::default();
         let mut st = Stats::default();

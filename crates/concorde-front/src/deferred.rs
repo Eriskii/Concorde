@@ -28,14 +28,21 @@ pub struct Deferred {
     pub(crate) pending: PendingFrags,
 }
 
+/// Deferred bodies longer than this many tokens are left for `Early::parse_staged`'s CPU twin instead of inflating
+/// the GPU deferred batch's parse depth (which would otherwise stall `wait: deferred bodies' batch`).
+const DEFERRED_GPU_MAX_TOKS: u32 = 256;
+
 impl Deferred {
-    /// Writes the tokens of the deferred bodies `d` (`StagePart::deferred_with`: leaf and plan, in staged order) and
-    /// commits their parse; `None` if they are too few for the GPU.
+    /// Writes the tokens of the short/medium deferred bodies in `d` (`StagePart::deferred_with`: leaf and plan, in
+    /// staged order) and commits their parse; `None` if they are too few for the GPU. Longer outlier bodies stay out
+    /// of this batch and are routed to the CPU twin in `Early::parse_staged`.
     pub fn start(ex: &Expander, gpu: Gpu, d: &[(u32, &PlanOut)]) -> Result<Option<Deferred>, String> {
-        let n: usize = d.iter().map(|x| x.1.n_tok as usize).sum();
+        let kept: Vec<(u32, &PlanOut)> = d.iter().copied().filter(|x| x.1.n_tok <= DEFERRED_GPU_MAX_TOKS).collect();
+        let n: usize = kept.iter().map(|x| x.1.n_tok as usize).sum();
         if n < GPU_MIN_TOKENS {
             return Ok(None);
         }
+        let d = kept.as_slice();
         let _span = concorde_cpu::trace::span("bodies: deferred bodies' batch: write + commit");
         let mut at = Vec::with_capacity(d.len() + 1);
         let mut end = 0u32;

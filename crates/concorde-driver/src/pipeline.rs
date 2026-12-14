@@ -58,6 +58,10 @@ pub struct Cfg {
     /// `-C metadata`: the user crate's disambiguator in symbols (`libs::disambiguator`).
     pub metadata: Vec<String>,
     pub threads: usize,
+    /// This is an unpinned Cargo `build_script_build` compilation: caps worker threads/shards and releases the
+    /// cross-process GPU lock after `front` (using CPU check + CPU codegen) so 6 concurrent build scripts pipeline
+    /// cleanly instead of piling up on the GPU lock and thrashing cores.
+    pub build_script: bool,
     /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
     /// macros are not run.
     pub pm_host: bool,

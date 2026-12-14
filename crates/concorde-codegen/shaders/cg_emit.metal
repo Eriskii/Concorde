@@ -87,6 +87,7 @@ kernel void cg_emit(
     device atomic_uint* status      [[buffer(7)]],
     constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: far_calls)
     device const uint*  op_live     [[buffer(9)]],
+    device const uint*  block_head  [[buffer(10)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= counts.x) return;
@@ -158,20 +159,25 @@ kernel void cg_emit(
             atomic_fetch_max_explicit(&status[0], gid + 1u, memory_order_relaxed);
             return;
         }
+        bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
+            && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+        uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
         uint info0 = blob[blob[3] + 2u * id];
         uint info1 = blob[blob[3] + 2u * id + 1u];
         uint nw = (info0 >> 16) & 0xFFu;
         uint nh = info0 >> 24;
         device const uint* sw = blob + blob[4] + (info0 & 0xFFFFu);
-        for (uint i = 0; i < nw; i++) out[i] = sw[i];
-        device const uint* hs = blob + blob[5] + info1;
+        for (uint i = skip; i < nw; i++) out[i - skip] = sw[i];
+        device const uint* hs = blob + blob[5] + (info1 & 0xFFFFu);
         for (uint i = 0; i < nh; i++) {
             uint h = hs[i];
             uint wi = h & 0xFFu;
+            if (wi < skip) continue;
+            uint dst_i = wi - skip;
             uint kind = (h >> 8) & 0xFFu;
             uint src = (h >> 16) & 0xFFu;
             ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);
-            out[wi] = patch_word(out[wi], kind, v, pc0 + 4ul * wi, bad);
+            out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4ul * dst_i, bad);
         }
     }
     if (bad) {

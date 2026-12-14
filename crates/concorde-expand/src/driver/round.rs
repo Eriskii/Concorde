@@ -430,10 +430,7 @@ impl Expander {
             .into_iter()
             .filter(|&n| self.dead[n as usize] == 0 && !self.exp_of.contains_key(&n) && !replaced.contains(&n))
             .partition(|&n| !self.pm_in_held(n, &held));
-        let (custom, derives) = self.split_custom_derives(derives);
-        // An item with a proc-macro derive waits for the proc-macro turn; one whose custom derives are all
-        // `macro_rules!` ones does not.
-        let (pm_derives, custom): (Vec<u32>, Vec<u32>) = custom.into_iter().partition(|&i| self.has_pm_derive(i));
+        let (derives, custom, pm_derives) = self.classify_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
             st.failed += self.derives_on_cpu(&derives, &mut outs);

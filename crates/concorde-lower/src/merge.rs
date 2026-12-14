@@ -655,8 +655,10 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
         // SAFETY: see `Cols`.
         unsafe { *cols.measured.add(seq[r] as usize) = mf_rec };
         for blk in rec.blocks.0..rec.blocks.1 {
+            let raw = bls[blk as usize];
+            let shifted = if raw < rec.ops.0 || raw > rec.ops.1 { u32::MAX } else { shift(raw) };
             // SAFETY: see `Cols`.
-            unsafe { *cols.blocks.add((new_block + (blk - rec.blocks.0)) as usize) = shift(bls[blk as usize]) };
+            unsafe { *cols.blocks.add((new_block + (blk - rec.blocks.0)) as usize) = shifted };
         }
         // SAFETY: see `Cols`.
         unsafe { *cols.funcs.add(mf as usize) = shift(ffo[rec.fid as usize]) };

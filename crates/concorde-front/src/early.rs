@@ -170,13 +170,21 @@ impl Early {
         let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
         let bc = lc.blocks(ex.pool);
         let assemble_cpu = ta_cpu.elapsed().as_secs_f64() * 1e3;
-        // The early batch and the deferred bodies' batch were committed long before the late pieces: their parses are
-        // waited for, and their pieces' node ranges found (`Part::blocks`, a scan of every node), while the late GPU
-        // pieces may still be parsing.
+        // Wait for the early batch (committed before item expansion, already done) and scan its piece blocks BEFORE
+        // waiting on the deferred batch so that CPU work overlaps any remaining GPU time on `deferred` and `late_gpu`.
         let tw = std::time::Instant::now();
         let span = concorde_cpu::trace::span("wait: early batch");
         let (early, fs) = self.pending.finish(gpu.1, gpu.0)?;
         drop(span);
+        let early_wait = tw.elapsed().as_secs_f64() * 1e3;
+        es.early_gpu_ms = fs.gpu_ms;
+        let ta = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("assemble: blocks of the early batch");
+        let pe = Part::gpu(&early, &self.at);
+        let be = pe.blocks(ex.pool);
+        drop(span);
+        let mut assemble_early = assemble_cpu + ta.elapsed().as_secs_f64() * 1e3;
+        let tw2 = std::time::Instant::now();
         let span = concorde_cpu::trace::span("wait: deferred bodies' batch");
         let dparsed = match deferred {
             Some(d) => {
@@ -186,16 +194,14 @@ impl Early {
             None => None,
         };
         drop(span);
-        es.wait_ms = tw.elapsed().as_secs_f64() * 1e3;
-        es.early_gpu_ms = fs.gpu_ms;
-        let ta = std::time::Instant::now();
-        let span = concorde_cpu::trace::span("assemble: blocks of the early parts");
+        es.wait_ms = early_wait + tw2.elapsed().as_secs_f64() * 1e3;
+        let ta2 = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("assemble: blocks of the deferred batch");
         let no_at = [0u32];
         let ld = dparsed.as_ref().map_or_else(|| Part::empty(&no_at), |(r, at)| Part::gpu(r, at));
-        let pe = Part::gpu(&early, &self.at);
-        let (be, bd) = (pe.blocks(ex.pool), ld.blocks(ex.pool));
+        let bd = ld.blocks(ex.pool);
         drop(span);
-        let assemble_early = assemble_cpu + ta.elapsed().as_secs_f64() * 1e3;
+        assemble_early += ta2.elapsed().as_secs_f64() * 1e3;
         let span = concorde_cpu::trace::span("wait: late GPU pieces");
         let late_gpu = match pending {
             Some(p) => {
@@ -244,10 +250,10 @@ fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, pct: us
 }
 
 /// Baseline percent of late tokens the CPU twin takes (the longest pieces) on machines with >= 12 worker threads.
-const CPU_SHARE: usize = 40;
+const CPU_SHARE: usize = 60;
 
 /// Baseline percent once the deferred bodies' batch took its pieces (`deferred.rs`).
-const CPU_SHARE_DEFERRED: usize = 50;
+const CPU_SHARE_DEFERRED: usize = 70;
 
 /// Capability-aware percent of late tokens routed to the CPU twin so both the GPU and CPU workers finish together.
 fn late_cpu_share_pct(has_deferred: bool) -> usize {

@@ -116,11 +116,9 @@ pub struct Scratch {
     pub copy: concorde_ty::solve_cpu::tcx::FxMap<u32, tyq::Copyness>,
     pub flow: flow::Scratch,
     pub keep: build::Keep,
-    /// Shared lock-free per-build type/drop cache (`AtomicU8` carry+copy bits, `all_drop_adts`, `unsafe_cell`,
-    /// `sym_promotable`) reused across all borrowck workers on the same `Tcx` snapshot.
+    /// Shared lock-free per-build type/drop/sig cache (`type_bits`, `def_bits`, 64-stripe `sigs`, `all_drop_adts`,
+    /// `unsafe_cell`, `sym_promotable`) reused across all borrowck workers on the same `Tcx` snapshot.
     pub shared: Option<Arc<build::SharedCache>>,
-    /// Per-worker memoized `fn def -> has #[rustc_promotable]`.
-    pub promotable_fn: concorde_ty::solve_cpu::tcx::FxMap<u32, bool>,
 }
 
 /// Checks body `tb` (its index `index` in the run).

@@ -53,17 +53,47 @@ fn apply_units(args: &[String]) {
     }
 }
 
+/// Set in `wants_gpu()` (single-threaded `__mod_init_func` before boot threads spawn) when this invocation is an
+/// unpinned Cargo `build_script_build` compilation.
+static BUILD_SCRIPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `args` is an unpinned Cargo build-script compilation (`--crate-name build_script_build` or
+/// `build-script-build` under Cargo, without explicit `CONCORDE_THREADS`, `CONCORDE_UNITS`, or `--units`).
+fn is_cargo_build_script(args: &[String]) -> bool {
+    let is_bs = long_values(args, "--crate-name")
+        .last()
+        .is_some_and(|n| matches!(n.as_str(), "build_script_build" | "build-script-build"));
+    if !is_bs {
+        return false;
+    }
+    let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some() || std::env::var_os("CARGO_PKG_NAME").is_some();
+    let pinned = std::env::var_os("CONCORDE_THREADS").is_some()
+        || std::env::var_os("CONCORDE_UNITS").is_some()
+        || !long_values(args, "--units").is_empty();
+    under_cargo && !pinned
+}
+
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
 /// prints, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if rustc::wanted(&args) {
-        if !rustc::builds_program(&rustc::args_of(&args)) {
+        let rargs = rustc::args_of(&args);
+        if !rustc::builds_program(&rargs) {
             return false;
         }
         apply_units(&args);
         if !concorde_cpu::Capabilities::global().has_gpu() {
             return false;
+        }
+        if is_cargo_build_script(&rargs) {
+            BUILD_SCRIPT.store(true, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_none() {
+                // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
+                // worker thread spawns, so setting `CONCORDE_CHECK_CPU_ONLY=1` lets `build_script_build` release the
+                // cross-process GPU lock right after `front` and run CPU `check` + CPU `codegen` without lock wait.
+                unsafe { std::env::set_var("CONCORDE_CHECK_CPU_ONLY", "1") };
+            }
         }
         // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
         // wait for another process's GPU lock is not worth a line there.
@@ -95,8 +125,8 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         if std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
             v.extend(concorde_lower::specs());
         }
-        // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
-        if crate::codegen::on_gpu() {
+        // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu_for`).
+        if crate::codegen::on_gpu_for(BUILD_SCRIPT.load(std::sync::atomic::Ordering::Relaxed)) {
             v.extend(concorde_codegen::compile::specs());
         }
     }
@@ -287,6 +317,14 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         .unwrap_or_else(|| cg.debug_assertions());
     let (lib_dirs, framework_dirs) = parse_lib_search(args);
     let (libs, frameworks) = parse_link_libs(args);
+    let build_script = is_cargo_build_script(args);
+    let threads = std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+        if build_script {
+            (concorde_cpu::Capabilities::global().cpu_threads / 4).clamp(3, 6)
+        } else {
+            default_threads()
+        }
+    });
     pipeline::Cfg {
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
@@ -320,7 +358,8 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             .map(|(k, v)| (k.into(), v.into()))
             .collect(),
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
-        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
+        threads,
+        build_script,
         ..Default::default()
     }
 }

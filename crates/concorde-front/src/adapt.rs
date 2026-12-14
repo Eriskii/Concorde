@@ -58,31 +58,34 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     let (n, na) = (ld.n_tokens, ld.n_nodes);
     let tok_cap = tok_cap.max(n);
     let node_cap = node_cap.max(na);
-    let mut tasks = vec![];
-    let kind = upload::pending(ld.kind(), tok_cap, &mut tasks);
-    let flags = upload::pending(ld.flags(), tok_cap, &mut tasks);
-    let lo = upload::pending(ld.lo(), tok_cap, &mut tasks);
-    let hi = upload::pending(ld.hi(), tok_cap, &mut tasks);
-    let aux = upload::pending(ld.aux(), tok_cap, &mut tasks);
-    let src_base = upload::pending(ld.src(), 0, &mut tasks);
-    let arena_cols = [
-        upload::pending(ld.head(), node_cap, &mut tasks),
-        upload::pending(ld.parent(), node_cap, &mut tasks),
-        upload::pending(ld.size(), node_cap, &mut tasks),
-        upload::pending(ld.tok_lo(), node_cap, &mut tasks),
-        upload::pending(ld.tok_hi(), node_cap, &mut tasks),
-        upload::pending(ld.payload(), node_cap, &mut tasks),
-    ];
-    let mut ctx = Vec::<u32>::with_capacity(tok_cap);
-    let dst_ctx = upload::Dst(ctx.as_mut_ptr());
-    for lo_i in (0..n).step_by(upload::CHUNK) {
-        let len = (n - lo_i).min(upload::CHUNK);
-        tasks.push(Box::new(move || {
-            let dst = dst_ctx;
-            // SAFETY: chunks cover disjoint ranges in `0..n <= cap`.
-            unsafe { std::ptr::write_bytes(dst.0.add(lo_i), 0, len) };
-        }));
-    }
+    let (kind, t_kind) = upload::pending_col(ld.kind(), tok_cap);
+    let (flags, t_flags) = upload::pending_col(ld.flags(), tok_cap);
+    let (lo, t_lo) = upload::pending_col(ld.lo(), tok_cap);
+    let (hi, t_hi) = upload::pending_col(ld.hi(), tok_cap);
+    let (aux, t_aux) = upload::pending_col(ld.aux(), tok_cap);
+    let (src_base, t_src) = upload::pending_col(ld.src(), 0);
+    let (head, t_head) = upload::pending_col(ld.head(), node_cap);
+    let (parent, t_parent) = upload::pending_col(ld.parent(), node_cap);
+    let (size, t_size) = upload::pending_col(ld.size(), node_cap);
+    let (tok_lo, t_tok_lo) = upload::pending_col(ld.tok_lo(), node_cap);
+    let (tok_hi, t_tok_hi) = upload::pending_col(ld.tok_hi(), node_cap);
+    let (payload, t_payload) = upload::pending_col(ld.payload(), node_cap);
+    let (ctx, t_ctx) = upload::pending_zero::<u32>(n, tok_cap);
+    let tasks = upload::interleave(vec![
+        (ld.src().len(), t_src),
+        (n * 4, t_lo),
+        (n * 4, t_hi),
+        (n * 4, t_aux),
+        (n * 4, t_ctx),
+        (na * 4, t_head),
+        (na * 4, t_parent),
+        (na * 4, t_size),
+        (na * 4, t_tok_lo),
+        (na * 4, t_tok_hi),
+        (na * 4, t_payload),
+        (n, t_kind),
+        (n, t_flags),
+    ]);
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     let text = ld.src();
     let (mut crates, files, resolver) = std::thread::scope(|s| {
@@ -120,14 +123,24 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
         upload::par(tasks);
         meta.join().expect("adapt metadata thread panicked")
     });
-    // SAFETY: parallel tasks above zero-initialized all `n` elements of `ctx`.
-    unsafe { ctx.set_len(n) };
-    let toks =
-        Toks { kind: kind.finish(), flags: flags.finish(), lo: lo.finish(), hi: hi.finish(), aux: aux.finish(), ctx };
+    let toks = Toks {
+        kind: kind.finish(),
+        flags: flags.finish(),
+        lo: lo.finish(),
+        hi: hi.finish(),
+        aux: aux.finish(),
+        ctx: ctx.finish(),
+    };
     let mut src = Source::new(Vec::new());
     src.base = src_base.finish();
-    let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());
-    let mut arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
+    let mut arena = Arena {
+        head: head.finish(),
+        parent: parent.finish(),
+        size: size.finish(),
+        tok_lo: tok_lo.finish(),
+        tok_hi: tok_hi.finish(),
+        payload: payload.finish(),
+    };
     for (ci, &c) in map.to_load.iter().enumerate() {
         if crates[ci].root == NONE {
             // An empty root file (`empty_user_root`): a `FILE` node over no tokens, at the file's place.

@@ -217,7 +217,7 @@ pub(crate) fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize,
 
 /// The block `op` names (a branch target or a landing pad), if any.
 #[inline]
-fn named_block(op: &crate::ir::Op) -> Option<u32> {
+pub(crate) fn named_block(op: &crate::ir::Op) -> Option<u32> {
     match op.code {
         OP_BR => Some(op.a),
         OP_JMPNZ | OP_JMPZ => Some(op.b),
@@ -241,9 +241,192 @@ struct Placed {
     pre: usize,
 }
 
+#[inline]
+fn is_bit(bits: &[u32], idx: usize) -> bool {
+    (bits[idx >> 5] >> (idx & 31)) & 1 != 0
+}
+
+#[inline]
+fn set_bit(bits: &mut [u32], idx: usize) {
+    bits[idx >> 5] |= 1u32 << (idx & 31);
+}
+
+/// 1-bit-per-op bitset marking op 0, referenced branch/landing-pad targets, and live function starts (matching
+/// `compile/mod.rs` bit-for-bit, ignoring dead/unsealed `block_first_op` entries).
+fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
+    let ops = m.ops();
+    let n = ops.len();
+    let nwords = n.div_ceil(32).max(1);
+    if n == 0 {
+        return vec![0u32; nwords];
+    }
+    let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    if n < 65536 {
+        let mut bits = vec![0u32; nwords];
+        bits[0] |= 1;
+        match funcs {
+            Some(fs) => {
+                if fs.of_id.len() == m.n_funcs {
+                    for (&o, &r) in ffo.iter().zip(&fs.of_id) {
+                        if (o as usize) < n && (r == u32::MAX || fs.live[r as usize]) {
+                            set_bit(&mut bits, o as usize);
+                        }
+                    }
+                } else {
+                    for &o in ffo {
+                        if (o as usize) < n && fs.holder(o).is_none_or(|r| fs.live[r]) {
+                            set_bit(&mut bits, o as usize);
+                        }
+                    }
+                }
+                let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
+                for op in &ops[..pre] {
+                    if let Some(bid) = named_block(op)
+                        && let Some(&t) = bfo.get(bid as usize)
+                        && (t as usize) < n
+                    {
+                        set_bit(&mut bits, t as usize);
+                    }
+                }
+                for (r, &live) in fs.live.iter().enumerate() {
+                    let (s, e) = (fs.starts[r] as usize, fs.end(r, n) as usize);
+                    if live {
+                        for op in &ops[s..e] {
+                            if let Some(bid) = named_block(op)
+                                && let Some(&t) = bfo.get(bid as usize)
+                                && (t as usize) < n
+                            {
+                                set_bit(&mut bits, t as usize);
+                            }
+                        }
+                    } else {
+                        for op in &ops[s..e] {
+                            if let Some(bid) = named_block(op)
+                                && let Some(&t) = bfo.get(bid as usize)
+                                && (s..e).contains(&(t as usize))
+                            {
+                                set_bit(&mut bits, t as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                for &o in ffo {
+                    if (o as usize) < n {
+                        set_bit(&mut bits, o as usize);
+                    }
+                }
+                for op in ops {
+                    if let Some(bid) = named_block(op)
+                        && let Some(&t) = bfo.get(bid as usize)
+                        && (t as usize) < n
+                    {
+                        set_bit(&mut bits, t as usize);
+                    }
+                }
+            }
+        }
+        return bits;
+    }
+
+    let abits: Vec<AtomicU32> = (0..nwords).map(|_| AtomicU32::new(0)).collect();
+    abits[0].fetch_or(1, Ordering::Relaxed);
+    let mark = |idx: usize| {
+        abits[idx >> 5].fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+    };
+    match funcs {
+        Some(fs) => {
+            if fs.of_id.len() == m.n_funcs {
+                for (&o, &r) in ffo.iter().zip(&fs.of_id) {
+                    if (o as usize) < n && (r == u32::MAX || fs.live[r as usize]) {
+                        mark(o as usize);
+                    }
+                }
+            } else {
+                for &o in ffo {
+                    if (o as usize) < n && fs.holder(o).is_none_or(|r| fs.live[r]) {
+                        mark(o as usize);
+                    }
+                }
+            }
+            let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
+            for op in &ops[..pre] {
+                if let Some(bid) = named_block(op)
+                    && let Some(&t) = bfo.get(bid as usize)
+                    && (t as usize) < n
+                {
+                    mark(t as usize);
+                }
+            }
+            par_chunks(pool, fs.starts.len(), 256, &|lo, hi| {
+                for r in lo..hi {
+                    let (s, e) = (fs.starts[r] as usize, fs.end(r, n) as usize);
+                    if fs.live[r] {
+                        for op in &ops[s..e] {
+                            if let Some(bid) = named_block(op)
+                                && let Some(&t) = bfo.get(bid as usize)
+                                && (t as usize) < n
+                            {
+                                mark(t as usize);
+                            }
+                        }
+                    } else {
+                        for op in &ops[s..e] {
+                            if let Some(bid) = named_block(op)
+                                && let Some(&t) = bfo.get(bid as usize)
+                                && (s..e).contains(&(t as usize))
+                            {
+                                mark(t as usize);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        None => {
+            for &o in ffo {
+                if (o as usize) < n {
+                    mark(o as usize);
+                }
+            }
+            par_chunks(pool, n, 16384, &|lo, hi| {
+                for op in &ops[lo..hi] {
+                    if let Some(bid) = named_block(op)
+                        && let Some(&t) = bfo.get(bid as usize)
+                        && (t as usize) < n
+                    {
+                        mark(t as usize);
+                    }
+                }
+            });
+        }
+    }
+    abits.into_iter().map(AtomicU32::into_inner).collect()
+}
+
+/// `(stencil_id, words, skip_first)` for `ops[idx]` under store-to-load register forwarding and `far_calls`.
+#[inline]
+fn measure_op_at(
+    ops: &[crate::ir::Op],
+    tab: &Tables,
+    bh: &[u32],
+    idx: usize,
+    far_calls: bool,
+) -> (u32, u32, bool) {
+    let op_i = with_far_call(ops[idx], far_calls);
+    let (id, mut w) = tab.op_id_words(&op_i);
+    let skip = idx > 0 && !is_bit(bh, idx) && tab.can_forward(&ops[idx - 1], &op_i, id);
+    if skip {
+        w -= 1;
+    }
+    (id, w, skip)
+}
+
 impl CpuBackend {
     /// Words and offset of every op, and the image's code words (every function kept).
-    fn place(&self, m: &ModuleBuf, far_calls: bool) -> (Vec<u32>, Vec<u32>, u32) {
+    fn place(&self, m: &ModuleBuf, bh: &[u32], far_calls: bool) -> (Vec<u32>, Vec<u32>, u32) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
         let mut sizes = vec![0u32; n];
@@ -254,9 +437,9 @@ impl CpuBackend {
             let sp = Shared(sizes.as_mut_ptr());
             par_chunks(pool, n, CH, &|lo, hi| {
                 let mut sum = 0u32;
-                for (i, op) in ops[lo..hi].iter().enumerate() {
-                    let w = tab.op_words(&with_far_call(*op, far_calls));
-                    unsafe { *sp.p().add(lo + i) = w };
+                for idx in lo..hi {
+                    let (_, w, _) = measure_op_at(ops, tab, bh, idx, far_calls);
+                    unsafe { *sp.p().add(idx) = w };
                     sum += w;
                 }
                 sums[lo / CH].store(sum, Ordering::Relaxed);
@@ -284,28 +467,26 @@ impl CpuBackend {
         (sizes, op_off, acc)
     }
 
-    /// `place` for a stripped image, by function: each function's first word, from the words the frontend measured
-    /// where it did (`Funcs::words`, `ModuleBuf::measured`); its ops' places are worked out where they are emitted.
-    /// Returns `(kept_words, all_words, placed)`.
-    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs, far_calls: bool) -> (u32, u32, Placed) {
+    /// `place` for a stripped image, by function: measures each function in parallel with store-to-load register
+    /// forwarding; its ops' places are worked out where they are emitted. Returns `(kept_words, all_words, placed)`.
+    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs, bh: &[u32], far_calls: bool) -> (u32, u32, Placed) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
         let nf = fs.starts.len();
         let pre = fs.starts.first().map_or(n, |&s| s as usize);
         let range = |r: usize| (fs.starts[r] as usize, fs.end(r, n) as usize);
-        let mut words: Vec<u32> = if far_calls { vec![u32::MAX; nf] } else { fs.words.clone() };
-        let todo: Vec<u32> = (0..nf as u32).filter(|&r| words[r as usize] == u32::MAX).collect();
+        let mut words = vec![0u32; nf];
         {
             let wp = Shared(words.as_mut_ptr());
-            par_chunks(pool, todo.len(), 16, &|lo, hi| {
-                for &r in &todo[lo..hi] {
-                    let (s, e) = range(r as usize);
-                    let w = ops[s..e].iter().map(|op| tab.op_words(&with_far_call(*op, far_calls))).sum();
-                    unsafe { *wp.p().add(r as usize) = w };
+            par_chunks(pool, nf, 64, &|lo, hi| {
+                for r in lo..hi {
+                    let (s, e) = range(r);
+                    let w: u32 = (s..e).map(|idx| measure_op_at(ops, tab, bh, idx, far_calls).1).sum();
+                    unsafe { *wp.p().add(r) = w };
                 }
             });
         }
-        let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(&with_far_call(*op, far_calls))).sum();
+        let pre_words: u32 = (0..pre).map(|idx| measure_op_at(ops, tab, bh, idx, far_calls).1).sum();
         let mut base = Vec::with_capacity(nf);
         let mut reloc_base = Vec::with_capacity(nf);
         let (mut all, mut acc) = (pre_words, pre_words);
@@ -322,10 +503,10 @@ impl CpuBackend {
             .zip(&fs.of_id)
             .map(|(&o, &r)| match r as usize {
                 r if r == u32::MAX as usize => {
-                    (0..(o as usize).min(pre)).map(|i| tab.op_words(&with_far_call(ops[i], far_calls))).sum()
+                    (0..(o as usize).min(pre)).map(|i| measure_op_at(ops, tab, bh, i, far_calls).1).sum()
                 }
                 r => (fs.starts[r] as usize..o as usize)
-                    .fold(base[r], |b, i| b.wrapping_add(tab.op_words(&with_far_call(ops[i], far_calls)))),
+                    .fold(base[r], |b, i| b.wrapping_add(measure_op_at(ops, tab, bh, i, far_calls).1)),
             })
             .collect();
         let reloc_func_off: Vec<u32> = ffo
@@ -458,13 +639,14 @@ impl CpuBackend {
         let ops = m.ops();
         let n = ops.len();
         let tab = &self.tables;
+        let bh = block_heads(pool, m, funcs);
         let (mut sizes, mut op_off, mut total, mut placed, mut all_words) = match funcs {
             Some(fs) => {
-                let (total, all, p) = self.place_by_function(m, fs, false);
+                let (total, all, p) = self.place_by_function(m, fs, &bh, false);
                 (vec![], vec![], total, Some(p), all)
             }
             None => {
-                let (sizes, op_off, total) = self.place(m, false);
+                let (sizes, op_off, total) = self.place(m, &bh, false);
                 (sizes, op_off, total, None, total)
             }
         };
@@ -472,11 +654,11 @@ impl CpuBackend {
         if far_calls {
             (sizes, op_off, total, placed, all_words) = match funcs {
                 Some(fs) => {
-                    let (total, all, p) = self.place_by_function(m, fs, true);
+                    let (total, all, p) = self.place_by_function(m, fs, &bh, true);
                     (vec![], vec![], total, Some(p), all)
                 }
                 None => {
-                    let (sizes, op_off, total) = self.place(m, true);
+                    let (sizes, op_off, total) = self.place(m, &bh, true);
                     (sizes, op_off, total, None, total)
                 }
             };
@@ -537,7 +719,8 @@ impl CpuBackend {
                 debug_assert!(w0 + nw <= text_words);
                 let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
                 let op_i = with_far_call(ops[i], far_calls);
-                let st = emit::emit_op(&ctx, &op_i, words, text_vm + 4 * w0 as u64);
+                let (id, _, skip) = measure_op_at(ops, tab, &bh, i, far_calls);
+                let st = emit::emit_op_id(&ctx, &op_i, id, skip, words, text_vm + 4 * w0 as u64);
                 if st.bad_id {
                     bad.push((i as u32, BAD_ID_MSG, true));
                 }
@@ -552,11 +735,10 @@ impl CpuBackend {
                 // (and its places into `kept_off`), the others into scratch, each at the place it would have with every
                 // function kept. An op may name only blocks of its own function.
                 let ko = KeptOff(kept_off.as_mut_ptr());
-                let measured_wrong = std::sync::atomic::AtomicBool::new(false);
                 par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
                     let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
-                    // Per op of the function: its stencil id, and its offset (one more: the end).
-                    let (mut ids, mut offs) = (Vec::<u32>::new(), Vec::<u32>::new());
+                    // Per op of the function: `(stencil_id, skip_first)`, and its offset (one more: the end).
+                    let (mut ids, mut offs) = (Vec::<(u32, bool)>::new(), Vec::<u32>::new());
                     for u in lo..hi {
                         // Unit 0: the ops before the first function.
                         let (s, e, live, b0) = match u.checked_sub(1) {
@@ -567,23 +749,13 @@ impl CpuBackend {
                         ids.clear();
                         offs.clear();
                         let mut b = b0;
-                        for op in &ops[s..e] {
-                            let op = with_far_call(*op, unit_far);
-                            let (id, w) = tab.op_id_words(&op);
-                            ids.push(id);
+                        for idx in s..e {
+                            let (id, w, skip) = measure_op_at(ops, tab, &bh, idx, unit_far);
+                            ids.push((id, skip));
                             offs.push(b);
                             b = b.wrapping_add(w);
                         }
                         offs.push(b);
-                        // (The frontend's measure of the function, which placed the functions after it, must agree.)
-                        if !unit_far
-                            && let Some(r) = u.checked_sub(1)
-                            && fs.words[r] != u32::MAX
-                            && b.wrapping_sub(b0) != fs.words[r]
-                        {
-                            measured_wrong.store(true, Ordering::Relaxed);
-                            continue;
-                        }
                         let lctx = emit::EmitCtx { local: Some((s, &offs[..e - s])), ..ctx };
                         for i in s..e {
                             let (w0, nw) = (offs[i - s], (offs[i - s + 1] - offs[i - s]) as usize);
@@ -605,7 +777,8 @@ impl CpuBackend {
                                 &mut scratch[..nw]
                             };
                             let op_i = with_far_call(ops[i], unit_far);
-                            let st = emit::emit_op_id(&lctx, &op_i, ids[i - s], words, text_vm + 4 * w0 as u64);
+                            let (id, skip) = ids[i - s];
+                            let st = emit::emit_op_id(&lctx, &op_i, id, skip, words, text_vm + 4 * w0 as u64);
                             if st.bad_id {
                                 bad.push((i as u32, BAD_ID_MSG, live));
                             }
@@ -618,11 +791,6 @@ impl CpuBackend {
                         bad_ops.lock().unwrap().extend(bad);
                     }
                 });
-                if measured_wrong.into_inner() {
-                    return Err(CompileError::Other(
-                        "code generation: a function's words differ from what its frontend measured".into(),
-                    ));
-                }
             }
             _ => par_chunks(pool, n, 4096, &|lo, hi| {
                 let mut bad = vec![];
@@ -703,7 +871,8 @@ impl CpuBackend {
         let nslots = l[LF_NSLOTS as usize] as usize;
         let sig_off = l[LF_SIG_OFF as usize] as usize;
         let hash_base = sig_off + 20 + l[LF_HASH_OFF as usize] as usize;
-        par_chunks(pool, nslots, 16, &|lo, hi| {
+        let sha_chunk = nslots.div_ceil(pool.threads() * 8).clamp(16, 128);
+        par_chunks(pool, nslots, sha_chunk, &|lo, hi| {
             for g in lo..hi {
                 let start = g * 4096;
                 let end = (start + 4096).min(sig_off);

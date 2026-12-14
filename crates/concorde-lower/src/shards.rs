@@ -488,8 +488,16 @@ pub(crate) fn run<'a>(
     cx.lc.tcx.solver.tcx.freeze();
     cx.freeze_base_maps();
     let _ = cx.sh.prefix.set(Prefix::of(&cx.lc.tcx.solver.tcx));
-    let _ =
-        cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(cx.lc.tcx.solver.tcx.n_ents())));
+    let n_base_ents = cx.lc.tcx.solver.tcx.n_ents();
+    let _ = cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(n_base_ents)));
+    let _ = cx
+        .sh
+        .clean_shapes
+        .set((0..n_base_ents).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+    let _ = cx
+        .sh
+        .needs_drop
+        .set((0..n_base_ents).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),

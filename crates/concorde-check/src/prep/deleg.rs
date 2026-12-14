@@ -61,10 +61,13 @@ pub struct Deleg {
     pub error: String,
 }
 
+/// A delegated fn site found in the arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`.
+pub(super) type DelegSite = (u32, u32, u32, u32);
+
 /// The delegated fns of the merged arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`; a glob's
 /// fns are children of its `REUSE`, named by their payload. One pass over the defs (a lookup of the expander node of
-/// each fn's node).
-fn find(dump: &Dump<'_>, ex: &Expander, merged_old: &[u32]) -> Vec<(u32, u32, u32, u32)> {
+/// each fn's node), reading only `dump`, `ex` and `merged_old` so it runs beside `SWorld::build`.
+pub(super) fn find_sites(dump: &Dump<'_>, ex: &Expander, merged_old: &[u32]) -> Vec<DelegSite> {
     let parent = dump.c.parsed.ast.parent.as_slice();
     let mut out = vec![];
     for def in &dump.defs {
@@ -380,7 +383,19 @@ pub fn synth_deleg(
     w: &mut World,
     tcx: &mut Tcx,
 ) {
-    let found = find(dump, ex, merged_old);
+    let found = find_sites(dump, ex, merged_old);
+    synth_deleg_sites(dump, r, f, w, tcx, &found);
+}
+
+/// `synth_deleg` taking pre-scanned [`find_sites`] results (built beside `SWorld::build`).
+pub(super) fn synth_deleg_sites(
+    dump: &Dump<'_>,
+    r: &Resolved,
+    f: &mut Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    found: &[DelegSite],
+) {
     if found.is_empty() {
         return;
     }
@@ -402,7 +417,7 @@ pub fn synth_deleg(
     let impl_sym = f.impl_sym;
     // The callee of each, then each after the delegated fns it reads (its callee, the trait item it implements).
     let mut todo: Vec<(u32, Deleg, u32)> = vec![];
-    for &(d, node, reuse, suffix) in &found {
+    for &(d, node, reuse, suffix) in found {
         let path = dump.children(reuse).into_iter().find(|&c| dump.kind(c) == k::E_PATH);
         let target = dump.children(reuse).into_iter().any(|c| dump.kind(c) == k::FN_BODY);
         let glob = reuse != node && dump.flags(reuse) & k::F_REUSE_GLOB != 0;

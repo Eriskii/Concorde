@@ -5,7 +5,7 @@
 //! and can run beside the resolver, and its paths pass. Each returns a handle to `finish` (wait and check, as the
 //! synchronous versions do, with the CPU twin for a pass that runs out of fuel) or `abandon`.
 
-use crate::bodies::{BodyCount, BodyRes, PathsBegun, body_share, count_bufs, encode_count};
+use crate::bodies::{BodyCount, BodyRes, PATHS_MARGIN, PathsBegun, body_share, count_bufs, encode_count};
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
@@ -53,7 +53,7 @@ impl Resolved {
         // The paths run only if the counting pass did not run out.
         g.arm_from(&bufs.cstat, 1);
         // `Params::n_defs`: the resolver's def count, known on the GPU only; one copy of the parameters per part.
-        let share = body_share(pool::HEAD_PATHS, bufs.nodes);
+        let share = body_share(pool::HEAD_PATHS, bufs.nodes) * PATHS_MARGIN / pool::MARGIN;
         let parts = Gpu::parts_for(cap::HEAD_PATHS, share);
         let mut pbufs = Vec::with_capacity(parts as usize);
         for _ in 0..parts {
@@ -292,7 +292,7 @@ impl BodySplit {
         gpu: BodyRes,
     ) -> Result<BodyRes, String> {
         assert_eq!(bodies.len(), self.cpu_of.len(), "BodySplit: other bodies");
-        self.run_twin(r, arena, hyg, concorde_cpu::Capabilities::global().default_worker_threads().min(8));
+        self.run_twin(r, arena, hyg, concorde_cpu::Capabilities::global().default_worker_threads());
         let tw = self.twin.take().expect("the twin ran");
         let cpu = BodyRes { recs: tw.recs, off: tw.off, status: tw.status, ..Default::default() };
         cpu.check(tw.count_status).map_err(|e| format!("body paths, the CPU share: {e}"))?;

@@ -130,11 +130,13 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
         funcs0.push(FnRec { fid: s0_empty.0, ops: (op0, op0), blocks: (blk0, blk0), ident: Ident::Local });
     }
 
-    // Fn 0c: Ident::Root(1) with a cross-function block reference to `funcs0[0]`'s first block AND to `base_blk`.
+    // Fn 0c: Ident::Root(1) with a cross-function block reference to `funcs0[0]`'s first block AND to `base_blk`,
+    // plus an unplaced block (`block_first_op == 0 < op0`) to verify both GPU and CPU write `u32::MAX`.
     {
         let op0 = m0.n_ops as u32;
         let blk0 = m0.n_blocks as u32;
         let b0 = m0.new_block();
+        let _b_unplaced = m0.new_block();
         m0.func_first_op.as_mut_slice()[s0_root1.0 as usize] = op0;
         m0.place_block(b0);
         m0.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
@@ -305,6 +307,10 @@ fn gpu_merge_matches_cpu_twin_bit_for_bit() {
         &out_gpu.block_first_op.as_slice()[..out_gpu.n_blocks],
         &out_cpu.block_first_op.as_slice()[..out_cpu.n_blocks],
         "block_first_op differs"
+    );
+    assert!(
+        out_gpu.block_first_op.as_slice()[..out_gpu.n_blocks].contains(&u32::MAX),
+        "unplaced block must be marked u32::MAX"
     );
     assert_eq!(
         &out_gpu.func_first_op.as_slice()[..out_gpu.n_funcs],

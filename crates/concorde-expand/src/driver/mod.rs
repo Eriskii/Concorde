@@ -194,9 +194,14 @@ pub struct Expander {
     /// `use` leaves that rename (`use std::unreachable as never;`), by crate and new name, over the arena as far as it
     /// was scanned: where a macro name no definition has is looked up (`scope.rs`, `renamed`).
     pub(crate) renames: std::sync::RwLock<scope::Renames>,
+    /// Epoch-keyed sharded macro resolution cache (`scope.rs`), invalidated automatically when `macros.len()` or
+    /// `renames.rev` changes.
+    pub(crate) resolve_cache: scope::ResolveCache,
     root_crate: concorde_cpu::FxMap<u32, u16>,
     pub(crate) crate_by_name: concorde_cpu::FxMap<String, u16>,
     by_name: concorde_cpu::FxMap<u32, Vec<u32>>,
+    /// Definitions per `(crate_id, name)` so local resolution avoids scanning every crate in `by_name`.
+    local_defs: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     exports: concorde_cpu::FxMap<(u16, u32), u32>,
     pending: Vec<u32>,
     derive_pending: Vec<u32>,
@@ -294,9 +299,11 @@ impl Expander {
             lib_roots: vec![],
             env_sealed: vec![],
             renames: Default::default(),
+            resolve_cache: Default::default(),
             root_crate,
             crate_by_name,
             by_name: Default::default(),
+            local_defs: Default::default(),
             exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
@@ -361,9 +368,11 @@ impl Expander {
             lib_roots: self.lib_roots.clone(),
             env_sealed: self.env_sealed.clone(),
             renames: Default::default(),
+            resolve_cache: Default::default(),
             root_crate: self.root_crate.clone(),
             crate_by_name: self.crate_by_name.clone(),
             by_name: self.by_name.clone(),
+            local_defs: self.local_defs.clone(),
             exports: self.exports.clone(),
             pending: vec![],
             derive_pending: vec![],

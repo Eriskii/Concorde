@@ -17,7 +17,7 @@
 
 use crate::ast::Body;
 use crate::cx::Lang;
-use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks_by_krate};
+use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks_by_krate_budgeted};
 use crate::facts::Facts;
 use crate::merge::{Base, Import, ImportState, Map};
 use crate::stats::WaveStats;
@@ -270,6 +270,7 @@ struct ImportCx<'a, 'w> {
     state: Mutex<Option<Imports>>,
     /// `Imports::next`, read without the lock.
     next: AtomicUsize,
+    states: &'a [AtomicU8],
     slots: &'a Mutex<Vec<Option<ChunkOut>>>,
     ranges: &'a [Range<usize>],
     fin: &'a Finish<'a>,
@@ -281,6 +282,11 @@ impl ImportCx<'_, '_> {
     /// Imports every chunk that is checked and next in order, unless another thread is at it: that one looks for this
     /// thread's chunk itself after it lets go.
     fn run(&self) {
+        let n = self.ranges.len();
+        let first = self.next.load(Ordering::SeqCst);
+        if first >= n || self.states[first].load(Ordering::SeqCst) != crate::gpu2::co_check::DONE {
+            return;
+        }
         // A panic here leaves chunks unimported: the threads waiting for them are let go.
         struct Guard<'g>(&'g Finish<'g>);
         impl Drop for Guard<'_> {
@@ -291,14 +297,13 @@ impl ImportCx<'_, '_> {
             }
         }
         let _guard = Guard(self.fin);
-        let n = self.ranges.len();
         loop {
             let mut g = match self.state.try_lock() {
                 Ok(g) => g,
                 Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return,
             };
             let Some(st) = g.as_mut() else { return };
-            while st.next < n {
+            while st.next < n && self.states[st.next].load(Ordering::SeqCst) == crate::gpu2::co_check::DONE {
                 let Some(out) = self.slots.lock().unwrap()[st.next].take() else { break };
                 self.import(st, out);
                 st.next += 1;
@@ -309,7 +314,7 @@ impl ImportCx<'_, '_> {
             }
             drop(g);
             let c = self.next.load(Ordering::SeqCst);
-            if c >= n || self.slots.lock().unwrap()[c].is_none() {
+            if c >= n || self.states[c].load(Ordering::SeqCst) != crate::gpu2::co_check::DONE {
                 return;
             }
         }
@@ -382,6 +387,28 @@ pub fn run_typed_beside<'w>(
     (r, dst)
 }
 
+/// Claims the next unclaimed heavy/giant chunk from LPT-sorted `heavy` before CPU workers sweep `0..n_chunks`.
+fn claim_heavy(states: &[AtomicU8], heavy: &[usize], next: &AtomicUsize) -> Option<usize> {
+    loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= heavy.len() {
+            return None;
+        }
+        let c = heavy[i];
+        if states[c]
+            .compare_exchange(
+                crate::gpu2::co_check::UNCLAIMED,
+                crate::gpu2::co_check::CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Some(c);
+        }
+    }
+}
+
 /// `run_typed_beside` with the results as lowering's session takes them (`Shared`; `TypedRun::typed` is left empty):
 /// each chunk is rewritten into the destination's ids, its bodies moved in and its results put in `Arc`s as soon as it
 /// is imported (`Finish`), so little is left after the last chunk. `after` runs on the interner after the middle
@@ -399,18 +426,35 @@ pub fn run_typed_shared<'w>(
     after: Option<&AfterImport<'w>>,
 ) -> (TypedRun, Shared, Tcx) {
     let lang = Lang::new(f);
-    // Chunks are runs of consecutive bodies.
-    let ranges: Vec<Range<usize>> = chunks_by_krate(&bodies, &f.krate, max_nodes, max_bodies)
-        .into_iter()
-        .map(|c| {
-            let r = c[0]..c[c.len() - 1] + 1;
-            debug_assert_eq!(r.len(), c.len());
-            r
-        })
-        .collect();
+    // Node-budgeted single-crate contiguous chunks (giant >=512-node bodies isolated as solo chunks).
+    let ranges: Vec<Range<usize>> = chunks_by_krate_budgeted(&bodies, &f.krate, max_nodes, max_bodies);
     let n_chunks = ranges.len();
+    let mut heavy_scored: Vec<(bool, usize, usize, usize)> = Vec::new();
+    let mut gpu_suitable = vec![false; n_chunks];
+    for (c, r) in ranges.iter().enumerate() {
+        let slice = &bodies[r.clone()];
+        let mut max_body = 0usize;
+        let mut total_nodes = 0usize;
+        for b in slice {
+            let bl = b.len();
+            total_nodes += bl;
+            if bl > max_body {
+                max_body = bl;
+            }
+        }
+        if max_body >= 256 {
+            heavy_scored.push((max_body >= 512, max_body, total_nodes, c));
+        } else {
+            gpu_suitable[c] = crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
+        }
+    }
+    heavy_scored.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3))
+    });
+    let heavy: Vec<usize> = heavy_scored.into_iter().map(|x| x.3).collect();
     let threads = threads.clamp(1, n_chunks.max(1));
     let n = bodies.len();
+    let states: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(crate::gpu2::co_check::UNCLAIMED)).collect();
     let slots: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..n_chunks).map(|_| None).collect());
     let setup = Mutex::new(0f64);
     let panics = AtomicUsize::new(0);
@@ -433,6 +477,7 @@ pub fn run_typed_shared<'w>(
     let icx = ImportCx {
         state: Mutex::new(None),
         next: AtomicUsize::new(0),
+        states: &states,
         slots: &slots,
         ranges: &ranges,
         fin: &fin,
@@ -450,13 +495,24 @@ pub fn run_typed_shared<'w>(
         co_check::reset_stats();
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
-        let use_gpu = co_check::enabled() && n_chunks >= 4;
-        let states: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(co_check::UNCLAIMED)).collect();
+        let use_gpu = co_check::enabled() && n_chunks >= 4 && gpu_suitable.iter().any(|&x| x);
+        let heavy_next = AtomicUsize::new(0);
         let cpu_next = AtomicUsize::new(0);
         let gpu_next = AtomicUsize::new(n_chunks);
         let left = AtomicUsize::new(threads + use_gpu as usize);
-        let (slots, setup, panics, states, cpu_next, gpu_next, left, check_ns) =
-            (&slots, &setup, &panics, &states[..], &cpu_next, &gpu_next, &left, &check_ns);
+        let (slots, setup, panics, states, heavy, gpu_suitable, heavy_next, cpu_next, gpu_next, left, check_ns) = (
+            &slots,
+            &setup,
+            &panics,
+            &states[..],
+            &heavy[..],
+            &gpu_suitable[..],
+            &heavy_next,
+            &cpu_next,
+            &gpu_next,
+            &left,
+            &check_ns,
+        );
         let graves = &graves;
         std::thread::scope(|sc| {
             for _ in 0..threads {
@@ -468,15 +524,17 @@ pub fn run_typed_shared<'w>(
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     // The interner this worker's solver started from, and the env table it reads, if any.
                     let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
-                    // Chunks are claimed dynamically from the front of the dual-ended queue while the GPU feeder
-                    // claims batches from the back. Imported chunks waiting to be finished go first.
+                    // LPT heavy/giant chunks go first to prevent stragglers, then forward sweep `0..n_chunks` for
+                    // streaming in-order import while the GPU feeder claims GPU-suitable chunks from the back.
                     loop {
                         concorde_cpu::chaos::pause();
                         if let Some(j) = fin.try_pop() {
                             fin.run(j);
                             continue;
                         }
-                        let Some(c) = co_check::claim_front(states, cpu_next) else {
+                        let Some(c) = claim_heavy(states, heavy, heavy_next)
+                            .or_else(|| co_check::claim_front(states, cpu_next))
+                        else {
                             break;
                         };
                         if on.1.is_none()
@@ -500,8 +558,8 @@ pub fn run_typed_shared<'w>(
                         let local: Vec<usize> = (0..r.len()).collect();
                         let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
                         drop(span);
-                        states[c].store(co_check::DONE, Ordering::Release);
                         slots.lock().unwrap()[c] = Some(out);
+                        states[c].store(co_check::DONE, Ordering::SeqCst);
                         // The chunk, and those after it already checked, if it is the next to import.
                         icx.run();
                     }
@@ -532,7 +590,14 @@ pub fn run_typed_shared<'w>(
                             fin.run(j);
                             continue;
                         }
-                        let claimed = co_check::claim_back_batch(states, gpu_next, co_check::GPU_BATCH_CHUNKS);
+                        let claimed = co_check::claim_back_gpu(
+                            states,
+                            gpu_suitable,
+                            cpu_next,
+                            gpu_next,
+                            co_check::GPU_BATCH_CHUNKS,
+                            threads,
+                        );
                         if claimed.is_empty() {
                             break;
                         }
@@ -561,8 +626,8 @@ pub fn run_typed_shared<'w>(
                         {
                             let mut sl = slots.lock().unwrap();
                             for (c, out) in done {
-                                states[c].store(co_check::DONE, Ordering::Release);
                                 sl[c] = Some(out);
+                                states[c].store(co_check::DONE, Ordering::SeqCst);
                             }
                         }
                         icx.run();
@@ -651,4 +716,54 @@ pub fn run_typed_shared<'w>(
         new_types,
     };
     (run, shared, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_heavy;
+    use crate::gpu2::co_check;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    #[test]
+    fn heavy_front_and_adaptive_gpu_back_claim_every_chunk_once() {
+        let n = 512usize;
+        let states: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(co_check::UNCLAIMED)).collect();
+        let heavy: Vec<usize> = (0..n).filter(|&c| c % 17 == 0).rev().collect();
+        let suitable: Vec<bool> = (0..n).map(|c| c % 17 != 0 && c % 3 != 0).collect();
+        let heavy_next = AtomicUsize::new(0);
+        let cpu_next = AtomicUsize::new(0);
+        let gpu_next = AtomicUsize::new(n);
+        let counts: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        let gpu_claimed = AtomicUsize::new(0);
+
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| {
+                    while let Some(c) = claim_heavy(&states, &heavy, &heavy_next)
+                        .or_else(|| co_check::claim_front(&states, &cpu_next))
+                    {
+                        counts[c].fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            sc.spawn(|| {
+                loop {
+                    let batch = co_check::claim_back_gpu(&states, &suitable, &cpu_next, &gpu_next, 16, 4);
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for c in batch {
+                        assert!(suitable[c], "GPU feeder claimed unsuitable chunk {c}");
+                        counts[c].fetch_add(1, Ordering::Relaxed);
+                        gpu_claimed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+
+        for (c, cnt) in counts.iter().enumerate() {
+            assert_eq!(cnt.load(Ordering::Relaxed), 1, "chunk {c} must be claimed exactly once");
+        }
+        assert!(gpu_claimed.load(Ordering::Relaxed) > 0, "GPU feeder should claim at least one batch");
+    }
 }

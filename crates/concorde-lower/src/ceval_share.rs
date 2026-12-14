@@ -44,7 +44,7 @@ fn old_key(p: Prefix, k: &Key) -> bool {
     (k.kind != crate::inst::kind::DROP || k.def < p.types) && old_args(p, &k.args)
 }
 
-fn to_shared(p: Prefix, v: &CVal) -> Option<SVal> {
+pub(crate) fn to_shared(p: Prefix, v: &CVal) -> Option<SVal> {
     let mut ptrs = Vec::with_capacity(v.ptrs.len());
     for (at, t, off) in &v.ptrs {
         let t = match t {
@@ -60,7 +60,7 @@ fn to_shared(p: Prefix, v: &CVal) -> Option<SVal> {
     Some(SVal { bytes: v.bytes.clone(), align: v.align, ptrs })
 }
 
-fn from_shared(v: &SVal) -> CVal {
+pub(crate) fn from_shared(v: &SVal) -> CVal {
     let ptrs = v
         .ptrs
         .iter()

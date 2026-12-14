@@ -383,6 +383,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut awake = if caps.has_gpu() { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     tm.ctx = ms(w);
     drop(span);
+    // The Metal device is up: promote the shared worker pool (used by `adapt`, expansion, and codegen) out of
+    // `Qos::Utility` right now so `adapt` runs on performance cores instead of throttled background cores.
+    concorde_cpu::note_boot_done();
+    if concorde_cpu::boot_done() && !beside {
+        concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+    }
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
     // the loaded nodes and 0.4x the tokens; bodies another 2.1x the nodes and 0.6x the tokens (the std graph).
     let g = if opts.bodies {
@@ -391,7 +397,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         Growth { nodes: (20, 18), toks: (20, 15) }
     };
     let est = ld.n_nodes * g.nodes.0 / 10 + (1 << 16);
-    let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
 
     let t = Instant::now();
     let span = trace::span("front: adapt");
@@ -414,8 +419,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     tm.adapt = ms(t);
     drop(span);
 
-    // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
-    // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
+    // The splice destination columns, token columns, and sources the GPU stages read, faulted in during the expansion.
+    // Started after `adapt` so background page faults never contend with `adapt`'s column copies on XNU's `vm_map` lock.
+    let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
     let (nt, ns) = (ld.n_tokens, ld.src_len);
     let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * g.toks.0 / 10 + (1 << 16), ns + ns / 4 + (1 << 20))?
         .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
@@ -431,18 +437,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let w = Instant::now();
     let span = trace::span("front: wait for the parser grammar");
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
-    // The Metal device is up: the expander's pool (the shared one, also codegen's) and the item parser's go from the
-    // utility class, which kept them from delaying the device's creation, to the driver's level. At utility they lose
-    // the cores to other processes' threads and run on the slower ones: item expansion 32.9 -> 29.3 ms, the bodies
-    // 33.3 -> 31.1, codegen 10.4 -> 6.6, the build 228.8 -> 217.0 (11 interleaved runs, load 14-18). Pools made from
-    // now on start at that class (`concorde_cpu::after_boot`).
-    concorde_cpu::note_boot_done();
     if concorde_cpu::boot_done() {
-        let q = concorde_cpu::after_boot();
-        if !beside {
-            concorde_cpu::shared_pool().set_qos_others(q);
-        }
-        syn.set_qos(q);
+        syn.set_qos(concorde_cpu::after_boot());
     }
     drop(span);
     let span = trace::span("front: expander start, early body batch");

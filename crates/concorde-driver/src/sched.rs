@@ -101,9 +101,9 @@ impl<'a> Lowering<'a> {
 }
 
 /// Whether any back-end stage after `co_check` (lowering GPU merge or GPU codegen) will use the GPU.
-pub(crate) fn backend_uses_gpu(caps: Capabilities) -> bool {
+pub(crate) fn backend_uses_gpu(caps: Capabilities, build_script: bool) -> bool {
     caps.has_gpu()
-        && (crate::codegen::on_gpu()
+        && (crate::codegen::on_gpu_for(build_script)
             || std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")))
 }
 
@@ -112,11 +112,12 @@ pub(crate) fn backend_uses_gpu(caps: Capabilities) -> bool {
 pub(crate) struct PhaseSched {
     pub caps: Capabilities,
     pub threads: usize,
+    pub build_script: bool,
 }
 
 impl PhaseSched {
-    pub(crate) fn new(threads: usize) -> Self {
-        Self { caps: Capabilities::global(), threads }
+    pub(crate) fn new(threads: usize, build_script: bool) -> Self {
+        Self { caps: Capabilities::global(), threads, build_script }
     }
 
     /// Whether a background CPU phase should overlap with driver-thread work.
@@ -133,9 +134,13 @@ impl PhaseSched {
     }
 
     /// Default worker count for parallel NLL borrow checking beside lowering: `cpu_threads / 4` clamped to `2..=6`
-    /// (4 workers on 16–18 core chips), capped by `self.threads.max(1)` so single-thread overrides stay 1.
+    /// (4 workers on 16–18 core chips), capped to 2 on concurrent Cargo build scripts and by `self.threads.max(1)`.
     pub(crate) fn borrowck_threads(&self) -> usize {
-        (self.caps.cpu_threads / 4).clamp(2, 6).min(self.threads.max(1))
+        if self.build_script {
+            2.min(self.threads.max(1))
+        } else {
+            (self.caps.cpu_threads / 4).clamp(2, 6).min(self.threads.max(1))
+        }
     }
 
     /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds, returning the
@@ -302,7 +307,7 @@ pub(crate) fn co_check<'w>(
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
-            let release_early = sched.caps.has_gpu() && !backend_uses_gpu(sched.caps);
+            let release_early = sched.caps.has_gpu() && !backend_uses_gpu(sched.caps, sched.build_script);
             if release_early {
                 concorde_gpu::release_lock_when_idle();
             }
@@ -318,7 +323,7 @@ pub(crate) fn co_check<'w>(
         },
         move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
     );
-    if sched.caps.has_gpu() && !backend_uses_gpu(sched.caps) {
+    if sched.caps.has_gpu() && !backend_uses_gpu(sched.caps, sched.build_script) {
         concorde_gpu::release_lock_when_idle();
     }
     drop(span);

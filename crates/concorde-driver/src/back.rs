@@ -37,7 +37,7 @@ pub(crate) fn back(
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
     let keep = host.is_some();
-    let sched = PhaseSched::new(cfg.threads);
+    let sched = PhaseSched::new(cfg.threads, cfg.build_script);
     sched.warm_lower_pool();
     expand_diags(&front);
     if body_hash() {
@@ -51,8 +51,9 @@ pub(crate) fn back(
     if sched.caps.has_gpu() && std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
         concorde_syntax::register(&mut world.ctx)?;
     }
-    // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; drained concurrently during codegen.
-    let mut awake = backend_uses_gpu(sched.caps)
+    // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; skipped for concurrent Cargo build
+    // scripts so they release the cross-process GPU lock right after `front` + body parse.
+    let mut awake = backend_uses_gpu(sched.caps, cfg.build_script)
         .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())
         .flatten();
     sc.stage("world", ms(t));
@@ -189,6 +190,14 @@ pub(crate) fn back(
         let facts = &tables.facts;
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
+        // For concurrent Cargo `build_script_build` processes (where `co_check` and `codegen` both run on CPU),
+        // release the cross-process GPU lock immediately now that `front` + `body_paths` + GPU body parse are done.
+        if sched.caps.has_gpu()
+            && !backend_uses_gpu(sched.caps, cfg.build_script)
+            && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
+        {
+            concorde_gpu::release_lock_when_idle();
+        }
         let checked = batch.as_mut().ok().map(|b| {
             co_check(
                 sched,
@@ -299,9 +308,9 @@ pub(crate) fn back(
     // Type errors in the user crate and its path libraries fail the build (docs/TYPES.md, rules 240-259).
     let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
     let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
-    let typed = ordered.iter().map(|tb| &**tb).zip(&tr.verdicts);
     let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
-    let failing = crate::errors::of_build(&places, &p.facts, &p.sworld, &p.tcx, &batch.fails, typed, &own, names);
+    let failing =
+        crate::errors::of_build(&places, &p.facts, &p.sworld, &p.tcx, &batch.fails, &ordered, &tr.verdicts, &own, names);
     drop(batch);
     if !failing.is_empty() {
         if !cfg.keep_going {
@@ -364,7 +373,7 @@ pub(crate) fn back(
         merged_old: &world.merged_old,
     };
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    let shards = LOWER_SHARDS;
+    let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
     let typed_out = keep.then(|| {
         let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
@@ -488,11 +497,33 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
+    if bck.as_ref().is_some_and(|b| !b.is_finished()) {
+        // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place), then
+        // join right after `codegen` (removing the binary on borrow error in `Mode::On`) and parallel-drop.
+        let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
+        let cg_res = crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake);
+        let bck_res = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file);
+        let bck_bodies = match (cg_res, bck_res) {
+            (Err(e), _) => return Err(e),
+            (Ok(()), Err(e)) => {
+                let _ = std::fs::remove_file(&cfg.out);
+                return Err(e);
+            }
+            (Ok(()), Ok(bodies)) => bodies,
+        };
+        if !bck_bodies.is_empty() {
+            keep_alive = bck_bodies;
+        }
+        drop(dump);
+        let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
+        crate::generate::drop_all_parallel(cfg.threads, world, p.sworld, teardown);
+        return Ok(BackOut { user_files, keep: None, typed: None });
+    }
     let bck_bodies = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
-    let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
     let teardown = Teardown {

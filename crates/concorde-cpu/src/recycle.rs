@@ -7,7 +7,7 @@
 //! `cap` bytes are held at once; `recycle_stop` unmaps what is left, on a thread of its own. A mapping the zeroing
 //! fails on is unmapped.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +22,7 @@ struct State {
     zeroer: std::thread::JoinHandle<()>,
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -50,12 +51,16 @@ pub fn recycle_start(cap: usize) {
         }
     });
     *s = Some(State { tx, held, cap, zeroer });
+    ACTIVE.store(true, Ordering::Release);
 }
 
 /// Stops recycling: dropped `PageBuf`s are unmapped again, and the recycled mappings nobody took are unmapped on a
 /// thread of its own (after the zeroing thread is done).
 pub fn recycle_stop() {
-    let Some(State { tx, zeroer, .. }) = state().take() else { return };
+    let mut guard = state();
+    let Some(State { tx, zeroer, .. }) = guard.take() else { return };
+    ACTIVE.store(false, Ordering::Release);
+    drop(guard);
     drop(tx);
     std::thread::spawn(move || {
         let _ = zeroer.join();
@@ -69,7 +74,7 @@ pub fn recycle_stop() {
 
 /// Called by `PageBuf::drop` with its mapping: true if recycling took it (the caller must not unmap it).
 pub(crate) fn give(addr: usize, len: usize) -> bool {
-    if len < MIN_BYTES {
+    if len < MIN_BYTES || !ACTIVE.load(Ordering::Acquire) {
         return false;
     }
     let s = state();
@@ -87,6 +92,9 @@ pub(crate) fn give(addr: usize, len: usize) -> bool {
 
 /// A recycled mapping of `len` bytes was taken out of the cache.
 pub(crate) fn taken(len: usize) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(st) = state().as_ref() {
         st.held.fetch_sub(len, Ordering::Relaxed);
     }

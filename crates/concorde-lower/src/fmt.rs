@@ -157,8 +157,8 @@ impl Fx<'_, '_, '_> {
         }
         for (k, &a) in counts.iter().enumerate() {
             let (vp, _) = *argp.get(a as usize).ok_or("format count index out of range")?;
-            let v = self.tmp(TY_I64);
-            self.b.load(TY_I64, v, vp, 0);
+            let v = self.tmp(TY_I16);
+            self.b.load(TY_I16, v, vp, 0);
             let e = Pl { b: Base::Ptr(arr_p), off: atl.size * (n_ph + k) as u32, meta: None };
             let tp = self.field_pl(e, arg_t, 0, 0)?;
             self.set_variant(tp, ty_t, 1)?;

@@ -118,11 +118,17 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn ld(&mut self, p: Pl, ty: u8) -> Slot {
-        let sz = tsize(ty);
         let d = self.tmp(ty);
+        self.ld_into(p, ty, d)
+    }
+
+    pub fn ld_into(&mut self, p: Pl, ty: u8, d: Slot) -> Slot {
+        let sz = tsize(ty);
         match p.b {
             Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
-                self.b.copy(ty, d, o + p.off)
+                if o + p.off != d {
+                    self.b.copy(ty, d, o + p.off);
+                }
             }
             Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
             _ => {

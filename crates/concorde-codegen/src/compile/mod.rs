@@ -10,11 +10,11 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 
-use crate::ir::{FAR_CALL_WORDS, ModuleBuf, Op, op_bound};
+use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::macho::build_image_with_far;
 use crate::opcodes::{
-    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_CALL, OP_COPYN, OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ,
-    OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
+    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_CALL, OP_CALLEXT, OP_CALLIND, OP_COPYN, OP_JMP_EQ,
+    OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
 };
 use crate::strip::Funcs;
 
@@ -89,12 +89,20 @@ struct Scratch {
     layout: Option<GpuBuffer<u64>>,
     status: Option<GpuBuffer<u32>>,
     op_live: Option<GpuBuffer<u32>>,
+    block_head: Option<GpuBuffer<u32>>,
     imgbuf: Option<GpuBuffer<u8>>,
     outbuf: Option<GpuBuffer<u8>>,
     c_ops: Option<GpuBuffer<Op>>,
     c_func_first: Option<GpuBuffer<u32>>,
     c_block_first: Option<GpuBuffer<u32>>,
 }
+
+/// `&ModuleBuf` for a scoped thread reading only its CPU-side memory before GPU dispatch.
+#[derive(Clone, Copy)]
+struct ModRef<'a>(&'a ModuleBuf);
+// SAFETY: `build_image_with_far` only reads CPU-side slices while no GPU batch accesses `m`.
+unsafe impl Send for ModRef<'_> {}
+unsafe impl Sync for ModRef<'_> {}
 
 // SAFETY: `Scratch` is exclusively accessed under `Backend::scratch`, held until the GPU batch completes.
 unsafe impl Send for Scratch {}
@@ -174,15 +182,26 @@ fn count_live_ops(n: usize, fs: &Funcs) -> usize {
 }
 
 #[inline]
+fn set_bit(bits: &mut [u32], idx: usize) {
+    bits[idx >> 5] |= 1u32 << (idx & 31);
+}
+
+#[inline]
 fn is_near_call(op: &Op) -> bool {
     matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
 }
 
-/// Fills the 1-bit-per-op `op_live` mask and returns tight live `(bound_words, max_copy, near_calls)`.
-fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32, u64) {
+/// Fills the 1-bit-per-op `op_live` mask and `block_head` bitset (from live ops' branch/landing-pad targets and live
+/// function starts) and returns tight live `(bound_words, max_copy, near_calls)`.
+fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -> (u64, u32, u64) {
     let ops = m.ops();
     let n = ops.len();
+    let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
     bits.fill(0);
+    bh.fill(0);
+    if n > 0 {
+        bh[0] |= 1;
+    }
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
     let mut near_calls = 0u64;
@@ -198,6 +217,12 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32, u64
             } else if is_near_call(op) {
                 near_calls += 1;
             }
+            if let Some(bid) = crate::cpu::named_block(op)
+                && let Some(&t) = orig_blocks.get(bid as usize)
+                && (t as usize) < n
+            {
+                set_bit(bh, t as usize);
+            }
         }
     };
     let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
@@ -205,6 +230,20 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32, u64
     for (r, &live) in fs.live.iter().enumerate() {
         if live {
             scan_range(fs.starts[r] as usize, fs.end(r, n) as usize);
+        }
+    }
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    if fs.of_id.len() == m.n_funcs {
+        for (&o, &r) in ffo.iter().zip(&fs.of_id) {
+            if (o as usize) < n && (r == u32::MAX || fs.live[r as usize]) {
+                set_bit(bh, o as usize);
+            }
+        }
+    } else {
+        for &o in ffo {
+            if (o as usize) < n && fs.holder(o).is_none_or(|r| fs.live[r]) {
+                set_bit(bh, o as usize);
+            }
         }
     }
     (bound_words, max_copy, near_calls)
@@ -245,10 +284,20 @@ impl CompactMap {
             None => comp,
         }
     }
+
+    #[inline]
+    fn map_live_op(&self, orig: u32) -> Option<u32> {
+        let idx = self.spans.partition_point(|s| s.1 <= orig);
+        match self.spans.get(idx) {
+            Some(&(lo, hi, clo)) if orig >= lo && orig < hi => Some(clo + (orig - lo)),
+            _ => None,
+        }
+    }
 }
 
 /// Compacts the kept prefix and live functions of `m` into `c_ops[..live_ops]`, remaps function starts into
-/// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, and computes tight
+/// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, fills `bh` (1-bit-per-op
+/// `block_head` bitset for store-to-load forwarding in O(live) with zero dead-block scans), and computes tight
 /// `(bound_words, max_copy, near_calls)`.
 fn compact_live(
     m: &ModuleBuf,
@@ -256,9 +305,14 @@ fn compact_live(
     live_ops: usize,
     c_ops: &mut [Op],
     c_func_first: &mut [u32],
+    bh: &mut [u32],
 ) -> (CompactMap, Vec<u32>, u64, u32, u64) {
     let ops = m.ops();
     let n = ops.len();
+    bh.fill(0);
+    if live_ops > 0 {
+        bh[0] |= 1;
+    }
     let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n)) as u32;
     let mut spans = Vec::with_capacity(fs.live.len().min(live_ops) + 1);
     let mut func_comp_start = Vec::with_capacity(fs.starts.len());
@@ -296,7 +350,8 @@ fn compact_live(
                 max_copy = max_copy.max(op.b);
             } else if is_near_call(op) {
                 near_calls += 1;
-            } else if let Some(slot) = branch_block_mut(op) {
+            }
+            if let Some(slot) = branch_block_mut(op) {
                 let bid = *slot as usize;
                 if bid >= orig_blocks.len() {
                     *slot = u32::MAX;
@@ -305,13 +360,36 @@ fn compact_live(
                     let comp_o = if orig_o >= n as u32 {
                         u32::MAX
                     } else if orig_o >= lo && orig_o < hi {
-                        clo + (orig_o - lo)
+                        let co = clo + (orig_o - lo);
+                        if (co as usize) < live_ops {
+                            set_bit(bh, co as usize);
+                        }
+                        co
                     } else {
+                        if let Some(co) = cmap.map_live_op(orig_o)
+                            && (co as usize) < live_ops
+                        {
+                            set_bit(bh, co as usize);
+                        }
                         cmap.map_op(orig_o)
                     };
                     let nb = c_blocks.len() as u32;
                     c_blocks.push(comp_o);
                     *slot = nb;
+                }
+            } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+                let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
+                if let Some(&orig_o) = orig_blocks.get(bid) {
+                    let comp_o = if orig_o >= lo && orig_o < hi {
+                        Some(clo + (orig_o - lo))
+                    } else {
+                        cmap.map_live_op(orig_o)
+                    };
+                    if let Some(co) = comp_o
+                        && (co as usize) < live_ops
+                    {
+                        set_bit(bh, co as usize);
+                    }
                 }
             }
         }
@@ -323,15 +401,35 @@ fn compact_live(
             *dst = if orig_o >= n as u32 {
                 u32::MAX
             } else if r == u32::MAX {
+                if (orig_o as usize) < live_ops {
+                    set_bit(bh, orig_o as usize);
+                }
                 orig_o
             } else {
                 let r = r as usize;
-                if fs.live[r] { func_comp_start[r] + (orig_o - fs.starts[r]) } else { func_comp_start[r] }
+                if fs.live[r] {
+                    let co = func_comp_start[r] + (orig_o - fs.starts[r]);
+                    if (co as usize) < live_ops {
+                        set_bit(bh, co as usize);
+                    }
+                    co
+                } else {
+                    func_comp_start[r]
+                }
             };
         }
     } else {
         for (dst, &orig_o) in c_func_first[..m.n_funcs].iter_mut().zip(ffo) {
-            *dst = if orig_o >= n as u32 { u32::MAX } else { cmap.map_op(orig_o) };
+            if orig_o >= n as u32 {
+                *dst = u32::MAX;
+            } else {
+                if let Some(co) = cmap.map_live_op(orig_o)
+                    && (co as usize) < live_ops
+                {
+                    set_bit(bh, co as usize);
+                }
+                *dst = cmap.map_op(orig_o);
+            }
         }
     }
     (cmap, c_blocks, bound_words, max_copy, near_calls)
@@ -403,16 +501,10 @@ impl Backend {
         let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
         let ident: String = ident.chars().take(40).collect();
 
-        let t = Instant::now();
         crate::macho::check_ids(m)?;
         let owned_fs = (strip && m.strip_plan.is_none()).then(|| Funcs::reachable(m));
         let fs = if strip { owned_fs.as_ref().or(m.strip_plan.as_deref()) } else { None };
         let may_be_far = m.bound_words >= self.far_threshold as u64;
-        let img = build_image_with_far(m, &ident, fs, may_be_far, &mut |_, _| {});
-        if let Some(e) = &img.error {
-            return Err(e.clone());
-        }
-        tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let n = m.n_ops;
         let live_ops = match fs {
@@ -421,7 +513,6 @@ impl Backend {
         };
         let compact = strip && live_ops > 0 && live_ops * 2 < n;
 
-        let t_buf = Instant::now();
         let mut sc_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let Scratch {
             sizes: sc_sizes,
@@ -430,6 +521,7 @@ impl Backend {
             layout: sc_layout,
             status: sc_status,
             op_live: sc_op_live,
+            block_head: sc_block_head,
             imgbuf: sc_imgbuf,
             outbuf: sc_outbuf,
             c_ops: sc_c_ops,
@@ -437,37 +529,95 @@ impl Backend {
             c_block_first: sc_c_block_first,
         } = &mut *sc_guard;
 
-        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls) = if compact {
-            let f = fs.unwrap();
-            let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
-            let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
-            let (cmap, c_blocks, bw, mc, nc) =
-                compact_live(m, f, live_ops, c_ops_buf.as_mut_slice(), c_ffo_buf.as_mut_slice());
-            let nb = c_blocks.len();
-            let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
-            if nb > 0 {
-                c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
-            }
-            let _ = ensure_cap(sc_op_live, ctx, 1)?;
-            (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, nc)
-        } else if let Some(f) = fs {
-            let words = n.div_ceil(32).max(1);
-            let live_buf = ensure_cap(sc_op_live, ctx, words)?;
-            let (bw, mc, nc) = fill_live_bits(m, f, &mut live_buf.as_mut_slice()[..words]);
-            (None, n, n, m.n_blocks, true, bw, mc, nc)
-        } else {
-            let mut mc = 0u32;
-            let mut nc = 0u64;
-            for o in m.ops() {
-                if o.code == OP_COPYN || o.code == OP_MEMCPY {
-                    mc = mc.max(o.b);
-                } else if is_near_call(o) {
-                    nc += 1;
-                }
-            }
-            let _ = ensure_cap(sc_op_live, ctx, 1)?;
-            (None, n, n, m.n_blocks, false, m.bound_words, mc, nc)
-        };
+        // Overlap Mach-O static image building (`build_image_with_far`) with op compaction / liveness & block-head
+        // bitset prep so both CPU setup stages run in parallel before GPU commit.
+        let mr = ModRef(m);
+        let ident_ref = ident.as_str();
+        let (img, image_ms, prep_res) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let mr = mr;
+                let t_img = Instant::now();
+                let img = build_image_with_far(mr.0, ident_ref, fs, may_be_far, &mut |_, _| {});
+                (img, t_img.elapsed().as_secs_f64() * 1e3)
+            });
+            let prep = (|| -> Result<_, String> {
+                let t_buf = Instant::now();
+                let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls) = if compact {
+                    let f = fs.unwrap();
+                    let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
+                    let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
+                    let bh_words = live_ops.div_ceil(32).max(1);
+                    let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
+                    let (cmap, c_blocks, bw, mc, nc) = compact_live(
+                        m,
+                        f,
+                        live_ops,
+                        c_ops_buf.as_mut_slice(),
+                        c_ffo_buf.as_mut_slice(),
+                        &mut bh_buf.as_mut_slice()[..bh_words],
+                    );
+                    let nb = c_blocks.len();
+                    let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
+                    if nb > 0 {
+                        c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
+                    }
+                    let _ = ensure_cap(sc_op_live, ctx, 1)?;
+                    (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, nc)
+                } else if let Some(f) = fs {
+                    let words = n.div_ceil(32).max(1);
+                    let live_buf = ensure_cap(sc_op_live, ctx, words)?;
+                    let bh_buf = ensure_cap(sc_block_head, ctx, words)?;
+                    let (bw, mc, nc) = fill_live_bits(
+                        m,
+                        f,
+                        &mut live_buf.as_mut_slice()[..words],
+                        &mut bh_buf.as_mut_slice()[..words],
+                    );
+                    (None, n, n, m.n_blocks, true, bw, mc, nc)
+                } else {
+                    let bh_words = n.div_ceil(32).max(1);
+                    let bh_buf = ensure_cap(sc_block_head, ctx, bh_words)?;
+                    let bh = &mut bh_buf.as_mut_slice()[..bh_words];
+                    bh.fill(0);
+                    if n > 0 {
+                        bh[0] |= 1;
+                    }
+                    let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+                    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+                    for &o in ffo {
+                        if (o as usize) < n {
+                            set_bit(bh, o as usize);
+                        }
+                    }
+                    let mut mc = 0u32;
+                    let mut nc = 0u64;
+                    for o in m.ops() {
+                        if o.code == OP_COPYN || o.code == OP_MEMCPY {
+                            mc = mc.max(o.b);
+                        } else if is_near_call(o) {
+                            nc += 1;
+                        }
+                        if let Some(bid) = crate::cpu::named_block(o)
+                            && let Some(&t) = orig_blocks.get(bid as usize)
+                            && (t as usize) < n
+                        {
+                            set_bit(bh, t as usize);
+                        }
+                    }
+                    let _ = ensure_cap(sc_op_live, ctx, 1)?;
+                    (None, n, n, m.n_blocks, false, m.bound_words, mc, nc)
+                };
+                Ok((cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls, t_buf.elapsed().as_secs_f64() * 1e3))
+            })();
+            let (img, image_ms) = h.join().expect("image template thread panicked");
+            (img, image_ms, prep)
+        });
+        tm.image_ms = image_ms;
+        if let Some(e) = &img.error {
+            return Err(e.clone());
+        }
+        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls, prep_ms) = prep_res?;
+        let t_buf = Instant::now();
 
         let sizes = ensure_cap(sc_sizes, ctx, n_scan.max(1))?;
         if compact {
@@ -502,7 +652,7 @@ impl Backend {
                 used(ctx, &m.block_first_op, m.n_blocks),
             )
         };
-        tm.buffers_ms = t_buf.elapsed().as_secs_f64() * 1e3;
+        tm.buffers_ms = prep_ms + t_buf.elapsed().as_secs_f64() * 1e3;
 
         // If the module could reach `far_threshold` (128 MiB by default), measure and scan once to check whether
         // actual `.text` words cross the ARM64 `BL` range and need `sub = 1` far calls (`adrp`/`add`/`blr`, +-4 GiB).
@@ -528,6 +678,7 @@ impl Backend {
                 &*total,
                 &*status,
                 sc_op_live.as_ref().unwrap(),
+                sc_block_head.as_ref().unwrap(),
                 n_ops,
                 n_scan,
                 gpu_strip,
@@ -628,6 +779,7 @@ impl Backend {
                 bfo_view.as_ref().unwrap_or(&m.block_first_op)
             },
             op_live: sc_op_live.as_ref().unwrap(),
+            block_head: sc_block_head.as_ref().unwrap(),
             strip: gpu_strip,
             far_calls,
         };

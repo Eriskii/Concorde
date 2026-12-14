@@ -126,11 +126,11 @@ pub(crate) fn body_share(steps: u64, nodes: u64) -> u64 {
 }
 
 /// The margin of the paths pass's pools over what the std graph's bodies took (the other passes: `pool::MARGIN`).
-const PATHS_MARGIN: u64 = 2;
+pub(crate) const PATHS_MARGIN: u64 = 2;
 
 /// Threads of the CPU twin.
 fn twin_threads() -> usize {
-    concorde_cpu::Capabilities::global().default_worker_threads().min(8)
+    concorde_cpu::Capabilities::global().default_worker_threads()
 }
 
 impl Resolved {

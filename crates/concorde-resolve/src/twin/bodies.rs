@@ -249,6 +249,23 @@ pub fn body_paths(
     out: &mut Vec<[u32; 3]>,
     m: &mut Meter,
 ) -> u32 {
+    let mut locals_buf = vec![[0; 4]; locals_cap];
+    body_paths_with(t, a, d0, crates, b, cnt_max, locals_cap, &mut locals_buf, out, m)
+}
+
+/// Like [`body_paths`], reusing `locals_buf` across bodies on a worker thread.
+pub(crate) fn body_paths_with(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    b: u32,
+    cnt_max: u32,
+    locals_cap: usize,
+    locals_buf: &mut Vec<[u32; 4]>,
+    out: &mut Vec<[u32; 3]>,
+    m: &mut Meter,
+) -> u32 {
     let first_out = out.len();
     let mut o = 0u32;
     let mut st = 0u32;
@@ -260,7 +277,10 @@ pub fn body_paths(
         return st | bst::OWNER | status_of(o);
     }
     let (mm, cr, ed) = def_scope(t, crates, d);
-    let mut lc = Locals { l: vec![[0; 4]; locals_cap], nl: 0 };
+    if locals_buf.len() < locals_cap {
+        locals_buf.resize(locals_cap, [0; 4]);
+    }
+    let mut lc = Locals { l: &mut locals_buf[..locals_cap], nl: 0 };
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     let mut blocks = [0u32; BODY_BLOCKS];
     let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);

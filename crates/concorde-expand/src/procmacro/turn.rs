@@ -99,6 +99,9 @@ impl Expander {
     /// Whether the turn has a `macro_rules!` attribute or derive (on an item an attribute waits for, or among the
     /// derives of `derives`, or of the items with an attribute).
     fn pm_turn_has_rules(&self, derives: &[u32]) -> bool {
+        if self.attr_rule_names.is_empty() && self.derive_rule_names.is_empty() {
+            return false;
+        }
         let rules = |ex: &Expander, item: u32| {
             ex.custom_derives_of(item as usize).iter().any(|c| matches!(c.1, Custom::Rules(_)))
         };
@@ -183,16 +186,31 @@ impl Expander {
     /// `custom_derives` of one item, prepared: its proc-macro derives' jobs, in list order.
     fn pm_prep_derive(&mut self, p: &mut Prep, item: u32, eager: bool) -> Unit {
         let pieces = self.pm_configured(item as usize, true, NO_NODE);
-        let mut steps = vec![];
-        for (_, c, path_tok) in self.custom_derives_of(item as usize) {
-            let Custom::Pm(m) = c else { continue };
+        let pm_list: Vec<(u32, u32)> = self
+            .custom_derives_of(item as usize)
+            .into_iter()
+            .filter_map(|(_, c, path_tok)| match c {
+                Custom::Pm(m) => Some((m, path_tok)),
+                Custom::Rules(_) => None,
+            })
+            .collect();
+        let base_input = if pm_list.is_empty() { vec![] } else { self.pm_tokens(&pieces) };
+        let mut steps = Vec::with_capacity(pm_list.len());
+        let last = pm_list.len().saturating_sub(1);
+        let mut base_input = Some(base_input);
+        for (idx, (m, path_tok)) in pm_list.into_iter().enumerate() {
             let Some(d) = self.pm_decl(m) else {
                 steps.push(Step::Failed("not a proc macro".into()));
                 continue;
             };
             let g = self.pm_begin(m, path_tok, path_tok);
-            let input = self.pm_tokens(&pieces);
-            steps.push(p.job(d.clone(), PmJob { index: d.index, globals: g, attr: None, input, node: item }));
+            let input = if idx == last {
+                base_input.take().unwrap_or_default()
+            } else {
+                base_input.as_ref().unwrap().clone()
+            };
+            let index = d.index;
+            steps.push(p.job(d, PmJob { index, globals: g, attr: None, input, node: item }));
         }
         Unit::Derive { item, steps, eager }
     }

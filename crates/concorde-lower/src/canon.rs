@@ -365,6 +365,30 @@ pub(crate) fn canon_key_into(
     ok
 }
 
+/// Writes the canonical form of concrete type `t` into `out` (reusing `out` and `again`), returning `true` on success.
+pub(crate) fn canon_ty_into(
+    tcx: &Tcx,
+    p: Prefix,
+    t: u32,
+    out: &mut Vec<u32>,
+    again: &mut FxMap<u32, u32>,
+) -> bool {
+    out.clear();
+    again.clear();
+    let mut w = W {
+        tcx,
+        o: &p,
+        out: std::mem::take(out),
+        again: std::mem::take(again),
+        hashes: None,
+        top: false,
+    };
+    let ok = w.ty(t, 0).is_some();
+    *out = w.out;
+    *again = w.again;
+    ok
+}
+
 /// `canon_key` with the old ids and the defs named by `o` (`prior.rs`: a key of one world in the terms of another's
 /// forms).
 pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec<u32>> {

@@ -77,13 +77,18 @@ fn split_pieces(base: *mut u8, from: usize, to: usize, len: usize) -> Result<(),
 /// Regions that `prefault` mapped and touched ahead of time, or that `crate::recycle` zeroed after a `PageBuf` let go
 /// of them, waiting for the `PageBuf` that needs them: `(address, length, recycled)`.
 static CACHE: std::sync::Mutex<Vec<(usize, usize, bool)>> = std::sync::Mutex::new(Vec::new());
+static CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The smallest cached region of at least `need` bytes (and at most 4x as much), as `(address, length)`.
 fn take_cached(need: usize) -> Option<(*mut u8, usize)> {
+    if CACHE_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let best =
         (0..cache.len()).filter(|&i| cache[i].1 >= need && cache[i].1 <= 4 * need).min_by_key(|&i| cache[i].1)?;
     let (addr, len, recycled) = cache.swap_remove(best);
+    CACHE_LEN.store(cache.len(), Ordering::Release);
     drop(cache);
     if recycled {
         crate::recycle::taken(len);
@@ -93,7 +98,9 @@ fn take_cached(need: usize) -> Option<(*mut u8, usize)> {
 
 /// Puts a zero-filled mapping into the cache.
 pub(crate) fn cache_put(addr: usize, len: usize, recycled: bool) {
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).push((addr, len, recycled));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.push((addr, len, recycled));
+    CACHE_LEN.store(cache.len(), Ordering::Release);
 }
 
 /// Takes every recycled region out of the cache.
@@ -101,6 +108,7 @@ pub(crate) fn cache_take_recycled() -> Vec<(usize, usize)> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let (out, keep): (Vec<_>, Vec<_>) = cache.drain(..).partition(|e| e.2);
     *cache = keep;
+    CACHE_LEN.store(cache.len(), Ordering::Release);
     out.into_iter().map(|(a, l, _)| (a, l)).collect()
 }
 
@@ -122,7 +130,9 @@ pub fn prefault(pool: &Pool, specs: &[(usize, usize)]) -> Result<(), String> {
         regions.push((reserve(map_len, map_len)? as usize, map_len, touch.min(map_len).div_ceil(page)));
     }
     touch_pages(pool, &regions);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).extend(regions.iter().map(|&(addr, len, _)| (addr, len, false)));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.extend(regions.iter().map(|&(addr, len, _)| (addr, len, false)));
+    CACHE_LEN.store(cache.len(), Ordering::Release);
     Ok(())
 }
 

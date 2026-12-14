@@ -285,25 +285,36 @@ pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Func
 
 /// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the emit;
 /// `off(i)` is op `i`'s word offset (the code's total for `i == n_ops`).
-pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out: *mut u8) {
+pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32 + Sync, l: &[u64], out: *mut u8) {
     let off = |i: u32| off(i) as u64;
     let (ro, le) = (l[LF_RO_OFF as usize], l[LF_LE_OFF as usize]);
-    for r in recs {
-        let kind = r[1] & 0xFF;
-        let dest = (if kind == R_SYM || kind == R_EXPORT { le } else { ro } + r[0] as u64) as usize;
-        let w = (r[1] >> 8) as usize;
-        if kind == R_ABS || kind == R_SYM {
-            let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
-            unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
-        } else {
-            let v = if kind == R_DIFF {
-                4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])))
+    let out_addr = out as usize;
+    let run_range = |lo: usize, hi: usize| {
+        let out = out_addr as *mut u8;
+        for r in &recs[lo..hi] {
+            let kind = r[1] & 0xFF;
+            let dest = (if kind == R_SYM || kind == R_EXPORT { le } else { ro } + r[0] as u64) as usize;
+            let w = (r[1] >> 8) as usize;
+            if kind == R_ABS || kind == R_SYM {
+                let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
+                // SAFETY: each record writes a disjoint byte range in the output image.
+                unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
             } else {
-                l[LF_TEXT_OFF as usize] + 4 * off(r[2])
-            };
-            let mut b = [0u8; 8];
-            uleb_fixed(&mut b, v, w);
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(dest), w) };
+                let v = if kind == R_DIFF {
+                    4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])))
+                } else {
+                    l[LF_TEXT_OFF as usize] + 4 * off(r[2])
+                };
+                let mut b = [0u8; 8];
+                uleb_fixed(&mut b, v, w);
+                // SAFETY: each record writes a disjoint byte range in the output image.
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(dest), w) };
+            }
         }
+    };
+    if recs.len() >= 2048 {
+        par_chunks(shared_pool(), recs.len(), 2048, &run_range);
+    } else {
+        run_range(0, recs.len());
     }
 }

@@ -671,11 +671,40 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
-        self.fix_shapes(t)?;
-        self.measure_coros(t)?;
+        let k = self.tkind(t);
+        let compound = matches!(k, tk::ADT | tk::TUPLE | tk::ARRAY | tk::SLICE | tk::CLOSURE);
+        // Fast-path: for base types (`t < shared_below`) whose layout is already in the lock-free shared `LayoutTable`
+        // and whose ADT shapes are known clean (or non-compound), skip `fix_shapes` and `measure_coros` entirely.
+        if self.coro.placeholders.is_empty()
+            && let Some(i) = self.lc.tcx.shared_index(t)
+            && let Some(l) = self.lc.table.as_ref().and_then(|tb| tb.get(i).cloned())
+        {
+            let clean = !compound
+                || (self.tcx().coro_of(t).is_none()
+                    && self
+                        .sh
+                        .clean_shapes
+                        .get()
+                        .and_then(|cs| cs.get(i))
+                        .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1));
+            if clean {
+                self.lc.insert_cached(t, l.clone());
+                let sc = match l.backend_repr {
+                    BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
+                    _ => None,
+                };
+                let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
+                self.tls.insert(t, x.clone());
+                return Ok(x);
+            }
+        }
+        if compound {
+            self.fix_shapes(t)?;
+            self.measure_coros(t)?;
+        }
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
         // pointer suits any element the slice is used as.
-        if self.tkind(t) == tk::ARRAY {
+        if k == tk::ARRAY {
             let e = self.ent(t);
             let len = self.list(e[2]);
             if self.tkind(e[1]) == tk::INFER
@@ -689,7 +718,35 @@ impl Cx<'_> {
                 return Ok(x);
             }
         }
+        // 64-stripe canonical layout cache for shard-local monomorphized compound types (`t >= shared_below`).
+        let mut canon_ok = false;
+        if compound
+            && self.coro.placeholders.is_empty()
+            && self.lc.tcx.shared_index(t).is_none()
+            && self.lc.tcx.unpat(t) == t
+            && let Some(p) = self.shares()
+            && self.tcx().coro_of(t).is_none()
+        {
+            let mut buf = std::mem::take(&mut self.canon_buf);
+            let mut again = std::mem::take(&mut self.canon_again);
+            canon_ok = crate::canon::canon_ty_into(&self.lc.tcx.solver.tcx, p, t, &mut buf, &mut again);
+            self.canon_buf = buf;
+            self.canon_again = again;
+            if canon_ok && let Some(l) = self.sh.canon_layouts.get(&self.canon_buf) {
+                self.lc.insert_cached(t, l.clone());
+                let sc = match l.backend_repr {
+                    BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
+                    _ => None,
+                };
+                let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
+                self.tls.insert(t, x.clone());
+                return Ok(x);
+            }
+        }
         let l = self.lc.layout_of(t).map_err(|e| format!("layout of {}: {e:?}", self.show(t)))?;
+        if canon_ok && self.coro.placeholders.is_empty() {
+            self.sh.canon_layouts.put(&self.canon_buf, l.clone());
+        }
         let sc = match l.backend_repr {
             BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
             _ => None,
@@ -807,6 +864,20 @@ impl Cx<'_> {
         if let Some(&r) = self.nd.get(&t) {
             return r;
         }
+        let sh_idx = self.lc.tcx.shared_index(t);
+        if let Some(i) = sh_idx
+            && let Some(v) = self
+                .sh
+                .needs_drop
+                .get()
+                .and_then(|a| a.get(i))
+                .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
+            && v != 0
+        {
+            let r = v == 2;
+            self.nd.insert(t, r);
+            return r;
+        }
         self.nd.insert(t, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,
@@ -826,6 +897,11 @@ impl Cx<'_> {
             _ => false,
         };
         self.nd.insert(t, r);
+        if let Some(i) = sh_idx
+            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
+        {
+            slot.store(if r { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+        }
         r
     }
 

@@ -1423,3 +1423,102 @@ fn body_macro_recursion_limit_terminates() {
         ex.diags
     );
 }
+
+/// Verifies that the sharded `ResolveCache` invalidates cleanly when a macro emits a late `use` import or
+/// `macro_rules!` in a later round, and isolates block-local `use` shadowing from sibling blocks in the same module.
+#[test]
+fn resolve_cache_invalidates_on_late_use_and_respects_block_shadowing() {
+    let dep_a = r#"
+        #[macro_export]
+        macro_rules! tag { (a) => { const A_OK: usize = 1; }; }
+        #[macro_export]
+        macro_rules! late_only { () => { const LATE_OK: usize = 2; }; }
+    "#;
+    let dep_b = r#"
+        #[macro_export]
+        macro_rules! tag { (b) => { const B_OK: usize = 3; }; }
+    "#;
+    let user = r#"
+        macro_rules! emit_use {
+            () => { use dep_a::late_only as aliased_late; };
+        }
+        mod m {
+            emit_use!();
+            // Unresolved in round 0 (caches `None` for `(m, aliased_late)`), then resolves in round 1 after
+            // `emit_use!()` adds `use dep_a::late_only as aliased_late;`.
+            aliased_late!();
+
+            pub fn check_blocks() -> usize {
+                let x = {
+                    use dep_a::tag;
+                    tag!(a);
+                    A_OK
+                };
+                let y = {
+                    use dep_b::tag;
+                    tag!(b);
+                    B_OK
+                };
+                x + y
+            }
+        }
+    "#;
+    let mut bytes = dep_a.as_bytes().to_vec();
+    let s1 = bytes.len() as u32;
+    bytes.extend_from_slice(dep_b.as_bytes());
+    let s2 = bytes.len() as u32;
+    bytes.extend_from_slice(user.as_bytes());
+    let fs = [0u32, s1, s2, bytes.len() as u32];
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let (f1_tok, f2_tok) = (out.file_token_start[1], out.file_token_start[2]);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok, f2_tok]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let r1 = arena.end(0) as u32;
+    let r2 = arena.end(r1 as usize) as u32;
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "dep_a".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "dep_b".into(),
+                edition: 2024,
+                root: r1,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "user".into(),
+                edition: 2024,
+                root: r2,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("dep_a".into(), 0), ("dep_b".into(), 1)],
+            },
+        ],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert!(ex.diags.is_empty(), "item diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "item syntax errors: {:?}", ex.syntax_errors);
+    assert_eq!(ex.pending_calls(), 0, "aliased_late! must resolve once emit_use! adds the use item");
+    let leaves = ex.body_leaves(r2);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 2, "both block-shadowed tag! calls must expand; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "block-shadowed tag! calls failed: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+}

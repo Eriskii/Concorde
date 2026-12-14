@@ -50,7 +50,7 @@ impl Cx<'_> {
 /// The tag of a thread-local static's `Cx::statics` entry (the rest is its TLV index).
 pub const TLV: u32 = 1 << 31;
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
     /// Gives every `#[thread_local]` static of the program a thread-local variable (`ModuleBuf::add_tlv`), before the
     /// shards start, so that every function of every shard addresses the same one. Its initial bytes are the value of
     /// its initializer, evaluated now (`ceval.rs`): each thread starts from them (a static's initializer otherwise runs
@@ -94,6 +94,162 @@ impl Cx<'_> {
                 if let Err(e) = self.relocate_into(m, off, &v, true) {
                     failed.push((d, e));
                 }
+            }
+        }
+        failed
+    }
+
+    /// Evaluates pre-scanned `#[thread_local]` statics in parallel across `ShardWorkers` when multiple TLVs are
+    /// present, then registers them in deterministic `defs` order on the main thread.
+    pub(crate) fn thread_locals_parallel(
+        &mut self,
+        m: &mut ModuleBuf,
+        dump: &'a concorde_ty::dump::Dump<'a>,
+        defs: &[u32],
+        workers: usize,
+    ) -> Vec<(u32, String)> {
+        let todo: Vec<u32> = defs.iter().copied().filter(|d| !self.statics.contains_key(d)).collect();
+        if workers <= 1 || todo.len() < 2 {
+            return self.thread_locals_of(m, defs);
+        }
+        enum TlsRes {
+            Ok { size: u32, align: u32, init: Option<crate::ceval_share::SVal> },
+            InitErr { size: u32, align: u32, err: String },
+            TyErr(String),
+            Fallback,
+        }
+        struct SendMod(ModuleBuf);
+        // SAFETY: each `ModuleBuf` is owned exclusively by one worker thread at a time (same invariant as `shards::Job`).
+        unsafe impl Send for SendMod {}
+        struct TlsEnv<'a, 'b> {
+            f: &'a concorde_check::facts::Facts,
+            w: &'a concorde_ty::solve_cpu::World,
+            dump: &'a concorde_ty::dump::Dump<'a>,
+            sess: &'b concorde_check::session::Session<'a>,
+            prov: concorde_check::session::Provider<'a>,
+            tcx: &'b concorde_ty::solve_cpu::Tcx,
+            table: std::sync::Arc<concorde_layout::AdtTable>,
+            sh: std::sync::Arc<crate::shared::Shared>,
+            user_krate: u32,
+            libs: std::sync::Arc<[crate::inst::LibKrate]>,
+            user_file: &'b str,
+            panic_abort: bool,
+            user_ovf: bool,
+            panic_handler: Option<u32>,
+            prefix: crate::canon::Prefix,
+            todo: &'b [u32],
+            next: std::sync::atomic::AtomicUsize,
+            mods: std::sync::Mutex<Vec<SendMod>>,
+            stacks: std::sync::Mutex<Vec<Vec<u8>>>,
+            results: std::sync::Mutex<Vec<Option<TlsRes>>>,
+        }
+        // SAFETY: shared fields (`f`, `w`, `dump`, `prov`, frozen `tcx`, `table`, `sh`) are read-only or atomically
+        // synchronized across threads while workers run, identical to `shards::Job`.
+        unsafe impl Sync for TlsEnv<'_, '_> {}
+
+        self.lc.tcx.solver.tcx.freeze();
+        let prefix = crate::canon::Prefix::of(&self.lc.tcx.solver.tcx);
+        let init_mods: Vec<SendMod> = self.ceval.modules.drain(..).map(SendMod).collect();
+        let init_stacks: Vec<Vec<u8>> = self.ceval.stacks.drain(..).collect();
+        let n_todo = todo.len();
+        let env = TlsEnv {
+            f: self.f,
+            w: self.w,
+            dump,
+            sess: &self.sess,
+            prov: self.prov,
+            tcx: &self.lc.tcx.solver.tcx,
+            table: self.lc.tcx.table().clone(),
+            sh: self.sh.clone(),
+            user_krate: self.user_krate,
+            libs: self.libs.clone(),
+            user_file: &self.user_file,
+            panic_abort: self.panic_abort,
+            user_ovf: self.user_ovf,
+            panic_handler: self.panic_handler,
+            prefix,
+            todo: &todo,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            mods: std::sync::Mutex::new(init_mods),
+            stacks: std::sync::Mutex::new(init_stacks),
+            results: std::sync::Mutex::new((0..n_todo).map(|_| None).collect()),
+        };
+
+        let work = |env: &TlsEnv<'_, '_>| {
+            let hcx = concorde_layout::HeaderCx::with_table(env.dump, env.w, env.tcx.clone(), env.table.clone());
+            let mut cx = Cx {
+                user_krate: env.user_krate,
+                libs: env.libs.clone(),
+                user_file: env.user_file.to_string(),
+                panic_abort: env.panic_abort,
+                user_ovf: env.user_ovf,
+                panic_handler: env.panic_handler,
+                sh: env.sh.clone(),
+                ..Cx::new(env.f, env.w, env.sess.share(), env.prov, hcx)
+            };
+            if let Some(sm) = env.mods.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                cx.ceval.modules.push(sm.0);
+            }
+            if let Some(st) = env.stacks.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                cx.ceval.stacks.push(st);
+            }
+            loop {
+                let i = env.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= env.todo.len() {
+                    break;
+                }
+                let d = env.todo[i];
+                let res = match cx.static_ty(d).and_then(|t| Ok((t, cx.tl(t)?))) {
+                    Err(e) => TlsRes::TyErr(e),
+                    Ok((t, tl)) => match cx.eval_key(Key::item(d, vec![]), t) {
+                        Err(e) => TlsRes::InitErr { size: tl.size, align: tl.align, err: e },
+                        Ok(v) => {
+                            let nonzero = !v.ptrs.is_empty() || v.bytes.iter().any(|&x| x != 0);
+                            if !nonzero {
+                                TlsRes::Ok { size: tl.size, align: tl.align, init: None }
+                            } else {
+                                match crate::ceval_share::to_shared(env.prefix, &v) {
+                                    Some(sv) => TlsRes::Ok { size: tl.size, align: tl.align, init: Some(sv) },
+                                    None => TlsRes::Fallback,
+                                }
+                            }
+                        }
+                    },
+                };
+                env.results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(res);
+            }
+            env.mods.lock().unwrap_or_else(|e| e.into_inner()).extend(cx.ceval.modules.drain(..).map(SendMod));
+            env.stacks.lock().unwrap_or_else(|e| e.into_inner()).extend(cx.ceval.stacks.drain(..));
+        };
+
+        let n = n_todo.min(workers);
+        let env_ref = &env;
+        crate::shards::run_workers(n - 1, &|_| work(env_ref), || work(env_ref));
+
+        self.ceval.modules.extend(env.mods.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|s| s.0));
+        self.ceval.stacks.extend(env.stacks.into_inner().unwrap_or_else(|e| e.into_inner()));
+        let results = env.results.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut failed = vec![];
+        for (&d, res) in todo.iter().zip(results) {
+            match res.unwrap_or(TlsRes::Fallback) {
+                TlsRes::Ok { size, align, init } => {
+                    let init = init.map(|sv| std::rc::Rc::new(crate::ceval_share::from_shared(&sv)));
+                    let i = m.add_tlv(init.as_ref().map(|v| &v.bytes[..]), size, align.min(16));
+                    self.statics.insert(d, TLV | i);
+                    if let Some(v) = init.filter(|v| !v.ptrs.is_empty()) {
+                        let off = m.tlvs[i as usize].off;
+                        if let Err(e) = self.relocate_into(m, off, &v, true) {
+                            failed.push((d, e));
+                        }
+                    }
+                }
+                TlsRes::InitErr { size, align, err } => {
+                    failed.push((d, err));
+                    let i = m.add_tlv(None, size, align.min(16));
+                    self.statics.insert(d, TLV | i);
+                }
+                TlsRes::TyErr(err) => failed.push((d, err)),
+                TlsRes::Fallback => failed.extend(self.thread_locals_of(m, &[d])),
             }
         }
         failed

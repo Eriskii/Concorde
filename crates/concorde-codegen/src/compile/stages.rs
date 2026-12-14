@@ -64,6 +64,8 @@ pub(super) struct Bufs<'a> {
     pub(super) block_first: &'a GpuBuffer<u32>,
     /// Per-op liveness bitset (`n_ops.div_ceil(32)` u32s) when `strip` is true; 1 dummy word otherwise.
     pub(super) op_live: &'a GpuBuffer<u32>,
+    /// Per-op block/function start bitset (`n_ops.div_ceil(32)` u32s) gating store-to-load forwarding.
+    pub(super) block_head: &'a GpuBuffer<u32>,
     pub(super) strip: bool,
     /// Promote near direct calls (`OP_CALL`/`OP_TAILCALL` `sub = 0`) to far `adrp`/`add`/`blr` (`sub = 1`).
     pub(super) far_calls: bool,
@@ -82,6 +84,7 @@ impl Backend {
         total: &GpuBuffer<u32>,
         status: &GpuBuffer<u32>,
         op_live: &GpuBuffer<u32>,
+        block_head: &GpuBuffer<u32>,
         n_ops: usize,
         n_scan: usize,
         strip: bool,
@@ -97,6 +100,7 @@ impl Backend {
         b.set_buffer(3, status);
         b.set_bytes(4, &[n_ops as u32, flags]);
         b.set_buffer(5, op_live);
+        b.set_buffer(6, block_head);
         b.dispatch_threads(n_ops, tg(p));
         concorde_gpu::scan::encode_scan_u32_total(ctx, b, sizes, op_off, total, n_scan)
     }
@@ -121,6 +125,7 @@ impl Backend {
                 b.set_buffer(3, x.status);
                 b.set_bytes(4, &[n as u32, flags]);
                 b.set_buffer(5, x.op_live);
+                b.set_buffer(6, x.block_head);
                 b.dispatch_threads(n, tg(p));
             }
             Stage::Scan => {
@@ -168,6 +173,7 @@ impl Backend {
                 b.set_buffer(7, x.status);
                 b.set_bytes(8, &[n as u32, m.n_funcs as u32, x.n_blocks as u32, flags]);
                 b.set_buffer(9, x.op_live);
+                b.set_buffer(10, x.block_head);
                 b.dispatch_threads(n, tg(p));
             }
             // Rebase fixups: one thread per record, after layout and after the data image was copied.

@@ -34,7 +34,7 @@ impl LayoutTable {
         LayoutTable { slots: (0..n).map(|_| std::sync::OnceLock::new()).collect() }
     }
 
-    fn get(&self, i: usize) -> Option<&L> {
+    pub fn get(&self, i: usize) -> Option<&L> {
         self.slots.get(i)?.get()
     }
 
@@ -70,6 +70,11 @@ impl<C: TyCx> LayoutCx<C> {
     /// Forgets the cached layout of a single type `t`.
     pub fn remove_cached(&mut self, t: C::Ty) {
         self.cache.remove(&t);
+    }
+
+    /// Seeds the local layout cache for `t` from a cross-shard shared cache hit.
+    pub fn insert_cached(&mut self, t: C::Ty, l: L) {
+        self.cache.insert(t, Ok(l));
     }
 
     pub fn layout_of(&mut self, t: C::Ty) -> R<L> {

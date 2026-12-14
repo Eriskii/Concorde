@@ -17,6 +17,7 @@ mod ty;
 
 pub use finish::finish_body;
 pub use pack::pack_body;
+pub(crate) use ty::is_chunk_gpu_suitable;
 
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
@@ -39,7 +40,7 @@ pub const CLAIMED: u8 = 1;
 pub const DONE: u8 = 2;
 
 /// Maximum chunks claimed per GPU batch (keeps command buffers well under `MAX_PAIRS` and `< 50 ms`).
-pub const GPU_BATCH_CHUNKS: usize = 8;
+pub const GPU_BATCH_CHUNKS: usize = 16;
 /// Maximum nodes per eligible body on the GPU fast path.
 pub const MAX_BODY_NODES: usize = 1024;
 
@@ -79,6 +80,38 @@ pub fn claim_back_batch(states: &[AtomicU8], gpu_next: &AtomicUsize, max_chunks:
             out.push(c);
         } else {
             break;
+        }
+    }
+    out
+}
+
+/// Adaptive back claim for the GPU feeder: skips chunks marked unsuitable, shrinks batch size as the ends converge,
+/// and stops once `<= min_remain` chunks remain between `cpu_next` and `gpu_next` so the feeder never straggles.
+pub fn claim_back_gpu(
+    states: &[AtomicU8],
+    suitable: &[bool],
+    cpu_next: &AtomicUsize,
+    gpu_next: &AtomicUsize,
+    max_chunks: usize,
+    min_remain: usize,
+) -> Vec<usize> {
+    let rem = gpu_next.load(Ordering::Acquire).saturating_sub(cpu_next.load(Ordering::Acquire));
+    if rem <= min_remain {
+        return Vec::new();
+    }
+    let want = ((rem - min_remain) / 2).clamp(1, max_chunks);
+    let mut out = Vec::with_capacity(want);
+    while out.len() < want {
+        let cur = gpu_next.load(Ordering::Acquire);
+        if cur <= cpu_next.load(Ordering::Acquire).saturating_add(min_remain) {
+            break;
+        }
+        if gpu_next.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
+        }
+        let c = cur - 1;
+        if suitable[c] && states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            out.push(c);
         }
     }
     out

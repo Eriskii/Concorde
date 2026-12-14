@@ -135,14 +135,10 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
     (if wide { base_x } else { base_w }) | (hw << 21) | (imm << 5)
 }
 
-/// Emit op number `_gid` into `out` (its words, starting at op offset `w0`), `pc0` its virtual address.
-pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
-    let id = if matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY) { NO_STENCIL } else { x.t.stencil_id(op) };
-    emit_op_id(x, op, id, out, pc0)
-}
-
-/// `emit_op` with the op's stencil id (`Tables::stencil_id`) already looked up (`NO_STENCIL` for the ops without one).
-pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> OpStatus {
+/// Emit op into `out` (its words, starting at op offset `w0`) with its stencil id (`Tables::stencil_id`) already
+/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`) when store-to-load
+/// register forwarding elides a redundant leading load. `pc0` is its virtual address.
+pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, out: &mut [u32], pc0: u64) -> OpStatus {
     let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
@@ -225,15 +221,20 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> O
         if id == NO_STENCIL {
             return OpStatus { no_stencil: true, bad: false, bad_id: false };
         }
+        let skip = usize::from(skip_first);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
         let nw = ((info0 >> 16) & 0xFF) as usize;
         let nh = (info0 >> 24) as usize;
         let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
-        out[..nw].copy_from_slice(&b[sw..sw + nw]);
-        let hs = b[5] as usize + info1 as usize;
+        out[..nw - skip].copy_from_slice(&b[sw + skip..sw + nw]);
+        let hs = b[5] as usize + (info1 & 0xFFFF) as usize;
         for &h in &b[hs..hs + nh] {
             let wi = (h & 0xFF) as usize;
+            if wi < skip {
+                continue;
+            }
+            let dst_i = wi - skip;
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
             // (As `cg_emit`: a bad id is reported, and its value is 0.)
@@ -241,7 +242,7 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> O
                 bad_id = true;
                 0
             });
-            out[wi] = patch_word(out[wi], kind, v, pc0 + 4 * wi as u64, &mut bad);
+            out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4 * dst_i as u64, &mut bad);
         }
     }
     OpStatus { no_stencil: false, bad, bad_id }

@@ -1,22 +1,24 @@
 //! GPU keep-awake lease: keeps a tiny bounded one-thread kernel (`mk_count_0`: 10,000 steps, 10 ms worst case by
 //! construction, ~4 ms in practice) running back to back on its own command queue, two in flight, until dropped.
-//! Keeps the GPU awake without saturating compute cores or interfering with real work.
+//! Keeps the GPU awake without saturating compute cores or interfering with real work, and checks a shared-memory
+//! cancel flag every 32 steps (~12 us) so `Awake::drop` / `finish` drains in `< 0.1 ms`.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice,
-    MTLSize,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLDevice, MTLSize,
 };
 
+use crate::buffer::GpuBuffer;
 use crate::build::LibrarySpec;
 use crate::context::MetalContext;
 use crate::guard::{self, WaitWatch};
@@ -38,13 +40,18 @@ kernel void mk_count_0(device atomic_uint* outbox [[buffer(0)]], device uint* lo
     }
     float x = 1.0f, y = 0.5f;
     uint burn = min(p.burn, 32u);
+    uint ran = 0u;
     for (uint i = 1u; i <= p.steps; i++) {
+        if ((i & 31u) == 1u && atomic_load_explicit(&outbox[1], memory_order_relaxed) != 0u) {
+            break;
+        }
         for (uint k = 0u; k < burn; k++) {
             x = fma(x, 1.0000001f, y);
         }
-        atomic_store_explicit(outbox, i, memory_order_relaxed);
+        atomic_store_explicit(&outbox[0], i, memory_order_relaxed);
+        ran = i;
     }
-    log[0] = p.steps;
+    log[0] = ran;
     log[1] = as_type<uint>(x);
 }
 "#;
@@ -59,6 +66,7 @@ const BURN: u32 = 32;
 /// two command buffers in flight, until [`Awake::finish`] or drop.
 pub struct Awake {
     stop: Arc<AtomicBool>,
+    out: Arc<Shared<GpuBuffer<u32>>>,
     thread: Option<JoinHandle<Result<usize, String>>>,
 }
 
@@ -69,21 +77,23 @@ impl Awake {
         }
         let pso = ctx.pipeline("mk_count_0").retain();
         let queue = ctx.metal_device().newCommandQueue().ok_or_else(|| "no command queue".to_string())?;
-        let out = ctx.alloc_zeroed::<u32>(4)?;
+        let out = Arc::new(Shared(ctx.alloc_zeroed::<u32>(4)?));
         let log = ctx.alloc_zeroed::<u32>(4)?;
         safety::check_budget("awake lease", STEPS as f64 * safety::POLL_STEP_NS / 1e6)?;
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let kit = Shared((pso, queue, out, log));
+        let out_bg = out.clone();
+        let kit = Shared((pso, queue, log));
         let thread = std::thread::Builder::new()
             .name("concorde-gpu-awake".into())
             .spawn(move || {
                 let kit = kit;
-                let (pso, queue, out, log) = &kit.0;
+                let (pso, queue, log) = &kit.0;
+                let out = &out_bg.0;
                 let mut live: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, u64)> = VecDeque::new();
                 let mut leases = 0usize;
                 let params = [STEPS, BURN];
-                while !s.load(Ordering::Relaxed) {
+                while !s.load(Ordering::Acquire) {
                     let cmd = queue.commandBuffer().ok_or_else(|| "no command buffer".to_string())?;
                     let enc = cmd.computeCommandEncoder().ok_or_else(|| "no compute encoder".to_string())?;
                     enc.setComputePipelineState(pso);
@@ -117,19 +127,27 @@ impl Awake {
                 Ok(leases)
             })
             .map_err(|e| format!("failed to spawn awake thread: {e}"))?;
-        Ok(Self { stop, thread: Some(thread) })
+        Ok(Self { stop, out, thread: Some(thread) })
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
+        // slot 1 is exclusively written here and atomically read by `mk_count_0`.
+        let cancel = unsafe { &*(self.out.0.raw().contents().as_ptr().cast::<AtomicU32>().add(1)) };
+        cancel.store(1, Ordering::Release);
     }
 
     /// Stops the keep-awake thread, waits for in-flight leases to finish, and returns how many leases ran.
     pub fn finish(mut self) -> Result<usize, String> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.signal_stop();
         self.thread.take().unwrap().join().map_err(|_| "the awake thread panicked".to_string())?
     }
 }
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.signal_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

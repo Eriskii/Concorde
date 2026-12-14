@@ -81,7 +81,7 @@ impl Expander {
                     continue;
                 }
                 let Some(m) = self.resolve_path(n as u32, &segs, global) else { continue };
-                if self.pm_decl(m).is_some_and(|d| d.kind == ATTR) {
+                if self.pm_decl_ref(m).is_some_and(|d| d.kind == ATTR) {
                     return Some((c as u32, Custom::Pm(m), (lo, hi)));
                 }
                 if self.macros[m as usize].attr != NONE {
@@ -117,27 +117,75 @@ impl Expander {
         let all = [(0, self.arena.len())];
         let ranges = if names != self.attr_names_scanned { &all[..] } else { ranges };
         self.attr_names_scanned = names;
-        let (mut found, mut targets) = (vec![], vec![]);
+        let len = self.arena.len();
+        const CHUNK: usize = 8192;
+        let mut chunks: Vec<(usize, usize)> = vec![];
         for &(lo, hi) in ranges {
-            for n in lo..hi.min(self.arena.len()) {
+            let mut a = lo;
+            let hi = hi.min(len);
+            while a < hi {
+                chunks.push((a, (a + CHUNK).min(hi)));
+                a += CHUNK;
+            }
+        }
+        if chunks.is_empty() {
+            return;
+        }
+        let scan_one = |(lo, hi): (usize, usize)| -> (Vec<u32>, Vec<u32>) {
+            let (mut found, mut targets) = (vec![], vec![]);
+            let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
+            let a = &self.arena;
+            let tlen = self.toks.len();
+            for n in lo..hi {
                 if self.dead[n] != 0 {
                     continue;
                 }
-                let kd = self.arena.kind(n);
+                let kd = a.kind(n);
                 if is_item_kind(kd) {
                     if self.attr_macro_of(n).is_some() {
                         found.push(n as u32);
                     }
                 } else if kd == k::ATTR
-                    && let Some(t) = self.pm_attr_target(n)
-                    && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
+                    && let Some(attr_names) = pm_attrs
                 {
-                    // An attribute proc macro on a statement or an expression: the body rounds run it with the
-                    // macro calls, first (`calls.rs`).
-                    targets.push(t);
+                    // Fast pre-check before touching `pm_attr_target` / `pm_body_attr`: skip attributes containing no
+                    // identifier that matches any proc-macro attribute name.
+                    let (tlo, thi) = (a.tok_lo[n] as usize, (a.tok_hi[n] as usize).min(tlen));
+                    if (tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && attr_names.contains(&self.toks.aux[i]))
+                        && let Some(t) = self.pm_attr_target(n)
+                        && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
+                    {
+                        // An attribute proc macro on a statement or an expression: the body rounds run it with the
+                        // macro calls, first (`calls.rs`).
+                        targets.push(t);
+                    }
                 }
             }
-        }
+            (found, targets)
+        };
+        let (found, targets) = if chunks.len() >= 4 {
+            self.prescan_uses();
+            let slots: Vec<std::sync::Mutex<(Vec<u32>, Vec<u32>)>> =
+                (0..chunks.len()).map(|_| Default::default()).collect();
+            self.par_each(chunks.len(), chunks.len() * 16, |c| {
+                *slots[c].lock().unwrap() = scan_one(chunks[c]);
+            });
+            let (mut found, mut targets) = (vec![], vec![]);
+            for m in slots {
+                let (f, t) = m.into_inner().unwrap();
+                found.extend(f);
+                targets.extend(t);
+            }
+            (found, targets)
+        } else {
+            let (mut found, mut targets) = (vec![], vec![]);
+            for ch in chunks {
+                let (f, t) = scan_one(ch);
+                found.extend(f);
+                targets.extend(t);
+            }
+            (found, targets)
+        };
         self.attr_pending.extend(found);
         if let Some(pm) = self.pm.as_mut() {
             pm.body_targets.extend(targets.iter().copied());
@@ -332,7 +380,7 @@ impl Expander {
                 }
                 let (segs, global, _) = self.pm_attr_path(a, b);
                 let custom = |m: u32| {
-                    self.pm_decl(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
+                    self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
                 };
                 if let Some(&(last, _)) = segs.last()
                     && self.derive_name(last)
@@ -342,7 +390,7 @@ impl Expander {
                         if custom(m) || segs.len() > 1 || global { Some(m) } else { imported().or(Some(m)) }
                     })
                 {
-                    if self.pm_decl(m).is_some_and(|d| d.kind == DERIVE) {
+                    if self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) {
                         out.push((k, Custom::Pm(m), a as u32));
                     } else if self.macros[m as usize].derive != NONE {
                         out.push((k, Custom::Rules(self.macros[m as usize].derive), segs[0].1));
@@ -359,12 +407,44 @@ impl Expander {
         self.pm.is_some() && self.custom_derives_of(item as usize).iter().any(|d| matches!(d.1, Custom::Pm(_)))
     }
 
-    /// The derives of a round split into the items with a custom derive and the others.
-    pub(crate) fn split_custom_derives(&self, items: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    /// Classifies the round's derive items in one pass (parallelized on the pool for large batches):
+    /// `(builtin_only, rules_custom, pm_custom)`, preserving exact input order.
+    pub(crate) fn classify_derives(&self, items: Vec<u32>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         if !self.any_derive_names() {
-            return (vec![], items);
+            return (items, vec![], vec![]);
         }
-        items.into_iter().partition(|&i| !self.custom_derives_of(i as usize).is_empty())
+        let classify = |item: u32| -> u8 {
+            let cs = self.custom_derives_of(item as usize);
+            if cs.is_empty() {
+                0
+            } else if cs.iter().any(|d| matches!(d.1, Custom::Pm(_))) {
+                2
+            } else {
+                1
+            }
+        };
+        const BLOCK: usize = 64;
+        let tags: Vec<u8> = if items.len() >= 128 {
+            self.prescan_uses();
+            let blocks: Vec<std::sync::Mutex<Vec<u8>>> =
+                (0..items.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+            self.par_each(blocks.len(), items.len() / 16, |b| {
+                let slice = &items[b * BLOCK..((b + 1) * BLOCK).min(items.len())];
+                *blocks[b].lock().unwrap() = slice.iter().map(|&it| classify(it)).collect();
+            });
+            blocks.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+        } else {
+            items.iter().map(|&it| classify(it)).collect()
+        };
+        let (mut builtin, mut rules, mut pm) = (vec![], vec![], vec![]);
+        for (it, tag) in items.into_iter().zip(tags) {
+            match tag {
+                0 => builtin.push(it),
+                1 => rules.push(it),
+                _ => pm.push(it),
+            }
+        }
+        (builtin, rules, pm)
     }
 
     /// The derives of `items` (each with a custom derive): the builtin derives' output (`derives_on_cpu`, which

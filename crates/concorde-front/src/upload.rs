@@ -239,18 +239,85 @@ impl<T> Pending<T> {
     }
 }
 
-/// A copy of `src` with room for `cap` elements, written by chunk tasks.
-pub fn pending<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize, out: &mut Vec<Task<'a>>) -> Pending<T> {
+/// Byte threshold above which a single freshly-allocated column is split across multiple workers. Keeping each column
+/// (up to 16 MiB) on one exclusive worker eliminates XNU per-VM-object lock contention during first-touch page faults.
+const COL_CHUNK_BYTES: usize = 16 << 20;
+
+/// Page-aligned element chunk size for `pending_col` / `pending_zero`.
+fn col_chunk_elems<T>(len: usize) -> usize {
+    let elem = std::mem::size_of::<T>().max(1);
+    let bytes = len * elem;
+    let parts = bytes.div_ceil(COL_CHUNK_BYTES).max(1);
+    let page_elems = (16384 / elem).max(1);
+    len.div_ceil(parts).next_multiple_of(page_elems).max(page_elems)
+}
+
+/// A copy of `src` with room for `cap` elements, returning its page-aligned chunk tasks separately so the caller can
+/// interleave independent columns across cores without contending on one VM object.
+pub fn pending_col<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
     let mut v = Vec::<T>::with_capacity(cap.max(src.len()));
-    let dst = Dst(v.as_mut_ptr());
-    for (i, s) in src.chunks(CHUNK).enumerate() {
-        out.push(Box::new(move || {
-            let dst = dst;
-            // SAFETY: chunks cover disjoint ranges below `src.len() <= capacity`.
-            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst.0.add(i * CHUNK), s.len()) };
-        }));
+    let mut tasks: Vec<Task<'a>> = Vec::new();
+    if !src.is_empty() {
+        let dst = Dst(v.as_mut_ptr());
+        let chunk = col_chunk_elems::<T>(src.len());
+        let mut off = 0;
+        while off < src.len() {
+            let end = (off + chunk).min(src.len());
+            let s = &src[off..end];
+            let at = off;
+            tasks.push(Box::new(move || {
+                let dst = dst;
+                // SAFETY: chunks cover disjoint ranges below `src.len() <= capacity`.
+                unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst.0.add(at), s.len()) };
+            }));
+            off = end;
+        }
     }
-    Pending { v, n: src.len() }
+    (Pending { v, n: src.len() }, tasks)
+}
+
+/// A zero-initialized `Vec<T>` of length `len` with room for `cap` elements, returning page-aligned chunk tasks.
+pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(len: usize, cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
+    let mut v = Vec::<T>::with_capacity(cap.max(len));
+    let mut tasks: Vec<Task<'a>> = Vec::new();
+    if len > 0 {
+        let dst = Dst(v.as_mut_ptr());
+        let chunk = col_chunk_elems::<T>(len);
+        let mut off = 0;
+        while off < len {
+            let n = (len - off).min(chunk);
+            let at = off;
+            tasks.push(Box::new(move || {
+                let dst = dst;
+                // SAFETY: chunks cover disjoint ranges in `0..len <= capacity`.
+                unsafe { std::ptr::write_bytes(dst.0.add(at), 0, n) };
+            }));
+            off += n;
+        }
+    }
+    (Pending { v, n: len }, tasks)
+}
+
+/// Interleaves per-column task lists round-robin (largest columns first) so each worker claims a distinct VM object
+/// before any column has two threads faulting into it concurrently.
+pub fn interleave<'a>(mut cols: Vec<(usize, Vec<Task<'a>>)>) -> Vec<Task<'a>> {
+    cols.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: usize = cols.iter().map(|(_, t)| t.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    let mut iters: Vec<std::vec::IntoIter<Task<'a>>> = cols.into_iter().map(|(_, t)| t.into_iter()).collect();
+    loop {
+        let mut any = false;
+        for it in &mut iters {
+            if let Some(t) = it.next() {
+                out.push(t);
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    out
 }
 
 /// A raw destination shared by tasks that fill disjoint parts of it.

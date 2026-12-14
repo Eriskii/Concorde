@@ -149,9 +149,31 @@ impl Fx<'_, '_, '_> {
         if tail {
             return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
         }
-        let r = match target {
-            Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
-            Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
+        // Forward 8-byte scalar call results directly into an alias-free `Base::Fr` destination slot (set by
+        // `final_call` after argument evaluation so nested helper calls cannot steal it).
+        let direct_sc = if rabi == Abi::W8
+            && let Some(ty) = rtl.sc
+            && tsize(ty) == 8
+            && let Some((t, s)) = self.sc_call_dst
+            && t == ret
+        {
+            self.sc_call_dst = None;
+            Some(s)
+        } else {
+            None
+        };
+        let r = if let Some(ds) = direct_sc {
+            match target {
+                Target::Direct(f) => self.with_pad(|b| b.call(f, &args, None)),
+                Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, None)),
+            };
+            self.b.op(OP_RETVAL, TY_I64, 0, ds, 0, 0);
+            Some(ds)
+        } else {
+            match target {
+                Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
+                Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
+            }
         };
         if self.colouring() {
             for o in arg_objs {
@@ -344,11 +366,21 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// `call_def` of the call being lowered, its result made at `rdst` when one is given (`sret_dst`).
+    /// `call_def` of the call being lowered, its result made at `rdst` (or scalar `sc_dest`) when one is given.
     fn final_call(&mut self, def: u32, args: Vec<u32>, vals: Vec<(V, u32)>, ret: u32, rdst: Option<Pl>) -> R<V> {
         self.sret_dst = rdst.map(|d| (ret, d));
+        self.sc_call_dst = self
+            .cur_call
+            .and_then(|cn| match self.sc_dest {
+                Some((m, s, _)) if m == cn => {
+                    self.sc_dest = None;
+                    Some((ret, s))
+                }
+                _ => None,
+            });
         let r = self.call_def(def, args, vals, ret);
         self.sret_dst = None;
+        self.sc_call_dst = None;
         r
     }
 
@@ -793,6 +825,9 @@ impl Fx<'_, '_, '_> {
             }
             Instance::Item { def: d, args: a } => {
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {
+                    return Ok(v);
+                }
+                if let Some(v) = self.try_inline_leaf(d, &a, &vals, ret)? {
                     return Ok(v);
                 }
                 let mut vals = vals;

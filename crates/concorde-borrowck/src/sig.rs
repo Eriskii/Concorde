@@ -127,27 +127,37 @@ impl W<'_, '_> {
             return;
         }
         self.budget -= 1;
-        match self.ar.kind(t) {
+        let ar = self.ar;
+        match ar.kind(t) {
             k::TY_REF => {
-                let kids: Vec<u32> = self.ar.kids(t).collect();
-                let lt = kids.iter().copied().find(|&c| self.ar.kind(c) == k::LIFETIME);
+                let mut lt = None;
+                let mut inner = None;
+                for c in ar.kids(t) {
+                    if ar.kind(c) == k::LIFETIME {
+                        if lt.is_none() {
+                            lt = Some(c);
+                        }
+                    } else if inner.is_none() {
+                        inner = Some(c);
+                    }
+                }
                 let a = self.lifetime(lt);
                 out.push(a);
-                if let Some(&inner) = kids.iter().find(|&&c| self.ar.kind(c) != k::LIFETIME) {
+                if let Some(inner) = inner {
                     self.atoms(inner, out);
                 }
             }
             k::TY_PATH => self.path_atoms(t, out),
             k::TY_IMPL | k::TY_DYN => {
-                for b in self.ar.kids(t).collect::<Vec<_>>() {
-                    match self.ar.kind(b) {
+                for b in ar.kids(t) {
+                    match ar.kind(b) {
                         k::LIFETIME_BOUND => {
                             let a = self.lifetime(Some(b));
                             out.push(a);
                         }
                         k::TRAIT_BOUND => {
-                            for s in self.ar.kids(b).collect::<Vec<_>>() {
-                                if self.ar.kind(s) == k::PATH_SEG {
+                            for s in ar.kids(b) {
+                                if ar.kind(s) == k::PATH_SEG {
                                     self.seg_args(s, out);
                                 }
                             }
@@ -158,20 +168,28 @@ impl W<'_, '_> {
             }
             // A fn pointer binds its own regions; what it names of the scope's type parameters still counts.
             k::TY_FN => {
-                for c in self.ar.kids(t).collect::<Vec<_>>() {
-                    let kd = self.ar.kind(c);
+                for c in ar.kids(t) {
+                    let kd = ar.kind(c);
                     if kd != k::BINDER && kd != k::ABI {
-                        let mut v = vec![];
-                        self.atoms(c, &mut v);
-                        out.extend(v.into_iter().filter(|a| a & !0xFFFF_FFFF == A_PARAM || *a == A_SELF));
+                        let base = out.len();
+                        self.atoms(c, out);
+                        let mut write = base;
+                        for read in base..out.len() {
+                            let a = out[read];
+                            if a & !0xFFFF_FFFF == A_PARAM || a == A_SELF {
+                                out[write] = a;
+                                write += 1;
+                            }
+                        }
+                        out.truncate(write);
                     }
                 }
             }
             // A raw pointer holds no region a loan is tracked through.
             k::TY_PTR => {}
             k::TY_SLICE | k::TY_ARRAY | k::TY_TUPLE | k::TY_PAREN => {
-                for c in self.ar.kids(t).collect::<Vec<_>>() {
-                    if (k::TY_PATH..=k::TY_TYPEOF).contains(&self.ar.kind(c)) {
+                for c in ar.kids(t) {
+                    if (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c)) {
                         self.atoms(c, out);
                     }
                 }
@@ -181,54 +199,62 @@ impl W<'_, '_> {
     }
 
     fn path_atoms(&mut self, t: u32, out: &mut Vec<u64>) {
-        let kids: Vec<u32> = self.ar.kids(t).collect();
-        if self.ar.flags(t) & k::F_QSELF != 0 {
+        let ar = self.ar;
+        let fl = ar.flags(t);
+        if fl & k::F_QSELF != 0 {
             // `<X as Tr>::Assoc`: what `X` names (a projection's regions come from its self type).
-            if let Some(&q) = kids.first() {
+            let mut kids = ar.kids(t);
+            if let Some(q) = kids.next() {
                 self.atoms(q, out);
             }
-            for &s in &kids[1..] {
-                if self.ar.kind(s) == k::PATH_SEG {
+            for s in kids {
+                if ar.kind(s) == k::PATH_SEG {
                     self.seg_args(s, out);
                 }
             }
             return;
         }
-        let segs: Vec<u32> = kids.iter().copied().filter(|&c| self.ar.kind(c) == k::PATH_SEG).collect();
-        if let Some(&first) = segs.first() {
-            let s = self.ar.payload(first);
-            // `T`, `T::Assoc`: the parameter; `Self`, `Self::Item`: what `Self` names.
-            if s == self.ar.sym_self && self.ar.flags(t) & k::F_GLOBAL == 0 {
-                out.extend_from_slice(&self.sc.self_atoms);
-            } else if self.sc.params.contains(&s) && self.ar.flags(t) & k::F_GLOBAL == 0 {
-                out.push(A_PARAM | s as u64);
+        let mut first = true;
+        for c in ar.kids(t) {
+            if ar.kind(c) != k::PATH_SEG {
+                continue;
             }
-        }
-        for s in segs {
-            self.seg_args(s, out);
+            if first {
+                first = false;
+                let s = ar.payload(c);
+                // `T`, `T::Assoc`: the parameter; `Self`, `Self::Item`: what `Self` names.
+                if s == ar.sym_self && fl & k::F_GLOBAL == 0 {
+                    out.extend_from_slice(&self.sc.self_atoms);
+                } else if self.sc.params.contains(&s) && fl & k::F_GLOBAL == 0 {
+                    out.push(A_PARAM | s as u64);
+                }
+            }
+            self.seg_args(c, out);
         }
     }
 
     fn seg_args(&mut self, s: u32, out: &mut Vec<u64>) {
+        let ar = self.ar;
+        let fl = ar.flags(s);
         // `Fn(A) -> R`: the inputs are the closure's arguments, not what it holds; only the output counts.
-        if self.ar.flags(s) & k::F_PAREN_ARGS != 0 {
-            if self.ar.flags(s) & k::F_HAS_RET != 0
+        if fl & k::F_PAREN_ARGS != 0 {
+            if fl & k::F_HAS_RET != 0
                 && let Some(r) =
-                    self.ar.kids(s).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&self.ar.kind(c))).last()
+                    ar.kids(s).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).last()
             {
                 self.atoms(r, out);
             }
             return;
         }
-        for a in self.ar.kids(s).collect::<Vec<_>>() {
-            match self.ar.kind(a) {
+        for a in ar.kids(s) {
+            match ar.kind(a) {
                 k::LIFETIME => {
                     let x = self.lifetime(Some(a));
                     out.push(x);
                 }
                 k::ASSOC_BINDING | k::GENERIC_ARGS => {
-                    for c in self.ar.kids(a).collect::<Vec<_>>() {
-                        match self.ar.kind(c) {
+                    for c in ar.kids(a) {
+                        match ar.kind(c) {
                             k::LIFETIME => {
                                 let x = self.lifetime(Some(c));
                                 out.push(x);
@@ -269,9 +295,9 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         k::IMPL => {
             gather_generics(ar, pnode, &mut sc);
             // The self type: the type child after the trait (if any).
-            let tys: Vec<u32> = ar.kids(pnode).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).collect();
-            let self_ty = if ar.flags(pnode) & k::F_TRAIT != 0 { tys.get(1) } else { tys.first() };
-            if let Some(&st) = self_ty {
+            let skip = usize::from(ar.flags(pnode) & k::F_TRAIT != 0);
+            let self_ty = ar.kids(pnode).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).nth(skip);
+            if let Some(st) = self_ty {
                 let mut wk = W { ar, sc: &sc, fresh: 1 << 20, budget: 4096 };
                 let mut v = vec![];
                 wk.atoms(st, &mut v);
@@ -316,6 +342,14 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     }
     if wk.budget == 0 || inputs.len() >= OUT as usize {
         return Sig::default();
+    }
+    let self_ref = match inputs.first() {
+        Some(i) if i.self_ref => 1 + i.mutable as u8,
+        _ => 0,
+    };
+    let has_mut_in = inputs.iter().any(|i| i.mutable);
+    if (ret.is_none() && !has_mut_in) || inputs.iter().all(|i| i.top.is_none() && i.inner.is_empty()) {
+        return Sig { flows: vec![], conds: vec![], known: true, self_ref };
     }
     // The elided output lifetime: the receiver's, else the only lifetime of the inputs, else any input's.
     let elided_to: Vec<u64> = match inputs.iter().find(|i| i.self_ref).and_then(|i| i.top) {
@@ -401,10 +435,6 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         flows.push(f);
         conds.push(c);
     }
-    let self_ref = match inputs.first() {
-        Some(i) if i.self_ref => 1 + i.mutable as u8,
-        _ => 0,
-    };
     Sig { flows, conds, known: true, self_ref }
 }
 
@@ -419,22 +449,29 @@ fn reaches(sc: &Scope, from: u64, to: u64) -> bool {
     if sc.outlives.is_empty() {
         return false;
     }
-    // Outlives edges, a few steps.
-    let mut cur = vec![from];
+    // Outlives edges, a few steps (stack-inline for <= 16 frontier atoms).
+    let mut cur_buf = [0u64; 16];
+    let mut next_buf = [0u64; 16];
+    cur_buf[0] = from;
+    let mut cur_len = 1usize;
     for _ in 0..4 {
-        let mut next = vec![];
+        let mut next_len = 0usize;
         for &(a, b) in &sc.outlives {
-            if cur.contains(&a) {
+            if cur_buf[..cur_len].contains(&a) {
                 if b == to {
                     return true;
                 }
-                next.push(b);
+                if next_len < next_buf.len() && !next_buf[..next_len].contains(&b) {
+                    next_buf[next_len] = b;
+                    next_len += 1;
+                }
             }
         }
-        if next.is_empty() {
+        if next_len == 0 {
             break;
         }
-        cur = next;
+        cur_buf[..next_len].copy_from_slice(&next_buf[..next_len]);
+        cur_len = next_len;
     }
     false
 }
@@ -473,11 +510,20 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         }
     }
     if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
-        let kids: Vec<u32> = ar.kids(t).collect();
-        let lt = kids.iter().copied().find(|&c| ar.kind(c) == k::LIFETIME);
+        let mut lt = None;
+        let mut x = None;
+        for c in ar.kids(t) {
+            if ar.kind(c) == k::LIFETIME {
+                if lt.is_none() {
+                    lt = Some(c);
+                }
+            } else if x.is_none() {
+                x = Some(c);
+            }
+        }
         let top = wk.lifetime(lt);
         let mut inner = vec![];
-        if let Some(&x) = kids.iter().find(|&&c| ar.kind(c) != k::LIFETIME) {
+        if let Some(x) = x {
             wk.atoms(x, &mut inner);
         }
         return Input { top: Some(top), inner, mutable: ar.flags(t) & k::F_PTR_MUT != 0, self_ref: false };
@@ -544,9 +590,14 @@ fn output_atoms(
             }
             // With a lifetime bound (`impl Tr + 'a`), only that lifetime is what the value needs live (rustc's liveness
             // of opaque types by their item bounds).
-            let lts: Vec<u32> = ar.kids(x).filter(|&b| ar.kind(b) == k::LIFETIME_BOUND).collect();
+            let mut lts = vec![];
+            for b in ar.kids(x) {
+                if ar.kind(b) == k::LIFETIME_BOUND {
+                    lts.push(wk.lifetime(Some(b)));
+                }
+            }
             if !lts.is_empty() {
-                return lts.into_iter().map(|b| wk.lifetime(Some(b))).collect();
+                return lts;
             }
         }
         if edition_2024 {
@@ -563,11 +614,20 @@ fn output_atoms(
         return (fix(v), vec![]);
     }
     if ar.kind(t) == k::TY_REF {
-        let kids: Vec<u32> = ar.kids(t).collect();
-        let lt = kids.iter().copied().find(|&c| ar.kind(c) == k::LIFETIME);
+        let mut lt = None;
+        let mut x = None;
+        for c in ar.kids(t) {
+            if ar.kind(c) == k::LIFETIME {
+                if lt.is_none() {
+                    lt = Some(c);
+                }
+            } else if x.is_none() {
+                x = Some(c);
+            }
+        }
         let top = wk.lifetime(lt);
         let mut inner = vec![];
-        if let Some(&x) = kids.iter().find(|&&c| ar.kind(c) != k::LIFETIME) {
+        if let Some(x) = x {
             if ar.kind(x) == k::TY_IMPL {
                 inner = opaque(wk, x);
             } else {
@@ -631,15 +691,19 @@ fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
                             }
                         }
                         k::WHERE_TYPE => {
-                            let kids: Vec<u32> = ar.kids(p).filter(|&x| ar.kind(x) != k::BINDER).collect();
-                            let Some(&bt) = kids.first() else { continue };
+                            let mut kids = ar.kids(p).filter(|&x| ar.kind(x) != k::BINDER);
+                            let Some(bt) = kids.next() else { continue };
                             // `T: 'a` with `T` a single-segment path.
-                            let segs: Vec<u32> = ar.kids(bt).collect();
-                            if ar.kind(bt) != k::TY_PATH || segs.len() != 1 {
+                            if ar.kind(bt) != k::TY_PATH {
                                 continue;
                             }
-                            let s = ar.payload(segs[0]);
-                            for &b in &kids[1..] {
+                            let mut segs = ar.kids(bt);
+                            let Some(seg0) = segs.next() else { continue };
+                            if segs.next().is_some() {
+                                continue;
+                            }
+                            let s = ar.payload(seg0);
+                            for b in kids {
                                 if ar.kind(b) == k::LIFETIME_BOUND {
                                     sc.outlives.push((A_PARAM | s as u64, A_NAMED | ar.payload(b) as u64));
                                 }
@@ -692,14 +756,36 @@ pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
     0
 }
 
-/// Signatures read so far (one cache per worker thread).
+/// Signatures read so far (L1 cache per worker thread, backed by `SharedCache` across threads).
 #[derive(Default)]
 pub struct Sigs {
-    pub map: FxMap<u32, std::rc::Rc<Sig>>,
+    pub map: FxMap<u32, std::sync::Arc<Sig>>,
 }
 
 impl Sigs {
-    pub fn get(&mut self, ar: Arena<'_>, w: &World, def: u32, edition_2024: impl FnOnce() -> bool) -> std::rc::Rc<Sig> {
-        self.map.entry(def).or_insert_with(|| std::rc::Rc::new(read(ar, w, def, edition_2024()))).clone()
+    pub fn get(
+        &mut self,
+        ar: Arena<'_>,
+        w: &World,
+        def: u32,
+        edition_2024: impl FnOnce() -> bool,
+    ) -> std::sync::Arc<Sig> {
+        self.map.entry(def).or_insert_with(|| std::sync::Arc::new(read(ar, w, def, edition_2024()))).clone()
+    }
+
+    #[inline]
+    pub fn get_shared(
+        &mut self,
+        shared: &crate::build::SharedCache,
+        cx: &crate::Cx<'_>,
+        def: u32,
+        edition_2024: bool,
+    ) -> std::sync::Arc<Sig> {
+        if let Some(s) = self.map.get(&def) {
+            return s.clone();
+        }
+        let s = shared.sig_cached(cx, def, edition_2024);
+        self.map.insert(def, s.clone());
+        s
     }
 }

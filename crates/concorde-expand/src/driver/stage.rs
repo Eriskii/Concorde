@@ -51,7 +51,7 @@ struct Rows {
 /// and the lexer's output over them.
 pub struct DerivedLexed {
     which: Vec<usize>,
-    texts: Vec<String>,
+    n_texts: usize,
     bytes: Vec<u8>,
     fs: Vec<u32>,
     out: Option<concorde_lex::cpu::CpuLexOutput>,
@@ -231,16 +231,19 @@ impl Expander {
                 leaves[b * BLOCK..((b + 1) * BLOCK).min(leaves.len())].iter().map(|&l| classify(l)).collect();
         });
         let mut pieces: Vec<Piece> = Vec::with_capacity(leaves.len());
-        let mut seen: concorde_cpu::FxSet<usize> = Default::default();
+        st.entries.reserve(leaves.len());
+        st.order.reserve(leaves.len());
+        let mut seen = vec![0u8; self.deferred.len()];
         for (&leaf, f) in leaves.iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
             let Some((entry, piece)) = f else { continue };
-            if let Piece::Plan(d) | Piece::Lexed(d, _, _) = piece
-                && !seen.insert(d)
-            {
-                // The same deferred body twice (a leaf listed twice): the serial path copies the second from the
-                // first.
-                settle();
-                return Ok(serial(self.stage_bodies_serial(leaves)?));
+            if let Piece::Plan(d) | Piece::Lexed(d, _, _) = piece {
+                if seen[d] != 0 {
+                    // The same deferred body twice (a leaf listed twice): the serial path copies the second from the
+                    // first.
+                    settle();
+                    return Ok(serial(self.stage_bodies_serial(leaves)?));
+                }
+                seen[d] = 1;
             }
             st.entries.push(entry);
             st.order.push(leaf);
@@ -295,6 +298,9 @@ impl Expander {
         self.write_pieces(&pieces, &plans, &rows, &at, total);
         drop(span);
         let _span = concorde_cpu::trace::span("stage: record");
+        st.starts.reserve(pieces.len());
+        let n_def = pieces.iter().filter(|p| matches!(p, Piece::Plan(_) | Piece::Lexed(..))).count();
+        self.materialized.reserve(n_def);
         for (i, p) in pieces.iter().enumerate() {
             st.starts.push(at[i] as u32);
             if let Piece::Plan(d) | Piece::Lexed(d, _, _) = *p {
@@ -324,38 +330,47 @@ impl Expander {
                 _ => groups.push((j, j + 1)),
             }
         }
-        let slots: Vec<Mutex<Option<Result<PlanOut, String>>>> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+        const GROUP_BLOCK: usize = 32;
+        let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
+        let blocks: Vec<Mutex<Vec<(usize, Result<PlanOut, String>)>>> =
+            (0..n_blocks).map(|_| Mutex::new(Vec::new())).collect();
         let next = AtomicUsize::new(0);
         let work = |_id: usize| {
             let mut scr = ExpandScratch::default();
             loop {
-                let g = next.fetch_add(1, Ordering::Relaxed);
-                if g >= groups.len() {
+                let b = next.fetch_add(1, Ordering::Relaxed);
+                if b >= n_blocks {
                     break;
                 }
-                let (lo, hi) = groups[g];
-                let e = self.expansions[jobs[lo].0 as usize];
-                let tab = self.match_expansion(&e, &mut scr);
-                for (j, &(_, i)) in jobs.iter().enumerate().take(hi).skip(lo) {
-                    let Piece::Plan(d) = pieces[i] else { unreachable!() };
-                    let r = match &tab {
-                        Ok(()) => self.plan_region(d, &e, &scr.tab),
-                        Err(msg) => Err(msg.clone()),
-                    };
-                    *slots[j].lock().unwrap() = Some(r);
+                let g_lo = b * GROUP_BLOCK;
+                let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
+                let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
+                for &(lo, hi) in &groups[g_lo..g_hi] {
+                    let e = self.expansions[jobs[lo].0 as usize];
+                    let tab = self.match_expansion(&e, &mut scr);
+                    for &(_, i) in &jobs[lo..hi] {
+                        let Piece::Plan(d) = pieces[i] else { unreachable!() };
+                        let r = match &tab {
+                            Ok(()) => self.plan_region(d, &e, &scr.tab),
+                            Err(msg) => Err(msg.clone()),
+                        };
+                        local.push((i, r));
+                    }
                 }
+                *blocks[b].lock().unwrap() = local;
             }
         };
         self.par(groups.len(), &work);
         let mut out: Vec<Option<PlanOut>> = (0..pieces.len()).map(|_| None).collect();
         let mut first_err: Option<(usize, String)> = None;
-        for (j, slot) in slots.into_iter().enumerate() {
-            let i = jobs[j].1;
-            match slot.into_inner().unwrap().expect("every job planned") {
-                Ok(p) => out[i] = Some(p),
-                Err(msg) => {
-                    if first_err.as_ref().is_none_or(|f| i < f.0) {
-                        first_err = Some((i, msg));
+        for blk in blocks {
+            for (i, r) in blk.into_inner().unwrap() {
+                match r {
+                    Ok(p) => out[i] = Some(p),
+                    Err(msg) => {
+                        if first_err.as_ref().is_none_or(|f| i < f.0) {
+                            first_err = Some((i, msg));
+                        }
                     }
                 }
             }
@@ -398,7 +413,7 @@ impl Expander {
         let which: Vec<usize> =
             pieces.iter().enumerate().filter(|(_, p)| matches!(p, Piece::Lexed(..))).map(|(i, _)| i).collect();
         if which.is_empty() || part.done.is_some() {
-            return Ok(DerivedLexed { which, texts: vec![], bytes: vec![], fs: vec![], out: None, firsts: vec![] });
+            return Ok(DerivedLexed { which, n_texts: 0, bytes: vec![], fs: vec![], out: None, firsts: vec![] });
         }
         let _span = concorde_cpu::trace::span("stage: derived bodies, generate and lex");
         // One job per item: its derive list and fields are looked at once for all its bodies.
@@ -419,25 +434,44 @@ impl Expander {
                 _ => groups.push((x, x + 1)),
             }
         }
-        let slots: Vec<Mutex<Option<Result<String, String>>>> = (0..which.len()).map(|_| Mutex::new(None)).collect();
-        self.par_each(groups.len(), groups.len(), |g| {
-            let js = &jobs[groups[g].0..groups[g].1];
-            let idxs: Vec<u32> = js.iter().map(|x| x.1).collect();
-            for (r, x) in self.derive_body_texts(js[0].0, &idxs).into_iter().zip(js) {
-                *slots[x.2].lock().unwrap() = Some(r);
+        const GROUP_BLOCK: usize = 32;
+        let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
+        let blocks: Vec<Mutex<Vec<(usize, Result<String, String>)>>> =
+            (0..n_blocks).map(|_| Mutex::new(Vec::new())).collect();
+        self.par_each(n_blocks, groups.len(), |b| {
+            let g_lo = b * GROUP_BLOCK;
+            let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
+            let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
+            for &(lo, hi) in &groups[g_lo..g_hi] {
+                let js = &jobs[lo..hi];
+                let idxs: Vec<u32> = js.iter().map(|x| x.1).collect();
+                for (r, x) in self.derive_body_texts(js[0].0, &idxs).into_iter().zip(js) {
+                    local.push((x.2, r));
+                }
             }
+            *blocks[b].lock().unwrap() = local;
         });
+        let mut ordered: Vec<Option<Result<String, String>>> = (0..which.len()).map(|_| None).collect();
+        for blk in blocks {
+            for (j, r) in blk.into_inner().unwrap() {
+                ordered[j] = Some(r);
+            }
+        }
         // The first failure in leaf order, as the serial path would report it.
         let mut texts: Vec<String> = Vec::with_capacity(which.len());
-        for s in slots {
-            texts.push(s.into_inner().unwrap().expect("every text generated")?);
+        for s in ordered {
+            texts.push(s.expect("every text generated")?);
         }
+        let n_texts = texts.len();
         let mut bytes: Vec<u8> = Vec::with_capacity(texts.iter().map(|t| t.len()).sum());
-        let mut fs = vec![0u32];
+        let mut fs = Vec::with_capacity(n_texts + 1);
+        fs.push(0u32);
         for t in &texts {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
+        // Drop the per-body `String`s now on the background thread rather than on the critical path of `lex_derived`.
+        drop(texts);
         // A megabyte of text: lexed on a reusable per-process lexer pool (avoids spawning/joining OS threads and
         // remapping worker scratch memory per body round; falls back to a 1-thread lexer when single-threaded).
         let out = if self.pool.threads() <= 1 {
@@ -458,17 +492,21 @@ impl Expander {
         let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let first_dyn = concorde_lex::sym::FIRST_DYNAMIC;
         let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-        let firsts: Vec<Mutex<Firsts>> = (0..texts.len()).map(|_| Mutex::new(vec![])).collect();
+        let n_fblocks = n_texts.div_ceil(FIRSTS_BLOCK);
+        let firsts_blocks: Vec<Mutex<Vec<Firsts>>> = (0..n_fblocks).map(|_| Mutex::new(Vec::new())).collect();
         let next = AtomicUsize::new(0);
         let (syms, src) = (&self.syms, &self.src);
         let work = |_id: usize| {
             let mut seen: concorde_cpu::FxSet<u32> = Default::default();
             loop {
-                let j0 = next.fetch_add(FIRSTS_BLOCK, Ordering::Relaxed);
-                if j0 >= texts.len() {
+                let b = next.fetch_add(1, Ordering::Relaxed);
+                if b >= n_fblocks {
                     break;
                 }
-                for (j, slot) in firsts.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(texts.len())).skip(j0) {
+                let j0 = b * FIRSTS_BLOCK;
+                let j1 = (j0 + FIRSTS_BLOCK).min(n_texts);
+                let mut local = Vec::with_capacity(j1 - j0);
+                for j in j0..j1 {
                     let (t0, t1) = tok_range(j);
                     seen.clear();
                     let mut f = vec![];
@@ -479,36 +517,58 @@ impl Expander {
                             f.push((a, syms.peek(src, text)));
                         }
                     }
-                    *slot.lock().unwrap() = f;
+                    local.push(f);
                 }
+                *firsts_blocks[b].lock().unwrap() = local;
             }
         };
-        self.par(texts.len() / FIRSTS_BLOCK, &work);
-        let firsts = firsts.into_iter().map(|m| m.into_inner().unwrap()).collect();
-        Ok(DerivedLexed { which, texts, bytes, fs, out: Some(out), firsts })
+        self.par(n_fblocks, &work);
+        let mut firsts = Vec::with_capacity(n_texts);
+        for blk in firsts_blocks {
+            firsts.extend(blk.into_inner().unwrap());
+        }
+        Ok(DerivedLexed { which, n_texts, bytes, fs, out: Some(out), firsts })
     }
 
     /// Adds the derived bodies' text and new symbols in piece order (as `derive_body_tokens` does one body at a
     /// time) and makes their token rows. Sets the row range of each `Piece::Lexed`.
     fn lex_derived(&mut self, pieces: &mut [Piece], lexed: DerivedLexed) -> Result<Rows, String> {
-        let DerivedLexed { which, texts, bytes, fs, out, firsts } = lexed;
+        let DerivedLexed { which, n_texts, bytes, fs, out, firsts } = lexed;
         let mut rows = Rows::default();
         let Some(out) = out else { return Ok(rows) };
         let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         let mut interned = vec![false; out.symbol_count()];
         let n = out.token_count();
-        rows.kind.extend_from_slice(&out.kind()[..n]);
-        rows.flags.extend_from_slice(&out.flags()[..n]);
         let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-        // Each text's shift (where its text lands in the source) and context; the rows are filled on the pool after.
-        let mut shift_ctx: Vec<(u32, u32)> = Vec::with_capacity(texts.len());
-        for (j, text) in texts.iter().enumerate() {
-            // The serial path adds the text, then interns the text's symbols by rank of first occurrence in it
-            // (those seen in earlier texts are already there).
-            let (base, _) = self.src.add(text.as_bytes());
+        // Reserve once so `self.src.ext` never reallocates; batch contiguous runs of texts that intern no new symbol
+        // into one `src.add`, preserving byte-for-byte identical source offsets and symbol ids.
+        self.src.ext.reserve(bytes.len());
+        // Per text: `(shift, ctx_base, deferred_idx)` for the parallel row-build + edition-mark pass below.
+        let mut shift_ctx: Vec<(u32, u32, usize)> = vec![(0, 0, 0); n_texts];
+        let mut run_lo = 0usize;
+        for j in 0..n_texts {
             let (t0, t1) = tok_range(j);
-            for &(a, known) in firsts[j].iter() {
+            let Piece::Lexed(d, _, _) = pieces[which[j]] else { unreachable!() };
+            let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
+            shift_ctx[j] = (0, ctx_base, d);
+            pieces[which[j]] = Piece::Lexed(d, t0, t1);
+            let needs_intern = firsts[j].iter().any(|&(a, known)| !interned[a as usize] && known.is_none());
+            if !needs_intern {
+                for &(a, known) in &firsts[j] {
+                    if !interned[a as usize] {
+                        interned[a as usize] = true;
+                        map[a as usize] = known.unwrap();
+                    }
+                }
+                continue;
+            }
+            let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[j + 1] as usize]);
+            let run_shift = run_base - fs[run_lo];
+            for s in &mut shift_ctx[run_lo..=j] {
+                s.0 = run_shift;
+            }
+            for &(a, known) in &firsts[j] {
                 if !interned[a as usize] {
                     interned[a as usize] = true;
                     map[a as usize] = match known {
@@ -520,23 +580,27 @@ impl Expander {
                     };
                 }
             }
-            let Piece::Lexed(d, _, _) = pieces[which[j]] else { unreachable!() };
-            shift_ctx.push((base - fs[j], self.expansions[self.deferred[d].exp as usize].ctx_base));
-            pieces[which[j]] = Piece::Lexed(d, t0, t1);
-            // In the edition of the item's crate (`mark_derive_edition`).
-            if let DeferKind::Derive { item, .. } = self.deferred[d].kind {
-                let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
-                concorde_lex::mark_edition(&out.kind()[t0..t1], &mut rows.flags[t0..t1], &out.aux()[t0..t1], ed);
+            run_lo = j + 1;
+        }
+        if run_lo < n_texts {
+            let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[n_texts] as usize]);
+            let run_shift = run_base - fs[run_lo];
+            for s in &mut shift_ctx[run_lo..n_texts] {
+                s.0 = run_shift;
             }
         }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
+        rows.kind.reserve(n);
+        rows.flags.reserve(n);
         rows.lo.reserve(n);
         rows.hi.reserve(n);
         rows.aux.reserve(n);
         rows.ctx.reserve(n);
         // `n` elements of each column were reserved; the texts' token ranges tile `0..n`, each written by the one
-        // worker that claims the text.
-        let (lo, hi, aux, ctx) = (
+        // worker that claims the text (including `kind`, `flags`, and edition marking).
+        let (rk, rf, lo, hi, aux, ctx) = (
+            RawSlice::new(rows.kind.as_mut_ptr(), n),
+            RawSlice::new(rows.flags.as_mut_ptr(), n),
             RawSlice::new(rows.lo.as_mut_ptr(), n),
             RawSlice::new(rows.hi.as_mut_ptr(), n),
             RawSlice::new(rows.aux.as_mut_ptr(), n),
@@ -544,22 +608,31 @@ impl Expander {
         );
         let (map, next) = (&map, AtomicUsize::new(0));
         let work = |_id: usize| {
+            let (okind, oflags, olo, ohi, oaux) = (out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
             loop {
                 let j0 = next.fetch_add(FIRSTS_BLOCK, Ordering::Relaxed);
-                if j0 >= texts.len() {
+                if j0 >= n_texts {
                     break;
                 }
-                for (j, &(shift, c)) in shift_ctx.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(texts.len())).skip(j0)
+                for (j, &(shift, c, d)) in
+                    shift_ctx.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(n_texts)).skip(j0)
                 {
                     let (t0, t1) = tok_range(j);
-                    for q in t0..t1 {
-                        let (kd, a) = (out.kind()[q], out.aux()[q]);
-                        let a = if is_sym(kd, a) { map[a as usize] } else { a };
-                        let a = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
-                        // SAFETY: see above.
-                        unsafe {
-                            lo.set(q, out.lo()[q] + shift);
-                            hi.set(q, out.hi()[q] + shift);
+                    // SAFETY: `t0..t1` belongs exclusively to text `j`.
+                    unsafe {
+                        rk.slice_mut(t0, t1).copy_from_slice(&okind[t0..t1]);
+                        let dst_flags = rf.slice_mut(t0, t1);
+                        dst_flags.copy_from_slice(&oflags[t0..t1]);
+                        if let DeferKind::Derive { item, .. } = self.deferred[d].kind {
+                            let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |cr| cr.edition);
+                            concorde_lex::mark_edition(&okind[t0..t1], dst_flags, &oaux[t0..t1], ed);
+                        }
+                        for q in t0..t1 {
+                            let (kd, a) = (okind[q], oaux[q]);
+                            let a = if is_sym(kd, a) { map[a as usize] } else { a };
+                            let a = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
+                            lo.set(q, olo[q] + shift);
+                            hi.set(q, ohi[q] + shift);
                             aux.set(q, a);
                             ctx.set(q, c);
                         }
@@ -567,9 +640,11 @@ impl Expander {
                 }
             }
         };
-        self.par(texts.len() / FIRSTS_BLOCK, &work);
+        self.par(n_texts / FIRSTS_BLOCK, &work);
         // SAFETY: every row was written above.
         unsafe {
+            rows.kind.set_len(n);
+            rows.flags.set_len(n);
             rows.lo.set_len(n);
             rows.hi.set_len(n);
             rows.aux.set_len(n);

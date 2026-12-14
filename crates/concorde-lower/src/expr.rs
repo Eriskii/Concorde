@@ -257,6 +257,14 @@ impl Fx<'_, '_, '_> {
                 {
                     self.note_move_at(n, p, tl.size);
                 }
+                if let (Some(n), Some(ty)) = (origin, tl.sc)
+                    && let Some((m, s, dt)) = self.sc_dest
+                    && m == n
+                    && dt == ty
+                {
+                    self.sc_dest = None;
+                    return Ok((V::Sc(self.ld_into(p, ty, s), ty), t));
+                }
                 Ok((self.load_v(p, &tl), t))
             }
         }
@@ -454,6 +462,7 @@ impl Fx<'_, '_, '_> {
     /// come from the objects the body makes, nor for scalars (they travel in slots).
     pub fn expr_dest(&mut self, n: u32, dst: Option<Pl>) -> R<(V, u32)> {
         let saved = self.dest.take();
+        let saved_sc = self.sc_dest.take();
         if let Some(d) = dst
             && !self.in_coro()
             && self.tb.adj.get(&n).is_none_or(|a| a.is_empty())
@@ -462,10 +471,21 @@ impl Fx<'_, '_, '_> {
             let tl = self.tl(t)?;
             if tl.sc.is_none() && tl.size > 0 {
                 self.dest = Some((n, d, tl.size));
+            } else if !self.colouring()
+                && let Some(ty) = tl.sc
+                && let Base::Fr(o) = d.b
+                && d.meta.is_none()
+            {
+                let slot = o + d.off;
+                let sz = crate::place::tsize(ty);
+                if slot.is_multiple_of(sz) && slot + sz <= crate::place::reach(ty) {
+                    self.sc_dest = Some((n, slot, ty));
+                }
             }
         }
         let r = self.expr_t(n);
         self.dest = saved;
+        self.sc_dest = saved_sc;
         r
     }
 
@@ -478,6 +498,38 @@ impl Fx<'_, '_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// The scalar destination slot `expr_dest` gave node `n` (once), or a fresh temp slot.
+    pub fn take_sc_dest(&mut self, n: u32, ty: u8) -> Slot {
+        match self.sc_dest {
+            Some((m, s, dt)) if m == n && dt == ty => {
+                self.sc_dest = None;
+                s
+            }
+            _ => self.tmp(ty),
+        }
+    }
+
+    /// The scalar destination slot `expr_dest` gave node `n` (once) if its IR type matches `ty`.
+    pub fn take_sc_dest_opt(&mut self, n: u32, ty: u8) -> Option<Slot> {
+        match self.sc_dest {
+            Some((m, s, dt)) if m == n && dt == ty => {
+                self.sc_dest = None;
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits `OP_CONST` directly into `n`'s scalar destination slot when available, else a fresh temp slot.
+    pub fn konst_for(&mut self, n: u32, ty: u8, v: u64) -> Slot {
+        if ty == TY_I128 {
+            return self.konst128(v as u128);
+        }
+        let d = self.take_sc_dest(n, ty);
+        self.b.konst(ty, d, v);
+        d
     }
 
     /// The place of `n` with adjustments (a temp for rvalues).
@@ -540,10 +592,14 @@ impl Fx<'_, '_, '_> {
             k::E_PAREN | k::E_FIELD_INIT => {
                 // (Where the value goes is where the inner expression's goes.)
                 let c = self.kids(n)[0];
-                match self.dest {
-                    Some((m, d, _)) if m == n => {
+                match (self.dest, self.sc_dest) {
+                    (Some((m, d, _)), _) if m == n => {
                         self.dest = None;
                         Ok(self.expr_dest(c, Some(d))?.0)
+                    }
+                    (_, Some((m, s, _))) if m == n => {
+                        self.sc_dest = None;
+                        Ok(self.expr_dest(c, Some(Pl { b: Base::Fr(s), off: 0, meta: None }))?.0)
                     }
                     _ => self.expr(c),
                 }

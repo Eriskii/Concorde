@@ -10,12 +10,12 @@ use concorde_ty::solve_cpu::{Tcx, World as SWorld};
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's
 /// `Fn*` builtins and `inst_sig` read `ty_of`), over the ADT's identity arguments.
-pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx) {
+pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx, tuple_ctors: &[u32]) {
     use concorde_ty::consts::tk;
     let mut l = Vec::with_capacity(8);
     let mut ident = Vec::with_capacity(8);
-    for d in 0..w.defs.len() as u32 {
-        if f.ctor[d as usize] != 1 || !matches!(w.kind(d), dk::STRUCT | dk::VARIANT) {
+    for &d in tuple_ctors {
+        if (d as usize) >= w.defs.len() || f.ctor[d as usize] != 1 || !matches!(w.kind(d), dk::STRUCT | dk::VARIANT) {
             continue;
         }
         let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };

@@ -222,39 +222,76 @@ pub fn lower_all<'a>(
     let tsp = concorde_cpu::trace::span("lower start: scan defs, main, handler");
     let t0 = Instant::now();
     // Single pass over `w.defs` collecting user/lib `#[link]` foreign mods, user `#[panic_handler]`, export candidates
-    // (`#[no_mangle]`/`#[export_name]`), and `#[thread_local]` statics (replaces four separate full-world scans).
+    // (`#[no_mangle]`/`#[export_name]`), and `#[thread_local]` statics — parallelized across `ShardWorkers` for large
+    // worlds while preserving exact ascending `d` order.
     let (mut foreign_mods, mut export_cands, mut tls_defs) = (vec![], vec![], vec![]);
     let mut user_ph = None;
-    for d in 0..cx.w.defs.len() as u32 {
-        let kd = cx.w.kind(d);
-        if kd == dk::STATIC && cx.item_attr(d, "thread_local") {
-            tls_defs.push(d);
-        }
-        if !cx.in_user_crates(d) {
-            continue;
-        }
-        match kd {
-            dk::FOREIGN_MOD => foreign_mods.push(d),
-            dk::FN => {
-                if user_ph.is_none() && cx.has_attr(d, "panic_handler") {
-                    user_ph = Some(d);
+    let n_defs = cx.w.defs.len();
+    let scan_range = |cx: &Cx<'_>, lo: usize, hi: usize| {
+        let (mut fm, mut ec, mut td) = (vec![], vec![], vec![]);
+        let mut ph = None;
+        for d in lo as u32..hi as u32 {
+            let kd = cx.w.kind(d);
+            if kd == dk::STATIC && cx.item_attr(d, "thread_local") {
+                td.push(d);
+            }
+            if !cx.in_user_crates(d) {
+                continue;
+            }
+            match kd {
+                dk::FOREIGN_MOD => fm.push(d),
+                dk::FN => {
+                    if ph.is_none() && cx.has_attr(d, "panic_handler") {
+                        ph = Some(d);
+                    }
+                    if !cx.is_foreign(d)
+                        && (cx.item_attr(d, "no_mangle")
+                            || cx.item_attr(d, "export_name")
+                            || cx.item_attr(d, "unsafe"))
+                    {
+                        ec.push(d);
+                    }
                 }
-                if !cx.is_foreign(d)
-                    && (cx.item_attr(d, "no_mangle") || cx.item_attr(d, "export_name") || cx.item_attr(d, "unsafe"))
+                dk::ASSOC_FN | dk::STATIC
+                    if !cx.is_foreign(d)
+                        && (cx.item_attr(d, "no_mangle")
+                            || cx.item_attr(d, "export_name")
+                            || cx.item_attr(d, "unsafe")) =>
                 {
-                    export_cands.push(d);
+                    ec.push(d);
                 }
+                _ => {}
             }
-            dk::ASSOC_FN | dk::STATIC
-                if !cx.is_foreign(d)
-                    && (cx.item_attr(d, "no_mangle")
-                        || cx.item_attr(d, "export_name")
-                        || cx.item_attr(d, "unsafe")) =>
-            {
-                export_cands.push(d);
-            }
-            _ => {}
         }
+        (fm, ec, td, ph)
+    };
+    if opts.shards > 1 && n_defs >= 8192 {
+        struct ScanCx<'a, 'b>(&'b Cx<'a>);
+        // SAFETY: `scan_range` only reads immutable world/facts/provider tables and atomic `Shared::attr_bits`.
+        unsafe impl Sync for ScanCx<'_, '_> {}
+        let scx = ScanCx(&cx);
+        let scx_ref = &scx;
+        let n = opts.shards.clamp(2, 16);
+        let chunk = n_defs.div_ceil(n);
+        let parts: std::sync::Mutex<Vec<Option<(Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>)>>> =
+            std::sync::Mutex::new((0..n).map(|_| None).collect());
+        let run_part = |scx: &ScanCx<'_, '_>, idx: usize| {
+            let lo = (idx * chunk).min(n_defs);
+            let hi = ((idx + 1) * chunk).min(n_defs);
+            let res = scan_range(scx.0, lo, hi);
+            parts.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
+        };
+        crate::shards::run_workers(n - 1, &|tid| run_part(scx_ref, tid + 1), || run_part(scx_ref, 0));
+        for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().flatten() {
+            foreign_mods.extend(part.0);
+            export_cands.extend(part.1);
+            tls_defs.extend(part.2);
+            if user_ph.is_none() {
+                user_ph = part.3;
+            }
+        }
+    } else {
+        (foreign_mods, export_cands, tls_defs, user_ph) = scan_range(&cx, 0, n_defs);
     }
     st.link_libs = cx.link_libs_of(&foreign_mods);
     let main = rustc_main(&cx)
@@ -309,7 +346,7 @@ pub fn lower_all<'a>(
     drop(tsp);
     let tsp = concorde_cpu::trace::span("lower start: thread locals");
     // Thread-locals, with their initial bytes, before anything addresses them.
-    for (d, e) in cx.thread_locals_of(&mut m, &tls_defs) {
+    for (d, e) in cx.thread_locals_parallel(&mut m, env.dump, &tls_defs, opts.shards) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
     drop(tsp);

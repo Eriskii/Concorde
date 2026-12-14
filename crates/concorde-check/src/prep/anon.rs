@@ -619,13 +619,46 @@ fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32
     vec![(t, kids.iter().copied().find(|&c| is_type(d.kind(c))))]
 }
 
-/// Rewrites the types of every def with such a const (module docs); returns the `(def, node)` sites.
-pub fn anon_consts(
+/// Enum discriminants given by a non-literal expression (`Bar = { let x = 1; 3 }`): scans only the arena and tokens
+/// in `dump`, so it runs on a beside thread while `SWorld::build` runs.
+pub(super) fn discriminant_sites(dump: &Dump<'_>) -> Vec<(u32, u32)> {
+    let p = &dump.c.parsed;
+    let (head, size, tok_lo, tok_hi) = (
+        p.ast.head.as_slice(),
+        p.ast.size.as_slice(),
+        p.ast.tok_lo.as_slice(),
+        p.ast.tok_hi.as_slice(),
+    );
+    let mut sites = Vec::new();
+    let mut toks = Vec::new();
+    for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
+        let node = def.node as usize;
+        let end = node + size[node].max(1) as usize;
+        let mut c = node + 1;
+        while c < end {
+            if k::kind_of(head[c]) == k::DISCR {
+                let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
+                toks.clear();
+                toks.extend((t0..t1).map(|t| p.tok_text(t)));
+                if concorde_ty::const_expr::eval(&toks).is_none() {
+                    sites.push((def.id, c as u32));
+                }
+            }
+            c += size[c].max(1) as usize;
+        }
+    }
+    sites
+}
+
+/// Rewrites the types of every def with such a const (module docs), taking pre-scanned [`discriminant_sites`]
+/// (built beside `SWorld::build`); returns the `(def, node)` sites.
+pub(super) fn anon_consts(
     dump: &Dump<'_>,
     r: &Resolved,
     facts: &crate::facts::Facts,
     w: &mut World,
     tcx: &mut Tcx,
+    discr_sites: &[(u32, u32)],
     threads: usize,
 ) -> Vec<(u32, u32)> {
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
@@ -633,39 +666,94 @@ pub fn anon_consts(
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     let sp = concorde_cpu::trace::span("anon consts: candidates");
-    let mut cand_memo = vec![0u8; tcx.n_ents()];
-    // The impl records of each impl def with a trait ref whose arguments after `Self` have a candidate.
-    let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
-    for (ri, r) in w.impls.iter().enumerate() {
-        if r.tref != 0
-            && r.tref != u32::MAX
-            && tcx
-                .list(r.tref)
-                .iter()
-                .skip(1)
-                .any(|&a| if a & CONST_TAG != 0 { is_expr(tcx, a) } else { has_candidate_memo(tcx, a, &mut cand_memo) })
-        {
-            tref_recs.entry(r.def).or_default().push(ri);
+    let n_ents = tcx.n_ents();
+    let mut cand_memo = vec![0u8; n_ents];
+    for t in 1..n_ents as u32 {
+        if cand_memo[t as usize] == 0 {
+            has_candidate_memo(tcx, t, &mut cand_memo);
         }
     }
-    let _ = threads;
-    let cands: Vec<&concorde_resolve::output::Def> = dump
-        .defs
-        .iter()
-        .filter(|def| {
-            if !kinds.contains(&def.kind) || def.node == u32::MAX {
-                return false;
+    let memo = cand_memo.as_slice();
+    let tcx_ref: &Tcx = &*tcx;
+    let ty_of = w.ty_of.as_slice();
+    let impls_slice = w.impls.as_slice();
+    let defs_slice = dump.defs.as_slice();
+    let scan_trefs = || {
+        let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
+        for (ri, r) in impls_slice.iter().enumerate() {
+            if r.tref != 0
+                && r.tref != u32::MAX
+                && tcx_ref.list(r.tref).iter().skip(1).any(|&a| {
+                    if a & CONST_TAG != 0 { is_expr(tcx_ref, a) } else { memo.get(a as usize) == Some(&2) }
+                })
+            {
+                tref_recs.entry(r.def).or_default().push(ri);
             }
-            let t = w.ty_of[def.id as usize];
-            if def.kind == dk::IMPL && tref_recs.contains_key(&def.id) {
-                return true;
+        }
+        tref_recs
+    };
+    fn filter_defs<'a>(
+        slice: &'a [concorde_resolve::output::Def],
+        kinds: &[u32; 9],
+        ty_of: &[u32],
+        tcx_ref: &Tcx,
+        memo: &[u8],
+    ) -> Vec<&'a concorde_resolve::output::Def> {
+        slice
+            .iter()
+            .filter(|def| {
+                if !kinds.contains(&def.kind) || def.node == u32::MAX {
+                    return false;
+                }
+                let t = ty_of[def.id as usize];
+                if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tcx_ref.kind(t) != tk::FN_PTR) {
+                    return false;
+                }
+                memo.get(t as usize) == Some(&2)
+            })
+            .collect()
+    }
+    let (tref_recs, mut cands) = if threads > 1 && defs_slice.len() >= 16_384 {
+        let parts = threads.min(8);
+        let per = defs_slice.len().div_ceil(parts);
+        let kinds_ref = &kinds;
+        std::thread::scope(|sc| {
+            let th_tref = sc.spawn(scan_trefs);
+            let mut it = defs_slice.chunks(per);
+            let first = it.next().unwrap();
+            let hs: Vec<_> =
+                it.map(|ch| sc.spawn(move || filter_defs(ch, kinds_ref, ty_of, tcx_ref, memo))).collect();
+            let mut cands = filter_defs(first, kinds_ref, ty_of, tcx_ref, memo);
+            for h in hs {
+                cands.extend(h.join().expect("anon cands chunk"));
             }
-            if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tcx.kind(t) != tk::FN_PTR) {
-                return false;
-            }
-            has_candidate_memo(tcx, t, &mut cand_memo)
+            let tref_recs = th_tref.join().expect("anon tref_recs");
+            (tref_recs, cands)
         })
-        .collect();
+    } else {
+        (scan_trefs(), filter_defs(defs_slice, &kinds, ty_of, tcx_ref, memo))
+    };
+    if !tref_recs.is_empty() {
+        let mut extra_impls: Vec<&concorde_resolve::output::Def> = Vec::new();
+        for &id in tref_recs.keys() {
+            let def = defs_slice
+                .get(id as usize)
+                .filter(|d| d.id == id)
+                .or_else(|| defs_slice.iter().find(|d| d.id == id));
+            if let Some(def) = def
+                && def.kind == dk::IMPL
+                && def.node != u32::MAX
+            {
+                let t = ty_of[def.id as usize];
+                if t == 0 || memo.get(t as usize) != Some(&2) {
+                    extra_impls.push(def);
+                }
+            }
+        }
+        if !extra_impls.is_empty() {
+            cands.extend(extra_impls);
+        }
+    }
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
@@ -675,10 +763,13 @@ pub fn anon_consts(
     // signature that names one takes its rewritten type (`Rw::walk`).
     let aliases: Vec<&concorde_resolve::output::Def> =
         cands.iter().copied().filter(|d| d.kind == dk::TY_ALIAS).collect();
-    // Then impls, whose rewritten self types their items' `Self` takes.
+    // Then impls in def order, whose rewritten self types their items' `Self` takes.
+    let mut impl_cands: Vec<&concorde_resolve::output::Def> =
+        cands.iter().copied().filter(|d| d.kind == dk::IMPL).collect();
+    impl_cands.sort_unstable_by_key(|d| d.id);
     let order = (0..4)
         .flat_map(|_| aliases.iter().copied())
-        .chain(cands.iter().copied().filter(|d| d.kind == dk::IMPL))
+        .chain(impl_cands)
         .chain(cands.iter().copied().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)));
     let mut impl_self = concorde_cpu::FxMap::default();
     for def in order {
@@ -787,35 +878,8 @@ pub fn anon_consts(
         }
     }
     opaque_bound_consts(dump, &paths, facts, w, tcx, &mut sites);
-    // Enum discriminants given by an expression that is not one of literals (`Bar = { let x = 1; 3 }`): the layout's
-    // ADT table evaluates those that name consts and variants from their tokens, lowering evaluates the others as
-    // these anonymous consts of their variants (`Cx::fix_discriminants`), typed as the discriminant.
     drop(sp);
-    let _sp = concorde_cpu::trace::span("anon consts: discriminants");
-    let p = &dump.c.parsed;
-    let (head, size, tok_lo, tok_hi) = (
-        p.ast.head.as_slice(),
-        p.ast.size.as_slice(),
-        p.ast.tok_lo.as_slice(),
-        p.ast.tok_hi.as_slice(),
-    );
-    let mut toks = Vec::new();
-    for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
-        let node = def.node as usize;
-        let end = node + size[node].max(1) as usize;
-        let mut c = node + 1;
-        while c < end {
-            if k::kind_of(head[c]) == k::DISCR {
-                let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
-                toks.clear();
-                toks.extend((t0..t1).map(|t| p.tok_text(t)));
-                if concorde_ty::const_expr::eval(&toks).is_none() {
-                    sites.push((def.id, c as u32));
-                }
-            }
-            c += size[c].max(1) as usize;
-        }
-    }
+    sites.extend_from_slice(discr_sites);
     sites
 }
 

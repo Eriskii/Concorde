@@ -419,10 +419,10 @@ impl B<'_, '_> {
         let n_live = inputs.iter().filter(|&&v| v != NONE).count();
         let may_flow = (n_live >= 1 && r != NONE) || n_live >= 2;
         if may_flow && let Some(d) = def {
-            let (ar, w, e24) = (self.cx.ar, self.cx.w, self.edition_2024);
+            let e24 = self.edition_2024;
             let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
             let ed = self.cx.f.crate_edition.get(krate as usize).map_or(e24, |&e| e >= 2024);
-            let sig = self.sigs.get(ar, w, d, || ed);
+            let sig = self.sigs.get_shared(self.shared, self.cx, d, ed);
             let tb = self.tb;
             let mut callee_args: Option<&[u32]> = None;
             for (&[i, sb, dst, db], cond) in sig.flows.iter().zip(&sig.conds) {
@@ -583,8 +583,7 @@ impl B<'_, '_> {
         let callee = tb.callee.get(&n);
         let by_ref = match (&recv.k, callee) {
             (OpK::P(_), Some((d, args))) => {
-                let (ar, w) = (self.cx.ar, self.cx.w);
-                let sr = self.sigs.map.get(d).map(|s| s.self_ref).unwrap_or_else(|| crate::sig::self_ref_of(ar, w, *d));
+                let sr = self.sigs.map.get(d).map(|s| s.self_ref).unwrap_or_else(|| self.shared.self_ref_cached(self.cx, *d));
                 // (A trait method's first argument is `Self`.)
                 let in_trait = self.cx.w.kind(self.cx.w.parent(*d)) == dk::TRAIT;
                 let self_arg = if in_trait { args.first().map_or(0, |&a| self.cx.tys.kind(a)) } else { 0 };
@@ -895,16 +894,9 @@ impl B<'_, '_> {
                 || self.shared.unsafe_cell == Some(e[1]))
     }
 
-    fn is_promotable_fn(&mut self, d: u32) -> bool {
-        if let Some(&b) = self.promotable_fn.get(&d) {
-            return b;
-        }
-        let b = self.shared.sym_promotable(self.cx).is_some_and(|sym| {
-            let node = self.cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
-            node != u32::MAX && self.cx.ar.has_attr(node, sym)
-        });
-        self.promotable_fn.insert(d, b);
-        b
+    #[inline]
+    fn is_promotable_fn(&self, d: u32) -> bool {
+        self.shared.is_promotable_fn(self.cx, d)
     }
 
     fn promotable_expr(&mut self, n: u32, top: bool, depth: u32) -> bool {

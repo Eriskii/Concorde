@@ -61,6 +61,9 @@ pub fn head_paths(
     out: &mut Vec<[u32; 3]>,
     m: &mut Meter,
 ) -> u32 {
+    if cnt_max == 0 {
+        return 0;
+    }
     let first_out = out.len();
     let mut o = 0u32;
     let mut st = 0u32;

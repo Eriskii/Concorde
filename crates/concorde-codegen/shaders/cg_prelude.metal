@@ -73,3 +73,27 @@ inline uint op_words(device const uint* blob, Op op) {
     uint id = stencil_id(blob, op);
     return (id == NO_STENCIL) ? 0u : stencil_words(blob, id);
 }
+
+// Store-to-load register forwarding: 0 none, 1 `str w0, [sp, #d]` (zero-extended `x0`), 2 `str x0, [sp, #d]`.
+inline uint op_prod_kind(device const uint* blob, Op op) {
+    if (op.code == OP_CONST) {
+        if (op.ty == 2u || op.ty == 5u) return 1u;
+        if (op.ty == 3u || op.ty == 6u || op.ty == 7u) return 2u;
+        return 0u;
+    }
+    if (op.code == OP_COPYN || op.code == OP_MEMCPY) return 0u;
+    uint id = stencil_id(blob, op);
+    return (id == NO_STENCIL) ? 0u : ((blob[blob[3] + 2u * id + 1u] >> 16) & 3u);
+}
+
+// Whether `curr` (stencil `curr_id`) can skip its leading `ldr x0/w0, [sp, #a]` because `prev` just stored that exact
+// register and width into slot `prev.d == curr.a` (twin: `Tables::can_forward`).
+inline bool can_forward(device const uint* blob, Op prev, Op curr, uint curr_id) {
+    if (curr_id == NO_STENCIL) return false;
+    uint cons = (blob[blob[3] + 2u * curr_id + 1u] >> 18) & 3u;
+    if (cons == 0u) return false;
+    uint prod = op_prod_kind(blob, prev);
+    if (prod != cons || prev.d != curr.a) return false;
+    uint s = cons + 1u;
+    return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
+}

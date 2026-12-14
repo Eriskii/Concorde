@@ -950,13 +950,64 @@ mod e2e {
         assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
         assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
 
-        // Body with non-Copy param `fn(x: NonCopy) -> NonCopy { x }` must NOT skip full check.
+        // Single-use non-Copy wrapper `fn(x: NonCopy) -> NonCopy { x }` (loop-free, borrow-free, no projections)
+        // hits the widened fast path cleanly; duplicate use `fn(x: NonCopy) { consume(x); consume(x); }` must NOT skip
+        // and reports E0382.
         let mut a = Ast::new(env.fn_body, env.ty_noncopy);
         let x = a.add_param(env.ty_noncopy);
         let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
         a.local_path(blk, x, env.ty_noncopy);
         a.close(blk);
-        assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let x = a.add_param(env.ty_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        for _ in 0..2 {
+            let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+            let call = a.push(k::E_CALL, 0, 0, st, env.ty_unit);
+            let callee = a.push(k::E_PATH, 0, 1, call, 0);
+            a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+            a.local_path(call, x, env.ty_noncopy);
+            a.close(call);
+            a.close(st);
+        }
+        a.close(blk);
+        let tb = a.finish();
+        assert!(!build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), vec![382]);
+
+        // Consumed non-Copy deref `fn(r: &NonCopy) -> NonCopy { *r }` must NOT skip (reports E0507), while
+        // inspecting `*r` in `match *r { _ => 1 }` hits the fast path cleanly.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let r = a.add_param(env.ty_ref_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, blk, env.ty_noncopy);
+        a.local_path(deref, r, env.ty_ref_noncopy);
+        a.close(deref);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(!build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), vec![507]);
+
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let r = a.add_param(env.ty_ref_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let m = a.push(k::E_MATCH, 0, 0, blk, env.ty_i32);
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, m, env.ty_noncopy);
+        a.local_path(deref, r, env.ty_ref_noncopy);
+        a.close(deref);
+        let arm = a.push(k::ARM, 0, 0, m, 0);
+        a.push(k::PAT_WILD, 0, 0, arm, env.ty_noncopy);
+        a.push(k::E_LIT, 0, 0, arm, env.ty_i32);
+        a.close(arm);
+        a.close(m);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
 
         // Body with `&x` escaping into `ret` must NOT skip full check.
         let mut a = Ast::new(env.fn_body, env.ty_ref_i32);

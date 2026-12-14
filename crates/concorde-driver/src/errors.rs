@@ -132,21 +132,39 @@ fn of_body(places: &Places, tb: &TypedBody, v: &Verdict) -> Vec<Found> {
 /// before the check (`fails`), the typed bodies (`typed`, with their verdicts) and the item headers. A lenient error
 /// fails nothing. `CONCORDE_TYPE_ERRORS=<file>` lists every crate's errors there (`list`; `crate_names` by crate).
 #[allow(clippy::too_many_arguments)]
-pub fn of_build<'b>(
+pub fn of_build(
     places: &Places,
     f: &Facts,
     sw: &concorde_ty::solve_cpu::World,
     tcx: &concorde_ty::solve_cpu::Tcx,
     fails: &[(u32, &str)],
-    typed: impl Iterator<Item = (&'b TypedBody, &'b Verdict)>,
+    ordered: &[std::sync::Arc<TypedBody>],
+    verdicts: &[Verdict],
     own: &[u32],
     crate_names: impl FnOnce() -> Vec<String>,
 ) -> Vec<Found> {
     let all = std::env::var_os("CONCORDE_TYPE_ERRORS").is_some();
+    let max_own = own.iter().copied().max().unwrap_or(0);
+    let own_mask: u64 = if !own.is_empty() && max_own < 64 {
+        own.iter().fold(0u64, |m, &k| m | (1u64 << k))
+    } else {
+        0
+    };
+    let own_set: Option<concorde_cpu::FxSet<u32>> =
+        (max_own >= 64 && own.len() > 4).then(|| own.iter().copied().collect());
+    let is_own = |k: u32| -> bool {
+        if own_mask != 0 {
+            k < 64 && (own_mask & (1u64 << k)) != 0
+        } else if let Some(s) = &own_set {
+            s.contains(&k)
+        } else {
+            own.contains(&k)
+        }
+    };
     let krate = |d: u32| f.krate.get(d as usize).copied().unwrap_or(u32::MAX);
     let (mut failing, mut listed) = (vec![], vec![]);
     let mut found = |k: u32, e: Found| {
-        if own.contains(&k) && e.kind & ek::LENIENT == 0 {
+        if is_own(k) && e.kind & ek::LENIENT == 0 {
             failing.push(e.clone());
         }
         if all {
@@ -157,15 +175,22 @@ pub fn of_build<'b>(
         let msg = format!("body not prepared: {why}");
         found(krate(d), Found { def: d, kind: 0, msg, at: None, node: NONE, node_kind: "-" });
     }
-    for (tb, v) in typed {
-        // (A clean body may still carry lenient errors, recorded only for the list.)
+    // Check `Verdict::Clean` FIRST before dereferencing `Arc<TypedBody>` or reading `f.krate` so clean std/dep bodies
+    // (~99.9% of bodies) never cache-miss serially between type check and lowering.
+    for (tb_arc, v) in ordered.iter().zip(verdicts) {
+        if !all && *v == Verdict::Clean {
+            continue;
+        }
+        let tb = &**tb_arc;
         let k = krate(tb.def);
-        if (*v != Verdict::Clean || (all && !tb.errors.is_empty())) && (all || own.contains(&k)) {
+        if (*v != Verdict::Clean || (all && !tb.errors.is_empty())) && (all || is_own(k)) {
             of_body(places, tb, v).into_iter().for_each(|e| found(k, e));
         }
     }
-    for &k in own {
-        of_headers(sw, tcx, f, k, places).into_iter().for_each(|e| found(k, e));
+    if !own.is_empty() {
+        for (k, e) in of_headers(sw, tcx, f, &is_own, places) {
+            found(k, e);
+        }
     }
     if all {
         list(&listed, f, &crate_names());
@@ -217,9 +242,9 @@ fn of_headers(
     sw: &concorde_ty::solve_cpu::World,
     tcx: &concorde_ty::solve_cpu::Tcx,
     f: &Facts,
-    user: u32,
+    is_own: &impl Fn(u32) -> bool,
     places: &Places,
-) -> Vec<Found> {
+) -> Vec<(u32, Found)> {
     use concorde_ty::consts::tf;
     let mut out = vec![];
     // 0: fine, 1: a construct the header lowering left unsupported (lenient: `{unsupported:impl-trait}`, a default
@@ -249,19 +274,20 @@ fn of_headers(
         }
         1
     };
-    let mut push = |d: u32, how: u8, msg: String| {
+    let mut push = |k: u32, d: u32, how: u8, msg: String| {
         let node = sw.defs.get(d as usize).map_or(NONE, |x| x.node);
         let kind = if how == 1 { ek::ERROR_TYPE | ek::LENIENT } else { ek::ERROR_TYPE };
-        out.push(Found { def: d, kind, msg, at: places.arena(node), node: NONE, node_kind: "-" });
+        out.push((k, Found { def: d, kind, msg, at: places.arena(node), node: NONE, node_kind: "-" }));
     };
     for d in 0..sw.defs.len() as u32 {
-        if f.krate.get(d as usize) != Some(&user) {
+        let Some(&k) = f.krate.get(d as usize) else { continue };
+        if !is_own(k) {
             continue;
         }
         let t = sw.ty_of.get(d as usize).copied().unwrap_or(0);
         let how = bad(t);
         if how != 0 {
-            push(d, how, "cannot find a type in this item's signature (an error type)".into());
+            push(k, d, how, "cannot find a type in this item's signature (an error type)".into());
         }
         for pr in sw.preds_of(d) {
             let args_bad = if pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 {
@@ -271,23 +297,24 @@ fn of_headers(
             };
             let how = if pr.kind == concorde_ty::consts::pk::TRAIT && pr.b == NONE { 2 } else { args_bad };
             if how != 0 {
-                push(d, how, "cannot find a type or trait in this item's bounds".into());
+                push(k, d, how, "cannot find a type or trait in this item's bounds".into());
                 break;
             }
         }
     }
     for im in &sw.impls {
-        let no_trait = im.flags & concorde_ty::index::iflag::TRAIT != 0 && im.trait_def == NONE;
-        if f.krate.get(im.def as usize) != Some(&user) {
+        let Some(&k) = f.krate.get(im.def as usize) else { continue };
+        if !is_own(k) {
             continue;
         }
+        let no_trait = im.flags & concorde_ty::index::iflag::TRAIT != 0 && im.trait_def == NONE;
         let how = match bad(im.self_ty) {
             _ if no_trait => 2,
             0 if im.flags & concorde_ty::index::iflag::ERROR != 0 => 2,
             h => h,
         };
         if how != 0 {
-            push(im.def, how, "cannot find a type or trait in this impl's header".into());
+            push(k, im.def, how, "cannot find a type or trait in this impl's header".into());
         }
     }
     out

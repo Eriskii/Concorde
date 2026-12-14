@@ -337,7 +337,7 @@ impl Fx<'_, '_, '_> {
                 if ty == TY_F32 || ty == TY_F64 {
                     let f = val as f64;
                     return Ok(V::Sc(
-                        self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }),
+                        self.konst_for(n, ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }),
                         ty,
                     ));
                 }
@@ -346,7 +346,7 @@ impl Fx<'_, '_, '_> {
                     let v = self.lit128(n).unwrap_or(val as u128);
                     return Ok(V::Sc(self.konst128(v), ty));
                 }
-                Ok(V::Sc(self.konst(ty, val), ty))
+                Ok(V::Sc(self.konst_for(n, ty, val), ty))
             }
             lit::FLOAT => {
                 let ty = tl.sc.ok_or("float literal type")?;
@@ -356,7 +356,7 @@ impl Fx<'_, '_, '_> {
                 if self.is_f16(t) {
                     let b = self.lit_text(n).and_then(|s| crate::quad::float_bits(&s, 10, 5));
                     let b = b.map_or(crate::half::f16_bits(f), |b| b as u16);
-                    return Ok(V::Sc(self.konst(TY_I16, b as u64), TY_I16));
+                    return Ok(V::Sc(self.konst_for(n, TY_I16, b as u64), TY_I16));
                 }
                 if self.is_f128(t) {
                     let b = self.lit_text(n).and_then(|s| crate::quad::float_bits(&s, 112, 15));
@@ -364,7 +364,7 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(self.konst128(b), TY_I128));
                 }
                 let bits = if ty == TY_F32 { lit_f32_bits(self.cx, &self.tb, n, f) } else { f.to_bits() };
-                Ok(V::Sc(self.konst(ty, bits), ty))
+                Ok(V::Sc(self.konst_for(n, ty, bits), ty))
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);

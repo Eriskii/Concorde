@@ -43,9 +43,9 @@ pub const PROMOTED_BIT: u32 = 1 << 30;
 #[derive(Default)]
 pub struct Scratch {
     /// Finished scratch modules, emptied (`recycle`).
-    modules: Vec<ModuleBuf>,
+    pub(crate) modules: Vec<ModuleBuf>,
     /// Interpreter stacks, zeroed (`State::take_stack`).
-    stacks: Vec<Vec<u8>>,
+    pub(crate) stacks: Vec<Vec<u8>>,
     /// Whether the anonymous const `(owner, node)` uses its owner's generic arguments (`anon_is_generic`).
     generic: FxMap<(u32, u32), bool>,
     /// Lowering for const evaluation (a scratch module): `Fx::ceval_intrinsic` lowers the intrinsics whose meaning
@@ -1015,10 +1015,29 @@ impl Cx<'_> {
     /// (`TypeId { data: [*const (); 16 / size_of::<*const ()>()] }`): before a layout, each ADT reachable from `t`
     /// gets its field types with those consts evaluated (signature consts owned by the field), and the layout
     /// engine's shape of it is replaced.
-    pub fn fix_shapes(&mut self, t: u32) -> R<()> {
-        let mut stack = vec![t];
+    pub fn fix_shapes(&mut self, root: u32) -> R<()> {
+        if let Some(cs) = self.sh.clean_shapes.get()
+            && let Some(slot) = cs.get(root as usize)
+            && slot.load(std::sync::atomic::Ordering::Acquire) == 1
+        {
+            return Ok(());
+        }
+        let mut stack = vec![root];
+        let mut any_fixed = false;
         while let Some(t) = stack.pop() {
-            if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() || !self.shapes_seen.insert(t) {
+            if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() {
+                continue;
+            }
+            if !self.shapes_seen.insert(t) {
+                if self.shapes_fixed.contains(&t) {
+                    any_fixed = true;
+                }
+                continue;
+            }
+            if let Some(cs) = self.sh.clean_shapes.get()
+                && let Some(slot) = cs.get(t as usize)
+                && slot.load(std::sync::atomic::Ordering::Acquire) == 1
+            {
                 continue;
             }
             match self.tcx().kind(t) {
@@ -1060,6 +1079,8 @@ impl Cx<'_> {
             }
             let a = match fixed {
                 Some(vs) => {
+                    any_fixed = true;
+                    self.shapes_fixed.insert(t);
                     let na = std::rc::Rc::new(concorde_layout::tycx::Adt { variants: vs, ..(*a).clone() });
                     self.lc.tcx.shapes.insert(t, na.clone());
                     na
@@ -1067,6 +1088,14 @@ impl Cx<'_> {
                 None => a,
             };
             stack.extend(a.variants.iter().flatten().copied());
+        }
+        if any_fixed {
+            self.shapes_fixed.insert(root);
+        }
+        if let Some(cs) = self.sh.clean_shapes.get()
+            && let Some(slot) = cs.get(root as usize)
+        {
+            slot.store(if any_fixed { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

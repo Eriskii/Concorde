@@ -288,17 +288,35 @@ fn tables<
         let syms_fm = sc.spawn(move || {
             let w = wr;
             let _s = span("prepare_world: symbol texts + file map (beside)");
-            (facts_build::sym_texts(&w.0.corpus), file_map(w.0, strips))
+            let syms = facts_build::sym_texts(&w.0.corpus);
+            let sym_of = |t: &str| syms.iter().position(|s| s == t).map_or(u32::MAX, |i| i as u32);
+            let (sym_static, sym_anon) = (sym_of("static"), sym_of("_"));
+            (syms, sym_static, sym_anon, file_map(w.0, strips))
         });
-        let sites_ab = sc.spawn(move || {
+        let impl_s = sc.spawn(move || {
             let dump = dr;
-            let _s = span("prepare_world: impl Trait + assoc bound sites (beside)");
-            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0))
+            let _s = span("prepare_world: impl Trait sites (beside)");
+            synth::impl_trait_sites(dump.0)
         });
-        let sites_ft = sc.spawn(move || {
+        let bound_s = sc.spawn(move || {
             let dump = dr;
-            let _s = span("prepare_world: async, input attr, tait sites (beside)");
-            (tail::async_sites(dump.0), tail::input_attr_sites(dump.0), tait::tait_sites(dump.0))
+            let _s = span("prepare_world: assoc bound sites (beside)");
+            synth::assoc_bound_sites(dump.0)
+        });
+        let input_attrs = sc.spawn(move || {
+            let dump = dr;
+            let _s = span("prepare_world: input attr sites (beside)");
+            tail::input_attr_sites(dump.0)
+        });
+        let sites_atd = sc.spawn(move || {
+            let (w, dump) = (wr, dr);
+            let _s = span("prepare_world: async, tait, deleg, discr sites (beside)");
+            (
+                tail::async_sites(dump.0),
+                tait::tait_sites(dump.0),
+                deleg::find_sites(dump.0, &w.0.ex, &w.0.merged_old),
+                anon::discriminant_sites(dump.0),
+            )
         });
         let facts = sc.spawn(move || {
             let dump = dr;
@@ -326,7 +344,7 @@ fn tables<
             let mut sworld = SWorld::build(dump);
             drop(span_b);
             let span_f = span("prepare_world: wait for facts");
-            let mut facts = facts.join().unwrap();
+            let (mut facts, tuple_ctors) = facts.join().unwrap();
             let st = stability.join().unwrap();
             (facts.unstable, facts.crate_features, facts.crate_edition, facts.legacy_const) =
                 (st.unstable, st.crate_features, st.crate_edition, st.legacy_const);
@@ -338,10 +356,8 @@ fn tables<
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();
-            let (syms, fm) = syms_fm.join().unwrap();
-            facts.syms = syms;
-            let sym_of = |t: &str| facts.syms.iter().position(|s| s == t).map_or(u32::MAX, |i| i as u32);
-            (facts.sym_static, facts.sym_anon) = (sym_of("static"), sym_of("_"));
+            let (syms, sym_static, sym_anon, fm) = syms_fm.join().unwrap();
+            (facts.syms, facts.sym_static, facts.sym_anon) = (syms, sym_static, sym_anon);
             let mut tcx = tcx.join().unwrap();
             drop(sp);
             // What `pick` makes of the defs does not depend on the tail (it adds only stand-in defs of kind 0): made
@@ -357,15 +373,17 @@ fn tables<
             });
             drop(guard);
             let sp = span("prepare_world tail: join sites");
-            let (impl_s, bound_s) = sites_ab.join().unwrap();
-            let (async_sites, input_attrs, tait_s) = sites_ft.join().unwrap();
+            let impl_s = impl_s.join().unwrap();
+            let bound_s = bound_s.join().unwrap();
+            let input_attrs = input_attrs.join().unwrap();
+            let (async_sites, tait_s, deleg_sites, discr_sites) = sites_atd.join().unwrap();
             drop(sp);
             // Before the constructor signatures, which read the field types.
             let sp = span("prepare_world tail: type alias impl Trait");
             tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &tait_s);
             drop(sp);
             let sp = span("prepare_world tail: ctor_sigs");
-            tail::ctor_sigs(&facts, &mut sworld, &mut tcx);
+            tail::ctor_sigs(&facts, &mut sworld, &mut tcx, &tuple_ctors);
             drop(sp);
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &impl_s);
@@ -380,10 +398,11 @@ fn tables<
             drop(sp);
             // After the other signature passes: a delegated fn copies its callee's signature and where-clauses.
             let sp = span("prepare_world tail: fn delegation");
-            deleg::synth_deleg(dump, &w.resolved, &w.ex, &w.merged_old, &mut facts, &mut sworld, &mut tcx);
+            deleg::synth_deleg_sites(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &deleg_sites);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
-            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, threads);
+            facts.sig_consts =
+                anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &discr_sites, threads);
             drop(sp);
             // The interner every check worker, env worker and lowering shard copies: its maps are shared from here on.
             tcx.freeze();

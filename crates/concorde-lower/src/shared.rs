@@ -18,7 +18,7 @@
 //!   prefix are resolved once per build instead of once per shard.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Attribute bits (`Shared::attr_bits`).
 pub mod ab {
@@ -28,6 +28,9 @@ pub mod ab {
     pub const INTRINSIC: u32 = 1 << 2;
     pub const PROMOTABLE: u32 = 1 << 3;
     pub const PANIC_HANDLER: u32 = 1 << 4;
+    /// Leaf-inlining eligibility cached per def (`inline.rs`).
+    pub const LEAF_OK: u32 = 1 << 12;
+    pub const LEAF_KNOWN: u32 = 1 << 13;
     /// The arena's bits are set.
     pub const ARENA: u32 = 1 << 15;
     /// In the header AST (`Cx::item_attr`).
@@ -46,6 +49,9 @@ pub mod ab {
     /// `Cx::track_caller`'s answer (inherited from the trait's method, or an EII declaration's), once it is known.
     pub const TC: u32 = 1 << 27;
     pub const TC_KNOWN: u32 = 1 << 28;
+    /// `#[inline]` / `#[inline(always)]` (excluding `#[inline(never)]`) and `#[cold]`.
+    pub const H_INLINE: u32 = 1 << 29;
+    pub const H_COLD: u32 = 1 << 30;
 
     /// The arena's bit of attribute `name`, if it is one of them.
     pub fn arena(name: &str) -> Option<u32> {
@@ -72,6 +78,8 @@ pub mod ab {
             "global_allocator" => H_GLOBAL_ALLOC,
             "used" => H_USED,
             "link_name" => H_LINK_NAME,
+            "inline" => H_INLINE,
+            "cold" => H_COLD,
             _ => return None,
         })
     }
@@ -87,6 +95,12 @@ pub struct Shared {
     /// The layouts of the types of the shards' common interner prefix (`concorde_layout::LayoutTable`), made when the
     /// shards start.
     pub layouts: OnceLock<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
+    /// Per base type (`t < shared_below`): `0` = unknown, `1` = `fix_shapes` made no edits, `2` = needed fix.
+    pub clean_shapes: OnceLock<Box<[AtomicU8]>>,
+    /// Per base type (`t < shared_below`): `0` = unknown, `1` = `needs_drop == false`, `2` = `needs_drop == true`.
+    pub needs_drop: OnceLock<Box<[AtomicU8]>>,
+    /// 64-stripe shared layout cache for shard-local monomorphized types (`t >= shared_below`) keyed by canonical form.
+    pub canon_layouts: Stripes<concorde_layout::L>,
     /// That prefix (`Cx::shares`).
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
@@ -186,6 +200,9 @@ impl Shared {
             names: (0..n_files).map(|_| OnceLock::new()).collect(),
             eii: OnceLock::new(),
             layouts: OnceLock::new(),
+            clean_shapes: OnceLock::new(),
+            needs_drop: OnceLock::new(),
+            canon_layouts: Stripes::new(),
             prefix: OnceLock::new(),
             consts: Stripes::new(),
             instances: Stripes::new(),

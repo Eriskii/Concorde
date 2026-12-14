@@ -572,43 +572,15 @@ fn inner_attrs(src: &str) -> Vec<String> {
     v
 }
 
-/// The source files of the crate `m` describes, as the loader finds them (its modules with its cfgs, `include!`s
-/// with a literal path), and its `include_str!` / `include_bytes!` data, without the std graph.
+/// The source files (modules + `include!`) and data files (`include_str!` / `include_bytes!`) of the crate `m`
+/// describes, walked directly via `modwalk` (zero `concorde_load::Loader` startup/lex overhead on `.rlib` manifests).
 fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     // Fast path for single-file crates: without `mod` or `include`, the crate has only its root file.
     if !root_src.contains("mod") && !root_src.contains("include") {
         return Ok((vec![m.root.clone()], vec![]));
     }
-    let library = format!("{}/lib/rustlib/src/rust/library", sysroot());
-    let mut opts = concorde_load::LoadOptions::new(library);
-    opts.std = false;
-    opts.user = Some(concorde_load::UserCrate {
-        name: m.name.clone(),
-        root: m.root.clone(),
-        edition: m.edition,
-        debug: false,
-        features: vec![],
-        cfgs: m.cfgs.clone(),
-    });
-    // Single-threaded loader (0 worker threads spawned): Cargo already parallelizes across crates.
-    let loader = concorde_load::Loader::new(1)?;
-    match loader.load(opts) {
-        Ok(ld) => {
-            let files = ld.files.iter().map(|f| f.path.clone()).collect();
-            let data = ld.data.iter().map(|d| d.path.clone()).collect();
-            Ok((files, data))
-        }
-        // Missing `#[cfg(test)]` / `#[test]` fixtures (e.g. `ruzstd`'s unshipped test corpus) or cfg-gated modules
-        // must never fail `.rlib` manifest creation: fall back to walking existing module files for dep-info.
-        Err(_) => {
-            let include_tests = m.cfgs.iter().any(|c| c == "test");
-            let files = crate::modwalk::crate_files_filtered(&m.root, include_tests)
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect();
-            Ok((files, vec![]))
-        }
-    }
+    let include_tests = m.cfgs.iter().any(|c| c == "test");
+    Ok(crate::modwalk::crate_files_with_data(&m.root, Some(root_src), include_tests))
 }
 
 /// A Makefile-style dep-info file, as rustc writes it: one rule per output naming every source, then an empty rule per

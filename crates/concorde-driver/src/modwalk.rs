@@ -121,11 +121,13 @@ fn is_cfg_test_attr(t: &[Tok<'_>], at: usize) -> bool {
     false
 }
 
-/// The files the `mod name;` items of a file with text `src` name (`dir`: where its own module's children live), each
-/// with the directory of its children. When `include_tests` is false, `#[cfg(test)]` modules are skipped.
-fn children(dir: &Path, src: &str, include_tests: bool) -> Vec<(PathBuf, PathBuf)> {
+/// The source files (`mod name;`, `include!("...")`) and data files (`include_str!("...")`, `include_bytes!("...")`)
+/// named by a file with text `src` (`file_dir`: the file's parent directory, for `include*!` paths; `mod_dir`: where
+/// its own module's children live). When `include_tests` is false, `#[cfg(test)]` modules are skipped.
+fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) {
     let t = tokens(src);
     let mut out = vec![];
+    let mut data = vec![];
     // The directories of the inline modules around the current token, and the brace depth each was opened at.
     let mut inline: Vec<(PathBuf, usize)> = vec![];
     let mut depth = 0usize;
@@ -153,6 +155,25 @@ fn children(dir: &Path, src: &str, include_tests: bool) -> Vec<(PathBuf, PathBuf
                     cfg_test = true;
                 }
             }
+            Tok::Word(w @ ("include" | "include_str" | "include_bytes"))
+                if t.get(i + 1) == Some(&Tok::Punct(b'!')) =>
+            {
+                if let (Some(Tok::Punct(open)), Some(Tok::Str(rel)), Some(Tok::Punct(close))) =
+                    (t.get(i + 2), t.get(i + 3), t.get(i + 4))
+                    && matches!((*open, *close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
+                {
+                    let p = file_dir.join(rel);
+                    if p.is_file() {
+                        if *w == "include" {
+                            let here = inline.last().map_or(mod_dir, |x| x.0.as_path());
+                            out.push((p, here.to_path_buf()));
+                        } else {
+                            data.push(p);
+                        }
+                    }
+                    i += 4;
+                }
+            }
             Tok::Word("mod") => {
                 if let Some(Tok::Word(name)) = t.get(i + 1) {
                     if cfg_test && !include_tests {
@@ -178,7 +199,7 @@ fn children(dir: &Path, src: &str, include_tests: bool) -> Vec<(PathBuf, PathBuf
                         continue;
                     }
                     let name = name.strip_prefix("r#").unwrap_or(name);
-                    let here = inline.last().map_or(dir, |x| x.0.as_path());
+                    let here = inline.last().map_or(mod_dir, |x| x.0.as_path());
                     match t.get(i + 2) {
                         Some(Tok::Punct(b';')) => {
                             let found = match path_attr {
@@ -221,7 +242,7 @@ fn children(dir: &Path, src: &str, include_tests: bool) -> Vec<(PathBuf, PathBuf
         }
         i += 1;
     }
-    out
+    (out, data)
 }
 
 /// The crate's files from its root `root`: the root first, then its modules' files (including `#[cfg(test)]` modules),
@@ -234,13 +255,39 @@ pub fn crate_files(root: &Path) -> Vec<(PathBuf, String)> {
 /// manifests / dep-info). Missing non-root module files are skipped gracefully without failing.
 pub fn crate_files_filtered(root: &Path, include_tests: bool) -> Vec<(PathBuf, String)> {
     let Ok(src) = std::fs::read_to_string(root) else { return vec![] };
+    walk_crate(root, src, include_tests).0
+}
+
+/// Lists the crate's source files (modules + `include!`) and data files (`include_str!`/`include_bytes!`) for `.d`
+/// dep-info without invoking `concorde_load::Loader`. Reuses `root_src` when already read by the caller.
+pub fn crate_files_with_data(root: &Path, root_src: Option<&str>, include_tests: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let src = match root_src {
+        Some(s) => s.to_string(),
+        None => match std::fs::read_to_string(root) {
+            Ok(s) => s,
+            Err(_) => return (vec![], vec![]),
+        },
+    };
+    let (files, data) = walk_crate(root, src, include_tests);
+    (files.into_iter().map(|(p, _)| p).collect(), data)
+}
+
+fn walk_crate(root: &Path, root_src: String, include_tests: bool) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
     let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let mut out = vec![(root.to_path_buf(), src)];
+    let mut out = vec![(root.to_path_buf(), root_src)];
+    let mut data = vec![];
     let mut queue = vec![(0usize, dir)];
     let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    let mut seen_data: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
     seen.insert(root.to_path_buf());
-    while let Some((idx, dir)) = queue.pop() {
-        let next = children(&dir, &out[idx].1, include_tests);
+    while let Some((idx, mod_dir)) = queue.pop() {
+        let file_dir = out[idx].0.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let (next, next_data) = children(&file_dir, &mod_dir, &out[idx].1, include_tests);
+        for d in next_data {
+            if seen_data.insert(d.clone()) {
+                data.push(d);
+            }
+        }
         for (f, d) in next {
             if out.len() >= MAX_FILES || !seen.insert(f.clone()) {
                 continue;
@@ -252,7 +299,7 @@ pub fn crate_files_filtered(root: &Path, include_tests: bool) -> Vec<(PathBuf, S
             }
         }
     }
-    out
+    (out, data)
 }
 
 #[cfg(test)]
@@ -321,6 +368,31 @@ mod tests {
             .collect();
         with_test.sort();
         assert_eq!(with_test, ["lib.rs", "real.rs", "tests/mod.rs"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tracks_include_sources_and_data_files() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let root_src = "mod sub;\ninclude!(\"inc.rs\");\nconst B: &[u8] = include_bytes!(\"missing.bin\");\n";
+        std::fs::write(d.join("lib.rs"), root_src).unwrap();
+        std::fs::write(d.join("inc.rs"), "mod from_inc;\nconst S: &str = include_str!(\"hello.txt\");\n").unwrap();
+        std::fs::write(d.join("from_inc.rs"), "").unwrap();
+        std::fs::write(d.join("hello.txt"), "hi").unwrap();
+        std::fs::write(d.join("sub.rs"), "mod leaf;\nconst D: &[u8] = include_bytes!(\"blob.bin\");\n").unwrap();
+        std::fs::write(d.join("sub/leaf.rs"), "").unwrap();
+        std::fs::write(d.join("blob.bin"), [1u8, 2, 3]).unwrap();
+        let (files, data) = crate_files_with_data(&d.join("lib.rs"), Some(root_src), false);
+        let mut files: Vec<String> =
+            files.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
+        files.sort();
+        let mut data: Vec<String> =
+            data.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
+        data.sort();
+        assert_eq!(files, ["from_inc.rs", "inc.rs", "lib.rs", "sub.rs", "sub/leaf.rs"]);
+        assert_eq!(data, ["blob.bin", "hello.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

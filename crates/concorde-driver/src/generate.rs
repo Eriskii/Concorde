@@ -113,6 +113,24 @@ pub(crate) fn generate(
     Ok((kept, typed_out))
 }
 
+/// Drops `world`, `sworld`, and `teardown` in parallel on scoped threads (used when borrowck overlapped across
+/// `codegen` and kept `world`/`sworld` live until after `codegen` finished).
+pub(crate) fn drop_all_parallel(
+    threads: usize,
+    world: concorde_front::World,
+    sworld: concorde_ty::solve_cpu::World,
+    teardown: Teardown,
+) {
+    let (_gpu, rest) = world.into_parts();
+    let drop_rest = DropRest(rest);
+    let Teardown { bodies, fn_by_tok } = teardown;
+    std::thread::scope(|scope| {
+        drop_bodies_parallel(bodies, threads, scope);
+        scope.spawn(move || drop_rest.free());
+        scope.spawn(move || drop((sworld, fn_by_tok)));
+    });
+}
+
 /// Code generation, link and signature of the `lowered` module into `cfg.out`, with the scoreboard's account of
 /// lowering's stubs and of what the back end rejected (`undo`: what it changed in the module is recorded, for a later
 /// lowering that starts from it). Drains any back-end `awake` lease concurrently with codegen and releases the GPU
@@ -174,8 +192,17 @@ pub(crate) fn codegen(
                 crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;
             let t_imports = ms(t);
             let mut runs = vec![];
-            let (cg_rej, used_gpu) =
-                crate::codegen::compile(m, &cfg.out, ls, paths, cfg.keep_going, &mut runs, gpu, undo)?;
+            let (cg_rej, used_gpu) = crate::codegen::compile(
+                m,
+                &cfg.out,
+                ls,
+                paths,
+                cfg.keep_going,
+                &mut runs,
+                gpu,
+                undo,
+                crate::codegen::on_gpu_for(cfg.build_script),
+            )?;
             rejected.extend(cg_rej);
             Ok::<_, String>((rejected, t_imports, runs, used_gpu))
         };

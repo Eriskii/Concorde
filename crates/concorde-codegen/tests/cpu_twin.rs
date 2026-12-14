@@ -994,3 +994,121 @@ fn far_calls_and_threshold_promotion_identical_and_run() {
     cpu_far_strip.compile(&lp, &cp).unwrap();
     assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "far_lpad_strip: GPU vs CPU differ");
 }
+
+/// Store-to-load register forwarding (`str x0/w0, [sp, #S]` -> `ldr x0/w0, [sp, #S]`): must elide redundant loads
+/// across chained ops (including `OP_CONST`, `OP_COPY`, `OP_ADDI`, `OP_ARG`, `OP_JMP_EQ`, and 32-bit `OP_NOT`
+/// non-forwarding guard), suppress forwarding at block heads, shrink `.text` strictly below raw stencil sums, and
+/// stay byte-identical between GPU and CPU (whole and stripped).
+#[test]
+fn store_to_load_forwarding_shrinks_text_and_matches_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::{
+        OP_ADD, OP_ADDI, OP_ARG, OP_CALL, OP_COPY, OP_JMP_EQ, OP_NOT, OP_RETVAL, OP_ZEXT, TY_I32, TY_I64, TY_PTR,
+    };
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let helper = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // `helper(x: i64) -> i64`: `((x + 5) + (x + 5))` via chained `OP_ADDI -> OP_COPY -> OP_ADD -> OP_RETI`.
+    {
+        let mut b = FuncBuilder::new(&mut m, helper, 0);
+        let x = b.param(TY_I64, 0); // str x0, [sp, #x]
+        let y = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, y, x, 5); // skips ldr x0, [sp, #x]
+        let z = b.slot(TY_I64);
+        b.op(OP_COPY, TY_I64, 0, z, y, 0); // skips ldr x0, [sp, #y]
+        let sum = b.bin_new(OP_ADD, TY_I64, z, y); // skips ldr x0, [sp, #z], keeps ldr x1, [sp, #y]
+        b.ret_val(TY_I64, sum); // skips ldr x0, [sp, #sum]
+        b.finish();
+    }
+    // `main`: exercises chained 64-bit forwarding (`CONST -> COPY -> ARG`), block-head suppression (branch jumping to
+    // a consumer whose preceding op writes the same slot with a DIFFERENT value), and 32-bit `OP_NOT -> OP_ZEXT`
+    // (must NOT forward `orn x0, xzr, x0`'s high 32 ones into `u64`!).
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let c16 = b.konst_new(TY_I64, 16);
+        let c16_copy = b.slot(TY_I64);
+        b.op(OP_COPY, TY_I64, 0, c16_copy, c16, 0);
+        b.op(OP_ARG, TY_I64, 0, 0, c16_copy, 0); // 0 words!
+        b.op(OP_CALL, TY_I64, 0, 0, helper.0, 0);
+        let got = b.slot(TY_I64);
+        b.op(OP_RETVAL, TY_I64, 0, got, 0, 0);
+        let want42 = b.konst_new(TY_I64, 42);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got, want42, ok1);
+        b.trap();
+        b.place(ok1);
+
+        // Block-head guard: jump around a dead write to `slot_v` that sets `x0 = 999`; at `target`, `slot_v` holds 7!
+        let slot_v = b.konst_new(TY_I64, 7);
+        let target = b.new_block();
+        b.br(target);
+        let _clobber = b.konst_new(TY_I64, 999);
+        // Overwrite `slot_v` on the unexecuted path so `prev.d == slot_v` right before `target`:
+        b.op(OP_ADDI, TY_I64, 0, slot_v, _clobber, 0);
+        b.place(target);
+        let read_v = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, read_v, slot_v, 0); // MUST NOT forward (block head!)
+        let want7 = b.konst_new(TY_I64, 7);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, read_v, want7, ok2);
+        b.trap();
+        b.place(ok2);
+
+        // 32-bit `OP_NOT` (`orn x0, xzr, x0`) -> `OP_ZEXT` to `u64`: upper 32 bits must be 0, NOT 0xFFFF_FFFF!
+        let z32 = b.konst_new(TY_I32, 0);
+        let n32 = b.slot(TY_I32);
+        b.op(OP_NOT, TY_I32, 0, n32, z32, 0);
+        let z64 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I32 as u16, z64, n32, 0);
+        let want_u32_max = b.konst_new(TY_I64, u32::MAX as u64);
+        let ok3 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, z64, want_u32_max, ok3);
+        b.trap();
+        b.place(ok3);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+
+    let raw_words: u32 = {
+        let sc = StencilCheck::new();
+        m.ops().iter().map(|op| sc.op_words(op)).sum()
+    };
+    let (g, c) = dirs();
+    let tm = cpu.compile(&m, &format!("{c}/fwd_ref")).unwrap();
+    let actual_words = (tm.text_bytes / 4) as u32;
+    assert!(
+        actual_words + 6 <= raw_words,
+        "expected >= 6 forwarded loads elided, got raw={raw_words} actual={actual_words}"
+    );
+    let (path, _) = both(&ctx, &be, &cpu, &m, "fwd_whole").expect("fwd_whole compiles");
+    assert!(codesign_ok(&path), "fwd_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "fwd_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/fwd_strip"), format!("{c}/fwd_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "fwd_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "fwd_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "fwd_strip: ok={ok} out={out:?}");
+}

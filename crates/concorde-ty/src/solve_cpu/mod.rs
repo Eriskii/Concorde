@@ -17,6 +17,7 @@ pub mod goal;
 mod opaque;
 pub mod oracle;
 mod resolve;
+mod shared_cache;
 pub mod solver;
 mod stats;
 mod step_cand;

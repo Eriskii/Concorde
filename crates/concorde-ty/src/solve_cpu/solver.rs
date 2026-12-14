@@ -8,6 +8,7 @@
 
 use super::consts::{MAX_DEPTH, STEP_BUDGET};
 use super::goal::*;
+use super::shared_cache::{SharedEntry, SharedKey};
 use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
@@ -421,8 +422,102 @@ impl<'w> Solver<'w> {
         Some(Solution { ans, vars, taint })
     }
 
+    /// Build-wide cache key for a base-only canonical root goal (`None` if custom budget, solver-local env, or any
+    /// non-base type appears in `canon`).
+    #[inline]
+    fn shared_key(&self, w0: u32, env: u32, canon: &[u32]) -> Option<SharedKey> {
+        if self.cfg.step_budget != STEP_BUDGET
+            || self.cfg.max_depth != MAX_DEPTH
+            || canon.len() > 4
+            || (env != 0 && env as usize > self.table.envs.len())
+            || !canon.iter().all(|&e| self.tcx.is_base_ty(e))
+        {
+            return None;
+        }
+        let mut elems = [UNSET; 4];
+        elems[..canon.len()].copy_from_slice(canon);
+        Some(SharedKey {
+            world: self.w as *const World as usize,
+            env_ptr: if env == 0 { 0 } else { self.table.envs.as_ptr() as usize },
+            w0,
+            env,
+            krate: self.cur_krate.unwrap_or(u32::MAX),
+            len: canon.len() as u32,
+            elems,
+        })
+    }
+
+    #[inline]
+    fn shared_get(&mut self, sk: &SharedKey) -> Option<(Answer, u32)> {
+        let e = self.tcx.shared_goals.get(sk)?;
+        let mut ans = e.ans;
+        if e.args_inline_len != u8::MAX {
+            ans.args = self.tcx.intern_list(&e.args_inline[..e.args_inline_len as usize]);
+        }
+        if e.binds_inline_len != u8::MAX {
+            ans.binds = self.tcx.intern_list(&e.binds_inline[..e.binds_inline_len as usize]);
+        }
+        Some((ans, e.taint))
+    }
+
+    #[inline]
+    fn pack_shared_list(&self, l: u32) -> Option<(u32, [u32; 4], u8)> {
+        if self.tcx.is_base_list(l) {
+            return Some((l, [0; 4], u8::MAX));
+        }
+        let s = self.tcx.list(l);
+        if s.len() > 4 || !s.iter().all(|&e| self.tcx.is_base_ty(e)) {
+            return None;
+        }
+        let mut inline = [0u32; 4];
+        inline[..s.len()].copy_from_slice(s);
+        Some((0, inline, s.len() as u8))
+    }
+
+    fn shared_put(&self, sk: SharedKey, mut ans: Answer, taint: u32, cyc: bool) {
+        if cyc
+            || ans.flags & af::CYCLE != 0
+            || ans.status == Status::None
+            || (ans.status == Status::Err && matches!(ans.why, Why::Overflow | Why::Depth))
+            || !self.tcx.is_base_ty(ans.term)
+        {
+            return;
+        }
+        let Some((args_id, args_inline, args_inline_len)) = self.pack_shared_list(ans.args) else { return };
+        let Some((binds_id, binds_inline, binds_inline_len)) = self.pack_shared_list(ans.binds) else { return };
+        ans.args = args_id;
+        ans.binds = binds_id;
+        self.tcx.shared_goals.insert(
+            sk,
+            SharedEntry { ans, taint, args_inline, args_inline_len, binds_inline, binds_inline_len },
+        );
+    }
+
+    fn record_shared_hit(&mut self, key: Key, ans: Answer, taint: u32) -> u32 {
+        if let Some(&g) = self.cache.get(&key)
+            && self.nodes[g as usize].st == St::Done
+        {
+            return g;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            key,
+            st: St::Done,
+            ans,
+            work: Work::None,
+            child_rounds: 0,
+            rounds: 1,
+            cyc: false,
+            root: self.cur_root,
+            taint,
+        });
+        self.cache.insert(key, id);
+        id
+    }
+
     fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
-        let rk = Self::raw_key(op << 24 | def & 0xFF_FFFF, env, elems);
+        let w0 = op << 24 | def & 0xFF_FFFF;
+        let rk = Self::raw_key(w0, env, elems);
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
@@ -431,7 +526,26 @@ impl<'w> Solver<'w> {
         // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
         let env = self.env_with_opaques(env, &canon);
         let list = self.tcx.intern_list(&canon);
-        let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
+        let key = Key([w0, list, env, 0]);
+        let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
+        let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
+        if let Some(ref k) = sk
+            && let Some((ans, taint)) = self.shared_get(k)
+        {
+            self.cur_root += 1;
+            self.stats.root_hits += 1;
+            let g = self.record_shared_hit(key, ans, taint);
+            if let Some(rk) = rk {
+                self.raw.insert(rk, (g, vars.clone()));
+            }
+            self.last_taint = taint;
+            return Solution { ans, vars, taint };
+        }
+        let g = self.drive(key);
+        if let Some(sk) = sk {
+            let n = &self.nodes[g as usize];
+            self.shared_put(sk, n.ans, n.taint, n.cyc);
+        }
         if let Some(k) = rk {
             self.raw.insert(k, (g, vars.clone()));
         }
@@ -456,13 +570,32 @@ impl<'w> Solver<'w> {
 
     /// Normalizes every alias in `ty`.
     pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
-        let rk = Self::raw_key(op::NORM << 24, env, &[ty]);
+        let w0 = op::NORM << 24;
+        let rk = Self::raw_key(w0, env, &[ty]);
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
         let (canon, vars) = self.tcx.canonicalize(&[ty]);
         let env = self.env_with_opaques(env, &canon);
-        let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
+        let key = Key([w0, canon[0], env, 0]);
+        let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
+        let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
+        if let Some(ref k) = sk
+            && let Some((ans, taint)) = self.shared_get(k)
+        {
+            self.cur_root += 1;
+            self.stats.root_hits += 1;
+            let g = self.record_shared_hit(key, ans, taint);
+            if let Some(rk) = rk {
+                self.raw.insert(rk, (g, vars.clone()));
+            }
+            return Solution { ans, vars, taint };
+        }
+        let g = self.drive(key);
+        if let Some(sk) = sk {
+            let n = &self.nodes[g as usize];
+            self.shared_put(sk, n.ans, n.taint, n.cyc);
+        }
         if let Some(k) = rk {
             self.raw.insert(k, (g, vars.clone()));
         }
@@ -520,5 +653,91 @@ impl<'w> Solver<'w> {
     /// The `term` of a projection or norm solution in the caller's variable numbering.
     pub fn term(&mut self, s: &Solution) -> u32 {
         self.tcx.uncanon(s.ans.term, &s.vars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::{NONE, tk, ty};
+    use crate::interner::TyView;
+    use crate::solve_cpu::consts::lk;
+    use crate::solve_cpu::world::{DefInfo, ImplRec};
+    use concorde_resolve::consts::dk;
+
+    #[test]
+    fn shared_goal_cache_shares_base_goals_and_isolates_krate() {
+        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0]; // u8
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let u8_ty = ty::UINT0;
+        let args_u8 = tcx.intern_list(&[u8_ty]);
+        tcx.freeze();
+
+        let u8_simp = super::super::assemble::simp_of(&tcx, u8_ty);
+        // Defs: 0 mod, 1 trait Sized, 2 trait MyTr, 3 impl MyTr for u8 (in crate 1).
+        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        let defs = vec![def(dk::MOD, NONE), def(dk::TRAIT, 0), def(dk::TRAIT, 0), def(dk::IMPL, 0)];
+        let n = defs.len();
+        let mut lang = vec![0u8; n];
+        lang[1] = lk::SIZED as u8;
+        let mut tseg = vec![[0, NONE, 0]; n];
+        tseg[2] = [0, NONE, 1];
+        let mut w = World {
+            defs,
+            gen_total: vec![0, 1, 1, 0],
+            gen_own: vec![0; n],
+            lang,
+            dflags: vec![0; n],
+            ty_of: vec![0; n],
+            pred_first: vec![0; n],
+            pred_count: vec![0; n],
+            impls: vec![ImplRec {
+                def: 3,
+                trait_def: 2,
+                self_ty: u8_ty,
+                flags: 0,
+                simp: u8_simp,
+                tref: args_u8,
+                node: 0,
+                reservation: false,
+            }],
+            impl_krate: vec![1],
+            // Bitset per crate: crate 0 sees only crate 0 (bit 0); crate 1 sees crates 0 and 1 (bits 0..1).
+            crate_deps: vec![vec![0b01u64], vec![0b11u64]],
+            impl_trait: vec![NONE, NONE, NONE, 2],
+            tent: vec![[2, u8_simp, 0]],
+            tseg,
+            ..Default::default()
+        };
+        w.lang_def[lk::SIZED as usize - 1] = 1;
+
+        // Two frozen clones share the 64-stripe `SharedGoalCache`: s1 solves `u8: Sized`, s2 hits cache directly.
+        let mut s1 = Solver::new(&w, tcx.clone());
+        let mut s2 = Solver::new(&w, tcx.clone());
+        let r1 = s1.eval(1, &[u8_ty], 0);
+        assert_eq!(r1.ans.status, Status::Ok);
+        assert_eq!(s1.stats.root_hits, 0);
+        assert!(s1.stats.goals > 0);
+
+        let r2 = s2.eval(1, &[u8_ty], 0);
+        assert_eq!(r2.ans, r1.ans);
+        assert_eq!(s2.stats.root_hits, 1);
+        assert_eq!(s2.stats.goals, 0);
+
+        // Crate visibility isolation: crate 1 sees `impl MyTr for u8` (Ok), crate 0 does not (No).
+        s1.set_krate(Some(1));
+        assert_eq!(s1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        s2.set_krate(Some(0));
+        assert_eq!(s2.eval(2, &[u8_ty], 0).ans.status, Status::No);
+        let mut s3 = Solver::new(&w, tcx.clone());
+        s3.set_krate(Some(1));
+        assert_eq!(s3.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(s3.stats.goals, 0);
+
+        // Non-base type interned privately on s1 is never cached into `SharedGoalCache`.
+        let priv_ty = s1.tcx.mk(tk::SLICE, u8_ty, 0);
+        assert!(!s1.tcx.is_base_ty(priv_ty));
+        assert_eq!(s1.eval(1, &[priv_ty], 0).ans.status, Status::No);
     }
 }

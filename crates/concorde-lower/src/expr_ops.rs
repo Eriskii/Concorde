@@ -88,7 +88,7 @@ impl Fx<'_, '_, '_> {
             }
             if let Some(fty) = self.cx.tfloat(t) {
                 let a = self.sc(v, fty)?;
-                let d = self.tmp(fty);
+                let d = self.take_sc_dest(n, fty);
                 self.b.op(OP_FNEG, fty, 0, d, a, 0);
                 return Ok(V::Sc(d, fty));
             }
@@ -99,13 +99,13 @@ impl Fx<'_, '_, '_> {
                 let pb = self.panic_block("panic_const::panic_const_neg_overflow", &[]);
                 self.b.jmp_cmp(OP_JMP_EQ, ty, a, mn, pb);
             }
-            let d = self.tmp(ty);
+            let d = self.take_sc_dest(n, ty);
             self.b.op(OP_NEG, ty, 0, d, a, 0);
             return Ok(V::Sc(d, ty));
         }
         let (ty, _) = self.cx.tint(t).ok_or("`!` of a non-integer")?;
         let a = self.sc(v, ty)?;
-        let d = self.tmp(ty);
+        let d = self.take_sc_dest(n, ty);
         if self.cx.tkind(t) == tk::BOOL {
             let one = self.konst(TY_I8, 1);
             self.b.bin(OP_XOR, TY_I8, d, a, one);
@@ -138,6 +138,10 @@ impl Fx<'_, '_, '_> {
 
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
     pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
+        self.arith_into(op, lt, l, rt, r, None)
+    }
+
+    fn arith_into(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot, dst: Option<Slot>) -> R<V> {
         if self.is_f16(lt) {
             return self.arith_f16(op, l, r);
         }
@@ -156,13 +160,13 @@ impl Fx<'_, '_, '_> {
                     self.b.op(OP_ARGF, fty, 0, 0, l, 0);
                     self.b.op(OP_ARGF, fty, 1, 0, r, 0);
                     self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
-                    let d = self.tmp(fty);
+                    let d = dst.unwrap_or_else(|| self.tmp(fty));
                     self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
                     return Ok(V::Sc(d, fty));
                 }
                 _ => return Err("float operator".into()),
             };
-            let d = self.tmp(fty);
+            let d = dst.unwrap_or_else(|| self.tmp(fty));
             self.b.bin(code, fty, d, l, r);
             return Ok(V::Sc(d, fty));
         }
@@ -170,7 +174,7 @@ impl Fx<'_, '_, '_> {
         if ty == TY_I128 && matches!(op, k::B_ADD | k::B_SUB | k::B_MUL | k::B_DIV | k::B_REM) {
             return self.arith128(op, signed, l, r);
         }
-        let d = self.tmp(ty);
+        let d = dst.unwrap_or_else(|| self.tmp(ty));
         match op {
             // Without overflow checks (`Cx::ovf`): wrapping.
             k::B_ADD | k::B_SUB | k::B_MUL if ty != TY_I128 && !self.cx.ovf => {
@@ -283,14 +287,18 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn compare(&mut self, op: u32, t: u32, l: Slot, r: Slot) -> R<V> {
+        self.compare_into(op, t, l, r, None)
+    }
+
+    fn compare_into(&mut self, op: u32, t: u32, l: Slot, r: Slot, dst: Option<Slot>) -> R<V> {
         if self.is_f16(t) {
             let (a, b) = (self.half_to(l, TY_F32), self.half_to(r, TY_F32));
-            return self.compare(op, concorde_ty::consts::ty::FLOAT0 + 1, a, b);
+            return self.compare_into(op, concorde_ty::consts::ty::FLOAT0 + 1, a, b, dst);
         }
         if self.is_f128(t) {
             return self.compare_f128(op, l, r);
         }
-        let d = self.tmp(TY_I8);
+        let d = dst.unwrap_or_else(|| self.tmp(TY_I8));
         if let Some(fty) = self.cx.tfloat(t) {
             let code = match op {
                 k::B_EQ => OP_FCMP_EQ,
@@ -367,24 +375,26 @@ impl Fx<'_, '_, '_> {
         let rty = self.tl(rt)?.sc.ok_or("scalar")?;
         let (l, r) = (self.sc(lv, sty)?, self.sc(rv, rty)?);
         if (k::B_EQ..=k::B_GE).contains(&op) {
-            return self.compare(op, lt, l, r);
+            let dst = self.take_sc_dest_opt(n, TY_I8);
+            return self.compare_into(op, lt, l, r, dst);
         }
+        let dst = self.take_sc_dest_opt(n, sty);
         // An operator on a generic operand (`a + b` with `T: Add`, here `T = u8`) is a call of `<u8 as Add>::add` in
         // rustc's MIR, whose `#[rustc_inherit_overflow_checks]` takes the instantiating crate's overflow checks
         // (`Cx::inherit_ctx`), not those of the crate that defines this fn.
         let raw = self.tb.ty[kids[0] as usize];
         if raw != 0 && !self.cx.is_scalar_ty(raw) {
             let own = std::mem::replace(&mut self.cx.ovf, self.cx.user_ovf != self.cx.inh_ctx);
-            let v = self.arith(op, lt, l, rt, r);
+            let v = self.arith_into(op, lt, l, rt, r, dst);
             self.cx.ovf = own;
             return v;
         }
-        self.arith(op, lt, l, rt, r)
+        self.arith_into(op, lt, l, rt, r, dst)
     }
 
     /// `l && r`, `l || r`. Each operand is a terminating scope (rustc): its temporaries are dropped right after it.
-    fn short_circuit(&mut self, _n: u32, is_and: bool, l: u32, r: u32) -> R<V> {
-        let res = self.tmp(TY_I8);
+    fn short_circuit(&mut self, n: u32, is_and: bool, l: u32, r: u32) -> R<V> {
+        let res = self.take_sc_dest(n, TY_I8);
         let mark = self.temps.len();
         let (lv, _) = self.expr_t(l)?;
         let ls = self.sc(lv, TY_I8)?;

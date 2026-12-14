@@ -99,17 +99,22 @@ impl Expander {
         false
     }
 
-    /// The proc macro behind the stub macro `m`, if it is one.
-    pub(crate) fn pm_decl(&self, m: u32) -> Option<PmDecl> {
+    /// Borrows the proc-macro declaration behind stub macro `m` without allocating or cloning.
+    pub(crate) fn pm_decl_ref(&self, m: u32) -> Option<&PmDecl> {
         let pm = self.pm.as_ref()?;
         let info = self.macros.get(m as usize)?;
         let decls = pm.crates.get(&info.crate_id)?;
-        let name = self.sym_text(info.name);
-        decls.iter().find(|d| d.name == name).cloned()
+        let name = self.syms.text(&self.src, info.name);
+        decls.iter().find(|d| d.name.as_bytes() == name)
+    }
+
+    /// The proc macro behind the stub macro `m`, if it is one.
+    pub(crate) fn pm_decl(&self, m: u32) -> Option<PmDecl> {
+        self.pm_decl_ref(m).cloned()
     }
 
     pub(crate) fn pm_is(&self, m: u32) -> bool {
-        self.pm.is_some() && self.pm_decl(m).is_some()
+        self.pm_decl_ref(m).is_some()
     }
 
     /// The hygiene contexts of one expansion of `m` called at token `call_tok` (`CTXS` of them: mixed site, def
@@ -404,7 +409,7 @@ impl Expander {
                     continue;
                 }
                 if let Some(m) = self.resolve_path(n as u32, &segs, global)
-                    && self.pm_decl(m).is_some_and(|d| d.kind == ATTR)
+                    && self.pm_decl_ref(m).is_some_and(|d| d.kind == ATTR)
                 {
                     return Some((c as u32, m, (lo, hi), entry));
                 }

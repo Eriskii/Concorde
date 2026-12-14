@@ -295,11 +295,17 @@ pub struct Fx<'c, 'a, 'm> {
     /// block, `if`, `match` or loop, or a call's result is made there instead of in an object of its own that is then
     /// copied (`take_dest`).
     pub dest: Option<(u32, Pl, u32)>,
+    /// Scalar destination slot (`expr_dest` for alias-free `Base::Fr` scalars): `(node, slot, ir_ty)`.
+    pub sc_dest: Option<(u32, Slot, u8)>,
     /// The result place of the call being emitted (`call_node`: its arguments are evaluated): (result type, place).
     /// The call's callee writes its result there (`emit_call`).
     pub sret_dst: Option<(u32, Pl)>,
+    /// The 8-byte scalar result slot of the call being emitted (`final_call` -> `emit_call` / `try_inline_leaf`).
+    pub sc_call_dst: Option<(u32, Slot)>,
     /// Call arguments built in the copy the callee owns (`eval_args`): `emit_call` passes them without another copy.
     pub built_args: Vec<Pl>,
+    /// Active leaf-inlined callee defs (`inline.rs`: guards against recursion and caps depth <= 3).
+    pub inline_stack: Vec<u32>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -397,8 +403,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             terminate: [None; 2],
             coro,
             dest: None,
+            sc_dest: None,
             sret_dst: None,
+            sc_call_dst: None,
             built_args: vec![],
+            inline_stack: vec![],
         }
     }
 

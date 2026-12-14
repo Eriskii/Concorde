@@ -21,8 +21,9 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 
 /// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
 /// traits in scope (`scope_traits_all`), the stability facts (`stability`) and the tables of `facts_world`, which the
-/// caller computes on other threads and after the solver world.
-pub fn facts(d: &Dump<'_>) -> Facts {
+/// caller computes on other threads and after the solver world. Also returns the def ids of tuple structs and tuple
+/// variants (`f.ctor[id] == 1`) so `tail::ctor_sigs` visits only those defs instead of scanning all defs.
+pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
     let n = d.defs.len();
     let mut parents = Vec::with_capacity(n);
     let mut names = Vec::with_capacity(n);
@@ -63,6 +64,7 @@ pub fn facts(d: &Dump<'_>) -> Facts {
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     f.has_self = has_self_all(d, head, size);
     let mut pos_in: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 12, Default::default());
+    let mut tuple_ctors: Vec<u32> = Vec::with_capacity(n / 32);
     for def in &d.defs {
         let id = def.id;
         match def.kind {
@@ -70,6 +72,7 @@ pub fn facts(d: &Dump<'_>) -> Facts {
                 let fl = concorde_syntax::ast::flags_of(head[def.node as usize]);
                 // A struct or variant is tuple/named by its flags (variants: on the VARIANT node).
                 f.ctor[id as usize] = if fl & concorde_syntax::ast::F_TUPLE != 0 {
+                    tuple_ctors.push(id);
                     1
                 } else if fl & concorde_syntax::ast::F_NAMED != 0 {
                     2
@@ -154,7 +157,7 @@ pub fn facts(d: &Dump<'_>) -> Facts {
             *pos += 1;
         }
     }
-    f
+    (f, tuple_ctors)
 }
 
 type Parsed = concorde_resolve::harness::Parsed;
@@ -473,6 +476,7 @@ pub struct Stability {
 /// dump beside the solver world (`method_indices`).
 pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
     f.gen_total = w.gen_total.clone();
+    f.inherent.reserve(w.impls.len() / 2);
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
@@ -736,10 +740,17 @@ impl ScopeIndex {
                 globs.entry(im.module).or_default().push((target, im.vis));
             }
         }
-        let crate_of_module: FxMap<u32, u32> =
-            d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
-        let crate_root: FxMap<u32, u32> =
-            d.defs.iter().filter(|x| x.cidx != NONE && x.parent == NONE).map(|x| (x.krate, x.cidx)).collect();
+        let mut crate_of_module: FxMap<u32, u32> =
+            FxMap::with_capacity_and_hasher(d.defs.len() / 16, Default::default());
+        let mut crate_root: FxMap<u32, u32> = FxMap::default();
+        for x in &d.defs {
+            if x.cidx != NONE {
+                crate_of_module.insert(x.cidx, x.krate);
+                if x.parent == NONE {
+                    crate_root.insert(x.krate, x.cidx);
+                }
+            }
+        }
         let n_conts = r.n(slot::CONTS);
         let cont_parent: Vec<u32> = r.cinfo.as_slice()[..n_conts].iter().map(|x| x[1]).collect();
         ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module, crate_root, cont_parent }
@@ -915,24 +926,58 @@ impl ScopeIndex {
             let root = self.crate_root.get(&kr).copied().unwrap_or(NONE);
             crate_pre.insert(kr, collect_one(p, root));
         }
-        let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
-        for m in want {
-            let mut set: Vec<u32> = Vec::with_capacity(64);
-            seen.clear();
-            self.visible(m, m, m, &mut seen, &mut set);
-            if let Some(&kr) = self.crate_of_module.get(&m) {
-                if let Some(p) = crate_pre.get(&kr) {
-                    set.extend_from_slice(p);
+        let is_core_alloc: Vec<bool> = d.c.specs.iter().map(|c| c.name == "core" || c.name == "alloc").collect();
+        let build_chunk = |mods: &[u32]| -> Vec<(u32, Vec<u32>)> {
+            let mut local_seen = FxSet::default();
+            let mut chunk_out = Vec::with_capacity(mods.len());
+            for &m in mods {
+                let mut set: Vec<u32> = Vec::with_capacity(64);
+                local_seen.clear();
+                self.visible(m, m, m, &mut local_seen, &mut set);
+                if let Some(&kr) = self.crate_of_module.get(&m) {
+                    if let Some(p) = crate_pre.get(&kr) {
+                        set.extend_from_slice(p);
+                    }
+                    let pre = if is_core_alloc.get(kr as usize).copied().unwrap_or(false) {
+                        &core_pre
+                    } else {
+                        &std_pre
+                    };
+                    if let Some(p) = pre {
+                        set.extend_from_slice(p);
+                    }
                 }
-                let name = d.c.specs.get(kr as usize).map_or("", |c| c.name.as_str());
-                let pre = if name == "core" || name == "alloc" { &core_pre } else { &std_pre };
-                if let Some(p) = pre {
-                    set.extend_from_slice(p);
+                set.sort_unstable();
+                set.dedup();
+                chunk_out.push((m, set));
+            }
+            chunk_out
+        };
+        let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
+        if want.len() >= 1024 {
+            let want_vec: Vec<u32> = want.into_iter().collect();
+            const PIECES: usize = 4;
+            let per = want_vec.len().div_ceil(PIECES);
+            let build_ref = &build_chunk;
+            let parts: Vec<Vec<(u32, Vec<u32>)>> = std::thread::scope(|sc| {
+                let mut it = want_vec.chunks(per);
+                let first = it.next().unwrap();
+                let hs: Vec<_> = it.map(|ch| sc.spawn(move || build_ref(ch))).collect();
+                let mut res = Vec::with_capacity(PIECES);
+                res.push(build_ref(first));
+                res.extend(hs.into_iter().map(|h| h.join().expect("scopes chunk")));
+                res
+            });
+            for part in parts {
+                for (m, set) in part {
+                    out.insert(m, set);
                 }
             }
-            set.sort_unstable();
-            set.dedup();
-            out.insert(m, set);
+        } else {
+            let want_vec: Vec<u32> = want.into_iter().collect();
+            for (m, set) in build_chunk(&want_vec) {
+                out.insert(m, set);
+            }
         }
         out
     }

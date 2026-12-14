@@ -176,8 +176,12 @@ pub struct Cx<'a> {
     pub evald: FxMap<(u32, u32), u32>,
     /// Whether a type holds an unevaluated const (`has_uneval`).
     pub uneval: FxMap<u32, bool>,
-    /// Types whose ADT shapes `fix_shapes` looked at.
+    /// Types whose ADT shapes `fix_shapes` looked at, and the tiny subset whose shapes actually needed const patching.
     pub shapes_seen: concorde_cpu::FxSet<u32>,
+    pub shapes_fixed: concorde_cpu::FxSet<u32>,
+    /// Reusable scratch buffers for canonical type lookup in `Shared::canon_layouts`.
+    pub canon_buf: Vec<u32>,
+    pub canon_again: FxMap<u32, u32>,
     pub bodies: usize,
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
@@ -286,6 +290,9 @@ impl<'a> Cx<'a> {
             evald: FxMap::default(),
             uneval: FxMap::default(),
             shapes_seen: Default::default(),
+            shapes_fixed: Default::default(),
+            canon_buf: Vec::new(),
+            canon_again: FxMap::default(),
             bodies: 0,
             check_ms: 0.0,
             global_alloc: None,
@@ -831,6 +838,20 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether the header attribute node `c` contains a token whose source bytes equal `tok` (zero allocations).
+    fn attr_has_tok(&self, c: usize, tok: &[u8]) -> bool {
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
+        let ex = self.prov.ex;
+        for t in lo..hi {
+            let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };
+            if ex.src.text(a, b) == tok {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether the item `def` carries the attribute `name` by the header's attribute bits (`shared.rs`), when `name` is
     /// one of them.
     fn header_bit(&self, def: u32, name: &str) -> Option<bool> {
@@ -838,13 +859,22 @@ impl<'a> Cx<'a> {
         let bit = ab::header(name)?;
         let v = self.sh.attr_bits(def, ab::HEADER, || {
             let mut v = 0;
+            let mut inline_never = false;
             for c in self.item_attr_nodes(def, "") {
-                v |= self
-                    .f
-                    .syms
-                    .get(self.prov.refs.corpus.parsed.ast.payload.as_slice()[c] as usize)
-                    .and_then(|s| ab::header(s))
-                    .unwrap_or(0);
+                if let Some(s) = self.f.syms.get(self.prov.refs.corpus.parsed.ast.payload.as_slice()[c] as usize) {
+                    if s == "inline" {
+                        if self.attr_has_tok(c, b"never") {
+                            inline_never = true;
+                        } else {
+                            v |= ab::H_INLINE;
+                        }
+                    } else if let Some(b) = ab::header(s) {
+                        v |= b;
+                    }
+                }
+            }
+            if inline_never {
+                v &= !ab::H_INLINE;
             }
             v
         })?;

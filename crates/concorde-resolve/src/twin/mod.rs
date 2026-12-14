@@ -91,51 +91,154 @@ pub struct TwinOut {
 /// Runs the twin over `bodies` (arena nodes of body leaves) on `threads` threads, each body with the locals slice
 /// the counting pass bounds.
 pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, |tab, d0, crates, b, m, o| {
+    run(r, bodies, threads, |tab, d0, crates, b, locals, out, m, o| {
         let (cnt, nloc) = body_count(arena, b, m, o);
-        let mut recs = Vec::with_capacity(cnt as usize);
-        let st = body_paths(tab, arena, d0, crates, b, cnt, nloc as usize, &mut recs, m);
-        (recs, st)
+        bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
     })
 }
 
 /// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
 /// flags (`NOT_HEADER`). The layout of the output is `resolve_bodies`'s.
 pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, |tab, d0, crates, b, m, o| {
+    run(r, bodies, threads, |tab, d0, crates, b, _, out, m, o| {
         let cnt = head_count(arena, flags, b, m, o);
-        let mut recs = Vec::with_capacity(cnt as usize);
-        let st = head_paths(tab, arena, flags, d0, crates, b, cnt, &mut recs, m);
-        (recs, st)
+        head_paths(tab, arena, flags, d0, crates, b, cnt, out, m)
     })
 }
 
-/// `pass` (a body's counting and paths passes: its records and status, given its meter and the counting pass's
-/// overflow word) over `bodies` on `threads` threads, laid out as the kernels' output.
+/// One block's flat records (one `Vec` per block of bodies instead of one per body).
+struct BlockOut {
+    recs: Vec<[u32; 3]>,
+    lens: Vec<u32>,
+    status: Vec<u32>,
+    count_status: u32,
+    meters: Vec<Meter>,
+}
+
+/// `pass` (a body's counting and paths passes, appending its records into the block's flat `out`) over `bodies` on
+/// `shared_pool()` when `threads > 1`, laid out as the kernels' output.
 fn run(
     r: &Resolved,
     bodies: &[u32],
     threads: usize,
-    pass: impl Fn(&Tab, &[[u32; 4]], &[[u32; 4]], u32, &mut Meter, &mut u32) -> (Vec<[u32; 3]>, u32) + Sync,
+    pass: impl Fn(&Tab, &[[u32; 4]], &[[u32; 4]], u32, &mut Vec<[u32; 4]>, &mut Vec<[u32; 3]>, &mut Meter, &mut u32) -> u32
+    + Sync,
 ) -> TwinOut {
+    const BLOCK: usize = 16;
     let tab = Tab::of(r);
     let n_defs = r.n(crate::consts::slot::DEFS);
     let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
-    let parts = par_map(bodies, threads, |&b| {
-        let (mut m, mut o) = (Meter::default(), 0u32);
-        let (recs, st) = pass(&tab, d0, crates, b, &mut m, &mut o);
-        (recs, st, o, m)
-    });
-    let mut out = TwinOut { off: Vec::with_capacity(bodies.len() + 1), ..Default::default() };
-    for (recs, st, o, m) in parts {
+    let nb = bodies.len();
+    let n_blocks = nb.div_ceil(BLOCK);
+    if threads <= 1 || n_blocks <= 1 {
+        let mut out = TwinOut {
+            recs: Vec::new(),
+            off: Vec::with_capacity(nb + 1),
+            status: Vec::with_capacity(nb),
+            count_status: 0,
+            meters: Vec::with_capacity(nb),
+        };
+        let mut locals = Vec::new();
+        for &b in bodies {
+            let (mut m, mut o) = (Meter::default(), 0u32);
+            out.off.push(out.recs.len() as u32);
+            let st = pass(&tab, d0, crates, b, &mut locals, &mut out.recs, &mut m, &mut o);
+            out.status.push(st);
+            if o & crate::consts::ovf::FUEL != 0 {
+                out.count_status |= crate::consts::bst::FUEL;
+            }
+            out.meters.push(m);
+        }
         out.off.push(out.recs.len() as u32);
-        out.recs.extend(recs);
-        out.status.push(st);
-        out.count_status |= if o & crate::consts::ovf::FUEL != 0 { crate::consts::bst::FUEL } else { 0 };
-        out.meters.push(m);
+        return out;
     }
-    out.off.push(out.recs.len() as u32);
-    out
+
+    let blocks: Vec<std::sync::Mutex<Option<BlockOut>>> = (0..n_blocks).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    concorde_cpu::shared_pool().run(&|_| {
+        let mut locals = Vec::new();
+        loop {
+            let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if bi >= n_blocks {
+                break;
+            }
+            let lo = bi * BLOCK;
+            let hi = (lo + BLOCK).min(nb);
+            let len = hi - lo;
+            let mut recs = Vec::new();
+            let mut lens = Vec::with_capacity(len);
+            let mut status = Vec::with_capacity(len);
+            let mut meters = Vec::with_capacity(len);
+            let mut count_status = 0u32;
+            for &b in &bodies[lo..hi] {
+                let (mut m, mut o) = (Meter::default(), 0u32);
+                let before = recs.len();
+                let st = pass(&tab, d0, crates, b, &mut locals, &mut recs, &mut m, &mut o);
+                lens.push((recs.len() - before) as u32);
+                status.push(st);
+                if o & crate::consts::ovf::FUEL != 0 {
+                    count_status |= crate::consts::bst::FUEL;
+                }
+                meters.push(m);
+            }
+            *blocks[bi].lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(BlockOut { recs, lens, status, count_status, meters });
+        }
+    });
+
+    let blocks: Vec<BlockOut> = blocks.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+    let mut block_off = Vec::with_capacity(n_blocks);
+    let mut off = Vec::with_capacity(nb + 1);
+    let mut status = Vec::with_capacity(nb);
+    let mut meters = Vec::with_capacity(nb);
+    let mut count_status = 0u32;
+    let mut total_recs = 0usize;
+    for blk in &blocks {
+        block_off.push(total_recs);
+        count_status |= blk.count_status;
+        for &l in &blk.lens {
+            off.push(total_recs as u32);
+            total_recs += l as usize;
+        }
+        status.extend_from_slice(&blk.status);
+        meters.extend_from_slice(&blk.meters);
+    }
+    off.push(total_recs as u32);
+
+    let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
+    if total_recs > 0 {
+        if total_recs < 4096 {
+            for blk in &blocks {
+                recs.extend_from_slice(&blk.recs);
+            }
+        } else {
+            let out_addr = recs.spare_capacity_mut().as_mut_ptr() as usize;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            concorde_cpu::shared_pool().run(&|_| {
+                let dst = out_addr as *mut std::mem::MaybeUninit<[u32; 3]>;
+                loop {
+                    let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if bi >= n_blocks {
+                        break;
+                    }
+                    let src = &blocks[bi].recs;
+                    if !src.is_empty() {
+                        // SAFETY: disjoint range `block_off[bi]..block_off[bi] + src.len() <= total_recs`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
+                                dst.add(block_off[bi]),
+                                src.len(),
+                            );
+                        }
+                    }
+                }
+            });
+            // SAFETY: every element of `0..total_recs` was initialized above.
+            unsafe { recs.set_len(total_recs) };
+        }
+    }
+    TwinOut { recs, off, status, count_status, meters }
 }
 
 /// Twin of `res_body_merge`: the records of type paths and trait bounds replace the `IN_BODY` placeholders of the
@@ -177,37 +280,4 @@ fn ctx_table<'a>(hyg: Option<crate::input::Hygiene<'a>>, k: usize) -> &'a [u32] 
         let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
         if n > 0 && s.len() >= (k + 1) * n { &s[k * n..(k + 1) * n] } else { &[][..] }
     })
-}
-
-/// `f` over `items` on up to `threads` scoped threads (blocks of 64 taken as workers go), results in order.
-fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    const BLOCK: usize = 64;
-    let n_blocks = items.len().div_ceil(BLOCK);
-    let threads = threads.max(1).min(n_blocks.max(1));
-    if threads == 1 {
-        return items.iter().map(f).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (f, next) = (&f, &next);
-    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(move || {
-                    let mut done = vec![];
-                    loop {
-                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if b >= n_blocks {
-                            break;
-                        }
-                        let hi = ((b + 1) * BLOCK).min(items.len());
-                        done.push((b, items[b * BLOCK..hi].iter().map(f).collect::<Vec<R>>()));
-                    }
-                    done
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("twin worker panicked")).collect()
-    });
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
 }

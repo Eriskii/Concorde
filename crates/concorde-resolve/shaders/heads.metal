@@ -72,6 +72,11 @@ kernel void res_head_paths(
     uint b = bodies[bi];
     uint out = boff[bi];
     uint out_end = boff[bi + 1u];
+    // Bodies with zero header paths need no owner/scope/body walk (`twin::head_paths` matches).
+    if (out == out_end) {
+        bout[out_cap + bi] = uint4(0u);
+        return;
+    }
     uint n_defs = P.n_defs;
     uint hy = P.has_hyg;
     uint st = 0;

@@ -7,12 +7,12 @@ use crate::consts::{NONE, bst, fuel, ovf};
 use concorde_syntax::ast as k;
 
 /// The locals in scope of one body thread: `(name, binding node, visible from node, scope end node)`.
-pub(super) struct Locals {
-    pub l: Vec<[u32; 4]>,
+pub(super) struct Locals<'a> {
+    pub l: &'a mut [[u32; 4]],
     pub nl: usize,
 }
 
-impl Locals {
+impl Locals<'_> {
     /// `add_local`: compacts expired locals first when the slice is full; false on overflow, or when the compaction
     /// runs out of fuel (`fuel::LOCALS` steps, `ovf::FUEL`).
     #[allow(clippy::too_many_arguments)]

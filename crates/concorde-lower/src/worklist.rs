@@ -209,7 +209,7 @@ pub fn lower_all<'a>(
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
         ceval: scratch.unwrap_or_default(),
-        static_vals: Some(FxMap::default()),
+        static_vals: Some(Default::default()),
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
     let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");

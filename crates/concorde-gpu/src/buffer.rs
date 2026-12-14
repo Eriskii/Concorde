@@ -96,4 +96,45 @@ impl<T: Copy> GpuBuffer<T> {
             std::ptr::write_bytes(ptr, 0, self.byte_len());
         }
     }
+
+    /// Ensures this buffer holds at least `min_len` elements, reusing the existing `MTLBuffer` with zero syscalls
+    /// whenever it already has enough capacity; otherwise allocates `min_len.max(self.len() * 3 / 2).max(64)` via
+    /// `ctx.alloc_buffer`.
+    pub fn ensure_cap(&mut self, ctx: &crate::MetalContext, min_len: usize) -> Result<(), String> {
+        if self.len >= min_len {
+            return Ok(());
+        }
+        let elem = std::mem::size_of::<T>();
+        if elem == 0 {
+            self.len = min_len;
+            return Ok(());
+        }
+        let backing = self.raw.length() / elem;
+        if backing >= min_len {
+            self.len = backing;
+            return Ok(());
+        }
+        let new_len = min_len.max(self.len.saturating_mul(3) / 2).max(64);
+        *self = ctx.alloc_buffer::<T>(new_len)?;
+        Ok(())
+    }
+}
+
+/// Ensures `*slot` holds a `GpuBuffer<T>` of at least `min_len` elements, reusing the existing `MTLBuffer` whenever
+/// it already has enough capacity (0 syscalls, 0 zero-fill) and otherwise growing geometrically via `ctx.alloc_buffer`.
+pub fn ensure_cap<'a, T: Copy>(
+    slot: &'a mut Option<GpuBuffer<T>>,
+    ctx: &crate::MetalContext,
+    min_len: usize,
+) -> Result<&'a mut GpuBuffer<T>, String> {
+    match slot {
+        Some(buf) => {
+            buf.ensure_cap(ctx, min_len)?;
+            Ok(buf)
+        }
+        None => {
+            let new_len = min_len.max(64);
+            Ok(slot.insert(ctx.alloc_buffer::<T>(new_len)?))
+        }
+    }
 }

@@ -95,14 +95,27 @@ impl BootGpu {
 
 static GPU: OnceLock<Result<BootGpu, String>> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn gpu() -> Option<&'static Result<BootGpu, String>> {
     GPU.get()
 }
 
+pub(crate) fn note_device_ready() {
+    READY.store(true, Ordering::Release);
+}
+
 /// Whether boot was started in this process.
 pub fn is_started() -> bool {
     STARTED.load(Ordering::Acquire)
+}
+
+/// Lock-free readiness probe: returns `true` once the Metal device has been created (by the background boot thread or
+/// an earlier `device()` / `MetalContext` call), and `false` immediately without blocking or starting boot while still
+/// warming up or when GPU is disabled via `Capabilities` (`CONCORDE_UNITS=cpu`).
+#[inline]
+pub fn is_ready() -> bool {
+    concorde_cpu::Capabilities::global().has_gpu() && READY.load(Ordering::Acquire)
 }
 
 /// Starts boot if nobody has: the device thread first, then the helper tasks. Returns immediately. Idempotent. Also
@@ -158,7 +171,11 @@ pub fn device() -> Result<&'static BootGpu, String> {
         return Err("Metal GPU disabled by Capabilities (CONCORDE_UNITS)".to_string());
     }
     start();
-    GPU.wait().as_ref().map_err(|e| e.clone())
+    let res = GPU.wait().as_ref().map_err(|e| e.clone());
+    if res.is_ok() {
+        note_device_ready();
+    }
+    res
 }
 
 /// `device()` as a `MetalContext`. Calling it again gives another context on the same device and queue.
@@ -195,6 +212,7 @@ fn device_thread(t0: Instant) {
     let published = GPU.get_or_init(|| made);
     match published {
         Ok(gpu) => {
+            note_device_ready();
             prewarm::device_ready(gpu);
             wake(gpu);
         }

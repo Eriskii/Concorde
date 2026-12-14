@@ -21,14 +21,12 @@ pub(crate) fn encode_rounds(
     let lim = l.lim;
     let nw = Len::device(&l.cw, lim.nwt());
     let wl = Launch::plan(ctx, b, nw)?;
-    let lsc = ctx.scratch::<u32>(b, lim.kt() + crate::ROW_SLACK * lim.nwt())?;
     let treq = ctx.scratch::<[u32; 4]>(b, lim.nwt())?;
-    let lreq = ctx.scratch::<[u32; 2]>(b, lim.nwt())?;
     let tmode = ctx.scratch::<u32>(b, lim.nwt())?;
-    let tres = ctx.scratch::<u32>(b, lim.nwt())?;
-    let lres = ctx.scratch::<u32>(b, lim.nwt())?;
     let imm = ctx.scratch::<u32>(b, lim.nwt())?;
     for _ in 0..rounds {
+        let lsc = ctx.scratch::<u32>(b, lim.kt() + crate::ROW_SLACK * lim.nwt())?;
+        let lreq = ctx.scratch::<[u32; 2]>(b, lim.nwt())?;
         wl.run(ctx, b, "ty_step_a", 24, |b| {
             b.set_buffer(0, a.head);
             b.set_buffer(1, a.parent);
@@ -61,13 +59,16 @@ pub(crate) fn encode_rounds(
             b.set_buffer(29, &l.wkaux);
             l.interner.bind_fuel(b, "ty_step_a");
         });
-        l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, nw)?;
+        let lres = ctx.scratch::<u32>(b, lim.nwt())?;
+        l.interner.encode_lists_with(ctx, b, &lsc, &lreq, &lres, &wl)?;
+        drop((lsc, lreq));
         wl.run(ctx, b, "ty_step_b", 3, |b| {
             b.set_buffer(0, &tmode);
             b.set_buffer(1, &lres);
             b.set_buffer(2, &treq);
         });
-        l.interner.encode_types(ctx, b, &treq, &tres, nw)?;
+        let tres = ctx.scratch::<u32>(b, lim.nwt())?;
+        l.interner.encode_types_with(ctx, b, &treq, &tres, &wl)?;
         wl.run(ctx, b, "ty_finish", 4, |b| {
             b.set_buffer(0, &tmode);
             b.set_buffer(1, &tres);

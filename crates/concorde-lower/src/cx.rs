@@ -13,6 +13,110 @@ use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
+/// A hash map with an optional frozen `Arc`-shared base and a local overlay (`shards.rs`). Small starting maps
+/// (`<= 64` entries, the common cold-build case) stay in `own` with `has_base = false` so hot lookups (`fids`, `strs`,
+/// `locs`) probe a single `FxMap`; larger bases (e.g., `prior` shared-world `statics`) share one `Arc` with zero clones.
+#[derive(Clone)]
+pub struct BaseMap<K, V> {
+    base: Option<std::sync::Arc<FxMap<K, V>>>,
+    own: FxMap<K, V>,
+    has_base: bool,
+}
+
+impl<K, V> Default for BaseMap<K, V> {
+    fn default() -> Self {
+        Self { base: None, own: FxMap::default(), has_base: false }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> BaseMap<K, V> {
+    /// Freezes entries into a shared `Arc` base only when total entries exceed 64; tiny maps stay inline in `own`
+    /// (`has_base = false`) so hot shard lookups avoid a second map probe.
+    pub fn freeze(&mut self) {
+        let total = self.base.as_deref().map_or(0, FxMap::len) + self.own.len();
+        if total <= 64 || self.own.is_empty() {
+            return;
+        }
+        if let Some(b) = &mut self.base {
+            if let Some(m) = std::sync::Arc::get_mut(b) {
+                m.extend(self.own.drain());
+            }
+            self.has_base = true;
+            return;
+        }
+        self.base = Some(std::sync::Arc::new(std::mem::take(&mut self.own)));
+        self.has_base = true;
+    }
+
+    /// Cheap share for a lowering shard: clones the `Arc` handle when `has_base` is set, or copies tiny `<= 64`-entry
+    /// maps directly into `own` with `has_base = false`.
+    pub fn share(&self) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if !self.has_base {
+            return Self { base: None, own: self.own.clone(), has_base: false };
+        }
+        Self { base: self.base.clone(), own: self.own.clone(), has_base: true }
+    }
+
+    #[inline(always)]
+    pub fn get<Q: ?Sized + std::hash::Hash + Eq>(&self, k: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if !self.has_base {
+            return self.own.get(k);
+        }
+        self.own.get(k).or_else(|| self.base.as_deref().and_then(|b| b.get(k)))
+    }
+
+    #[inline(always)]
+    pub fn contains_key<Q: ?Sized + std::hash::Hash + Eq>(&self, k: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if !self.has_base {
+            return self.own.contains_key(k);
+        }
+        self.own.contains_key(k) || self.base.as_deref().is_some_and(|b| b.contains_key(k))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        self.own.insert(k, v)
+    }
+
+    pub fn extend(&mut self, iter: impl IntoIterator<Item = (K, V)>) {
+        self.own.extend(iter);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.base.iter().flat_map(|b| b.iter()).chain(self.own.iter())
+    }
+
+    pub fn own_iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.own.iter()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.base.iter().flat_map(|b| b.keys()).chain(self.own.keys())
+    }
+}
+
+impl<K, Q, V> std::ops::Index<&Q> for BaseMap<K, V>
+where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+    Q: ?Sized + Eq + std::hash::Hash,
+{
+    type Output = V;
+    #[inline]
+    fn index(&self, k: &Q) -> &V {
+        self.get(k).expect("no entry found for key")
+    }
+}
+
 pub struct Cx<'a> {
     pub f: &'a Facts,
     pub w: &'a World,
@@ -23,17 +127,17 @@ pub struct Cx<'a> {
     pub nd: FxMap<u32, bool>,
     /// `needs_async_drop` by type.
     pub nad: FxMap<u32, bool>,
-    pub fids: FxMap<Key, FuncId>,
+    pub fids: BaseMap<Key, FuncId>,
     pub queue: Vec<Key>,
-    pub strs: FxMap<Vec<u8>, u32>,
-    pub vtables: FxMap<(u32, u32), u32>,
-    pub statics: FxMap<u32, u32>,
+    pub strs: BaseMap<Vec<u8>, u32>,
+    pub vtables: BaseMap<(u32, u32), u32>,
+    pub statics: BaseMap<u32, u32>,
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`, but for those
     /// whose value is data.
     pub static_list: Vec<(u32, u32, u32)>,
     /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
     /// module, whose statics get their values from the const evaluator (`ceval.rs`).
-    pub static_vals: Option<FxMap<u32, ()>>,
+    pub static_vals: Option<BaseMap<u32, ()>>,
     pub user_krate: u32,
     /// The library crates compiled with it (`Env::libs`).
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
@@ -64,7 +168,7 @@ pub struct Cx<'a> {
     /// What every context of the build shares (`shared.rs`): attribute bits per def, line tables, the EII table.
     pub sh: std::sync::Arc<crate::shared::Shared>,
     /// `Location` constants: (file, line, column) -> data offset (`Cx::location_data`).
-    pub locs: FxMap<(u32, u32, u32), u32>,
+    pub locs: BaseMap<(u32, u32, u32), u32>,
     /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
     pub const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
     /// Consts being evaluated (a cycle is an error, not a stack overflow).
@@ -148,11 +252,11 @@ impl<'a> Cx<'a> {
             tls: FxMap::default(),
             nd: FxMap::default(),
             nad: FxMap::default(),
-            fids: FxMap::default(),
+            fids: BaseMap::default(),
             queue: vec![],
-            strs: FxMap::default(),
-            vtables: FxMap::default(),
-            statics: FxMap::default(),
+            strs: BaseMap::default(),
+            vtables: BaseMap::default(),
+            statics: BaseMap::default(),
             static_list: vec![],
             user_krate: 0,
             libs: Default::default(),
@@ -170,7 +274,7 @@ impl<'a> Cx<'a> {
             fixed_defs: FxMap::default(),
             loc_ref: None,
             sh: std::sync::Arc::new(crate::shared::Shared::new(w.defs.len(), prov.refs.corpus.parsed.paths.len())),
-            locs: FxMap::default(),
+            locs: BaseMap::default(),
             const_vals: FxMap::default(),
             const_active: vec![],
             evald: FxMap::default(),
@@ -193,6 +297,18 @@ impl<'a> Cx<'a> {
             static_refs: vec![],
             static_vals: None,
             prior: None,
+        }
+    }
+
+    /// Freezes the starting module's maps into `Arc`-shared bases before spawning lowering shards (`shards.rs`).
+    pub fn freeze_base_maps(&mut self) {
+        self.fids.freeze();
+        self.strs.freeze();
+        self.vtables.freeze();
+        self.statics.freeze();
+        self.locs.freeze();
+        if let Some(sv) = self.static_vals.as_mut() {
+            sv.freeze();
         }
     }
 

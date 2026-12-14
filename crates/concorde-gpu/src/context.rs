@@ -317,6 +317,7 @@ impl MetalContext {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         startup: StartupReport,
     ) -> Self {
+        boot::note_device_ready();
         guard::acquire_process_lock();
         Self {
             device,

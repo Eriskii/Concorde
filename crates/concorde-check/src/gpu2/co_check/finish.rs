@@ -1,0 +1,192 @@
+//! Post-unification verification and `TypedBody` materialization for `gpu2::co_check`.
+
+use super::ty::{is_closed, is_coercion_trivial, is_ref_reborrow_trivial, scalar_kind_closed};
+use super::{CoerceMode, PackedBody, PostCheck};
+use crate::ast::{Body, k};
+use crate::cx::Adj;
+use crate::exec::typed_node;
+use crate::gpu::punify_metal::PRes;
+use crate::infer::{CLASS_FLOAT, CLASS_INT};
+use crate::typed::TypedBody;
+use concorde_ty::consts::{UNSET, tk, ty};
+use concorde_ty::solve_cpu::Tcx;
+
+/// Applies literal fallback, resolves all node types and generic callee arguments, verifies cleanliness, operator /
+/// deref / field / cast / divergence / coercion exactness, and materializes a `TypedBody` identical to
+/// `Chk::typed_with_verdicts`. Returns `None` if the body must fall back to the CPU.
+pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) -> Option<TypedBody> {
+    if res.cpu || !res.marked.is_empty() {
+        return None;
+    }
+    let mut ivar = res.ivar.clone();
+    for (v, slot) in ivar.iter_mut().enumerate() {
+        if *slot == UNSET {
+            match packed.class[v] {
+                CLASS_INT => *slot = ty::INT0 + 2,
+                CLASS_FLOAT => *slot = ty::FLOAT0 + 2,
+                _ => {}
+            }
+        }
+    }
+    let len = body.len();
+    let mut ty_out = vec![0u32; len];
+    let mut pexp_out = vec![0u32; len];
+    for l in 0..len {
+        let t = tcx.resolve_all(packed.v_ty[l], &ivar);
+        ty_out[l] = t;
+        if typed_node(body, l as u32) && !is_closed(tcx, t) {
+            return None;
+        }
+        if packed.pexp_var[l] != UNSET {
+            let p = tcx.resolve_all(packed.pexp_var[l], &ivar);
+            if !is_closed(tcx, p) {
+                return None;
+            }
+            pexp_out[l] = p;
+        }
+    }
+
+    let mut tb = TypedBody {
+        def: body.def,
+        ty: ty_out,
+        pexp: pexp_out,
+        bm: packed.bm.clone(),
+        params: packed.params.clone(),
+        ret: packed.ret,
+        ..Default::default()
+    };
+
+    for (node, def, raw_args) in &packed.callees {
+        let mut args = Vec::with_capacity(raw_args.len());
+        for &a in raw_args {
+            let r = tcx.resolve_all(a, &ivar);
+            if !is_closed(tcx, r) {
+                return None;
+            }
+            args.push(r);
+        }
+        tb.callee.insert(*node, (*def, args));
+    }
+
+    for &chk in &packed.checks {
+        match chk {
+            PostCheck::BinOp { l, r, op } => {
+                let op = op as u32;
+                let (tl, tr) = (tb.ty[l as usize], tb.ty[r as usize]);
+                let (sl, sr) = (scalar_kind_closed(tcx, tl)?, scalar_kind_closed(tcx, tr)?);
+                if (k::B_EQ..=k::B_GE).contains(&op) {
+                    if tl != tr || !matches!(sl, 1..=5) {
+                        return None;
+                    }
+                } else if matches!(op, k::B_SHL | k::B_SHR) {
+                    if sl != 1 || sr != 1 {
+                        return None;
+                    }
+                } else if matches!(op, k::B_BITAND | k::B_BITOR | k::B_BITXOR) {
+                    if tl != tr || !matches!(sl, 1 | 3) {
+                        return None;
+                    }
+                } else if tl != tr || !matches!(sl, 1 | 2) {
+                    return None;
+                }
+            }
+            PostCheck::UnOp { op_node, is_neg } => {
+                let to = tb.ty[op_node as usize];
+                if !is_closed(tcx, to) {
+                    return None;
+                }
+                if is_neg {
+                    if !matches!(tcx.kind(to), tk::INT | tk::FLOAT) {
+                        return None;
+                    }
+                } else if !matches!(tcx.kind(to), tk::INT | tk::UINT | tk::BOOL) {
+                    return None;
+                }
+            }
+            PostCheck::Deref { op_node, expected_op } => {
+                if tb.ty[op_node as usize] != expected_op {
+                    return None;
+                }
+            }
+            PostCheck::Field { base, expected_base, derefs } => {
+                if tb.ty[base as usize] != expected_base {
+                    return None;
+                }
+                if derefs > 0 {
+                    if tb.adj.contains_key(&base) {
+                        return None;
+                    }
+                    tb.adj.insert(base, vec![Adj::Deref { overloaded: false }; derefs as usize]);
+                }
+            }
+            PostCheck::NonNever { expr } => {
+                if tb.ty[expr as usize] == ty::NEVER {
+                    return None;
+                }
+            }
+            PostCheck::Cast { from_node, target } => {
+                let from = tb.ty[from_node as usize];
+                if !is_closed(tcx, from) {
+                    return None;
+                }
+                let (fk, tk_) = (tcx.kind(from), tcx.kind(target));
+                match tk_ {
+                    tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR => {
+                        if !matches!(
+                            fk,
+                            tk::INT
+                                | tk::UINT
+                                | tk::FLOAT
+                                | tk::BOOL
+                                | tk::CHAR
+                                | tk::PTR_CONST
+                                | tk::PTR_MUT
+                                | tk::FN_PTR
+                        ) {
+                            return None;
+                        }
+                    }
+                    tk::PTR_CONST | tk::PTR_MUT => {
+                        let ok = matches!(fk, tk::INT | tk::UINT | tk::PTR_CONST | tk::PTR_MUT)
+                            || (matches!(fk, tk::REF | tk::REF_MUT) && tcx.kind(tcx.ent(from)[1]) != tk::ARRAY);
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    for &(node, target, mode) in &packed.coercions {
+        let rt = tcx.resolve_all(target, &ivar);
+        let rf = tb.ty[node as usize];
+        if !is_closed(tcx, rt) || tb.adj.contains_key(&node) {
+            return None;
+        }
+        match mode {
+            CoerceMode::Trivial => {
+                if rf != rt || !is_coercion_trivial(tcx, rf) {
+                    return None;
+                }
+            }
+            CoerceMode::Exact { allow_ref } => {
+                if rf == ty::NEVER {
+                    tb.adj.insert(node, vec![Adj::NeverToAny]);
+                    tb.coerce_to.insert(node, rt);
+                } else if rf == rt && is_coercion_trivial(tcx, rf) {
+                    // Exact trivial coercion: zero Adj, zero coerce_to.
+                } else if allow_ref && rf == rt {
+                    let mutable = is_ref_reborrow_trivial(tcx, rf)?;
+                    tb.adj.insert(node, vec![Adj::Deref { overloaded: false }, Adj::Borrow { mutable }]);
+                    tb.coerce_to.insert(node, rt);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(tb)
+}

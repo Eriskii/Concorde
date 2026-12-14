@@ -25,19 +25,31 @@ pub struct Loader {
     custom_parser: bool,
 }
 
-/// `threads` as a pool size. 0 picks two thirds of the cores, at most 12 (the Metal device is created on another
-/// thread; measured on an 18-core M5 Pro, 12 workers load the std graph as fast as 16 and 17 do, which only spin more).
+/// `threads` as a pool size. 0 honors pinned `Capabilities::global().cpu_threads` directly, or picks two thirds of
+/// discovered cores (at most 12) so the loader leaves headroom for Metal boot.
 fn thread_count(threads: usize) -> usize {
     if threads != 0 {
         return threads;
     }
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (cores * 2 / 3).clamp(2.min(cores), 12)
+    let caps = concorde_cpu::Capabilities::global();
+    if caps.pinned {
+        caps.cpu_threads.max(1)
+    } else {
+        let cores = caps.cpu_threads.max(1);
+        (cores * 2 / 3).clamp(2.min(cores), 12)
+    }
 }
 
 impl Loader {
+    /// Process-wide loader with default thread count: reuses its worker pool across builds without spawning or joining
+    /// OS threads per compile.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<Loader> = OnceLock::new();
+        SHARED.get_or_init(|| Self::new(0).expect("shared loader"))
+    }
+
     /// `threads` threads in the pool, and in each of the level-by-level loader's two pools if they are started (0:
-    /// two thirds of the cores, at most 12).
+    /// two thirds of the cores, at most 12, or exact pinned count).
     pub fn new(threads: usize) -> Result<Self, String> {
         Ok(Self::build(thread_count(threads), thread_count(threads), None))
     }

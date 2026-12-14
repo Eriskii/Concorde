@@ -21,10 +21,14 @@ pub(crate) enum TyAlloc<'a> {
     Reserved { ctx: &'a MetalContext, bufs: Vec<Option<GpuBuffer<u8>>>, next: usize, misses: usize },
 }
 
-/// Bytes of the scratch buffer a plan hands out (constructors write a few words into their tables).
-const PLAN_SCRATCH: usize = 1 << 16;
+/// Bytes of the scratch buffer a plan hands out (constructors do not write into tables during planning).
+const PLAN_SCRATCH: usize = 16;
 
 impl TyAlloc<'_> {
+    pub(crate) fn is_plan(&self) -> bool {
+        matches!(self, TyAlloc::Plan { .. })
+    }
+
     /// A zero-filled buffer of `len` elements.
     pub(crate) fn buf<T: Copy>(&mut self, len: usize) -> Result<GpuBuffer<T>, String> {
         let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("buffer size overflow")?;

@@ -30,7 +30,7 @@ mod sendable;
 pub mod stage;
 mod wrap;
 
-pub use buffer::GpuBuffer;
+pub use buffer::{GpuBuffer, ensure_cap};
 pub use build::LibrarySpec;
 pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
 pub use device::GpuCaps;

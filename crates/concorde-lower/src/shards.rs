@@ -23,7 +23,7 @@
 
 use crate::R;
 use crate::canon::Prefix;
-use crate::cx::{Cx, RootIndex};
+use crate::cx::{BaseMap, Cx, RootIndex};
 use crate::inst::{Key, kind};
 use crate::merge::{self, Appendix, Base, FnRec, Ident, Order, Shift};
 use crate::refs::{Refs, ShardLog};
@@ -49,24 +49,24 @@ use claim::Pool;
 pub(crate) use done::Namer;
 use done::Out;
 
-/// The starting state, which every shard copies (in its own thread).
+/// The starting state, which every shard shares (`BaseMap`, frozen `Tcx`).
 struct Phase<'a> {
     tcx: &'a Tcx,
     table: &'a Arc<AdtTable>,
-    fids: &'a FxMap<Key, FuncId>,
+    fids: &'a BaseMap<Key, FuncId>,
     queue: &'a [Key],
-    strs: &'a FxMap<Vec<u8>, u32>,
-    vtables: &'a FxMap<(u32, u32), u32>,
-    statics: &'a FxMap<u32, u32>,
+    strs: &'a BaseMap<Vec<u8>, u32>,
+    vtables: &'a BaseMap<(u32, u32), u32>,
+    statics: &'a BaseMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
-    static_vals: &'a Option<FxMap<u32, ()>>,
+    static_vals: &'a Option<BaseMap<u32, ()>>,
     user_krate: u32,
     libs: &'a std::sync::Arc<[crate::inst::LibKrate]>,
     user_file: &'a str,
     panic_abort: bool,
     user_ovf: bool,
     panic_handler: Option<u32>,
-    locs: &'a FxMap<(u32, u32, u32), u32>,
+    locs: &'a BaseMap<(u32, u32, u32), u32>,
     sh: &'a Arc<crate::shared::Shared>,
 }
 
@@ -128,20 +128,151 @@ struct Shard<'a> {
     counts: [usize; 3],
 }
 
-/// A shard module's capacity: room for its share past the base (the whole program is far below these).
-const SHARD_OPS: usize = 1 << 23;
-const SHARD_FUNCS: usize = 1 << 18;
-const SHARD_BLOCKS: usize = 1 << 21;
-/// The capacity of shard modules made ahead (`Ahead`), for bases of up to `1 << 14` functions (std hello's has a few
-/// hundred).
-pub(crate) const AHEAD_CAPS: Caps = Caps { ops: SHARD_OPS, funcs: SHARD_FUNCS + (1 << 14), blocks: SHARD_BLOCKS };
+/// A shard module's lean capacity for `n >= 4` shards (~10x headroom per shard for full `std`).
+const SHARD_OPS: usize = 1 << 21;
+const SHARD_FUNCS: usize = 1 << 17;
+const SHARD_BLOCKS: usize = 1 << 19;
 
-/// Threads the shards' threads are started from (`run`), and each shard thread's stack.
+/// Per-shard module capacity scaled to shard count `n`: full headroom when `n <= 1` (`CONCORDE_THREADS=1`),
+/// intermediate for `n = 2..=3`, and lean (`SHARD_*`) for `n >= 4` (saving 1.64 GiB VM across 16 shards).
+pub(crate) fn shard_caps(base_funcs: usize, n: usize) -> Caps {
+    match n {
+        0 | 1 => Caps { ops: 1 << 23, funcs: base_funcs + (1 << 18), blocks: 1 << 21 },
+        2 | 3 => Caps { ops: 1 << 22, funcs: base_funcs + (1 << 18), blocks: 1 << 20 },
+        _ => Caps { ops: SHARD_OPS, funcs: base_funcs + SHARD_FUNCS, blocks: SHARD_BLOCKS },
+    }
+}
+
+/// Tree fanout when growing the persistent shard worker pool, and each worker thread's stack (64 MiB).
 const FAN: usize = 4;
-const SHARD_STACK: usize = 512 << 20;
+const SHARD_STACK: usize = 64 << 20;
 
-/// A lowering context started from the state `ph`: copies of the instance table, worklist, statics, vtables, strings and
-/// interner, the ADT table shared, with fresh caches.
+/// Persistent reusable worker pool for lowering shards (parked between builds so repeated builds pay 0 ms of OS thread
+/// creation/destruction).
+struct ShardWorkers {
+    run_lock: Mutex<()>,
+    state: Arc<WorkerState>,
+}
+
+struct WorkerState {
+    mu: Mutex<WorkerInner>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct WorkerInner {
+    spawned: usize,
+    epoch: u64,
+    active: usize,
+    remaining: usize,
+    /// `*const &(dyn Fn(usize) + Sync)` valid while `remaining > 0`.
+    job: usize,
+}
+
+impl ShardWorkers {
+    fn global() -> &'static ShardWorkers {
+        static POOL: std::sync::OnceLock<ShardWorkers> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| ShardWorkers {
+            run_lock: Mutex::new(()),
+            state: Arc::new(WorkerState { mu: Mutex::default(), wake: Condvar::new(), done: Condvar::new() }),
+        })
+    }
+
+    fn worker_loop(state: Arc<WorkerState>, id: usize, mut my_epoch: u64) {
+        loop {
+            let job_addr = {
+                let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while g.epoch == my_epoch {
+                    g = state.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                my_epoch = g.epoch;
+                if id >= g.active {
+                    continue;
+                }
+                g.job
+            };
+            // SAFETY: `run` keeps the `&dyn Fn(usize)` alive on its stack until `remaining` reaches 0 (`FinishGuard`).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let f = &*(job_addr as *const &(dyn Fn(usize) + Sync));
+                f(id);
+            }));
+            let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.remaining -= 1;
+            if g.remaining == 0 {
+                state.done.notify_all();
+            }
+        }
+    }
+
+    fn spawn_range(&self, lo: usize, hi: usize, start_epoch: u64) {
+        if lo >= hi {
+            return;
+        }
+        let count = hi - lo;
+        let fan = FAN.min(count);
+        for g in 0..fan {
+            let st = self.state.clone();
+            let first = lo + g;
+            std::thread::Builder::new()
+                .name(format!("concorde-lower-{first}"))
+                .stack_size(SHARD_STACK)
+                .spawn(move || {
+                    for id in (first + fan..hi).step_by(fan) {
+                        let st2 = st.clone();
+                        std::thread::Builder::new()
+                            .name(format!("concorde-lower-{id}"))
+                            .stack_size(SHARD_STACK)
+                            .spawn(move || Self::worker_loop(st2, id, start_epoch))
+                            .expect("lowering shard thread");
+                    }
+                    Self::worker_loop(st, first, start_epoch);
+                })
+                .expect("lowering shard thread");
+        }
+    }
+
+    /// Runs `body(0..n)` on `n` persistent worker threads while the calling thread executes `on_wait()`, waiting for
+    /// all `n` workers to finish before returning (even if `on_wait` unwinds).
+    fn run(&self, n: usize, body: &(dyn Fn(usize) + Sync), on_wait: impl FnOnce()) {
+        struct FinishGuard<'a>(&'a WorkerState);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while g.remaining > 0 {
+                    g = self.0.done.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.job = 0;
+            }
+        }
+        let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lo, start_epoch) = {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let old = g.spawned;
+            if n > old {
+                g.spawned = n;
+            }
+            (old, g.epoch)
+        };
+        if n > lo {
+            self.spawn_range(lo, n, start_epoch);
+        }
+        let job_addr = (&body as *const &(dyn Fn(usize) + Sync)) as usize;
+        let _finish = FinishGuard(&self.state);
+        {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.active = n;
+            g.remaining = n;
+            g.job = job_addr;
+            g.epoch = start_epoch + 1;
+            self.state.wake.notify_all();
+        }
+        on_wait();
+    }
+}
+
+/// A lowering context started from the state `ph`: shares the frozen base maps, ADT table and interner with zero deep
+/// clones, with fresh per-shard caches.
 #[allow(clippy::too_many_arguments)]
 fn start_cx<'a>(
     f: &'a Facts,
@@ -163,11 +294,11 @@ fn start_cx<'a>(
         hcx.shared_below = ph.tcx.n_ents() as u32;
     }
     let mut cx = Cx {
-        fids: ph.fids.clone(),
+        fids: ph.fids.share(),
         queue: ph.queue.to_vec(),
-        strs: ph.strs.clone(),
-        vtables: ph.vtables.clone(),
-        statics: ph.statics.clone(),
+        strs: ph.strs.share(),
+        vtables: ph.vtables.share(),
+        statics: ph.statics.share(),
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
         libs: ph.libs.clone(),
@@ -175,10 +306,10 @@ fn start_cx<'a>(
         panic_abort: ph.panic_abort,
         user_ovf: ph.user_ovf,
         panic_handler: ph.panic_handler,
-        locs: ph.locs.clone(),
+        locs: ph.locs.share(),
         sh: ph.sh.clone(),
         owners,
-        static_vals: ph.static_vals.clone(),
+        static_vals: ph.static_vals.as_ref().map(BaseMap::share),
         prior,
         ..Cx::new(f, w, sess, prov, hcx)
     };
@@ -276,8 +407,8 @@ pub(crate) fn run<'a>(
     drop(span);
     let n = opts.shards.min(opts.threads).max(1);
     let owners = RootIndex::of(&opts.roots);
-    // Each shard's module: the base's functions plus room for its share; made ahead when the base fits.
-    let caps = Caps { ops: SHARD_OPS, funcs: base.funcs + SHARD_FUNCS, blocks: SHARD_BLOCKS };
+    // Each shard's module: the base's functions plus room for its share (scaled for small `n`); made ahead when it fits.
+    let caps = shard_caps(base.funcs, n);
     ahead.retain(|m| {
         m.func_first_op.len() >= caps.funcs && m.ops.len() >= caps.ops && m.block_first_op.len() >= caps.blocks
     });
@@ -301,9 +432,10 @@ pub(crate) fn run<'a>(
         base.sort_unstable_by_key(|x| x.1);
         (Prefix::of(&cx.lc.tcx.solver.tcx), base)
     });
-    // The shards' common interner prefix is this context's interner now: freeze it once into shared Arc storage so
-    // every shard clones it in O(1), and share its types' layouts and resolved instances.
+    // The shards' common interner prefix is this context's interner now: freeze it and the base hash maps once into
+    // shared Arc storage so every shard clones them in O(1), and share its types' layouts and resolved instances.
     cx.lc.tcx.solver.tcx.freeze();
+    cx.freeze_base_maps();
     let _ = cx.sh.prefix.set(Prefix::of(&cx.lc.tcx.solver.tcx));
     let _ =
         cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(cx.lc.tcx.solver.tcx.n_ents())));
@@ -385,30 +517,17 @@ pub(crate) fn run<'a>(
             let fault = &fault;
             s.spawn(move || fault.run(ops, blocks))
         };
-        let fan = FAN.min(n);
-        for g in 0..fan {
-            std::thread::Builder::new()
-                .stack_size(SHARD_STACK)
-                .spawn_scoped(s, move || {
-                    for i in (g + fan..n).step_by(fan) {
-                        std::thread::Builder::new()
-                            .stack_size(SHARD_STACK)
-                            .spawn_scoped(s, move || body(i))
-                            .expect("lowering shard thread");
-                    }
-                    body(g)
-                })
-                .expect("lowering shard thread");
-        }
-        // Meanwhile, the claims are put in order as they come (`ClaimOrder`).
-        let mut g = outs.lock().unwrap();
-        while g.iter().any(|o| o.is_none()) {
-            g = outs_ready.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap().0;
+        ShardWorkers::global().run(n, body, || {
+            // Meanwhile, the claims are put in order as they come (`ClaimOrder`).
+            let mut g = outs.lock().unwrap();
+            while g.iter().any(|o| o.is_none()) {
+                g = outs_ready.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap().0;
+                drop(g);
+                claim_order.pull(&pool);
+                g = outs.lock().unwrap();
+            }
             drop(g);
-            claim_order.pull(&pool);
-            g = outs.lock().unwrap();
-        }
-        drop(g);
+        });
         t_work = t0.elapsed().as_secs_f64() * 1e3;
         fault.done.store(true, Ordering::Release);
         pf.thread().unpark();
@@ -425,7 +544,7 @@ pub(crate) fn run<'a>(
         return Err(e);
     }
     drop(jobs);
-    done::merged(cx, m, sbase, opts, st, outs, pool, claim_order, bm, &start, keep_start, t0, t_work)
+    done::merged(cx, m, ctx, sbase, opts, st, outs, pool, claim_order, bm, &start, keep_start, t0, t_work)
 }
 
 /// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base the shards hold so far,

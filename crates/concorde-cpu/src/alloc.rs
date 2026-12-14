@@ -1,0 +1,667 @@
+//! Three-tier fast allocator for Concorde's 16-thread compilation workloads:
+//!
+//! - **Tier 1 (Small, `1..=16_384` bytes, `align <= 16`)**: 36 thread-local size-class freelists carved from 8 MiB
+//!   `mmap` chunks (~3 ns fast path, zero atomics), with lock-guarded `DEPOT` handoff and untouched-tail `munmap`
+//!   when a thread exits.
+//! - **Tier 2 (Medium/Large, `16_385..=16 MiB`, `align <= 16 KiB`, plus `16 KiB` with `16 < align <= 16 KiB`)**:
+//!   16 cache-line-aligned stripes of power-of-two recycled `System` blocks (capped at 512 MiB) to avoid XNU
+//!   `vm_map_lock` contention across worker threads.
+//! - **Tier 3 (Everything else)**: direct passthrough to `std::alloc::System`.
+//!
+//! Set `CONCORDE_FAST_ALLOC=0` before first allocation to bypass Tiers 1 & 2 and delegate everything to `System`.
+//! Zero heap allocation occurs inside the allocator itself.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+// --- Global bypass latch ---
+
+/// `0` = uninitialized, `1` = bypassed (`CONCORDE_FAST_ALLOC=0`), `2` = active.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
+fn fast_enabled() -> bool {
+    match ENABLED.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(),
+    }
+}
+
+#[cold]
+fn init_enabled() -> bool {
+    // SAFETY: `getenv` with a NUL-terminated name is safe before `main` and inside `GlobalAlloc`.
+    let v = unsafe { libc::getenv(c"CONCORDE_FAST_ALLOC".as_ptr()) };
+    let off = !v.is_null() && unsafe { std::ffi::CStr::from_ptr(v) }.to_bytes() == b"0";
+    let want = if off { 1 } else { 2 };
+    let actual = match ENABLED.compare_exchange(0, want, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => want,
+        Err(prev) => prev,
+    };
+    actual == 2
+}
+
+// --- Tier 1: Thread-local small-block freelists (1..=16_384 bytes, align <= 16) ---
+
+const SMALL_MAX: usize = 16_384;
+const SMALL_CLASSES: usize = 36;
+const SMALL_CHUNK: usize = 8 << 20;
+const DEPOT_SLOTS: usize = 64;
+
+#[inline(always)]
+fn is_small(layout: Layout) -> bool {
+    let s = layout.size();
+    s >= 1 && s <= SMALL_MAX && layout.align() <= 16
+}
+
+#[inline(always)]
+const fn small_class(size: usize) -> usize {
+    if size <= 128 {
+        (size - 1) >> 4
+    } else {
+        let s = size - 1;
+        let msb = (usize::BITS - 1 - s.leading_zeros()) as usize;
+        let group = msb - 7;
+        let q = (s >> (msb - 2)) & 3;
+        8 + (group << 2) + q
+    }
+}
+
+#[inline(always)]
+const fn small_class_size(c: usize) -> usize {
+    if c < 8 {
+        (c + 1) << 4
+    } else {
+        let g = (c - 8) >> 2;
+        let q = (c - 8) & 3;
+        (5 + q) << (g + 5)
+    }
+}
+
+struct Local {
+    free: [Cell<usize>; SMALL_CLASSES],
+    bump: Cell<usize>,
+    end: Cell<usize>,
+    /// `0` = hook not registered, `1` = hook registered, `2` = thread exiting.
+    state: Cell<u8>,
+}
+
+impl Local {
+    const fn new() -> Self {
+        Self {
+            free: [const { Cell::new(0) }; SMALL_CLASSES],
+            bump: Cell::new(0),
+            end: Cell::new(0),
+            state: Cell::new(0),
+        }
+    }
+}
+
+struct Hook;
+
+thread_local! {
+    static LOCAL: Local = const { Local::new() };
+    static HOOK: Hook = const { Hook };
+}
+
+struct Depot {
+    lists: [[usize; DEPOT_SLOTS]; SMALL_CLASSES],
+    len: [usize; SMALL_CLASSES],
+}
+
+struct DepotCell(UnsafeCell<Depot>);
+// SAFETY: accessed exclusively under `DEPOT_LOCK`.
+unsafe impl Sync for DepotCell {}
+
+static DEPOT_LOCK: AtomicBool = AtomicBool::new(false);
+static DEPOT_WAITING: [AtomicUsize; SMALL_CLASSES] = [const { AtomicUsize::new(0) }; SMALL_CLASSES];
+static DEPOT: DepotCell = DepotCell(UnsafeCell::new(Depot {
+    lists: [[0; DEPOT_SLOTS]; SMALL_CLASSES],
+    len: [0; SMALL_CLASSES],
+}));
+
+#[inline]
+fn with_depot<R>(f: impl FnOnce(&mut Depot) -> R) -> R {
+    while DEPOT_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+    // SAFETY: exclusive access under `DEPOT_LOCK`.
+    let r = f(unsafe { &mut *DEPOT.0.get() });
+    DEPOT_LOCK.store(false, Ordering::Release);
+    r
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let _ = LOCAL.try_with(|l| {
+            l.state.set(2);
+            let mut heads = [0usize; SMALL_CLASSES];
+            let mut any = false;
+            for c in 0..SMALL_CLASSES {
+                let h = l.free[c].replace(0);
+                if h != 0 {
+                    heads[c] = h;
+                    any = true;
+                }
+            }
+            if any {
+                with_depot(|d| {
+                    for c in 0..SMALL_CLASSES {
+                        let h = heads[c];
+                        if h != 0 && d.len[c] < DEPOT_SLOTS {
+                            d.lists[c][d.len[c]] = h;
+                            d.len[c] += 1;
+                            DEPOT_WAITING[c].store(d.len[c], Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            let bump = l.bump.replace(0);
+            let end = l.end.replace(0);
+            if bump != 0 && end > bump {
+                let page = crate::page_size();
+                let tail = bump.div_ceil(page) * page;
+                if end > tail {
+                    // SAFETY: `[tail, end)` is an untouched page-aligned tail of our `mmap` chunk.
+                    unsafe { libc::munmap(tail as *mut libc::c_void, end - tail) };
+                }
+            }
+        });
+    }
+}
+
+#[inline(always)]
+fn ensure_hook(l: &Local) {
+    if l.state.get() == 0 {
+        l.state.set(1);
+        let _ = HOOK.try_with(|_| {});
+    }
+}
+
+#[cold]
+fn small_refill(l: &Local, c: usize) -> *mut u8 {
+    ensure_hook(l);
+    if DEPOT_WAITING[c].load(Ordering::Relaxed) != 0 {
+        let head = with_depot(|d| {
+            if d.len[c] > 0 {
+                d.len[c] -= 1;
+                let h = d.lists[c][d.len[c]];
+                DEPOT_WAITING[c].store(d.len[c], Ordering::Relaxed);
+                h
+            } else {
+                0
+            }
+        });
+        if head != 0 {
+            // SAFETY: `head` is a valid freed block of class `c` storing the next pointer in its first word.
+            let next = unsafe { *(head as *const usize) };
+            l.free[c].set(next);
+            return head as *mut u8;
+        }
+    }
+    let sz = small_class_size(c);
+    let mut bump = l.bump.get();
+    if bump + sz > l.end.get() {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: anonymous private read-write `mmap` of 8 MiB.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), SMALL_CHUNK, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            return std::ptr::null_mut();
+        }
+        bump = p as usize;
+        l.end.set(bump + SMALL_CHUNK);
+    }
+    l.bump.set(bump + sz);
+    bump as *mut u8
+}
+
+#[inline(always)]
+fn small_alloc(c: usize) -> *mut u8 {
+    LOCAL.with(|l| {
+        let h = l.free[c].get();
+        if h != 0 {
+            // SAFETY: `h` is a valid freed block of class `c` storing the next pointer in its first word.
+            let next = unsafe { *(h as *const usize) };
+            l.free[c].set(next);
+            h as *mut u8
+        } else {
+            small_refill(l, c)
+        }
+    })
+}
+
+#[inline(always)]
+fn small_dealloc(ptr: *mut u8, c: usize) {
+    LOCAL.with(|l| {
+        ensure_hook(l);
+        let head = l.free[c].get();
+        // SAFETY: `ptr` is a valid 16-byte-aligned block of size `>= 16 >= size_of::<usize>()`.
+        unsafe { *(ptr as *mut usize) = head };
+        l.free[c].set(ptr as usize);
+    });
+}
+
+// --- Tier 2: Striped power-of-two block recycler (16 KiB ..= 16 MiB) ---
+
+const MIN_POOL_SIZE: usize = 16_384; // 16 KiB (2^14)
+const MAX_POOL_SIZE: usize = 16 << 20; // 16 MiB (2^24)
+const BUCKETS: usize = 11; // 2^14 ..= 2^24
+const STRIPES: usize = 16;
+const SLOTS: usize = 32;
+const MAX_CACHED_BYTES: usize = 512 << 20;
+
+#[repr(align(128))]
+struct Stripe {
+    lock: AtomicBool,
+    data: UnsafeCell<StripeData>,
+}
+
+struct StripeData {
+    slots: [[*mut u8; SLOTS]; BUCKETS],
+    len: [usize; BUCKETS],
+}
+
+// SAFETY: `data` is only accessed while holding `lock`.
+unsafe impl Sync for Stripe {}
+
+const EMPTY_STRIPE: Stripe = Stripe {
+    lock: AtomicBool::new(false),
+    data: UnsafeCell::new(StripeData { slots: [[std::ptr::null_mut(); SLOTS]; BUCKETS], len: [0; BUCKETS] }),
+};
+
+static POOL: [Stripe; STRIPES] = [EMPTY_STRIPE; STRIPES];
+static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STRIPE: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+fn my_stripe() -> usize {
+    THREAD_STRIPE
+        .try_with(|c| {
+            let v = c.get();
+            if v != 0 {
+                return v - 1;
+            }
+            let s = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
+            c.set(s + 1);
+            s
+        })
+        .unwrap_or(0)
+}
+
+#[inline(always)]
+fn pooled_cap(layout: Layout) -> Option<(usize, usize, Layout)> {
+    if is_small(layout) {
+        return None;
+    }
+    let size = layout.size();
+    if (MIN_POOL_SIZE..=MAX_POOL_SIZE).contains(&size) && layout.align() <= MIN_POOL_SIZE {
+        let cap = size.next_power_of_two();
+        let bucket = (cap.trailing_zeros() - 14) as usize;
+        // SAFETY: `cap` is a power of two in `16 KiB ..= 16 MiB`, so it is a valid multiple of `MIN_POOL_SIZE`.
+        let block_layout = unsafe { Layout::from_size_align_unchecked(cap, MIN_POOL_SIZE) };
+        Some((bucket, cap, block_layout))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn pop_cached(bucket: usize, cap: usize) -> *mut u8 {
+    let base = my_stripe();
+    for probe in 0..3 {
+        let s = &POOL[(base + probe) % STRIPES];
+        if s.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            // SAFETY: exclusive access under `s.lock`.
+            let d = unsafe { &mut *s.data.get() };
+            let ptr = if d.len[bucket] > 0 {
+                d.len[bucket] -= 1;
+                CACHED_BYTES.fetch_sub(cap, Ordering::Relaxed);
+                d.slots[bucket][d.len[bucket]]
+            } else {
+                std::ptr::null_mut()
+            };
+            s.lock.store(false, Ordering::Release);
+            if !ptr.is_null() {
+                return ptr;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[inline]
+fn push_cached(bucket: usize, cap: usize, ptr: *mut u8) -> bool {
+    if CACHED_BYTES.load(Ordering::Relaxed) + cap > MAX_CACHED_BYTES {
+        return false;
+    }
+    let base = my_stripe();
+    for probe in 0..3 {
+        let s = &POOL[(base + probe) % STRIPES];
+        if s.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            // SAFETY: exclusive access under `s.lock`.
+            let d = unsafe { &mut *s.data.get() };
+            let stored = if d.len[bucket] < SLOTS {
+                d.slots[bucket][d.len[bucket]] = ptr;
+                d.len[bucket] += 1;
+                CACHED_BYTES.fetch_add(cap, Ordering::Relaxed);
+                true
+            } else {
+                false
+            };
+            s.lock.store(false, Ordering::Release);
+            if stored {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Three-tier fast `GlobalAlloc` (thread-local small freelists + striped medium/large recycler + `System`).
+pub struct FastAlloc;
+
+// SAFETY: Tier routing (`is_small` vs `pooled_cap` vs `System`) is a pure, mutually exclusive function of `Layout`
+// latched by `fast_enabled()`, so every block is allocated and freed in the exact same tier and layout; `realloc`
+// preserves `min(old_size, new_size)` bytes across all tier boundaries.
+unsafe impl GlobalAlloc for FastAlloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !fast_enabled() {
+            return unsafe { System.alloc(layout) };
+        }
+        if is_small(layout) {
+            return small_alloc(small_class(layout.size()));
+        }
+        match pooled_cap(layout) {
+            Some((b, cap, bl)) => {
+                let p = pop_cached(b, cap);
+                if !p.is_null() { p } else { unsafe { System.alloc(bl) } }
+            }
+            None => unsafe { System.alloc(layout) },
+        }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !fast_enabled() {
+            return unsafe { System.alloc_zeroed(layout) };
+        }
+        if is_small(layout) {
+            let p = small_alloc(small_class(layout.size()));
+            if !p.is_null() {
+                unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+            }
+            return p;
+        }
+        match pooled_cap(layout) {
+            Some((b, cap, bl)) => {
+                let p = pop_cached(b, cap);
+                if !p.is_null() {
+                    unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+                    p
+                } else {
+                    unsafe { System.alloc_zeroed(bl) }
+                }
+            }
+            None => unsafe { System.alloc_zeroed(layout) },
+        }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if !fast_enabled() {
+            unsafe { System.dealloc(ptr, layout) };
+            return;
+        }
+        if is_small(layout) {
+            small_dealloc(ptr, small_class(layout.size()));
+            return;
+        }
+        match pooled_cap(layout) {
+            Some((b, cap, bl)) => {
+                if !push_cached(b, cap, ptr) {
+                    unsafe { System.dealloc(ptr, bl) };
+                }
+            }
+            None => unsafe { System.dealloc(ptr, layout) },
+        }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if !fast_enabled() {
+            return unsafe { System.realloc(ptr, layout, new_size) };
+        }
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        let old_small = is_small(layout);
+        let new_small = is_small(new_layout);
+        if old_small && new_small && small_class(layout.size()) == small_class(new_size) {
+            return ptr;
+        }
+        let old_pool = pooled_cap(layout);
+        let new_pool = pooled_cap(new_layout);
+        if let (Some((_, old_cap, _)), Some((_, new_cap, _))) = (old_pool, new_pool)
+            && old_cap == new_cap
+        {
+            return ptr;
+        }
+        if !old_small && !new_small && old_pool.is_none() && new_pool.is_none() {
+            return unsafe { System.realloc(ptr, layout, new_size) };
+        }
+        let np = unsafe { self.alloc(new_layout) };
+        if !np.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr, np, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        np
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_size_classes_cover_range_and_are_disjoint_from_tier2() {
+        for size in 1..=SMALL_MAX {
+            let c = small_class(size);
+            assert!(c < SMALL_CLASSES, "size {size} mapped to class {c}");
+            let sz = small_class_size(c);
+            assert!(sz >= size && sz.is_multiple_of(16), "size {size} -> class {c} size {sz}");
+            if c > 0 {
+                assert!(small_class_size(c - 1) < size, "size {size} fits in smaller class {}", c - 1);
+            }
+            assert_eq!(small_class(sz), c);
+        }
+        assert_eq!(small_class_size(0), 16);
+        assert_eq!(small_class_size(SMALL_CLASSES - 1), SMALL_MAX);
+
+        // Tier 1 and Tier 2 are mutually exclusive at the 16 KiB boundary.
+        let t1 = Layout::from_size_align(16_384, 16).unwrap();
+        assert!(is_small(t1) && pooled_cap(t1).is_none());
+        let t2_aligned = Layout::from_size_align(16_384, 32).unwrap();
+        assert!(!is_small(t2_aligned) && pooled_cap(t2_aligned).is_some());
+        let t2_above = Layout::from_size_align(16_385, 8).unwrap();
+        assert!(!is_small(t2_above) && pooled_cap(t2_above).is_some());
+    }
+
+    #[test]
+    fn small_pooled_huge_and_overaligned_layouts() {
+        let a = FastAlloc;
+        let cases = [
+            (1usize, 1usize),
+            (64, 8),
+            (128, 16),
+            (129, 8),
+            (4096, 16),
+            (16_383, 16),
+            (16_384, 8),
+            (16_384, 32),
+            (20_000, 64),
+            (1 << 20, 4096),
+            (16 << 20, 16_384),
+            ((16 << 20) + 4096, 16),
+            (32_768, 32_768),
+            (64, 32),
+        ];
+        for (size, align) in cases {
+            let l = Layout::from_size_align(size, align).unwrap();
+            unsafe {
+                let p = a.alloc(l);
+                assert!(!p.is_null() && (p as usize).is_multiple_of(align));
+                std::ptr::write_bytes(p, 0xAB, size.min(4096));
+                a.dealloc(p, l);
+
+                let z = a.alloc_zeroed(l);
+                assert!(!z.is_null() && (z as usize).is_multiple_of(align));
+                assert!(std::slice::from_raw_parts(z, size.min(4096)).iter().all(|&b| b == 0));
+                a.dealloc(z, l);
+            }
+        }
+    }
+
+    #[test]
+    fn realloc_handles_in_place_and_boundary_crossings() {
+        let a = FastAlloc;
+        unsafe {
+            // Tier 1 same-class in-place -> Tier 1 grow -> Tier 2 -> Tier 2 in-place -> Tier 2 grow -> Tier 3 -> Tier 1.
+            let l0 = Layout::from_size_align(130, 16).unwrap();
+            let p0 = a.alloc(l0);
+            for i in 0..130 {
+                *p0.add(i) = (i & 0xFF) as u8;
+            }
+            let p0b = a.realloc(p0, l0, 155);
+            assert_eq!(p0b, p0, "same small size class (160) must realloc in place");
+            let l0b = Layout::from_size_align(155, 16).unwrap();
+            let p0c = a.realloc(p0b, l0b, 1024);
+            assert!((0..130).all(|i| *p0c.add(i) == (i & 0xFF) as u8));
+            for i in 0..1024 {
+                *p0c.add(i) = (i & 0xFF) as u8;
+            }
+            let l0c = Layout::from_size_align(1024, 16).unwrap();
+            let p1 = a.realloc(p0c, l0c, 20_000);
+            assert!((0..1024).all(|i| *p1.add(i) == (i & 0xFF) as u8));
+            let l1 = Layout::from_size_align(20_000, 16).unwrap();
+            let p2 = a.realloc(p1, l1, 30_000);
+            assert_eq!(p2, p1, "same power-of-two bucket must realloc in place");
+            let l2 = Layout::from_size_align(30_000, 16).unwrap();
+            let p3 = a.realloc(p2, l2, 70_000);
+            assert!((0..1024).all(|i| *p3.add(i) == (i & 0xFF) as u8));
+            let l3 = Layout::from_size_align(70_000, 16).unwrap();
+            let p4 = a.realloc(p3, l3, (16 << 20) + 128);
+            assert!((0..1024).all(|i| *p4.add(i) == (i & 0xFF) as u8));
+            let l4 = Layout::from_size_align((16 << 20) + 128, 16).unwrap();
+            let p5 = a.realloc(p4, l4, 512);
+            assert!((0..512).all(|i| *p5.add(i) == (i & 0xFF) as u8));
+            a.dealloc(p5, Layout::from_size_align(512, 16).unwrap());
+        }
+    }
+
+    #[test]
+    fn thread_exit_hands_freelists_to_depot_and_reuses_cleanly() {
+        // Spawn short-lived threads that allocate & free small blocks, handing their lists to DEPOT on exit.
+        let l = Layout::from_size_align(240, 8).unwrap();
+        for _ in 0..8 {
+            std::thread::spawn(move || {
+                let a = FastAlloc;
+                let mut ptrs = Vec::with_capacity(64);
+                unsafe {
+                    for _ in 0..64 {
+                        let p = a.alloc(l);
+                        assert!(!p.is_null());
+                        std::ptr::write_bytes(p, 0xCC, 240);
+                        ptrs.push(p);
+                    }
+                    for p in ptrs {
+                        a.dealloc(p, l);
+                    }
+                }
+            })
+            .join()
+            .unwrap();
+        }
+        // A fresh thread allocates zeroed blocks of the same class (drawing from DEPOT) and verifies zeroing.
+        std::thread::spawn(move || {
+            let a = FastAlloc;
+            unsafe {
+                for _ in 0..64 {
+                    let p = a.alloc_zeroed(l);
+                    assert!(!p.is_null());
+                    assert!(std::slice::from_raw_parts(p, 240).iter().all(|&b| b == 0));
+                    a.dealloc(p, l);
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_eight_thread_alloc_realloc_dealloc() {
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                s.spawn(move || {
+                    let a = FastAlloc;
+                    let mut x = (t as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+                    for step in 0..600u64 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let tag = ((t as u64 ^ step) & 0xFF) as u8;
+                        let size = match x % 7 {
+                            0 => 1 + (x as usize % 128),
+                            1 => 129 + (x as usize % 4_000),
+                            2 => 4_096 + (x as usize % 12_288),
+                            3 => 16_384 + (x as usize % 16_384),
+                            4 => 65_536 + (x as usize % 65_536),
+                            5 => 262_144,
+                            _ => 1 << 20,
+                        };
+                        let align = 1usize << ((x >> 8) % 6 + 3); // 8..256 (hits both Tier 1 and Tier 2/3)
+                        let l = Layout::from_size_align(size, align).unwrap();
+                        unsafe {
+                            let p = if step.is_multiple_of(3) {
+                                let z = a.alloc_zeroed(l);
+                                assert!(std::slice::from_raw_parts(z, size.min(512)).iter().all(|&b| b == 0));
+                                z
+                            } else {
+                                a.alloc(l)
+                            };
+                            assert!(!p.is_null() && (p as usize).is_multiple_of(align));
+                            std::ptr::write_bytes(p, tag, size.min(512));
+                            live.push((p, l, tag));
+                            if live.len() > 16 {
+                                let idx = (x as usize) % live.len();
+                                let (op, ol, otag) = live.swap_remove(idx);
+                                assert!(std::slice::from_raw_parts(op, ol.size().min(512)).iter().all(|&b| b == otag));
+                                if step.is_multiple_of(2) {
+                                    let ns = ((ol.size() * 3) / 2).clamp(16, 2 << 20);
+                                    let np = a.realloc(op, ol, ns);
+                                    let check = ol.size().min(ns).min(512);
+                                    assert!(std::slice::from_raw_parts(np, check).iter().all(|&b| b == otag));
+                                    a.dealloc(np, Layout::from_size_align(ns, ol.align()).unwrap());
+                                } else {
+                                    a.dealloc(op, ol);
+                                }
+                            }
+                        }
+                    }
+                    for (p, l, tag) in live {
+                        unsafe {
+                            assert!(std::slice::from_raw_parts(p, l.size().min(512)).iter().all(|&b| b == tag));
+                            a.dealloc(p, l);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}

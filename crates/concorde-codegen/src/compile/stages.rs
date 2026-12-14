@@ -53,7 +53,12 @@ pub(super) struct Bufs<'a> {
     pub(super) n_regions: usize,
     pub(super) params: LayoutParams,
     pub(super) out: &'a GpuBuffer<u8>,
-    /// The module's ops and function and block starts: views of the pages they fill (`compile::used`).
+    /// Dispatched op count (`live_ops` when compacted, `m.n_ops` otherwise), scan length (`n_ops + 1` when compacted so
+    /// `op_off[live_ops] == total[0]` for `cg_reloc`), and block table length (`c_blocks.len()` or `m.n_blocks`).
+    pub(super) n_ops: usize,
+    pub(super) n_scan: usize,
+    pub(super) n_blocks: usize,
+    /// The module's ops and function and block starts (compacted scratch buffers or views of the pages in use).
     pub(super) ops: &'a GpuBuffer<crate::ir::Op>,
     pub(super) func_first: &'a GpuBuffer<u32>,
     pub(super) block_first: &'a GpuBuffer<u32>,
@@ -73,7 +78,7 @@ impl Backend {
         stage: Stage,
         b: &CommandBatch,
     ) -> Result<(), String> {
-        let n = m.n_ops;
+        let n = x.n_ops;
         match stage {
             Stage::Measure => {
                 let p = ctx.pipeline("cg_measure");
@@ -87,7 +92,7 @@ impl Backend {
                 b.dispatch_threads(n, tg(p));
             }
             Stage::Scan => {
-                concorde_gpu::scan::encode_scan_u32_total(ctx, b, x.sizes, x.op_off, x.total, n)?;
+                concorde_gpu::scan::encode_scan_u32_total(ctx, b, x.sizes, x.op_off, x.total, x.n_scan)?;
             }
             Stage::Layout => {
                 b.bind_pipeline(ctx.pipeline("cg_layout"));
@@ -128,7 +133,7 @@ impl Backend {
                 b.set_buffer(5, x.layout);
                 b.set_buffer(6, x.out);
                 b.set_buffer(7, x.status);
-                b.set_bytes(8, &[n as u32, m.n_funcs as u32, m.n_blocks as u32, x.strip as u32]);
+                b.set_bytes(8, &[n as u32, m.n_funcs as u32, x.n_blocks as u32, x.strip as u32]);
                 b.set_buffer(9, x.op_live);
                 b.dispatch_threads(n, tg(p));
             }
@@ -142,7 +147,7 @@ impl Backend {
                     b.set_buffer(2, x.func_first);
                     b.set_buffer(3, x.layout);
                     b.set_buffer(4, x.out);
-                    b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, n as u32, 0]);
+                    b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, x.n_scan as u32, 0]);
                     b.dispatch_threads(x.n_relocs, tg(p));
                 }
             }
@@ -173,43 +178,55 @@ impl Backend {
     }
 }
 
-/// Pack blob | regions | patches (each 16-aligned) into one upload. The patch kernel patches the blob in place
-/// before the copy kernel moves it; rebase records follow, then the unwind tables' records. Returns (blob length, regions,
-/// patches, relocs and unwind records offsets, bytes).
-pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, usize, usize, Vec<u8>) {
-    let mut v = Vec::new();
+/// Byte length required by [`pack_image_into`].
+pub(super) fn pack_image_size(img: &Image) -> usize {
+    img.blob.len().next_multiple_of(16)
+        + (img.regions.len() + img.patches.len() + img.relocs.len() + img.unwind_recs.len()) * 16
+        + 16
+}
+
+/// Pack blob | regions | patches | relocs | unwind_recs (each 16-aligned) straight into `dst` (unified-memory scratch
+/// buffer, avoiding an intermediate `Vec<u8>` copy). When `remap` is `Some`, remaps unwind record op indices on the
+/// fly for live-op compaction. Returns `(blob_len, regions_off, patches_off, relocs_off, unwind_off)`.
+pub(super) fn pack_image_into(
+    img: &Image,
+    dst: &mut [u8],
+    remap: Option<&dyn Fn(u32) -> u32>,
+) -> (usize, usize, usize, usize, usize) {
     let blob_len = img.blob.len().next_multiple_of(16);
-    v.extend_from_slice(&img.blob);
-    v.resize(blob_len, 0);
-    let regions_off = v.len();
-    for r in &img.regions {
+    dst[..img.blob.len()].copy_from_slice(&img.blob);
+    dst[img.blob.len()..blob_len].fill(0);
+    let mut pos = blob_len;
+    let put = |dst: &mut [u8], pos: &mut usize, r: [u32; 4]| {
         for w in r {
-            v.extend_from_slice(&w.to_le_bytes());
+            dst[*pos..*pos + 4].copy_from_slice(&w.to_le_bytes());
+            *pos += 4;
         }
+    };
+    let regions_off = pos;
+    for &r in &img.regions {
+        put(dst, &mut pos, r);
     }
-    v.resize(v.len().next_multiple_of(16), 0);
-    let patches_off = v.len();
-    for p in &img.patches {
-        for w in p {
-            v.extend_from_slice(&w.to_le_bytes());
+    let patches_off = pos;
+    for &p in &img.patches {
+        put(dst, &mut pos, p);
+    }
+    let relocs_off = pos;
+    for &r in &img.relocs {
+        put(dst, &mut pos, r);
+    }
+    let unwind_off = pos;
+    for &(mut r) in &img.unwind_recs {
+        if let Some(map) = remap {
+            r[2] = map(r[2]);
+            if (r[1] & 0xFF) == crate::unwind::R_DIFF {
+                r[3] = map(r[3]);
+            }
         }
+        put(dst, &mut pos, r);
     }
-    v.resize(v.len().next_multiple_of(16), 0);
-    let relocs_off = v.len();
-    for r in &img.relocs {
-        for w in r {
-            v.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    v.resize(v.len().next_multiple_of(16), 0);
-    let unwind_off = v.len();
-    for r in &img.unwind_recs {
-        for w in r {
-            v.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    v.resize(v.len() + 16, 0);
-    (img.blob.len(), regions_off, patches_off, relocs_off, unwind_off, v)
+    dst[pos..pos + 16].fill(0);
+    (img.blob.len(), regions_off, patches_off, relocs_off, unwind_off)
 }
 
 /// The most loop steps one `cg_emit` thread takes for a stencil op: its words plus two dependent loads per hole, the

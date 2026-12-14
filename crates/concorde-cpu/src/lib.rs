@@ -18,6 +18,7 @@
 //! - `CONCORDE_CRASH_TRACE=1`: symbolizes the crash report and installs a Mach exception port before `main`.
 //! - `CONCORDE_CHAOS=<us>`: random pauses at hand-overs (`tools/determinism.py`).
 
+pub mod alloc;
 mod barrier;
 pub mod caps;
 pub mod chaos;
@@ -32,6 +33,7 @@ mod raw;
 mod recycle;
 pub mod trace;
 
+pub use alloc::FastAlloc;
 pub use barrier::{Barrier, idle_spin, spin_or_yield};
 pub use caps::{Capabilities, Units};
 pub use fx::{Fx, FxMap, FxSet};

@@ -6,7 +6,7 @@ use crate::devaids::*;
 use crate::generate::{Lowered, generate};
 use crate::pipeline::*;
 use crate::pm::share::HostTyped;
-use crate::sched::{CoCheckOut, EnvPhase, Lowering, PhaseSched, co_check};
+use crate::sched::{CoCheckOut, EnvPhase, Lowering, PhaseSched, backend_uses_gpu, co_check};
 pub(crate) use crate::sched::{Handed, Handoff, HostLowered};
 use crate::score::Score;
 use crate::tables::tables_and_sources;
@@ -48,6 +48,10 @@ pub(crate) fn back(
     let span = trace::span("world");
     let mut world = front.into_world()?;
     concorde_syntax::register(&mut world.ctx)?;
+    // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; drained concurrently during codegen.
+    let mut awake = backend_uses_gpu(sched.caps)
+        .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())
+        .flatten();
     sc.stage("world", ms(t));
     drop(span);
 
@@ -371,7 +375,7 @@ pub(crate) fn back(
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
         let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing };
-        crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut())?;
+        crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
         let Lowered { m: mut ma, .. } = a;
         if let Some(u) = undo {
@@ -453,6 +457,6 @@ pub(crate) fn back(
 
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing };
-    let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out)?;
+    let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake)?;
     Ok(BackOut { user_files, keep, typed })
 }

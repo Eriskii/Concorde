@@ -198,6 +198,17 @@ impl Capabilities {
     pub fn has_aes(&self) -> bool {
         self.units.has(Units::ARM_AES)
     }
+
+    /// Default number of compiler worker threads: honors `cpu_threads` directly when pinned (`--units=cpu:N` /
+    /// `CONCORDE_UNITS`), and otherwise reserves 2 cores of headroom on discovered hosts with no hardcoded ceiling.
+    #[inline(always)]
+    pub fn default_worker_threads(&self) -> usize {
+        if self.pinned {
+            self.cpu_threads.max(1)
+        } else {
+            self.cpu_threads.saturating_sub(2).max(1)
+        }
+    }
 }
 
 #[cold]
@@ -273,5 +284,26 @@ mod tests {
         let d = Capabilities::discover();
         assert_eq!(unpack(pack(d)), d);
         assert!(d.cpu_threads >= 1);
+    }
+
+    #[test]
+    fn default_worker_threads_honors_pinned_vs_discovered() {
+        let pinned16 = Capabilities::from_spec("cpu:16,gpu");
+        assert_eq!(pinned16.default_worker_threads(), 16);
+
+        let pinned32 = Capabilities::pinned(Units::CPU, 32);
+        assert_eq!(pinned32.default_worker_threads(), 32);
+
+        let pinned0 = Capabilities::pinned(Units::CPU, 0);
+        assert_eq!(pinned0.default_worker_threads(), 1);
+
+        let disc18 = Capabilities { units: Units::CPU, cpu_threads: 18, pinned: false };
+        assert_eq!(disc18.default_worker_threads(), 16);
+
+        let disc32 = Capabilities { units: Units::CPU, cpu_threads: 32, pinned: false };
+        assert_eq!(disc32.default_worker_threads(), 30);
+
+        let disc2 = Capabilities { units: Units::CPU, cpu_threads: 2, pinned: false };
+        assert_eq!(disc2.default_worker_threads(), 1);
     }
 }

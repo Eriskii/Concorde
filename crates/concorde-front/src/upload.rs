@@ -14,14 +14,17 @@ use std::sync::Mutex;
 /// One chunk of a copy.
 pub type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
 
-/// Elements per chunk.
-const CHUNK: usize = 1 << 19;
+/// Elements per parallel copy chunk (`> 65_536` splits across workers).
+pub(crate) const CHUNK: usize = 1 << 16;
 
-/// Worker threads for copies and the splice's passes (page faults of the destination parallelize well): the cores
-/// but two, at most 16 (the driver's thread count). The splice on the std graph: 8.3 ms with 8, 7.2 with 12, 6.7 with
-/// 16 (medians of 5 interleaved runs, load 2-4).
+/// Worker threads for copies and the splice's passes (page faults of the destination parallelize well).
 pub fn workers() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 16)
+    let caps = concorde_cpu::Capabilities::global();
+    if caps.pinned {
+        caps.cpu_threads.max(1)
+    } else {
+        caps.cpu_threads.saturating_sub(2).clamp(2, 16)
+    }
 }
 
 fn drain(q: &Mutex<VecDeque<Task<'_>>>) {
@@ -50,9 +53,20 @@ pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
     })
 }
 
-/// Runs `tasks` on all workers and this thread.
+/// Runs `tasks` in parallel on `concorde_cpu::shared_pool()` (zero OS thread spawns).
 pub fn par(tasks: Vec<Task<'_>>) {
-    overlapped(tasks, || ());
+    if tasks.len() <= 1 {
+        for t in tasks {
+            t();
+        }
+        return;
+    }
+    let slots: Vec<Mutex<Option<Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    concorde_cpu::shared_pool().for_each_claimed(slots.len(), 0, |i| {
+        if let Some(t) = slots[i].lock().unwrap().take() {
+            t();
+        }
+    });
 }
 
 /// Chunked copies of `src` into `dst` (`f` maps each element).
@@ -72,8 +86,12 @@ pub fn copy_tasks<'a, T: Copy + Send + Sync + 'a>(
     }
 }
 
-fn plain<T: Copy>(x: T) -> T {
-    x
+/// Chunked plain `memcpy` tasks of `src` into `dst`.
+pub fn copy_plain_tasks<'a, T: Copy + Send + Sync + 'a>(dst: &'a mut [T], src: &'a [T], out: &mut Vec<Task<'a>>) {
+    assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)) {
+        out.push(Box::new(move || d.copy_from_slice(s)));
+    }
 }
 
 /// The token columns of the type stages and the sources, allocated and not yet filled.
@@ -148,12 +166,12 @@ impl TokBufs {
         let re = move |x: u32| rebase(x, base_len);
         copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut t);
         copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut t);
-        copy_tasks(self.aux.as_mut_slice(), &ex.toks.aux, plain, &mut t);
-        copy_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, plain, &mut t);
-        copy_tasks(self.kind.as_mut_slice(), &ex.toks.kind, plain, &mut t);
+        copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut t);
+        copy_plain_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, &mut t);
+        copy_plain_tasks(self.kind.as_mut_slice(), &ex.toks.kind, &mut t);
         let (b, e) = self.src.as_mut_slice().split_at_mut(ex.src.base.len());
-        copy_tasks(b, &ex.src.base, plain, &mut t);
-        copy_tasks(e, &ex.src.ext, plain, &mut t);
+        copy_plain_tasks(b, &ex.src.base, &mut t);
+        copy_plain_tasks(e, &ex.src.ext, &mut t);
         t
     }
 }

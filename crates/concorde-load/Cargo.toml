@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 concorde-cpu = { path = "../concorde-cpu" }
+concorde-gpu.workspace = true
 concorde-lex = { path = "../concorde-lex" }
 concorde-syntax = { path = "../concorde-syntax" }
 libc = "0.2"

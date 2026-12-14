@@ -14,8 +14,7 @@ pub(crate) fn encode_pred_flags(
     l: &Lowered,
 ) -> Result<(), String> {
     let (a, n, ns) = (input.arena, l.n_nodes, l.lim.ns);
-    let dummy = ctx.alloc_zeroed::<u32>(4)?;
-    let dead = input.dead.unwrap_or(&dummy);
+    let dead = input.dead.unwrap_or(&l.cw);
     let pp = PrepParams::new(input, n);
     ops::encode_fill_u32(ctx, b, &l.lang, 3usize, NONE)?;
     let tk = input.tokens;
@@ -54,7 +53,6 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     let (ns, nr) = (lim.ns, lim.nr);
     let srcs = Len::device(&l.cs, ns);
     let sl = Launch::plan(ctx, b, srcs)?;
-    let pcount = ctx.scratch::<u32>(b, ns)?;
     let poff = ctx.scratch::<u32>(b, ns)?;
     let sb = r.params.sym_bits;
     let bind_common = |bb: &CommandBatch| {
@@ -85,10 +83,10 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     sl.run(ctx, b, "ty_pred_count", 24, |bb| {
         bind_common(bb);
         l.interner.bind_fuel(bb, "ty_pred_count");
-        bb.set_buffer(23, &pcount);
+        bb.set_buffer(23, &poff);
         bb.set_buffer(25, &l.status);
     });
-    scan::encode_scan_u32_total(ctx, b, &pcount, &poff, &l.crows, srcs)?;
+    scan::encode_scan_u32_total(ctx, b, &poff, &poff, &l.crows, srcs)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {
         bb.set_buffer(0, &l.crows);
         bb.set_buffer(1, &l.status);
@@ -109,15 +107,19 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(27, &lsc);
         bb.set_buffer(28, &treq);
     });
+    drop((poff, sl));
     let rl = Launch::plan(ctx, b, rows)?;
-    let (lres, tres) = (ctx.scratch::<u32>(b, nr)?, ctx.scratch::<u32>(b, nr)?);
-    l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, rows)?;
+    let lres = ctx.scratch::<u32>(b, nr)?;
+    l.interner.encode_lists_with(ctx, b, &lsc, &lreq, &lres, &rl)?;
+    drop(lsc);
     rl.run(ctx, b, "ty_pred_patch", 3, |bb| {
         bb.set_buffer(0, &l.prow0);
         bb.set_buffer(1, &lres);
         bb.set_buffer(2, &treq);
     });
-    l.interner.encode_types(ctx, b, &treq, &tres, rows)?;
+    let tres = ctx.scratch::<u32>(b, nr)?;
+    l.interner.encode_types_with(ctx, b, &treq, &tres, &rl)?;
+    drop(treq);
     rl.run(ctx, b, "ty_pred_fin", 4, |bb| {
         bb.set_buffer(0, &l.prow0);
         bb.set_buffer(1, &tres);

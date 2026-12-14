@@ -151,7 +151,6 @@ impl Lowered {
         lim: Limits,
         interner: Interner,
     ) -> Result<Lowered, String> {
-        let mut wk = al.buf::<u32>(crate::consts::attr::N_SYMS)?;
         Ok(Lowered {
             interner,
             n_nodes: n,
@@ -167,10 +166,7 @@ impl Lowered {
             prow1: al.buf(lim.nr.max(1))?,
             lang: al.buf(4)?,
             index: crate::index::ImplIndex::alloc(al, n, ndefs)?,
-            wk: {
-                wk.zero();
-                wk
-            },
+            wk: al.buf(crate::consts::attr::N_SYMS)?,
             status: al.buf(8)?,
             wlist: al.buf(n.max(1))?,
             wpos: al.buf(n.max(1))?,

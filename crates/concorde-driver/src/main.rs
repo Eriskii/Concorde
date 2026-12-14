@@ -39,6 +39,9 @@ mod score;
 mod sig;
 mod tables;
 
+#[global_allocator]
+static ALLOC: concorde_cpu::FastAlloc = concorde_cpu::FastAlloc;
+
 concorde_gpu::boot_at_start!(boot_specs, if wants_gpu);
 
 /// Applies `--units SPEC` (if present on the command line) to the process-wide capability registry before hardware
@@ -68,14 +71,16 @@ fn wants_gpu() -> bool {
     !library
 }
 
-/// The front half's libraries plus the parser's (bodies are parsed on the GPU), built on boot threads.
+/// The front half's libraries plus the lexer's, parser's, lowering's merge kernel, and codegen's, built on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];
     }
     let mut v = concorde_front::specs();
     if !v.is_empty() {
+        v.extend(concorde_lex::specs());
         v.extend(concorde_syntax::specs());
+        v.extend(concorde_lower::specs());
         // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
         if crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
@@ -84,11 +89,16 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     v
 }
 
-/// Worker threads of the type check, the lowering shards and the stages around them: the discovered (or pinned) CPU
-/// threads minus two (driver thread + ADT table thread), at most 16. Results do not depend on it (`CONCORDE_THREADS`
-/// overrides).
+/// Worker threads of the type check, the lowering shards and the stages around them: explicit pinned `--units` /
+/// `CONCORDE_UNITS` counts are honored directly, while auto-discovered counts leave two cores for the driver and ADT
+/// table threads (clamped to 1..=16). Results do not depend on it (`CONCORDE_THREADS` overrides).
 fn default_threads() -> usize {
-    concorde_cpu::Capabilities::global().cpu_threads.saturating_sub(2).clamp(1, 16)
+    let caps = concorde_cpu::Capabilities::global();
+    if caps.pinned {
+        caps.cpu_threads.max(1)
+    } else {
+        caps.cpu_threads.saturating_sub(2).clamp(1, 16)
+    }
 }
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";

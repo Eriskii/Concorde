@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 concorde-gpu.workspace = true
 concorde-cpu = { path = "../concorde-cpu" }
+concorde-lex = { path = "../concorde-lex" }
 concorde-load = { path = "../concorde-load" }
 concorde-front = { path = "../concorde-front" }
 concorde-expand = { path = "../concorde-expand" }

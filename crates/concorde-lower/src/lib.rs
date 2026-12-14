@@ -34,6 +34,7 @@ pub mod expr_ctl;
 pub mod expr_ops;
 pub mod fmt;
 pub mod fx;
+pub mod gpu_merge;
 pub mod half;
 pub mod init_check;
 pub mod inst;
@@ -69,6 +70,7 @@ pub mod wide_ops;
 pub mod worklist;
 
 pub use ahead::Ahead;
+pub use gpu_merge::specs;
 pub use inst::Env;
 pub use worklist::{Opts, Stats, Stub, class, lower_all};
 

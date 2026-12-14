@@ -60,6 +60,7 @@ dependencies = [
  "concorde-front",
  "concorde-gpu",
  "concorde-layout",
+ "concorde-lex",
  "concorde-load",
  "concorde-lower",
  "concorde-resolve",
@@ -131,6 +132,7 @@ name = "concorde-load"
 version = "0.1.0"
 dependencies = [
  "concorde-cpu",
+ "concorde-gpu",
  "concorde-lex",
  "concorde-syntax",
  "libc",

@@ -91,13 +91,13 @@ impl Interner {
             pool_cap: caps.pool_words as u32,
             pad: [0; 3],
         };
-        let mut fuel = al.buf::<u32>(crate::fuel::words())?;
-        fuel.zero();
+        let fuel = al.buf::<u32>(crate::fuel::words())?;
         let mut ctl = al.buf::<u32>(8)?;
-        ctl.as_mut_slice()[0] = 1;
-        ctl.as_mut_slice()[1] = 1;
-        let mut pool = al.buf::<u32>(caps.pool_words)?;
-        pool.as_mut_slice()[0] = 0;
+        if !al.is_plan() {
+            ctl.as_mut_slice()[0] = 1;
+            ctl.as_mut_slice()[1] = 1;
+        }
+        let pool = al.buf::<u32>(caps.pool_words)?;
         Ok(Interner {
             params,
             ents: al.buf(caps.types)?,
@@ -149,10 +149,13 @@ impl Interner {
     /// dispatch yet (`Submit::fit`).
     pub fn with_group(&self, group: &fuel::Group) -> (f64, bool) {
         let m = self.meter();
-        let mut caps = m.caps.clone();
-        caps.extend(group.caps(m.wide));
+        let mut latency: f64 = m.caps.iter().map(|&c| c as f64 * safety::BRANCHY_STEP_NS / 1e6).sum();
+        for k in group.kernels {
+            latency += fuel::cap(k, m.wide) as f64 * safety::BRANCHY_STEP_NS / 1e6;
+        }
         let pool = (m.shares + group.share(m.nodes, m.wide)).min(fuel::POOL_MAX);
-        (fuel::buffer_ms(&caps, pool), !m.caps.is_empty())
+        let ms = latency + pool as f64 * safety::BRANCHY_DERATE / safety::STEPS_PER_US / 1e3;
+        (ms, !m.caps.is_empty())
     }
 
     /// Adds `group`'s share to the pool of the command buffer being encoded (`Submit::fit`).
@@ -209,7 +212,7 @@ impl Interner {
         batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
         let seeds = crate::header::preseeded();
         let req = ctx.upload_slice(&seeds)?;
-        let res = ctx.alloc_buffer::<u32>(seeds.len())?;
+        let res = ctx.scratch::<u32>(batch, seeds.len())?;
         self.encode_types(ctx, batch, &req, &res, seeds.len())?;
         Ok(())
     }
@@ -225,11 +228,27 @@ impl Interner {
         n: impl Into<Len<'a>>,
     ) -> Result<(), String> {
         let n = n.into();
+        if n.capacity() == 0 {
+            return Ok(());
+        }
+        let launch = Launch::plan(ctx, batch, n)?;
+        self.encode_types_with(ctx, batch, req, res, &launch)
+    }
+
+    /// Type interning reusing a caller-planned [`Launch`].
+    pub(crate) fn encode_types_with(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        req: &GpuBuffer<[u32; 4]>,
+        res: &GpuBuffer<u32>,
+        launch: &Launch<'_, '_>,
+    ) -> Result<(), String> {
+        let n = launch.n;
         let cap = n.capacity();
         if cap == 0 {
             return Ok(());
         }
-        let launch = Launch::plan(ctx, batch, n)?;
         let rslot = ctx.scratch::<u32>(batch, cap)?;
         let flags = ctx.scratch::<u32>(batch, cap)?;
         let offs = ctx.scratch::<u32>(batch, cap)?;
@@ -261,11 +280,13 @@ impl Interner {
             b.set_buffer(6, &self.ctl);
             b.set_bytes(7, &self.params);
         });
+        drop((flags, offs));
         batch.bind_pipeline(ctx.pipeline("ty_commit"));
         batch.set_buffer(0, &self.ctl);
         batch.set_buffer(1, &total);
         batch.set_bytes(2, &self.params);
         batch.dispatch_threads(1, 1);
+        drop(total);
         launch.run(ctx, batch, "ty_resolve", 3, |b| {
             b.set_buffer(0, &rslot);
             b.set_buffer(1, &self.ty_tab);
@@ -286,11 +307,28 @@ impl Interner {
         n: impl Into<Len<'a>>,
     ) -> Result<(), String> {
         let n = n.into();
+        if n.capacity() == 0 {
+            return Ok(());
+        }
+        let launch = Launch::plan(ctx, batch, n)?;
+        self.encode_lists_with(ctx, batch, lsc, lreq, res, &launch)
+    }
+
+    /// List interning reusing a caller-planned [`Launch`].
+    pub(crate) fn encode_lists_with(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        lsc: &GpuBuffer<u32>,
+        lreq: &GpuBuffer<[u32; 2]>,
+        res: &GpuBuffer<u32>,
+        launch: &Launch<'_, '_>,
+    ) -> Result<(), String> {
+        let n = launch.n;
         let cap = n.capacity();
         if cap == 0 {
             return Ok(());
         }
-        let launch = Launch::plan(ctx, batch, n)?;
         let rslot = ctx.scratch::<u32>(batch, cap)?;
         let size = ctx.scratch::<u32>(batch, cap)?;
         let offs = ctx.scratch::<u32>(batch, cap)?;
@@ -326,11 +364,13 @@ impl Interner {
             b.set_bytes(8, &self.params);
             self.bind_fuel(b, "ls_assign");
         });
+        drop((size, offs));
         batch.bind_pipeline(ctx.pipeline("ls_commit"));
         batch.set_buffer(0, &self.ctl);
         batch.set_buffer(1, &total);
         batch.set_bytes(2, &self.params);
         batch.dispatch_threads(1, 1);
+        drop(total);
         launch.run(ctx, batch, "ls_resolve", 4, |b| {
             b.set_buffer(0, lreq);
             b.set_buffer(1, &rslot);

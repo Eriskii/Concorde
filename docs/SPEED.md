@@ -44,29 +44,37 @@ the cores and the GPU. What does not depend on a stage's end runs beside it:
   compiled and every pipeline made (about 14 ms), all beside the loader. The constructor's threads wait for `main`
   (dyld must be done with its initializers). `concorde_gpu::awake::Awake` provides a bounded keep-awake lease when low
   CPU-GPU wait latency is needed.
-- **Front** (`concorde-front`): load, item expansion, bodies, splice, then resolve, header paths and collect chained on
-  the GPU. The side job (`pipeline::side_job`) flattens every body (`concorde_check::prep::preflat`) and finds the item
-  nodes by token while the front's last GPU stages run, when the CPU would otherwise idle. Every body's paths (the
-  GPU's share queued behind collect, a CPU twin's 70% beside collect) are not waited for by the front.
+- **Front** (`concorde-front`): load (persistent `Loader::shared()` pool + co-processed GPU/CPU lexing once
+  `concorde_gpu::boot::is_ready()` is true), item expansion, bodies, splice (chunked parallel column copies), then
+  resolve, header paths and collect (in-place scans & reused `Launch` plans) chained on the GPU. The side job
+  (`pipeline::side_job`) flattens every body (`concorde_check::prep::preflat`) and finds the item nodes by token while
+  the front's last GPU stages run, when the CPU would otherwise idle. Every body's paths (the GPU's share queued behind
+  collect, a CPU twin's 70% beside collect) are not waited for by the front.
 - **Tables** (`tables.rs`): the solver world and the tables' serial tail run on a thread of their own; the driver
   thread makes the body sources, fetches every body's paths, and as soon as the tables' thread hands out the defs puts
   the flattened bodies into the batch and the records onto them (`prepare_flat_ahead`), the block `use`s beside.
-- **Param env table** (`back::env_table`, `concorde_check::gpu::env`): every def's param env, on 16 threads, from the
-  moment the tables put the solver world down; at the utility class until the tables are done. It reaches the check
+- **Param env table** (`back::env_table`, `concorde_check::gpu::env`): every def's param env, on worker threads, from
+  the moment the tables put the solver world down; at the utility class until the tables are done. It reaches the check
   about 20 ms after collect.
-- **Type check** (`check.rs`, `concorde_check::exec`): starts as soon as the bodies are prepared, before the env table
-  is done; its workers take the table at their next chunk, and the results and the interner are those of building the
-  table first. Chunks are imported in order by whichever thread finds the next one checked. Beside the check, on the
-  driver thread: the signature consts' preparation (checked by the import thread after the middle chunk), lowering's
-  module and the shards' allocations (`pipeline::Ahead`), lowering's roots; on another thread lowering's ADT table.
-- **Lowering** (`concorde-lower`, docs/LOWER.md): 16 shards claim instances in a shared set (each function lowered
-  once), idle shards take each other's work, and the merge places everything by key (the executable is the same for
-  any shard and thread count). The import check (which imports libSystem lacks) runs beside the merge. The GPU's
-  scratch pool is freed on a thread of its own meanwhile.
-- **Codegen** (`codegen.rs`, `concorde-codegen`): dead-stripped GPU codegen (`Backend::compile_stripped`, 1-bit-per-op
-  `op_live` mask in `cg_measure`/`cg_emit`, byte-identical to `CpuBackend::new().dead_strip(true)`) is **on by default**
-  whenever `Capabilities::global().has_gpu()` is true (`CONCORDE_CG=cpu` forces the CPU twin). Any live function rejected
-  by the GPU falls through seamlessly to the CPU stub-and-retry loop.
+- **Type check** (`check.rs`, `concorde_check::exec`, `gpu2::co_check`): starts as soon as the bodies are prepared,
+  before the env table is done; its workers take the table at their next chunk, while `co_check` offloads eligible
+  bodies to the Metal GPU in parallel with CPU `Chk` (byte-identical to the CPU twin). Chunks are imported in order by
+  whichever thread finds the next one checked. Beside the check, on the driver thread: the signature consts' preparation
+  (checked by the import thread after the middle chunk), lowering's module and right-sized shard allocations
+  (`pipeline::Ahead`), lowering's roots; on another thread lowering's ADT table.
+- **Lowering** (`concorde-lower`, docs/LOWER.md): persistent shard workers claim instances in a shared set (each
+  function lowered once) with `Arc`-backed base maps, idle shards take each other's work, and the merge places
+  everything by key (the executable is the same for any shard and thread count). On GPU builds, `gpu_merge`
+  (`shaders/merge.metal`) rewrites shard ops and blocks into the final `ModuleBuf` on the Metal GPU concurrently while
+  the CPU runs `refs::replay` and `Namer` (`CONCORDE_LOWER_MERGE=cpu` selects the CPU twin). An `Awake` lease keeps the
+  GPU warm across `co_check -> lower gpu_merge -> codegen`.
+- **Codegen** (`codegen.rs`, `concorde-codegen`): dead-stripped GPU codegen (`Backend::compile_stripped`, byte-identical
+  to `CpuBackend::new().dead_strip(true)`) is **on by default** whenever `Capabilities::global().has_gpu()` is true
+  (`CONCORDE_CG=cpu` forces the CPU twin). When fewer than half of the ops are live (`live_ops * 2 < m.n_ops`, e.g.
+  ~18k of 2.4M ops on `std` hello), `Backend` compacts only the live ops, dense branch targets, function starts, and
+  unwind record indices into persistent `Scratch` Metal buffers (`concorde_gpu::ensure_cap`), dispatching ~130x fewer
+  GPU threads with zero per-call `MTLBuffer` churn on repeated compiles; dense modules keep the 1-bit `op_live` bitmask
+  path. Any live function rejected by the GPU falls through seamlessly to the CPU stub-and-retry loop.
 - **Exit**: standard process exit (normal drops and OS teardown).
 
 A program with proc macros runs the macro host's build inside this schedule ("Proc macros").
@@ -196,10 +204,11 @@ the fuel limits (docs/GPU-SAFETY.md), `CONCORDE_MAX_RSS_MB` (the driver aborts p
 macro host processes a round's proc macros run on, default half the cores; `1` for macros that keep state between
 invocations).
 
-**Hardware capabilities & backend selection:** `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `gpu`,
-`no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery syscalls),
-`CONCORDE_CG=cpu` (force CPU codegen instead of the default dead-stripped GPU path), `CONCORDE_CHECK_CPU_ONLY=1`
-(disable GPU co-checking).
+**Hardware capabilities & backend selection:** `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`,
+`cpu:16`, `gpu`, `no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery
+syscalls), `CONCORDE_LOAD_LEX=cpu` (disable GPU co-lexing in `concorde-load`), `CONCORDE_CHECK_CPU_ONLY=1` (disable GPU
+co-checking), `CONCORDE_LOWER_MERGE=cpu` (disable GPU shard-op merge in `concorde-lower`), `CONCORDE_CG=cpu` (force CPU
+codegen instead of the default compacted dead-stripped GPU path).
 
 **Used by the gates and tools:** `CONCORDE_THREADS` (worker threads; default the cores minus two, at most 16; results do
 not depend on it), `CONCORDE_CHAOS=<us>` (random pauses at hand-overs, for the repeats), `CONCORDE_BOOT=0` (no GPU boot,
@@ -258,10 +267,8 @@ Each measured on this machine; the numbers are the reason.
 
 The big items, ranked, are FLOOR.md's ("The gaps, ranked"). Smaller ones in the driver's reach:
 
-- Lowering's serial tail (about 6 ms at 1-3 cores): the merge's data layout (1.3-1.8 ms on one thread while 16 copy
-  threads wait), the claims' order and rodata, the places, the strip plan, the symbols of what the executable keeps.
-- The interner copies: every shard, check worker and env worker still copies the type and list tables (about 2 MB) at
-  its start (the hash maps are shared); a copy-on-write mapping of them would take that off too.
+- Lowering's serial tail (about 6 ms at 1-3 cores): the merge's data layout (1.3-1.8 ms on one thread), the claims'
+  order and rodata, the places, the strip plan, the symbols of what the executable keeps.
 - Lowering's start (1.5-1.7 ms: the thread-locals' first const evaluation is most of it) and the check's import of its
   last chunks (0.5-0.7 ms).
 - Making the profile-guided build the default (a profile in the repository, retrained after large merges).

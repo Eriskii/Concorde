@@ -138,16 +138,45 @@ impl Shift {
 }
 
 /// A shard function's place: merged id, first op and first block.
-type Place = (u32, u32, u32);
+pub(crate) type Place = (u32, u32, u32);
 
 /// Merges the shards' appendices into `out`, which holds the base and the merged rodata (`ro`: where each shard's
 /// strings went, `merge_data::rodata`) and has room for everything. Returns where each shard's functions went and the
-/// merged data offset of each static the shards gave room to, with what `beside` returned: it runs on a thread of its
-/// own as soon as the functions are placed (given where each shard's functions went and the number of merged
-/// functions), beside the copy of the ops and the data layout.
+/// merged data offset of each static the shards gave room to, with what `beside` returned: it runs concurrently with
+/// the op/block merge (on the Metal GPU when `ctx` is `Some` and `gpu_merge::enabled()`, else on CPU copy threads).
 #[allow(clippy::too_many_arguments)]
 pub fn merge<T: Send>(
     out: &mut ModuleBuf,
+    ctx: Option<&concorde_gpu::MetalContext>,
+    base: Base,
+    shards: &[Appendix],
+    order: &Order<'_>,
+    ro: Vec<crate::merge_data::Spots>,
+    import_check: Option<crate::worklist::ImportCheck>,
+    beside: impl FnOnce(&[Shift], usize) -> T + Send,
+) -> Result<(Merged, T), String> {
+    merge_inner(out, ctx.filter(|_| crate::gpu_merge::enabled()), base, shards, order, ro, import_check, beside)
+}
+
+/// Like [`merge`], unconditionally using the bounded Metal GPU merge kernel on `ctx` (for tests and parity checks).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_gpu<T: Send>(
+    out: &mut ModuleBuf,
+    ctx: &concorde_gpu::MetalContext,
+    base: Base,
+    shards: &[Appendix],
+    order: &Order<'_>,
+    ro: Vec<crate::merge_data::Spots>,
+    import_check: Option<crate::worklist::ImportCheck>,
+    beside: impl FnOnce(&[Shift], usize) -> T + Send,
+) -> Result<(Merged, T), String> {
+    merge_inner(out, Some(ctx), base, shards, order, ro, import_check, beside)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_inner<T: Send>(
+    out: &mut ModuleBuf,
+    gpu_ctx: Option<&concorde_gpu::MetalContext>,
     base: Base,
     shards: &[Appendix],
     order: &Order<'_>,
@@ -246,8 +275,74 @@ pub fn merge<T: Send>(
             f(&names)
         })
     });
-    // The ops are copied on one thread per shard while this one lays out the data; then each copy thread points its
-    // functions' data addresses at the merged data.
+    // GPU fast-path: lay out data, commit one Rule-0 bounded Metal command buffer rewriting all shards' ops, blocks,
+    // and function starts directly into `out`, and run `beside` (`refs::replay` + `Namer`) concurrently on the CPU.
+    if let Some(gpu_ctx) = gpu_ctx {
+        let span = concorde_cpu::trace::span("merge: data and ops (gpu)");
+        let (laid, statics) = {
+            let _s = concorde_cpu::trace::span("merge: data layout");
+            crate::merge_data::layout(&mut out.data, &mut out.relocs, &mut out.data_items, &base, shards, &shifts, ro)?
+        };
+        let pending = {
+            let _s = concorde_cpu::trace::span("merge: gpu encode");
+            crate::gpu_merge::launch(gpu_ctx, out, &base, shards, &place, &shifts, &imports, &laid)?
+        };
+        if let Some(pending) = pending {
+            let aside = beside(&shifts, n_funcs);
+            let (misses, ext_calls, overflow) = {
+                let _s = concorde_cpu::trace::span("merge: gpu wait");
+                pending.finish()?
+            };
+            drop(span);
+            if !overflow {
+                if misses > 0 {
+                    return Err(format!("lowering shards: {misses} data addresses in no data item"));
+                }
+                out.n_ops = o as usize;
+                out.n_funcs = n_funcs;
+                out.n_blocks = b as usize;
+                out.measured = None;
+                out.bound_words =
+                    base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
+                return Ok((Merged { shifts, statics, missing, ext_calls }, aside));
+            }
+            // Rare overflow of the GPU `ext_calls` buffer: fall back cleanly to the CPU twin using `laid` and `aside`.
+            let (misses, ext_calls, measured) =
+                cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, &laid, o, n_placed);
+            if misses > 0 {
+                return Err(format!("lowering shards: {misses} data addresses in no data item"));
+            }
+            out.n_ops = o as usize;
+            out.n_funcs = n_funcs;
+            out.n_blocks = b as usize;
+            out.measured = Some(Box::new(measured));
+            out.bound_words =
+                base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
+            return Ok((Merged { shifts, statics, missing, ext_calls }, aside));
+        }
+        // Empty merge or over Rule-0 single-buffer budget: fall back to the CPU twin alongside `beside`.
+        let (misses, ext_calls, measured, aside) = std::thread::scope(|sc| {
+            let shifts_ref = &shifts;
+            let aside = sc.spawn(move || beside(shifts_ref, n_funcs));
+            let (misses, ext_calls, measured) =
+                cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, &laid, o, n_placed);
+            (misses, ext_calls, measured, aside.join())
+        });
+        drop(span);
+        let aside = aside.map_err(|_| "lowering shards: the work beside the merge panicked".to_string())?;
+        if misses > 0 {
+            return Err(format!("lowering shards: {misses} data addresses in no data item"));
+        }
+        out.n_ops = o as usize;
+        out.n_funcs = n_funcs;
+        out.n_blocks = b as usize;
+        out.measured = Some(Box::new(measured));
+        out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
+        return Ok((Merged { shifts, statics, missing, ext_calls }, aside));
+    }
+
+    // CPU twin: ops are copied on one thread per shard while this one lays out the data; then each copy thread points
+    // its functions' data addresses at the merged data.
     let span = concorde_cpu::trace::span("merge: data and ops");
     // What the copy threads measure for the back end (`Measured`): every op they write and every function they place.
     let lo = out.n_ops as u32;
@@ -344,6 +439,77 @@ pub fn merge<T: Send>(
     out.measured = Some(Box::new(measured));
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
     Ok((Merged { shifts, statics, missing, ext_calls }, aside))
+}
+
+/// CPU twin fallback when `merge_data::layout` already produced `laid` (used if the GPU merge exceeds its Rule-0
+/// budget or overflows `ext_calls`).
+#[allow(clippy::too_many_arguments)]
+fn cpu_copy_and_point(
+    out: &mut ModuleBuf,
+    base: &Base,
+    shards: &[Appendix],
+    place: &[Vec<Place>],
+    seq: &[Vec<u32>],
+    shifts: &[Shift],
+    imports: &[Vec<u32>],
+    laid: &[Maps],
+    hi_op: u32,
+    n_placed: u32,
+) -> (usize, Vec<u32>, Measured) {
+    let lo = out.n_ops as u32;
+    let mut measured = Measured { lo, hi: hi_op, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
+    let stencils = StencilCheck::new();
+    let cols = Cols {
+        ops: out.ops.as_mut_slice().as_mut_ptr(),
+        funcs: out.func_first_op.as_mut_slice().as_mut_ptr(),
+        blocks: out.block_first_op.as_mut_slice().as_mut_ptr(),
+        measured: measured.funcs.as_mut_ptr(),
+    };
+    let srcs: Vec<(Src, &[u32])> = shards
+        .iter()
+        .map(|sh| {
+            let m = &sh.m;
+            (
+                (&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]),
+                &m.func_first_op.as_slice()[..m.n_funcs],
+            )
+        })
+        .collect();
+    let fns: Vec<&[FnRec]> = shards.iter().map(|sh| &sh.funcs[..]).collect();
+    let results: Vec<Option<(usize, Vec<u32>, Vec<u32>)>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..fns.len())
+            .map(|s| {
+                let (funcs, pl, sf, im, mp) = (fns[s], &place[s], &shifts[s], &imports[s], &laid[s]);
+                let (src, ffo) = (&srcs[s].0, srcs[s].1);
+                let seq = &seq[s][..];
+                let stencils = &stencils;
+                sc.spawn(move || {
+                    let ctx = CopyCx { base, funcs, pl, sf, imports: im, src, ffo, stencils, seq, shard: s as u32 };
+                    let mut c = copy_ops(cols, &ctx);
+                    let misses = point_data(cols, base, mp, &c.addrs, &c.addr_refs, &mut c.refs);
+                    (misses, c.exts, c.refs)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().ok()).collect()
+    });
+    let (mut misses, mut exts) = (0, vec![]);
+    for c in results {
+        match c {
+            Some((n, e, r)) => {
+                misses += n;
+                exts.extend(e);
+                measured.refs.push(r);
+            }
+            None => misses += 1,
+        }
+    }
+    exts.sort_unstable();
+    // SAFETY: every shard thread wrote its disjoint slice of `measured.funcs` unless it panicked (counted in `misses`).
+    if misses == 0 {
+        unsafe { measured.funcs.set_len(n_placed as usize) };
+    }
+    (misses, exts, measured)
 }
 
 /// What `merge` gives back: where each shard's functions went, the merged data offset of each static the shards gave

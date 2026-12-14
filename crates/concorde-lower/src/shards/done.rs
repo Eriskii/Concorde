@@ -79,7 +79,7 @@ impl Shard<'_> {
         let owners = cx.owners.map(|o| o.0);
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
         let (mut names, mut decl, mut keys) = (vec![], vec![], vec![]);
-        for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
+        for (k, f) in cx.fids.own_iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
             let id = match (self.of.get(&f.0), root) {
                 (Some(&g), _) => Ident::Claim(g),
@@ -126,6 +126,7 @@ impl Shard<'_> {
 pub(super) fn merged(
     cx: &mut Cx<'_>,
     m: &mut ModuleBuf,
+    ctx: &concorde_gpu::MetalContext,
     base: Base,
     opts: &Opts,
     st: &mut Stats,
@@ -225,7 +226,7 @@ pub(super) fn merged(
         (reached, statics, init_of, lowered, namer)
     };
     let (merged, (reached, statics, init_of, lowered, namer)) =
-        merge::merge(m, base, &apps, &order, ro, opts.import_check, replay)?;
+        merge::merge(m, Some(ctx), base, &apps, &order, ro, opts.import_check, replay)?;
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
     let mut ext_calls = merged.ext_calls;
     if let Some(p) = prior {

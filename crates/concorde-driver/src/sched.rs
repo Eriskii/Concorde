@@ -100,6 +100,11 @@ impl<'a> Lowering<'a> {
     }
 }
 
+/// Whether any back-end stage after `co_check` (lowering GPU merge or GPU codegen) will use the GPU.
+pub(crate) fn backend_uses_gpu(caps: Capabilities) -> bool {
+    caps.has_gpu() && (crate::codegen::on_gpu() || !std::env::var("CONCORDE_LOWER_MERGE").is_ok_and(|v| v == "cpu"))
+}
+
 /// Co-processing scheduler parameterized by the process's active `Capabilities`.
 #[derive(Clone, Copy)]
 pub(crate) struct PhaseSched {
@@ -247,7 +252,8 @@ pub(crate) fn co_check<'w>(
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
-            if sched.caps.has_gpu() {
+            let release_early = sched.caps.has_gpu() && !backend_uses_gpu(sched.caps);
+            if release_early {
                 concorde_gpu::release_lock_when_idle();
             }
             let ahead = Ahead::make(refs.ctx, threads);
@@ -262,7 +268,7 @@ pub(crate) fn co_check<'w>(
         },
         move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
     );
-    if sched.caps.has_gpu() {
+    if sched.caps.has_gpu() && !backend_uses_gpu(sched.caps) {
         concorde_gpu::release_lock_when_idle();
     }
     drop(span);

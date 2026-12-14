@@ -40,9 +40,14 @@ fn cpu_share() -> u32 {
     (threads * 2).clamp(10, 20)
 }
 
-/// The twin's threads, from discovered CPU parallelism.
+/// The twin's threads, from discovered or pinned CPU parallelism.
 fn twin_threads() -> usize {
-    concorde_cpu::Capabilities::global().cpu_threads.saturating_sub(2).clamp(1, 16)
+    let caps = concorde_cpu::Capabilities::global();
+    if caps.pinned {
+        caps.cpu_threads.max(1)
+    } else {
+        caps.cpu_threads.saturating_sub(2).clamp(1, 16)
+    }
 }
 
 /// What the chain made: the resolver's tables, collect's, and every body's paths in flight (if started).

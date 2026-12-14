@@ -199,8 +199,7 @@ fn begin_run(
     }
     let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
-    let dummy = ctx.alloc_zeroed::<u32>(4)?;
-    let dead = input.dead.unwrap_or(&dummy);
+    let dead = input.dead.unwrap_or(&l.cw);
     let pp = PrepParams::new(input, n);
     let mut sub = Submit::new();
     let it = &l.interner;
@@ -299,8 +298,11 @@ impl Prep<'_> {
             it.bind_fuel(b, "ty_classify");
         });
         compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
+        drop(wflag);
         compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
+        drop(pflag);
         compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
+        drop(oflag);
         thr(ctx, b, "ty_clamp", 1, |b| {
             b.set_buffer(0, &l.cw);
             b.set_buffer(1, &l.cp);
@@ -403,14 +405,14 @@ impl Prep<'_> {
                 b.set_buffer(1, &l.ck);
                 b.set_buffer(2, &l.inst_st);
             });
-            ops::encode_fill_u32(ctx, b, &l.wenv, lim.nwt(), 0)?;
+            // `l.wenv` starts zero-filled from `al.buf` (fresh or untouched `Reserve`).
             ops::encode_fill_u32(ctx, b, &l.winst.reinterpret::<u32>(), 2 * lim.nwt(), NONE)?;
         }
         let nwt = lim.nwt();
         let all = Len::device(&l.cw, nwt);
         let al = Launch::plan(ctx, b, all)?;
-        let (isz, ik) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
-        let (ioff_s, ioff_k) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
+        let (isz, ioff_k) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
+        let ioff_s = ctx.scratch::<u32>(b, nwt)?;
         let (ts, tk_) = (ctx.scratch::<u32>(b, 1)?, ctx.scratch::<u32>(b, 1)?);
         let bind_inst = |b: &CommandBatch| {
             b.set_buffer(0, a.head);
@@ -430,12 +432,12 @@ impl Prep<'_> {
             bind_inst(b);
             it.bind_fuel(b, "ty_inst_size");
             b.set_buffer(11, &isz);
-            b.set_buffer(12, &ik);
+            b.set_buffer(12, &ioff_k);
             b.set_buffer(13, &l.cw);
             b.set_buffer(17, &l.wleaf);
         });
         scan::encode_scan_u32_total(ctx, b, &isz, &ioff_s, &ts, all)?;
-        scan::encode_scan_u32_total(ctx, b, &ik, &ioff_k, &tk_, all)?;
+        scan::encode_scan_u32_total(ctx, b, &ioff_k, &ioff_k, &tk_, all)?;
         al.run(ctx, b, "ty_inst_copy", 25, |b| {
             bind_inst(b);
             it.bind_fuel(b, "ty_inst_copy");
@@ -476,11 +478,9 @@ impl Prep<'_> {
         let all = Len::device(&l.cw, nwt);
         let al = Launch::plan(ctx, b, all)?;
         let cap = binder_words(lim);
-        let (bcount, boff, btot) =
-            (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, 1)?);
+        let (boff, btot) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, 1)?);
         let bsc = ctx.scratch::<u32>(b, cap)?;
         let lreq = ctx.scratch::<[u32; 2]>(b, nwt)?;
-        let lres = ctx.scratch::<u32>(b, nwt)?;
         let syms = &input.wk.attrs;
         let params =
             |mode: u32| [mode, cap as u32, syms[crate::consts::attr::SYM_STATIC], syms[crate::consts::attr::SYM_ANON]];
@@ -499,7 +499,7 @@ impl Prep<'_> {
             b.set_buffer(11, &l.winfo);
             b.set_buffer(12, &l.wkids);
             b.set_buffer(13, &l.wkaux);
-            b.set_buffer(14, &bcount);
+            b.set_buffer(14, &boff);
             b.set_buffer(15, &boff);
             b.set_buffer(16, &bsc);
             b.set_buffer(17, &lreq);
@@ -510,12 +510,15 @@ impl Prep<'_> {
             bind(b);
             b.set_bytes(19, &params(0));
         });
-        scan::encode_scan_u32_total(ctx, b, &bcount, &boff, &btot, all)?;
+        scan::encode_scan_u32_total(ctx, b, &boff, &boff, &btot, all)?;
         al.run(ctx, b, "ty_binder", 20, |b| {
             bind(b);
             b.set_bytes(19, &params(1));
         });
-        l.interner.encode_lists(ctx, b, &bsc, &lreq, &lres, all)?;
+        drop((boff, btot));
+        let lres = ctx.scratch::<u32>(b, nwt)?;
+        l.interner.encode_lists_with(ctx, b, &bsc, &lreq, &lres, &al)?;
+        drop(bsc);
         al.run(ctx, b, "ty_binder_fin", 3, |b| {
             b.set_buffer(0, &lreq);
             b.set_buffer(1, &lres);
@@ -535,7 +538,6 @@ impl Prep<'_> {
             let lsc = ctx.scratch::<u32>(b, lim.np * 4)?;
             let treq = ctx.scratch::<[u32; 4]>(b, lim.np)?;
             let lreq = ctx.scratch::<[u32; 2]>(b, lim.np)?;
-            let tres = ctx.scratch::<u32>(b, lim.np)?;
             let lres = ctx.scratch::<u32>(b, lim.np)?;
             pl.run(ctx, b, "ty_param_req", 7, |b| {
                 b.set_buffer(0, &l.plist);
@@ -546,8 +548,11 @@ impl Prep<'_> {
                 b.set_buffer(5, &lreq);
                 b.set_buffer(6, &lsc);
             });
-            l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, np)?;
-            l.interner.encode_types(ctx, b, &treq, &tres, np)?;
+            l.interner.encode_lists_with(ctx, b, &lsc, &lreq, &lres, &pl)?;
+            drop((lsc, lreq));
+            let tres = ctx.scratch::<u32>(b, lim.np)?;
+            l.interner.encode_types_with(ctx, b, &treq, &tres, &pl)?;
+            drop(treq);
             pl.run(ctx, b, "ty_param_fin", 5, |b| {
                 b.set_buffer(0, &l.plist);
                 b.set_buffer(1, a.head);
@@ -564,15 +569,14 @@ impl Prep<'_> {
             let cap = lim.no * crate::LK;
             let lsc = ctx.scratch::<u32>(b, cap)?;
             let lreq = ctx.scratch::<[u32; 2]>(b, lim.no)?;
-            let lres = ctx.scratch::<u32>(b, lim.no)?;
-            let (len, off) = (ctx.scratch::<u32>(b, lim.no)?, ctx.scratch::<u32>(b, lim.no)?);
+            let off = ctx.scratch::<u32>(b, lim.no)?;
             let tot = ctx.scratch::<u32>(b, 1)?;
             ol.run(ctx, b, "ty_ident_len", 3, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, &l.ginfo);
-                b.set_buffer(2, &len);
+                b.set_buffer(2, &off);
             });
-            scan::encode_scan_u32_total(ctx, b, &len, &off, &tot, no)?;
+            scan::encode_scan_u32_total(ctx, b, &off, &off, &tot, no)?;
             ol.run(ctx, b, "ty_ident_req", 9, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, a.head);
@@ -587,7 +591,10 @@ impl Prep<'_> {
                 b.set_bytes(11, &(cap as u32));
                 it.bind_fuel(b, "ty_ident_req");
             });
-            l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, no)?;
+            drop((off, tot));
+            let lres = ctx.scratch::<u32>(b, lim.no)?;
+            l.interner.encode_lists_with(ctx, b, &lsc, &lreq, &lres, &ol)?;
+            drop((lsc, lreq));
             ol.run(ctx, b, "ty_ident_fin", 3, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, &lres);

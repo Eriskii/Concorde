@@ -173,17 +173,17 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
 /// `Cx` state that belongs to one module.
 #[derive(Default)]
 struct ModState {
-    fids: FxMap<Key, concorde_codegen::ir::FuncId>,
+    fids: crate::cx::BaseMap<Key, concorde_codegen::ir::FuncId>,
     queue: Vec<Key>,
-    strs: FxMap<Vec<u8>, u32>,
-    vtables: FxMap<(u32, u32), u32>,
-    statics: FxMap<u32, u32>,
+    strs: crate::cx::BaseMap<Vec<u8>, u32>,
+    vtables: crate::cx::BaseMap<(u32, u32), u32>,
+    statics: crate::cx::BaseMap<u32, u32>,
     static_list: Vec<(u32, u32, u32)>,
-    locs: FxMap<(u32, u32, u32), u32>,
+    locs: crate::cx::BaseMap<(u32, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
     installed: FxMap<usize, (Rc<CVal>, u32)>,
-    static_vals: Option<FxMap<u32, ()>>,
+    static_vals: Option<crate::cx::BaseMap<u32, ()>>,
 }
 
 impl Cx<'_> {

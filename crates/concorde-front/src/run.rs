@@ -241,9 +241,8 @@ pub fn run_shared<R: Send>(
     run_impl(opts, t0, &side, Some(host))
 }
 
-/// Loads the crates `opts` names.
+/// Loads the crates `opts` names, reusing the process-wide `Loader` pool when `opts.threads == 0`.
 fn load(opts: &Options) -> Result<Loaded, String> {
-    let loader = Loader::new(opts.threads)?;
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.libs = opts.libs.clone();
@@ -251,7 +250,11 @@ fn load(opts: &Options) -> Result<Loaded, String> {
     lo.lazy = opts.lazy;
     lo.test = opts.test;
     lo.proc_macro = opts.proc_macro;
-    loader.load(lo)
+    if opts.threads == 0 {
+        Loader::shared().load(lo)
+    } else {
+        Loader::new(opts.threads)?.load(lo)
+    }
 }
 
 /// What the expander takes from `opts` besides the loaded crates: the names the user's and the libraries' roots were
@@ -259,10 +262,14 @@ fn load(opts: &Options) -> Result<Loaded, String> {
 /// own.
 fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
     if beside {
-        // Not the shared pool, which the host's build uses (one job at a time).
-        let threads = opts.threads;
-        let n = if threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()) } else { threads };
-        ex.pool = Box::leak(Box::new(concorde_cpu::Pool::new(n)));
+        // Not the shared pool, which the host's build uses (one job at a time). Cached per process (no leak).
+        static BESIDE_POOL: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
+        let n = if opts.threads == 0 {
+            concorde_cpu::Capabilities::global().cpu_threads.max(1)
+        } else {
+            opts.threads
+        };
+        ex.pool = BESIDE_POOL.get_or_init(|| concorde_cpu::Pool::new(n));
     }
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();

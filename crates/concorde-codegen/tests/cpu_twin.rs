@@ -473,4 +473,82 @@ fn dead_strip_gpu_matches_cpu_twin() {
     b.ret_val(TY_I32, rc);
     b.finish();
     check_eq(&m, "dead_bad", Some("ok\n"));
+
+    // Sparse (< 50% live -> live-op compaction fast-path) with dead functions BEFORE and AFTER live functions, dead
+    // data relocs pointing to both leading and trailing dead functions (`op_off[live_ops] == total[0]` in `cg_reloc`),
+    // unwind tables + landing pads (`unwind_recs` remapping), branch blocks (`c_block_first`), and symbol names.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 2048, funcs: 32, blocks: 64 }).unwrap();
+    let write = m.import("_write");
+    let resume = m.import("__Unwind_Resume");
+    let msg = m.add_rodata(b"compact\n", 1);
+    let pers = m.declare_func();
+    let dead_lead: Vec<_> = (0..8).map(|_| m.declare_func()).collect();
+    let live_leaf = m.declare_func();
+    let main = m.declare_func();
+    let dead_tail: Vec<_> = (0..8).map(|_| m.declare_func()).collect();
+    m.entry_func = main.0;
+    let y = m.add_data(&[0; 24], 8);
+    m.add_reloc(y, RelocTarget::Func(dead_lead[0]), 0);
+    m.add_reloc(y + 8, RelocTarget::Func(dead_tail[7]), 0);
+    m.data_items = vec![(y, 24)];
+    let mut b = FuncBuilder::new(&mut m, pers, 0);
+    b.ret();
+    b.finish();
+    for &df in &dead_lead {
+        let mut b = FuncBuilder::new(&mut m, df, 0);
+        for _ in 0..24 {
+            let _ = b.konst_new(TY_I64, 0x1234_5678);
+        }
+        b.ret();
+        b.finish();
+    }
+    let mut b = FuncBuilder::new(&mut m, live_leaf, 0);
+    let (mid, done) = (b.new_block(), b.new_block());
+    let cond = b.konst_new(TY_I8, 1);
+    b.jmp_nz(cond, mid);
+    b.trap();
+    b.place(mid);
+    let (x, yv) = (b.konst_new(TY_I32, 7), b.konst_new(TY_I32, 7));
+    b.jmp_cmp(OP_JMP_EQ, TY_I32, x, yv, done);
+    b.trap();
+    b.place(done);
+    b.ret();
+    b.finish();
+    let mut b = FuncBuilder::new(&mut m, main, 0);
+    let (cleanup, skip) = (b.new_block(), b.new_block());
+    b.unwind = cleanup.0 + 1;
+    b.call(live_leaf, &[], None);
+    b.unwind = 0;
+    b.br(skip);
+    b.place(cleanup);
+    let exc = b.slot(TY_PTR);
+    b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+    b.call_ext(resume, &[(TY_PTR, exc)], None);
+    b.trap();
+    b.place(skip);
+    let fd = b.konst_new(TY_I32, 1);
+    let ptr = b.slot(TY_PTR);
+    b.global_addr(ptr, true, msg);
+    let n = b.konst_new(TY_I64, 8);
+    b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+    let rc = b.konst_new(TY_I32, 0);
+    b.ret_val(TY_I32, rc);
+    b.finish();
+    for &df in &dead_tail {
+        let mut b = FuncBuilder::new(&mut m, df, 0);
+        for _ in 0..24 {
+            let _ = b.konst_new(TY_I64, 0xdead_beef);
+        }
+        b.ret();
+        b.finish();
+    }
+    m.set_personality(pers);
+    m.names = (0..m.n_funcs).map(|f| format!("_cf{f}").into()).collect();
+    check_eq(&m, "sparse_compact", Some("compact\n"));
+    // Repeat on the same `Backend` (alternating unstripped and stripped) to verify persistent `Scratch` reuse & zeroing.
+    let (gp, cp) = (format!("{g}/sparse_full"), format!("{c}/sparse_full"));
+    be.compile(&ctx, &m, &gp, true).unwrap();
+    CpuBackend::new().compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap());
+    check_eq(&m, "sparse_compact_reuse", Some("compact\n"));
 }

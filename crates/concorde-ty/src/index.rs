@@ -94,8 +94,7 @@ pub(crate) fn encode_impl_flags(
     let ix = &l.index;
     let cap = ix.cap;
     let ndefs = r.limits.defs;
-    let dummy = ctx.alloc_zeroed::<u32>(4)?;
-    let dead = input.dead.unwrap_or(&dummy);
+    let dead = input.dead.unwrap_or(&l.cw);
     let pp = PrepParams::new(input, n);
     for buf in [&ix.trait_lo, &ix.trait_bl, &ix.trait_hi] {
         ops::encode_fill_u32(ctx, b, buf, ndefs + 1, NONE)?;
@@ -151,6 +150,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     });
     // Trait impls: sort by (trait, simplified self type).
     compact::encode_select_indices(ctx, b, &tflag, &ix.tlist, &ix.n_trait, ni)?;
+    drop(tflag);
     let nt = Len::device(&ix.n_trait, cap);
     let tl = Launch::plan(ctx, b, nt)?;
     tl.run(ctx, b, "ix_tkeys", 5, |bb| {
@@ -173,6 +173,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_bytes(6, &(ndefs as u32));
     });
     compact::encode_select_indices(ctx, b, &tsegflag, &ix.tseg, &ix.n_tseg, nt)?;
+    drop(tsegflag);
     tl.run(ctx, b, "ix_spec", 10, |bb| {
         bb.set_buffer(0, &ix.tkeys);
         bb.set_buffer(1, &ix.tvals);
@@ -187,8 +188,10 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_bytes(11, &(ndefs as u32));
         l.interner.bind_fuel(bb, "ix_spec");
     });
+    drop(tl);
     // Inherent impls: sort by simplified self type.
     compact::encode_select_indices(ctx, b, &hflag, &ix.hlist, &ix.n_inherent, ni)?;
+    drop((hflag, il));
     let nh = Len::device(&ix.n_inherent, cap);
     let hl = Launch::plan(ctx, b, nh)?;
     hl.run(ctx, b, "ix_hkeys", 4, |bb| {

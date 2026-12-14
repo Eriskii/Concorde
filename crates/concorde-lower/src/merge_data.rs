@@ -68,6 +68,12 @@ impl Maps {
     pub fn data(&self, base: &Base, o: u32) -> u32 {
         find(&self.data, base.data, o)
     }
+    pub(crate) fn ro_spots(&self) -> &[(u32, u32, u32)] {
+        &self.ro
+    }
+    pub(crate) fn data_spots(&self) -> &[(u32, u32, u32)] {
+        &self.data
+    }
 }
 
 /// A relocation target in merged terms: kind (0 function, 1 rodata, 2 data), id or offset.

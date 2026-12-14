@@ -65,14 +65,24 @@ pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
         upload::pending(ld.tok_hi(), na * 2, &mut tasks),
         upload::pending(ld.payload(), na * 2, &mut tasks),
     ];
-    let mut ctx = vec![0u32; n];
-    ctx.reserve(n);
+    let mut ctx = Vec::<u32>::with_capacity(n * 2);
+    let dst_ctx = upload::Dst(ctx.as_mut_ptr());
+    for lo_i in (0..n).step_by(upload::CHUNK) {
+        let len = (n - lo_i).min(upload::CHUNK);
+        tasks.push(Box::new(move || {
+            let dst = dst_ctx;
+            // SAFETY: chunks cover disjoint ranges in `0..n <= cap`.
+            unsafe { std::ptr::write_bytes(dst.0.add(lo_i), 0, len) };
+        }));
+    }
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     let text = ld.src();
     std::thread::scope(|s| {
         s.spawn(|| syms.prepare_over(text));
         upload::par(tasks);
     });
+    // SAFETY: parallel tasks above zero-initialized all `n` elements of `ctx`.
+    unsafe { ctx.set_len(n) };
     let toks =
         Toks { kind: kind.finish(), flags: flags.finish(), lo: lo.finish(), hi: hi.finish(), aux: aux.finish(), ctx };
     let mut src = Source::new(Vec::new());

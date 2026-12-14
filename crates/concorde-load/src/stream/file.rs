@@ -57,13 +57,18 @@ fn lex(sh: &Shared, lw: &mut LoadWorker, job: &Job) -> Result<(FileBuf, Waiting)
     }
     let mut buf = FileBuf::tokens(&mut lw.tok, cap).expect("reserved");
     let mut out = TokenOut { kind: buf.kind, flags: buf.flags, lo: buf.lo, hi: buf.hi, aux: buf.aux, n: 0 };
-    let split = super::split::chunk_cuts(sh.src_all(), off, off + size, sh.pool.threads(), sh.opts.split_bytes)
-        .and_then(|cuts| super::split::lex_split(sh, lw, &cuts, &mut out));
     // SAFETY: only this worker uses its lexer state until the barrier after the loop.
-    let lexw = unsafe { sh.lexw[lw.id].get() };
-    buf.n = match split {
-        Some(n) => n,
-        None => lex_file_into(lexw, sh.src_all(), off, off + size, &mut out),
+    buf.n = if let Some(n) =
+        super::gpu_lex::try_lex_into(unsafe { sh.lexw[lw.id].get() }, sh.src_all(), off, size, &mut out)
+    {
+        n
+    } else {
+        let split = super::split::chunk_cuts(sh.src_all(), off, off + size, sh.pool.threads(), sh.opts.split_bytes)
+            .and_then(|cuts| super::split::lex_split(sh, lw, &cuts, &mut out));
+        match split {
+            Some(n) => n,
+            None => lex_file_into(unsafe { sh.lexw[lw.id].get() }, sh.src_all(), off, off + size, &mut out),
+        }
     };
     // An older edition's keywords are identifiers (before the classes are made, in `trees`).
     let edition = sh.editions.get(job.crate_id as usize).copied().unwrap_or(2024);

@@ -140,6 +140,7 @@ fn a_context_made_without_boot_still_works() {
 fn gpu_caps_and_early_lock_release_round_trip() {
     let _g = serial();
     let ctx = common::ctx();
+    assert!(boot::is_ready());
     let caps = ctx.gpu_caps();
     assert!(!caps.name.is_empty());
     assert!(caps.has_unified_memory);
@@ -153,4 +154,32 @@ fn gpu_caps_and_early_lock_release_round_trip() {
     common::run(&ctx, |b| ops::encode_fill_u32(&ctx, b, &out, out.len(), 42));
     assert!(out.as_slice().iter().all(|&v| v == 42));
     concorde_gpu::release_lock_when_idle();
+}
+
+#[test]
+fn ensure_cap_reuses_and_grows_geometrically() {
+    let _g = serial();
+    let ctx = common::ctx();
+    let mut slot: Option<GpuBuffer<u32>> = None;
+
+    let buf = concorde_gpu::ensure_cap(&mut slot, &ctx, 10).unwrap();
+    assert_eq!(buf.len(), 64);
+    let first_ptr = buf.as_slice().as_ptr();
+
+    // Request within existing capacity reuses the exact same MTLBuffer (0 syscalls).
+    let buf = concorde_gpu::ensure_cap(&mut slot, &ctx, 64).unwrap();
+    assert_eq!(buf.as_slice().as_ptr(), first_ptr);
+
+    // Request above capacity grows at least 1.5x.
+    let buf = concorde_gpu::ensure_cap(&mut slot, &ctx, 70).unwrap();
+    assert!(buf.len() >= 96, "expected geometric growth >= 96, got {}", buf.len());
+    let grown_ptr = buf.as_slice().as_ptr();
+    assert_ne!(grown_ptr, first_ptr);
+
+    // Inherent method reuses after truncate without reallocating.
+    buf.truncate(16);
+    assert_eq!(buf.len(), 16);
+    buf.ensure_cap(&ctx, 80).unwrap();
+    assert!(buf.len() >= 96);
+    assert_eq!(buf.as_slice().as_ptr(), grown_ptr);
 }

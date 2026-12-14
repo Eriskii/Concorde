@@ -11,7 +11,7 @@ const START_LEVELS: usize = 4;
 
 #[derive(Default)]
 pub struct Ahead {
-    /// Modules of `shards::AHEAD_CAPS`, one per shard (a shard whose base does not fit makes its own).
+    /// Modules of `shards::shard_caps`, one per shard (a shard whose base does not fit makes its own).
     pub(crate) shard_modules: Vec<ModuleBuf>,
     /// The starting context's const evaluation scratch.
     pub(crate) scratch: Option<Scratch>,
@@ -23,7 +23,8 @@ impl Ahead {
     pub fn make(ctx: &concorde_gpu::MetalContext, shards: usize) -> Ahead {
         let _span = concorde_cpu::trace::span("lowering's shard modules and scratch (ahead)");
         let shard_modules = if shards > 1 {
-            (0..shards).map_while(|_| ModuleBuf::new(ctx, crate::shards::AHEAD_CAPS).ok()).collect()
+            let caps = crate::shards::shard_caps(1 << 14, shards);
+            (0..shards).map_while(|_| ModuleBuf::new(ctx, caps).ok()).collect()
         } else {
             vec![]
         };

@@ -2,20 +2,24 @@
 //! links and signs, writing straight into the mmapped output file.
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
-use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext};
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 
-use crate::ir::{ModuleBuf, op_bound};
+use crate::ir::{ModuleBuf, Op, op_bound};
 use crate::macho::build_image_with;
-use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_COPYN, OP_MEMCPY};
+use crate::opcodes::{
+    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_COPYN, OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ,
+    OP_MEMCPY,
+};
 use crate::strip::Funcs;
 
 mod stages;
-use stages::{Bufs, Stage, pack_image};
+use stages::{Bufs, Stage, pack_image_into, pack_image_size};
 
 const CONSTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.metal"));
 const PRELUDE: &str = include_str!("../../shaders/cg_prelude.metal");
@@ -77,11 +81,33 @@ fn used<T: Copy>(ctx: &MetalContext, buf: &GpuBuffer<T>, len: usize) -> Option<G
     unsafe { ctx.wrap_pages(buf.as_slice().as_ptr() as *mut T, len, keep) }.ok()
 }
 
+#[derive(Default)]
+struct Scratch {
+    sizes: Option<GpuBuffer<u32>>,
+    op_off: Option<GpuBuffer<u32>>,
+    total: Option<GpuBuffer<u32>>,
+    layout: Option<GpuBuffer<u64>>,
+    status: Option<GpuBuffer<u32>>,
+    op_live: Option<GpuBuffer<u32>>,
+    imgbuf: Option<GpuBuffer<u8>>,
+    c_ops: Option<GpuBuffer<Op>>,
+    c_func_first: Option<GpuBuffer<u32>>,
+    c_block_first: Option<GpuBuffer<u32>>,
+}
+
+// SAFETY: `Scratch` is exclusively accessed under `Backend::scratch`, held until the GPU batch completes.
+unsafe impl Send for Scratch {}
+
 pub struct Backend {
     stencils: GpuBuffer<u8>,
     /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
     stencil_steps: u64,
+    scratch: Mutex<Scratch>,
 }
+
+// SAFETY: `stencils` is read-only after construction and `scratch` is mutex-guarded across GPU completion.
+unsafe impl Send for Backend {}
+unsafe impl Sync for Backend {}
 
 #[derive(Default, Debug, Clone)]
 pub struct SetupTimes {
@@ -133,20 +159,30 @@ fn set_bits(bits: &mut [u32], lo: usize, hi: usize) {
     }
 }
 
-/// Builds the 1-bit-per-op `op_live` mask and tight live bounds (`live_ops`, `bound_words`, `max_copy`) from `fs`.
-fn live_op_plan(m: &ModuleBuf, fs: &Funcs) -> (Vec<u32>, usize, u64, u32) {
+/// Total ops kept by `fs` (the pre-function prefix plus every live function).
+fn count_live_ops(n: usize, fs: &Funcs) -> usize {
+    let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
+    let mut live = pre;
+    for (r, &is_live) in fs.live.iter().enumerate() {
+        if is_live {
+            live += (fs.end(r, n) as usize).saturating_sub(fs.starts[r] as usize);
+        }
+    }
+    live
+}
+
+/// Fills the 1-bit-per-op `op_live` mask and returns tight live `(bound_words, max_copy)`.
+fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32) {
     let ops = m.ops();
     let n = ops.len();
-    let mut bits = vec![0u32; n.div_ceil(32).max(1)];
-    let mut live_ops = 0usize;
+    bits.fill(0);
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
     let mut scan_range = |lo: usize, hi: usize| {
         if lo >= hi {
             return;
         }
-        set_bits(&mut bits, lo, hi);
-        live_ops += hi - lo;
+        set_bits(bits, lo, hi);
         for op in &ops[lo..hi] {
             bound_words += op_bound(op) as u64;
             if op.code == OP_COPYN || op.code == OP_MEMCPY {
@@ -161,7 +197,131 @@ fn live_op_plan(m: &ModuleBuf, fs: &Funcs) -> (Vec<u32>, usize, u64, u32) {
             scan_range(fs.starts[r] as usize, fs.end(r, n) as usize);
         }
     }
-    (bits, live_ops, bound_words, max_copy)
+    (bound_words, max_copy)
+}
+
+#[inline]
+fn branch_block_mut(op: &mut Op) -> Option<&mut u32> {
+    match op.code {
+        OP_BR => Some(&mut op.a),
+        OP_JMPNZ | OP_JMPZ => Some(&mut op.b),
+        OP_JMP_EQ..=OP_JMP_SLE => Some(&mut op.d),
+        _ => None,
+    }
+}
+
+/// Maps original op indices in `0..=m.n_ops` to compacted op indices in `0..=live_ops` (and back on error).
+struct CompactMap {
+    /// Sorted, non-overlapping kept spans `(orig_lo, orig_hi, comp_lo)`.
+    spans: Vec<(u32, u32, u32)>,
+    live_ops: u32,
+}
+
+impl CompactMap {
+    #[inline]
+    fn map_op(&self, orig: u32) -> u32 {
+        let idx = self.spans.partition_point(|s| s.1 <= orig);
+        match self.spans.get(idx) {
+            Some(&(lo, _, clo)) if orig >= lo => clo + (orig - lo),
+            Some(&(_, _, clo)) => clo,
+            None => self.live_ops,
+        }
+    }
+
+    fn orig_of(&self, comp: u32) -> u32 {
+        let idx = self.spans.partition_point(|s| s.2 + (s.1 - s.0) <= comp);
+        match self.spans.get(idx) {
+            Some(&(lo, _, clo)) => lo + (comp - clo),
+            None => comp,
+        }
+    }
+}
+
+/// Compacts the kept prefix and live functions of `m` into `c_ops[..live_ops]`, remaps function starts into
+/// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, and computes tight
+/// `(bound_words, max_copy)`.
+fn compact_live(
+    m: &ModuleBuf,
+    fs: &Funcs,
+    live_ops: usize,
+    c_ops: &mut [Op],
+    c_func_first: &mut [u32],
+) -> (CompactMap, Vec<u32>, u64, u32) {
+    let ops = m.ops();
+    let n = ops.len();
+    let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n)) as u32;
+    let mut spans = Vec::with_capacity(fs.live.len().min(live_ops) + 1);
+    let mut func_comp_start = Vec::with_capacity(fs.starts.len());
+    let mut cur = 0u32;
+    if pre > 0 {
+        spans.push((0, pre, 0));
+        cur = pre;
+    }
+    for (r, &live) in fs.live.iter().enumerate() {
+        func_comp_start.push(cur);
+        if live {
+            let lo = fs.starts[r];
+            let hi = fs.end(r, n);
+            if lo < hi {
+                spans.push((lo, hi, cur));
+                cur += hi - lo;
+            }
+        }
+    }
+    debug_assert_eq!(cur as usize, live_ops);
+    let cmap = CompactMap { spans, live_ops: cur };
+
+    let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let mut c_blocks = Vec::with_capacity(live_ops / 4);
+    let mut bound_words = 0u64;
+    let mut max_copy = 0u32;
+    for &(lo, hi, clo) in &cmap.spans {
+        let len = (hi - lo) as usize;
+        let dst = &mut c_ops[clo as usize..clo as usize + len];
+        dst.copy_from_slice(&ops[lo as usize..hi as usize]);
+        for op in dst.iter_mut() {
+            bound_words += op_bound(op) as u64;
+            if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                max_copy = max_copy.max(op.b);
+            } else if let Some(slot) = branch_block_mut(op) {
+                let bid = *slot as usize;
+                if bid >= orig_blocks.len() {
+                    *slot = u32::MAX;
+                } else {
+                    let orig_o = orig_blocks[bid];
+                    let comp_o = if orig_o >= n as u32 {
+                        u32::MAX
+                    } else if orig_o >= lo && orig_o < hi {
+                        clo + (orig_o - lo)
+                    } else {
+                        cmap.map_op(orig_o)
+                    };
+                    let nb = c_blocks.len() as u32;
+                    c_blocks.push(comp_o);
+                    *slot = nb;
+                }
+            }
+        }
+    }
+
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    if fs.of_id.len() == m.n_funcs {
+        for ((dst, &orig_o), &r) in c_func_first[..m.n_funcs].iter_mut().zip(ffo).zip(&fs.of_id) {
+            *dst = if orig_o >= n as u32 {
+                u32::MAX
+            } else if r == u32::MAX {
+                orig_o
+            } else {
+                let r = r as usize;
+                if fs.live[r] { func_comp_start[r] + (orig_o - fs.starts[r]) } else { func_comp_start[r] }
+            };
+        }
+    } else {
+        for (dst, &orig_o) in c_func_first[..m.n_funcs].iter_mut().zip(ffo) {
+            *dst = if orig_o >= n as u32 { u32::MAX } else { cmap.map_op(orig_o) };
+        }
+    }
+    (cmap, c_blocks, bound_words, max_copy)
 }
 
 impl Backend {
@@ -183,7 +343,7 @@ impl Backend {
         let stencils = ctx.upload_slice(STENCILS)?;
         let stencil_upload_ms = t.elapsed().as_secs_f64() * 1e3;
         Ok((
-            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS) },
+            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS), scratch: Mutex::default() },
             SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
         ))
     }
@@ -227,20 +387,94 @@ impl Backend {
             return Err(e.clone());
         }
         tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+
         let n = m.n_ops;
-        let (op_live_words, live_ops, bound_words, max_copy) = match fs {
-            Some(f) => live_op_plan(m, f),
-            None => {
-                let mc = m
-                    .ops()
-                    .iter()
-                    .filter(|o| o.code == OP_COPYN || o.code == OP_MEMCPY)
-                    .map(|o| o.b)
-                    .max()
-                    .unwrap_or(0);
-                (Vec::new(), n, m.bound_words, mc)
-            }
+        let live_ops = match fs {
+            Some(f) => count_live_ops(n, f),
+            None => n,
         };
+        let compact = strip && live_ops > 0 && live_ops * 2 < n;
+
+        let t_buf = Instant::now();
+        let mut sc_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let Scratch {
+            sizes: sc_sizes,
+            op_off: sc_op_off,
+            total: sc_total,
+            layout: sc_layout,
+            status: sc_status,
+            op_live: sc_op_live,
+            imgbuf: sc_imgbuf,
+            c_ops: sc_c_ops,
+            c_func_first: sc_c_func_first,
+            c_block_first: sc_c_block_first,
+        } = &mut *sc_guard;
+
+        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy) = if compact {
+            let f = fs.unwrap();
+            let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
+            let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
+            let (cmap, c_blocks, bw, mc) =
+                compact_live(m, f, live_ops, c_ops_buf.as_mut_slice(), c_ffo_buf.as_mut_slice());
+            let nb = c_blocks.len();
+            let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
+            if nb > 0 {
+                c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
+            }
+            let _ = ensure_cap(sc_op_live, ctx, 1)?;
+            (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc)
+        } else if let Some(f) = fs {
+            let words = n.div_ceil(32).max(1);
+            let live_buf = ensure_cap(sc_op_live, ctx, words)?;
+            let (bw, mc) = fill_live_bits(m, f, &mut live_buf.as_mut_slice()[..words]);
+            (None, n, n, m.n_blocks, true, bw, mc)
+        } else {
+            let mc = m
+                .ops()
+                .iter()
+                .filter(|o| o.code == OP_COPYN || o.code == OP_MEMCPY)
+                .map(|o| o.b)
+                .max()
+                .unwrap_or(0);
+            let _ = ensure_cap(sc_op_live, ctx, 1)?;
+            (None, n, n, m.n_blocks, false, m.bound_words, mc)
+        };
+
+        let sizes = ensure_cap(sc_sizes, ctx, n_scan.max(1))?;
+        if compact {
+            // Sentinel zero size so exclusive scan writes `op_off[live_ops] == total[0]` for `cg_reloc`.
+            sizes.as_mut_slice()[live_ops] = 0;
+        }
+        let op_off = ensure_cap(sc_op_off, ctx, n_scan.max(1))?;
+        let total = ensure_cap(sc_total, ctx, 1)?;
+        total.as_mut_slice()[0] = 0;
+        let layout = ensure_cap(sc_layout, ctx, N_LAYOUT)?;
+        layout.as_mut_slice()[..N_LAYOUT].fill(0);
+        layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
+        let status = ensure_cap(sc_status, ctx, 4)?;
+        status.as_mut_slice()[..4].fill(0);
+        let imgbuf = ensure_cap(sc_imgbuf, ctx, pack_image_size(&img))?;
+        let (blob_len, regions_off, patches_off, relocs_off, unwind_off) = match &cmap {
+            Some(cm) => {
+                let map = |o: u32| cm.map_op(o);
+                pack_image_into(&img, imgbuf.as_mut_slice(), Some(&map))
+            }
+            None => pack_image_into(&img, imgbuf.as_mut_slice(), None),
+        };
+
+        // When not compacting, wrap only the active pages of `m`'s large lowering buffers so Metal does not wire
+        // hundreds of megabytes of unused tail capacity.
+        let (ops_view, ffo_view, bfo_view) = if compact {
+            (None, None, None)
+        } else {
+            (
+                used(ctx, &m.ops, m.n_ops),
+                used(ctx, &m.func_first_op, m.n_funcs),
+                used(ctx, &m.block_first_op, m.n_blocks),
+            )
+        };
+        tm.buffers_ms = t_buf.elapsed().as_secs_f64() * 1e3;
+
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64
             + 4 * bound_words
@@ -258,28 +492,8 @@ impl Backend {
         tm.file_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        let sizes = ctx.alloc_buffer::<u32>(n)?;
-        let op_off = ctx.alloc_buffer::<u32>(n)?;
-        let total = ctx.alloc_zeroed::<u32>(1)?;
-        let mut layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
-        let status = ctx.alloc_zeroed::<u32>(4)?;
-        let op_live = if strip { ctx.upload_slice(&op_live_words)? } else { ctx.alloc_zeroed::<u32>(1)? };
-        let (blob_len, regions_off, patches_off, relocs_off, unwind_off, packed) = pack_image(&img);
-        layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
-        let imgbuf = ctx.upload_slice(&packed)?;
-        // The module's buffers are sized for the largest module (lowering's), mostly unused: binding them whole makes
-        // every page resident (16 ms for std hello's 512 MB of op capacity, 38 MB used); views of the pages in use cost
-        // what those pages cost.
-        let (ops, func_first, block_first) = (
-            used(ctx, &m.ops, m.n_ops),
-            used(ctx, &m.func_first_op, m.n_funcs),
-            used(ctx, &m.block_first_op, m.n_blocks),
-        );
-        tm.buffers_ms = t.elapsed().as_secs_f64() * 1e3;
-
-        let t = Instant::now();
         let params = LayoutParams {
-            n_ops: n as u32,
+            n_ops: n_ops as u32,
             entry_func: m.entry_func,
             text_off: img.text_off,
             ro_pad: img.ro_pad,
@@ -291,12 +505,12 @@ impl Backend {
             n_funcs: m.n_funcs as u32,
         };
         let bufs = Bufs {
-            sizes: &sizes,
-            op_off: &op_off,
-            total: &total,
-            layout: &layout,
-            status: &status,
-            imgbuf: &imgbuf,
+            sizes: &*sizes,
+            op_off: &*op_off,
+            total: &*total,
+            layout: &*layout,
+            status: &*status,
+            imgbuf: &*imgbuf,
             blob_len,
             regions_off,
             patches_off,
@@ -309,19 +523,30 @@ impl Backend {
             params,
             out: out.buffer(),
             out_pages: out.buffer().len().div_ceil(4096),
-            ops: ops.as_ref().unwrap_or(&m.ops),
-            func_first: func_first.as_ref().unwrap_or(&m.func_first_op),
-            block_first: block_first.as_ref().unwrap_or(&m.block_first_op),
-            op_live: &op_live,
-            strip,
+            n_ops,
+            n_scan,
+            n_blocks,
+            ops: if compact { sc_c_ops.as_ref().unwrap() } else { ops_view.as_ref().unwrap_or(&m.ops) },
+            func_first: if compact {
+                sc_c_func_first.as_ref().unwrap()
+            } else {
+                ffo_view.as_ref().unwrap_or(&m.func_first_op)
+            },
+            block_first: if compact {
+                sc_c_block_first.as_ref().unwrap()
+            } else {
+                bfo_view.as_ref().unwrap_or(&m.block_first_op)
+            },
+            op_live: sc_op_live.as_ref().unwrap(),
+            strip: gpu_strip,
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
-        let worst = stages::worst_ms(&bufs, n, live_ops, self.stencil_steps, bound, max_copy);
+        let worst = stages::worst_ms(&bufs, n_ops, live_ops, self.stencil_steps, bound, max_copy);
         if worst > concorde_gpu::safety::TARGET_MS {
             let _ = std::fs::remove_file(path);
             return Err(format!(
-                "codegen: the module ({n} ops, {bound} bytes) could take {worst:.0} ms of GPU time in one command buffer, \
+                "codegen: the module ({n_ops} ops, {bound} bytes) could take {worst:.0} ms of GPU time in one command buffer, \
                  over the {} ms limit (docs/GPU-SAFETY.md)",
                 concorde_gpu::safety::TARGET_MS
             ));
@@ -338,13 +563,14 @@ impl Backend {
 
         let st = status.as_slice();
         if st[0] != 0 || st[1] != 0 || st[2] != 0 {
-            let (op, why) = if st[2] != 0 {
+            let (raw_op, why) = if st[2] != 0 {
                 (st[2] - 1, crate::cpu::BAD_ID_MSG)
             } else if st[0] != 0 {
                 (st[0] - 1, "no stencil for (opcode, type, variant)")
             } else {
                 (st[1] - 1, "value does not fit its field")
             };
+            let op = cmap.as_ref().map_or(raw_op, |cm| cm.orig_of(raw_op));
             let o = m.ops()[op as usize];
             let _ = std::fs::remove_file(path);
             return Err(format!("codegen error at op {op} ({o:?}): {why}"));
@@ -352,6 +578,7 @@ impl Backend {
         let l = layout.as_slice();
         let file_size = l[LF_FILE_SIZE as usize] as usize;
         tm.text_bytes = (l[LF_TEXT_WORDS as usize] * 4) as usize;
+        drop(sc_guard);
         if file_size > out.buffer().len() {
             let _ = std::fs::remove_file(path);
             return Err(format!("output {file_size} exceeds mapped bound"));

@@ -39,11 +39,14 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
   the final image is allowed, as `ld` does it, after everything has been compiled.
 - **GPU first & dynamic capabilities (`concorde_cpu::Capabilities`).** Hardware units (`CPU`, `METAL_GPU`, `ARM_NEON`,
   `ARM_CRC32`, `ARM_AES`, thread count) are auto-discovered once per process with zero hardcoded chip constants, or
-  pinned at zero discovery cost via `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `gpu`, `no-gpu`,
-  `no-neon`, `threads=N`). When `METAL_GPU` is enabled, per-body and per-item passes run on the GPU over flat
-  unified-memory columns (`concorde_gpu::stage` + `concorde_gpu::awake`), dead-stripped codegen runs on the GPU by
-  default (`concorde_codegen::compile::Backend::compile_stripped`), and CPU cores co-process alongside the GPU
-  (`docs/GPU-FIRST.md`, `docs/FLOOR.md`). With `CONCORDE_UNITS=cpu` (or `--units cpu`), Metal is never initialized.
+  pinned at zero discovery cost via `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `cpu:16`, `gpu`,
+  `no-gpu`, `no-neon`, `threads=N`). When `METAL_GPU` is enabled, `concorde-load` co-lexes large files on the GPU as
+  soon as `concorde_gpu::boot::is_ready()` becomes true, per-body and per-item passes run on the GPU over flat
+  unified-memory columns (`concorde_gpu::stage`, `concorde_check::gpu2::co_check`), lowering merges shard ops/blocks on
+  the GPU (`concorde_lower::gpu_merge`) concurrently with CPU `refs::replay`, dead-stripped codegen compacts live ops on
+  the GPU by default (`concorde_codegen::compile::Backend::compile_stripped`), and `concorde_gpu::awake::Awake` keeps
+  the GPU warm across the back-end pipeline (`docs/GPU-FIRST.md`, `docs/FLOOR.md`). With `CONCORDE_UNITS=cpu` (or
+  `--units cpu`), Metal is never initialized.
 - **Overlap fixed costs.** The Metal device is created with `MTLCopyAllDevices` (`MTLCreateSystemDefaultDevice`
   blocks on tccd and WindowServer) from a process-start constructor thread (`concorde_gpu::boot`,
   `boot_at_start!`), beside helper threads that pre-touch what Metal needs and prewarm pipelines. Boot-window CPU

@@ -21,6 +21,7 @@ pub(crate) struct Lowered {
 /// Code generation of the `lowered` module; for the macro host of a shared world (`typed_out`), its expander and
 /// loader's output go back to the front (returned with the Metal context), and its lowering and module go into
 /// `typed_out` for the program's lowering to start from.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate(
     cfg: &Cfg,
     sc: &mut Score,
@@ -29,6 +30,7 @@ pub(crate) fn generate(
     mut lowered: Lowered,
     tables: (concorde_check::facts::Facts, concorde_ty::solve_cpu::World),
     mut typed_out: Option<HostTyped>,
+    awake: Option<concorde_gpu::awake::Awake>,
 ) -> Result<(Option<concorde_front::run::HostBack>, Option<HostTyped>), String> {
     let keep = typed_out.is_some();
     let (facts, _sworld) = tables;
@@ -41,7 +43,7 @@ pub(crate) fn generate(
         drop(rest);
         None
     };
-    codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut())?;
+    codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut(), awake)?;
     let Lowered { mut m, .. } = lowered;
     if let (Some(p), Some(t), Some(u)) = (prior, typed_out.as_mut(), undo) {
         u.apply(&mut m);
@@ -53,7 +55,9 @@ pub(crate) fn generate(
 
 /// Code generation, link and signature of the `lowered` module into `cfg.out`, with the scoreboard's account of
 /// lowering's stubs and of what the back end rejected (`undo`: what it changed in the module is recorded, for a later
-/// lowering that starts from it).
+/// lowering that starts from it). Drains any back-end `awake` lease concurrently with codegen and releases the GPU
+/// flock once idle.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn codegen(
     cfg: &Cfg,
     sc: &mut Score,
@@ -62,14 +66,19 @@ pub(crate) fn codegen(
     paths: &concorde_ty::dump::DefPaths,
     gpu: &mut concorde_gpu::MetalContext,
     mut undo: Option<&mut crate::codegen::Undo>,
+    awake: Option<concorde_gpu::awake::Awake>,
 ) -> Result<(), String> {
     let (m, ls) = (&mut lowered.m, &lowered.ls);
     let (root_const, missing) = (std::mem::take(&mut lowered.root_const), lowered.missing.take());
     let t = Instant::now();
     let span = trace::span("codegen");
     // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
-    // by function) is made on a thread of its own while codegen runs.
+    // by function) is made on a thread of its own while codegen runs; any back-end keep-awake lease stops and drains
+    // concurrently so it adds zero wait to the critical path.
     let (cg, lowered) = std::thread::scope(|scope| {
+        if let Some(a) = awake {
+            scope.spawn(move || drop(a));
+        }
         let h = scope.spawn(|| {
             let _s = trace::span("scoreboard: lowering's stubs");
             Score::of_lowering(ls, root_const)
@@ -92,6 +101,9 @@ pub(crate) fn codegen(
         };
         (cg(), h.join().expect("scoreboard thread"))
     });
+    if concorde_cpu::Capabilities::global().has_gpu() {
+        concorde_gpu::release_lock_when_idle();
+    }
     sc.take_lowering(lowered);
     let (rejected, t_imports, runs, used_gpu) = cg?;
     sc.take_rejected(&rejected, ls, paths);

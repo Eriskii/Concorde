@@ -262,6 +262,9 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     if let Some((x, _)) = m.personality {
         w.func(id(x.0), f);
     }
+    for &(_, x) in &m.exports {
+        w.func(id(x), f);
+    }
     // Relocations outside every listed item.
     let mut k = 0;
     for &(at, len) in items {

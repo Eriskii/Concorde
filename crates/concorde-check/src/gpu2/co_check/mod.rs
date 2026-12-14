@@ -29,7 +29,7 @@ use crate::merge::{Base, Export};
 use crate::stats::WaveStats;
 use crate::typed::TypedBody;
 use concorde_ty::solve_cpu::{EnvTable, Solver, Tcx, World};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
@@ -173,32 +173,80 @@ pub fn solve_gpu_with(
 }
 
 type Reply = Result<(Vec<PRes>, f64), String>;
-type Job = (Vec<[u32; 4]>, Vec<u32>, Vec<PIn>, Sender<Reply>);
+type Job = (usize, Vec<[u32; 4]>, usize, Vec<u32>, Vec<PIn>, Sender<Reply>);
 
-/// Runs a batch of `PIn` drains on the persistent `check-co-gpu` Metal thread (started lazily on first use).
-pub fn run_gpu_batch(ents: Vec<[u32; 4]>, pool: Vec<u32>, drains: Vec<PIn>) -> Reply {
-    static SVC: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    let tx = SVC.get_or_init(|| {
+static NEXT_GPU_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Persistent per-feeder `Tcx` state so the GPU uploads only incremental type deltas across batches.
+pub(crate) struct GpuTcx {
+    tcx: Tcx,
+    epoch: u64,
+    sent_ents: usize,
+    sent_pool: usize,
+}
+
+impl GpuTcx {
+    pub(crate) fn new(base: &Tcx) -> GpuTcx {
+        GpuTcx { tcx: base.clone(), epoch: NEXT_GPU_GEN.fetch_add(1, Ordering::Relaxed), sent_ents: 0, sent_pool: 0 }
+    }
+}
+
+fn gpu_svc() -> &'static Mutex<(Sender<Job>, u64)> {
+    static SVC: OnceLock<Mutex<(Sender<Job>, u64)>> = OnceLock::new();
+    SVC.get_or_init(|| {
         let (tx, rx) = channel::<Job>();
         std::thread::Builder::new()
             .name("check-co-gpu".into())
             .spawn(move || {
                 let mut gpu: Option<Result<PunifyGpu, String>> = None;
-                for (ents, pool, drains, reply) in rx {
+                for (be, ents, bp, pool, drains, reply) in rx {
                     let g = gpu.get_or_insert_with(PunifyGpu::new);
                     let r = match g {
-                        Ok(g) => g.set_types(&ents, &pool).and_then(|_| g.run(&drains).map(|(r, ms, _, _)| (r, ms))),
+                        Ok(g) => g
+                            .append_types(be, &ents, bp, &pool)
+                            .and_then(|_| g.run(&drains).map(|(r, ms, _, _)| (r, ms))),
                         Err(e) => Err(e.clone()),
                     };
                     let _ = reply.send(r);
                 }
             })
             .expect("check-co-gpu thread");
-        Mutex::new(tx)
-    });
+        Mutex::new((tx, 0))
+    })
+}
+
+/// Runs a batch of `PIn` drains on the persistent `check-co-gpu` Metal thread (started lazily on first use).
+pub fn run_gpu_batch(ents: Vec<[u32; 4]>, pool: Vec<u32>, drains: Vec<PIn>) -> Reply {
     let (rtx, rrx) = channel();
-    tx.lock().unwrap_or_else(|e| e.into_inner()).send((ents, pool, drains, rtx)).map_err(|e| e.to_string())?;
+    {
+        let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = 0;
+        guard.0.send((0, ents, 0, pool, drains, rtx)).map_err(|e| e.to_string())?;
+    }
     rrx.recv().map_err(|e| e.to_string())?
+}
+
+fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
+    let (rtx, rrx) = channel();
+    let (ne, np) = {
+        let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
+        let (be, bp) = if guard.1 == state.epoch { (state.sent_ents, state.sent_pool) } else { (0, 0) };
+        let new_ents = state.tcx.ents_from(be);
+        let new_pool = state.tcx.pool_from(bp);
+        let (ne, np) = (be + new_ents.len(), bp + new_pool.len());
+        guard.1 = state.epoch;
+        guard.0.send((be, new_ents, bp, new_pool, drains, rtx)).map_err(|e| e.to_string())?;
+        (ne, np)
+    };
+    let res = rrx.recv().map_err(|e| e.to_string())?;
+    if res.is_ok() {
+        state.sent_ents = ne;
+        state.sent_pool = np;
+    } else {
+        state.sent_ents = 0;
+        state.sent_pool = 0;
+    }
+    res
 }
 
 /// Checks a batch of chunks on the GPU feeder thread: packs all eligible bodies across the batch into ONE GPU
@@ -212,11 +260,11 @@ pub(crate) fn check_chunks_hybrid<'w>(
     on: (&'w Tcx, Option<EnvTable<'w>>),
     lang: &'w Lang,
     batch: &[(usize, &'w [Body])],
+    gpu_state: &mut GpuTcx,
     solver: &mut Option<Solver<'w>>,
     panics: &AtomicUsize,
 ) -> Vec<(usize, ChunkOut)> {
     let base = Base::of(on.0);
-    let mut gpu_tcx = on.0.clone();
     let closure_min = w.defs.len() as u32;
 
     let mut packed_slots: Vec<Vec<Option<usize>>> = Vec::with_capacity(batch.len());
@@ -225,7 +273,7 @@ pub(crate) fn check_chunks_hybrid<'w>(
     for &(_, part) in batch {
         let mut slots = Vec::with_capacity(part.len());
         for b in part {
-            if let Some(p) = pack_body(f, w, &mut gpu_tcx, b) {
+            if let Some(p) = pack_body(f, w, &mut gpu_state.tcx, b) {
                 slots.push(Some(packed.len()));
                 packed.push(p);
                 packed_refs.push(b);
@@ -242,10 +290,10 @@ pub(crate) fn check_chunks_hybrid<'w>(
     if !packed.is_empty() {
         let _span = concorde_cpu::trace::span("check: GPU co-check batch");
         let drains: Vec<PIn> = packed.iter().map(|p| p.drain.clone()).collect();
-        if let Ok((res, _ms)) = run_gpu_batch(gpu_tcx.to_ents_vec(), gpu_tcx.to_pool_vec(), drains) {
+        if let Ok((res, _ms)) = run_gpu_batch_inc(gpu_state, drains) {
             let mut solved = 0usize;
             for (i, ((b, p), r)) in packed_refs.iter().zip(&packed).zip(&res).enumerate() {
-                gpu_done[i] = finish_body(&mut gpu_tcx, b, p, r);
+                gpu_done[i] = finish_body(&mut gpu_state.tcx, b, p, r);
                 solved += gpu_done[i].is_some() as usize;
             }
             STAT_SOLVED.fetch_add(solved, Ordering::Relaxed);
@@ -270,10 +318,12 @@ pub(crate) fn check_chunks_hybrid<'w>(
             };
             st.rounds = 1;
             st.rounds_total = 1;
+            // Each GPU-packed body starts its local `ivar` numbering from 0 (sharing `tk::INFER` ids in `gpu_tcx`),
+            // so each GPU body uses its own `Export` stamp (`MEMO` is thread-local and reused without reallocating).
             let mut parts = Vec::with_capacity(part.len());
             for (k, tb) in gpu_bodies.into_iter().enumerate() {
                 let mut tb = tb.unwrap();
-                let mut ex = Export::new(&gpu_tcx, base);
+                let mut ex = Export::new(&gpu_state.tcx, base);
                 ex.closure_min = closure_min;
                 ex.body(&mut tb);
                 parts.push(Part {
@@ -287,8 +337,19 @@ pub(crate) fn check_chunks_hybrid<'w>(
             out.push((c, (parts, st)));
             continue;
         }
-        let chunk_out =
-            finish_mixed_chunk(f, w, on, lang, part, &mut gpu_bodies, &cpu_idx, &gpu_tcx, base, solver, panics);
+        let chunk_out = finish_mixed_chunk(
+            f,
+            w,
+            on,
+            lang,
+            part,
+            &mut gpu_bodies,
+            &cpu_idx,
+            &gpu_state.tcx,
+            base,
+            solver,
+            panics,
+        );
         out.push((c, chunk_out));
     }
     out

@@ -108,12 +108,6 @@ impl Chk<'_> {
         Some(self.pin_(shared))
     }
 
-    /// Whether the crate of body `bi` enables `#![feature(name)]`.
-    fn feature_on(&self, bi: usize, name: &str) -> bool {
-        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-        self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == name))
-    }
-
     fn trait_applicable(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> bool {
         self.trait_applies(bi, tr, pbind).is_some()
     }
@@ -175,9 +169,9 @@ impl Chk<'_> {
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
     pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
         let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
-        let mut traits = self.traits_for(bi, g);
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
         // the trait is in scope (rustc's object candidates).
+        let mut dyn_traits: Vec<u32> = Vec::new();
         for &(s, _) in &steps {
             let ss = self.shallow(s);
             if self.kind(ss) != tk::DYN {
@@ -192,8 +186,8 @@ impl Chk<'_> {
                     continue;
                 }
                 seen.push(t);
-                if !traits.contains(&t) {
-                    traits.push(t);
+                if !dyn_traits.contains(&t) {
+                    dyn_traits.push(t);
                 }
                 for pr in self.w.preds_of(t) {
                     if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 {
@@ -201,26 +195,31 @@ impl Chk<'_> {
                     }
                 }
             }
-            traits.sort_unstable();
         }
-        let tcands: Vec<(u32, u32)> = self
-            .f
-            .methods_by_name
-            .get(&name)
-            .map(|v| v.iter().copied().filter(|(t, _)| traits.binary_search(t).is_ok()).collect())
-            .unwrap_or_default();
+        let tcands: Vec<(u32, u32)> = {
+            let traits = self.traits_for(bi, g);
+            self.f
+                .methods_by_name
+                .get(&name)
+                .map(|v| {
+                    v.iter()
+                        .copied()
+                        .filter(|(t, _)| traits.binary_search(t).is_ok() || dyn_traits.contains(t))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         // Methods of the principal trait of a `dyn` receiver count like inherent ones (in scope or not).
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
         let mut inh_all: Vec<(u32, u32)> = vec![];
-        let mut assembly: Vec<u32> = steps.iter().map(|&(s, _)| s).collect();
-        assembly.extend(self.receiver_steps(bi, &steps));
+        let extra_steps = if self.bi[bi].arbitrary_self_types { self.receiver_steps(bi, &steps) } else { Vec::new() };
         // So are the methods of the where-clauses on a type parameter of the chain (rustc's
         // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
         // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
         // gives every `TypedValueParser` (clap's `AnyValueParser`).
         let mut param_cands: Vec<(u32, u32, u32)> = vec![];
-        for &s in &assembly {
+        for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
             for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
@@ -239,14 +238,14 @@ impl Chk<'_> {
             }
         }
         let mut unstable_pick: Option<Pick> = None;
+        let pin_ergonomics = self.bi[bi].pin_ergonomics;
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
             if self.is_unresolved_var(ss) && self.phase < 2 {
                 return None;
             }
-            let inh = inh_all.clone();
-            let pin_mut = self.pin_reborrow(ss).is_some() && self.feature_on(bi, "pin_ergonomics");
+            let pin_mut = pin_ergonomics && self.pin_reborrow(ss).is_some();
             for mode in 0..5u8 {
                 // A `*mut T` receiver also tries `*const T` (`fn f(self: *const Self)`), after the autorefs, and a
                 // `Pin<&mut T>` one `Pin<&T>` under pin_ergonomics (`fn f(self: Pin<&Self>)`, the same pointer).
@@ -258,7 +257,7 @@ impl Chk<'_> {
                 // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
                 // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
                 let mut unstable_hits = vec![];
-                for &(_imp, item) in &inh {
+                for &(_imp, item) in &inh_all {
                     // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
                     // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
                     if !self.field_visible(bi, item) {
@@ -295,7 +294,7 @@ impl Chk<'_> {
                     // split an internal node lost the edge (rule 465).
                     if self.phase < 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                        && self.other_mode_fits(bi, s, mode, item, &inh)
+                        && self.other_mode_fits(bi, s, mode, item, &inh_all)
                     {
                         return None;
                     }
@@ -423,13 +422,8 @@ impl Chk<'_> {
     /// found on a `SmartPtr<T>` / `*const T` receiver. These steps are not picked at (no adjustment reaches them);
     /// the methods found there are matched against the receiver's own steps (`xform_matches`).
     fn receiver_steps(&mut self, bi: usize, steps: &[(u32, bool)]) -> Vec<u32> {
-        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-        let on =
-            self.f.crate_features.get(kr as usize).is_some_and(|fs| {
-                fs.iter().any(|x| x == "arbitrary_self_types" || x == "arbitrary_self_types_pointers")
-            });
         let mut out = vec![];
-        if !on || self.lang.receiver_target == u32::MAX {
+        if !self.bi[bi].arbitrary_self_types || self.lang.receiver_target == u32::MAX {
             return out;
         }
         let mut cur = self.shallow(steps.last().unwrap().0);
@@ -535,8 +529,7 @@ impl Chk<'_> {
 
     /// The edition of the crate whose body `bi` is.
     pub fn edition(&self, bi: usize) -> u16 {
-        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-        self.f.crate_edition.get(kr as usize).copied().unwrap_or(2024)
+        self.bi[bi].edition
     }
 
     /// Whether `t` (shallow-resolved) is `Box<[T]>`.

@@ -56,14 +56,33 @@ impl Solver<'_> {
         Some(Sig { inputs: l[1..l.len() - 1].to_vec(), output: l[l.len() - 1], header: l[0], closure_kind: kind })
     }
 
-    /// The last field type of a struct, instantiated, if `adt` is a struct with fields.
-    fn struct_tail(&mut self, adt: u32, args: &[u32]) -> Option<u32> {
+    /// The last field type of a struct, instantiated with `args_list`, if `adt` is a struct with fields and its tail
+    /// could be unsized (`None` for non-structs, empty structs, or always-sized outer field kinds).
+    fn struct_tail(&mut self, adt: u32, args_list: u32) -> Option<u32> {
         if self.w.kind(adt) != dk::STRUCT {
             return None;
         }
         let f = *self.w.fields.get(&adt)?.last()?;
         let t = self.w.ty_of[f as usize];
-        (t != 0).then(|| self.tcx.subst(t, args))
+        if t == 0 || t == crate::consts::UNSET {
+            return None;
+        }
+        let te = self.tcx.ent(t);
+        if !matches!(
+            te[0],
+            tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER | tk::TUPLE | tk::ADT
+        ) {
+            return None;
+        }
+        let args = self.tcx.list(args_list);
+        if args.is_empty() || self.tcx.flags(t) & crate::consts::tf::HAS_PARAM == 0 {
+            return Some(t);
+        }
+        if te[0] == tk::PARAM {
+            return Some(args.get(te[1] as usize).copied().unwrap_or(t));
+        }
+        let args = args.to_vec();
+        Some(self.tcx.subst(t, &args))
     }
 
     /// A field representing type `FieldRepresentingType<T, VARIANT, FIELD>` whose field exists: `(T, the field's
@@ -96,19 +115,11 @@ impl Solver<'_> {
         }
     }
 
-    /// Whether `t` mentions something that may be unsized (a type argument of a struct that could be `?Sized`).
-    fn maybe_unsized(&self, t: u32) -> bool {
-        self.tcx.any_node(t, u32::MAX, &|tcx, x| {
-            matches!(tcx.kind(x), tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER)
-        })
-    }
-
-    /// Whether the type `t` (a struct's last field) is or may be unsized: a slice, `str`, `dyn`, an extern type, a
-    /// parameter or projection, or a struct or tuple whose own tail is. (`maybe_unsized` only looks at nodes with
-    /// flags: a concrete `dyn Tr` or `[u8]` has none.)
+    /// Whether the type `t` (a struct's or tuple's last field) is or may be unsized: a slice, `str`, `dyn`, an extern
+    /// type, a parameter, projection or infer var, or a struct or tuple whose own tail is.
     fn tail_maybe_unsized(&mut self, t: u32) -> bool {
         let mut t = t;
-        for _ in 0..16 {
+        for _ in 0..32 {
             if t == 0 || t == crate::consts::UNSET || t & crate::consts::CONST_TAG != 0 {
                 return false;
             }
@@ -119,13 +130,10 @@ impl Solver<'_> {
                     Some(l) => t = l,
                     None => return false,
                 },
-                tk::ADT => {
-                    let a = self.tcx.list(e[2]).to_vec();
-                    match self.struct_tail(e[1], &a) {
-                        Some(n) => t = n,
-                        None => return false,
-                    }
-                }
+                tk::ADT => match self.struct_tail(e[1], e[2]) {
+                    Some(n) => t = n,
+                    None => return false,
+                },
                 _ => return false,
             }
         }
@@ -167,25 +175,18 @@ impl Solver<'_> {
                     // `impl Trait` has an implicit `Sized` item bound (`?Sized` opaques are not in std's signatures).
                     tk::ALIAS_OPAQUE => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
-                    tk::TUPLE => {
-                        let l = self.tcx.list(e[1]);
-                        match l.last() {
-                            Some(&last) if self.maybe_unsized(last) => {
-                                Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![last] }])
-                            }
-                            _ => yes,
+                    tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
+                        Some(last) if self.tail_maybe_unsized(last) => {
+                            Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![last] }])
                         }
-                    }
-                    tk::ADT => {
-                        let args = self.tcx.list(e[2]).to_vec();
-                        if !args.iter().any(|&a| a & crate::consts::CONST_TAG == 0 && self.maybe_unsized(a)) {
-                            return yes;
+                        _ => yes,
+                    },
+                    tk::ADT => match self.struct_tail(e[1], e[2]) {
+                        Some(tail) if self.tail_maybe_unsized(tail) => {
+                            Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }])
                         }
-                        match self.struct_tail(e[1], &args) {
-                            Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }]),
-                            None => yes,
-                        }
-                    }
+                        _ => yes,
+                    },
                     _ => None,
                 }
             }
@@ -391,26 +392,132 @@ impl Solver<'_> {
                     if d == crate::consts::NONE { BiProj::Unsupported } else { BiProj::Term(self.tcx.adt(d, &[me])) }
                 }
                 tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
-                    Some(l) if self.maybe_unsized(l) => BiProj::Term(self.tcx.alias(item, &[l])),
+                    Some(l) if self.tail_maybe_unsized(l) => BiProj::Term(self.tcx.alias(item, &[l])),
                     _ => BiProj::Term(ty::UNIT),
                 },
                 // A struct's is its tail's: through a generic argument (`Foo<[T]>`) or written in the struct
-                // (`struct Qux { f: dyn Tr }`, `CStr`'s `[c_char]`).
-                tk::ADT => {
-                    let a = self.tcx.list(e[2]).to_vec();
-                    match self.struct_tail(e[1], &a) {
-                        Some(t)
-                            if self.tail_maybe_unsized(t)
-                                || a.iter().any(|&x| x & crate::consts::CONST_TAG == 0 && self.maybe_unsized(x)) =>
-                        {
-                            BiProj::Term(self.tcx.alias(item, &[t]))
-                        }
-                        _ => BiProj::Term(ty::UNIT),
-                    }
-                }
+                // (`struct Qux { f: dyn Tr }`, `CStr`'s `[c_char]`, `OsStr`'s `Slice`).
+                tk::ADT => match self.struct_tail(e[1], e[2]) {
+                    Some(t) if self.tail_maybe_unsized(t) => BiProj::Term(self.tcx.alias(item, &[t])),
+                    _ => BiProj::Term(ty::UNIT),
+                },
                 _ => BiProj::Term(ty::UNIT),
             },
             _ => BiProj::Unsupported,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::goal::Status;
+    use super::super::world::{DefInfo, World};
+    use super::super::{Solver, Tcx};
+    use super::*;
+    use crate::consts::{EMPTY_LIST, NONE};
+    use crate::interner::TyView;
+
+    /// Concrete DST structs without generic parameters (`OsStr` -> `Slice` -> `[u8]`), tuples ending in them
+    /// (`(u8, OsStr)`), extern-type wrappers (`ExternWrap` -> `FOREIGN`), and sized wrappers over `?Sized` params
+    /// (`PtrWrap<T: ?Sized>(*const T)`).
+    #[test]
+    fn concrete_dst_sized_and_metadata() {
+        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
+        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
+        ents[ty::UNIT as usize] = [tk::TUPLE, EMPTY_LIST, 0, 0];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let u8_ty = ty::UINT0;
+        let usize_ty = ty::UINT0 + 5;
+        let slice_u8 = tcx.mk(tk::SLICE, u8_ty, 0);
+        let t_param = tcx.mk(tk::PARAM, 0, 0);
+        let ptr_t = tcx.mk(tk::PTR_CONST, t_param, 0);
+
+        // Defs:
+        // 0 mod, 1 Sized, 2 MetaSized, 3 Pointee, 4 Pointee::Metadata,
+        // 5 Slice { 6: [u8] }, 7 OsStr { 8: Slice },
+        // 9 ExternTy (foreign), 10 ExternWrap { 11: ExternTy },
+        // 12 PtrWrap<T> { 13: *const T }.
+        let slice_adt = tcx.adt(5, &[]);
+        let os_str_adt = tcx.adt(7, &[]);
+        let tup_os_str = tcx.tuple(&[u8_ty, os_str_adt]);
+        let extern_ty = tcx.mk(tk::FOREIGN, 9, 0);
+        let extern_wrap = tcx.adt(10, &[]);
+        let ptr_wrap_os_str = tcx.adt(12, &[os_str_adt]);
+
+        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        let defs = vec![
+            def(dk::MOD, NONE),
+            def(dk::TRAIT, 0),
+            def(dk::TRAIT, 0),
+            def(dk::TRAIT, 0),
+            def(dk::ASSOC_TY, 3),
+            def(dk::STRUCT, 0),
+            def(dk::FIELD, 5),
+            def(dk::STRUCT, 0),
+            def(dk::FIELD, 7),
+            def(dk::FOREIGN_TY, 0),
+            def(dk::STRUCT, 0),
+            def(dk::FIELD, 10),
+            def(dk::STRUCT, 0),
+            def(dk::FIELD, 12),
+        ];
+        let n = defs.len();
+        let mut lang = vec![0u8; n];
+        lang[1] = lk::SIZED as u8;
+        lang[2] = lk::META_SIZED as u8;
+        lang[3] = lk::POINTEE as u8;
+        lang[4] = lk::METADATA_TYPE as u8;
+        let mut ty_of = vec![0u32; n];
+        ty_of[6] = slice_u8;
+        ty_of[8] = slice_adt;
+        ty_of[11] = extern_ty;
+        ty_of[13] = ptr_t;
+        let mut gen_total = vec![0u32; n];
+        gen_total[1] = 1;
+        gen_total[2] = 1;
+        gen_total[3] = 1;
+        gen_total[4] = 1;
+        gen_total[12] = 1;
+        let mut w = World {
+            defs,
+            gen_total,
+            gen_own: vec![0; n],
+            lang,
+            ty_of,
+            pred_first: vec![0; n],
+            pred_count: vec![0; n],
+            ..Default::default()
+        };
+        w.lang_def[lk::SIZED as usize - 1] = 1;
+        w.lang_def[lk::META_SIZED as usize - 1] = 2;
+        w.lang_def[lk::POINTEE as usize - 1] = 3;
+        w.lang_def[lk::METADATA_TYPE as usize - 1] = 4;
+        w.fields.insert(5, vec![6]);
+        w.fields.insert(7, vec![8]);
+        w.fields.insert(10, vec![11]);
+        w.fields.insert(12, vec![13]);
+
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.eval(1, &[os_str_adt], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[os_str_adt], 0).ans.status, Status::Ok);
+        let meta = s.project(4, &[os_str_adt], 0);
+        assert_eq!(meta.ans.status, Status::Ok);
+        assert_eq!(s.term(&meta), usize_ty);
+
+        assert_eq!(s.eval(1, &[tup_os_str], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[tup_os_str], 0).ans.status, Status::Ok);
+        let tmeta = s.project(4, &[tup_os_str], 0);
+        assert_eq!(tmeta.ans.status, Status::Ok);
+        assert_eq!(s.term(&tmeta), usize_ty);
+
+        assert_eq!(s.eval(1, &[extern_wrap], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[extern_wrap], 0).ans.status, Status::No);
+
+        assert_eq!(s.eval(1, &[ptr_wrap_os_str], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[ptr_wrap_os_str], 0).ans.status, Status::Ok);
+        let pmeta = s.project(4, &[ptr_wrap_os_str], 0);
+        assert_eq!(pmeta.ans.status, Status::Ok);
+        assert_eq!(s.term(&pmeta), ty::UNIT);
     }
 }

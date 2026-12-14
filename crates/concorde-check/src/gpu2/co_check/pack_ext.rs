@@ -253,8 +253,9 @@ impl Packer<'_> {
     }
 
     /// Packs a unique inherent no-predicate method call (`recv.name::<..>(args)`) when `recv` is a known `T`, `&T`, or
-    /// `&mut T` for a closed `ADT`, zero in-scope trait candidates exist for `name`, and receiver adjustments match
-    /// `Chk::probe` + `record_receiver_adjust` exactly.
+    /// `&mut T` for a closed ADT/primitive/slice/str/ptr, receiver adjustments match `Chk::probe` +
+    /// `record_receiver_adjust` exactly, and either the inherent method matches directly at step 0 / mode 0 (always
+    /// beating traits) or no in-scope trait defines `name`.
     pub(super) fn pack_method(&mut self, n: u32, t: u32) -> Option<()> {
         if self.b.fl(n) & crate::prep::deleg_body::F_DELEG_CALL != 0 {
             return None;
@@ -268,18 +269,31 @@ impl Packer<'_> {
             return None;
         }
         let name = self.b.payload[seg as usize];
-        if self.has_in_scope_trait_method(name) {
-            return None;
-        }
         let recv_ty = expr_known_ty(self.f, self.w, self.tcx, self.b, recv, &self.local_ty, 0)?;
         let re = self.tcx.ent(recv_ty);
-        let (base_adt, recv_kind) = match re[0] {
-            tk::ADT => (recv_ty, 0u8),
-            tk::REF if self.tcx.kind(re[1]) == tk::ADT => (re[1], 1u8),
-            tk::REF_MUT if self.tcx.kind(re[1]) == tk::ADT => (re[1], 2u8),
+        let is_base = |k: u32| {
+            matches!(
+                k,
+                tk::ADT
+                    | tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::SLICE
+                    | tk::STR
+                    | tk::PTR_CONST
+                    | tk::PTR_MUT
+            )
+        };
+        let (base_ty, recv_kind) = match re[0] {
+            k if is_base(k) => (recv_ty, 0u8),
+            tk::REF if is_base(self.tcx.kind(re[1])) => (re[1], 1u8),
+            tk::REF_MUT if is_base(self.tcx.kind(re[1])) => (re[1], 2u8),
             _ => return None,
         };
-        let simp = concorde_ty::solve_cpu::simp_of(self.tcx, base_adt);
+        let base_k = self.tcx.kind(base_ty);
+        let simp = concorde_ty::solve_cpu::simp_of(self.tcx, base_ty);
         let cands = self.f.inherent_methods.get(&(simp, name))?;
         if cands.len() != 1 {
             return None;
@@ -325,16 +339,20 @@ impl Packer<'_> {
         // Match `Chk::probe` + `record_receiver_adjust` receiver adjustment encoding:
         // 0: [], 1: [Borrow(false)], 2: [Borrow(true)], 3: [Deref], 4: [Deref, Borrow(false)], 5: [Deref, Borrow(true)].
         let (adjusted, adj_kind) = match (recv_kind, self.tcx.kind(ins0)) {
-            (0, tk::ADT) => (base_adt, 0u8),
-            (0, tk::REF) => (self.tcx.mk(tk::REF, base_adt, 0), 1u8),
-            (0, tk::REF_MUT) => (self.tcx.mk(tk::REF_MUT, base_adt, 0), 2u8),
+            (0, k) if k == base_k => (base_ty, 0u8),
+            (0, tk::REF) => (self.tcx.mk(tk::REF, base_ty, 0), 1u8),
+            (0, tk::REF_MUT) => (self.tcx.mk(tk::REF_MUT, base_ty, 0), 2u8),
             (1, tk::REF) => (recv_ty, 4u8),
-            (1, tk::ADT) => (base_adt, 3u8),
+            (1, k) if k == base_k => (base_ty, 3u8),
             (2, tk::REF_MUT) => (recv_ty, 5u8),
-            (2, tk::REF) => (self.tcx.mk(tk::REF, base_adt, 0), 4u8),
-            (2, tk::ADT) => (base_adt, 3u8),
+            (2, tk::REF) => (self.tcx.mk(tk::REF, base_ty, 0), 4u8),
+            (2, k) if k == base_k => (base_ty, 3u8),
             _ => return None,
         };
+        let direct_step0 = matches!((recv_kind, adj_kind), (0, 0) | (1, 4) | (2, 5));
+        if !direct_step0 && self.has_in_scope_trait_method(name) {
+            return None;
+        }
         self.pairs.push((ins0, adjusted, 0));
         let mut ins_rest = Vec::with_capacity(call_args.len());
         for &raw in &l[2..l.len() - 1] {

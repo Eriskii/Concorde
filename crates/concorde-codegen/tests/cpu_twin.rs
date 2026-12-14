@@ -552,3 +552,153 @@ fn dead_strip_gpu_matches_cpu_twin() {
     assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap());
     check_eq(&m, "sparse_compact_reuse", Some("compact\n"));
 }
+
+/// `LC_DYLD_EXPORTS_TRIE` (`R_EXPORT`): shared-prefix exported functions rooted against dead-stripping, byte-identical
+/// between GPU and CPU (unstripped and sparse compacted stripped), verified by `dyld_info -exports` and a live C dylib
+/// linked with `-Wl,-undefined,dynamic_lookup` calling back into uncalled exported Concorde functions.
+#[test]
+fn export_trie_and_dylib_callback() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let (g, c) = dirs();
+    let base = format!("{}/concorde-codegen-twin", env!("CARGO_TARGET_TMPDIR"));
+    let c_src = format!("{base}/cb_test.c");
+    let dylib = format!("{base}/libcb_test.dylib");
+    std::fs::write(
+        &c_src,
+        "#include <stdint.h>\n\
+         extern int64_t rust_cb(int64_t a, int64_t b);\n\
+         extern int64_t rust_cb_extra(int64_t x);\n\
+         int64_t call_back(int64_t a, int64_t b) {\n\
+             return rust_cb(a, b) + rust_cb_extra(a);\n\
+         }\n",
+    )
+    .unwrap();
+    let cc = Command::new("/usr/bin/clang")
+        .args([
+            "-dynamiclib",
+            "-arch",
+            "arm64",
+            "-Wl,-undefined,dynamic_lookup",
+            "-install_name",
+            &dylib,
+            "-o",
+            &dylib,
+            &c_src,
+        ])
+        .output()
+        .unwrap();
+    assert!(cc.status.success(), "clang dylib failed: {}", String::from_utf8_lossy(&cc.stderr));
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 2048, funcs: 32, blocks: 32 }).unwrap();
+    m.dylibs.push(dylib);
+    m.import_lib.insert("_call_back".into(), 2);
+    let call_back = m.import("_call_back");
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+
+    let dead_lead: Vec<_> = (0..8).map(|_| m.declare_func()).collect();
+    let cb = m.declare_func();
+    let cb_extra = m.declare_func();
+    let other_exp = m.declare_func();
+    let main = m.declare_func();
+    let dead_tail: Vec<_> = (0..8).map(|_| m.declare_func()).collect();
+    m.entry_func = main.0;
+
+    for &df in &dead_lead {
+        let mut b = FuncBuilder::new(&mut m, df, 0);
+        for _ in 0..24 {
+            let _ = b.konst_new(TY_I64, 0x1111_2222);
+        }
+        b.ret();
+        b.finish();
+    }
+    // `rust_cb(a, b) = a + b` (uncalled from Rust; kept alive solely by `m.exports`).
+    {
+        let mut b = FuncBuilder::new(&mut m, cb, 0);
+        let a = b.param(TY_I64, 0);
+        let bv = b.param(TY_I64, 1);
+        let sum = b.bin_new(OP_ADD, TY_I64, a, bv);
+        b.ret_val(TY_I64, sum);
+        b.finish();
+    }
+    // `rust_cb_extra(x) = x + x + 5` (shares prefix `_rust_cb` with `_rust_cb`).
+    {
+        let mut b = FuncBuilder::new(&mut m, cb_extra, 0);
+        let x = b.param(TY_I64, 0);
+        let dbl = b.bin_new(OP_ADD, TY_I64, x, x);
+        let five = b.konst_new(TY_I64, 5);
+        let res = b.bin_new(OP_ADD, TY_I64, dbl, five);
+        b.ret_val(TY_I64, res);
+        b.finish();
+    }
+    // Unrelated prefix export to exercise multiple root edges.
+    {
+        let mut b = FuncBuilder::new(&mut m, other_exp, 0);
+        let z = b.konst_new(TY_I64, 99);
+        b.ret_val(TY_I64, z);
+        b.finish();
+    }
+    // `main`: calls C `_call_back(10, 7)` -> expects `17 + 25 = 42`, prints `"ok\n"`, returns 0.
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let a = b.konst_new(TY_I64, 10);
+        let bv = b.konst_new(TY_I64, 7);
+        let got = b.call_ext(call_back, &[(TY_I64, a), (TY_I64, bv)], Some(TY_I64)).unwrap();
+        let want = b.konst_new(TY_I64, 42);
+        let ok_blk = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got, want, ok_blk);
+        b.trap();
+        b.place(ok_blk);
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+    for &df in &dead_tail {
+        let mut b = FuncBuilder::new(&mut m, df, 0);
+        for _ in 0..24 {
+            let _ = b.konst_new(TY_I64, 0x3333_4444);
+        }
+        b.ret();
+        b.finish();
+    }
+    m.add_export("_rust_cb", cb);
+    m.add_export("_rust_cb_extra", cb_extra);
+    m.add_export("_other_exp", other_exp);
+    m.names = (0..m.n_funcs).map(|f| format!("_ef{f}").into()).collect();
+
+    // Unstripped: GPU == CPU byte-identical, valid signature, dyld_info lists all exports, callback runs.
+    let (path_full, _) = both(&ctx, &be, &cpu, &m, "exports_full").expect("unstripped compiles");
+    assert!(codesign_ok(&path_full), "exports_full: codesign");
+    let (ok, out) = run(&path_full);
+    assert!(ok && out == "ok\n", "exports_full: ok={ok} out={out:?}");
+
+    // Stripped (sparse < 50% live -> GPU compaction): GPU == CPU byte-identical, uncalled exports kept alive.
+    let (gp, cp) = (format!("{g}/exports_stripped"), format!("{c}/exports_stripped"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "exports_stripped: GPU != CPU");
+    assert!(codesign_ok(&cp), "exports_stripped: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "exports_stripped: ok={ok} out={out:?}");
+
+    // Apple's `dyld_info -exports` must parse our trie and report every exported symbol.
+    let info = Command::new("/usr/bin/dyld_info").args(["-exports", &cp]).output().unwrap();
+    assert!(info.status.success(), "dyld_info failed: {}", String::from_utf8_lossy(&info.stderr));
+    let txt = String::from_utf8_lossy(&info.stdout);
+    for sym in ["_rust_cb", "_rust_cb_extra", "_other_exp"] {
+        assert!(txt.contains(sym), "dyld_info missing {sym}:\n{txt}");
+    }
+}

@@ -644,6 +644,7 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
         asm!("and {c:v}.16b, {a:v}.16b, {b:v}.16b", c = lateout(vreg) c, a = in(vreg) a, b = in(vreg) b, options(pure, nomem, preserves_flags, nostack));
         asm!("shrn {mask:v}.8b, {a:v}.8h, #{n}", mask = lateout(vreg) mask, a = in(vreg) c, n = const 4, options(pure, nomem, preserves_flags, nostack));
         asm!("msr dit, {}", in(reg) dit, options(nostack));
+        asm!("mov fp, fp", in("x0") dit, options(nomem, preserves_flags, nostack));
     }
     mask
 }
@@ -673,12 +674,12 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
         .map(|i| i as u32)
         .collect();
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
-    assert_eq!(bs.invocations, 17);
+    assert_eq!(bs.invocations, 18);
     assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
     assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
-    // 4 zmij barriers emit 0 entries; 6 libm + 7 cteq = 13 recorded entries.
-    assert_eq!(ex.inline_asms.len(), 13);
+    // 4 zmij barriers emit 0 entries; 6 libm + 8 cteq/objc2 = 14 recorded entries.
+    assert_eq!(ex.inline_asms.len(), 14);
     assert_eq!(ex.inline_asms[0].insns, vec![0x1F01_0800]); // fmadd s0, s0, s1, s2
     assert_eq!(ex.inline_asms[1].insns, vec![0x1F41_0800]); // fmadd d0, d0, d1, d2
     assert_eq!(ex.inline_asms[2].insns, vec![0x1EE4_4000]); // frintn h0, h0
@@ -692,4 +693,5 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
     assert_eq!(ex.inline_asms[10].insns, vec![0x4E22_1C20]); // and v0.16b, v1.16b, v2.16b
     assert_eq!(ex.inline_asms[11].insns, vec![0x0F0C_8420]); // shrn v0.8b, v1.8h, #4
     assert_eq!(ex.inline_asms[12].insns, vec![0xD51B_42A0]); // msr dit, x0
+    assert_eq!(ex.inline_asms[13].insns, vec![0xAA1D_03FD]); // mov fp, fp (objc2 ARC marker)
 }

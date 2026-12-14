@@ -85,9 +85,40 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     }
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     let text = ld.src();
-    std::thread::scope(|s| {
+    let (mut crates, files, resolver) = std::thread::scope(|s| {
         s.spawn(|| syms.prepare_over(text));
+        let meta = s.spawn(|| {
+            let crates: Vec<CrateInfo> = map
+                .to_load
+                .iter()
+                .map(|&c| {
+                    let row = &ld.crates[c as usize];
+                    CrateInfo {
+                        name: row.name.clone(),
+                        edition: row.edition,
+                        root: ld.file_node[row.root_file as usize],
+                        cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
+                        env: row.env.clone(),
+                        deps: row
+                            .deps
+                            .iter()
+                            .filter(|(_, t)| map.to_ex[*t as usize] != NONE)
+                            .map(|(n, t)| (n.clone(), map.to_ex[*t as usize] as u16))
+                            .collect(),
+                    }
+                })
+                .collect();
+            let files: Vec<FileMeta> = ld
+                .files
+                .iter()
+                .enumerate()
+                .map(|(f, r)| FileMeta { path: r.path.clone(), start: ld.file_start[f] })
+                .collect();
+            let resolver = ModResolver::new(mod_resolver(ld));
+            (crates, files, resolver)
+        });
         upload::par(tasks);
+        meta.join().expect("adapt metadata thread panicked")
     });
     // SAFETY: parallel tasks above zero-initialized all `n` elements of `ctx`.
     unsafe { ctx.set_len(n) };
@@ -97,46 +128,27 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     src.base = src_base.finish();
     let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());
     let mut arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
-    let crates = map
-        .to_load
-        .iter()
-        .map(|&c| {
-            let row = &ld.crates[c as usize];
-            let mut root = ld.file_node[row.root_file as usize];
-            if root == NONE {
-                // An empty root file (`empty_user_root`): a `FILE` node over no tokens, at the file's place.
-                let at = ld.file_tok[row.root_file as usize];
-                root = arena.head.len() as u32;
-                for (col, v) in [
-                    (&mut arena.head, k::FILE as u32),
-                    (&mut arena.parent, NONE),
-                    (&mut arena.size, 1),
-                    (&mut arena.tok_lo, at),
-                    (&mut arena.tok_hi, at),
-                    (&mut arena.payload, 0),
-                ] {
-                    col.push(v);
-                }
+    for (ci, &c) in map.to_load.iter().enumerate() {
+        if crates[ci].root == NONE {
+            // An empty root file (`empty_user_root`): a `FILE` node over no tokens, at the file's place.
+            let at = ld.file_tok[ld.crates[c as usize].root_file as usize];
+            let root = arena.head.len() as u32;
+            for (col, v) in [
+                (&mut arena.head, k::FILE as u32),
+                (&mut arena.parent, NONE),
+                (&mut arena.size, 1),
+                (&mut arena.tok_lo, at),
+                (&mut arena.tok_hi, at),
+                (&mut arena.payload, 0),
+            ] {
+                col.push(v);
             }
-            CrateInfo {
-                name: row.name.clone(),
-                edition: row.edition,
-                root,
-                cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
-                env: row.env.clone(),
-                deps: row
-                    .deps
-                    .iter()
-                    .filter(|(_, t)| map.to_ex[*t as usize] != NONE)
-                    .map(|(n, t)| (n.clone(), map.to_ex[*t as usize] as u16))
-                    .collect(),
-            }
-        })
-        .collect();
+            crates[ci].root = root;
+        }
+    }
     let mut ex = Expander::new(ExpandInput { toks, src, syms, arena, crates });
-    ex.files =
-        ld.files.iter().enumerate().map(|(f, r)| FileMeta { path: r.path.clone(), start: ld.file_start[f] }).collect();
-    ex.mod_resolver = Some(ModResolver::new(mod_resolver(ld)));
+    ex.files = files;
+    ex.mod_resolver = Some(resolver);
     ex
 }
 

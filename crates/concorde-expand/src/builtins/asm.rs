@@ -864,6 +864,12 @@ fn parse_gp_reg(s: &str) -> Option<(bool, u32)> {
     if s.eq_ignore_ascii_case("wzr") {
         return Some((false, 31));
     }
+    if s.eq_ignore_ascii_case("fp") {
+        return Some((true, 29));
+    }
+    if s.eq_ignore_ascii_case("lr") {
+        return Some((true, 30));
+    }
     let b = s.as_bytes();
     if b.len() < 2 {
         return None;

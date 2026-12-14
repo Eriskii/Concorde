@@ -661,14 +661,24 @@ impl<'a> Cx<'a> {
         self.exported.get_or_insert_default()
     }
 
-    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate
-    /// holds counts), in order, once each.
-    pub fn link_libs(&self) -> Vec<String> {
-        let mut v: Vec<String> = vec![];
-        for d in 0..self.w.defs.len() as u32 {
-            if !self.in_user_crates(d) || self.w.kind(d) != dk::FOREIGN_MOD {
-                continue;
+    /// Populates `self.exported` from a pre-scanned list of candidate user/lib export defs (after `panic_handler` is
+    /// set), avoiding a second full scan of `w.defs` during startup.
+    pub(crate) fn init_exports(&mut self, cands: &[u32]) {
+        let mut m = FxMap::default();
+        for &d in cands {
+            if let Some(s) = self.fixed_symbol(d)
+                && let Some(s) = s.strip_prefix('_')
+            {
+                m.insert(s.to_string(), d);
             }
+        }
+        self.exported = Some(m);
+    }
+
+    /// Collects `#[link(name = "..")]` libraries from the given `dk::FOREIGN_MOD` defs.
+    pub(crate) fn link_libs_of(&self, foreign_mods: &[u32]) -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for &d in foreign_mods {
             for c in self.item_attr_nodes(d, "link") {
                 // `link(name = "x", kind = "static", ..)`: the string after `name =`; frameworks and Windows'
                 // `raw-dylib` are not libraries here.
@@ -687,6 +697,15 @@ impl<'a> Cx<'a> {
             }
         }
         v
+    }
+
+    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate
+    /// holds counts), in order, once each.
+    pub fn link_libs(&self) -> Vec<String> {
+        let mods: Vec<u32> = (0..self.w.defs.len() as u32)
+            .filter(|&d| self.in_user_crates(d) && self.w.kind(d) == dk::FOREIGN_MOD)
+            .collect();
+        self.link_libs_of(&mods)
     }
 
     /// The tokens of the attribute node `c` of the header AST, each followed by a space.

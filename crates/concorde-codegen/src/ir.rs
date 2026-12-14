@@ -103,6 +103,10 @@ pub struct ModuleBuf {
     /// symbol). The image gets one local symbol per function it keeps that has a name (`macho.rs`, `LC_SYMTAB`), which is
     /// what backtraces print.
     pub names: Vec<Box<str>>,
+    /// Exported function symbols (`(name, FuncId.0)` with the Mach-O leading underscore included) emitted into
+    /// `LC_DYLD_EXPORTS_TRIE` and rooted against dead-stripping so native dylibs linked with `-undefined dynamic_lookup`
+    /// can call back into compiled code. Empty when no symbols are exported (zero overhead).
+    pub exports: Vec<(String, u32)>,
     /// What the executable keeps (`Funcs::reachable`), worked out ahead by the frontend (lowering does, to name only
     /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
     /// after that must drop it.
@@ -180,6 +184,7 @@ impl ModuleBuf {
             data_items: Vec::new(),
             measured: None,
             names: Vec::new(),
+            exports: Vec::new(),
             strip_plan: None,
         })
     }
@@ -215,6 +220,12 @@ impl ModuleBuf {
         }
         self.imports.push(name.to_string());
         Import(self.imports.len() as u32 - 1)
+    }
+
+    /// Export function `f` under Mach-O symbol `name` (leading underscore included) in `LC_DYLD_EXPORTS_TRIE`.
+    pub fn add_export(&mut self, name: &str, f: FuncId) {
+        assert!((f.0 as usize) < self.n_funcs, "export of an undeclared function");
+        self.exports.push((name.to_string(), f.0));
     }
 
     /// Append read-only data (aligned to `align`), returning its offset in the rodata image.

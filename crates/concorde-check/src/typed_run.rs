@@ -524,6 +524,7 @@ pub fn run_typed_shared<'w>(
                 b.spawn_scoped(sc, move || {
                     let span = concorde_cpu::trace::span("check gpu feeder");
                     let mut solver: Option<Solver> = None;
+                    let mut gpu_tcx = co_check::GpuTcx::new(shared);
                     let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
                     loop {
                         concorde_cpu::chaos::pause();
@@ -542,6 +543,8 @@ pub fn run_typed_shared<'w>(
                             if let Some(old) = solver.replace(s) {
                                 graves.lock().unwrap().push(old.into_owned());
                             }
+                            let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
+                            std::thread::spawn(move || drop(old_gpu));
                             on = (t, Some(table.view()));
                         }
                         // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
@@ -553,7 +556,8 @@ pub fn run_typed_shared<'w>(
                                 (c, unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) })
                             })
                             .collect();
-                        let done = co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut solver, panics);
+                        let done =
+                            co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut gpu_tcx, &mut solver, panics);
                         {
                             let mut sl = slots.lock().unwrap();
                             for (c, out) in done {
@@ -573,6 +577,7 @@ pub fn run_typed_shared<'w>(
                     while let Some(j) = fin.pop_wait() {
                         fin.run(j);
                     }
+                    std::thread::spawn(move || drop(gpu_tcx));
                 })
                 .expect("check gpu feeder thread");
             }

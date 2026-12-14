@@ -103,27 +103,62 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
         // Remaining nodes of a clean run: parents shift by `local + b - base_old`.
         if len > 1 {
             let par_shift = (local + b).wrapping_sub(base_old);
-            for j in 1..len {
-                let o = (base_old + j) as usize;
-                let head = a.head[o];
-                let parent = a.parent[o].wrapping_add(par_shift);
-                let size = a.size[o];
-                let mut tok_lo = a.tok_lo[o];
-                let tok_hi = a.tok_hi[o];
-                let mut payload = a.payload[o];
-                cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
-                // SAFETY: `at < b + w.n`, owned by this call.
+            let rem = (len - 1) as usize;
+            let o0 = (base_old + 1) as usize;
+            if rem >= 8 {
+                let o1 = o0 + rem;
+                // SAFETY: `at..at + rem` is in `b..b + w.n` (owned by this call), and `o0..o1` is in `a`.
                 unsafe {
-                    *d0.add(at) = head;
-                    *d1.add(at) = parent;
-                    *d2.add(at) = size;
-                    *d3.add(at) = tok_lo;
-                    *d4.add(at) = tok_hi;
-                    *d5.add(at) = payload;
-                    *d6.add(at) = o as u32;
-                    *d7.add(at) = flags;
+                    std::ptr::copy_nonoverlapping(a.head.as_ptr().add(o0), d0.add(at), rem);
+                    std::ptr::copy_nonoverlapping(a.size.as_ptr().add(o0), d2.add(at), rem);
+                    std::ptr::copy_nonoverlapping(a.tok_lo.as_ptr().add(o0), d3.add(at), rem);
+                    std::ptr::copy_nonoverlapping(a.tok_hi.as_ptr().add(o0), d4.add(at), rem);
+                    std::ptr::copy_nonoverlapping(a.payload.as_ptr().add(o0), d5.add(at), rem);
+                    std::slice::from_raw_parts_mut(d7.add(at), rem).fill(flags);
+                    for (dst, &src) in std::slice::from_raw_parts_mut(d1.add(at), rem).iter_mut().zip(&a.parent[o0..o1])
+                    {
+                        *dst = src.wrapping_add(par_shift);
+                    }
+                    for (i, dst) in std::slice::from_raw_parts_mut(d6.add(at), rem).iter_mut().enumerate() {
+                        *dst = (o0 + i) as u32;
+                    }
+                    const ATTR_K: u32 = k::ATTR as u32;
+                    for (i, &h) in a.head[o0..o1].iter().enumerate() {
+                        if (h & 0xFFFF) == ATTR_K && (h >> 16) & 1 == 0 {
+                            let mut pl = a.payload[o0 + i];
+                            if pl == concorde_lex::sym::S_CFG_ATTR {
+                                let mut tlo = a.tok_lo[o0 + i];
+                                cfgattr::row(ex, c, h, a.tok_hi[o0 + i], &mut pl, &mut tlo, &mut st);
+                                *d3.add(at + i) = tlo;
+                                *d5.add(at + i) = pl;
+                            }
+                        }
+                    }
                 }
-                at += 1;
+                at += rem;
+            } else {
+                for j in 1..len {
+                    let o = (base_old + j) as usize;
+                    let head = a.head[o];
+                    let parent = a.parent[o].wrapping_add(par_shift);
+                    let size = a.size[o];
+                    let mut tok_lo = a.tok_lo[o];
+                    let tok_hi = a.tok_hi[o];
+                    let mut payload = a.payload[o];
+                    cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
+                    // SAFETY: `at < b + w.n`, owned by this call.
+                    unsafe {
+                        *d0.add(at) = head;
+                        *d1.add(at) = parent;
+                        *d2.add(at) = size;
+                        *d3.add(at) = tok_lo;
+                        *d4.add(at) = tok_hi;
+                        *d5.add(at) = payload;
+                        *d6.add(at) = o as u32;
+                        *d7.add(at) = flags;
+                    }
+                    at += 1;
+                }
             }
         }
     }

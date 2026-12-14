@@ -39,16 +39,29 @@ impl Chk<'_> {
         None
     }
 
-    /// The traits whose items a path or method call at global node `g` of body `bi` can name: in scope (with those of
-    /// the block `use`s around `g`), plus the bounds of the owner.
-    pub fn traits_for(&self, bi: usize, g: u32) -> Vec<u32> {
-        let mut v = self.bi[bi].scope_traits.clone();
-        v.extend(self.bi[bi].bound_traits.iter().copied());
+    /// The sorted, deduped traits whose items a path or method call at global node `g` of body `bi` can name: in scope
+    /// (with those of the block `use`s around `g`), plus the bounds of the owner.
+    pub fn traits_for(&self, bi: usize, g: u32) -> std::borrow::Cow<'_, [u32]> {
+        let base: &[u32] = &self.bi[bi].traits;
+        let bt = &self.bodies[bi].block_traits;
+        if bt.is_empty() {
+            return std::borrow::Cow::Borrowed(base);
+        }
         let n = g.wrapping_sub(self.bi[bi].base);
-        v.extend(self.bodies[bi].block_traits.iter().filter(|x| x[0] <= n && n < x[1]).map(|x| x[2]));
-        v.sort_unstable();
-        v.dedup();
-        v
+        let mut extra: Option<Vec<u32>> = None;
+        for &[lo, hi, tr] in bt {
+            if lo <= n && n < hi && base.binary_search(&tr).is_err() {
+                extra.get_or_insert_with(|| base.to_vec()).push(tr);
+            }
+        }
+        match extra {
+            Some(mut v) => {
+                v.sort_unstable();
+                v.dedup();
+                std::borrow::Cow::Owned(v)
+            }
+            None => std::borrow::Cow::Borrowed(base),
+        }
     }
 
     pub fn fire_pathrel(&mut self, i: usize) -> Fire {
@@ -266,10 +279,16 @@ impl Chk<'_> {
         // takes them as inherent candidates (`T::from(x)` with `T: PrimInt` is `NumCast::from`, not the prelude's
         // `From::from` through `impl<T> From<T> for T`: num-bigint's `biguint_shl`); then the traits in scope.
         let param_traits = self.param_bound_traits(bi, sr);
-        let mut hits = self.trait_item_hits(bi, sr, name, param_traits);
+        let key = concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF);
+        let pitems: Vec<(u32, u32)> =
+            param_traits.into_iter().filter_map(|tr| self.w.assoc.get(&(tr, key)).map(|&it| (tr, it))).collect();
+        let mut hits = self.trait_item_hits(bi, sr, &pitems);
         if hits.is_empty() {
-            let traits = self.traits_for(bi, g);
-            hits = self.trait_item_hits(bi, sr, name, traits);
+            let sitems: Vec<(u32, u32)> = {
+                let traits = self.traits_for(bi, g);
+                traits.iter().filter_map(|&tr| self.w.assoc.get(&(tr, key)).map(|&it| (tr, it))).collect()
+            };
+            hits = self.trait_item_hits(bi, sr, &sitems);
         }
         // On a type parameter, the items of its where-clauses' traits (supertraits included) come first: rustc's
         // probe takes them as inherent candidates (`T::from(n)` with `T: NumCast` is `NumCast::from`, not the
@@ -309,25 +328,22 @@ impl Chk<'_> {
         }
     }
 
-    /// The value items named `name` of the traits `traits` that `sr` implements or may implement: `(proven, item)`.
-    fn trait_item_hits(&mut self, bi: usize, sr: u32, name: u32, traits: Vec<u32>) -> Vec<(bool, u32)> {
+    /// The value items `(trait, item)` that `sr` implements or may implement: `(proven, item)`.
+    fn trait_item_hits(&mut self, bi: usize, sr: u32, items: &[(u32, u32)]) -> Vec<(bool, u32)> {
         let mut hits = vec![];
-        for tr in traits {
-            if let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
-            {
-                let ng = self.w.gen_total[tr as usize] as usize;
-                let mut args = vec![sr];
-                for j in 1..ng {
-                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
-                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
-                    args.push(a);
-                }
-                self.use_eval = true;
-                let st = self.solve_trait(bi, tr, &args, false);
-                self.use_eval = false;
-                if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
-                    hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
-                }
+        for &(tr, item) in items {
+            let ng = self.w.gen_total[tr as usize] as usize;
+            let mut args = vec![sr];
+            for j in 1..ng {
+                // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
+                let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+                args.push(a);
+            }
+            self.use_eval = true;
+            let st = self.solve_trait(bi, tr, &args, false);
+            self.use_eval = false;
+            if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
+                hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
             }
         }
         hits

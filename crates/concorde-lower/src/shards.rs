@@ -294,6 +294,16 @@ pub fn warm_pool(threads: usize) {
     ShardWorkers::global().warm(threads);
 }
 
+/// Runs `body(0..n)` on `n` already-warm persistent lowering shard workers while the calling thread executes
+/// `on_wait()`.
+pub(crate) fn run_workers(n: usize, body: &(dyn Fn(usize) + Sync), on_wait: impl FnOnce()) {
+    if n == 0 {
+        on_wait();
+        return;
+    }
+    ShardWorkers::global().run(n, body, on_wait);
+}
+
 /// A lowering context started from the state `ph`: shares the frozen base maps, ADT table and interner with zero deep
 /// clones, with fresh per-shard caches.
 #[allow(clippy::too_many_arguments)]

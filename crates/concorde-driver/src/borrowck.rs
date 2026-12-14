@@ -43,6 +43,9 @@ pub(crate) fn mode() -> Mode {
 
 struct Done {
     errors: Vec<BodyErrors>,
+    /// The typed bodies corresponding 1:1 with `errors`, so `list` (all ~15k `Arc<TypedBody>`s) drops off the critical
+    /// path on the borrowck thread instead of the main thread.
+    err_bodies: Vec<Arc<TypedBody>>,
     stats: Stats,
     snap_ms: f64,
     check_ms: f64,
@@ -53,7 +56,6 @@ struct Done {
 pub(crate) struct Running {
     handle: Option<std::thread::JoinHandle<Done>>,
     lower_done: Arc<AtomicBool>,
-    bodies: Vec<Arc<TypedBody>>,
     /// Crates whose borrow errors count as user errors.
     own: Vec<u32>,
     mode: Mode,
@@ -61,7 +63,7 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Utility` to
+    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Default` to
     /// `Qos::UserInitiated`.
     pub(crate) fn promote(&self) {
         self.lower_done.store(true, Ordering::Release);
@@ -93,7 +95,7 @@ struct Refs {
 pub(crate) fn start(
     cfg: &crate::pipeline::Cfg,
     sched: PhaseSched,
-    ordered: &[Arc<TypedBody>],
+    ordered: Vec<Arc<TypedBody>>,
     verdicts: &[Verdict],
     facts: &Facts,
     sw: &World,
@@ -110,7 +112,6 @@ pub(crate) fn start(
     let snap = tyq::Snapshot::from_tcx(tcx);
     let snap_ms = crate::pipeline::ms(t0);
     let which: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect();
-    let bodies: Vec<Arc<TypedBody>> = ordered.to_vec();
     let ast = &dump.c.parsed.ast;
     // SAFETY: `Running` joins the thread (in `finish` or `Drop`) before the caller moves or frees `facts`, `sw`, or
     // `dump`'s arena (`back.rs` declares `bck` after `world`, `dump`, and `p`, and calls `finish` before `drop(dump)`).
@@ -130,14 +131,16 @@ pub(crate) fn start(
         .clamp(1, sched.threads.max(1));
     let has_gpu = sched.caps.has_gpu();
     let timings = cfg.timings;
-    let list = bodies.clone();
+    let list = ordered;
     let lower_done = Arc::new(AtomicBool::new(false));
     let done_flag = lower_done.clone();
     let handle = std::thread::Builder::new()
         .name("borrowck".into())
         .spawn(move || {
-            // Run at utility QoS while lowering shards are active, promoting to `UserInitiated` once lowering finishes.
-            Qos::Utility.set_current();
+            // Run at `Default` QoS while lowering shards are active (uses idle P-cores during single-threaded session
+            // setup / merge tails without preempting `UserInitiated` lowering), promoting to `UserInitiated` once
+            // lowering finishes.
+            Qos::Default.set_current();
             let t = Instant::now();
             let _s = trace::span("borrowck");
             let (ents, pool) = (snap.ents(), snap.pool());
@@ -165,6 +168,14 @@ pub(crate) fn start(
             let show = std::env::var("CONCORDE_BORROWCK_SHOW").ok();
             let timing = timings || std::env::var_os("CONCORDE_BORROWCK_REPEAT").is_some();
             let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls: Cx::fn_calls(refs.facts), timing };
+            let finish_done = |errors: Vec<BodyErrors>,
+                               stats: Stats,
+                               gpu: Option<Result<concorde_borrowck::batch::GpuStats, String>>|
+             -> Done {
+                let err_bodies = errors.iter().map(|be| list[be.index].clone()).collect();
+                let check_ms = crate::pipeline::ms(t);
+                Done { errors, err_bodies, stats, snap_ms, check_ms, gpu }
+            };
             let gpu_mode = has_gpu.then(|| std::env::var("CONCORDE_BORROWCK_GPU").ok().filter(|v| v != "0")).flatten();
             if let Some(m) = gpu_mode {
                 let r = concorde_borrowck::batch::check_all_gpu(&cx, &list, &which, threads, m == "check");
@@ -180,11 +191,11 @@ pub(crate) fn start(
                             }
                         }
                         errors.sort_by_key(|b| b.index);
-                        return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Ok(gs)) };
+                        return finish_done(errors, stats, Some(Ok(gs)));
                     }
                     Err(e) => {
                         let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-                        return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Err(e)) };
+                        return finish_done(errors, stats, Some(Err(e)));
                     }
                 }
             }
@@ -202,14 +213,14 @@ pub(crate) fn start(
                 }
             }
             let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-            Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: None }
+            finish_done(errors, stats, None)
         })
         .ok()?;
-    Some(Running { handle: Some(handle), lower_done, bodies, own, mode, t0 })
+    Some(Running { handle: Some(handle), lower_done, own, mode, t0 })
 }
 
 /// Runs `concorde_borrowck::check_body` across `threads` work-stealing workers (64-body chunks with reusable `Scratch`),
-/// starting at `Qos::Utility` while lowering runs and promoting to `Qos::UserInitiated` as soon as `lower_done` is set.
+/// starting at `Qos::Default` while lowering runs and promoting to `Qos::UserInitiated` as soon as `lower_done` is set.
 fn check_all_qos(
     cx: &Cx<'_>,
     bodies: &[Arc<TypedBody>],
@@ -225,7 +236,7 @@ fn check_all_qos(
         if promoted {
             Qos::UserInitiated.set_current();
         } else {
-            Qos::Utility.set_current();
+            Qos::Default.set_current();
         }
         let mut sc = Scratch::default();
         let mut st = Stats::default();
@@ -336,8 +347,7 @@ pub(crate) fn finish(
     let mut other: FxMap<u16, usize> = FxMap::default();
     let list_path = std::env::var_os("CONCORDE_BORROWCK_LIST");
     let mut lines = vec![];
-    for be in &done.errors {
-        let tb = &r.bodies[be.index];
+    for (be, tb) in done.errors.iter().zip(&done.err_bodies) {
         let k = krate(be.def);
         let item = facts.paths.get(be.def as usize).map_or("", |s| s.as_str());
         for e in &be.errors {

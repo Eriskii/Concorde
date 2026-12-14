@@ -11,27 +11,31 @@ enum Tok {
 }
 
 fn lex(s: &str) -> Vec<Tok> {
-    let b = s.as_bytes();
     let mut v = vec![];
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as char;
+    while let Some(c) = s[i..].chars().next() {
         if c.is_whitespace() {
-            i += 1;
+            i += c.len_utf8();
         } else if c == '"' {
-            let mut k = i + 1;
+            i += 1;
             let mut text = String::new();
-            while k < b.len() && b[k] != b'"' {
-                if b[k] == b'\\' && k + 1 < b.len() {
-                    k += 1;
+            while let Some(ch) = s[i..].chars().next() {
+                i += ch.len_utf8();
+                if ch == '"' {
+                    break;
                 }
-                text.push(b[k] as char);
-                k += 1;
+                if ch == '\\'
+                    && let Some(esc) = s[i..].chars().next()
+                {
+                    text.push(esc);
+                    i += esc.len_utf8();
+                } else {
+                    text.push(ch);
+                }
             }
             v.push(Tok::Str(text));
-            i = k + 1;
         } else if c.is_alphanumeric() || c == '_' {
-            let k = s[i..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(s.len(), |k| i + k);
+            let k = s[i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(s.len(), |k| i + k);
             v.push(Tok::Ident(s[i..k].to_string()));
             i = k;
         } else {
@@ -178,5 +182,9 @@ mod tests {
         assert!(!attr_enables_feature("doc = \"feature(x)\"", &cfgs));
         assert!(!attr_enables_feature("cfg_attr(docsrs, doc(cfg(feature = \"x\")))", &cfgs));
         assert!(!attr_enables_feature("allow(clippy::feature)", &cfgs));
+        // Non-ASCII / multi-byte UTF-8 punctuation (e.g. `⚠️` in `document-features`'s `#![doc = self_test!(...)]`).
+        assert!(!attr_enables_feature("doc = \"⚠️\"", &cfgs));
+        assert!(!attr_enables_feature("doc = self_test!(/** ## ⚠️ Can lead to explosions */)", &cfgs));
+        assert!(attr_enables_feature("cfg_attr(feature = \"std\", doc = \"🚀\", feature(x))", &cfgs));
     }
 }

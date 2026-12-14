@@ -214,10 +214,13 @@ kernel void cg_reloc(
     file[dest + 1ul] = uint(v >> 32);
 }
 
-// Code offsets of the unwind tables (twin: `unwind::apply`): one thread per record {pos, kind | width << 8, x, y},
-// written at `L[LF_RO_OFF] + pos` after the image copy. `off(i)` is op i's word offset, the code's total for i == n_ops.
-// Kind 0: little-endian u32 = L[LF_TEXT_OFF] + 4 * off(x); kind 1: 4 * (off(x) - off(y)) as a uleb128 of exactly
-// `width` bytes. Byte stores (records are byte-aligned; no two write the same byte). Loops bounded by 4 and 8.
+// Code offsets of the unwind tables, symbol table and export trie (twin: `unwind::apply`): one thread per record
+// {pos, kind | width << 8, x, y}. `off(i)` is op i's word offset, the code's total for i == n_ops.
+// Kind 0 (`R_ABS`): little-endian u32 = L[LF_TEXT_OFF] + 4 * off(x) at L[LF_RO_OFF] + pos;
+// Kind 1 (`R_DIFF`): 4 * (off(x) - off(y)) as a uleb128 of exactly `width` bytes at L[LF_RO_OFF] + pos;
+// Kind 2 (`R_SYM`): as `R_ABS` at L[LF_LE_OFF] + pos;
+// Kind 3 (`R_EXPORT`): L[LF_TEXT_OFF] + 4 * off(x) as a uleb128 of exactly `width` bytes at L[LF_LE_OFF] + pos.
+// Byte stores (records are byte-aligned; no two write the same byte). Loops bounded by 4 and 8.
 kernel void cg_unwind(
     device const uint4* rec    [[buffer(0)]],
     device const uint*  op_off [[buffer(1)]],
@@ -229,17 +232,22 @@ kernel void cg_unwind(
 ) {
     if (gid >= n.x) return;
     uint4 r = rec[gid];
+    uint kind = r.y & 0xFFu;
     ulong ox = (r.z < n.y) ? ulong(op_off[r.z]) : ulong(total[0]);
-    // Kind 2 (`R_SYM`, a symbol's address) is relative to __LINKEDIT, the others to the rodata.
-    ulong dest = L[((r.y & 0xFFu) == 2u) ? LF_LE_OFF : LF_RO_OFF] + ulong(r.x);
-    if ((r.y & 0xFFu) != 1u) {
+    ulong dest = L[(kind == 2u || kind == 3u) ? LF_LE_OFF : LF_RO_OFF] + ulong(r.x);
+    if (kind == 0u || kind == 2u) {
         uint v = uint(L[LF_TEXT_OFF] + 4ul * ox);
         for (uint i = 0u; i < 4u; i++) {
             file[dest + i] = uchar((v >> (8u * i)) & 0xFFu);
         }
     } else {
-        ulong oy = (r.w < n.y) ? ulong(op_off[r.w]) : ulong(total[0]);
-        ulong v = 4ul * (ox - oy);
+        ulong v;
+        if (kind == 1u) {
+            ulong oy = (r.w < n.y) ? ulong(op_off[r.w]) : ulong(total[0]);
+            v = 4ul * (ox - oy);
+        } else {
+            v = L[LF_TEXT_OFF] + 4ul * ox;
+        }
         uint w = min(r.y >> 8, 8u);
         for (uint i = 0u; i < w; i++) {
             uint b = uint((v >> (7ul * i)) & 0x7Ful);

@@ -1014,6 +1014,43 @@ mod e2e {
         a.close(blk);
         assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
 
+        // Scalar assignment to a `mut` local (`fn(mut x: i32) -> i32 { x = 1; x }`) hits fast path,
+        // while assignment to an immutable local (`fn(x: i32) { x = 1; }`) must NOT skip (reports E0384).
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let ps = a.push(k::PARAMS, 0, 0, 0, 0);
+        let p = a.push(k::PARAM, 0, 0, ps, 0);
+        let x = a.push(k::PAT_IDENT, k::F_PAT_MUT, 1, p, env.ty_i32);
+        a.tb.pexp[x as usize] = env.ty_i32;
+        a.tb.bm[x as usize] = 0;
+        a.close(p);
+        a.close(ps);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let asn = a.push(k::E_ASSIGN, 0, 0, st, env.ty_unit);
+        a.local_path(asn, x, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, asn, env.ty_i32);
+        a.close(asn);
+        a.close(st);
+        a.local_path(blk, x, env.ty_i32);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let asn = a.push(k::E_ASSIGN, 0, 0, st, env.ty_unit);
+        a.local_path(asn, x, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, asn, env.ty_i32);
+        a.close(asn);
+        a.close(st);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(!build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), vec![384]);
+
         // Copy `&i32` deref `fn(r: &i32) -> i32 { *r }` and non-loan `&self` method `fn(r: &i32) -> usize { r.len() }`
         // hit the widened fast path cleanly.
         let mut a = Ast::new(env.fn_body, env.ty_i32);

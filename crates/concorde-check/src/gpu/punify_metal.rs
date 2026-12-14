@@ -80,6 +80,17 @@ fn grow<T: Copy>(ctx: &MetalContext, buf: &mut GpuBuffer<T>, need: usize) -> Res
     Ok(())
 }
 
+fn grow_preserving<T: Copy>(ctx: &MetalContext, buf: &mut GpuBuffer<T>, keep: usize, need: usize) -> Result<(), String> {
+    if buf.len() < need {
+        let mut next = ctx.alloc_buffer(need.next_power_of_two())?;
+        if keep > 0 {
+            next.as_mut_slice()[..keep].copy_from_slice(&buf.as_slice()[..keep]);
+        }
+        *buf = next;
+    }
+    Ok(())
+}
+
 /// Mirrors `struct PPair`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -171,12 +182,29 @@ impl PunifyGpu {
     }
 
     pub fn set_types(&mut self, ents: &[[u32; 4]], pool: &[u32]) -> Result<(), String> {
-        grow(&self.ctx, &mut self.eb, ents.len().max(1))?;
-        grow(&self.ctx, &mut self.pb, pool.len().max(1))?;
-        self.eb.as_mut_slice()[..ents.len()].copy_from_slice(ents);
-        self.pb.as_mut_slice()[..pool.len()].copy_from_slice(pool);
-        self.n_types = ents.len() as u32;
-        self.pool_len = pool.len() as u32;
+        self.append_types(0, ents, 0, pool)
+    }
+
+    /// Uploads types/lists starting at `(base_ents, base_pool)`, preserving the already-uploaded prefix.
+    pub fn append_types(
+        &mut self,
+        base_ents: usize,
+        new_ents: &[[u32; 4]],
+        base_pool: usize,
+        new_pool: &[u32],
+    ) -> Result<(), String> {
+        let end_ents = base_ents + new_ents.len();
+        let end_pool = base_pool + new_pool.len();
+        grow_preserving(&self.ctx, &mut self.eb, base_ents, end_ents.max(1))?;
+        grow_preserving(&self.ctx, &mut self.pb, base_pool, end_pool.max(1))?;
+        if !new_ents.is_empty() {
+            self.eb.as_mut_slice()[base_ents..end_ents].copy_from_slice(new_ents);
+        }
+        if !new_pool.is_empty() {
+            self.pb.as_mut_slice()[base_pool..end_pool].copy_from_slice(new_pool);
+        }
+        self.n_types = end_ents as u32;
+        self.pool_len = end_pool as u32;
         Ok(())
     }
 

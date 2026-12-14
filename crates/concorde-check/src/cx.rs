@@ -48,6 +48,8 @@ pub struct Lang {
     pub sized: u32,
     /// `core::pin::Pin` (pin_ergonomics' `&pin` types, coercions and receivers).
     pub pin: u32,
+    /// ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), computed once per run.
+    pub coerce_adts: std::sync::OnceLock<Option<Vec<u32>>>,
 }
 
 impl Lang {
@@ -126,6 +128,7 @@ impl Lang {
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
             pin: l("core::pin::Pin"),
+            coerce_adts: std::sync::OnceLock::new(),
         }
     }
 }
@@ -235,7 +238,7 @@ pub enum Adj {
     MutToConst,
 }
 
-pub struct BodyInfo {
+pub struct BodyInfo<'w> {
     pub base: u32,
     pub len: u32,
     pub env: u32,
@@ -245,8 +248,11 @@ pub struct BodyInfo {
     pub unsupported: Option<String>,
     /// The node (global) being checked when the body became unsupported (`UNSET`: none).
     pub unsupported_node: u32,
-    pub scope_traits: Vec<u32>,
-    pub bound_traits: Vec<u32>,
+    /// Sorted, deduped traits in scope + owner's bound traits (borrows `f.scope_traits` directly when unchanged).
+    pub traits: std::borrow::Cow<'w, [u32]>,
+    pub edition: u16,
+    pub pin_ergonomics: bool,
+    pub arbitrary_self_types: bool,
 }
 
 pub struct Chk<'w> {
@@ -256,7 +262,7 @@ pub struct Chk<'w> {
     pub inf: Infer,
     pub lang: &'w Lang,
     pub bodies: Vec<&'w Body>,
-    pub bi: Vec<BodyInfo>,
+    pub bi: Vec<BodyInfo<'w>>,
     /// Type of each node (a variable's type until resolved).
     pub ty: Vec<u32>,
     /// Pattern nodes: the type of the value matched (variable), the binding mode (0 move, 1 ref, 2 ref mut, 255 unknown).
@@ -349,8 +355,6 @@ pub struct Chk<'w> {
     pub ents0: u32,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
-    /// The ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), found once per chunk.
-    pub coerce_adts: Option<Vec<u32>>,
 }
 
 impl<'w> Chk<'w> {

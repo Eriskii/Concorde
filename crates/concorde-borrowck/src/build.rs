@@ -96,16 +96,23 @@ pub struct SharedCache {
 
 static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
 
+fn zeroed_atomics(len: usize) -> Box<[AtomicU8]> {
+    const { assert!(std::mem::size_of::<AtomicU8>() == 1 && std::mem::align_of::<AtomicU8>() == 1) };
+    let raw = Box::into_raw(vec![0u8; len].into_boxed_slice());
+    // SAFETY: `AtomicU8` has identical size (1), alignment (1), and bit representation (`#[repr(transparent)]`) to `u8`,
+    // and `0u8` is `AtomicU8::new(0)`. Using `vec![0u8; len]` allocates via `calloc` so untouched pages never fault.
+    unsafe { Box::from_raw(raw as *mut [AtomicU8]) }
+}
+
 impl SharedCache {
     fn new(cx: &Cx<'_>) -> SharedCache {
         let len = cx.tys.ents.len();
-        let type_bits: Box<[AtomicU8]> = (0..len).map(|_| AtomicU8::new(0)).collect();
         SharedCache {
             ents_ptr: cx.tys.ents.as_ptr() as usize,
             ents_len: len,
             world_ptr: cx.w as *const World as usize,
             boxed: cx.tys.boxed,
-            type_bits,
+            type_bits: zeroed_atomics(len),
             all_drop_adts: crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed),
             unsafe_cell: cx.f.def("core::cell::UnsafeCell"),
             sym_promotable: OnceLock::new(),
@@ -120,11 +127,17 @@ impl SharedCache {
             && self.boxed == cx.tys.boxed
     }
 
-    /// Returns the shared cache for `cx`, storing it in `sc.shared` (zero locks after the first body on each worker).
-    pub(crate) fn for_scratch<'s>(cx: &Cx<'_>, slot: &'s mut Option<Arc<SharedCache>>) -> &'s Arc<SharedCache> {
+    /// Ensures `slot` holds the shared cache for `cx` (zero locks and zero `Arc` refcount traffic after body #0).
+    #[inline]
+    pub(crate) fn ensure_slot(cx: &Cx<'_>, slot: &mut Option<Arc<SharedCache>>) {
         if slot.as_ref().is_some_and(|c| c.matches(cx)) {
-            return slot.as_ref().unwrap();
+            return;
         }
+        Self::populate_slot(cx, slot);
+    }
+
+    #[cold]
+    fn populate_slot(cx: &Cx<'_>, slot: &mut Option<Arc<SharedCache>>) {
         // Small synthetic unit tests keep an isolated cache; full builds (`std` has 500k+ types) share lock-free.
         let arc = if cx.tys.ents.len() < 4096 {
             Arc::new(SharedCache::new(cx))
@@ -140,7 +153,7 @@ impl SharedCache {
                 fresh
             }
         };
-        slot.insert(arc)
+        *slot = Some(arc);
     }
 
     #[inline]
@@ -161,6 +174,9 @@ impl SharedCache {
         let b = (self.type_bits[i].load(Ordering::Relaxed) >> 2) & 0b0011;
         if b != 0 {
             return b == 2;
+        }
+        if !memo.is_empty() {
+            memo.clear();
         }
         let c = cx.tys.copy(t, &[], memo) == Copyness::Yes;
         self.type_bits[i].fetch_or((1 + c as u8) << 2, Ordering::Relaxed);
@@ -270,6 +286,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     if n < 2 || !tb.closures.is_empty() || !tb.padj.is_empty() {
         return false;
     }
+    let mut has_autoref_shared = false;
     if !tb.adj.is_empty() {
         for (&node, adjs) in &tb.adj {
             for a in adjs {
@@ -279,6 +296,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                         if p == concorde_check::ast::NONE || b.kind[p as usize] != k::E_METHOD {
                             return false;
                         }
+                        has_autoref_shared = true;
                     }
                     concorde_check::cx::Adj::Borrow { mutable: true }
                     | concorde_check::cx::Adj::Deref { overloaded: true }
@@ -295,8 +313,10 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             }
         }
     }
-    let shared = SharedCache::for_scratch(cx, &mut sc.shared).clone();
-    let copy_ok = |t: u32, sc: &mut crate::Scratch| -> bool {
+    SharedCache::ensure_slot(cx, &mut sc.shared);
+    let shared: &SharedCache = sc.shared.as_deref().unwrap();
+    let (carry_memo, copy_memo, sigs) = (&mut sc.carry, &mut sc.copy, &sc.sigs);
+    let copy_ok = |t: u32, copy_memo: &mut FxMap<u32, Copyness>| -> bool {
         if t == 0 || !cx.tys.ok(t) {
             return true;
         }
@@ -314,15 +334,12 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             | tk::FN_DEF
             | tk::FN_PTR => true,
             tk::ADT | tk::TUPLE | tk::ARRAY if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 => {
-                if !sc.copy.is_empty() {
-                    sc.copy.clear();
-                }
-                shared.copy_cached(cx, t, &mut sc.copy)
+                shared.copy_cached(cx, t, copy_memo)
             }
             _ => false,
         }
     };
-    let no_carry = |t: u32, sc: &mut crate::Scratch| -> bool {
+    let no_carry = |t: u32, carry_memo: &mut FxMap<u32, bool>| -> bool {
         if t == 0 || !cx.tys.ok(t) {
             return true;
         }
@@ -348,23 +365,75 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             | tk::ALIAS_FREE
             | tk::INFER
             | tk::ERROR => true,
-            _ => !shared.carries_cached(cx, t, &mut sc.carry),
+            _ => !shared.carries_cached(cx, t, carry_memo),
         }
     };
-    if !copy_ok(tb.ret, sc) {
+    let is_scalar = |t: u32| -> bool {
+        matches!(
+            cx.tys.kind(t),
+            tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::PTR_CONST | tk::PTR_MUT | tk::NEVER
+        )
+    };
+    let is_mut_local_lhs = |lhs: u32| -> bool {
+        if b.kind[lhs as usize] != k::E_PATH {
+            return false;
+        }
+        let r = b.res[lhs as usize];
+        if concorde_resolve::consts::res::class(r) != concorde_resolve::consts::res::LOCAL {
+            return false;
+        }
+        let mut d = concorde_resolve::consts::res::payload(r);
+        for _ in 0..64 {
+            match b.alias.get(d as usize) {
+                Some(&a) if a != concorde_check::ast::NONE => d = a,
+                _ => break,
+            }
+        }
+        let Some(&kd) = b.kind.get(d as usize) else { return false };
+        let fl = b.flags[d as usize];
+        (matches!(kd, k::PAT_IDENT | k::PAT_FIELD) && fl & k::F_PAT_MUT != 0 && fl & k::F_PAT_REF == 0)
+            || (kd == k::SELF_PARAM && fl & (k::F_SELF_MUT | k::F_REF) == k::F_SELF_MUT)
+    };
+    if !copy_ok(tb.ret, copy_memo) {
         return false;
     }
     let mut has_shared_ref = false;
-    let mut has_carry_escape = !no_carry(tb.ret, sc);
+    let mut has_assign = false;
+    let mut has_carry_escape = !no_carry(tb.ret, carry_memo);
     for i in 0..n {
         let kd = b.kind[i];
         let fl = b.flags[i];
         let t = tb.ty.get(i).copied().unwrap_or(0);
-        if t != 0 && !copy_ok(t, sc) {
+        if t != 0 && !copy_ok(t, copy_memo) {
+            return false;
+        }
+        let pt = tb.pexp.get(i).copied().unwrap_or(0);
+        if pt != 0 && pt != t && !copy_ok(pt, copy_memo) {
             return false;
         }
         match kd {
-            k::E_ASSIGN | k::E_ASSIGN_OP | k::E_FORMAT_ARGS | k::E_CLOSURE => return false,
+            k::E_FORMAT_ARGS | k::E_CLOSURE => return false,
+            k::E_ASSIGN => {
+                let Some(lhs) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
+                    return false;
+                };
+                if !is_mut_local_lhs(lhs) {
+                    return false;
+                }
+                has_assign = true;
+            }
+            k::E_ASSIGN_OP => {
+                if tb.callee.contains_key(&(i as u32)) {
+                    return false;
+                }
+                let mut ch = b.children(i as u32).filter(|&c| b.kind[c as usize] != k::ATTR);
+                let (Some(lhs), Some(rhs)) = (ch.next(), ch.next()) else { return false };
+                let (lt, rt) = (tb.ty.get(lhs as usize).copied().unwrap_or(0), tb.ty.get(rhs as usize).copied().unwrap_or(0));
+                if !is_scalar(lt) || !is_scalar(rt) || !is_mut_local_lhs(lhs) {
+                    return false;
+                }
+                has_assign = true;
+            }
             k::E_REF => {
                 if fl & k::F_REF_MUT != 0 {
                     return false;
@@ -391,18 +460,20 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             k::E_METHOD => {
                 // Allow a method call only when it cannot take `&mut self` and its return type carries no loans
                 // (so any shared autoref borrow dies immediately at the call and cannot conflict or escape).
-                if t == 0 || !no_carry(t, sc) {
+                if t == 0 || !no_carry(t, carry_memo) {
                     return false;
                 }
                 let Some(&(d, _)) = tb.callee.get(&(i as u32)) else { return false };
-                let sr = sc
-                    .sigs
+                let sr = sigs
                     .map
                     .get(&d)
                     .map(|s| s.self_ref)
                     .unwrap_or_else(|| crate::sig::self_ref_of(cx.ar, cx.w, d));
                 if sr == 2 {
                     return false;
+                }
+                if sr == 1 {
+                    has_autoref_shared = true;
                 }
             }
             k::E_UNARY if fl & 3 == k::U_DEREF => {
@@ -419,12 +490,12 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 if fl & (k::F_ASYNC | k::F_GEN) != 0 {
                     return false;
                 }
-                if t != 0 && !no_carry(t, sc) {
+                if t != 0 && !no_carry(t, carry_memo) {
                     has_carry_escape = true;
                 }
             }
             k::E_IF | k::E_MATCH | k::E_LOOP | k::E_WHILE | k::E_FOR => {
-                if t != 0 && !no_carry(t, sc) {
+                if t != 0 && !no_carry(t, carry_memo) {
                     has_carry_escape = true;
                 }
             }
@@ -435,20 +506,14 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 }
                 let p = b.parent[i];
                 if p != concorde_check::ast::NONE && b.kind[p as usize] != k::PARAM {
-                    let pt = tb.pexp.get(i).copied().unwrap_or(0);
-                    if (t != 0 && !no_carry(t, sc)) || (pt != 0 && !no_carry(pt, sc)) {
+                    if (t != 0 && !no_carry(t, carry_memo)) || (pt != 0 && !no_carry(pt, carry_memo)) {
                         has_carry_escape = true;
                     }
                 }
             }
             _ => {}
         }
-        if has_shared_ref && has_carry_escape {
-            return false;
-        }
-    }
-    for &t in &tb.pexp {
-        if t != 0 && !copy_ok(t, sc) {
+        if (has_shared_ref && has_carry_escape) || ((has_shared_ref || has_autoref_shared) && has_assign) {
             return false;
         }
     }
@@ -457,7 +522,8 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
 
 pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec<crate::Error>, Gave> {
     sc.ir.clear();
-    let shared = SharedCache::for_scratch(cx, &mut sc.shared).clone();
+    SharedCache::ensure_slot(cx, &mut sc.shared);
+    let shared: &SharedCache = sc.shared.as_deref().unwrap();
     let env: &[Clause] = match cx.w.env_of.get(&tb.def) {
         Some(&i) => cx.w.envs.get(i as usize).map_or(&[], |v| v.as_slice()),
         None => &[],
@@ -503,7 +569,7 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         sigs: &mut sc.sigs,
         carry_memo: &mut sc.carry,
         copy_memo: &mut sc.copy,
-        shared: &shared,
+        shared,
         promotable_fn: &mut sc.promotable_fn,
         env,
         is_fn_body,

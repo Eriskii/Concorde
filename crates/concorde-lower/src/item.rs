@@ -57,9 +57,17 @@ impl Cx<'_> {
     /// before `main`, which would set the main thread's copy only). Returns the statics whose initializer could not be
     /// evaluated (they start zeroed), with the reason.
     pub fn thread_locals(&mut self, m: &mut ModuleBuf) -> Vec<(u32, String)> {
+        let defs: Vec<u32> = (0..self.w.defs.len() as u32)
+            .filter(|&d| self.w.kind(d) == dk::STATIC && self.item_attr(d, "thread_local"))
+            .collect();
+        self.thread_locals_of(m, &defs)
+    }
+
+    /// Evaluates and registers the pre-scanned `#[thread_local]` statics `defs` (`ModuleBuf::add_tlv`).
+    pub(crate) fn thread_locals_of(&mut self, m: &mut ModuleBuf, defs: &[u32]) -> Vec<(u32, String)> {
         let mut failed = vec![];
-        for d in 0..self.w.defs.len() as u32 {
-            if self.w.kind(d) != dk::STATIC || self.statics.contains_key(&d) || !self.item_attr(d, "thread_local") {
+        for &d in defs {
+            if self.statics.contains_key(&d) {
                 continue;
             }
             let tl = match self.static_ty(d).and_then(|t| Ok((t, self.tl(t)?))) {

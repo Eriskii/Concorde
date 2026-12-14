@@ -219,26 +219,58 @@ pub fn lower_all<'a>(
     cx.fix_discriminants()?;
     drop(tsp);
     let mut st = Stats::default();
-    let tsp = concorde_cpu::trace::span("lower start: link libs");
-    st.link_libs = cx.link_libs();
-    drop(tsp);
-    let tsp = concorde_cpu::trace::span("lower start: main, handler");
+    let tsp = concorde_cpu::trace::span("lower start: scan defs, main, handler");
     let t0 = Instant::now();
+    // Single pass over `w.defs` collecting user/lib `#[link]` foreign mods, user `#[panic_handler]`, export candidates
+    // (`#[no_mangle]`/`#[export_name]`), and `#[thread_local]` statics (replaces four separate full-world scans).
+    let (mut foreign_mods, mut export_cands, mut tls_defs) = (vec![], vec![], vec![]);
+    let mut user_ph = None;
+    for d in 0..cx.w.defs.len() as u32 {
+        let kd = cx.w.kind(d);
+        if kd == dk::STATIC && cx.item_attr(d, "thread_local") {
+            tls_defs.push(d);
+        }
+        if !cx.in_user_crates(d) {
+            continue;
+        }
+        match kd {
+            dk::FOREIGN_MOD => foreign_mods.push(d),
+            dk::FN => {
+                if user_ph.is_none() && cx.has_attr(d, "panic_handler") {
+                    user_ph = Some(d);
+                }
+                if !cx.is_foreign(d)
+                    && (cx.item_attr(d, "no_mangle") || cx.item_attr(d, "export_name") || cx.item_attr(d, "unsafe"))
+                {
+                    export_cands.push(d);
+                }
+            }
+            dk::ASSOC_FN | dk::STATIC
+                if !cx.is_foreign(d)
+                    && (cx.item_attr(d, "no_mangle")
+                        || cx.item_attr(d, "export_name")
+                        || cx.item_attr(d, "unsafe")) =>
+            {
+                export_cands.push(d);
+            }
+            _ => {}
+        }
+    }
+    st.link_libs = cx.link_libs_of(&foreign_mods);
     let main = rustc_main(&cx)
         .or_else(|| user_fn(&cx, "main"))
         .or_else(|| imported_main(&cx))
         .ok_or("no `main` function in the user crate")?;
     // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
     // when std is linked).
-    let ph = (0..cx.w.defs.len() as u32)
-        .find(|&d| cx.w.kind(d) == dk::FN && cx.in_user_crates(d) && cx.has_attr(d, "panic_handler"))
-        .or_else(|| {
-            cx.f.paths
-                .find("std::panicking::panic_handler")
-                .find(|&d| cx.w.kind(d) == dk::FN && cx.has_attr(d, "panic_handler"))
-        });
+    let ph = user_ph.or_else(|| {
+        cx.f.paths
+            .find("std::panicking::panic_handler")
+            .find(|&d| cx.w.kind(d) == dk::FN && cx.has_attr(d, "panic_handler"))
+    });
     // `panic_impl` (the `extern "Rust"` end of `core::panicking::panic_fmt`) is a call of the program's handler.
     cx.panic_handler = ph;
+    cx.init_exports(&export_cands);
     // On a prior lowering of the same world (`prior.rs`): `m` is its module, its functions are this context's.
     let mut taken = crate::prior::take(&mut cx, &mut m, env_prior, env.ctx, opts)?;
     if let Some(p) = ph {
@@ -252,10 +284,32 @@ pub fn lower_all<'a>(
             m.set_personality(f);
         }
     }
+    // Export `#[no_mangle]` / `#[export_name]` non-generic fns in user/lib crates so native C/static-archive
+    // callbacks (e.g. `blake3_neon.c` -> `_blake3_compress_in_place_portable`) stay live and appear in
+    // `LC_DYLD_EXPORTS_TRIE`.
+    let w = cx.w;
+    let mut exported_fns: Vec<(String, u32)> = cx
+        .exports()
+        .iter()
+        .filter(|&(sym, &d)| {
+            matches!(w.kind(d), dk::FN | dk::ASSOC_FN)
+                && w.gen_total[d as usize] == 0
+                && d != main
+                && ph != Some(d)
+                && sym != "main"
+                && sym != "rust_eh_personality"
+        })
+        .map(|(sym, &d)| (sym.clone(), d))
+        .collect();
+    exported_fns.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (sym, d) in exported_fns {
+        let fid = cx.func_id(&mut m, Key::item(d, vec![]));
+        m.add_export(&format!("_{sym}"), fid);
+    }
     drop(tsp);
     let tsp = concorde_cpu::trace::span("lower start: thread locals");
     // Thread-locals, with their initial bytes, before anything addresses them.
-    for (d, e) in cx.thread_locals(&mut m) {
+    for (d, e) in cx.thread_locals_of(&mut m, &tls_defs) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
     drop(tsp);

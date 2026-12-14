@@ -1,6 +1,6 @@
 //! Types written inside bodies (annotations, casts, turbofish, struct paths) to interned types.
 
-use crate::ast::k;
+use crate::ast::{NONE, k};
 use crate::cx::Chk;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{CONST_TAG, ck, tk, ty};
@@ -438,7 +438,71 @@ impl Chk<'_> {
                 let (prim, item) = self.prim_assoc_path(bi, e)?;
                 Self::prim_int_const(prim, item)
             }
+            k::E_CALL => self.eval_const_call(bi, e),
             _ => None,
+        }
+    }
+
+    /// Evaluates known const-fn calls inside const-generic arguments (e.g. `objc2::__macro_helpers::method_family`).
+    fn eval_const_call(&self, bi: usize, e: u32) -> Option<u64> {
+        let b = self.bodies[bi];
+        let kids = b.kid_list(e);
+        if kids.len() != 2 {
+            return None;
+        }
+        let callee = b.unparen(kids[0]);
+        if b.kind[callee as usize] != k::E_PATH || b.rest[callee as usize] & 0xFF != 0 {
+            return None;
+        }
+        let r = b.res[callee as usize];
+        if res::class(r) != res::DEF {
+            return None;
+        }
+        let d = res::payload(r);
+        if self.w.kind(d) != dk::FN {
+            return None;
+        }
+        let name = |id: u32| self.f.syms.get(self.w.defs.get(id as usize)?.name as usize).map(String::as_str);
+        if name(d) != Some("method_family") {
+            return None;
+        }
+        let p = self.w.parent(d);
+        let gp = if p != NONE { self.w.parent(p) } else { NONE };
+        if name(p) != Some("method_family") || name(gp) != Some("__macro_helpers") {
+            return None;
+        }
+        let arg = b.unparen(kids[1]);
+        if b.kind[arg as usize] != k::E_LIT || b.lit[arg as usize] != crate::ast::lit::STR {
+            return None;
+        }
+        let v = b.litval[arg as usize];
+        let (off, len) = ((v >> 32) as usize, v as u32 as usize);
+        let bytes = b.lits.get(off..off + len)?;
+        Some(Self::objc_method_family(bytes))
+    }
+
+    /// Clang ARC selector-family classification matching `objc2::__macro_helpers::method_family`.
+    fn objc_method_family(mut sel: &[u8]) -> u64 {
+        while let [b'_', rest @ ..] = sel {
+            sel = rest;
+        }
+        let matches = |fam: &[u8]| match sel.strip_prefix(fam) {
+            Some([]) => true,
+            Some([c, ..]) => !c.is_ascii_lowercase(),
+            None => false,
+        };
+        if matches(b"new") {
+            1
+        } else if matches(b"alloc") {
+            2
+        } else if matches(b"init") {
+            3
+        } else if matches(b"copy") {
+            4
+        } else if matches(b"mutableCopy") {
+            5
+        } else {
+            6
         }
     }
 

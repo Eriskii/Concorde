@@ -60,7 +60,20 @@ fn kill(cx: &PassCx, node: usize) {
     }
 }
 
-/// Evaluates the `cfg` and `cfg_attr` attributes of the nodes `lo..hi` and marks what they strip.
+/// Whether an outer attribute on an `ast::FN` produces a bare `#[test]` or `#[bench]` (including via `#[cfg_attr]`),
+/// matching `macro_items::is_test_fn_item` and `concorde-expand`'s `test_attr_strips`.
+fn test_attr_kills(t: &Toks, set: &CfgSet, c: attrs::Attr) -> bool {
+    let mut is_test = false;
+    let _ = attrs::effective(t, set, c, &mut |e| {
+        if e.lo + 1 == e.hi && (e.name(t) == b"test" || e.name(t) == b"bench") {
+            is_test = true;
+        }
+    });
+    is_test
+}
+
+/// Evaluates the `cfg` and `cfg_attr` attributes (and bare outer `#[test]`/`#[bench]` on `fn` outside `cfg(test)`) of
+/// the nodes `lo..hi` and marks what they strip.
 pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
     let (a, t) = (&cx.a, &cx.t);
     let (cfg, cfg_attr) = (cx.known.id(K::Cfg), cx.known.id(K::CfgAttr));
@@ -93,7 +106,18 @@ pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
             };
             a.mark[i].fetch_or(m, Relaxed);
             match keep {
-                Ok(true) => {}
+                Ok(true) => {
+                    if p == cfg_attr && a.flags(i) & ast::F_INNER == 0 {
+                        let par = a.parent[i];
+                        if par != NONE
+                            && a.kind(par as usize) == ast::FN
+                            && !set.contains(b"test", None)
+                            && test_attr_kills(t, set, c)
+                        {
+                            kill(cx, par as usize);
+                        }
+                    }
+                }
                 Ok(false) => {
                     let par = a.parent[i];
                     if par == NONE {
@@ -111,6 +135,21 @@ pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
             }
         } else if p != NONE && cx.known.is_inert(p) {
             a.mark[i].fetch_or(mark::INERT, Relaxed);
+        } else if a.flags(i) & ast::F_INNER == 0 && a.tok_hi[i].saturating_sub(a.tok_lo[i]) == 4 {
+            let par = a.parent[i];
+            let nm_tok = a.tok_lo[i] as usize + 2;
+            if par != NONE
+                && a.kind(par as usize) == ast::FN
+                && t.is(nm_tok, TokenKind::Ident)
+                && matches!(t.text(nm_tok), b"test" | b"bench")
+            {
+                while f < cx.file_node_end.len() && i >= cx.file_node_end[f] as usize {
+                    f += 1;
+                }
+                if f < cx.file_node_end.len() && !cx.broken[f] && !cx.sets[f].contains(b"test", None) {
+                    kill(cx, par as usize);
+                }
+            }
         }
     }
 }

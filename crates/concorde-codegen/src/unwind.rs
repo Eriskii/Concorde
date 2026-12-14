@@ -39,10 +39,13 @@ const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
 /// - `R_ABS`: little-endian `u32` at `pos` = `L[LF_TEXT_OFF] + 4 * off(x)`, the image offset of op `x`;
 /// - `R_DIFF`: `4 * (off(x) - off(y))` as a `uleb128` of exactly `width` bytes;
 /// - `R_SYM`: as `R_ABS`, but `pos` is relative to `L[LF_LE_OFF]`: the low half of a symbol's `n_value` in the symbol
-///   table (`macho.rs`; the high half, `VM_BASE >> 32`, is in the template).
+///   table (`macho.rs`; the high half, `VM_BASE >> 32`, is in the template);
+/// - `R_EXPORT`: `L[LF_TEXT_OFF] + 4 * off(x)` as a `uleb128` of exactly `width` bytes at `L[LF_LE_OFF] + pos`, an
+///   exported function's image offset in `LC_DYLD_EXPORTS_TRIE` (`macho.rs`).
 pub const R_ABS: u32 = 0;
 pub const R_DIFF: u32 = 1;
 pub const R_SYM: u32 = 2;
+pub const R_EXPORT: u32 = 3;
 
 /// The two sections, laid out at `base` (a byte offset from `L[LF_RO_OFF]`): `__unwind_info` (`info_len` bytes), then
 /// the LSDAs.
@@ -282,13 +285,18 @@ pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out:
     let off = |i: u32| off(i) as u64;
     let (ro, le) = (l[LF_RO_OFF as usize], l[LF_LE_OFF as usize]);
     for r in recs {
-        let dest = (if r[1] & 0xFF == R_SYM { le } else { ro } + r[0] as u64) as usize;
+        let kind = r[1] & 0xFF;
+        let dest = (if kind == R_SYM || kind == R_EXPORT { le } else { ro } + r[0] as u64) as usize;
         let w = (r[1] >> 8) as usize;
-        if r[1] & 0xFF != R_DIFF {
+        if kind == R_ABS || kind == R_SYM {
             let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
             unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
         } else {
-            let v = 4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])));
+            let v = if kind == R_DIFF {
+                4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])))
+            } else {
+                l[LF_TEXT_OFF as usize] + 4 * off(r[2])
+            };
             let mut b = [0u8; 8];
             uleb_fixed(&mut b, v, w);
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(dest), w) };

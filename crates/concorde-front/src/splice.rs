@@ -23,13 +23,13 @@ mod types;
 
 pub use cols::{Cols, Merged, Prefault, local_rules};
 
-use check::{header_pin, nested, unsupported};
+use check::{find_unsupported, nested, unsupported};
 use order::ranks;
 use place::{dirty, head_paths, place};
 
 use crate::adapt::CrateMap;
 use crate::cfgattr::CfgAttrStats;
-use crate::upload::{self, Dst};
+use crate::upload::Dst;
 use concorde_cpu::FxMap;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
@@ -358,14 +358,10 @@ pub fn splice(
     by_size.sort_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
     // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept.
     let walked: Vec<Mutex<Option<Walked>>> = order.iter().map(|_| Mutex::new(None)).collect();
-    let tasks: Vec<upload::Task> = by_size
-        .iter()
-        .map(|&j| {
-            let (fi, slot) = (order[j].1, &walked[j]);
-            Box::new(move || *slot.lock().unwrap() = Some(emit(&shared, ld, fi))) as upload::Task
-        })
-        .collect();
-    on_pool(&ex.pool, tasks);
+    ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+        let j = by_size[k];
+        *walked[j].lock().unwrap() = Some(emit(&shared, ld, order[j].1));
+    });
     let walked: Vec<Walked> = walked.into_iter().map(|m| m.into_inner().unwrap().expect("every file walked")).collect();
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
         let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
@@ -402,36 +398,27 @@ pub fn splice(
             Dst(old.as_mut_ptr()),
             Dst(cols.flags.as_mut_slice().as_mut_ptr()),
         ];
-        let tasks: Vec<upload::Task> = by_size
-            .iter()
-            .map(|&j| {
-                let (c, b, w) = (order[j].0, base[j], &walked[j]);
-                let (cfg_attr, head_cap, bad, unsup) = (&cfg_attr, &head_cap, &bad, &unsup);
-                Box::new(move || {
-                    let dst = dst;
-                    // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
-                    let st = unsafe { place(ex, c, w, b, &dst) };
-                    cfg_attr.lock().unwrap().add(&st);
-                    // SAFETY: as above; the range was just written.
-                    let (head, parent, size, flags) = unsafe {
-                        let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
-                        (at(0), at(1), at(2), at(7))
-                    };
-                    if let Err(at) = nested(parent, size, b) {
-                        bad.fetch_min(b as usize + at, Ordering::Relaxed);
-                        return;
-                    }
-                    let unsupported_at =
-                        |(at, &h): (usize, &u32)| unsupported(h).is_some() || header_pin(head, parent, b as usize, at);
-                    if let Some(at) = head.iter().enumerate().position(unsupported_at) {
-                        unsup.fetch_min(b as usize + at, Ordering::Relaxed);
-                    }
-                    head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
-                }) as upload::Task
-            })
-            .collect();
-        on_pool(&ex.pool, tasks);
-        // SAFETY: every element below `total` was written (`par` returned).
+        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+            let j = by_size[k];
+            let (c, b, w) = (order[j].0, base[j], &walked[j]);
+            // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
+            let st = unsafe { place(ex, c, w, b, &dst) };
+            cfg_attr.lock().unwrap().add(&st);
+            // SAFETY: as above; the range was just written.
+            let (head, parent, size, flags) = unsafe {
+                let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
+                (at(0), at(1), at(2), at(7))
+            };
+            if let Err(at) = nested(parent, size, b) {
+                bad.fetch_min(b as usize + at, Ordering::Relaxed);
+                return;
+            }
+            if let Some(at) = find_unsupported(head, parent, b as usize) {
+                unsup.fetch_min(b as usize + at, Ordering::Relaxed);
+            }
+            head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
+        });
+        // SAFETY: every element below `total` was written (`for_each_claimed` returned).
         unsafe { old.set_len(total as usize) };
     }
     let bad = bad.into_inner();
@@ -513,18 +500,6 @@ pub fn splice(
         m.range.push((lo, end));
     }
     Ok((m, cols))
-}
-
-/// Runs `tasks` on the expander's pool (its threads are idle while the splice runs; spawning threads for each pass
-/// cost more).
-fn on_pool(pool: &concorde_cpu::Pool, tasks: Vec<upload::Task<'_>>) {
-    let slots: Vec<Mutex<Option<upload::Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
-    pool.for_each_claimed(slots.len(), 0, |i| {
-        let t = slots[i].lock().unwrap().take();
-        if let Some(t) = t {
-            t();
-        }
-    });
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

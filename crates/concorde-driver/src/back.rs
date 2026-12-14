@@ -305,7 +305,7 @@ pub(crate) fn back(
     let bck = sched.start_borrowck(
         cfg,
         host.is_none() && !cfg.pm_host,
-        &ordered,
+        ordered,
         &tr.verdicts,
         &p.facts,
         &p.sworld,
@@ -313,7 +313,6 @@ pub(crate) fn back(
         &dump,
         own,
     );
-    drop(ordered);
 
     let t = Instant::now();
     let span_sess = trace::span("back: the session");

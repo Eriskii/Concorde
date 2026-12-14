@@ -9,7 +9,11 @@
 //!   them directly with `dlopen(RTLD_LAZY | RTLD_LOCAL)`, record their canonical install path (`_dyld_get_image_name`)
 //!   into `ModuleBuf::dylibs` (`LC_LOAD_DYLIB` ordinals 2, 3, ...), and inspect their live in-memory export trie (plus
 //!   transitive `LC_REEXPORT_DYLIB`s) so two-level namespace symbol bindings always target the exact exporting image.
-//! - Static archives (`.a`) are not linked: a library found only as one is an error.
+//! - Static archives (`.a`, e.g. `-l static=blake3_neon` compiled by `cc` into `OUT_DIR`) are converted once into a
+//!   cached, atomically-written, ad-hoc-signed wrapper dylib (`lib<name>.<hash>.concorde.dylib`) via
+//!   `/usr/bin/clang -dynamiclib -Xlinker -force_load -Xlinker <archive> -Xlinker -undefined -Xlinker dynamic_lookup`,
+//!   then linked through the normal `LC_LOAD_DYLIB` + export-trie path (supporting both Rust -> C calls and C -> Rust
+//!   callbacks against `LC_DYLD_EXPORTS_TRIE`).
 
 use concorde_check::facts::Facts;
 use concorde_cpu::FxSet;
@@ -175,18 +179,29 @@ impl NativeLibs {
         Ok(out)
     }
 
+    fn add_on_disk_dylib(&mut self, path: String) -> Result<(), String> {
+        if self.paths.contains(&path) {
+            return Ok(());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
+        let exports = Exports::Trie(export_names(&bytes).map_err(|e| format!("{path}: {e}"))?);
+        self.paths.push(path);
+        self.exports.push(exports);
+        Ok(())
+    }
+
     fn add_dylib(&mut self, name: &str, dirs: &[String]) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
             let path = p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
-            if self.paths.contains(&path) {
-                return Ok(());
-            }
-            let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-            let exports = Exports::Trie(export_names(&bytes).map_err(|e| format!("{path}: {e}"))?);
-            self.paths.push(path);
-            self.exports.push(exports);
-            return Ok(());
+            return self.add_on_disk_dylib(path);
+        }
+        // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/` so bundled static
+        // archives (e.g. `blake3_neon`, bundled `sqlite3`/`z`) take precedence over macOS system dylibs.
+        let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
+        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
+            let dylib = static_archive_to_dylib(&p)?;
+            return self.add_on_disk_dylib(dylib);
         }
         // System dylibs in `/usr/lib`: may be on disk or only in the macOS 11+ dyld shared cache (`dlopen` works even
         // when `Path::exists()` is false). Try `lib<name>.dylib`, then versioned `lib<name>.A.dylib` fallback.
@@ -199,11 +214,7 @@ impl NativeLibs {
                 return Ok(());
             }
             if Path::new(cand).is_file() {
-                let bytes = std::fs::read(cand).map_err(|e| format!("reading {cand}: {e}"))?;
-                let exports = Exports::Trie(export_names(&bytes).map_err(|e| format!("{cand}: {e}"))?);
-                self.paths.push(cand.clone());
-                self.exports.push(exports);
-                return Ok(());
+                return self.add_on_disk_dylib(cand.clone());
             }
             if let Some((canon, exports)) = dlopen_shared(cand)? {
                 if !self.paths.contains(&canon) {
@@ -213,12 +224,7 @@ impl NativeLibs {
                 return Ok(());
             }
         }
-        let a = dirs.iter().any(|d| Path::new(d).join(format!("lib{name}.a")).is_file());
-        Err(if a {
-            format!("native library `{name}` is a static archive (lib{name}.a): only dylibs are linked")
-        } else {
-            format!("could not find native library `{name}` ({file} in the -L directories or /usr/lib)")
-        })
+        Err(format!("could not find native library `{name}` ({file} or {archive_file} in the -L directories or /usr/lib)"))
     }
 
     fn add_framework(&mut self, name: &str, framework_dirs: &[String], lib_dirs: &[String]) -> Result<(), String> {
@@ -326,6 +332,86 @@ impl NativeLibs {
         }
         fallback.and_then(|i| u8::try_from(i + 2).ok())
     }
+}
+
+/// Converts a static archive (`lib<name>.a`) into a cached, atomically-written, ad-hoc-signed Mach-O wrapper dylib
+/// (`lib<name>.<hash>.concorde.dylib`) using `/usr/bin/clang -dynamiclib -Xlinker -force_load`. Uses `-undefined
+/// dynamic_lookup` so both system/framework references and C -> Rust callbacks (resolved against the executable's
+/// `LC_DYLD_EXPORTS_TRIE`) bind cleanly at load time.
+fn static_archive_to_dylib(archive: &Path) -> Result<String, String> {
+    let canon = archive.canonicalize().unwrap_or_else(|_| archive.to_path_buf());
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("reading {}: {e}", canon.display()))?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(canon.to_string_lossy().as_bytes());
+    mix(&len.to_le_bytes());
+    mix(&mtime.to_le_bytes());
+    let raw_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("static");
+    let stem = raw_name.strip_suffix(".a").unwrap_or(raw_name);
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    let dylib_name = format!("lib{stem}.{h:016x}.concorde.dylib");
+    let primary_dir = canon.parent().map(Path::to_path_buf);
+    if let Some(dir) = &primary_dir {
+        let p = dir.join(&dylib_name);
+        if p.is_file() {
+            return Ok(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned());
+        }
+    }
+    let fallback_dir = std::env::temp_dir().join("concorde-static-libs");
+    let fb = fallback_dir.join(&dylib_name);
+    if fb.is_file() {
+        return Ok(fb.canonicalize().unwrap_or(fb).to_string_lossy().into_owned());
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!("{dylib_name}.tmp.{}.{seq}", std::process::id());
+    let out_dir = match primary_dir {
+        Some(dir) if std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&tmp_name)).is_ok() => {
+            let _ = std::fs::remove_file(dir.join(&tmp_name));
+            dir
+        }
+        _ => {
+            std::fs::create_dir_all(&fallback_dir)
+                .map_err(|e| format!("creating {}: {e}", fallback_dir.display()))?;
+            fallback_dir
+        }
+    };
+    let final_dir = out_dir.canonicalize().unwrap_or(out_dir);
+    let final_path = final_dir.join(&dylib_name);
+    let tmp_path = final_dir.join(&tmp_name);
+    let final_str = final_path.to_string_lossy().into_owned();
+    let out = std::process::Command::new("/usr/bin/clang")
+        .args(["-dynamiclib", "-arch", "arm64", "-Xlinker", "-force_load", "-Xlinker"])
+        .arg(&canon)
+        .args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-install_name"])
+        .arg(&final_str)
+        .arg("-o")
+        .arg(&tmp_path)
+        .output()
+        .map_err(|e| format!("invoking /usr/bin/clang for {}: {e}", canon.display()))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("linking static archive `{}` into dylib failed: {}", canon.display(), err.trim()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !final_path.is_file() {
+            return Err(format!("moving {} to {final_str}: {e}", tmp_path.display()));
+        }
+    }
+    Ok(final_str)
 }
 
 /// Probes `path` via `dlopen(RTLD_LAZY | RTLD_LOCAL)` without checking `Path::exists()` (required for macOS 11+
@@ -606,6 +692,9 @@ fn export_names(file: &[u8]) -> Result<FxSet<String>, String> {
         at += size;
     }
     let (off, len) = trie.ok_or("no export trie")?;
+    if len == 0 {
+        return Ok(FxSet::default());
+    }
     let t = b.get(off..off + len).ok_or("export trie out of the file")?;
     // Depth-first over the trie: (node offset, name so far); every node is visited once (a well-formed trie is a tree;
     // the visit count bounds a malformed one).
@@ -733,5 +822,48 @@ mod tests {
         .expect("Bevy macOS frameworks");
         assert_eq!(bevy_fws.paths.len(), 6);
         assert_eq!(bevy_fws.ordinal_of("_IOServiceMatching"), Some(6));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn links_static_archive_to_cached_dylib() {
+        let d = std::env::temp_dir().join(format!("concorde-native-static-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c_file = d.join("test_static.c");
+        let o_file = d.join("test_static.o");
+        let a_file = d.join("libconcorde_test_static.a");
+        std::fs::write(
+            &c_file,
+            "extern int rust_cb(int);\nint concorde_static_add(int a, int b) { return rust_cb(a) + b; }\n",
+        )
+        .unwrap();
+        let st = std::process::Command::new("/usr/bin/clang")
+            .args(["-arch", "arm64", "-c"])
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&o_file)
+            .status()
+            .expect("clang -c");
+        assert!(st.success(), "clang -c failed");
+        let st = std::process::Command::new("/usr/bin/ar")
+            .args(["rcs"])
+            .arg(&a_file)
+            .arg(&o_file)
+            .status()
+            .expect("ar rcs");
+        assert!(st.success(), "ar rcs failed");
+        let dir = d.to_string_lossy().into_owned();
+        let libs = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[])
+            .expect("static archive linked into dylib");
+        assert_eq!(libs.paths.len(), 1);
+        assert!(libs.paths[0].ends_with(".concorde.dylib"), "unexpected path: {}", libs.paths[0]);
+        assert_eq!(libs.ordinal_of("_concorde_static_add"), Some(2));
+        // Second call hits the on-disk cached dylib at the exact same path.
+        let libs2 = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[])
+            .expect("cached static archive dylib");
+        assert_eq!(libs2.paths, libs.paths);
+        assert_eq!(libs2.ordinal_of("_concorde_static_add"), Some(2));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

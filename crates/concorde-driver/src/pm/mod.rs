@@ -113,12 +113,19 @@ pub fn used(graph: &Graph, host: bool) -> Result<Vec<usize>, String> {
             }
         }
     }
-    if host && let Some(d) = graph.user.iter().find(|d| used[d.1]) {
-        return Err(format!(
-            "the proc-macro crate `{}` is served by a macro host and used by another proc-macro crate it serves, \
-             which is not supported",
-            graph.libs[d.1].name
-        ));
+    if host {
+        for p in (0..n).filter(|&i| used[i]) {
+            let mut vis = vec![false; n];
+            let mut q: Vec<usize> = graph.deps[p].iter().map(|d| d.1).collect();
+            while let Some(cur) = q.pop() {
+                if cur == p {
+                    return Err(format!("cyclic proc-macro dependency involving `{}`", graph.libs[p].name));
+                }
+                if !std::mem::replace(&mut vis[cur], true) {
+                    q.extend(graph.deps[cur].iter().map(|d| d.1));
+                }
+            }
+        }
     }
     Ok((0..n).filter(|&i| used[i]).collect())
 }
@@ -368,20 +375,48 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             v.push(d);
         }
     }
+    let mut stub_idx = Vec::with_capacity(pms.len());
     for (j, &i) in pms.iter().enumerate() {
         let stub = dir.join(format!("stub_{j}.rs"));
         write(&stub, &concorde_expand::procmacro::stub_text(&by_crate[j]))?;
-        let m = &mut graph.libs[i];
-        m.root = stub;
-        m.externs.clear();
-        m.search.clear();
-        m.link.clear();
-        m.framework_search.clear();
-        m.frameworks.clear();
-        graph.deps[i].clear();
+        if cfg.pm_host && graph.user.iter().any(|d| d.1 == i) {
+            // `i` is both served by this host (`graph.user`) and used as a proc-macro by another crate this host
+            // compiles (`graph.deps`, e.g. `bevy_render_macros -> bevy_extract_macros`). Keep the real crate at `i`
+            // for `graph.user` / `pm_host_crates` and add a dedicated stub crate `s` for all `graph.deps` edges.
+            let mut m = graph.libs[i].clone();
+            m.root = stub;
+            m.externs.clear();
+            m.search.clear();
+            m.link.clear();
+            m.framework_search.clear();
+            m.frameworks.clear();
+            m.metadata.push("__concorde_pm_stub".into());
+            let s = graph.libs.len();
+            graph.libs.push(m);
+            graph.deps.push(vec![]);
+            graph.paths.push(graph.paths[i].clone());
+            for deps in &mut graph.deps {
+                for (_, dep) in deps {
+                    if *dep == i {
+                        *dep = s;
+                    }
+                }
+            }
+            stub_idx.push(s);
+        } else {
+            let m = &mut graph.libs[i];
+            m.root = stub;
+            m.externs.clear();
+            m.search.clear();
+            m.link.clear();
+            m.framework_search.clear();
+            m.frameworks.clear();
+            graph.deps[i].clear();
+            stub_idx.push(i);
+        }
     }
     let remap = prune(graph);
-    let crates = pms.iter().zip(by_crate).filter_map(|(&i, d)| remap[i].map(|n| (n, d))).collect();
+    let crates = stub_idx.into_iter().zip(by_crate).filter_map(|(i, d)| remap[i].map(|n| (n, d))).collect();
     let host: Box<dyn PmHost> = Box::new(Pending(shared.clone()));
     let setup = PmSetup { host: Arc::new(Mutex::new(host)), crates };
     Ok(Prepared { setup, shared, list_ms, _scratch: scratch })
@@ -417,4 +452,34 @@ fn prune(g: &mut Graph) -> Vec<Option<usize>> {
     }
     g.user = fix(&old.user);
     remap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pm_manifest(name: &str) -> Manifest {
+        Manifest { name: name.into(), crate_type: "proc-macro".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn used_allows_layered_served_proc_macros_and_rejects_cycles() {
+        // Host serves both `extract` (0) and `render` (1), and `render` uses `extract` (acyclic).
+        let g = Graph {
+            libs: vec![pm_manifest("bevy_extract_macros"), pm_manifest("bevy_render_macros")],
+            deps: vec![vec![], vec![("bevy_extract_macros".into(), 0)]],
+            paths: vec![PathBuf::from("extract.rlib"), PathBuf::from("render.rlib")],
+            user: vec![(alias(0), 0), (alias(1), 1)],
+        };
+        assert_eq!(used(&g, true).unwrap(), vec![0]);
+
+        // Cyclic proc-macro dependency: 0 -> 1 -> 0 must still fail cleanly.
+        let cyc = Graph {
+            libs: vec![pm_manifest("a"), pm_manifest("b")],
+            deps: vec![vec![("b".into(), 1)], vec![("a".into(), 0)]],
+            paths: vec![PathBuf::from("a.rlib"), PathBuf::from("b.rlib")],
+            user: vec![(alias(0), 0), (alias(1), 1)],
+        };
+        assert!(used(&cyc, true).unwrap_err().contains("cyclic proc-macro dependency"));
+    }
 }

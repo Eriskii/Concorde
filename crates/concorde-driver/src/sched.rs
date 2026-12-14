@@ -144,7 +144,7 @@ impl PhaseSched {
         &self,
         cfg: &Cfg,
         run: bool,
-        ordered: &[Arc<concorde_check::typed::TypedBody>],
+        ordered: Vec<Arc<concorde_check::typed::TypedBody>>,
         verdicts: &[concorde_check::exec::Verdict],
         facts: &concorde_check::facts::Facts,
         sw: &concorde_ty::solve_cpu::World,

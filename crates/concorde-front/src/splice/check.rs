@@ -14,19 +14,42 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
     if parent[0] != NONE || size[0] as usize != n {
         return Err(0);
     }
-    // The ends of the open subtrees, innermost last, with their nodes.
-    let mut open: Vec<(usize, usize)> = vec![(0, n)];
+    // The ends of the open subtrees, innermost last, with their nodes. Leaf nodes (`size == 1`) close immediately on
+    // the next index and never need pushing.
+    let mut open: Vec<(usize, usize)> = Vec::with_capacity(64);
+    open.push((0, n));
     for j in 1..n {
-        let end = j + size[j] as usize;
+        let s = size[j] as usize;
+        if s == 0 {
+            return Err(j);
+        }
+        let end = j + s;
         while open.last().is_some_and(|&(_, e)| e <= j) {
             open.pop();
         }
         match open.last() {
-            Some(&(p, e)) if size[j] != 0 && end <= e && parent[j] == b + p as u32 => open.push((j, end)),
+            Some(&(p, e)) if end <= e && parent[j] == b + p as u32 => {
+                if s > 1 {
+                    open.push((j, end));
+                }
+            }
             _ => return Err(j),
         }
     }
     Ok(())
+}
+
+/// First node in `head` that uses unsupported pin syntax (`&pin mut self` or `&pin` in a non-signature type); uses a
+/// single-mask pre-filter so clean files scan at SIMD speed without per-node calls.
+pub(super) fn find_unsupported(head: &[u32], parent: &[u32], base: usize) -> Option<usize> {
+    use concorde_syntax::ast as k;
+    const PIN_MASK: u32 = (k::F_SELF_PIN | k::F_TY_PIN) << 16;
+    for (at, &h) in head.iter().enumerate() {
+        if h & PIN_MASK != 0 && (unsupported(h).is_some() || header_pin(head, parent, base, at)) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// Syntax that parses but whose meaning no later stage gives yet: a build with it fails here instead of compiling the

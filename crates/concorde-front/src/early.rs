@@ -419,11 +419,37 @@ impl<'a> Part<'a> {
             let lo = r * BLOCKS_RANGE;
             let hi = (lo + BLOCKS_RANGE).min(n);
             let mut cur = self.at.partition_point(|&s| s <= tok_lo[lo]).saturating_sub(1).min(pieces - 1);
-            for (i, _) in parent[lo..hi].iter().enumerate().filter(|x| *x.1 == NONE) {
-                let p = piece_of(&mut cur, tok_lo[lo + i]);
-                if out.last().is_none_or(|&(q, _)| q != p) {
-                    out.push((p, (lo + i) as u32));
+            let slice = &parent[lo..hi];
+            let mut idx = 0;
+            while idx + 8 <= slice.len() {
+                let any = (slice[idx] == NONE)
+                    | (slice[idx + 1] == NONE)
+                    | (slice[idx + 2] == NONE)
+                    | (slice[idx + 3] == NONE)
+                    | (slice[idx + 4] == NONE)
+                    | (slice[idx + 5] == NONE)
+                    | (slice[idx + 6] == NONE)
+                    | (slice[idx + 7] == NONE);
+                if any {
+                    for k in idx..idx + 8 {
+                        if slice[k] == NONE {
+                            let p = piece_of(&mut cur, tok_lo[lo + k]);
+                            if out.last().is_none_or(|&(q, _)| q != p) {
+                                out.push((p, (lo + k) as u32));
+                            }
+                        }
+                    }
                 }
+                idx += 8;
+            }
+            while idx < slice.len() {
+                if slice[idx] == NONE {
+                    let p = piece_of(&mut cur, tok_lo[lo + idx]);
+                    if out.last().is_none_or(|&(q, _)| q != p) {
+                        out.push((p, (lo + idx) as u32));
+                    }
+                }
+                idx += 1;
             }
             *firsts[r].lock().unwrap() = out;
         });
@@ -489,34 +515,50 @@ fn assemble(
             let (w, p) = src[i];
             let [head, parent, size, tok_lo, tok_hi, payload] = parts[w].cols;
             let (n0, n1) = blk[w][p];
+            let len = (n1 - n0) as usize;
+            if len == 0 {
+                // SAFETY: piece `i` owns slot `i` of `first_roots`.
+                unsafe { roots_out.set_unchecked(i, NONE) };
+                continue;
+            }
             let leaf = st.order[i];
-            let mut first_root = NONE;
+            let d0 = dst[i];
+            let d1 = d0 + len;
+            let (s0, s1) = (n0 as usize, n1 as usize);
             // Tokens to global indices, parents to arena indices (roots directly under their leaf).
             let dt = st.starts[i].wrapping_sub(parts[w].at[p]);
-            let dn = ((base + dst[i]) as u32).wrapping_sub(n0);
-            for j in n0 as usize..n1 as usize {
-                let d = dst[i] + (j - n0 as usize);
-                let (h, pl, par) = (head[j], payload[j], parent[j]);
-                let new_par = if par == NONE {
-                    if first_root == NONE {
-                        first_root = (base + d) as u32;
-                    }
-                    leaf
-                } else {
-                    par.wrapping_add(dn)
-                };
-                // SAFETY: piece `i` owns `dst[i]..dst[i] + (n1 - n0)` of the reserved range.
-                unsafe {
-                    out[0].set_unchecked(d, h);
-                    out[1].set_unchecked(d, new_par);
-                    out[2].set_unchecked(d, size[j]);
-                    out[3].set_unchecked(d, tok_lo[j].wrapping_add(dt));
-                    out[4].set_unchecked(d, tok_hi[j].wrapping_add(dt));
-                    out[5].set_unchecked(d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
+            let dn = ((base + d0) as u32).wrapping_sub(n0);
+            let mut first_root = NONE;
+            // SAFETY: piece `i` owns `d0..d1` of each reserved column and slot `i` of `first_roots`.
+            unsafe {
+                out[0].slice_mut(d0, d1).copy_from_slice(&head[s0..s1]);
+                out[2].slice_mut(d0, d1).copy_from_slice(&size[s0..s1]);
+                for (dst_v, &src_v) in out[3].slice_mut(d0, d1).iter_mut().zip(&tok_lo[s0..s1]) {
+                    *dst_v = src_v.wrapping_add(dt);
                 }
+                for (dst_v, &src_v) in out[4].slice_mut(d0, d1).iter_mut().zip(&tok_hi[s0..s1]) {
+                    *dst_v = src_v.wrapping_add(dt);
+                }
+                for (off, (&par, dst_v)) in parent[s0..s1].iter().zip(out[1].slice_mut(d0, d1).iter_mut()).enumerate() {
+                    *dst_v = if par == NONE {
+                        if first_root == NONE {
+                            first_root = (base + d0 + off) as u32;
+                        }
+                        leaf
+                    } else {
+                        par.wrapping_add(dn)
+                    };
+                }
+                let dpl = out[5].slice_mut(d0, d1);
+                if dt == 0 {
+                    dpl.copy_from_slice(&payload[s0..s1]);
+                } else {
+                    for ((&h, &pl), dst_v) in head[s0..s1].iter().zip(&payload[s0..s1]).zip(dpl.iter_mut()) {
+                        *dst_v = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl };
+                    }
+                }
+                roots_out.set_unchecked(i, first_root);
             }
-            // SAFETY: piece `i` owns slot `i` of `first_roots`.
-            unsafe { roots_out.set_unchecked(i, first_root) };
         }
     });
     let a = &mut ex.arena;

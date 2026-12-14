@@ -15,7 +15,7 @@
 //! the one that brings `work` to zero ends it.
 
 use super::*;
-use crate::canon::{canon_key, decanon};
+use crate::canon::{canon_key_into, decanon};
 use std::sync::atomic::AtomicU32;
 
 /// The shortest run of the shared root queue: small enough to even out the end,
@@ -26,31 +26,17 @@ const ROOT_BLOCK: usize = 16;
 /// each other (about a fifth of lowering's CPU went to the lock's waits in the kernel).
 const STRIPES: usize = 64;
 
-/// A canonical form with its hash: a key of a stripe's table, hashed by the hash and compared by the words.
-#[derive(Clone)]
-pub(super) struct Form {
-    pub hash: u64,
-    pub words: Arc<[u32]>,
+/// Entries sharing one 64-bit canonical-form hash inside a stripe (collisions are negligible, so `One` is the common
+/// case and avoids allocating an `Arc<[u32]>` on lookup hits).
+enum Bucket {
+    One(Arc<[u32]>, u32),
+    Many(Vec<(Arc<[u32]>, u32)>),
 }
-
-impl std::hash::Hash for Form {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        h.write_u64(self.hash)
-    }
-}
-
-impl PartialEq for Form {
-    fn eq(&self, o: &Form) -> bool {
-        self.hash == o.hash && self.words == o.words
-    }
-}
-
-impl Eq for Form {}
 
 /// One stripe, on a cache line pair of its own.
 #[repr(align(128))]
 #[derive(Default)]
-struct Stripe(Mutex<FxMap<Form, u32>>);
+struct Stripe(Mutex<FxMap<u64, Bucket>>);
 
 /// The instances claimed: each canonical form's claim index (in the stripe its hash selects), and each claim's form by
 /// index (`Slots`).
@@ -69,16 +55,44 @@ impl Claims {
         }
     }
 
-    /// The claim index of `form`, and whether this call made the claim (the first to ask for it).
-    fn claim(&self, form: &Form) -> (u32, bool) {
-        let mut t = self.stripes[form.hash as usize % STRIPES].0.lock().unwrap();
-        if let Some(&g) = t.get(form) {
-            return (g, false);
+    /// The claim index of `words` (pre-hashed as `hash`), and `Some(arc)` when this call made the claim (the first to
+    /// ask for it). Hits allocate nothing.
+    fn claim_slice(&self, hash: u64, words: &[u32]) -> (u32, Option<Arc<[u32]>>) {
+        let mut t = self.stripes[hash as usize % STRIPES].0.lock().unwrap();
+        match t.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if let Bucket::One(w, prev_g) = o.get() {
+                    if w.as_ref() == words {
+                        return (*prev_g, None);
+                    }
+                    let (prev, prev_g) = (w.clone(), *prev_g);
+                    let g = self.next.fetch_add(1, Ordering::Relaxed);
+                    let arc: Arc<[u32]> = Arc::from(words);
+                    self.forms.set(g, arc.clone());
+                    *o.get_mut() = Bucket::Many(vec![(prev, prev_g), (arc.clone(), g)]);
+                    return (g, Some(arc));
+                }
+                if let Bucket::Many(v) = o.get_mut() {
+                    if let Some(&(_, g)) = v.iter().find(|(w, _)| w.as_ref() == words) {
+                        return (g, None);
+                    }
+                    let g = self.next.fetch_add(1, Ordering::Relaxed);
+                    let arc: Arc<[u32]> = Arc::from(words);
+                    self.forms.set(g, arc.clone());
+                    v.push((arc.clone(), g));
+                    (g, Some(arc))
+                } else {
+                    unreachable!()
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let g = self.next.fetch_add(1, Ordering::Relaxed);
+                let arc: Arc<[u32]> = Arc::from(words);
+                self.forms.set(g, arc.clone());
+                v.insert(Bucket::One(arc.clone(), g));
+                (g, Some(arc))
+            }
         }
-        let g = self.next.fetch_add(1, Ordering::Relaxed);
-        self.forms.set(g, form.words.clone());
-        t.insert(form.clone(), g);
-        (g, true)
     }
 
     /// How many claims were made (all of their forms are set once no shard works).
@@ -269,15 +283,17 @@ impl Pool {
 impl<'a> Shard<'a> {
     /// Lowers what is queued, claims what it needs and takes items until no work is left anywhere.
     pub(super) fn claim_work(&mut self, pool: &Pool, me: usize, opts: &Opts, fault: &Fault) -> R<()> {
-        // The keys of this shard's own claims not yet taken, by claim index.
+        // The keys of this shard's own claims not yet taken, by claim index, plus reusable canonicalization buffers.
         let mut own: FxMap<u32, Key> = FxMap::default();
+        let mut canon_buf: Vec<u32> = Vec::with_capacity(32);
+        let mut canon_again: FxMap<u32, u32> = FxMap::default();
         let (mut ops, mut bls) = (self.m.n_ops, self.m.n_blocks);
         // The time lowering is the time here less the waits for work (`idle`), so the clock is read only around those:
         // reading it around every item cost about 2% of lowering's CPU.
         let t0 = Instant::now();
         let mut waited = 0.0;
         loop {
-            self.claim_lower(pool, me, &mut own, opts)?;
+            self.claim_lower(pool, me, &mut own, &mut canon_buf, &mut canon_again, opts)?;
             fault.ops.fetch_add(self.m.n_ops - ops, Ordering::AcqRel);
             fault.blocks.fetch_add(self.m.n_blocks - bls, Ordering::AcqRel);
             (ops, bls) = (self.m.n_ops, self.m.n_blocks);
@@ -327,7 +343,15 @@ impl<'a> Shard<'a> {
 
     /// Lowers the local queue; claims the instances it asked for that no shard has claimed yet (queued on its deque) and
     /// lowers those without a canonical form at once.
-    fn claim_lower(&mut self, pool: &Pool, me: usize, own: &mut FxMap<u32, Key>, opts: &Opts) -> R<()> {
+    fn claim_lower(
+        &mut self,
+        pool: &Pool,
+        me: usize,
+        own: &mut FxMap<u32, Key>,
+        buf: &mut Vec<u32>,
+        again: &mut FxMap<u32, u32>,
+        opts: &Opts,
+    ) -> R<()> {
         loop {
             self.dr.run(&mut self.cx, &mut self.m, opts, &mut self.st)?;
             let asks = self.cx.deferred.as_mut().map(std::mem::take).unwrap_or_default();
@@ -335,25 +359,19 @@ impl<'a> Shard<'a> {
                 return Ok(());
             }
             let mut local = false;
-            let mut forms = vec![];
-            for (fid, key) in asks {
-                let form = canon_key(&self.cx.lc.tcx.solver.tcx, self.prefix, &key);
-                match form {
-                    Some(form) => forms.push((fid.0, key, form_hash(&form), form)),
-                    None => {
-                        self.cx.queue.push(key);
-                        local = true;
-                    }
-                }
-            }
             let mut new = vec![];
-            for (fid, key, hash, words) in forms {
-                let form = Form { hash, words: words.into() };
-                let (g, made) = pool.claims.claim(&form);
-                if made {
-                    new.push((g, key, form.words));
+            for (fid, key) in asks {
+                if canon_key_into(&self.cx.lc.tcx.solver.tcx, self.prefix, &key, buf, again) {
+                    let hash = form_hash(buf);
+                    let (g, made) = pool.claims.claim_slice(hash, buf);
+                    if let Some(words) = made {
+                        new.push((g, key, words));
+                    }
+                    self.of.insert(fid.0, g);
+                } else {
+                    self.cx.queue.push(key);
+                    local = true;
                 }
-                self.of.insert(fid, g);
             }
             if !new.is_empty() {
                 self.counts[0] += new.len();

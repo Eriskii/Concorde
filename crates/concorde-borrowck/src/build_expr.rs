@@ -424,8 +424,7 @@ impl B<'_, '_> {
             let ed = self.cx.f.crate_edition.get(krate as usize).map_or(e24, |&e| e >= 2024);
             let sig = self.sigs.get(ar, w, d, || ed);
             let tb = self.tb;
-            let args = tb.callee.get(&n).or_else(|| self.kids(n).first().and_then(|c| tb.callee.get(c)));
-            let args: &[u32] = args.map_or(&[], |a| a.1.as_slice());
+            let mut callee_args: Option<&[u32]> = None;
             for (&[i, sb, dst, db], cond) in sig.flows.iter().zip(&sig.conds) {
                 let Some(&src) = inputs.get(i as usize) else { continue };
                 if src == NONE {
@@ -436,8 +435,16 @@ impl B<'_, '_> {
                     continue;
                 }
                 // A flow only through type parameters instantiated with types that hold no region carries nothing.
-                if !cond.is_empty() && !args.is_empty() && !cond.iter().any(|&p| self.param_carries(d, p, args)) {
-                    continue;
+                if !cond.is_empty() {
+                    let args = *callee_args.get_or_insert_with(|| {
+                        tb.callee
+                            .get(&n)
+                            .or_else(|| tb.body.kid_list(n).first().and_then(|c| tb.callee.get(c)))
+                            .map_or(&[], |a| a.1.as_slice())
+                    });
+                    if !args.is_empty() && !cond.iter().any(|&p| self.param_carries(d, p, args)) {
+                        continue;
+                    }
                 }
                 self.flow(src, sb, target, db);
             }

@@ -52,7 +52,9 @@ impl<'w> Chk<'w> {
                 params = l[1..l.len() - 1].iter().map(|&t| norm(&mut s, t)).collect();
                 ret = norm(&mut s, l[l.len() - 1]);
             }
-            let mut scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
+            let base_scope: &'w [u32] = f.scope_traits.get(&f.module_of[def as usize]).map_or(&[], Vec::as_slice);
+            let mut has_alias = base_scope.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS);
+            let mut extras: Vec<u32> = Vec::new();
             // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
             let mut o = def;
             for _ in 0..16 {
@@ -65,34 +67,27 @@ impl<'w> Chk<'w> {
                     break;
                 }
                 if let Some(ts) = f.body_traits.get(&o) {
-                    scope_traits.extend(ts.iter().copied().filter(|t| !scope_traits.contains(t)).collect::<Vec<_>>());
-                }
-                o = w.parent(o);
-            }
-            // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes `q.foo()`
-            // `Foo::foo`), through aliases of aliases.
-            let mut i = 0;
-            while i < scope_traits.len() && scope_traits.len() < 4096 {
-                let t = scope_traits[i];
-                if w.kind(t) == dk::TRAIT_ALIAS {
-                    for pr in w.preds_of(t) {
-                        if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !scope_traits.contains(&pr.b) {
-                            scope_traits.push(pr.b);
+                    for &t in ts {
+                        if base_scope.binary_search(&t).is_err() && !extras.contains(&t) {
+                            if w.kind(t) == dk::TRAIT_ALIAS {
+                                has_alias = true;
+                            }
+                            extras.push(t);
                         }
                     }
                 }
-                i += 1;
+                o = w.parent(o);
             }
             // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
             // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
             let imp = w.generics_parent(def);
             if imp != NONE && w.kind(imp) == dk::IMPL {
                 let tr = w.trait_of_impl(imp);
-                if tr != NONE && !scope_traits.contains(&tr) {
-                    scope_traits.push(tr);
+                if tr != NONE && base_scope.binary_search(&tr).is_err() && !extras.contains(&tr) {
+                    extras.push(tr);
                 }
             }
-            let mut bound_traits = vec![];
+            let mut bound_traits: Vec<u32> = Vec::new();
             let mut d = def;
             for _ in 0..4 {
                 if d == NONE {
@@ -119,8 +114,43 @@ impl<'w> Chk<'w> {
                 }
                 i += 1;
             }
-            bound_traits.sort_unstable();
-            bound_traits.dedup();
+            for t in bound_traits {
+                if base_scope.binary_search(&t).is_err() && !extras.contains(&t) {
+                    extras.push(t);
+                }
+            }
+            let traits = if !has_alias && extras.is_empty() {
+                std::borrow::Cow::Borrowed(base_scope)
+            } else {
+                let mut v = Vec::with_capacity(base_scope.len() + extras.len());
+                v.extend_from_slice(base_scope);
+                v.extend_from_slice(&extras);
+                // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes
+                // `q.foo()` `Foo::foo`), through aliases of aliases.
+                if has_alias {
+                    let mut i = 0;
+                    while i < v.len() && v.len() < 4096 {
+                        let t = v[i];
+                        if w.kind(t) == dk::TRAIT_ALIAS {
+                            for pr in w.preds_of(t) {
+                                if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !v.contains(&pr.b) {
+                                    v.push(pr.b);
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                v.sort_unstable();
+                v.dedup();
+                std::borrow::Cow::Owned(v)
+            };
+            let kr = f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
+            let edition = f.crate_edition.get(kr as usize).copied().unwrap_or(2024);
+            let feats = f.crate_features.get(kr as usize).map_or(&[][..], Vec::as_slice);
+            let pin_ergonomics = feats.iter().any(|x| x == "pin_ergonomics");
+            let arbitrary_self_types =
+                feats.iter().any(|x| x == "arbitrary_self_types" || x == "arbitrary_self_types_pointers");
             bi.push(BodyInfo {
                 base: n,
                 len: b.len() as u32,
@@ -130,8 +160,10 @@ impl<'w> Chk<'w> {
                 def,
                 unsupported: unsup,
                 unsupported_node: UNSET,
-                scope_traits,
-                bound_traits,
+                traits,
+                edition,
+                pin_ergonomics,
+                arbitrary_self_types,
             });
             n += b.len() as u32;
         }
@@ -139,7 +171,7 @@ impl<'w> Chk<'w> {
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
         let inf = Infer::new(nn);
         let ents0 = s.tcx.n_ents() as u32;
-        let coerce_adts = Chk::coerce_unsized_adts(w, &s.tcx);
+        lang.coerce_adts.get_or_init(|| Chk::coerce_unsized_adts(w, &s.tcx));
         Chk {
             f,
             w,
@@ -190,7 +222,6 @@ impl<'w> Chk<'w> {
             opaque_vars: vec![],
             ents0,
             errs: vec![],
-            coerce_adts,
         }
     }
 

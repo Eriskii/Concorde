@@ -86,7 +86,7 @@ impl CrateEnvs {
         let user_dir = user_entry.dir.clone();
         let mut entries = vec![user_entry];
         for m in &graph.libs {
-            if super::is_pm(m) {
+            if !cfg.pm_host && super::is_pm(m) {
                 continue;
             }
             let e = Self::build_entry(&m.root, &m.env, &[]);

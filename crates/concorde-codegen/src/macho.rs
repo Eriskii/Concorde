@@ -55,7 +55,155 @@ pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
             r.at
         ));
     }
+    if let Some((name, f)) = m.exports.iter().find(|(_, f)| !ok(*f)) {
+        return Err(format!("codegen error: the exported function {name} ({f}) does not exist"));
+    }
     Ok(())
+}
+
+/// Export trie (`LC_DYLD_EXPORTS_TRIE`, `0x8000_0033`): compressed radix trie mapping exported symbol names to their
+/// `__TEXT`-relative image offsets (`R_EXPORT`, 5-byte fixed ULEB128). Follows the chained fixups in `__LINKEDIT`.
+struct ExportTrie {
+    /// Trie bytes padded to 8 bytes (empty when no symbols are exported).
+    bytes: Vec<u8>,
+    /// `R_EXPORT` records for each terminal's 5-byte ULEB128 address, relative to `__LINKEDIT`.
+    recs: Vec<[u32; 4]>,
+}
+
+struct TrieNode<'a> {
+    op: Option<u32>,
+    edges: Vec<(&'a [u8], usize)>,
+}
+
+fn build_trie_node<'a>(nodes: &mut Vec<TrieNode<'a>>, items: &[(&'a [u8], u32)], prefix_len: usize) -> usize {
+    let idx = nodes.len();
+    nodes.push(TrieNode { op: None, edges: Vec::new() });
+    let mut start = 0;
+    if items[0].0.len() == prefix_len {
+        nodes[idx].op = Some(items[0].1);
+        start = 1;
+    }
+    let mut i = start;
+    let mut edges = Vec::new();
+    while i < items.len() {
+        let b0 = items[i].0[prefix_len];
+        let mut j = i + 1;
+        while j < items.len() && items[j].0[prefix_len] == b0 {
+            j += 1;
+        }
+        let first = items[i].0;
+        let last = items[j - 1].0;
+        let mut lcp = prefix_len + 1;
+        while lcp < first.len() && lcp < last.len() && first[lcp] == last[lcp] {
+            lcp += 1;
+        }
+        let child = build_trie_node(nodes, &items[i..j], lcp);
+        edges.push((&first[prefix_len..lcp], child));
+        i = j;
+    }
+    nodes[idx].edges = edges;
+    idx
+}
+
+fn uleb_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Builds the export trie for live exported functions of `m`, placed at byte `at` of `__LINKEDIT`.
+fn export_trie(m: &ModuleBuf, funcs: Option<&Funcs>, at: u32) -> ExportTrie {
+    if m.exports.is_empty() {
+        return ExportTrie { bytes: Vec::new(), recs: Vec::new() };
+    }
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut items: Vec<(&[u8], u32)> = Vec::with_capacity(m.exports.len());
+    for (name, f) in &m.exports {
+        let b = name.as_bytes();
+        if b.is_empty() || b.contains(&0) {
+            continue;
+        }
+        let Some(&first) = ffo.get(*f as usize) else { continue };
+        let live = match funcs {
+            None => true,
+            Some(fs) => {
+                if (*f as usize) < fs.of_id.len() {
+                    let r = fs.of_id[*f as usize];
+                    r == u32::MAX || fs.live[r as usize]
+                } else {
+                    fs.holder(first).is_none_or(|r| fs.live[r])
+                }
+            }
+        };
+        if live {
+            items.push((b, first));
+        }
+    }
+    if items.is_empty() {
+        return ExportTrie { bytes: Vec::new(), recs: Vec::new() };
+    }
+    items.sort_unstable();
+    items.dedup_by_key(|x| x.0);
+
+    let mut nodes = Vec::with_capacity(items.len() * 2);
+    build_trie_node(&mut nodes, &items, 0);
+
+    // Fixed-point node offsets (each terminal has fixed 7 bytes: terminalSize=6, flags=0, 5-byte ULEB128 address).
+    let mut offs = vec![0usize; nodes.len()];
+    loop {
+        let mut cur = 0usize;
+        let mut changed = false;
+        for (k, node) in nodes.iter().enumerate() {
+            if offs[k] != cur {
+                offs[k] = cur;
+                changed = true;
+            }
+            cur += if node.op.is_some() { 7 } else { 1 };
+            cur += 1;
+            for &(edge, child) in &node.edges {
+                cur += edge.len() + 1 + uleb_len(offs[child] as u64);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut bytes = Vec::new();
+    let mut recs = Vec::with_capacity(items.len());
+    for (k, node) in nodes.iter().enumerate() {
+        debug_assert_eq!(bytes.len(), offs[k]);
+        if let Some(op) = node.op {
+            bytes.push(6); // terminalSize = 1 (flags) + 5 (fixed-width ULEB128 image offset)
+            bytes.push(0); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+            let addr_pos = bytes.len() as u32;
+            bytes.extend_from_slice(&[0; 5]);
+            recs.push([at + addr_pos, crate::unwind::R_EXPORT | (5 << 8), op, 0]);
+        } else {
+            bytes.push(0);
+        }
+        bytes.push(node.edges.len() as u8);
+        for &(edge, child) in &node.edges {
+            bytes.extend_from_slice(edge);
+            bytes.push(0);
+            let mut v = offs[child] as u64;
+            loop {
+                let b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 {
+                    bytes.push(b);
+                    break;
+                }
+                bytes.push(b | 0x80);
+            }
+        }
+    }
+    let padded = bytes.len().next_multiple_of(8);
+    bytes.resize(padded, 0);
+    ExportTrie { bytes, recs }
 }
 
 /// The symbol table (`LC_SYMTAB`): one local `N_SECT` symbol per function the image keeps that has a name
@@ -242,20 +390,29 @@ fn got_pages(m: &ModuleBuf) -> u32 {
 /// GOT entries per page: chains of binds end at page boundaries.
 const GOT_PER_PAGE: u64 = PAGE as u64 / 8;
 
-fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<UnwindSects>, sy: &Syms) {
+fn header(
+    m: &ModuleBuf,
+    w: &mut W,
+    fixups_len: u32,
+    exports_len: u32,
+    d: &DataPlan,
+    u: Option<UnwindSects>,
+    sy: &Syms,
+) {
     let ro = !m.rodata.is_empty();
     // `__unwind_info`, and `__gcc_except_tab` when some function has an LSDA.
     let n_usect = u.map_or(0, |u| 1 + (u.lsda_len > 0) as u32);
     let n_dsect =
         (!m.data.is_empty()) as u32 + (d.tvars_size > 0) as u32 + (d.tdata_size > 0) as u32 + (d.tbss_size > 0) as u32;
     let got = (8 * m.imports.len()) as u64;
-    let ncmds = 14u32 + m.dylibs.len() as u32;
+    let has_exports = (exports_len > 0) as u32;
+    let ncmds = 14u32 + m.dylibs.len() as u32 + has_exports;
     let dylib_len = 56u32;
     // `LC_LOAD_DYLIB` of each further library: the command, then its install name padded to 8 bytes.
     let extra_len = |p: &String| 24 + (p.len() as u32 + 1).next_multiple_of(8);
     let extra: u32 = m.dylibs.iter().map(extra_len).sum();
     let nsect = 1 + ro as u32 + n_usect + (got > 0) as u32 + n_dsect;
-    let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra + 16;
+    let size_cmds = 72 * 5 + 80 * nsect + 16 + 16 * has_exports + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra + 16;
     w.u32(0xFEED_FACF);
     w.u32(0x0100_000C);
     w.u32(0);
@@ -332,12 +489,20 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<Unw
     w.u32(16);
     w.p32(LF_LE_OFF);
     w.u32(fixups_len);
-    // The symbols follow the fixups, their strings the symbols; without symbols an empty string table of 16 bytes.
+    if exports_len > 0 {
+        w.u32(0x8000_0033); // LC_DYLD_EXPORTS_TRIE
+        w.u32(16);
+        w.patch(4, false, LF_LE_OFF, fixups_len);
+        w.u32(exports_len);
+    }
+    // The symbols follow the fixups (and export trie, if any), their strings the symbols; without symbols an empty
+    // string table of 16 bytes.
+    let sym_off = fixups_len + exports_len;
     w.u32(2); // LC_SYMTAB
     w.u32(24);
-    w.patch(4, false, LF_LE_OFF, fixups_len);
+    w.patch(4, false, LF_LE_OFF, sym_off);
     w.u32(sy.nsyms);
-    w.patch(4, false, LF_LE_OFF, fixups_len + 16 * sy.nsyms);
+    w.patch(4, false, LF_LE_OFF, sym_off + 16 * sy.nsyms);
     w.u32(if sy.nsyms == 0 { 16 } else { sy.strsize });
     w.u32(0xB); // LC_DYSYMTAB: every symbol is local
     w.u32(80);
@@ -537,6 +702,8 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     // Every function when the caller did not say which the image keeps (only looked for when needed).
     let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
     let fs = funcs.or(all.as_ref());
+    let ex = export_trie(m, fs, fixups_len);
+    let exports_len = ex.bytes.len() as u32;
 
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
@@ -557,7 +724,7 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     // The header's length does not depend on the symbols (its load commands have fixed sizes): the shape is known.
     let no_syms = Syms { bytes: vec![], nsyms: 0, strsize: 0, recs: vec![] };
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, &plan, usects, &no_syms);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, &no_syms);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     let ro_pad = match &uplan {
         Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
@@ -565,20 +732,22 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     };
     let got_size = got_pages(m) * PAGE;
     // (`symbols`: 16 bytes and the name with its NUL per named function, the string table's first two bytes, padding.)
-    let le_bound = fixups_len as u64 + 48 + m.names.iter().map(|n| 17 + n.len() as u64).sum::<u64>();
+    let le_bound =
+        fixups_len as u64 + exports_len as u64 + 48 + m.names.iter().map(|n| 17 + n.len() as u64).sum::<u64>();
     shape(Shape { text_off, ro_pad, data_pad: plan.total, got_size, tvars_rel: plan.tvars_off }, le_bound);
 
     let sp = concorde_cpu::trace::span("image: symbols");
     let sy = match fs {
-        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len),
+        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len + exports_len),
         _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
     };
     drop(sp);
+    wf.buf.extend_from_slice(&ex.bytes);
     wf.buf.extend_from_slice(&sy.bytes);
     let le_len = wf.buf.len() as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, &plan, usects, &sy);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, &sy);
     assert_eq!(((wh.buf.len() as u32) + 15) & !15, text_off, "the header's length depends on the symbols");
     wh.pad_to(4);
     blob.reserve(
@@ -609,18 +778,16 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
         }
         regions.push([got_start, (n * 8) as u32, LF_GOT_OFF as u32, 0]);
     }
-    let unwind_recs = if let Some(u) = uplan {
+    let mut unwind_recs = if let Some(u) = uplan {
         let ro_start = blob.len();
         let at = (ro_start + ubase as usize) as u32;
         patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
-        let mut recs = u.recs;
-        recs.extend_from_slice(&sy.recs);
         blob.extend_from_slice(&m.rodata);
         blob.resize(ro_start + ubase as usize, 0);
         blob.extend_from_slice(&u.bytes);
         blob.resize(ro_start + ro_pad as usize, 0);
         regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
-        recs
+        u.recs
     } else {
         if ro_pad > 0 {
             let ro_start = blob.len();
@@ -628,8 +795,10 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
             blob.resize(ro_start + ro_pad as usize, 0);
             regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
         }
-        sy.recs
+        Vec::new()
     };
+    unwind_recs.extend_from_slice(&ex.recs);
+    unwind_recs.extend_from_slice(&sy.recs);
     let data_pad = plan.total;
     if data_pad > 0 {
         add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);

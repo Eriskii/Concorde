@@ -89,10 +89,11 @@ pub fn copy_tasks<'a, T: Copy + Send + Sync + 'a>(
     }
 }
 
-/// Chunked plain `memcpy` tasks of `src` into `dst`.
+/// Chunked plain `memcpy` tasks of `src` into `dst` (~256 KiB per chunk regardless of element width).
 pub fn copy_plain_tasks<'a, T: Copy + Send + Sync + 'a>(dst: &'a mut [T], src: &'a [T], out: &mut Vec<Task<'a>>) {
     assert_eq!(dst.len(), src.len());
-    for (d, s) in dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)) {
+    let chunk = ((1 << 18) / std::mem::size_of::<T>().max(1)).max(CHUNK);
+    for (d, s) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
         out.push(Box::new(move || d.copy_from_slice(s)));
     }
 }
@@ -166,7 +167,10 @@ impl TokBufs {
     pub fn tasks<'a>(&'a mut self, ex: &'a Expander) -> Vec<Task<'a>> {
         let mut t = vec![];
         let delta = self.base_len.wrapping_sub(EXT_BASE);
-        let re = move |x: u32| if x >= EXT_BASE && x != u32::MAX { x.wrapping_add(delta) } else { x };
+        let re = move |x: u32| {
+            let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
+            x.wrapping_add(if is_ext { delta } else { 0 })
+        };
         copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut t);
         copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut t);
         copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut t);

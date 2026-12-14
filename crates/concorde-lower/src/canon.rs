@@ -340,6 +340,31 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
     canon_key_with(tcx, &p, key)
 }
 
+/// Writes the canonical form of `key` into `out` (reusing `out` and `again` across calls to avoid per-key allocations),
+/// returning `true` when `key` has a canonical form.
+pub(crate) fn canon_key_into(
+    tcx: &Tcx,
+    p: Prefix,
+    key: &Key,
+    out: &mut Vec<u32>,
+    again: &mut FxMap<u32, u32>,
+) -> bool {
+    out.clear();
+    again.clear();
+    let mut w = W {
+        tcx,
+        o: &p,
+        out: std::mem::take(out),
+        again: std::mem::take(again),
+        hashes: None,
+        top: false,
+    };
+    let ok = write_key(&mut w, key).is_some();
+    *out = w.out;
+    *again = w.again;
+    ok
+}
+
 /// `canon_key` with the old ids and the defs named by `o` (`prior.rs`: a key of one world in the terms of another's
 /// forms).
 pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec<u32>> {
@@ -351,6 +376,11 @@ pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec
         hashes: None,
         top: false,
     };
+    write_key(&mut w, key)?;
+    Some(w.out)
+}
+
+fn write_key<O: Olds>(w: &mut W<'_, '_, O>, key: &Key) -> Option<()> {
     // The kind, and above it whether another crate's overflow checks instantiated it (`Key::inh`).
     w.push(key.kind as u32 | (key.inh as u32) << 8)?;
     match key.kind {
@@ -365,7 +395,7 @@ pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec
         | kind::VSHIM
         | kind::VIRT
         | kind::CORO_MOVE
-        | kind::CORO_MOVE_SHIM => w.push(o.def(key.def)?)?,
+        | kind::CORO_MOVE_SHIM => w.push(w.o.def(key.def)?)?,
         kind::DROP => w.ty(key.def, 0)?,
         _ => return None,
     }
@@ -373,7 +403,7 @@ pub(crate) fn canon_key_with<O: Olds>(tcx: &Tcx, o: &O, key: &Key) -> Option<Vec
     for &e in &key.args {
         w.arg(e, 0)?;
     }
-    Some(w.out)
+    Some(())
 }
 
 /// A hash of type `t`'s structure: its kind and payload with every nested type, list and const spelled out (each

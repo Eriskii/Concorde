@@ -912,8 +912,8 @@ impl Chk<'_> {
     /// an ADT coerces by unsizing what it points at. For any other (`ThinBox<?D>` to `ThinBox<dyn Error>`) the
     /// coercion is a unification, which decides the variable.
     fn adt_coerces(&self, def: u32) -> bool {
-        match &self.coerce_adts {
-            Some(defs) => defs.contains(&def),
+        match self.lang.coerce_adts.get().and_then(|o| o.as_deref()) {
+            Some(defs) => defs.binary_search(&def).is_ok(),
             None => true,
         }
     }

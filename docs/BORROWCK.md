@@ -148,14 +148,15 @@ tests/ui (`tools/ui_sweep.py`, `tests/ui/borrowck` and `tests/ui/nll`, 783 cases
 
 ## Performance architecture
 
-- **Shared lock-free type/drop cache (`build::SharedCache`)**: All borrowck worker threads share a single packed
-  `AtomicU8` table per `Tcx` snapshot (bits `0..2` = `carries`, bits `2..4` = parameter-free `is_copy`), shared
-  `all_drop_adts` (built in O(1) via `World::tseg[DROP]`), and lazy `"rustc_promotable"` symbol lookup, cutting dense
-  cache memory/page-faults 8x across 4 workers and eliminating duplicate cross-thread type queries; `tyq::copy_impls`
-  and `tyq::drop_adts` likewise index `World::tseg` directly.
+- **Shared lock-free type/drop cache (`build::SharedCache`)**: All borrowck worker threads share a single demand-paged
+  (`calloc`) packed `AtomicU8` table per `Tcx` snapshot (bits `0..2` = `carries`, bits `2..4` = parameter-free
+  `is_copy`) borrowed with zero per-body `Arc` refcount traffic, plus shared `all_drop_adts` (built in O(1) via
+  `World::tseg[DROP]`) and lazy `"rustc_promotable"` symbol lookup; `tyq::copy_impls` and `tyq::drop_adts` likewise
+  index `World::tseg` directly.
 - **Sound O(N) trivial-clean fast-path (`build::is_trivial_clean`)**: Pure-`Copy` bodies without mutable borrows,
-  assignments, uninitialized `let`s, overloaded deref/index, closures, `ref` bindings, escaping shared borrows, or
-  loan-returning method calls skip IR construction and dataflow completely.
+  immutable/borrowed assignments (allowing direct `mut`-local scalar assignments when no borrows exist), uninitialized
+  `let`s, overloaded deref/index, closures, `ref` bindings, escaping shared borrows, or loan-returning method calls skip
+  IR construction and dataflow completely.
 - **Zero-allocation hot paths**: Per-worker `Keep`/`flow::Scratch` reuse, CSR loan tables, stack-inline `SmallU32`,
   `Slots`, and `Words`, 1-word fast paths in `flow::solve` and `fill_loans`, `!may_flow` skip in `finish_call`, and
   5-ns `sig::self_ref_of` receiver checks.

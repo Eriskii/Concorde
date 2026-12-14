@@ -507,20 +507,75 @@ fn body_traits(
     uses: &facts_build::BlockUses,
     exported: &concorde_ty::solve_cpu::tcx::FxMap<(u32, u32), Vec<u32>>,
 ) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
-    let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
-    let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> = Default::default();
-    let push = |out: &mut concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, d: u32, t: u32| {
-        let v = out.entry(d).or_default();
-        if !v.contains(&t) {
-            v.push(t);
+    use std::collections::hash_map::Entry;
+    // Pre-size for the trait impls (1.25x headroom keeps load <= ~70% and avoids ~12-15 rehashes on Bevy).
+    let out_cap = w.impls.len().saturating_add(w.impls.len() >> 2);
+    let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> =
+        concorde_ty::solve_cpu::tcx::FxMap::with_capacity_and_hasher(out_cap, Default::default());
+    let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> =
+        concorde_ty::solve_cpu::tcx::FxMap::with_capacity_and_hasher(
+            uses.traits.len() + uses.globs.len(),
+            Default::default(),
+        );
+    let push = |out: &mut concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, d: u32, t: u32| match out.entry(d) {
+        Entry::Vacant(e) => {
+            e.insert(vec![t]);
+        }
+        Entry::Occupied(mut e) => {
+            let v = e.get_mut();
+            if !v.contains(&t) {
+                v.push(t);
+            }
         }
     };
     // Also in a const's or static's body: displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
     // for E { .. } }` calls `a.__displaydoc_display()` in the impl.
-    for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
-        let p = dump.defs[d.parent as usize];
-        if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-            out.entry(p.id).or_default().push(d.id);
+    let defs = dump.defs.as_slice();
+    let pool = concorde_cpu::shared_pool();
+    if defs.len() >= 16_384 && pool.threads() > 1 {
+        const CHUNK: usize = 8192;
+        let n_chunks = defs.len().div_ceil(CHUNK);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found: std::sync::Mutex<Vec<(usize, Vec<(u32, u32)>)>> = std::sync::Mutex::new(Vec::new());
+        pool.run_claimed(&|_| {
+            let mut local = Vec::new();
+            loop {
+                let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ci >= n_chunks {
+                    break;
+                }
+                let lo = ci * CHUNK;
+                let hi = (lo + CHUNK).min(defs.len());
+                let mut pairs = Vec::new();
+                for d in &defs[lo..hi] {
+                    if d.kind == dk::TRAIT && d.parent != NONE {
+                        let p = defs[d.parent as usize];
+                        if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                            pairs.push((p.id, d.id));
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    local.push((ci, pairs));
+                }
+            }
+            if !local.is_empty() {
+                found.lock().unwrap().extend(local);
+            }
+        });
+        let mut parts = found.into_inner().unwrap();
+        parts.sort_unstable_by_key(|p| p.0);
+        for (_, pairs) in parts {
+            for (p_id, t_id) in pairs {
+                push(&mut out, p_id, t_id);
+            }
+        }
+    } else {
+        for d in defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
+            let p = defs[d.parent as usize];
+            if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                push(&mut out, p.id, d.id);
+            }
         }
     }
     let size = dump.c.parsed.ast.size.as_slice();

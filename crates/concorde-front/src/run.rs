@@ -549,13 +549,14 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
         // host) and what their outputs hold. The order is the same whenever the host comes up.
         if opts.bodies {
-            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
             let room = Some((ld.n_tokens / 2, ld.n_nodes * 2));
             let skip = ex.pm_dependent_crates();
-            crate::bodies::expand_all_but(&mut ex, &mut syn, gpu, early.take(), room, &skip)?;
+            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &mut || {
+                finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)
+            })?;
             tm.bodies = ms(tb);
         }
         if let (Some(host), Some(lo)) = (host.take(), program_lo) {
@@ -614,12 +615,13 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     syntax_errors(&ex)?;
     tm.expand = ms(t) - tm.bodies - tm.host;
     if opts.bodies {
-        finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         let room = (!pm_split).then_some((ld.n_tokens / 2, ld.n_nodes * 2));
-        crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?;
+        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &mut || {
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)
+        })?;
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }

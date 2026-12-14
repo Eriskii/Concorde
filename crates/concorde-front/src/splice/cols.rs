@@ -36,44 +36,17 @@ impl Cols {
     }
 
     /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
-    /// Splits the seven disjoint Metal buffers across two threads on wide machines to halve prefault wall time
-    /// without VM-object lock contention.
     pub fn prefault(&mut self, n: usize) {
-        let parallel = !concorde_cpu::is_beside()
-            && concorde_cpu::Capabilities::global().cpu_threads >= 8
-            && n >= (1 << 16);
-        if parallel {
-            let (head, parent, size, tok_lo, tok_hi, payload, flags) = (
-                self.head.as_mut_slice(),
-                self.parent.as_mut_slice(),
-                self.size.as_mut_slice(),
-                self.tok_lo.as_mut_slice(),
-                self.tok_hi.as_mut_slice(),
-                self.payload.as_mut_slice(),
-                self.flags.as_mut_slice(),
-            );
-            std::thread::scope(|s| {
-                s.spawn(move || {
-                    for col in [tok_hi, payload, flags] {
-                        upload::touch(col, n);
-                    }
-                });
-                for col in [head, parent, size, tok_lo] {
-                    upload::touch(col, n);
-                }
-            });
-        } else {
-            for c in [
-                &mut self.head,
-                &mut self.parent,
-                &mut self.size,
-                &mut self.tok_lo,
-                &mut self.tok_hi,
-                &mut self.payload,
-                &mut self.flags,
-            ] {
-                upload::touch(c.as_mut_slice(), n);
-            }
+        for c in [
+            &mut self.head,
+            &mut self.parent,
+            &mut self.size,
+            &mut self.tok_lo,
+            &mut self.tok_hi,
+            &mut self.payload,
+            &mut self.flags,
+        ] {
+            upload::touch(c.as_mut_slice(), n);
         }
     }
 }
@@ -86,10 +59,12 @@ unsafe impl Send for SendCols {}
 pub struct Prefault(std::thread::JoinHandle<SendCols>);
 
 impl Cols {
-    /// Prefaults the first `n` elements of every column on a helper thread (during the expansion).
+    /// Prefaults the first `n` elements of every column on a single `Qos::Utility` helper thread (during item
+    /// expansion and bodies) so background page faults never preempt P-core work in `Early::start` or `bodies`.
     pub fn prefault_async(self, n: usize) -> Prefault {
         let c = SendCols(self);
         Prefault(std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
             let mut c = c;
             c.0.prefault(n);
             c

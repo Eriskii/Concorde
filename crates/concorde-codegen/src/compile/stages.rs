@@ -169,6 +169,62 @@ impl Backend {
         b.dispatch_threads(count, tg(p));
     }
 
+    pub(super) fn encode_reloc_range(
+        &self,
+        ctx: &MetalContext,
+        m: &ModuleBuf,
+        x: &Bufs,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_reloc");
+        b.bind_pipeline(p);
+        b.set_buffer_offset(0, x.imgbuf, x.relocs_off);
+        b.set_buffer(1, x.op_off);
+        b.set_buffer(2, x.func_first);
+        b.set_buffer(3, x.layout);
+        b.set_buffer(4, x.out);
+        b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, x.n_scan as u32, base_gid as u32]);
+        b.dispatch_threads(count, tg(p));
+    }
+
+    pub(super) fn encode_unwind_range(
+        &self,
+        ctx: &MetalContext,
+        x: &Bufs,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_unwind");
+        b.bind_pipeline(p);
+        b.set_buffer_offset(0, x.imgbuf, x.unwind_off);
+        b.set_buffer(1, x.op_off);
+        b.set_buffer(2, x.total);
+        b.set_buffer(3, x.layout);
+        b.set_buffer(4, x.out);
+        b.set_bytes(5, &[x.n_unwind as u32, x.n_ops as u32, base_gid as u32, 0u32]);
+        b.dispatch_threads(count, tg(p));
+    }
+
+    pub(super) fn encode_add_u32_range(
+        &self,
+        ctx: &MetalContext,
+        buf: &GpuBuffer<u32>,
+        end_gid: usize,
+        base_gid: usize,
+        count: usize,
+        addend: u32,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_add_u32");
+        b.bind_pipeline(p);
+        b.set_buffer(0, buf);
+        b.set_bytes(1, &[end_gid as u32, base_gid as u32, addend, 0u32]);
+        b.dispatch_threads(count, tg(p));
+    }
+
     pub(super) fn encode_sha_range(
         &self,
         ctx: &MetalContext,
@@ -230,29 +286,13 @@ impl Backend {
             // Rebase fixups: one thread per record, after layout and after the data image was copied.
             Stage::Reloc => {
                 if x.n_relocs > 0 {
-                    let p = ctx.pipeline("cg_reloc");
-                    b.bind_pipeline(p);
-                    b.set_buffer_offset(0, x.imgbuf, x.relocs_off);
-                    b.set_buffer(1, x.op_off);
-                    b.set_buffer(2, x.func_first);
-                    b.set_buffer(3, x.layout);
-                    b.set_buffer(4, x.out);
-                    b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, x.n_scan as u32, 0]);
-                    b.dispatch_threads(x.n_relocs, tg(p));
+                    self.encode_reloc_range(ctx, m, x, 0, x.n_relocs, b);
                 }
             }
             // The unwind tables' code offsets: one thread per record, after the emit (op offsets) and the image copy.
             Stage::Unwind => {
                 if x.n_unwind > 0 {
-                    let p = ctx.pipeline("cg_unwind");
-                    b.bind_pipeline(p);
-                    b.set_buffer_offset(0, x.imgbuf, x.unwind_off);
-                    b.set_buffer(1, x.op_off);
-                    b.set_buffer(2, x.total);
-                    b.set_buffer(3, x.layout);
-                    b.set_buffer(4, x.out);
-                    b.set_bytes(5, &[x.n_unwind as u32, n as u32]);
-                    b.dispatch_threads(x.n_unwind, tg(p));
+                    self.encode_unwind_range(ctx, x, 0, x.n_unwind, b);
                 }
             }
             // One thread per 4 KiB page, sized for the worst case; threads past the real page count exit.

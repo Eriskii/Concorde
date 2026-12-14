@@ -13,9 +13,31 @@ use concorde_ty::solve_cpu::world::DefInfo;
 
 /// The record index of every body leaf, by its expander node.
 pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, u32> {
-    let mut map = concorde_cpu::FxMap::with_capacity_and_hasher(br.bodies.len(), Default::default());
-    for (t, &leaf) in br.bodies.iter().enumerate() {
-        map.insert(merged_old[leaf as usize], t as u32);
+    let n = br.bodies.len();
+    // 1.25x headroom keeps hashbrown's load factor <= ~70% instead of clustering near 87.5% at 7/8 * 2^k boundaries.
+    let cap = n.saturating_add(n >> 2);
+    let mut map = concorde_cpu::FxMap::with_capacity_and_hasher(cap, Default::default());
+    let chunks = br.bodies.chunks_exact(8);
+    let rem = chunks.remainder();
+    let mut base = 0u32;
+    for ch in chunks {
+        let keys = [
+            merged_old[ch[0] as usize],
+            merged_old[ch[1] as usize],
+            merged_old[ch[2] as usize],
+            merged_old[ch[3] as usize],
+            merged_old[ch[4] as usize],
+            merged_old[ch[5] as usize],
+            merged_old[ch[6] as usize],
+            merged_old[ch[7] as usize],
+        ];
+        for (j, k) in keys.into_iter().enumerate() {
+            map.insert(k, base + j as u32);
+        }
+        base += 8;
+    }
+    for (j, &leaf) in rem.iter().enumerate() {
+        map.insert(merged_old[leaf as usize], base + j as u32);
     }
     map
 }
@@ -23,14 +45,16 @@ pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, 
 /// Fills `res`, `rest` and `alias` of `b` from its records, and `block_traits` from `blocks` (`Facts::block_traits` of
 /// its def: arena block nodes); returns the number of paths that resolved to nothing.
 pub fn apply(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], sw: &SWorld) -> usize {
-    apply_with(b, recs, blocks, merged_old, &sw.defs)
+    let mut buf = Vec::new();
+    apply_with_buf(b, recs, blocks, merged_old, &sw.defs, &mut buf)
 }
 
 /// `apply` with the block traits left out, for a caller that has the records before the facts' block traits: the
 /// solver world's `defs` are all it reads of it (kinds and parents, final once it is built). `add_blocks` adds the
 /// block traits later, with the same result.
 pub fn apply_records(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], defs: &[DefInfo]) -> usize {
-    apply_with(b, recs, &[], merged_old, defs)
+    let mut buf = Vec::new();
+    apply_with_buf(b, recs, &[], merged_old, defs, &mut buf)
 }
 
 /// The `block_traits` part of `apply` (records leave them alone, so the order of the two does not matter).
@@ -38,40 +62,60 @@ pub fn add_blocks(b: &mut Body, blocks: &[(u32, u32)], merged_old: &[u32]) {
     if blocks.is_empty() {
         return;
     }
-    let by_old = by_old(b);
+    let mut buf = Vec::with_capacity(b.old.len());
+    fill_by_old(b, &mut buf);
     for &(blk, t) in blocks {
-        if let Some(n) = flat_of(&by_old, merged_old, blk) {
+        if let Some(n) = flat_of(&buf, merged_old, blk) {
             b.block_traits.push([n, n + b.size[n as usize], t]);
         }
     }
 }
 
-/// The flat nodes of `b` by the expander node each was made from.
-fn by_old(b: &Body) -> Vec<(u32, u32)> {
-    let mut by_old: Vec<(u32, u32)> = Vec::with_capacity(b.old.len());
+/// Populates `buf` with the flat nodes of `b` sorted by the expander node each was made from, reusing `buf`'s
+/// allocation across bodies. Non-macro bodies are already flattened in expander-arena order, so the pre-sorted check
+/// avoids `sort_unstable()` on the common path while producing the exact same ordering (since `i` is strictly
+/// increasing, `o >= prev` guarantees `(o, i)` is strictly sorted).
+fn fill_by_old(b: &Body, buf: &mut Vec<(u32, u32)>) {
+    buf.clear();
+    let mut sorted = true;
+    let mut prev = 0u32;
     for (i, &o) in b.old.iter().enumerate() {
         if o != NONE {
-            by_old.push((o, i as u32));
+            if o < prev {
+                sorted = false;
+            }
+            prev = o;
+            buf.push((o, i as u32));
         }
     }
-    by_old.sort_unstable();
-    by_old
+    if !sorted {
+        buf.sort_unstable();
+    }
 }
 
-/// The flat node of arena node `arena_node` (`by_old`: `by_old(b)`).
+/// The flat node of arena node `arena_node` (`by_old`: filled by `fill_by_old`).
 fn flat_of(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32) -> Option<u32> {
     let o = *merged_old.get(arena_node as usize)?;
     by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
 }
 
-fn apply_with(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], defs: &[DefInfo]) -> usize {
+/// Like `apply`, reusing `buf` across bodies to avoid per-body heap allocation.
+pub(super) fn apply_with_buf(
+    b: &mut Body,
+    recs: &[[u32; 3]],
+    blocks: &[(u32, u32)],
+    merged_old: &[u32],
+    defs: &[DefInfo],
+    buf: &mut Vec<(u32, u32)>,
+) -> usize {
     if recs.is_empty() && blocks.is_empty() {
         return 0;
     }
     let kind = |d: u32| defs.get(d as usize).map_or(0, |x| x.kind);
     let parent = |d: u32| defs.get(d as usize).map_or(NONE, |x| x.parent);
-    let by_old = by_old(b);
-    let flat = |arena_node: u32| flat_of(&by_old, merged_old, arena_node);
+    fill_by_old(b, buf);
+    let by_old = buf.as_slice();
+    let flat = |arena_node: u32| flat_of(by_old, merged_old, arena_node);
     for &(blk, t) in blocks {
         if let Some(n) = flat(blk) {
             b.block_traits.push([n, n + b.size[n as usize], t]);
@@ -136,5 +180,45 @@ pub fn dump(b: &Body, facts: &crate::facts::Facts) {
             "  {n:>4} parent {:>4} kind {:>3} flags {:>6x} {txt:<14} res {:>8x} rest {} alias {:x}",
             b.parent[n] as i32, b.kind[n], b.flags[n], b.res[n], b.rest[n], b.alias[n]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_by_old_matches_sort_for_sorted_unsorted_and_duplicate_nodes() {
+        let cases: &[&[u32]] = &[
+            &[],
+            &[NONE, NONE],
+            &[NONE, 0, 5, 10, 42],
+            &[NONE, 3, 3, 7, NONE, 7, 12],
+            &[NONE, 20, 5, 15, 5, NONE, 0],
+        ];
+        let mut buf = Vec::with_capacity(8);
+        for &old in cases {
+            let mut b = Body::default();
+            b.old = old.to_vec();
+            fill_by_old(&b, &mut buf);
+            let mut expected: Vec<(u32, u32)> =
+                old.iter().enumerate().filter(|&(_, &o)| o != NONE).map(|(i, &o)| (o, i as u32)).collect();
+            expected.sort_unstable();
+            assert_eq!(buf, expected, "mismatch for old={old:?}");
+        }
+    }
+
+    #[test]
+    fn leaf_index_maps_all_bodies_across_chunk_remainder() {
+        let merged_old: Vec<u32> = (0..100).map(|i| i * 3 + 7).collect();
+        for n in [0usize, 1, 7, 8, 9, 17] {
+            let mut br = BodyRes::default();
+            br.bodies = (0..n).map(|i| (i * 2 + 1) as u32).collect();
+            let ix = leaf_index(&br, &merged_old);
+            assert_eq!(ix.len(), n);
+            for (t, &leaf) in br.bodies.iter().enumerate() {
+                assert_eq!(ix.get(&merged_old[leaf as usize]), Some(&(t as u32)));
+            }
+        }
     }
 }

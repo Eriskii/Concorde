@@ -72,8 +72,9 @@ fn is_branch_word(w: u32) -> bool {
 /// - bits 19..22 (`cons_kind`): stencil begins with `ldr{b,h,w,x,s,d} r0, [sp, #a]` (`S_A`).
 /// - bits 22..25 (`cons_b_kind`): word 0 is `ldr* r0, [sp, #a]` (`S_A`) and word 1 is `ldr{b,h,w,x,s,d} r1, [sp, #b]`
 ///   (`S_B`), enabling zero-word-delta `mov r1, r0; ldr* r0, [sp, #a]` forwarding when `prev.d == curr.b`.
-/// - bits 25..27 (`cons_x9`): word 0 is `ldr x9, [sp, #slot]` (`1` for `S_A` like `OP_LOAD`, `2` for `S_D` like
-///   `OP_STORE`), enabling zero-word-delta `mov x9, x0` pointer forwarding when `prev` wrote 64-bit `x0` to `#slot`.
+/// - bits 25..27 (`cons_x9`): word 0 is `ldr x9, [sp, #slot]` (`1` for `S_A` with no `S_B` sp-load like `OP_LOAD`,
+///   `2` for `S_D` like `OP_STORE`, `3` for `S_A` with an `S_B` sp-load like atomics), enabling zero-word-delta
+///   `mov x9, x0` pointer forwarding when `prev` wrote 64-bit `x0` to `#slot`.
 /// - bits 27..29 (`ow_kind`): whether consuming `prev` via `cons_kind` makes `prev`'s trailing store dead (`1`: unary
 ///   overwrite `next.d == prev.d`, `2`: binary overwrite `next.d == prev.d` & non-overlapping `next.b`, `3`: `OP_RETI`
 ///   frame teardown).
@@ -116,7 +117,14 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             let fw = s.words[0];
             if fw == 0xF940_03E9 && h.kind == K_LDST3 {
                 cons_x9 = match h.src {
-                    S_A => 1,
+                    S_A => {
+                        let reads_sp_b = s.holes.iter().any(|hh| {
+                            hh.word >= 1
+                                && (hh.src & 15) == S_B
+                                && ((s.words[hh.word as usize] >> 5) & 31) == 31
+                        });
+                        if reads_sp_b { 3 } else { 1 }
+                    }
                     S_D => 2,
                     _ => 0,
                 };

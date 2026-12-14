@@ -199,9 +199,10 @@ kernel void cg_reloc(
     device const uint*  func_first [[buffer(2)]],
     device const ulong* L          [[buffer(3)]],
     device uint*        file       [[buffer(4)]],
-    constant uint3&     n          [[buffer(5)]],   // records, functions, ops
-    uint gid [[thread_position_in_grid]]
+    constant uint4&     n          [[buffer(5)]],   // x = records, y = functions, z = ops, w = base_gid
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint gid = n.w + tid;
     if (gid >= n.x) return;
     uint4 r = rel[gid];
     uint kind = r.y & 0xFFu;
@@ -230,9 +231,10 @@ kernel void cg_unwind(
     device const uint*  total  [[buffer(2)]],
     device const ulong* L      [[buffer(3)]],
     device uchar*       file   [[buffer(4)]],
-    constant uint2&     n      [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
+    constant uint4&     n      [[buffer(5)]],   // x = records, y = n_ops, z = base_gid
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint gid = n.z + tid;
     if (gid >= n.x) return;
     uint4 r = rec[gid];
     uint kind = r.y & 0xFFu;
@@ -257,4 +259,15 @@ kernel void cg_unwind(
             file[dest + i] = uchar((i + 1u < w) ? (b | 0x80u) : b);
         }
     }
+}
+
+// Adds a constant prefix to `buf[base..len]` for multi-command-buffer chunked exclusive scan.
+kernel void cg_add_u32(
+    device uint*    buf    [[buffer(0)]],
+    constant uint4& params [[buffer(1)]],   // x = len, y = base_gid, z = addend
+    uint tid [[thread_position_in_grid]]
+) {
+    uint gid = params.y + tid;
+    if (gid >= params.x) return;
+    buf[gid] += params.z;
 }

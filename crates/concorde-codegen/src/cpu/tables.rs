@@ -158,41 +158,76 @@ impl Tables {
         if self.op_prod_kind(prev) != 4 {
             return false;
         }
-        let slot = if cx9 == 1 { curr.a } else { curr.d };
+        let slot = if cx9 == 2 { curr.d } else { curr.a };
         prev.d == slot && (slot & 7) == 0 && (slot >> 3) < 4096
     }
 
     /// Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
-    /// consumes `r0` via `can_forward` AND either tears down the frame (`ow == 3`: `OP_RETI`) or unconditionally
-    /// overwrites `[sp, #d]` with >= width without reading `[sp, #d]` via `S_B` (twin of `can_skip_store` in
-    /// `cg_prelude.metal`).
+    /// consumes `r0` via `can_forward` (and either tears down the frame `ow == 3`, overwrites `[sp, #d]` with >= width,
+    /// or `curr` carries `FLAG_DEAD_D`), OR `curr` carries `FLAG_DEAD_D` and `next` consumes `r0` via `forward_b_mov`
+    /// or `can_forward_x9` without reading `[sp, #d]` elsewhere (twin of `can_skip_store` in `cg_prelude.metal`).
     #[inline]
     pub fn can_skip_store(&self, curr: &Op, next: &Op) -> bool {
         if matches!(next.code, OP_CONST | OP_COPYN | OP_MEMCPY) {
             return false;
         }
         let next_id = self.stencil_id(next);
-        if !self.can_forward(curr, next, next_id) {
+        if next_id == NO_STENCIL {
             return false;
         }
         let info1 = self.info(next_id).1;
-        let ow = (info1 >> 27) & 3;
-        if ow == 0 {
+        let dead_d = (curr.flags & FLAG_DEAD_D) != 0;
+        if self.can_forward(curr, next, next_id) {
+            if dead_d {
+                let cons_b = (info1 >> 22) & 7;
+                if cons_b == 0 {
+                    return true;
+                }
+                let sz = 1u64 << fwd_scale(cons_b);
+                let (nb, cd) = (next.b as u64, curr.d as u64);
+                return nb + sz <= cd || nb >= cd + sz;
+            }
+            let ow = (info1 >> 27) & 3;
+            if ow == 0 {
+                return false;
+            }
+            if ow == 3 {
+                return true;
+            }
+            if next.d != curr.d {
+                return false;
+            }
+            if ow == 1 {
+                return true;
+            }
+            let cons = (info1 >> 19) & 7;
+            let sz = 1u64 << fwd_scale(cons);
+            let (nb, cd) = (next.b as u64, curr.d as u64);
+            return nb + sz <= cd || nb >= cd + sz;
+        }
+        if !dead_d {
             return false;
         }
-        if ow == 3 {
-            return true;
+        if self.forward_b_mov(curr, next, next_id) != 0 {
+            let cons_b = (info1 >> 22) & 7;
+            let sz = 1u64 << fwd_scale(cons_b);
+            let (na, cd) = (next.a as u64, curr.d as u64);
+            return na + sz <= cd || na >= cd + sz;
         }
-        if next.d != curr.d {
-            return false;
+        if self.can_forward_x9(curr, next, next_id) {
+            let cx9 = (info1 >> 25) & 3;
+            if cx9 == 1 {
+                return true;
+            }
+            let cd = curr.d as u64;
+            if cx9 == 2 {
+                let na = next.a as u64;
+                return na + 16 <= cd || na >= cd + 8;
+            }
+            let nb = next.b as u64;
+            return nb + 32 <= cd || nb >= cd + 8;
         }
-        if ow == 1 {
-            return true;
-        }
-        let cons = (info1 >> 19) & 7;
-        let sz = 1u64 << fwd_scale(cons);
-        let (nb, cd) = (next.b as u64, curr.d as u64);
-        nb + sz <= cd || nb >= cd + sz
+        false
     }
 }
 

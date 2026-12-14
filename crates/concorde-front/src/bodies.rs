@@ -133,6 +133,7 @@ fn expand_round(
     leaves: &[u32],
     early: Option<Early>,
     room: Option<(usize, usize)>,
+    on_gpu_idle: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<BodyStats, String> {
     let first_seg = ex.arena.len();
     let t = std::time::Instant::now();
@@ -202,6 +203,9 @@ fn expand_round(
         if concorde_cpu::trace::front("") {
             eprintln!("[front] early batch: {es:?}");
         }
+        // The body parse GPU bursts are done and `link + expand_in_bodies` is CPU-only: fire `on_gpu_idle` now so
+        // `make_resident` wires the spliced arena + token buffers during the ~14 ms idle GPU window.
+        on_gpu_idle()?;
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: link");
         ex.link_bodies_fast(&st, base, &errors, &first_roots);
@@ -242,6 +246,7 @@ fn expand_round(
         {
             eprintln!("[front] gpu parse {:?}, {} tokens", g.stats, st.hi - st.lo);
         }
+        on_gpu_idle()?;
         let t = std::time::Instant::now();
         if let Some(r) = nodes_room {
             r.join();
@@ -281,6 +286,20 @@ pub fn expand_all_but(
     room: Option<(usize, usize)>,
     skip: &[bool],
 ) -> Result<BodyStats, String> {
+    expand_all_with_hook(ex, syn, gpu, early, room, skip, &mut || Ok(()))
+}
+
+/// `expand_all_but` with an `on_gpu_idle` callback invoked right after each body round's GPU parse completes (before
+/// CPU linking & body macro expansion), allowing the caller to submit buffer residency on the idle GPU window.
+pub(crate) fn expand_all_with_hook(
+    ex: &mut Expander,
+    syn: &mut Syn,
+    gpu: Option<Gpu>,
+    early: Option<Early>,
+    room: Option<(usize, usize)>,
+    skip: &[bool],
+    on_gpu_idle: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<BodyStats, String> {
     let (mut early, mut room) = (early, room);
     let mut total = BodyStats::default();
     let mut from = 0;
@@ -294,7 +313,7 @@ pub fn expand_all_but(
         // Leaves found later can only sit in what this round appends.
         from = ex.arena.len();
         let t = std::time::Instant::now();
-        let st = expand_round(ex, syn, gpu, &leaves, early.take(), room.take())?;
+        let st = expand_round(ex, syn, gpu, &leaves, early.take(), room.take(), on_gpu_idle)?;
         if concorde_cpu::trace::front("") {
             eprintln!(
                 "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms ({})",

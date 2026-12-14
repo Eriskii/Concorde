@@ -128,25 +128,55 @@ inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_
     uint cx9 = (blob[blob[3] + 2u * curr_id + 1u] >> 25) & 3u;
     if (cx9 == 0u) return false;
     if (op_prod_kind(blob, prev) != 4u) return false;
-    uint slot = (cx9 == 1u) ? curr.a : curr.d;
+    uint slot = (cx9 == 2u) ? curr.d : curr.a;
     return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
 }
 
 // Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
-// consumes `r0` via `can_forward` AND either tears down the frame (`ow == 3`: `OP_RETI`) or unconditionally overwrites
-// `[sp, #d]` with >= width without reading `[sp, #d]` via `S_B` (twin: `Tables::can_skip_store`).
+// consumes `r0` via `can_forward` (and either tears down the frame `ow == 3`, overwrites `[sp, #d]` with >= width,
+// or `curr` carries `FLAG_DEAD_D = 0x8000`), OR `curr` carries `FLAG_DEAD_D` and `next` consumes `r0` via
+// `forward_b_mov` or `can_forward_x9` without reading `[sp, #d]` elsewhere (twin: `Tables::can_skip_store`).
 inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
     uint next_id = stencil_id(blob, next);
-    if (!can_forward(blob, curr, next, next_id)) return false;
+    if (next_id == NO_STENCIL) return false;
     uint info1 = blob[blob[3] + 2u * next_id + 1u];
-    uint ow = (info1 >> 27) & 3u;
-    if (ow == 0u) return false;
-    if (ow == 3u) return true;
-    if (next.d != curr.d) return false;
-    if (ow == 1u) return true;
-    uint cons = (info1 >> 19) & 7u;
-    ulong sz = 1ul << fwd_scale(cons);
-    ulong nb = ulong(next.b), cd = ulong(curr.d);
-    return nb + sz <= cd || nb >= cd + sz;
+    bool dead_d = (curr.flags & 0x8000u) != 0u;
+    if (can_forward(blob, curr, next, next_id)) {
+        if (dead_d) {
+            uint cons_b = (info1 >> 22) & 7u;
+            if (cons_b == 0u) return true;
+            ulong sz = 1ul << fwd_scale(cons_b);
+            ulong nb = ulong(next.b), cd = ulong(curr.d);
+            return nb + sz <= cd || nb >= cd + sz;
+        }
+        uint ow = (info1 >> 27) & 3u;
+        if (ow == 0u) return false;
+        if (ow == 3u) return true;
+        if (next.d != curr.d) return false;
+        if (ow == 1u) return true;
+        uint cons = (info1 >> 19) & 7u;
+        ulong sz = 1ul << fwd_scale(cons);
+        ulong nb = ulong(next.b), cd = ulong(curr.d);
+        return nb + sz <= cd || nb >= cd + sz;
+    }
+    if (!dead_d) return false;
+    if (forward_b_mov(blob, curr, next, next_id) != 0u) {
+        uint cons_b = (info1 >> 22) & 7u;
+        ulong sz = 1ul << fwd_scale(cons_b);
+        ulong na = ulong(next.a), cd = ulong(curr.d);
+        return na + sz <= cd || na >= cd + sz;
+    }
+    if (can_forward_x9(blob, curr, next, next_id)) {
+        uint cx9 = (info1 >> 25) & 3u;
+        if (cx9 == 1u) return true;
+        ulong cd = ulong(curr.d);
+        if (cx9 == 2u) {
+            ulong na = ulong(next.a);
+            return na + 16ul <= cd || na >= cd + 8ul;
+        }
+        ulong nb = ulong(next.b);
+        return nb + 32ul <= cd || nb >= cd + 8ul;
+    }
+    return false;
 }

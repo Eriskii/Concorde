@@ -33,11 +33,16 @@ use concorde_resolve::{ResolveBegun, Resolved};
 use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
 
-/// Share of body nodes (the extreme long-tail mega-bodies) routed to the CPU twin while the GPU runs collect, leaving
-/// 80-90% of body nodes on the GPU behind collect. Scales with discovered CPU parallelism (`Capabilities::global`).
+/// Share of body nodes routed to the CPU twin while the GPU runs `collect`. On wide primary builds (`threads >= 8`,
+/// not beside a macro host), 16+ CPU cores sit idle during `collect` (`~10 ms`), so resolving 55% of body nodes on
+/// the CPU hides completely behind `collect` and cuts the deferred GPU `body_paths` wait behind `tables` in half.
 fn cpu_share() -> u32 {
     let threads = concorde_cpu::Capabilities::global().cpu_threads as u32;
-    (threads * 2).clamp(10, 20)
+    if !concorde_cpu::is_beside() && threads >= 8 {
+        55
+    } else {
+        (threads * 2).clamp(10, 20)
+    }
 }
 
 /// The twin's threads, from discovered or pinned CPU parallelism.

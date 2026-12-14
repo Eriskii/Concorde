@@ -607,8 +607,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             self.colour_finish()?;
         } else if self.coro.is_some() {
             self.coro_finish()?;
-        } else if self.cx.is_pm_host && !self.cx.ceval.mode {
-            crate::peephole::optimize_fn(self.b.m, self.b.first_op(), self.init_blk.0 as usize);
+        } else if !self.cx.ceval.mode {
+            let allow_dead_d = self.cx.small_reserve == 0;
+            if self.cx.is_pm_host {
+                crate::peephole::optimize_fn(self.b.m, self.b.first_op(), self.init_blk.0 as usize, allow_dead_d);
+            } else if allow_dead_d {
+                crate::peephole::mark_dead_adjacent_fast(self.b.m, self.b.first_op(), self.init_blk.0 as usize);
+            }
         }
         self.b.finish();
         Ok(())

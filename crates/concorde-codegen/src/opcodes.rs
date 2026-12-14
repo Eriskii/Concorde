@@ -60,6 +60,11 @@ pub const N_OPCODES: usize = 128;
 // Variant selection rules (per opcode).
 numbered! { RULE_FLAGS = 0, RULE_B12 = 1 }
 
+/// Hint bit in `Op::flags` indicating `op.d` is a single-use non-aliased scalar temp whose sole read is at the
+/// immediately following op (`ops[i + 1]`). Codegen elides `op`'s trailing store whenever `ops[i + 1]` consumes `op.d`
+/// directly from `r0` via `S_A`, `S_B`, or `x9` forwarding.
+pub const FLAG_DEAD_D: u16 = 0x8000;
+
 // Hole kinds: how a 32-bit instruction word is patched with a 64-bit value `v`.
 numbered! {
     K_NONE = 0,

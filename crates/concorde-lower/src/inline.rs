@@ -20,11 +20,11 @@ use concorde_resolve::consts::res;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 const PM_MAX_DEPTH: usize = 4;
-const PM_MAX_NODES: usize = 56;
-const PM_MAX_CALLER: usize = 2048;
+const PM_MAX_NODES: usize = 96;
+const PM_MAX_CALLER: usize = 3072;
 const PM_MAX_PARAMS: usize = 6;
-const PM_MAX_STMTS: usize = 12;
-const PM_MAX_BODY_KINDS: usize = 224;
+const PM_MAX_STMTS: usize = 18;
+const PM_MAX_BODY_KINDS: usize = 384;
 
 impl crate::cx::Cx<'_> {
     /// Whether `def` has `#[inline]` / `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
@@ -98,9 +98,9 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Standalone proc-macro host check: up to `56` expression nodes, allowing nested calls, early `return`, `?` (`E_TRY`),
-/// `while`/`loop` with scoped `break`/`continue`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing,
-/// assignments, and simple `let`/expression statements (still rejecting `for`, `if/while let`, `let ... else`,
+/// Standalone proc-macro host check: up to `96` expression nodes, allowing nested calls, early `return`, `?` (`E_TRY`),
+/// `for`/`while`/`loop` with scoped `break`/`continue`, `let ... else`, `if`, guard-free `match`, `&&`/`||`, integer
+/// arithmetic, indexing, assignments, and simple `let`/expression statements (still rejecting `if/while let`,
 /// `super let`, labeled blocks, closures, coroutines, guarded/or patterns).
 fn check_pm_host_body(tb: &TypedBody) -> bool {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
@@ -120,7 +120,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
     if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
         return false;
     }
-    let mut stack = [0u32; 192];
+    let mut stack = [0u32; 384];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
@@ -170,24 +170,33 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
                 }
             }
             k::STMT_LET => {
-                if fl & (k::F_SUPER | k::F_LET_ELSE) != 0 || fl & k::F_LET_INIT == 0 {
+                if fl & k::F_SUPER != 0 || fl & k::F_LET_INIT == 0 {
                     return false;
                 }
                 let ks = body.kid_list(n);
                 let Some(&pat) = ks.first() else { return false };
-                if body.kind[pat as usize] != k::PAT_IDENT
-                    || body.res[pat as usize] != 0
-                    || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
-                {
-                    return false;
-                }
                 let idx = if fl & k::F_HAS_TY != 0 { 2 } else { 1 };
                 let Some(&init) = ks.get(idx) else { return false };
-                if top >= stack.len() {
-                    return false;
+                if fl & k::F_LET_ELSE != 0 {
+                    let Some(&else_blk) = ks.get(idx + 1) else { return false };
+                    if ks.len() != idx + 2 || top + 3 > stack.len() {
+                        return false;
+                    }
+                    stack[top] = pat;
+                    stack[top + 1] = init;
+                    stack[top + 2] = else_blk;
+                    top += 3;
+                } else {
+                    if body.kind[pat as usize] != k::PAT_IDENT
+                        || body.res[pat as usize] != 0
+                        || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
+                        || top >= stack.len()
+                    {
+                        return false;
+                    }
+                    stack[top] = init;
+                    top += 1;
                 }
-                stack[top] = init;
-                top += 1;
             }
             k::ARM => {
                 if fl & k::F_HAS_GUARD != 0 {
@@ -227,6 +236,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             | k::E_MATCH
             | k::E_RETURN
             | k::E_TRY
+            | k::E_FOR
             | k::E_WHILE
             | k::E_LOOP
             | k::E_BREAK
@@ -262,7 +272,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
 /// directly assigned to (`param = ...` / `param += ...`) anywhere in `root` (zero heap allocations).
 fn param_slot_addressed(tb: &TypedBody, root: u32, bnode: u32) -> bool {
     let body = &tb.body;
-    let mut stack = [0u32; 192];
+    let mut stack = [0u32; 384];
     let mut top = 1usize;
     stack[0] = root;
     while top > 0 {
@@ -480,18 +490,24 @@ impl Fx<'_, '_, '_> {
                 has_return = true;
             } else if kd == k::STMT_LET {
                 let Some(&pat) = body.kid_list(n as u32).first() else { return Ok(None) };
-                let sym = body.payload[pat as usize];
-                if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
-                    return Ok(None);
-                }
-                let raw_ty = tb.pexp.get(pat as usize).copied().unwrap_or(0);
-                let raw_ty = if raw_ty == 0 { tb.ty.get(pat as usize).copied().unwrap_or(0) } else { raw_ty };
-                if raw_ty == 0 {
-                    return Ok(None);
-                }
-                let Ok(lty) = self.cx.mono(raw_ty, a) else { return Ok(None) };
-                if self.cx.needs_drop(lty) {
-                    return Ok(None);
+                let pat_end = body.end(pat) as usize;
+                for p in (pat as usize)..pat_end {
+                    if body.kind[p] != k::PAT_IDENT || body.res[p] != 0 {
+                        continue;
+                    }
+                    let sym = body.payload[p];
+                    if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
+                        return Ok(None);
+                    }
+                    let raw_ty = tb.pexp.get(p).copied().unwrap_or(0);
+                    let raw_ty = if raw_ty == 0 { tb.ty.get(p).copied().unwrap_or(0) } else { raw_ty };
+                    if raw_ty == 0 {
+                        return Ok(None);
+                    }
+                    let Ok(lty) = self.cx.mono(raw_ty, a) else { return Ok(None) };
+                    if self.cx.needs_drop(lty) {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -735,19 +751,48 @@ mod tests {
     }
 
     #[test]
-    fn pm_host_inline_accepts_early_return_try_and_while_loops() {
+    fn pm_host_inline_accepts_early_return_try_for_while_and_let_else() {
         let (ok_tb, blk, pat_x) = build_early_return_body(None);
         assert!(check_pm_host_body(&ok_tb), "early return + let + if must be eligible for pm_host inlining");
         assert!(!param_slot_addressed(&ok_tb, blk, pat_x), "`return x` does not take `x`'s stack address");
 
-        // `?` (`E_TRY`), `while`, `loop`, `break`, and `continue` are all accepted for `is_pm_host` inlining.
-        for allowed in [k::E_TRY, k::E_WHILE, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
+        // `?` (`E_TRY`), `for`, `while`, `loop`, `break`, and `continue` are all accepted for `is_pm_host` inlining.
+        for allowed in [k::E_TRY, k::E_FOR, k::E_WHILE, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
             let (tb, _, _) = build_early_return_body(Some(allowed));
             assert!(check_pm_host_body(&tb), "kind {allowed} must be accepted for pm_host inlining");
         }
 
-        // `for`, `if/while let` (`E_LET`), closures, and `await` remain rejected.
-        for disallowed in [k::E_FOR, k::E_LET, k::E_CLOSURE, k::E_AWAIT] {
+        // `let Some(v) = x else { return x; };` is accepted for `is_pm_host` inlining.
+        let mut b = Body::default();
+        let root = b.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+        let params = b.push(k::PARAMS, 0, 0, root, [0, 0]);
+        let p0 = b.push(k::PARAM, 0, 0, params, [0, 0]);
+        let pat_x = b.push(k::PAT_IDENT, 0, 0, p0, [0, 0]);
+        close(&mut b, p0);
+        close(&mut b, params);
+        let blk = b.push(k::E_BLOCK, 0, 0, root, [0, 0]);
+        let s_le = b.push(k::STMT_LET, k::F_LET_INIT | k::F_LET_ELSE, 0, blk, [0, 0]);
+        let pat_v = b.push(k::PAT_IDENT, 0, 0, s_le, [0, 0]);
+        let _init = local_ref(&mut b, s_le, pat_x);
+        let else_blk = b.push(k::E_BLOCK, 0, 0, s_le, [0, 0]);
+        let s_ret = b.push(k::STMT_SEMI, 0, 0, else_blk, [0, 0]);
+        let e_ret = b.push(k::E_RETURN, k::F_HAS_VALUE, 0, s_ret, [0, 0]);
+        let _rv = local_ref(&mut b, e_ret, pat_x);
+        close(&mut b, e_ret);
+        close(&mut b, s_ret);
+        close(&mut b, else_blk);
+        close(&mut b, s_le);
+        let s_tail = b.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+        let _t = local_ref(&mut b, s_tail, pat_v);
+        close(&mut b, s_tail);
+        close(&mut b, blk);
+        close(&mut b, root);
+        let n = b.len();
+        let le_tb = TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() };
+        assert!(check_pm_host_body(&le_tb), "`let .. else` with early return must be accepted");
+
+        // `if/while let` (`E_LET`), closures, and `await` remain rejected.
+        for disallowed in [k::E_LET, k::E_CLOSURE, k::E_AWAIT] {
             let (bad_tb, _, _) = build_early_return_body(Some(disallowed));
             assert!(!check_pm_host_body(&bad_tb), "kind {disallowed} must be rejected");
         }

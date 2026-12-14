@@ -1046,6 +1046,12 @@ pub struct BlockUses {
     pub unresolved: Vec<(u32, u32, u32)>,
 }
 
+impl BlockUses {
+    fn is_empty(&self) -> bool {
+        self.traits.is_empty() && self.globs.is_empty() && self.aliases.is_empty() && self.unresolved.is_empty()
+    }
+}
+
 pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
     use concorde_resolve::consts::pf;
     use concorde_syntax::ast::{E_BLOCK, F_GLOB, USE_TREE, flags_of, kind_of};
@@ -1124,27 +1130,37 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
         out
     };
     let n = br.bodies.len();
-    if n < 2048 {
+    const CHUNK: usize = 256;
+    let pool = concorde_cpu::shared_pool();
+    if n < CHUNK * 2 || pool.threads() <= 1 {
         return scan(0..n);
     }
-    const PIECES: usize = 4;
-    let per = n.div_ceil(PIECES);
+    let n_chunks = n.div_ceil(CHUNK);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: std::sync::Mutex<Vec<(usize, BlockUses)>> = std::sync::Mutex::new(Vec::new());
     let scan_ref = &scan;
-    let parts: Vec<BlockUses> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (1..PIECES)
-            .map(|p| {
-                let lo = (p * per).min(n);
-                let hi = ((p + 1) * per).min(n);
-                sc.spawn(move || scan_ref(lo..hi))
-            })
-            .collect();
-        let mut out = Vec::with_capacity(PIECES);
-        out.push(scan_ref(0..per.min(n)));
-        out.extend(hs.into_iter().map(|h| h.join().expect("block_uses chunk")));
-        out
+    pool.run_claimed(&|_| {
+        let mut local: Vec<(usize, BlockUses)> = Vec::new();
+        loop {
+            let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ci >= n_chunks {
+                break;
+            }
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(n);
+            let got = scan_ref(lo..hi);
+            if !got.is_empty() {
+                local.push((ci, got));
+            }
+        }
+        if !local.is_empty() {
+            parts.lock().unwrap().extend(local);
+        }
     });
+    let mut parts = parts.into_inner().unwrap();
+    parts.sort_unstable_by_key(|p| p.0);
     let mut out = BlockUses::default();
-    for p in parts {
+    for (_, p) in parts {
         out.traits.extend(p.traits);
         out.globs.extend(p.globs);
         out.aliases.extend(p.aliases);

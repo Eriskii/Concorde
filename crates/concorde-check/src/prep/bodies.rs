@@ -203,20 +203,24 @@ pub fn resolve_flat(
     threads: usize,
 ) -> Result<BodyBatch, String> {
     let Flat { mut out, leaf_of, deleg, applied } = flat;
-    // (One pass: each body is a cache miss.)
-    for b in &out.bodies {
-        out.inner_items += b.n_items as usize;
-        out.bodies_with_items += (b.n_items > 0) as usize;
-        out.unexpanded += b.n_unexpanded as usize;
-    }
     // Paths: the front's records where it has them, the CPU walk and query sets for the rest.
     let t = Instant::now();
     let _span = concorde_cpu::trace::span("prep: records onto the flat bodies");
-    let mut cpu: Vec<usize> = (0..out.bodies.len()).collect();
-    let (mut q, mut unresolved) = (0, 0);
-    let got = match (applied, w.bodies) {
+    let mut cpu: Vec<usize> = Vec::new();
+    let (mut q, mut unresolved) = (0usize, 0usize);
+    let mut has_wk = false;
+    let body_stats = |out: &mut BodyBatch, has_wk: &mut bool| {
+        for b in &out.bodies {
+            out.inner_items += b.n_items as usize;
+            out.bodies_with_items += (b.n_items > 0) as usize;
+            out.unexpanded += b.n_unexpanded as usize;
+            *has_wk |= b.wk;
+        }
+    };
+    match (applied, w.bodies) {
         // The records are on already: the block traits of the bodies that have records (few have any).
         (Some(got), _) => {
+            body_stats(&mut out, &mut has_wk);
             // The bodies are in def order (`pick`), each def once.
             let by_def = |d: u32| out.bodies.binary_search_by_key(&d, |b| b.def).ok();
             let sorted = out.bodies.windows(2).all(|x| x[0].def < x[1].def);
@@ -235,27 +239,109 @@ pub fn resolve_flat(
                     super::records::add_blocks(b, blocks, w.merged_old);
                 }
             }
-            Some(got)
+            cpu = got.iter().enumerate().filter(|x| x.1.is_none()).map(|x| x.0).collect();
+            for (n, u) in got.into_iter().flatten() {
+                q += n;
+                unresolved += u;
+            }
+            out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
         }
+        // Fused pass: body stats + `wk` check + record/block-trait attachment on warm pool threads with one reusable
+        // `by_old` scratch buffer per worker (zero per-body heap allocation, no intermediate `work`/`got` vecs).
         (None, Some(br)) => {
-            type Work<'a> = (&'a mut Body, u32);
-            let mut work: Vec<Work<'_>> = out.bodies.iter_mut().zip(leaf_of.iter().copied()).collect();
+            const REC_CHUNK: usize = 128;
+            let n = out.bodies.len();
             let leaf_rec = &src.leaf_rec;
-            Some(par_map_mut(&mut work, threads, |(b, leaf)| {
-                let t = *leaf_rec.get(leaf)? as usize;
-                let blocks = facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice);
-                Some((br.of(t).len(), super::records::apply(b, br.of(t), blocks, w.merged_old, sworld)))
-            }))
+            let merged_old = w.merged_old;
+            let defs = &sworld.defs;
+            let has_blocks = !facts.block_traits.is_empty();
+            let n_chunks = n.div_ceil(REC_CHUNK);
+            let n_threads = threads.max(1).min(n_chunks.max(1));
+            if n_threads == 1 {
+                let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+                for (i, (b, &leaf)) in out.bodies.iter_mut().zip(leaf_of.iter()).enumerate() {
+                    out.inner_items += b.n_items as usize;
+                    out.bodies_with_items += (b.n_items > 0) as usize;
+                    out.unexpanded += b.n_unexpanded as usize;
+                    has_wk |= b.wk;
+                    if let Some(&t) = leaf_rec.get(&leaf) {
+                        let recs = br.of(t as usize);
+                        let blocks = if has_blocks {
+                            facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice)
+                        } else {
+                            &[][..]
+                        };
+                        q += recs.len();
+                        unresolved += super::records::apply_with_buf(b, recs, blocks, merged_old, defs, &mut buf);
+                    } else {
+                        cpu.push(i);
+                    }
+                }
+            } else {
+                #[derive(Default)]
+                struct ChunkSummary {
+                    inner_items: usize,
+                    bodies_with_items: usize,
+                    unexpanded: usize,
+                    q: usize,
+                    unresolved: usize,
+                    has_wk: bool,
+                    cpu: Vec<usize>,
+                }
+                let work =
+                    std::sync::Mutex::new(out.bodies.chunks_mut(REC_CHUNK).zip(leaf_of.chunks(REC_CHUNK)).enumerate());
+                let results: std::sync::Mutex<Vec<(usize, ChunkSummary)>> =
+                    std::sync::Mutex::new(Vec::with_capacity(n_chunks));
+                on_threads(false, n_threads, &|| {
+                    let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+                    let mut local: Vec<(usize, ChunkSummary)> = Vec::new();
+                    loop {
+                        let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
+                        let base = ci * REC_CHUNK;
+                        let mut sum = ChunkSummary::default();
+                        for (j, (b, &leaf)) in bodies_c.iter_mut().zip(leaves_c.iter()).enumerate() {
+                            sum.inner_items += b.n_items as usize;
+                            sum.bodies_with_items += (b.n_items > 0) as usize;
+                            sum.unexpanded += b.n_unexpanded as usize;
+                            sum.has_wk |= b.wk;
+                            if let Some(&t) = leaf_rec.get(&leaf) {
+                                let recs = br.of(t as usize);
+                                let blocks = if has_blocks {
+                                    facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice)
+                                } else {
+                                    &[][..]
+                                };
+                                sum.q += recs.len();
+                                sum.unresolved +=
+                                    super::records::apply_with_buf(b, recs, blocks, merged_old, defs, &mut buf);
+                            } else {
+                                sum.cpu.push(base + j);
+                            }
+                        }
+                        local.push((ci, sum));
+                    }
+                    if !local.is_empty() {
+                        results.lock().unwrap().extend(local);
+                    }
+                });
+                let mut parts = results.into_inner().unwrap();
+                parts.sort_unstable_by_key(|p| p.0);
+                for (_, p) in parts {
+                    out.inner_items += p.inner_items;
+                    out.bodies_with_items += p.bodies_with_items;
+                    out.unexpanded += p.unexpanded;
+                    q += p.q;
+                    unresolved += p.unresolved;
+                    has_wk |= p.has_wk;
+                    cpu.extend(p.cpu);
+                }
+            }
+            out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
         }
-        (None, None) => None,
-    };
-    if let Some(got) = got {
-        cpu = got.iter().enumerate().filter(|x| x.1.is_none()).map(|x| x.0).collect();
-        for (n, u) in got.into_iter().flatten() {
-            q += n;
-            unresolved += u;
+        (None, None) => {
+            body_stats(&mut out, &mut has_wk);
+            cpu = (0..out.bodies.len()).collect();
         }
-        out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
     }
     out.gpu_resolved = out.bodies.len() - cpu.len();
     out.cpu_resolved = cpu.len();
@@ -275,6 +361,7 @@ pub fn resolve_flat(
         }
         super::deleg_body::finish(&mut db);
         out.parsed += 1;
+        has_wk |= db.body.wk;
         out.bodies.push(db.body);
     }
     if !cpu.is_empty() {
@@ -287,7 +374,7 @@ pub fn resolve_flat(
         unresolved += u2;
     }
     // The well-known defs of `for await` loops (`prep/for_await.rs`).
-    if out.bodies.iter().any(|b| b.wk) {
+    if has_wk {
         let wk = super::for_await::defs(facts, sworld);
         for b in out.bodies.iter_mut().filter(|b| b.wk) {
             super::for_await::resolve(b, &wk);

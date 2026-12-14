@@ -10,15 +10,8 @@ use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
-fn cg_gpu_enabled(has_gpu: bool, build_script: bool, env: Option<&str>) -> bool {
-    if !has_gpu {
-        return false;
-    }
-    match env {
-        Some("cpu") => false,
-        Some("gpu") => true,
-        _ => !build_script,
-    }
+fn cg_gpu_enabled(has_gpu: bool, env: Option<&str>) -> bool {
+    has_gpu && env != Some("cpu")
 }
 
 /// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
@@ -27,12 +20,11 @@ pub fn on_gpu() -> bool {
     on_gpu_for(false)
 }
 
-/// Whether code generation runs on the GPU for a build (`build_script` defaults to CPU codegen unless `CONCORDE_CG=gpu`
-/// is set explicitly, so concurrent Cargo build scripts skip compiling the 3 Metal codegen libraries and stay off the
-/// GPU lock during lowering and codegen).
-pub fn on_gpu_for(build_script: bool) -> bool {
+/// Whether code generation runs on the GPU for a build (on by default for both normal builds and burst-locked Cargo
+/// build scripts unless `CONCORDE_CG=cpu` is set explicitly).
+pub fn on_gpu_for(_build_script: bool) -> bool {
     let env = std::env::var("CONCORDE_CG").ok();
-    cg_gpu_enabled(concorde_cpu::Capabilities::global().has_gpu(), build_script, env.as_deref())
+    cg_gpu_enabled(concorde_cpu::Capabilities::global().has_gpu(), env.as_deref())
 }
 
 /// Threads that look the imports up in libSystem.
@@ -297,11 +289,11 @@ mod tests {
     use super::cg_gpu_enabled;
 
     #[test]
-    fn build_script_defaults_to_cpu_codegen_and_honors_env() {
-        assert!(cg_gpu_enabled(true, false, None));
-        assert!(!cg_gpu_enabled(true, true, None));
-        assert!(cg_gpu_enabled(true, true, Some("gpu")));
-        assert!(!cg_gpu_enabled(true, false, Some("cpu")));
-        assert!(!cg_gpu_enabled(false, false, Some("gpu")));
+    fn codegen_gpu_defaults_on_and_honors_cpu_override() {
+        assert!(cg_gpu_enabled(true, None));
+        assert!(cg_gpu_enabled(true, Some("gpu")));
+        assert!(!cg_gpu_enabled(true, Some("cpu")));
+        assert!(!cg_gpu_enabled(false, None));
+        assert!(!cg_gpu_enabled(false, Some("gpu")));
     }
 }

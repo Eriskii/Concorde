@@ -74,9 +74,9 @@ pub struct DerivedLexed {
 /// Pieces per unit of work in the parallel write.
 const WRITE_BLOCK: usize = 64;
 
-/// Threads of the lexer of the derived bodies: 4-6 threads lex 1.2 MB in ~2.0-2.4 ms while leaving most cores free
-/// for `plan_deferred_bodies` + `Deferred::start` running concurrently on `Expander::pool`.
-const LEX_THREADS: usize = 6;
+/// Threads of the lexer of the derived bodies: 2 threads lex 1.2 MB in ~2.6 ms (hidden behind `plan_deferred_bodies`
+/// + `Deferred::start`) without oversubscribing `Expander::pool`.
+const LEX_THREADS: usize = 2;
 
 fn deferred_err(e: ExpandError) -> String {
     format!("deferred body: {e:?}")

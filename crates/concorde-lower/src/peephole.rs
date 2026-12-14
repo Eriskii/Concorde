@@ -1,20 +1,25 @@
-//! L1-hot per-function basic-block IR peephole for standalone proc-macro host binaries (`Cx::is_pm_host`).
+//! L1-hot per-function basic-block IR peephole and single-use `FLAG_DEAD_D` (`0x8000`) stamping.
 //!
-//! Runs right before `FuncBuilder::finish` while `m.ops[fn_start..fn_end]` is hot in L1 cache, rewriting ops in place
-//! (and replacing dead pure ops with zero-word `OP_NOP`, preserving every block/function/far-op index):
-//! 1. Discovers strictly non-aliased scalar frame slots (disqualifying any slot touched by `OP_FRAMEADDR` `[a..a+16)`,
-//!    `OP_COPYN`, `TY_I128`/pair ops, or any overlapping/mixed-width slot access).
-//! 2. Intra-basic-block copy propagation (`OP_COPY(dst, src)` -> substitute `src` into subsequent reads with reach &
-//!    alignment verification; self-copy -> `OP_NOP`).
-//! 3. Intra-basic-block immediate folding (`OP_CONST` + `OP_ADD`/`OP_SUB`/`OP_AND`/`OP_OR` -> `OP_ADDI`/`OP_SUBI`/
-//!    `OP_ANDI`/`OP_ORI`).
-//! 4. Function-wide backward dead-store elimination of pure scalar defs with zero remaining reads -> `OP_NOP`.
+//! - **Normal builds (`mark_dead_adjacent_fast`)**: stack-only (`<= 256` ops, `<= 2,048` B frame, zero heap
+//!   allocations, 100% deterministic across shards) pass stamping `FLAG_DEAD_D = 0x8000` on any op writing a
+//!   non-aliased single-width scalar slot whose sole read across the entire function is a single operand of the
+//!   immediately following op (`ops[i + 1]`, same basic block), letting `concorde-codegen` elide BOTH `str` and `ldr`.
+//! - **Standalone proc-macro host binaries (`optimize_fn`)**: full L1-hot intra-BB copy propagation, `OP_CONST` ->
+//!   `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` folding, function-wide backward DCE -> zero-word `OP_NOP`, and
+//!   `FLAG_DEAD_D` stamping across all function sizes.
 
 use crate::FxMap;
 use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 
+/// Bit 15 of `Op::flags`: `op.d` is a non-aliased single-width scalar slot whose sole read in the entire function is
+/// a single input operand of `ops[i + 1]` (not a block head), so `concorde-codegen` may elide `op`'s trailing store
+/// whenever `ops[i + 1]` consumes `op.d` from registers (`can_forward` / `forward_b_mov` / `can_forward_x9`).
+pub const FLAG_DEAD_D: u16 = 0x8000;
+
 const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
+const FAST_MAX_OPS: usize = 256;
+const FAST_MAX_FRAME: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Access {
@@ -187,6 +192,32 @@ fn slot_mut(op: &mut Op, field: u8) -> &mut u32 {
     }
 }
 
+/// Whether `op` writes a single scalar result (`<= 8` B) to `op.d` eligible for `FLAG_DEAD_D`.
+#[inline]
+fn op_writes_single_scalar_d(op: &Op) -> bool {
+    if matches!(
+        op.code,
+        OP_NOP | OP_PROLOGUE | OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_ADDOVF_U..=OP_MULOVF_S | OP_ATOMIC_CAS
+    ) {
+        return false;
+    }
+    let (acc, n) = op_accesses(op);
+    n > 0 && acc[0].field == 0 && !acc[0].input && acc[0].size <= 8 && acc[0].size.is_power_of_two()
+}
+
+/// Counts how many input slot operands of `op` read `slot`.
+#[inline]
+fn count_slot_reads(op: &Op, slot: u32) -> u32 {
+    let (acc, n) = op_accesses(op);
+    let mut c = 0u32;
+    for a in &acc[..n] {
+        if a.input && slot_of(op, a.field) == slot {
+            c += 1;
+        }
+    }
+    c
+}
+
 /// Pure side-effect-free ops writing `op.d` with zero global/func/import/memory/trap effects (safe to DCE into `OP_NOP`
 /// when `op.d` is a clean non-aliased scalar slot with 0 remaining reads).
 #[inline]
@@ -238,19 +269,121 @@ fn ends_bb(code: u8) -> bool {
     )
 }
 
+/// Poisons `[lo, hi)` plus any earlier/later overlapping slot head/continuations (`0xFE`) in `slot_sz`.
+#[inline]
+fn poison_range(slot_sz: &mut [u8], lo: usize, hi: usize) {
+    if lo >= slot_sz.len() {
+        return;
+    }
+    let mut s = lo;
+    while s > 0 && slot_sz[s] == 0xFE {
+        s -= 1;
+    }
+    let mut e = hi.min(slot_sz.len());
+    while e < slot_sz.len() && slot_sz[e] == 0xFE {
+        e += 1;
+    }
+    slot_sz[s..e].fill(0xFF);
+}
+
+/// Stack-only, zero-allocation `FLAG_DEAD_D` (`0x8000`) pass for normal builds (`<= 256` ops, `<= 2,048` B frame).
+pub fn mark_dead_adjacent_fast(m: &mut ModuleBuf, fn_start: usize, first_blk: usize) {
+    let fn_end = m.n_ops;
+    let len = fn_end.saturating_sub(fn_start);
+    if len <= 2 || len > FAST_MAX_OPS {
+        return;
+    }
+    let blocks = &m.block_first_op.as_slice()[first_blk..m.n_blocks];
+    let ops = &mut m.ops.as_mut_slice()[fn_start..fn_end];
+    mark_dead_adjacent_fast_ops(ops, blocks, fn_start);
+}
+
+/// Pure slice implementation of the stack-only `FLAG_DEAD_D` pass (unit-testable without `MetalContext`).
+pub(crate) fn mark_dead_adjacent_fast_ops(ops: &mut [Op], block_first_ops: &[u32], fn_start: usize) {
+    let len = ops.len();
+    if len <= 2 || len > FAST_MAX_OPS {
+        return;
+    }
+    // `slot_sz`: 0 = untouched, 1/2/4/8 = clean single-width slot head, 0xFE = clean continuation byte, 0xFF = poisoned.
+    let mut slot_sz = [0u8; FAST_MAX_FRAME];
+    let mut reads = [0u8; FAST_MAX_FRAME];
+    let mut is_head = [false; FAST_MAX_OPS];
+    is_head[0] = true;
+    for &b in block_first_ops {
+        let bi = b as usize;
+        if bi >= fn_start && bi < fn_start + len {
+            is_head[bi - fn_start] = true;
+        }
+    }
+    for i in 0..len {
+        let op = &ops[i];
+        if i + 1 < len && ends_bb(op.code) {
+            is_head[i + 1] = true;
+        }
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = op.a as usize;
+                poison_range(&mut slot_sz, lo, lo.saturating_add(16));
+            }
+            OP_COPYN => {
+                let n = op.b.max(1) as usize;
+                let d = op.d as usize;
+                let a = op.a as usize;
+                poison_range(&mut slot_sz, d, d.saturating_add(n));
+                poison_range(&mut slot_sz, a, a.saturating_add(n));
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let off = slot_of(op, a.field) as usize;
+            let sz = a.size as usize;
+            if off.saturating_add(sz) > FAST_MAX_FRAME {
+                return;
+            }
+            if sz <= 8 && sz.is_power_of_two() {
+                let cur = slot_sz[off];
+                if cur == sz as u8 {
+                    // Exact same clean width as prior accesses.
+                } else if cur == 0 && slot_sz[off + 1..off + sz].iter().all(|&b| b == 0) {
+                    slot_sz[off] = sz as u8;
+                    slot_sz[off + 1..off + sz].fill(0xFE);
+                } else {
+                    poison_range(&mut slot_sz, off, off + sz);
+                }
+            } else {
+                poison_range(&mut slot_sz, off, off + sz);
+            }
+            if a.input {
+                reads[off] = reads[off].saturating_add(1);
+            }
+        }
+    }
+    for i in 1..len - 1 {
+        if is_head[i + 1] || !op_writes_single_scalar_d(&ops[i]) {
+            continue;
+        }
+        let d = ops[i].d as usize;
+        if d < FAST_MAX_FRAME && (1..=8).contains(&slot_sz[d]) && reads[d] == 1 && count_slot_reads(&ops[i + 1], ops[i].d) == 1
+        {
+            ops[i].flags |= FLAG_DEAD_D;
+        }
+    }
+}
+
 /// Runs the L1-hot basic-block peephole on the function spanning `fn_start..m.n_ops` with blocks `first_blk..m.n_blocks`.
-pub fn optimize_fn(m: &mut ModuleBuf, fn_start: usize, first_blk: usize) {
+pub fn optimize_fn(m: &mut ModuleBuf, fn_start: usize, first_blk: usize, mark_dead_d: bool) {
     let fn_end = m.n_ops;
     if fn_end <= fn_start + 2 {
         return;
     }
     let blocks = &m.block_first_op.as_slice()[first_blk..m.n_blocks];
     let ops = &mut m.ops.as_mut_slice()[fn_start..fn_end];
-    optimize_ops(ops, blocks, fn_start);
+    optimize_ops(ops, blocks, fn_start, mark_dead_d);
 }
 
 /// Pure slice implementation (unit-testable without `MetalContext`).
-pub(crate) fn optimize_ops(ops: &mut [Op], block_first_ops: &[u32], fn_start: usize) {
+pub(crate) fn optimize_ops(ops: &mut [Op], block_first_ops: &[u32], fn_start: usize, mark_dead_d: bool) {
     let len = ops.len();
     if len <= 2 {
         return;
@@ -469,6 +602,22 @@ pub(crate) fn optimize_ops(ops: &mut [Op], block_first_ops: &[u32], fn_start: us
             ops[i] = NOP;
         }
     }
+
+    // 5. Stamp `FLAG_DEAD_D` (`0x8000`) on ops writing a clean scalar slot whose sole read is a single operand of `ops[i+1]`.
+    if mark_dead_d {
+        for i in 1..len - 1 {
+            if is_head[i + 1] || !op_writes_single_scalar_d(&ops[i]) {
+                continue;
+            }
+            let d = ops[i].d;
+            if clean.contains_key(&d)
+                && reads.get(&d).copied().unwrap_or(0) == 1
+                && count_slot_reads(&ops[i + 1], d) == 1
+            {
+                ops[i].flags |= FLAG_DEAD_D;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -490,25 +639,76 @@ mod tests {
             op(OP_ADD, TY_I64, 40, 24, 32),
             op(OP_RETI, TY_I64, 0, 40, 0),
         ];
-        optimize_ops(&mut ops, &[], 0);
-        // Copy (op 2) and const (op 3) are DCE'd to OP_NOP; OP_ADD became OP_ADDI directly from slot 16!
+        optimize_ops(&mut ops, &[], 0, true);
+        // Copy (op 2) and const (op 3) are DCE'd to OP_NOP; OP_ADD became OP_ADDI directly from slot 16 with FLAG_DEAD_D!
         assert_eq!(ops[2].code, OP_NOP);
         assert_eq!(ops[3].code, OP_NOP);
-        assert_eq!(ops[4], op(OP_ADDI, TY_I64, 40, 16, 7));
+        assert_eq!(ops[4], Op { code: OP_ADDI, ty: TY_I64, flags: FLAG_DEAD_D, d: 40, a: 16, b: 7 });
         assert_eq!(ops[5], op(OP_RETI, TY_I64, 0, 40, 0));
     }
 
     #[test]
     fn peephole_preserves_frameaddr_escaped_slots() {
-        // Slot 16 has its address taken (`OP_FRAMEADDR`), so `OP_CONST 16, 42` MUST NOT be DCE'd.
+        // Slot 16 has its address taken (`OP_FRAMEADDR` escapes `[16..32)`), so `OP_CONST 16, 42` MUST NOT be DCE'd
+        // or stamped DEAD_D; slots 32 and 40 (outside `[16..32)`) ARE single-use adjacent clean temps!
         let mut ops = vec![
             op(OP_PROLOGUE, TY_I64, 0, 64, 0),
             op(OP_CONST, TY_I64, 16, 42, 0),
-            op(OP_FRAMEADDR, TY_PTR, 24, 16, 0),
-            op(OP_LOAD, TY_I64, 32, 24, 0),
-            op(OP_RETI, TY_I64, 0, 32, 0),
+            op(OP_FRAMEADDR, TY_PTR, 32, 16, 0),
+            op(OP_LOAD, TY_I64, 40, 32, 0),
+            op(OP_RETI, TY_I64, 0, 40, 0),
         ];
-        optimize_ops(&mut ops, &[], 0);
+        optimize_ops(&mut ops, &[], 0, true);
         assert_eq!(ops[1], op(OP_CONST, TY_I64, 16, 42, 0));
+        assert_eq!(ops[2].flags & FLAG_DEAD_D, FLAG_DEAD_D);
+        assert_eq!(ops[3].flags & FLAG_DEAD_D, FLAG_DEAD_D);
+    }
+
+    #[test]
+    fn fast_dead_adjacent_marks_single_use_and_guards_aliases_blocks_and_double_reads() {
+        // 1: param ptr(16), 2: param idx(24), 3: ptridx p(32) = 16, 24 -> 4: load v(40) = [p(32)]
+        // 5: icmp_ult c(48) = v(40), idx(24) -> 6: jmpz c(48), blk0
+        // 7 (block head!): add dbl(56) = idx(24), idx(24) -> 8: add bad(64) = dbl(56), dbl(56) (double read!)
+        // 9: const rhs(72) = 9 -> 10: add out(80) = bad(64), rhs(72) -> 11: reti out(80)
+        let mut ops = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_PARAM, TY_I64, 24, 1, 0),
+            op(OP_PTRIDX, TY_PTR, 32, 16, 24),
+            op(OP_LOAD, TY_I64, 40, 32, 0),
+            op(OP_ICMP_ULT, TY_I64, 48, 40, 24),
+            op(OP_JMPZ, TY_I8, 0, 48, 0),
+            op(OP_ADD, TY_I64, 56, 24, 24),
+            op(OP_ADD, TY_I64, 64, 56, 56),
+            op(OP_CONST, TY_I64, 72, 9, 0),
+            op(OP_ADD, TY_I64, 80, 64, 72),
+            op(OP_RETI, TY_I64, 0, 80, 0),
+        ];
+        mark_dead_adjacent_fast_ops(&mut ops, &[7], 0);
+        assert_eq!(ops[3].flags & FLAG_DEAD_D, FLAG_DEAD_D, "OP_PTRIDX -> OP_LOAD single-use");
+        assert_eq!(ops[4].flags & FLAG_DEAD_D, FLAG_DEAD_D, "OP_LOAD -> OP_ICMP_ULT single-use");
+        assert_eq!(ops[5].flags & FLAG_DEAD_D, FLAG_DEAD_D, "OP_ICMP_ULT -> OP_JMPZ single-use");
+        assert_eq!(ops[7].flags & FLAG_DEAD_D, 0, "dbl(56) read twice by ops[8] must NOT be stamped");
+        assert_eq!(ops[8].flags & FLAG_DEAD_D, 0, "bad(64) read at ops[10] (not ops[9]) must NOT be stamped");
+        assert_eq!(ops[9].flags & FLAG_DEAD_D, FLAG_DEAD_D, "OP_CONST -> OP_ADD S_B single-use");
+        assert_eq!(ops[10].flags & FLAG_DEAD_D, FLAG_DEAD_D, "OP_ADD -> OP_RETI single-use");
+
+        // Block head at `i + 1` blocks stamping even when read count is 1.
+        let mut ops2 = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CONST, TY_I64, 16, 5, 0),
+            op(OP_RETI, TY_I64, 0, 16, 0),
+        ];
+        mark_dead_adjacent_fast_ops(&mut ops2, &[2], 0);
+        assert_eq!(ops2[1].flags & FLAG_DEAD_D, 0, "block head at ops[2] must block FLAG_DEAD_D");
+
+        // Overlapping `(16, 8)` and `(20, 4)` poisons both slots.
+        let mut ops3 = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
+            op(OP_CONST, TY_I64, 16, 5, 0),
+            op(OP_RETI, TY_I32, 0, 20, 0),
+        ];
+        mark_dead_adjacent_fast_ops(&mut ops3, &[], 0);
+        assert_eq!(ops3[1].flags & FLAG_DEAD_D, 0, "overlapping slot must be poisoned");
     }
 }

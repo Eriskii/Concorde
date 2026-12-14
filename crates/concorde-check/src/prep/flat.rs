@@ -3,7 +3,7 @@
 //! `preflat.rs`) into the batch. `prepare_flat_ahead` does the same with the expander read only, beside the tables'
 //! serial tail, and can put the front's body records onto the bodies there too.
 
-use super::bodies::{BodyBatch, BodySrc, fingerprint, on_threads, par_blocks_on, par_map_mut_on, progress, why};
+use super::bodies::{BodyBatch, BodySrc, fingerprint, on_threads, par_blocks_on, progress, why};
 use super::{WorldRefs, flatten, ms};
 use crate::ast::{Body, k};
 use concorde_expand::driver::Expander;
@@ -98,12 +98,59 @@ pub fn prepare_flat_ahead(
     if let (Some((br, merged_old)), Some(leaf_rec)) = (records, leaf_rec.as_ref()) {
         let _span = concorde_cpu::trace::span("prep: records onto the flat bodies (beside the tables)");
         let t = Instant::now();
-        type Work<'a> = (&'a mut Body, u32);
-        let mut work: Vec<Work<'_>> = flat.out.bodies.iter_mut().zip(flat.leaf_of.iter().copied()).collect();
-        let got: Vec<Option<(usize, usize)>> = par_map_mut_on(true, &mut work, threads, |(b, leaf)| {
-            let t = *leaf_rec.get(leaf)? as usize;
-            Some((br.of(t).len(), super::records::apply_records(b, br.of(t), merged_old, defs_info)))
-        });
+        const REC_CHUNK: usize = 128;
+        let n = flat.out.bodies.len();
+        let n_chunks = n.div_ceil(REC_CHUNK);
+        let n_threads = threads.max(1).min(n_chunks.max(1));
+        let got: Vec<Option<(usize, usize)>> = if n_threads == 1 {
+            let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+            flat.out
+                .bodies
+                .iter_mut()
+                .zip(flat.leaf_of.iter().copied())
+                .map(|(b, leaf)| {
+                    let ti = *leaf_rec.get(&leaf)? as usize;
+                    let recs = br.of(ti);
+                    Some((recs.len(), super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, &mut buf)))
+                })
+                .collect()
+        } else {
+            let work = std::sync::Mutex::new(
+                flat.out.bodies.chunks_mut(REC_CHUNK).zip(flat.leaf_of.chunks(REC_CHUNK)).enumerate(),
+            );
+            let results: std::sync::Mutex<Vec<(usize, Vec<Option<(usize, usize)>>)>> =
+                std::sync::Mutex::new(Vec::with_capacity(n_chunks));
+            on_threads(true, n_threads, &|| {
+                let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+                let mut local = Vec::new();
+                loop {
+                    let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
+                    let chunk_got: Vec<Option<(usize, usize)>> = bodies_c
+                        .iter_mut()
+                        .zip(leaves_c.iter().copied())
+                        .map(|(b, leaf)| {
+                            let ti = *leaf_rec.get(&leaf)? as usize;
+                            let recs = br.of(ti);
+                            Some((
+                                recs.len(),
+                                super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, &mut buf),
+                            ))
+                        })
+                        .collect();
+                    local.push((ci, chunk_got));
+                }
+                if !local.is_empty() {
+                    results.lock().unwrap().extend(local);
+                }
+            });
+            let mut parts = results.into_inner().unwrap();
+            parts.sort_unstable_by_key(|p| p.0);
+            let mut flat_got = Vec::with_capacity(n);
+            for (_, part) in parts {
+                flat_got.extend(part);
+            }
+            flat_got
+        };
         flat.applied = Some(got);
         flat.out.ms.push(("resolve: GPU body records onto the flat bodies, beside the tables [cpu, threads]", ms(t)));
     }

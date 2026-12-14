@@ -61,9 +61,33 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
         LibrarySpec {
             label: "concorde-codegen/link",
             sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
-            kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"],
+            kernels: &[
+                "cg_layout",
+                "cg_image_patch",
+                "cg_image_copy",
+                "cg_sha_pages",
+                "cg_reloc",
+                "cg_unwind",
+                "cg_add_u32",
+            ],
         },
     ]
+}
+
+/// Zero-copy page-aligned subslice view `buf[lo..lo + len]` (caller ensures `lo * size_of::<T>()` is page-aligned and
+/// `lo + len <= buf.len()`).
+fn wrap_subslice<T: Copy>(
+    ctx: &MetalContext,
+    buf: &GpuBuffer<T>,
+    lo: usize,
+    len: usize,
+) -> Result<GpuBuffer<T>, String> {
+    struct Keep(#[allow(dead_code)] GpuBuffer<u8>);
+    // SAFETY: the buffer is only held, never used, by the deallocator that drops it.
+    unsafe impl Send for Keep {}
+    let keep = Keep(buf.reinterpret::<u8>());
+    // SAFETY: `lo` is page-aligned and `lo + len <= buf.len()`; `keep` retains the backing buffer.
+    unsafe { ctx.wrap_pages(buf.as_slice().as_ptr().add(lo) as *mut T, len, keep) }
 }
 
 /// The buffer's memory that holds its first `len` elements (whole pages), wrapped as a buffer of its own without a copy;
@@ -72,13 +96,7 @@ fn used<T: Copy>(ctx: &MetalContext, buf: &GpuBuffer<T>, len: usize) -> Option<G
     if len == 0 || len * 2 > buf.len() {
         return None;
     }
-    /// Keeps the whole buffer, whose memory the view uses, alive as long as the view.
-    struct Keep(#[allow(dead_code)] GpuBuffer<u8>);
-    // SAFETY: the buffer is only held, never used, by the deallocator that drops it.
-    unsafe impl Send for Keep {}
-    let keep = Keep(buf.reinterpret::<u8>());
-    // SAFETY: the pages are the buffer's own (page-aligned, valid while `keep` holds it); the GPU reads them only.
-    unsafe { ctx.wrap_pages(buf.as_slice().as_ptr() as *mut T, len, keep) }.ok()
+    wrap_subslice(ctx, buf, 0, len).ok()
 }
 
 #[derive(Default)]
@@ -149,8 +167,17 @@ pub struct CompileTimes {
     pub text_bytes: usize,
 }
 
-const MY_KERNELS: [&str; 8] =
-    ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"];
+const MY_KERNELS: [&str; 9] = [
+    "cg_measure",
+    "cg_emit",
+    "cg_layout",
+    "cg_image_patch",
+    "cg_image_copy",
+    "cg_sha_pages",
+    "cg_reloc",
+    "cg_unwind",
+    "cg_add_u32",
+];
 
 fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
     p.maxTotalThreadsPerThreadgroup().min(256)
@@ -485,6 +512,94 @@ impl Backend {
         self
     }
 
+    /// Exclusive prefix scan of `sizes[..n_scan]` into `op_off[..n_scan]` and `total[0]`, automatically splitting
+    /// across page-aligned GPU chunks + `cg_add_u32` whenever a single scan would exceed `budget`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scan_chunked(
+        &self,
+        ctx: &MetalContext,
+        sizes: &GpuBuffer<u32>,
+        op_off: &GpuBuffer<u32>,
+        total: &mut GpuBuffer<u32>,
+        n_scan: usize,
+        budget: f64,
+        pending: &mut Vec<concorde_gpu::PendingBatch>,
+        gpu_busy_ms: &mut f64,
+        gpu_wall_ms: &mut f64,
+        max_cb_ms: &mut f64,
+    ) -> Result<(), String> {
+        let scan_ms = stages::steps_ms(n_scan as u64 * 3, 9);
+        if scan_ms <= budget {
+            concorde_gpu::safety::check_budget("cg_scan", scan_ms)?;
+            *max_cb_ms = (*max_cb_ms).max(scan_ms);
+            let b = ctx.begin_batch()?;
+            concorde_gpu::scan::encode_scan_u32_total(ctx, &b, sizes, op_off, total, n_scan)?;
+            pending.push(b.commit());
+            return Ok(());
+        }
+        let t_w = Instant::now();
+        for p in pending.drain(..) {
+            *gpu_busy_ms += p.wait()?;
+        }
+        *gpu_wall_ms += t_w.elapsed().as_secs_f64() * 1e3;
+
+        let elem_per_page = (concorde_cpu::page_size() / 4).max(1);
+        let s_cap = (stages::chunk_cap(budget, 3, 9) / elem_per_page).max(1) * elem_per_page;
+        let mut scan_pending = Vec::new();
+        let res: Result<(), String> = (|| {
+            let mut lo = 0usize;
+            while lo < n_scan {
+                let hi = (lo + s_cap).min(n_scan);
+                let cb_ms = stages::steps_ms((hi - lo) as u64 * 3, 9);
+                concorde_gpu::safety::check_budget("cg_scan", cb_ms)?;
+                *max_cb_ms = (*max_cb_ms).max(cb_ms);
+                let s_view = wrap_subslice(ctx, sizes, lo, hi - lo)?;
+                let o_view = wrap_subslice(ctx, op_off, lo, hi - lo)?;
+                let ct = ctx.alloc_buffer::<u32>(1)?;
+                let b = ctx.begin_batch()?;
+                concorde_gpu::scan::encode_scan_u32_total(ctx, &b, &s_view, &o_view, &ct, hi - lo)?;
+                scan_pending.push((lo, hi, ct, s_view, o_view, b.commit()));
+                lo = hi;
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            for (_, _, _, _, _, p) in scan_pending {
+                let _ = p.wait();
+            }
+            return Err(e);
+        }
+        let t_w = Instant::now();
+        let mut chunks = Vec::with_capacity(scan_pending.len());
+        for (lo, hi, ct, _s_view, _o_view, p) in scan_pending {
+            *gpu_busy_ms += p.wait()?;
+            chunks.push((lo, hi, ct.as_slice()[0]));
+        }
+        *gpu_wall_ms += t_w.elapsed().as_secs_f64() * 1e3;
+
+        let mut acc = 0u32;
+        let a_cap = stages::chunk_cap(budget, 2, 2);
+        for (lo, hi, sum) in chunks {
+            let prefix = acc;
+            acc = acc.wrapping_add(sum);
+            if prefix != 0 {
+                let mut p_lo = lo;
+                while p_lo < hi {
+                    let p_hi = (p_lo + a_cap).min(hi);
+                    let cb_ms = stages::steps_ms((p_hi - p_lo) as u64 * 2, 2);
+                    concorde_gpu::safety::check_budget("cg_add_u32", cb_ms)?;
+                    *max_cb_ms = (*max_cb_ms).max(cb_ms);
+                    let b = ctx.begin_batch()?;
+                    self.encode_add_u32_range(ctx, op_off, p_hi, p_lo, p_hi - p_lo, prefix, &b);
+                    pending.push(b.commit());
+                    p_lo = p_hi;
+                }
+            }
+        }
+        total.as_mut_slice()[0] = acc;
+        Ok(())
+    }
+
     /// Compile `m` into an executable at `path`, keeping every function. One command buffer, one wait.
     pub fn compile(&self, ctx: &MetalContext, m: &ModuleBuf, path: &str, touch: bool) -> Result<CompileTimes, String> {
         self.compile_inner(ctx, m, path, touch, false)
@@ -648,12 +763,15 @@ impl Backend {
             prep_res?;
         let t_buf = Instant::now();
 
-        let sizes = ensure_cap(sc_sizes, ctx, n_scan.max(1))?;
+        // Round `sizes`/`op_off` capacity to whole pages so chunked `wrap_subslice` views stay strictly in-bounds.
+        let u32_per_page = (concorde_cpu::page_size() / 4).max(1);
+        let scan_cap = n_scan.max(1).div_ceil(u32_per_page) * u32_per_page;
+        let sizes = ensure_cap(sc_sizes, ctx, scan_cap)?;
         if compact {
             // Sentinel zero size so exclusive scan writes `op_off[live_ops] == total[0]` for `cg_reloc`.
             sizes.as_mut_slice()[live_ops] = 0;
         }
-        let op_off = ensure_cap(sc_op_off, ctx, n_scan.max(1))?;
+        let op_off = ensure_cap(sc_op_off, ctx, scan_cap)?;
         let total = ensure_cap(sc_total, ctx, 1)?;
         total.as_mut_slice()[0] = 0;
         let layout = ensure_cap(sc_layout, ctx, N_LAYOUT)?;
@@ -736,10 +854,19 @@ impl Backend {
                         probe_pending.push(b.commit());
                         lo = hi;
                     }
-                    concorde_gpu::safety::check_budget("cg_scan", stages::steps_ms(n_scan as u64 * 3, 9))?;
-                    let b = ctx.begin_batch()?;
-                    concorde_gpu::scan::encode_scan_u32_total(ctx, &b, &*sizes, &*op_off, &*total, n_scan)?;
-                    probe_pending.push(b.commit());
+                    let mut dummy_max = 0.0f64;
+                    self.encode_scan_chunked(
+                        ctx,
+                        &*sizes,
+                        &*op_off,
+                        total,
+                        n_scan,
+                        budget,
+                        &mut probe_pending,
+                        &mut tm.gpu_busy_ms,
+                        &mut tm.gpu_wall_ms,
+                        &mut dummy_max,
+                    )?;
                     Ok(())
                 })();
                 if let Err(e) = probe_res {
@@ -785,8 +912,14 @@ impl Backend {
         let (mapped_out, zero_words) = if bound <= BUFFERED_OUT_MAX {
             let aligned_bound = (bound as usize).next_multiple_of(4).max(64);
             let reused = sc_outbuf.as_ref().is_some_and(|b| b.raw().length() >= aligned_bound);
-            let _ = ensure_cap(sc_outbuf, ctx, aligned_bound)?;
-            (None, if reused { (aligned_bound / 4) as u64 } else { 0 })
+            let out_b = ensure_cap(sc_outbuf, ctx, aligned_bound)?;
+            let zw = if reused { (aligned_bound / 4) as u64 } else { 0 };
+            if zw > 0 && stages::steps_ms(zw + img.patches.len() as u64 * 4 + 16, 16) > budget {
+                out_b.as_mut_slice()[..aligned_bound].fill(0);
+                (None, 0)
+            } else {
+                (None, zw)
+            }
         } else {
             // Never overwrite an executable in place: the kernel caches code-signature state per vnode.
             let _ = std::fs::remove_file(path);
@@ -870,18 +1003,14 @@ impl Backend {
         } else {
             let mut max_cb_ms = 0.0f64;
             let res: Result<(), String> = (|| {
-                let mut submit = |label: &str, cb_ms: f64, b: concorde_gpu::CommandBatch| -> Result<(), String> {
-                    concorde_gpu::safety::check_budget(label, cb_ms)?;
-                    max_cb_ms = max_cb_ms.max(cb_ms);
-                    pending.push(b.commit());
-                    Ok(())
-                };
                 if !pre_measured {
                     let m_cap = stages::chunk_cap(budget, 6, 6);
                     let mut lo = 0usize;
                     while lo < n_ops {
                         let hi = (lo + m_cap).min(n_ops);
                         let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 6);
+                        concorde_gpu::safety::check_budget("cg_measure", cb_ms)?;
+                        max_cb_ms = max_cb_ms.max(cb_ms);
                         let b = ctx.begin_batch()?;
                         self.encode_measure_range(
                             ctx,
@@ -897,14 +1026,30 @@ impl Backend {
                             hi - lo,
                             &b,
                         );
-                        submit("cg_measure", cb_ms, b)?;
+                        pending.push(b.commit());
                         lo = hi;
                     }
-                    let scan_ms = stages::steps_ms(n_scan as u64 * 3, 9);
-                    let b = ctx.begin_batch()?;
-                    self.encode(ctx, m, &bufs, Stage::Scan, &b)?;
-                    submit("cg_scan", scan_ms, b)?;
+                    // Owned handle to the shared `total` buffer so chunked scan can write the final sum.
+                    let mut total_w = bufs.total.reinterpret::<u32>();
+                    self.encode_scan_chunked(
+                        ctx,
+                        bufs.sizes,
+                        bufs.op_off,
+                        &mut total_w,
+                        n_scan,
+                        budget,
+                        &mut pending,
+                        &mut tm.gpu_busy_ms,
+                        &mut tm.gpu_wall_ms,
+                        &mut max_cb_ms,
+                    )?;
                 }
+                let mut submit = |label: &str, cb_ms: f64, b: concorde_gpu::CommandBatch| -> Result<(), String> {
+                    concorde_gpu::safety::check_budget(label, cb_ms)?;
+                    max_cb_ms = max_cb_ms.max(cb_ms);
+                    pending.push(b.commit());
+                    Ok(())
+                };
                 {
                     let head_ms = stages::steps_ms(zero_words + bufs.n_patches as u64 * 4 + 16, 16);
                     let b = ctx.begin_batch()?;
@@ -971,12 +1116,29 @@ impl Backend {
                         lo = hi;
                     }
                 }
-                if bufs.n_relocs > 0 || bufs.n_unwind > 0 {
-                    let ru_ms = stages::steps_ms(bufs.n_relocs as u64 * 3 + bufs.n_unwind as u64 * 12, 12);
-                    let b = ctx.begin_batch()?;
-                    self.encode(ctx, m, &bufs, Stage::Reloc, &b)?;
-                    self.encode(ctx, m, &bufs, Stage::Unwind, &b)?;
-                    submit("cg_reloc_unwind", ru_ms, b)?;
+                if bufs.n_relocs > 0 {
+                    let r_cap = stages::chunk_cap(budget, 3, 12);
+                    let mut lo = 0usize;
+                    while lo < bufs.n_relocs {
+                        let hi = (lo + r_cap).min(bufs.n_relocs);
+                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 3, 12);
+                        let b = ctx.begin_batch()?;
+                        self.encode_reloc_range(ctx, m, &bufs, lo, hi - lo, &b);
+                        submit("cg_reloc", cb_ms, b)?;
+                        lo = hi;
+                    }
+                }
+                if bufs.n_unwind > 0 {
+                    let u_cap = stages::chunk_cap(budget, 12, 12);
+                    let mut lo = 0usize;
+                    while lo < bufs.n_unwind {
+                        let hi = (lo + u_cap).min(bufs.n_unwind);
+                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 12, 12);
+                        let b = ctx.begin_batch()?;
+                        self.encode_unwind_range(ctx, &bufs, lo, hi - lo, &b);
+                        submit("cg_unwind", cb_ms, b)?;
+                        lo = hi;
+                    }
                 }
                 if bufs.out_pages > 0 {
                     let s_cap = stages::chunk_cap(budget, 66, 66);

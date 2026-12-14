@@ -1646,7 +1646,19 @@ fn multi_command_buffer_chunked_gpu_matches_cpu_twin() {
     let (ok, out) = run(&gp);
     assert!(ok && out == demos::tree_expected(50_000), "chunk_tree_strip: ok={ok} out={out:?}");
 
-    // 2. Unwind LSDAs + far-call pre-measure probe under tight chunk budget.
+    // 2. Ultra-tight budget (0.25 ms < cg_scan 0.67 ms) forcing chunked page-aligned GPU scan + `cg_add_u32`!
+    let (be_scan, _) = Backend::new(&mut ctx, None).unwrap();
+    let be_scan = be_scan.chunk_budget_ms(0.25);
+    let (gp, cp) = (format!("{g}/chunk_tree_scan"), format!("{c}/chunk_tree_scan"));
+    let gtm = be_scan.compile(&ctx, &tree, &gp, true).unwrap();
+    cpu.compile(&tree, &cp).unwrap();
+    assert!(gtm.worst_ms <= 0.26, "expected chunked-scan CB worst_ms <= 0.26, got {}", gtm.worst_ms);
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "chunk_tree_scan: GPU != CPU");
+    assert!(codesign_ok(&gp), "chunk_tree_scan: codesign");
+    let (ok, out) = run(&gp);
+    assert!(ok && out == demos::tree_expected(50_000), "chunk_tree_scan: ok={ok} out={out:?}");
+
+    // 3. Unwind LSDAs + far-call pre-measure probe under tight chunk budget (also exercises chunked `cg_unwind`).
     let (be_far, _) = Backend::new(&mut ctx, None).unwrap();
     let be_far = be_far.far_call_threshold(10).chunk_budget_ms(0.25);
     let cpu_far = CpuBackend::new().far_call_threshold(10);
@@ -1655,4 +1667,143 @@ fn multi_command_buffer_chunked_gpu_matches_cpu_twin() {
     be_far.compile(&ctx, &lp, &gp, true).unwrap();
     cpu_far.compile(&lp, &cp).unwrap();
     assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "chunk_lp_far: GPU != CPU");
+}
+
+/// `FLAG_DEAD_D = 0x8000` single-use dead-store elision across `S_A` (`OP_ICMP_ULT -> OP_JMPZ`), `S_B`
+/// (`OP_CONST -> OP_ADD`), and `x9` (`OP_PTRIDX -> OP_LOAD`/`OP_STORE`, chained `OP_PTRIDX -> OP_LOAD -> OP_ADDI ->
+/// OP_RETI`), plus defensive alias guards (`OP_ADD(x, x)` and `OP_STORE(d=p, a=p)`): must shrink `.text`, stay
+/// byte-identical between GPU and CPU (whole and stripped), and execute accurately.
+#[test]
+fn flag_dead_d_elides_stores_across_sa_sb_x9_and_matches_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::{
+        FLAG_DEAD_D, OP_ADD, OP_ADDI, OP_CONST, OP_FRAMEADDR, OP_ICMP_ULT, OP_JMP_EQ, OP_LOAD, OP_PTRIDX, TY_I8,
+        TY_I32, TY_I64, TY_PTR,
+    };
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let f_load_inc = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // `f_load_inc(base: *const u64, idx: u64) -> u64`: `*(base + idx * 8) + 1` with `FLAG_DEAD_D` on every temp ->
+    // 0 intermediate stack stores, 0 intermediate stack loads!
+    {
+        let mut b = FuncBuilder::new(&mut m, f_load_inc, 0);
+        let base = b.param(TY_PTR, 0);
+        let idx = b.param(TY_I64, 1);
+        let p = b.slot(TY_PTR);
+        b.op(OP_PTRIDX, TY_I64, 3 | FLAG_DEAD_D, p, base, idx); // skip_store (-1)
+        let v = b.slot(TY_I64);
+        b.op(OP_LOAD, TY_I64, FLAG_DEAD_D, v, p, 0); // mov x9, x0 + skip_store (-1)
+        let out = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, FLAG_DEAD_D, out, v, 1); // skip_first (-1) + skip_store (-1)
+        b.ret_val(TY_I64, out); // skip_first (-1)
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        // 1. `OP_ICMP_ULT (FLAG_DEAD_D) -> OP_JMPZ`: elides BOTH `strb w0` (-1) and `ldrb w0` (-1)!
+        let a = b.konst_new(TY_I64, 7);
+        let c = b.konst_new(TY_I64, 20);
+        let cmp_s = b.slot(TY_I8);
+        b.op(OP_ICMP_ULT, TY_I64, FLAG_DEAD_D, cmp_s, a, c);
+        b.jmp_z(cmp_s, trap);
+
+        // 2. `OP_CONST (FLAG_DEAD_D) -> OP_ADD` (`S_B` forwarding): elides `OP_CONST`'s `str x0` (-1) + `mov x1, x0`!
+        let k35 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I64, FLAG_DEAD_D, k35, 35, 0);
+        let sum = b.bin_new(OP_ADD, TY_I64, a, k35); // 7 + 35 = 42
+        let want42 = b.konst_new(TY_I64, 42);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, sum, want42, ok1);
+        b.br(trap);
+        b.place(ok1);
+
+        // 3. `OP_PTRIDX (FLAG_DEAD_D) -> OP_STORE` (`mov x9, x0`, skip_store -1), then call `f_load_inc` -> 43!
+        let arr = b.slot_bytes(32, 8);
+        let base_p = b.slot(TY_PTR);
+        b.frame_addr(base_p, arr);
+        let idx2 = b.konst_new(TY_I64, 2);
+        let elem_p = b.slot(TY_PTR);
+        b.op(OP_PTRIDX, TY_I64, 3 | FLAG_DEAD_D, elem_p, base_p, idx2);
+        b.store(TY_I64, elem_p, sum, 0); // `sum != elem_p` -> skips `OP_PTRIDX`'s store!
+        let got43 = b.call(f_load_inc, &[(TY_PTR, base_p), (TY_I64, idx2)], Some(TY_I64)).unwrap();
+        let want43 = b.konst_new(TY_I64, 43);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got43, want43, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        // 4. Negative guard: `FLAG_DEAD_D` on `OP_ADD -> OP_ADD(x, x)` must NOT drop `str x0` (read twice!).
+        let x = b.konst_new(TY_I64, 999);
+        b.op(OP_ADD, TY_I64, FLAG_DEAD_D, x, a, c); // 27; MUST keep `str x0, [sp, #x]`!
+        let x2 = b.bin_new(OP_ADD, TY_I64, x, x); // 54
+        let want54 = b.konst_new(TY_I64, 54);
+        let ok3 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, x2, want54, ok3);
+        b.br(trap);
+        b.place(ok3);
+
+        // 5. Negative guard: `FLAG_DEAD_D` on `OP_FRAMEADDR -> OP_STORE(d=p, a=p)` must NOT drop `str x0`!
+        let self_slot = b.slot(TY_PTR);
+        let self_p = b.konst_new(TY_PTR, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, self_p, self_slot, 0); // MUST keep `str x0, [sp, #self_p]`!
+        b.store(TY_PTR, self_p, self_p, 0); // stores `&self_slot` into `self_slot`
+        let loaded_p = b.slot(TY_PTR);
+        b.load(TY_PTR, loaded_p, self_p, 0);
+        let ok4 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, loaded_p, self_p, ok4);
+        b.br(trap);
+        b.place(ok4);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let raw_words: u32 = {
+        let sc = StencilCheck::new();
+        m.ops().iter().map(|op| sc.op_words(op)).sum()
+    };
+    let (g, c) = dirs();
+    let tm = cpu.compile(&m, &format!("{c}/dead_d_ref")).unwrap();
+    let actual_words = (tm.text_bytes / 4) as u32;
+    // f_load_inc (-5) + icmp->jmpz (-2) + const->add (-1) + ptridx->store (-1) + x->x2 (-1) + rc->ret (-2) = -12
+    assert!(
+        actual_words + 12 <= raw_words,
+        "expected >= 12 words elided via FLAG_DEAD_D + forwarding, got raw={raw_words} actual={actual_words}"
+    );
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "dead_d_whole").expect("dead_d_whole compiles");
+    assert!(codesign_ok(&path), "dead_d_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "dead_d_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/dead_d_strip"), format!("{c}/dead_d_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "dead_d_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "dead_d_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "dead_d_strip: ok={ok} out={out:?}");
 }

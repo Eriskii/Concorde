@@ -60,10 +60,12 @@ impl Default for PoolConfig {
     }
 }
 
-/// Short spin-before-park window for primary multi-core pools (`> 4` threads and not `beside`), eliminating 60–300 us
-/// kernel park/unpark wakeup latency across back-to-back CPU waves while dropping to 0% CPU after 180 us idle. Small
-/// pools (`<= 4` threads, e.g. concurrent Cargo `build_script_build`s) and `beside` pools park immediately.
-const ACTIVE_SPIN: Duration = Duration::from_micros(180);
+/// Brief spin-before-park window for primary multi-core pools (`> 4` threads and not `beside`): spins for up to 15 us,
+/// yields once if still under 25 us, then parks — catching tight back-to-back CPU waves without preempting concurrent
+/// Metal or helper threads. Small pools (`<= 4` threads, e.g. Cargo `build_script_build`s) and `beside` pools park
+/// immediately.
+const ACTIVE_SPIN: Duration = Duration::from_micros(25);
+const ACTIVE_PAUSE: Duration = Duration::from_micros(15);
 
 fn default_spin(threads: usize) -> Duration {
     if threads > 4 && !crate::qos::is_beside() { ACTIVE_SPIN } else { Duration::ZERO }
@@ -366,6 +368,7 @@ fn worker(s: Arc<Shared>, id: usize) {
     let mut seen = 0u64;
     let mut idle_since = Instant::now();
     let mut spins = 0u32;
+    let mut yielded = false;
     let mut idle = crate::trace::Idle::pool(s.cfg.name);
     loop {
         let g = s.generation.load(Ordering::Acquire);
@@ -376,28 +379,41 @@ fn worker(s: Arc<Shared>, id: usize) {
             idle_since = Instant::now();
             idle = crate::trace::Idle::pool(s.cfg.name);
             spins = 0;
+            yielded = false;
             continue;
         }
         if s.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        // Spin (CPU pauses only: a yield is a system call, and yielding idle workers were 40-50% of the process's
-        // system time) for `spin`, reading the clock every 64 pauses, then park. During GPU boot (`!boot_done()`),
-        // utility-class workers park immediately so they never contend with Metal device creation.
+        // Pause up to `min(spin_budget, 15 us)` (reading the clock every 64 pauses), yield once before parking if
+        // still within `spin_budget` (25 us), then park. During GPU boot (`!boot_done()`), utility-class workers park
+        // immediately so they never contend with Metal device creation.
         spins = spins.wrapping_add(1);
+        if !spins.is_multiple_of(64) {
+            std::hint::spin_loop();
+            continue;
+        }
         let spin_budget =
             if s.cfg.qos == Some(Qos::Utility) && !crate::qos::boot_done() { Duration::ZERO } else { s.cfg.spin };
-        if !spins.is_multiple_of(64) || (spin_budget > Duration::ZERO && idle_since.elapsed() < spin_budget) {
-            std::hint::spin_loop();
-        } else {
-            // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
-            // timeout is only a safety net.
-            s.parked[id].store(true, Ordering::SeqCst);
-            if s.generation.load(Ordering::SeqCst) == seen && !s.shutdown.load(Ordering::SeqCst) {
-                std::thread::park_timeout(Duration::from_millis(10));
+        if spin_budget > Duration::ZERO {
+            let elapsed = idle_since.elapsed();
+            if elapsed < spin_budget.min(ACTIVE_PAUSE) {
+                std::hint::spin_loop();
+                continue;
             }
-            s.parked[id].store(false, Ordering::SeqCst);
+            if !yielded && elapsed < spin_budget {
+                yielded = true;
+                std::thread::yield_now();
+                continue;
+            }
         }
+        // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
+        // timeout is only a safety net.
+        s.parked[id].store(true, Ordering::SeqCst);
+        if s.generation.load(Ordering::SeqCst) == seen && !s.shutdown.load(Ordering::SeqCst) {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        s.parked[id].store(false, Ordering::SeqCst);
     }
 }
 

@@ -25,6 +25,10 @@ pub fn proj<T: Big<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P
 pub fn projh<T: Sub<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19, Name = u16>, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19>() {}
 pub type Al<T, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19> = W<<T as Big<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19>>::Name>;
 pub fn al<T: Big<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19>, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19>(x: Al<T, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15, P16, P17, P18, P19>) {}
+pub trait TryInto<T> { type Error; }
+pub trait TryConv { fn try_conv<T>(self) -> Self::Error where Self: TryInto<T>; }
+pub struct Boxed<X>(X);
+impl<X> Boxed<X> { pub fn err<T>(self) -> Self::Error where Self: TryInto<T> { loop {} } }
 "#;
 
 /// Every shorthand W node's alias type against the twin's, and the static kid counts with their row room.
@@ -64,6 +68,8 @@ fn twenty_arguments() {
         ("sh::Own::own", format!("-> <Self as sh::Own<{refa}>>::Name")),
         ("sh::Own::gen", format!("-> <Self as sh::Own<{refa}>>::Name")),
         ("sh::Nine::get", "-> <Self as sh::Nine<A0, A1, A2, A3, A4, A5, A6, A7, A8>>::Name".to_string()),
+        ("sh::TryConv::try_conv", "-> <Self as sh::TryInto<T>>::Error".to_string()),
+        ("sh::{impl#0}::err", "-> <sh::Boxed<X> as sh::TryInto<T>>::Error".to_string()),
     ] {
         let line = find(&format!("\t{name}\t"));
         assert!(line.contains(&want), "{name}: {line}\n  want {want}");

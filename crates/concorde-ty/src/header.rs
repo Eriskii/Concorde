@@ -19,6 +19,22 @@ pub fn msl_header_with(opts: &FuelOpts) -> String {
     def("ATTR_TARGET_FEATURE", attr::TARGET_FEATURE as u64);
     def("SYM_TRUE", concorde_lex::sym::KW_TRUE as u64);
     def("SYM_FALSE", concorde_lex::sym::KW_FALSE as u64);
+    for (n, v) in [
+        ("I8", concorde_lex::sym::S_I8),
+        ("I16", concorde_lex::sym::S_I16),
+        ("I32", concorde_lex::sym::S_I32),
+        ("I64", concorde_lex::sym::S_I64),
+        ("I128", concorde_lex::sym::S_I128),
+        ("ISIZE", concorde_lex::sym::S_ISIZE),
+        ("U8", concorde_lex::sym::S_U8),
+        ("U16", concorde_lex::sym::S_U16),
+        ("U32", concorde_lex::sym::S_U32),
+        ("U64", concorde_lex::sym::S_U64),
+        ("U128", concorde_lex::sym::S_U128),
+        ("USIZE", concorde_lex::sym::S_USIZE),
+    ] {
+        def(&format!("SYM_{n}"), v as u64);
+    }
     def("CONST_TAG", CONST_TAG as u64);
     def("EMPTY_LIST", EMPTY_LIST as u64);
     for (i, n) in tk::NAMES.iter().enumerate().skip(1) {

@@ -83,6 +83,8 @@ fn world(graph: &Graph, pms: &[usize], host: &Graph, root: Manifest, dir: &Path)
             m.externs.clear();
             m.search.clear();
             m.link.clear();
+            m.framework_search.clear();
+            m.frameworks.clear();
             at[i] = Some(libs.len());
             stubs.push((libs.len(), j));
             libs.push((m, vec![]));

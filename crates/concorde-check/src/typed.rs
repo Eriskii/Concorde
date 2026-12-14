@@ -321,7 +321,10 @@ impl Chk<'_> {
                     if self.kind(t) == tk::NEVER
                         && let Some(&to) = self.never_to.get(&(g as u32))
                     {
-                        t = self.resolve(to);
+                        let r = self.resolve(to);
+                        if !self.is_infer(r) {
+                            t = r;
+                        }
                     }
                     let t = self.norm_now(bi, t);
                     let t = cc.complete(&mut self.s.tcx, t);

@@ -16,8 +16,8 @@ const CHUNK: usize = 8192;
 /// Fewer chunks than this are scanned on the calling thread.
 const PAR_CHUNKS: usize = 4;
 
-/// Subtrees stripped by `#[cfg]` (node ranges) and the errors found, for one chunk.
-type CfgResult = (Vec<(u32, u32)>, Vec<Diag>);
+/// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, and classified events for one chunk.
+type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>);
 
 #[derive(Clone, Copy)]
 enum Ev {
@@ -99,28 +99,34 @@ impl Expander {
                 }
             }
             let n = chunks.len();
-            // Phase 1: cfg. Chunks list the subtrees to strip, in node order.
-            let kills: Vec<Mutex<CfgResult>> = (0..n).map(|_| Mutex::new(Default::default())).collect();
+            // Fused cfg + classify pass: one memory sweep over the arena chunks. Any events whose nodes (or derive
+            // attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` is updated.
+            let results: Vec<Mutex<ScanResult>> = (0..n).map(|_| Mutex::new(Default::default())).collect();
             self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
-                *kills[c].lock().unwrap() = self.cfg_chunk(chunks[c].0, chunks[c].1);
+                *results[c].lock().unwrap() = self.scan_chunk(chunks[c].0, chunks[c].1);
             });
-            for m in kills {
-                let (ks, ds) = m.into_inner().unwrap();
-                // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
-                // even wrap.
-                let len = self.dead.len();
-                for (a, b) in ks {
-                    let a = (a as usize).min(len);
-                    self.dead[a..(b as usize).clamp(a, len)].fill(1);
+            let mut any_kills = false;
+            let mut evs: Vec<(u32, Ev)> = vec![];
+            for m in results {
+                let (ks, ds, es) = m.into_inner().unwrap();
+                if !ks.is_empty() {
+                    any_kills = true;
+                    // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
+                    // even wrap.
+                    let len = self.dead.len();
+                    for (a, b) in ks {
+                        let a = (a as usize).min(len);
+                        self.dead[a..(b as usize).clamp(a, len)].fill(1);
+                    }
                 }
                 self.diags.extend(ds);
+                evs.extend(es);
             }
-            // Phase 2: classify.
-            let evs: Vec<Mutex<Vec<(u32, Ev)>>> = (0..n).map(|_| Mutex::new(vec![])).collect();
-            self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
-                *evs[c].lock().unwrap() = self.classify_chunk(chunks[c].0, chunks[c].1);
-            });
-            let evs: Vec<(u32, Ev)> = evs.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+            if any_kills {
+                evs.retain(|&(i, ev)| {
+                    self.dead[i as usize] == 0 && (!matches!(ev, Ev::Derive) || self.has_derive(i as usize))
+                });
+            }
             // Macro definitions compile independently; they are added in node order.
             let mut decl_of: Vec<Option<MacroDecl>> =
                 evs.iter().filter(|e| matches!(e.1, Ev::Macro)).map(|e| self.macro_decl(e.0 as usize)).collect();
@@ -163,55 +169,67 @@ impl Expander {
         slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
     }
 
-    /// Subtrees stripped by `#[cfg]` attributes among nodes `lo..hi`, and the errors found.
-    fn cfg_chunk(&self, lo: usize, hi: usize) -> CfgResult {
-        let (mut kills, mut diags) = (vec![], vec![]);
+    /// Fused `#[cfg]` evaluation and node classification over `lo..hi`, in node order.
+    fn scan_chunk(&self, lo: usize, hi: usize) -> ScanResult {
+        let (mut kills, mut diags, mut evs) = (vec![], vec![], vec![]);
+        let a = &self.arena;
         for i in lo..hi {
-            if self.arena.kind(i) != k::ATTR || self.dead[i] != 0 {
+            if self.dead[i] != 0 {
                 continue;
             }
-            // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]` attribute
-            // its matcher saw (`round::docs_as_attrs`; its `doc` spans the comment, whether the `#[..]` around it
-            // came from the call or from the macro's `#[$m]`): inert, and as a doc comment it made no node, so it is
-            // dropped again (an item of 150 such attributes ran the resolver's attribute scan out of fuel, and the
-            // front redid its resolution).
-            if self.arena.payload[i] == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
-                kills.push((i as u32, (i + self.arena.size[i] as usize) as u32));
-                continue;
-            }
-            let p = self.arena.payload[i];
-            if (p == concorde_lex::sym::S_TEST || p == self.names.bench) && self.test_attr_strips(i) {
-                // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`
-                // returns nothing unless the crate is built with `--test`): num-bigint's `#[test] fn test_u32_u128`
-                // calls a fn that only `cfg(test)` declares.
-                let item = self.arena.parent[i];
-                kills.push((item, self.arena.end(item as usize) as u32));
-                continue;
-            }
-            if p != self.names.cfg {
-                continue;
-            }
-            let (clo, chi) = self.attr_content(i);
-            // `cfg ( pred )`
-            if chi <= clo + 2 {
-                continue;
-            }
-            let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
-            let cr = self.crate_of(i as u32) as usize;
-            match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
-                Ok(false) => {
-                    let (target, end) = self.cfg_target(i);
-                    // A false `#![cfg]` of a crate root empties the crate (rustc keeps the crate, without items or
-                    // attributes); of a module file, it removes the module.
-                    let crate_root =
-                        self.arena.kind(target) == k::FILE && self.root_crate.contains_key(&(target as u32));
-                    kills.push((target as u32 + crate_root as u32, end as u32));
+            match a.kind(i) {
+                k::ATTR => {
+                    // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]`
+                    // attribute its matcher saw (`round::docs_as_attrs`; its `doc` spans the comment, whether the
+                    // `#[..]` around it came from the call or from the macro's `#[$m]`): inert, and as a doc comment it
+                    // made no node, so it is dropped again (an item of 150 such attributes ran the resolver's attribute
+                    // scan out of fuel, and the front redid its resolution).
+                    let p = a.payload[i];
+                    if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
+                        kills.push((i as u32, (i + a.size[i] as usize) as u32));
+                    } else if (p == concorde_lex::sym::S_TEST || p == self.names.bench) && self.test_attr_strips(i) {
+                        // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`
+                        // returns nothing unless the crate is built with `--test`): num-bigint's `#[test] fn
+                        // test_u32_u128` calls a fn that only `cfg(test)` declares.
+                        let item = a.parent[i];
+                        kills.push((item, a.end(item as usize) as u32));
+                    } else if p == self.names.cfg {
+                        let (clo, chi) = self.attr_content(i);
+                        // `cfg ( pred )`
+                        if chi > clo + 2 {
+                            let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+                            let cr = self.crate_of(i as u32) as usize;
+                            match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
+                                Ok(false) => {
+                                    let (target, end) = self.cfg_target(i);
+                                    // A false `#![cfg]` of a crate root empties the crate (rustc keeps the crate,
+                                    // without items or attributes); of a module file, it removes the module.
+                                    let crate_root =
+                                        a.kind(target) == k::FILE && self.root_crate.contains_key(&(target as u32));
+                                    kills.push((target as u32 + crate_root as u32, end as u32));
+                                }
+                                Ok(true) => {}
+                                Err(e) => diags.push(Diag { node: i as u32, msg: format!("cfg: {}", e.0) }),
+                            }
+                        }
+                    }
                 }
-                Ok(true) => {}
-                Err(e) => diags.push(Diag { node: i as u32, msg: format!("cfg: {}", e.0) }),
+                k::MACRO_RULES | k::MACRO2 => evs.push((i as u32, Ev::Macro)),
+                k::MACRO_CALL => evs.push((i as u32, Ev::Call)),
+                k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO => evs.push((i as u32, Ev::Body)),
+                k::STRUCT | k::ENUM | k::UNION => {
+                    if self.has_derive(i) {
+                        evs.push((i as u32, Ev::Derive));
+                    }
+                }
+                k::MOD if !a.children(i).any(|c| a.kind(c) == k::ITEM_LIST) => evs.push((i as u32, Ev::Link)),
+                k::E_PAREN | k::TY_PAREN if self.toks.flags[a.tok_lo[i] as usize] & F_INVIS != 0 => {
+                    evs.push((i as u32, Ev::Invis))
+                }
+                _ => {}
             }
         }
-        (kills, diags)
+        (kills, diags, evs)
     }
 
     /// Whether token `t` is the `doc` of a doc comment written as an attribute (`desugar_docs`: its span is the
@@ -225,32 +243,5 @@ impl Expander {
             let s = self.src.text(lo, hi);
             s.starts_with(b"///") || s.starts_with(b"//!") || s.starts_with(b"/**") || s.starts_with(b"/*!")
         }
-    }
-
-    /// What `scan` would do for nodes `lo..hi`, as events in node order.
-    fn classify_chunk(&self, lo: usize, hi: usize) -> Vec<(u32, Ev)> {
-        let mut v = vec![];
-        let a = &self.arena;
-        for i in lo..hi {
-            if self.dead[i] != 0 {
-                continue;
-            }
-            match a.kind(i) {
-                k::MACRO_RULES | k::MACRO2 => v.push((i as u32, Ev::Macro)),
-                k::MACRO_CALL => v.push((i as u32, Ev::Call)),
-                k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO => v.push((i as u32, Ev::Body)),
-                k::STRUCT | k::ENUM | k::UNION => {
-                    if self.has_derive(i) {
-                        v.push((i as u32, Ev::Derive));
-                    }
-                }
-                k::MOD if !a.children(i).any(|c| a.kind(c) == k::ITEM_LIST) => v.push((i as u32, Ev::Link)),
-                k::E_PAREN | k::TY_PAREN if self.toks.flags[a.tok_lo[i] as usize] & F_INVIS != 0 => {
-                    v.push((i as u32, Ev::Invis))
-                }
-                _ => {}
-            }
-        }
-        v
     }
 }

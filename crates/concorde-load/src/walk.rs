@@ -38,7 +38,7 @@ impl SymSpans<'_> {
                 let k = &keys[(s - LOCAL_TAG) as usize];
                 std::borrow::Cow::Borrowed(&src[k.lo as usize..(k.lo + k.len) as usize])
             }
-            SymSpans::Table(_) => std::borrow::Cow::Owned(concorde_lex::sym::PRESEEDED[s as usize].as_bytes().to_vec()),
+            SymSpans::Table(_) => std::borrow::Cow::Borrowed(concorde_lex::sym::PRESEEDED[s as usize].as_bytes()),
         }
     }
 }

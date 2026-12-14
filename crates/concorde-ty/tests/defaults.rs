@@ -36,6 +36,16 @@ pub struct Table<const L: usize> {}
 pub type DefaultImpl = Table<1>;
 pub struct Crc<W, I = DefaultImpl>(W, I);
 pub fn crc_default(x: Crc<u32>) {}
+pub struct Opt {}
+pub struct Operator<const C1: char, const C2: char = '\0', const C3: char = '\0', const C4: char = '\0'> {}
+pub type Comma = Operator<','>;
+pub struct DelimitedVec<T, D, P = Opt, const MIN: usize = 0, const MAX: usize = { usize::MAX }>(T, D, P);
+pub type CommaDelimitedVec<T, P = Opt, const MIN: usize = 0, const MAX: usize = { usize::MAX }> = DelimitedVec<T, Comma, P, MIN, MAX>;
+pub struct RangedU8<const MIN: u8, const MAX: u8> {}
+pub struct RangedI8<const MIN: i8, const MAX: i8> {}
+pub fn unsynn_default(x: CommaDelimitedVec<u32>) {}
+pub fn deranged_u8(x: RangedU8<1, { u8::MAX }>) {}
+pub fn deranged_i8(x: RangedI8<{ i8::MIN }, { i8::MAX }>) {}
 "#;
 
 #[test]
@@ -68,6 +78,12 @@ fn defaults_read_the_use_sites_arguments() {
         ("fcm", "fn(defaults::Fc<M, [u8; M]>)"),
         ("fcx", "fn(defaults::Fc<3, u16>)"),
         ("crc_default", "fn(defaults::Crc<u32, defaults::Table<1>>)"),
+        (
+            "unsynn_default",
+            "fn(defaults::DelimitedVec<u32, defaults::Operator<44, 0, 0, 0>, defaults::Opt, 0, 18446744073709551615>)",
+        ),
+        ("deranged_u8", "fn(defaults::RangedU8<1, 255>)"),
+        ("deranged_i8", "fn(defaults::RangedI8<18446744073709551488, 127>)"),
     ];
     for (name, ty) in want {
         let line = sig(name);

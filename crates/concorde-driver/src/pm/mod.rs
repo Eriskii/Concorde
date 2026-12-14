@@ -374,6 +374,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
         m.externs.clear();
         m.search.clear();
         m.link.clear();
+        m.framework_search.clear();
+        m.frameworks.clear();
         graph.deps[i].clear();
     }
     let remap = prune(graph);

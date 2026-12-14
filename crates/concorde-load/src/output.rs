@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// Virtual-memory reservations. Untouched pages cost nothing, so these are generous; exceeding one is an error
 /// that names it (never a silent cap).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     pub src_bytes: usize,
     pub tokens: usize,

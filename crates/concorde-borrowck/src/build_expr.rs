@@ -332,6 +332,7 @@ impl B<'_, '_> {
                     self.goto(cont);
                     self.goto(ret);
                     self.enter(ret);
+                    self.kill_open_stmt_temps(n);
                     self.kill_scopes_above(depth, n);
                     self.goto(exit);
                     self.enter(cont);
@@ -415,7 +416,9 @@ impl B<'_, '_> {
         for &(v, _) in extra {
             self.use_val(v, n);
         }
-        if let Some(d) = def {
+        let n_live = inputs.iter().filter(|&&v| v != NONE).count();
+        let may_flow = (n_live >= 1 && r != NONE) || n_live >= 2;
+        if may_flow && let Some(d) = def {
             let (ar, w, e24) = (self.cx.ar, self.cx.w, self.edition_2024);
             let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
             let ed = self.cx.f.crate_edition.get(krate as usize).map_or(e24, |&e| e >= 2024);
@@ -424,16 +427,19 @@ impl B<'_, '_> {
             let args = tb.callee.get(&n).or_else(|| self.kids(n).first().and_then(|c| tb.callee.get(c)));
             let args: &[u32] = args.map_or(&[], |a| a.1.as_slice());
             for (&[i, sb, dst, db], cond) in sig.flows.iter().zip(&sig.conds) {
+                let Some(&src) = inputs.get(i as usize) else { continue };
+                if src == NONE {
+                    continue;
+                }
+                let target = if dst == OUT { r } else { inputs.get(dst as usize).copied().unwrap_or(NONE) };
+                if target == NONE {
+                    continue;
+                }
                 // A flow only through type parameters instantiated with types that hold no region carries nothing.
                 if !cond.is_empty() && !args.is_empty() && !cond.iter().any(|&p| self.param_carries(d, p, args)) {
                     continue;
                 }
-                let Some(&src) = inputs.get(i as usize) else { continue };
-                if dst == OUT {
-                    self.flow(src, sb, r, db);
-                } else if let Some(&to) = inputs.get(dst as usize) {
-                    self.flow(src, sb, to, db);
-                }
+                self.flow(src, sb, target, db);
             }
         }
         let _ = extra;
@@ -571,7 +577,7 @@ impl B<'_, '_> {
         let by_ref = match (&recv.k, callee) {
             (OpK::P(_), Some((d, args))) => {
                 let (ar, w) = (self.cx.ar, self.cx.w);
-                let sr = self.sigs.get(ar, w, *d, || true).self_ref;
+                let sr = self.sigs.map.get(d).map(|s| s.self_ref).unwrap_or_else(|| crate::sig::self_ref_of(ar, w, *d));
                 // (A trait method's first argument is `Self`.)
                 let in_trait = self.cx.w.kind(self.cx.w.parent(*d)) == dk::TRAIT;
                 let self_arg = if in_trait { args.first().map_or(0, |&a| self.cx.tys.kind(a)) } else { 0 };

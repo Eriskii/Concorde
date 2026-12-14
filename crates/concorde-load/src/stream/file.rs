@@ -333,14 +333,14 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
     let clean_trees = trees.perfect && trees.err == NONE;
     let walk = |lw: &mut LoadWorker| -> Result<(bool, Shape, Vec<u32>), StreamError> {
         let t2 = Tick::now();
-        let d = w.discover(clean_trees);
+        let mut d = w.discover(clean_trees);
         let t3 = Tick::now();
         lw.busy.walk += t3.since(t2);
         let (kids, includes) = w.children(&d);
         let t4 = Tick::now();
         lw.busy.kids += t4.since(t3);
         // The shape of the walk on tokens stays for the check after parsing; the walk's result goes to the graph.
-        let (clean, sig, candidates) = (d.clean, Shape::of(&d.found, w.used(&d.sites)), d.candidates.clone());
+        let (clean, sig, candidates) = (d.clean, Shape::of(&d.found, w.used(&d.sites)), std::mem::take(&mut d.candidates));
         w.hand_over(d, kids, includes).map_err(|e| {
             // More files than the table holds: the level-by-level loader has no such limit.
             if e.starts_with("too many files") { StreamError::Mismatch(e) } else { StreamError::Fail(e) }

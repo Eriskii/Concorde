@@ -82,7 +82,7 @@ impl Early {
         copies: &[(u32, Option<(u32, u32)>)],
         room: Option<crate::adapt::Room>,
         deferred: Option<crate::deferred::Deferred>,
-    ) -> Result<(usize, Vec<SynError>, EarlyStats), String> {
+    ) -> Result<(usize, Vec<u32>, Vec<SynError>, EarlyStats), String> {
         let n = st.order.len();
         let end = |i: usize| if i + 1 < n { st.starts[i + 1] } else { st.hi as u32 };
         // Which piece comes from where: `(0, early piece)`, `(1, late piece on the GPU)`, `(2, late piece on the CPU)` or
@@ -215,9 +215,9 @@ impl Early {
         if let Some(r) = room {
             r.join();
         }
-        let base = assemble(ex, st, &src, &parts, &[be, bg, bc, bd]);
+        let (base, first_roots) = assemble(ex, st, &src, &parts, &[be, bg, bc, bd]);
         es.assemble_ms = assemble_early + t.elapsed().as_secs_f64() * 1e3;
-        Ok((base, errors(st, &src, &parts), es))
+        Ok((base, first_roots, errors(st, &src, &parts), es))
     }
 }
 
@@ -401,15 +401,26 @@ impl<'a> Part<'a> {
         if n == 0 || pieces == 0 {
             return vec![(0, 0); pieces];
         }
-        let piece_of = |i: usize| self.at.partition_point(|&s| s <= tok_lo[i]).saturating_sub(1).min(pieces - 1);
+        let piece_of = |cur: &mut usize, tok: u32| -> usize {
+            if self.at[*cur] <= tok {
+                while *cur + 1 < pieces && self.at[*cur + 1] <= tok {
+                    *cur += 1;
+                }
+            } else {
+                *cur = self.at.partition_point(|&s| s <= tok).saturating_sub(1).min(pieces - 1);
+            }
+            *cur
+        };
         // Per range of nodes, the first root of each piece met in it (pieces come in node order).
         let ranges = n.div_ceil(BLOCKS_RANGE);
         let firsts: Vec<std::sync::Mutex<Vec<(usize, u32)>>> = (0..ranges).map(|_| Default::default()).collect();
         pool.for_each_claimed(ranges, 2, |r| {
             let mut out = vec![];
             let lo = r * BLOCKS_RANGE;
-            for (i, _) in parent[lo..(lo + BLOCKS_RANGE).min(n)].iter().enumerate().filter(|x| *x.1 == NONE) {
-                let p = piece_of(lo + i);
+            let hi = (lo + BLOCKS_RANGE).min(n);
+            let mut cur = self.at.partition_point(|&s| s <= tok_lo[lo]).saturating_sub(1).min(pieces - 1);
+            for (i, _) in parent[lo..hi].iter().enumerate().filter(|x| *x.1 == NONE) {
+                let p = piece_of(&mut cur, tok_lo[lo + i]);
                 if out.last().is_none_or(|&(q, _)| q != p) {
                     out.push((p, (lo + i) as u32));
                 }
@@ -443,15 +454,15 @@ impl<'a> Part<'a> {
 const BLOCKS_RANGE: usize = 1 << 16;
 
 /// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces; `blk`:
-/// each part's `Part::blocks`), with token indices moved to the staged range and parents to the new positions; returns
-/// the first new index.
+/// each part's `Part::blocks`), with token indices moved to the staged range, root parents linked directly to
+/// `st.order[i]`, and inner parents shifted to their new positions; returns `(first new index, first root per piece)`.
 fn assemble(
     ex: &mut Expander,
     st: &StagedBodies,
     src: &[(usize, usize)],
     parts: &[Part],
     blk: &[Vec<(u32, u32)>],
-) -> usize {
+) -> (usize, Vec<u32>) {
     let span = concorde_cpu::trace::span("assemble: reserve");
     // Where each piece's nodes go.
     let mut dst = Vec::with_capacity(src.len());
@@ -468,6 +479,8 @@ fn assemble(
         // SAFETY: `total` elements of spare capacity were just reserved past `base`.
         RawSlice::new(unsafe { v.as_mut_ptr().add(base) }, total)
     });
+    let mut first_roots = vec![NONE; src.len()];
+    let roots_out = RawSlice::new(first_roots.as_mut_ptr(), src.len());
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
     const BLOCK: usize = 256;
@@ -476,22 +489,34 @@ fn assemble(
             let (w, p) = src[i];
             let [head, parent, size, tok_lo, tok_hi, payload] = parts[w].cols;
             let (n0, n1) = blk[w][p];
-            // Tokens to global indices, parents to arena indices.
+            let leaf = st.order[i];
+            let mut first_root = NONE;
+            // Tokens to global indices, parents to arena indices (roots directly under their leaf).
             let dt = st.starts[i].wrapping_sub(parts[w].at[p]);
             let dn = ((base + dst[i]) as u32).wrapping_sub(n0);
             for j in n0 as usize..n1 as usize {
                 let d = dst[i] + (j - n0 as usize);
-                let (h, pl) = (head[j], payload[j]);
+                let (h, pl, par) = (head[j], payload[j], parent[j]);
+                let new_par = if par == NONE {
+                    if first_root == NONE {
+                        first_root = (base + d) as u32;
+                    }
+                    leaf
+                } else {
+                    par.wrapping_add(dn)
+                };
                 // SAFETY: piece `i` owns `dst[i]..dst[i] + (n1 - n0)` of the reserved range.
                 unsafe {
                     out[0].set_unchecked(d, h);
-                    out[1].set_unchecked(d, if parent[j] == NONE { NONE } else { parent[j].wrapping_add(dn) });
+                    out[1].set_unchecked(d, new_par);
                     out[2].set_unchecked(d, size[j]);
                     out[3].set_unchecked(d, tok_lo[j].wrapping_add(dt));
                     out[4].set_unchecked(d, tok_hi[j].wrapping_add(dt));
                     out[5].set_unchecked(d, if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl });
                 }
             }
+            // SAFETY: piece `i` owns slot `i` of `first_roots`.
+            unsafe { roots_out.set_unchecked(i, first_root) };
         }
     });
     let a = &mut ex.arena;
@@ -501,7 +526,7 @@ fn assemble(
             v.set_len(base + total);
         }
     }
-    base
+    (base, first_roots)
 }
 
 /// The parse errors of the staged pieces, relative to `st.lo` and named by staged piece, sorted as one parse sorts

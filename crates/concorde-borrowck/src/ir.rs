@@ -197,6 +197,17 @@ pub struct Loan {
     pub slot: u32,
 }
 
+/// Temporary lifetime class of a local (normal binding, block-extended temporary, or statement temporary).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TempKind {
+    #[default]
+    None,
+    /// Block-extended or return-checked temporary: reports E0515 on return, never E0597/E0716.
+    Block,
+    /// Non-extended statement temporary: reports E0515 on return, E0716 if still borrowed at `;`.
+    Stmt,
+}
+
 /// A local: a binding of the body (or the return place).
 #[derive(Clone, Debug)]
 pub struct Local {
@@ -212,8 +223,8 @@ pub struct Local {
     pub param: bool,
     /// Moved out somewhere (then its drop at the scope's end is not counted as a use).
     pub moved: bool,
-    /// Temporary local for a non-promoted rvalue borrow (checked for E0515 only, not E0597).
-    pub temp: bool,
+    /// Temporary local class for a non-promoted rvalue borrow.
+    pub temp: TempKind,
 }
 
 /// A point: `op`, operands, the body node it comes from.

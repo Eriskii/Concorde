@@ -55,7 +55,10 @@ impl B<'_, '_> {
                 k::STMT_LET => self.let_stmt(s)?,
                 k::STMT_SEMI => {
                     if let Some(&e) = self.kids(s).last() {
-                        self.effect(e)?;
+                        self.push_stmt_temps();
+                        let r = self.effect(e);
+                        self.pop_stmt_temps(s);
+                        r?;
                     }
                 }
                 k::STMT_EXPR => {
@@ -63,7 +66,10 @@ impl B<'_, '_> {
                         if last {
                             tail = Some(self.adj(e)?);
                         } else {
-                            self.effect(e)?;
+                            self.push_stmt_temps();
+                            let r = self.effect(e);
+                            self.pop_stmt_temps(s);
+                            r?;
                         }
                     }
                 }
@@ -71,7 +77,10 @@ impl B<'_, '_> {
                     if last {
                         tail = Some(self.adj(s)?);
                     } else {
-                        self.effect(s)?;
+                        self.push_stmt_temps();
+                        let r = self.effect(s);
+                        self.pop_stmt_temps(s);
+                        r?;
                     }
                 }
                 // Items, unexpanded macro statements.
@@ -147,7 +156,18 @@ impl B<'_, '_> {
             }
             return Ok(());
         };
-        let o = self.adj(init)?;
+        let saved_init = self.let_init;
+        self.let_init = init;
+        self.push_stmt_temps();
+        let o = match self.adj(init) {
+            Ok(o) => o,
+            Err(e) => {
+                self.let_init = saved_init;
+                self.pop_stmt_temps(s);
+                return Err(e);
+            }
+        };
+        self.let_init = saved_init;
         if let Some(e) = els {
             self.inspect(&o, s);
             let ok = self.new_block();
@@ -155,11 +175,16 @@ impl B<'_, '_> {
             self.goto(ok);
             self.goto(fail);
             self.enter(fail);
-            self.effect(e)?;
+            if let Err(err) = self.effect(e) {
+                self.pop_stmt_temps(s);
+                return Err(err);
+            }
             self.unreachable();
             self.enter(ok);
         }
-        self.bind_pat(pat, o, true)
+        let r = self.bind_pat(pat, o, true);
+        self.pop_stmt_temps(s);
+        r
     }
 
     /// A shallow read of a scrutinee place (its discriminant).
@@ -403,6 +428,7 @@ impl B<'_, '_> {
                 } else {
                     self.use_val(v, n);
                 }
+                self.kill_open_stmt_temps(n);
                 self.kill_scopes_above(FN_SCOPES, n);
                 let exit = self.ir.exit;
                 self.jump(exit);

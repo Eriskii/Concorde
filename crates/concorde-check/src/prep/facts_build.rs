@@ -127,7 +127,7 @@ pub fn facts(d: &Dump<'_>) -> Facts {
                     }
                 }
             }
-            if def.kind == dk::TY_PARAM
+            if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM)
                 && def.node != NONE
                 && concorde_syntax::ast::flags_of(head[def.node as usize]) & concorde_syntax::ast::F_HAS_DEFAULT != 0
             {
@@ -135,7 +135,12 @@ pub fn facts(d: &Dump<'_>) -> Facts {
                 let mut last = NONE;
                 while ch < end {
                     let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
-                    if (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd) {
+                    let is_default = if def.kind == dk::CONST_PARAM {
+                        kd == concorde_syntax::ast::CONST_ARG
+                    } else {
+                        (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd)
+                    };
+                    if is_default {
                         last = ch;
                     }
                     ch += size[ch as usize].max(1);

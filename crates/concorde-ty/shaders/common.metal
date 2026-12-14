@@ -6,6 +6,7 @@
 #define LK 32u  // width of a predicate list row; the identity lists' average room (mirrors `LK` in lib.rs)
 #define TOK_IDENT 0u
 #define TOK_LIT_INT 2u
+#define TOK_LIT_CHAR 4u
 #define TOK_LIT_STR 6u
 #define TOK_PUNCT 12u
 

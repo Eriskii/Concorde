@@ -193,6 +193,7 @@ pub struct Expander {
     /// was scanned: where a macro name no definition has is looked up (`scope.rs`, `renamed`).
     pub(crate) renames: std::sync::Mutex<scope::Renames>,
     root_crate: concorde_cpu::FxMap<u32, u16>,
+    pub(crate) crate_by_name: concorde_cpu::FxMap<String, u16>,
     by_name: concorde_cpu::FxMap<u32, Vec<u32>>,
     exports: concorde_cpu::FxMap<(u16, u32), u32>,
     pending: Vec<u32>,
@@ -254,6 +255,10 @@ impl Expander {
             bench: find("bench"),
         };
         let root_crate = crates.iter().enumerate().map(|(i, c)| (c.root, i as u16)).collect();
+        let mut crate_by_name = concorde_cpu::FxMap::with_capacity_and_hasher(crates.len(), Default::default());
+        for (i, c) in crates.iter().enumerate() {
+            crate_by_name.entry(c.name.clone()).or_insert(i as u16);
+        }
         let n = arena.len();
         Expander {
             toks,
@@ -287,6 +292,7 @@ impl Expander {
             env_sealed: vec![],
             renames: Default::default(),
             root_crate,
+            crate_by_name,
             by_name: Default::default(),
             exports: Default::default(),
             pending: vec![],
@@ -352,6 +358,7 @@ impl Expander {
             env_sealed: self.env_sealed.clone(),
             renames: Default::default(),
             root_crate: self.root_crate.clone(),
+            crate_by_name: self.crate_by_name.clone(),
             by_name: self.by_name.clone(),
             exports: self.exports.clone(),
             pending: vec![],

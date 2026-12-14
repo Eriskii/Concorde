@@ -323,6 +323,16 @@ impl Chk<'_> {
                     if let Some(pb) = self.xform_matches(item, adj)
                         && let Some(proven) = self.trait_applies(bi, tr, &pb)
                     {
+                        // A trait method matching `&?A` with `Self = ?A` (an unresolved general infer var, e.g.
+                        // `ExactSizeIterator::len` on `content_bytes: &?A` in `alloc::str::join_generic_copy`)
+                        // cannot be picked while `phase < 2`: Phase 1b coercions (`head.copy_from_slice`) may still
+                        // decide `?A = [MaybeUninit<T>]` so inherent `[T]::len` wins, matching the bare-`?A` wait above.
+                        if !proven
+                            && self.phase < 2
+                            && pb.first().is_some_and(|&x| x != UNSET && self.is_unresolved_var(x))
+                        {
+                            return None;
+                        }
                         hits.push((tr, item));
                         if !proven {
                             unproven.push(tr);

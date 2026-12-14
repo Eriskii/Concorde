@@ -70,6 +70,7 @@ fn effective(
 }
 
 /// Applies `cfg_attr` to one node of crate `c` (`head`, `tok_hi` read; `payload`, `tok_lo` rewritten).
+#[inline(always)]
 pub fn row(
     ex: &Expander,
     c: usize,
@@ -82,6 +83,19 @@ pub fn row(
     if head & 0xFFFF != k::ATTR as u32 || *payload != sym::S_CFG_ATTR || (head >> 16) & 1 != 0 {
         return;
     }
+    row_slow(ex, c, tok_hi, payload, tok_lo, st);
+}
+
+#[cold]
+#[inline(never)]
+fn row_slow(
+    ex: &Expander,
+    c: usize,
+    tok_hi: u32,
+    payload: &mut u32,
+    tok_lo: &mut u32,
+    st: &mut CfgAttrStats,
+) {
     st.seen += 1;
     let cx = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms };
     let (lo, hi) = (*tok_lo as usize + 2, tok_hi as usize - 1);

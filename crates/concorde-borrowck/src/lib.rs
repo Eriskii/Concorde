@@ -123,6 +123,10 @@ pub struct Scratch {
 
 /// Checks body `tb` (its index `index` in the run).
 pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats) -> Vec<Error> {
+    if cx.show.is_none() && build::is_trivial_clean(cx, tb, sc) {
+        st.bodies += 1;
+        return vec![];
+    }
     let t0 = cx.timing.then(std::time::Instant::now);
     let built = build::build(cx, tb, sc);
     let t1 = cx.timing.then(std::time::Instant::now);
@@ -272,6 +276,7 @@ pub fn code_name(code: u16) -> &'static str {
         594 => "cannot assign: the place is not mutable",
         596 => "cannot borrow as mutable: the place is not mutable",
         597 => "borrowed value does not live long enough",
+        716 => "temporary value dropped while borrowed",
         _ => "borrow check error",
     }
 }

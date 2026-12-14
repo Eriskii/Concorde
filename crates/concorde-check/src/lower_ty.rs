@@ -66,10 +66,16 @@ impl Chk<'_> {
         let n = self.w.gen_total[def as usize] as usize;
         let mut args: Vec<u32> = Vec::with_capacity(n);
         for i in 0..n {
+            let is_const = self.is_const_arg(def, i);
             let a = match given.get(i).copied().flatten() {
                 Some(t) => t,
-                None if self.is_const_arg(def, i) => self.fresh_const(),
-                None if given.get(i).is_some() => self.fresh(),
+                None if given.get(i).is_some() => {
+                    if is_const {
+                        self.fresh_const()
+                    } else {
+                        self.fresh()
+                    }
+                }
                 None => {
                     // The parameter of index `i` (a trait's own parameters come after `Self`).
                     let pd = self
@@ -79,7 +85,13 @@ impl Chk<'_> {
                         .and_then(|v| v.iter().find(|&&d| self.f.param_index.get(&d) == Some(&(i as u32))))
                         .copied();
                     match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
-                        Some(dt) if !infer_missing || !given.is_empty() => self.s.tcx.subst(dt, &args),
+                        Some(dt)
+                            if (!infer_missing || !given.is_empty())
+                                && !(dt & CONST_TAG != 0 && self.s.tcx.list(dt & !CONST_TAG)[0] == ck::ERROR) =>
+                        {
+                            self.s.tcx.subst(dt, &args)
+                        }
+                        _ if is_const => self.fresh_const(),
                         _ => self.fresh(),
                     }
                 }

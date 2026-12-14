@@ -69,8 +69,16 @@ impl Expander {
 
     fn call_of(&self, node: u32) -> Option<Call> {
         let a = &self.arena;
-        let delim = a.children(node as usize).filter(|&c| a.kind(c) == crate::arena::k::DELIM).last()?;
-        let first_seg = a.children(node as usize).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)?;
+        let (mut first_seg, mut delim) = (None, None);
+        for c in a.children(node as usize) {
+            let kd = a.kind(c);
+            if kd == crate::arena::k::DELIM {
+                delim = Some(c);
+            } else if first_seg.is_none() && kd == crate::arena::k::PATH_SEG {
+                first_seg = Some(c);
+            }
+        }
+        let (delim, first_seg) = (delim?, first_seg?);
         Some(Call {
             node,
             args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1),
@@ -305,11 +313,20 @@ impl Expander {
         let derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
-        // round's outputs, so no copy sits in the range parsed below.
+        // round's outputs, so no copy sits in the range parsed below. Compute each live call's `Call` metadata once.
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
+        let mut call_meta: Vec<Option<Call>> = Vec::with_capacity(calls.len());
         for &node in &calls {
-            let Some(call) = self.call_of(node) else { continue };
-            if self.dead[node as usize] != 0 || !self.has_docs(call.args.0, call.args.1) {
+            if self.dead[node as usize] != 0 {
+                call_meta.push(None);
+                continue;
+            }
+            let Some(call) = self.call_of(node) else {
+                call_meta.push(None);
+                continue;
+            };
+            call_meta.push(Some(call));
+            if !self.has_docs(call.args.0, call.args.1) {
                 continue;
             }
             let Some(m) = self.resolve_call(node) else { continue };
@@ -338,7 +355,7 @@ impl Expander {
         // Resolved on the pool (nothing is written), then taken in order.
         self.prescan_uses();
         let resolved = self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held));
-        for (node, m) in calls.into_iter().zip(resolved) {
+        for ((node, m), meta) in calls.into_iter().zip(resolved).zip(call_meta) {
             if self.dead[node as usize] != 0 {
                 continue;
             }
@@ -350,7 +367,7 @@ impl Expander {
                 still.push(node);
                 continue;
             };
-            let Some(mut call) = self.call_of(node) else { continue };
+            let Some(mut call) = meta else { continue };
             if self.pm_is(m) {
                 pm_jobs.push((node, m, call));
             } else if self.macros[m as usize].builtin == 0 {

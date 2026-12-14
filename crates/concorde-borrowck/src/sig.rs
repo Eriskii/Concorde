@@ -321,12 +321,14 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     let elided_to: Vec<u64> = match inputs.iter().find(|i| i.self_ref).and_then(|i| i.top) {
         Some(a) => vec![a],
         None => {
-            let lts: Vec<u64> = inputs
+            let mut lts: Vec<u64> = inputs
                 .iter()
                 .flat_map(|i| i.top.iter().chain(i.inner.iter()))
                 .copied()
                 .filter(|&a| matches!(a & !0xFFFF_FFFF, A_NAMED | A_ELIDED))
                 .collect();
+            lts.sort_unstable();
+            lts.dedup();
             if lts.len() == 1 { lts } else { vec![A_ANY] }
         }
     };
@@ -650,6 +652,44 @@ fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
             _ => {}
         }
     }
+}
+
+/// Fast receiver-reference check without parsing the full signature: 0 none or by value, 1 `&self`, 2 `&mut self`.
+pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
+    let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
+    if ar.kind(node) != k::FN {
+        return 0;
+    }
+    for c in ar.kids(node) {
+        if ar.kind(c) == k::PARAMS {
+            if let Some(p) = ar.kids(c).next()
+                && ar.kind(p) == k::SELF_PARAM
+            {
+                let fl = ar.flags(p);
+                if fl & k::F_TYPED != 0 {
+                    let Some(mut t) = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last()
+                    else {
+                        return 0;
+                    };
+                    while ar.kind(t) == k::TY_PAREN {
+                        match ar.kids(t).next() {
+                            Some(inner) => t = inner,
+                            None => break,
+                        }
+                    }
+                    if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
+                        return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
+                    }
+                    return 0;
+                }
+                if fl & k::F_REF != 0 {
+                    return 1 + (fl & k::F_SELF_MUT != 0) as u8;
+                }
+            }
+            return 0;
+        }
+    }
+    0
 }
 
 /// Signatures read so far (one cache per worker thread).

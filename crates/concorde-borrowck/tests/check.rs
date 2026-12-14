@@ -25,7 +25,7 @@ impl T {
                 ty: 0,
                 param: false,
                 moved: false,
-                temp: false,
+                temp: TempKind::None,
             });
         }
         ir.n_vals = n_locals;
@@ -173,10 +173,10 @@ fn reborrow_behind_shared_is_not_killed_by_shallow_write() {
 }
 
 #[test]
-fn temp_local_reports_e0515_on_return_only() {
-    // Non-escaping temporary loan (`temp: true`, not in `ret_val`) does not emit E0597.
+fn temp_local_reports_e0515_on_return_and_e0716_on_stmt_drop() {
+    // Block-extended temporary (`TempKind::Block`, not in `ret_val`) does not emit E0597/E0716.
     let mut t = T::new(3);
-    t.ir.locals[0].temp = true;
+    t.ir.locals[0].temp = TempKind::Block;
     t.borrow(Place::local(0), false, false, 2, 10);
     t.pt(op::DEF, 1, 0, 11);
     t.pt(op::USE, 2, 0, 11);
@@ -184,17 +184,29 @@ fn temp_local_reports_e0515_on_return_only() {
     t.pt(op::DEAD, 0, 0, 12);
     t.pt(op::USE, 1, 0, 13);
     assert_eq!(t.codes(), vec![]);
-    // Escaping temporary loan (`ret_val = 1`) emits E0515.
+    // Statement temporary (`TempKind::Stmt`, not in `ret_val`) outliving its `;` emits E0716.
     let mut t = T::new(3);
-    t.ir.locals[0].temp = true;
-    t.ir.ret_val = 1;
+    t.ir.locals[0].temp = TempKind::Stmt;
     t.borrow(Place::local(0), false, false, 2, 10);
     t.pt(op::DEF, 1, 0, 11);
     t.pt(op::USE, 2, 0, 11);
     t.ir.edges.push((Ir::slot(2, 0), Ir::slot(1, 0)));
     t.pt(op::DEAD, 0, 0, 12);
     t.pt(op::USE, 1, 0, 13);
-    assert_eq!(t.codes(), vec![(515, 10)]);
+    assert_eq!(t.codes(), vec![(716, 10)]);
+    // Escaping temporary loan (`ret_val = 1`) emits E0515 for both Block and Stmt temporaries.
+    for kind in [TempKind::Block, TempKind::Stmt] {
+        let mut t = T::new(3);
+        t.ir.locals[0].temp = kind;
+        t.ir.ret_val = 1;
+        t.borrow(Place::local(0), false, false, 2, 10);
+        t.pt(op::DEF, 1, 0, 11);
+        t.pt(op::USE, 2, 0, 11);
+        t.ir.edges.push((Ir::slot(2, 0), Ir::slot(1, 0)));
+        t.pt(op::DEAD, 0, 0, 12);
+        t.pt(op::USE, 1, 0, 13);
+        assert_eq!(t.codes(), vec![(515, 10)]);
+    }
 }
 
 #[test]
@@ -225,8 +237,9 @@ fn array_elem_move_paths_disjoint_from_subslice() {
 // ---- End-to-end build + check_body tests for E0508, E0509, and temporary E0515 ----
 
 mod e2e {
-    use concorde_borrowck::{Cx, Scratch, Stats, check_body, sig, tyq};
+    use concorde_borrowck::{Cx, Scratch, Stats, build, check_body, sig, tyq};
     use concorde_check::ast::k;
+    use concorde_check::cx::Adj;
     use concorde_check::facts::Facts;
     use concorde_check::typed::TypedBody;
     use concorde_resolve::consts::{dk, res};
@@ -244,9 +257,15 @@ mod e2e {
         lifetimes: FxMap<u32, u8>,
         copy_impls: FxMap<u32, Vec<u32>>,
         drop_adts: FxMap<u32, ()>,
+        ar_head: Vec<u32>,
+        ar_size: Vec<u32>,
+        ar_payload: Vec<u32>,
         // Common defs & types.
         fn_body: u32,
         fn_make_noncopy: u32,
+        fn_as_ref: u32,
+        fn_id_ref: u32,
+        fn_consume_ref: u32,
         d_box: u32,
         d_copy: u32,
         d_none: u32,
@@ -257,6 +276,7 @@ mod e2e {
         ty_ref_mut_i32: u32,
         ty_noncopy: u32,
         ty_ref_noncopy: u32,
+        ty_tup_ref_noncopy: u32,
         ty_drop_adt: u32,
         ty_box_noncopy: u32,
         ty_box_drop_adt: u32,
@@ -276,32 +296,69 @@ mod e2e {
             let mut w = World::default();
             let mut f = Facts::default();
             let mut tcx = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+            let mut ar_head: Vec<u32> = vec![];
+            let mut ar_size: Vec<u32> = vec![];
+            let mut ar_payload: Vec<u32> = vec![];
+            let push_ar = |head: &mut Vec<u32>, size: &mut Vec<u32>, payload: &mut Vec<u32>, kd: u16, fl: u32, p: u32| -> u32 {
+                let n = head.len() as u32;
+                head.push((kd as u32) | (fl << 16));
+                size.push(1);
+                payload.push(p);
+                n
+            };
 
-            let add_def = |w: &mut World, kind: u32, parent: u32| -> u32 {
+            // Header AST for `fn as_ref(&self) -> &T` (elided output tied to `&self`).
+            let ar_as_ref = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::FN, k::F_HAS_RET, 0);
+            let ps = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAMS, 0, 0);
+            let _sp = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::SELF_PARAM, k::F_REF, 0);
+            ar_size[ps as usize] = ar_head.len() as u32 - ps;
+            let rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _inner = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[rt as usize] = ar_head.len() as u32 - rt;
+            ar_size[ar_as_ref as usize] = ar_head.len() as u32 - ar_as_ref;
+
+            // Header AST for `fn id_ref(x: &T) -> &T` (elided output tied to `x`).
+            let ar_id_ref = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::FN, k::F_HAS_RET, 0);
+            let ps = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAMS, 0, 0);
+            let prm = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAM, 0, 0);
+            let pty = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _pi = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[pty as usize] = ar_head.len() as u32 - pty;
+            ar_size[prm as usize] = ar_head.len() as u32 - prm;
+            ar_size[ps as usize] = ar_head.len() as u32 - ps;
+            let rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _inner = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[rt as usize] = ar_head.len() as u32 - rt;
+            ar_size[ar_id_ref as usize] = ar_head.len() as u32 - ar_id_ref;
+
+            let add_def = |w: &mut World, kind: u32, parent: u32, node: u32| -> u32 {
                 let d = w.defs.len() as u32;
-                w.defs.push(DefInfo { kind, parent, name: d, node: u32::MAX });
+                w.defs.push(DefInfo { kind, parent, name: d, node });
                 w.ty_of.push(0);
                 w.pred_first.push(0);
                 w.pred_count.push(0);
                 d
             };
 
-            let _d0 = add_def(&mut w, dk::MOD, 0);
-            let fn_body = add_def(&mut w, dk::FN, 0);
-            let fn_make_noncopy = add_def(&mut w, dk::FN, 0);
-            let d_drop = add_def(&mut w, dk::TRAIT, 0);
-            let d_copy = add_def(&mut w, dk::TRAIT, 0);
-            let d_box = add_def(&mut w, dk::STRUCT, 0);
-            let d_noncopy = add_def(&mut w, dk::STRUCT, 0);
-            let d_drop_adt = add_def(&mut w, dk::STRUCT, 0);
-            let d_drop_adt_f0 = add_def(&mut w, dk::FIELD, d_drop_adt);
-            let d_drop_adt_f1 = add_def(&mut w, dk::FIELD, d_drop_adt);
-            let d_md = add_def(&mut w, dk::STRUCT, 0);
-            let d_md_f0 = add_def(&mut w, dk::FIELD, d_md);
-            let d_option = add_def(&mut w, dk::ENUM, 0);
-            let d_none = add_def(&mut w, dk::VARIANT, d_option);
-            let d_impl_drop_adt = add_def(&mut w, dk::IMPL, 0);
-            let d_impl_drop_box = add_def(&mut w, dk::IMPL, 0);
+            let _d0 = add_def(&mut w, dk::MOD, 0, u32::MAX);
+            let fn_body = add_def(&mut w, dk::FN, 0, u32::MAX);
+            let fn_make_noncopy = add_def(&mut w, dk::FN, 0, u32::MAX);
+            let fn_as_ref = add_def(&mut w, dk::ASSOC_FN, 0, ar_as_ref);
+            let fn_id_ref = add_def(&mut w, dk::FN, 0, ar_id_ref);
+            let fn_consume_ref = add_def(&mut w, dk::FN, 0, u32::MAX);
+            let d_drop = add_def(&mut w, dk::TRAIT, 0, u32::MAX);
+            let d_copy = add_def(&mut w, dk::TRAIT, 0, u32::MAX);
+            let d_box = add_def(&mut w, dk::STRUCT, 0, u32::MAX);
+            let d_noncopy = add_def(&mut w, dk::STRUCT, 0, u32::MAX);
+            let d_drop_adt = add_def(&mut w, dk::STRUCT, 0, u32::MAX);
+            let d_drop_adt_f0 = add_def(&mut w, dk::FIELD, d_drop_adt, u32::MAX);
+            let d_drop_adt_f1 = add_def(&mut w, dk::FIELD, d_drop_adt, u32::MAX);
+            let d_md = add_def(&mut w, dk::STRUCT, 0, u32::MAX);
+            let d_md_f0 = add_def(&mut w, dk::FIELD, d_md, u32::MAX);
+            let d_option = add_def(&mut w, dk::ENUM, 0, u32::MAX);
+            let d_none = add_def(&mut w, dk::VARIANT, d_option, u32::MAX);
+            let d_impl_drop_adt = add_def(&mut w, dk::IMPL, 0, u32::MAX);
+            let d_impl_drop_box = add_def(&mut w, dk::IMPL, 0, u32::MAX);
 
             w.lang_def.0[lk::DROP as usize - 1] = d_drop;
             w.lang_def.0[lk::COPY as usize - 1] = d_copy;
@@ -314,6 +371,8 @@ mod e2e {
             let ty_ref_mut_i32 = tcx.mk(tk::REF_MUT, ty_i32, 0);
             let ty_noncopy = tcx.mk(tk::ADT, d_noncopy, empty_list);
             let ty_ref_noncopy = tcx.mk(tk::REF, ty_noncopy, 0);
+            let tup_ref_list = tcx.intern_list(&[ty_ref_noncopy]);
+            let ty_tup_ref_noncopy = tcx.mk(tk::TUPLE, tup_ref_list, 0);
             let ty_drop_adt = tcx.mk(tk::ADT, d_drop_adt, empty_list);
             let box_nc_args = tcx.intern_list(&[ty_noncopy]);
             let ty_box_noncopy = tcx.mk(tk::ADT, d_box, box_nc_args);
@@ -373,8 +432,14 @@ mod e2e {
                 lifetimes,
                 copy_impls,
                 drop_adts,
+                ar_head,
+                ar_size,
+                ar_payload,
                 fn_body,
                 fn_make_noncopy,
+                fn_as_ref,
+                fn_id_ref,
+                fn_consume_ref,
                 d_box,
                 d_copy,
                 d_none,
@@ -385,6 +450,7 @@ mod e2e {
                 ty_ref_mut_i32,
                 ty_noncopy,
                 ty_ref_noncopy,
+                ty_tup_ref_noncopy,
                 ty_drop_adt,
                 ty_box_noncopy,
                 ty_box_drop_adt,
@@ -411,7 +477,14 @@ mod e2e {
                 copy_impls: &self.copy_impls,
                 drop_adts: &self.drop_adts,
             };
-            let ar = sig::Arena { head: &[], size: &[], payload: &[], sym_static: 0, sym_anon: 1, sym_self: 2 };
+            let ar = sig::Arena {
+                head: &self.ar_head,
+                size: &self.ar_size,
+                payload: &self.ar_payload,
+                sym_static: 0,
+                sym_anon: 1,
+                sym_self: 2,
+            };
             Cx { tys, f: &self.f, w: &self.w, ar, show: None, fn_calls: [u32::MAX; 3], timing: false }
         }
 
@@ -687,5 +760,181 @@ mod e2e {
         a.close(rf);
         a.close(blk);
         assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn e0716_statement_temporaries_and_lifetime_extension() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // Helper: `consume_ref(var);` as a `STMT_SEMI` inside `blk`.
+        let push_use_stmt = |a: &mut Ast, blk: u32, var: u32, var_ty: u32| {
+            let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+            let call = a.push(k::E_CALL, 0, 0, st, env.ty_unit);
+            let callee = a.push(k::E_PATH, 0, 1, call, 0);
+            a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+            a.local_path(call, var, var_ty);
+            a.close(call);
+            a.close(st);
+        };
+
+        // 1. Positive (method on temp): `let s = make_noncopy().as_ref(); consume_ref(s);` -> E0716.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let pat = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[pat as usize] = env.ty_ref_noncopy;
+        a.tb.bm[pat as usize] = 0;
+        let meth = a.push(k::E_METHOD, 0, 0, st, env.ty_ref_noncopy);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.push(k::E_CALL, 0, 0, meth, env.ty_noncopy);
+        let callee = a.push(k::E_PATH, 0, 1, recv, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_make_noncopy);
+        a.close(recv);
+        a.tb.adj.insert(recv, vec![Adj::Borrow { mutable: false }]);
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(st);
+        push_use_stmt(&mut a, blk, pat, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![716]);
+
+        // 2. Positive (fn call taking `&temp`): `let r = id_ref(&make_noncopy()); consume_ref(r);` -> E0716.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let pat = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[pat as usize] = env.ty_ref_noncopy;
+        a.tb.bm[pat as usize] = 0;
+        let call = a.push(k::E_CALL, 0, 0, st, env.ty_ref_noncopy);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_id_ref);
+        let rf = a.push(k::E_REF, 0, 0, call, env.ty_ref_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(rf);
+        a.close(call);
+        a.close(st);
+        push_use_stmt(&mut a, blk, pat, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![716]);
+
+        // 3. Negative (valid lifetime extension): `let r = &make_noncopy(); consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let pat = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[pat as usize] = env.ty_ref_noncopy;
+        a.tb.bm[pat as usize] = 0;
+        let rf = a.push(k::E_REF, 0, 0, st, env.ty_ref_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(rf);
+        a.close(st);
+        push_use_stmt(&mut a, blk, pat, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 4. Negative (valid tuple lifetime extension): `let r = (&make_noncopy(),); consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let pat = a.push(k::PAT_IDENT, 0, 2, st, env.ty_tup_ref_noncopy);
+        a.tb.pexp[pat as usize] = env.ty_tup_ref_noncopy;
+        a.tb.bm[pat as usize] = 0;
+        let tup = a.push(k::E_TUPLE, 0, 0, st, env.ty_tup_ref_noncopy);
+        let rf = a.push(k::E_REF, 0, 0, tup, env.ty_ref_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(rf);
+        a.close(tup);
+        a.close(st);
+        push_use_stmt(&mut a, blk, pat, env.ty_tup_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 5. Negative (statement-local use): `consume_ref(make_noncopy().as_ref());` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let call = a.push(k::E_CALL, 0, 0, st, env.ty_unit);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+        let meth = a.push(k::E_METHOD, 0, 0, call, env.ty_ref_noncopy);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.push(k::E_CALL, 0, 0, meth, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, recv, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(recv);
+        a.tb.adj.insert(recv, vec![Adj::Borrow { mutable: false }]);
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(call);
+        a.close(st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 6. Negative (promoted rvalue passed through fn): `let r = id_ref(&42); consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let pat = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_i32);
+        a.tb.pexp[pat as usize] = env.ty_ref_i32;
+        a.tb.bm[pat as usize] = 0;
+        let call = a.push(k::E_CALL, 0, 0, st, env.ty_ref_i32);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_id_ref);
+        let rf = a.push(k::E_REF, 0, 0, call, env.ty_ref_i32);
+        a.push(k::E_LIT, 0, 0, rf, env.ty_i32);
+        a.close(rf);
+        a.close(call);
+        a.close(st);
+        push_use_stmt(&mut a, blk, pat, env.ty_ref_i32);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn trivial_clean_fast_path_accepts_scalars_and_rejects_borrows_or_moves() {
+        let env = Env::new();
+        let cx = env.cx();
+        let mut sc = Scratch::default();
+
+        // Scalar arithmetic `fn(x: i32) -> i32 { x + 1 }` hits fast path.
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let add = a.push(k::E_BINARY, k::B_ADD, 0, blk, env.ty_i32);
+        a.local_path(add, x, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, add, env.ty_i32);
+        a.close(add);
+        a.close(blk);
+        let tb = a.finish();
+        assert!(build::is_trivial_clean(&cx, &tb, &mut sc));
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // Body with non-Copy param `fn(x: NonCopy) -> NonCopy { x }` must NOT skip full check.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let x = a.add_param(env.ty_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        a.local_path(blk, x, env.ty_noncopy);
+        a.close(blk);
+        assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
+
+        // Body with `&x` borrow must NOT skip full check.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        a.local_path(rf, x, env.ty_i32);
+        a.close(rf);
+        a.close(blk);
+        assert!(!build::is_trivial_clean(&cx, &a.finish(), &mut sc));
     }
 }

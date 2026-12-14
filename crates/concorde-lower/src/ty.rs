@@ -11,6 +11,7 @@ use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::goal::Status;
+use concorde_cpu::FxSet;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
 
@@ -294,8 +295,160 @@ impl Cx<'_> {
                 }
                 Ok(t)
             }
-            st => Err(format!("cannot normalize {}: {st:?}", self.show(s))),
+            st => {
+                // Nested-opaque `FN_DEF` mismatch: `reveal` replaces opaque `O` inside an enclosing type (e.g.
+                // `FlatMap<I, O, {fn f}>`) with its hidden type `H`, while `w.ty_of[f]` still returns `O`. Retry
+                // normalization with `H` mapped back to `O`, then reveal the normalized result.
+                if let Some(alt) = self.unreveal_fn_def_ty(s) {
+                    let sol = self.lc.tcx.solver.normalize(alt, 0);
+                    if sol.ans.status == Status::Ok && sol.ans.term != u32::MAX && sol.ans.term != 0 {
+                        let t = self.lc.tcx.solver.term(&sol);
+                        let t = self.reveal(t)?;
+                        if t != s && t & CONST_TAG == 0 && self.tcx().arg_flags(t) & (tf::HAS_PROJ | tf::HAS_OPAQUE) != 0 {
+                            return self.norm(t);
+                        }
+                        return Ok(t);
+                    }
+                }
+                Err(format!("cannot normalize {}: {st:?}", self.show(s)))
+            }
         }
+    }
+
+    fn collect_opaques(&mut self, t: u32, out: &mut Vec<u32>, seen: &mut FxSet<u32>) {
+        if t == 0 || t & CONST_TAG != 0 || !seen.insert(t) || self.tcx().arg_flags(t) & tf::HAS_OPAQUE == 0 {
+            return;
+        }
+        if self.tkind(t) == tk::ALIAS_OPAQUE {
+            out.push(t);
+            return;
+        }
+        let mut kids = vec![];
+        self.tcx().kids(t, &mut kids);
+        for k in kids {
+            self.collect_opaques(k, out, seen);
+        }
+    }
+
+    /// Collects `(revealed_hidden, opaque)` pairs for every `FN_DEF` reachable in `t` whose declared signature
+    /// (`w.ty_of`) returns an `ALIAS_OPAQUE`, so the solver can match `w.ty_of[f]` against unrevealed `O`.
+    fn fn_def_opaque_pairs(&mut self, t: u32, pairs: &mut Vec<(u32, u32)>, seen: &mut FxSet<u32>) {
+        if t == 0 || t & CONST_TAG != 0 || !seen.insert(t) {
+            return;
+        }
+        if self.tkind(t) == tk::FN_DEF {
+            let e = self.ent(t);
+            let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
+            if sig != 0 && sig & CONST_TAG == 0 && self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
+                let fargs = self.list(e[2]);
+                let sig = self.tcx().subst(sig, &fargs);
+                let (mut ops, mut oseen) = (vec![], FxSet::default());
+                self.collect_opaques(sig, &mut ops, &mut oseen);
+                for o in ops {
+                    if let Ok(h) = self.reveal(o)
+                        && h != o
+                        && !pairs.iter().any(|&(ph, _)| ph == h)
+                    {
+                        pairs.push((h, o));
+                        self.fn_def_opaque_pairs(h, pairs, seen);
+                    }
+                }
+            }
+        }
+        let mut kids = vec![];
+        self.tcx().kids(t, &mut kids);
+        for k in kids {
+            self.fn_def_opaque_pairs(k, pairs, seen);
+        }
+    }
+
+    fn replace_ty_pairs(&mut self, t: u32, pairs: &[(u32, u32)]) -> u32 {
+        if t == 0 || t & CONST_TAG != 0 {
+            return t;
+        }
+        if let Some(&(_, o)) = pairs.iter().find(|&&(h, _)| h == t) {
+            return o;
+        }
+        let mut kids = vec![];
+        self.tcx().kids(t, &mut kids);
+        if kids.is_empty() {
+            return t;
+        }
+        let mut changed = false;
+        let mut new = Vec::with_capacity(kids.len());
+        for k in kids {
+            let nk = self.replace_ty_pairs(k, pairs);
+            changed |= nk != k;
+            new.push(nk);
+        }
+        if changed { self.tcx().rebuild(t, &new) } else { t }
+    }
+
+    fn unreveal_fn_def_ty(&mut self, t: u32) -> Option<u32> {
+        let (mut pairs, mut seen) = (vec![], FxSet::default());
+        self.fn_def_opaque_pairs(t, &mut pairs, &mut seen);
+        if pairs.is_empty() {
+            return None;
+        }
+        let alt = self.replace_ty_pairs(t, &pairs);
+        (alt != t).then_some(alt)
+    }
+
+    /// Cold fallback for `Cx::resolve_instance` when `reveal` replaced a nested opaque `O` (returned by a `FN_DEF`'s
+    /// unrevealed `w.ty_of`) with its hidden type `H`, causing `F: FnMut(..) -> U` bounds (e.g. `FlatMap`) to mismatch.
+    pub(crate) fn resolve_instance_uncached(&mut self, item: u32, args: &[u32]) -> concorde_ty::solve_cpu::Instance {
+        use concorde_ty::solve_cpu::Instance;
+        let inst = self.lc.tcx.solver.resolve_instance(item, args, 0);
+        if !matches!(inst, Instance::Unresolved(..)) {
+            return inst;
+        }
+        // Pass 1: rewrite only individual args that contain a `FN_DEF` returning an opaque (avoids touching unrelated args).
+        let mut all_pairs = vec![];
+        let mut per_arg = args.to_vec();
+        let mut per_changed = false;
+        for a in &mut per_arg {
+            let (mut pairs, mut seen) = (vec![], FxSet::default());
+            self.fn_def_opaque_pairs(*a, &mut pairs, &mut seen);
+            if !pairs.is_empty() {
+                let alt = self.replace_ty_pairs(*a, &pairs);
+                if alt != *a {
+                    *a = alt;
+                    per_changed = true;
+                }
+                for p in pairs {
+                    if !all_pairs.iter().any(|&(ph, _)| ph == p.0) {
+                        all_pairs.push(p);
+                    }
+                }
+            }
+        }
+        let try_alt = |cx: &mut Self, alt: &[u32]| -> Option<Instance> {
+            let mut r = cx.lc.tcx.solver.resolve_instance(item, alt, 0);
+            if matches!(r, Instance::Unresolved(..)) {
+                return None;
+            }
+            match &mut r {
+                Instance::Item { args: rargs, .. } | Instance::Shim { args: rargs, .. } => {
+                    for x in rargs.iter_mut() {
+                        if let Ok(rev) = cx.reveal(*x) {
+                            *x = rev;
+                        }
+                    }
+                }
+                Instance::Virtual { .. } | Instance::Unresolved(..) => {}
+            }
+            Some(r)
+        };
+        if per_changed && let Some(r) = try_alt(self, &per_arg) {
+            return r;
+        }
+        if !all_pairs.is_empty() && args.len() > 1 {
+            let cross: Vec<u32> = args.iter().map(|&a| self.replace_ty_pairs(a, &all_pairs)).collect();
+            if cross != per_arg && cross != args && let Some(r) = try_alt(self, &cross) {
+                return r;
+            }
+        }
+        inst
     }
 
     /// How many of the arguments `args` of `def` rustc's printers show: without the trailing ones equal to their

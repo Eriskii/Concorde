@@ -49,6 +49,10 @@ pub struct Manifest {
     pub env: Vec<(String, String)>,
     /// `-l` native libraries the program links because of this crate.
     pub link: Vec<String>,
+    /// `-L framework=DIR` / `-F DIR` framework search directories (absolute).
+    pub framework_search: Vec<String>,
+    /// `-l framework=NAME` macOS frameworks the program links because of this crate.
+    pub frameworks: Vec<String>,
     /// `-C metadata` values: the crate's disambiguator in symbols (`disambiguator`).
     pub metadata: Vec<String>,
 }
@@ -113,6 +117,12 @@ impl Manifest {
         for l in &self.link {
             line("link", l);
         }
+        for d in &self.framework_search {
+            line("framework-search", d);
+        }
+        for f in &self.frameworks {
+            line("framework", f);
+        }
         for m in &self.metadata {
             line("metadata", m);
         }
@@ -143,6 +153,8 @@ impl Manifest {
                 "search" => m.search.push(v.into()),
                 "env" => m.env.extend(pair(v)),
                 "link" => m.link.push(v.into()),
+                "framework-search" => m.framework_search.push(v.into()),
+                "framework" => m.frameworks.push(v.into()),
                 "metadata" => m.metadata.push(v.into()),
                 _ => {}
             }
@@ -235,6 +247,8 @@ pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
         search: cfg.lib_dirs.iter().map(|d| abs(d)).collect(),
         env,
         link: cfg.libs.clone(),
+        framework_search: cfg.framework_dirs.iter().map(|d| abs(d)).collect(),
+        frameworks: cfg.frameworks.clone(),
         metadata: cfg.metadata.clone(),
     };
     Ok(m)
@@ -279,6 +293,8 @@ impl Walk<'_> {
                 cfgs: c.user_cfgs(),
                 overflow_checks: c.overflow_checks,
                 search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
+                framework_search: c.framework_dirs.iter().map(|d| abs(d)).collect(),
+                frameworks: c.frameworks.clone(),
                 // Compiled with the program, in its environment.
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
                 ..Default::default()
@@ -403,6 +419,8 @@ mod tests {
             search: vec!["/x".into()],
             env: vec![("CARGO_PKG_NAME".into(), "foo".into())],
             link: vec!["m".into()],
+            framework_search: vec!["/Library/Frameworks".into()],
+            frameworks: vec!["Metal".into(), "AppKit".into()],
             metadata: vec!["0123abcd".into()],
         };
         assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);

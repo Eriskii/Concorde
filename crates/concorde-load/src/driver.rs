@@ -143,7 +143,16 @@ impl Loader {
             crate_cfg.push(CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs));
             roots.push((user_id, u.root.clone()));
         }
-        let cap = opts.capacity;
+        let mut cap = opts.capacity;
+        // Scale virtual-memory reservations automatically on large multi-crate graphs (e.g. 76-400 crate Bevy
+        // workspaces) while preserving caller-specified overrides and keeping default std graphs untouched.
+        if opts.libs.len() > 32 && cap == Capacity::default() {
+            let scale = (1 + opts.libs.len() / 64).min(8);
+            cap.src_bytes *= scale;
+            cap.tokens *= scale;
+            cap.nodes *= scale;
+            cap.symbols *= scale;
+        }
         let mut ld = Loaded {
             src: SrcRegion::alloc(cap.src_bytes)?,
             src_len: 0,

@@ -192,6 +192,9 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
             }
             CoerceMode::Exact { allow_ref } => {
                 if rf == ty::NEVER {
+                    if body.kind[node as usize] == k::E_BLOCK && super::known::block_has_tail(body, node) {
+                        return None;
+                    }
                     tb.adj.insert(node, vec![Adj::NeverToAny]);
                     tb.coerce_to.insert(node, rt);
                 } else if rf == rt && is_coercion_trivial(tcx, rf) {

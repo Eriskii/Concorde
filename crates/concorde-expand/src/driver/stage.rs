@@ -438,8 +438,18 @@ impl Expander {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
-        // A megabyte of text: lexed on several threads (a lexer of its own starts in about 0.05 ms).
-        let out = CpuLexer::new(self.pool.threads().clamp(1, LEX_THREADS)).lex_blocking(&bytes, &fs)?;
+        // A megabyte of text: lexed on a reusable per-process lexer pool (avoids spawning/joining OS threads and
+        // remapping worker scratch memory per body round; falls back to a 1-thread lexer when single-threaded).
+        let out = if self.pool.threads() <= 1 {
+            CpuLexer::new(1).lex_blocking(&bytes, &fs)?
+        } else {
+            static DERIVE_LEXER: std::sync::OnceLock<CpuLexer> = std::sync::OnceLock::new();
+            let lexer = DERIVE_LEXER.get_or_init(|| {
+                let n = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, LEX_THREADS);
+                CpuLexer::new(n)
+            });
+            lexer.lex_blocking(&bytes, &fs)?
+        };
         // Each text's symbols in order of first occurrence in it, with the id of a symbol of that text the table has
         // already (`Symbols::peek`: none if its index is not built), found on the pool: the serial pass of
         // `lex_derived` adds each text and then interns just those the earlier texts have not, as the serial path does

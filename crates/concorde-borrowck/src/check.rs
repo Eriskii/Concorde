@@ -915,10 +915,16 @@ fn check_point(
                 let lp = &ir.places[loan.place as usize];
                 if lp.root == Root::Local(pt.a) && conflict(&Place::local(pt.a), lp, Depth::Shallow) {
                     let to_ret = l < lo.ret_loans.len() * 64 && get(&lo.ret_loans, l);
-                    if loc.temp && !to_ret {
-                        continue;
-                    }
-                    let code = if to_ret { 515 } else { 597 };
+                    let code = match loc.temp {
+                        TempKind::None => if to_ret { 515 } else { 597 },
+                        TempKind::Block => {
+                            if !to_ret {
+                                continue;
+                            }
+                            515
+                        }
+                        TempKind::Stmt => if to_ret { 515 } else { 716 },
+                    };
                     out.push(err(code, loan.node, loc.node));
                     break;
                 }

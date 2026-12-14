@@ -17,7 +17,7 @@ impl Chk<'_> {
     }
 
     /// Inherent associated item `name` of `s`: `(impl def, item def)`.
-    pub fn find_inherent(&mut self, s: u32, name: u32, want_fn: bool) -> Option<(u32, u32)> {
+    pub fn find_inherent(&mut self, bi: usize, s: u32, name: u32, want_fn: bool) -> Option<(u32, u32)> {
         let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, s);
         let recs = self.f.inherent.get(&simp)?.clone();
         for r in recs {
@@ -27,6 +27,9 @@ impl Chk<'_> {
                 continue;
             };
             if want_fn && self.w.kind(item) != dk::ASSOC_FN {
+                continue;
+            }
+            if !self.field_visible(bi, item) {
                 continue;
             }
             if self.impl_matches(imp, s) {
@@ -253,7 +256,7 @@ impl Chk<'_> {
             }
         }
         // Inherent items first.
-        if let Some((imp, item)) = self.find_inherent(sr, name, false) {
+        if let Some((imp, item)) = self.find_inherent(bi, sr, name, false) {
             self.use_item(bi, g, item, Some((imp, sr)), last);
             return Fire::Done;
         }

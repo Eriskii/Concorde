@@ -247,6 +247,15 @@ impl Loaded {
         let roots = resolve_roots(roots)?;
         let pool = lo.stream_pool();
         let threads = pool.threads();
+        let n_libs = self.st.opts.libs.len();
+        let max_files = if n_libs > 32 { MAX_FILES * 4 } else { MAX_FILES };
+        let symbols_per_worker = if n_libs > 32 {
+            (20_000 + n_libs * 256).min(128_000)
+        } else if self.st.opts.std {
+            20_000
+        } else {
+            1_000
+        };
         let sh = Shared {
             opts: &self.st.opts,
             sets: &self.st.crate_cfg,
@@ -258,20 +267,20 @@ impl Loaded {
             graph: Mutex::new(Graph::new(
                 std::mem::take(&mut self.modules),
                 roots,
-                MAX_FILES,
+                max_files,
                 self.src.len(),
                 self.st.opts.doc_includes,
             )),
             queue: JobQueue::new(io_permits(threads), 2 * threads),
-            tchain: Chain::new(MAX_FILES),
-            nchain: Chain::new(MAX_FILES),
+            tchain: Chain::new(max_files),
+            nchain: Chain::new(max_files),
             results: Mutex::new(Vec::new()),
             lexw: (0..threads).map(|_| Owned::new(LexWorker::new())).collect(),
             load_w: (0..threads).map(|id| Owned::new(worker::LoadWorker::new(id))).collect(),
             ranked: Owned::new(Vec::new()),
             known: Known::reserved(),
             reserved: known::reserved_names(),
-            symbols_per_worker: if self.st.opts.std { 20_000 } else { 1_000 },
+            symbols_per_worker,
             ptable: crate::payload::table(),
             abort: AtomicBool::new(false),
             finished: AtomicBool::new(false),

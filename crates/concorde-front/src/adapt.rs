@@ -145,14 +145,14 @@ pub fn link_empty_roots(ld: &mut Loaded, map: &CrateMap, ex: &Expander) {
 /// `mod name;` node -> root `FILE` node of the loaded file, by the module the declaration sits in.
 fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static + use<> {
     // Root `FILE` node of every module file -> its module.
-    let mut file_module: FxMap<u32, u32> = FxMap::default();
+    let mut file_module: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(ld.files.len(), Default::default());
     for (fi, f) in ld.files.iter().enumerate() {
         if matches!(f.kind, FileKind::Root | FileKind::Module) && ld.file_node[fi] != NONE {
             file_module.insert(ld.file_node[fi], f.module);
         }
     }
     // (parent module, name) -> module; a cfg-true row wins over a cfg-false one of the same name.
-    let mut child: FxMap<(u32, u32), u32> = FxMap::default();
+    let mut child: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(ld.modules.len(), Default::default());
     for (i, m) in ld.modules.iter().enumerate() {
         if m.parent == NONE || m.name == NONE {
             continue;

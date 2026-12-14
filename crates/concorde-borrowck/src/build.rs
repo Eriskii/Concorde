@@ -167,6 +167,12 @@ pub(crate) struct B<'a, 'c> {
     /// The scopes' locals, innermost last: `scope_locals[scope_marks[i]..]` are scope `i`'s and its inner ones'.
     pub scope_locals: Vec<u32>,
     pub scope_marks: Vec<usize>,
+    /// Statement-scoped non-extended temporaries (`TempKind::Stmt`), killed at `;` (E0716).
+    pub stmt_temps: Vec<u32>,
+    pub stmt_marks: Vec<usize>,
+    /// Initializer expression of the innermost enclosing `STMT_LET` (`NONE` when outside one), for temporary lifetime
+    /// extension checks.
+    pub let_init: u32,
     pub exits: Vec<Exit>,
     pub path_ix: FxMap<Place, u32>,
     /// Two-phase loans reserved and not yet activated, with the call node that activates them.
@@ -180,6 +186,113 @@ pub(crate) struct B<'a, 'c> {
 
 /// Why the walk gave up.
 pub type Gave = &'static str;
+
+/// Sound O(N) pre-check: returns `true` only when `tb` mathematically cannot emit any borrowck error (all types
+/// trivially `Copy` — no `&mut`, no non-`Copy` moves; no borrows, assignments, uninitialized lets, methods, indexing,
+/// derefs, closures, or `ref` bindings). Skips IR construction and dataflow completely on trivial scalar/`Copy` bodies.
+pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> bool {
+    let b = &tb.body;
+    let n = b.len();
+    if n < 2 || !tb.closures.is_empty() || !tb.padj.is_empty() {
+        return false;
+    }
+    if !tb.adj.is_empty() {
+        for adjs in tb.adj.values() {
+            for a in adjs {
+                if matches!(
+                    a,
+                    concorde_check::cx::Adj::Borrow { .. }
+                        | concorde_check::cx::Adj::Deref { overloaded: true }
+                        | concorde_check::cx::Adj::Unsize
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !tb.callee.is_empty() {
+        for &(d, _) in tb.callee.values() {
+            if d == cx.fn_calls[0] || d == cx.fn_calls[1] {
+                return false;
+            }
+        }
+    }
+    for i in 0..n {
+        let kd = b.kind[i];
+        let fl = b.flags[i];
+        match kd {
+            k::E_REF
+            | k::E_ASSIGN
+            | k::E_ASSIGN_OP
+            | k::E_METHOD
+            | k::E_INDEX
+            | k::E_FORMAT_ARGS
+            | k::E_CLOSURE => return false,
+            k::E_UNARY if fl & 3 == k::U_DEREF => return false,
+            k::E_BLOCK if fl & (k::F_ASYNC | k::F_GEN) != 0 => return false,
+            k::STMT_LET if fl & k::F_LET_INIT == 0 => return false,
+            k::PAT_IDENT | k::PAT_FIELD
+                if fl & k::F_PAT_REF != 0 || matches!(tb.bm.get(i).copied(), Some(1 | 2)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    // Every type in `ret`, `ty`, and `pexp` must be `Copy` (excludes `&mut`, non-`Copy` ADTs, generics, closures).
+    let copy_ok = |t: u32, sc: &mut crate::Scratch| -> bool {
+        if t == 0 || !cx.tys.ok(t) {
+            return true;
+        }
+        let e = cx.tys.ents[t as usize];
+        match e[0] {
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::REF
+            | tk::FN_DEF
+            | tk::FN_PTR => true,
+            tk::ADT | tk::TUPLE | tk::ARRAY if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 => {
+                let idx = t as usize;
+                if idx >= sc.copy_dense.len() {
+                    sc.copy_dense.resize(cx.tys.ents.len(), 0);
+                }
+                match sc.copy_dense[idx] {
+                    2 => true,
+                    1 => false,
+                    _ => {
+                        if !sc.copy.is_empty() {
+                            sc.copy.clear();
+                        }
+                        let c = cx.tys.copy(t, &[], &mut sc.copy) == Copyness::Yes;
+                        sc.copy_dense[idx] = 1 + c as u8;
+                        c
+                    }
+                }
+            }
+            _ => false,
+        }
+    };
+    if !copy_ok(tb.ret, sc) {
+        return false;
+    }
+    for &t in &tb.ty {
+        if t != 0 && !copy_ok(t, sc) {
+            return false;
+        }
+    }
+    for &t in &tb.pexp {
+        if t != 0 && !copy_ok(t, sc) {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec<crate::Error>, Gave> {
     sc.ir.clear();
@@ -200,6 +313,8 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
     keep.local_of.resize(tb.body.len(), NONE);
     keep.scope_locals.clear();
     keep.scope_marks.clear();
+    keep.stmt_temps.clear();
+    keep.stmt_marks.clear();
     keep.exits.clear();
     keep.pending.clear();
     keep.has_adj.clear();
@@ -238,6 +353,9 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         has_adj: std::mem::take(&mut keep.has_adj),
         scope_locals: std::mem::take(&mut keep.scope_locals),
         scope_marks: std::mem::take(&mut keep.scope_marks),
+        stmt_temps: std::mem::take(&mut keep.stmt_temps),
+        stmt_marks: std::mem::take(&mut keep.stmt_marks),
+        let_init: NONE,
         exits: std::mem::take(&mut keep.exits),
         path_ix: std::mem::take(&mut keep.path_ix),
         pending: std::mem::take(&mut keep.pending),
@@ -252,6 +370,8 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
     keep.has_adj = std::mem::take(&mut b.has_adj);
     keep.scope_locals = std::mem::take(&mut b.scope_locals);
     keep.scope_marks = std::mem::take(&mut b.scope_marks);
+    keep.stmt_temps = std::mem::take(&mut b.stmt_temps);
+    keep.stmt_marks = std::mem::take(&mut b.stmt_marks);
     keep.exits = std::mem::take(&mut b.exits);
     keep.path_ix = std::mem::take(&mut b.path_ix);
     keep.pending = std::mem::take(&mut b.pending);
@@ -265,6 +385,8 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
 pub struct Keep {
     pub scope_locals: Vec<u32>,
     pub scope_marks: Vec<usize>,
+    pub stmt_temps: Vec<u32>,
+    pub stmt_marks: Vec<usize>,
     pub(crate) exits: Vec<Exit>,
     pub pending: Vec<(u32, u32)>,
     pub local_of: Vec<u32>,
@@ -440,17 +562,17 @@ impl B<'_, '_> {
         let l = self.ir.locals.len() as u32;
         let path = self.ir.paths.len() as u32;
         self.ir.paths.push(Place::local(l));
-        self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false, temp: false });
+        self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false, temp: TempKind::None });
         if (node as usize) < self.local_of.len() {
             self.local_of[node as usize] = l;
         }
         l
     }
 
-    /// Temporary local for a non-promoted rvalue borrow (no value/move-path overhead; checked for E0515 only).
-    pub fn add_temp_local(&mut self, ty: u32) -> u32 {
+    /// Temporary local for a non-promoted rvalue borrow (no value/move-path overhead).
+    pub fn add_temp_local(&mut self, ty: u32, temp: TempKind) -> u32 {
         let l = self.ir.locals.len() as u32;
-        self.ir.locals.push(Local { node: NONE, mutable: true, val: NONE, path: NONE, ty, param: false, moved: false, temp: true });
+        self.ir.locals.push(Local { node: NONE, mutable: true, val: NONE, path: NONE, ty, param: false, moved: false, temp });
         l
     }
 
@@ -676,7 +798,7 @@ impl B<'_, '_> {
     }
 
     /// Borrows `o` coming from AST expression `expr_node`: like `borrow`, and for non-promoted temporaries in a
-    /// function returning a loan-carrying type, creates a scoped temporary local so returning it reports `E0515`.
+    /// function body, creates a block-extended (`E0515`) or statement-scoped (`E0716`/`E0515`) temporary local.
     pub fn borrow_expr(
         &mut self,
         expr_node: Option<u32>,
@@ -689,13 +811,12 @@ impl B<'_, '_> {
         let t = self.new_val();
         // The reference is made before the loan comes into scope, so the loan's region starts with it.
         self.def_val(t, node);
-        let track_temp = self.is_fn_body && self.ir.ret_val != NONE;
         match o.k {
             OpK::V(v) => {
                 // A borrow of a temporary: the reference holds what the value holds.
                 self.flow(v, ALL, t, INNER);
-                if track_temp && let Some(c) = expr_node && !self.is_promotable(c, mutable, o.ty) {
-                    self.add_temp_loan(o.ty, mutable, two_phase, node, t);
+                if self.is_fn_body && let Some(c) = expr_node {
+                    self.maybe_temp_loan(c, o.ty, mutable, two_phase, node, t);
                 }
             }
             OpK::P(p) => {
@@ -733,13 +854,12 @@ impl B<'_, '_> {
                     if let Some(call) = two_phase {
                         self.pending.push((loan, call));
                     }
-                } else if track_temp
+                } else if self.is_fn_body
                     && matches!(p.root, Root::Temp(_))
                     && !p.through_ptr()
                     && let Some(c) = expr_node
-                    && !self.is_promotable(c, mutable, o.ty)
                 {
-                    self.add_temp_loan(o.ty, mutable, two_phase, node, t);
+                    self.maybe_temp_loan(c, o.ty, mutable, two_phase, node, t);
                 }
                 // A borrow uses the local (its regions must be live where the reference is made).
                 self.use_root(&p, node);
@@ -749,9 +869,96 @@ impl B<'_, '_> {
         t
     }
 
-    fn add_temp_loan(&mut self, ty: u32, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
-        let tmp = self.add_temp_local(ty);
-        self.declare(tmp);
+    fn maybe_temp_loan(&mut self, c: u32, ty: u32, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
+        let in_stmt = !self.stmt_marks.is_empty();
+        let extended = in_stmt && self.is_extended_in_let(node);
+        if in_stmt && !extended {
+            if !self.is_dead_method_recv(node) && !self.is_promotable(c, mutable, ty) {
+                self.add_temp_loan(ty, TempKind::Stmt, mutable, two_phase, node, t);
+            }
+        } else if self.ir.ret_val != NONE && !self.is_promotable(c, mutable, ty) {
+            self.add_temp_loan(ty, TempKind::Block, mutable, two_phase, node, t);
+        }
+    }
+
+    /// True if `node` is the receiver of a zero-extra-arg method call whose return type carries no loans (so a borrow
+    /// of the receiver cannot outlive the call expression).
+    fn is_dead_method_recv(&mut self, node: u32) -> bool {
+        let p = self.tb.body.parent[node as usize];
+        if p == concorde_check::ast::NONE || self.kind(p) != k::E_METHOD {
+            return false;
+        }
+        let kids = self.kids(p);
+        kids.first() == Some(&node) && kids.len() <= 2 && !self.carries(self.nty(p))
+    }
+
+    /// Whether explicit borrow `borrow_node` (`&expr` / `&mut expr`) is in a temporary-lifetime-extending position of
+    /// the innermost enclosing `let pat = init;` initializer.
+    fn is_extended_in_let(&self, borrow_node: u32) -> bool {
+        if self.let_init == NONE || self.kind(borrow_node) != k::E_REF {
+            return false;
+        }
+        let mut cur = borrow_node;
+        for _ in 0..64 {
+            if cur == self.let_init {
+                return true;
+            }
+            let p = self.tb.body.parent[cur as usize];
+            if p == concorde_check::ast::NONE {
+                return false;
+            }
+            match self.kind(p) {
+                k::E_PAREN
+                | k::E_TUPLE
+                | k::E_ARRAY
+                | k::E_REPEAT
+                | k::E_RANGE
+                | k::E_STRUCT
+                | k::E_FIELD_INIT
+                | k::E_CAST
+                | k::E_REF
+                | k::STMT_EXPR => {}
+                k::E_BLOCK => {
+                    let last = self
+                        .tb
+                        .body
+                        .kid_list(p)
+                        .into_iter()
+                        .rfind(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR));
+                    if last != Some(cur) {
+                        return false;
+                    }
+                }
+                k::E_CALL => {
+                    let Some(&callee) = self.tb.body.kid_list(p).first() else { return false };
+                    let r = self.tb.body.res[callee as usize];
+                    let chosen = self.tb.callee.get(&callee).or_else(|| self.tb.callee.get(&p)).map(|c| c.0);
+                    let def = chosen.or_else(|| {
+                        (concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF
+                            && self.tb.body.rest[callee as usize] == 0)
+                            .then(|| concorde_resolve::consts::res::payload(r))
+                    });
+                    let is_ctor = (concorde_resolve::consts::res::class(r)
+                        == concorde_resolve::consts::res::SELF_CTOR
+                        && chosen.is_none())
+                        || def.is_some_and(|d| matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT));
+                    if !is_ctor {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            cur = p;
+        }
+        false
+    }
+
+    fn add_temp_loan(&mut self, ty: u32, kind: TempKind, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
+        let tmp = self.add_temp_local(ty, kind);
+        match kind {
+            TempKind::Stmt => self.stmt_temps.push(tmp),
+            _ => self.declare(tmp),
+        }
         let id = self.place_id(&Place::local(tmp));
         let loan = self.ir.loans.len() as u32;
         self.ir.loans.push(Loan {
@@ -902,6 +1109,26 @@ impl B<'_, '_> {
     pub fn kill_scopes_above(&mut self, depth: usize, node: u32) {
         let from = self.scope_marks.get(depth).copied().unwrap_or(self.scope_locals.len());
         self.kill_from(from, node);
+    }
+
+    pub fn push_stmt_temps(&mut self) {
+        self.stmt_marks.push(self.stmt_temps.len());
+    }
+
+    pub fn pop_stmt_temps(&mut self, node: u32) {
+        let m = self.stmt_marks.pop().unwrap_or(self.stmt_temps.len());
+        for i in (m..self.stmt_temps.len()).rev() {
+            let l = self.stmt_temps[i];
+            self.pt(op::DEAD, l, 0, node);
+        }
+        self.stmt_temps.truncate(m);
+    }
+
+    pub fn kill_open_stmt_temps(&mut self, node: u32) {
+        for i in (0..self.stmt_temps.len()).rev() {
+            let l = self.stmt_temps[i];
+            self.pt(op::DEAD, l, 0, node);
+        }
     }
 
     // ---- the body

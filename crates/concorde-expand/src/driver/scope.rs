@@ -49,9 +49,55 @@ impl Expander {
         v
     }
 
+    /// Number of nodes on the ancestor chain of `n` (inclusive of `n` and its root).
+    fn chain_len(&self, mut n: u32) -> usize {
+        let mut len = 1;
+        while self.arena.parent[n as usize] != NONE {
+            n = self.arena.parent[n as usize];
+            len += 1;
+        }
+        len
+    }
+
     /// Does `a` come before `b` in document order (with files and expansions inlined)?
     pub fn doc_before(&self, a: u32, b: u32) -> bool {
-        self.chain(a) < self.chain(b)
+        const STACK: usize = 32;
+        let parent = &self.arena.parent;
+        let (mut ba, mut la, mut na) = ([0u32; STACK], 0usize, a);
+        while la < STACK {
+            ba[la] = na;
+            la += 1;
+            let p = parent[na as usize];
+            if p == NONE {
+                break;
+            }
+            na = p;
+        }
+        if parent[ba[la - 1] as usize] != NONE {
+            return self.chain(a) < self.chain(b);
+        }
+        let (mut bb, mut lb, mut nb) = ([0u32; STACK], 0usize, b);
+        while lb < STACK {
+            bb[lb] = nb;
+            lb += 1;
+            let p = parent[nb as usize];
+            if p == NONE {
+                break;
+            }
+            nb = p;
+        }
+        if parent[bb[lb - 1] as usize] != NONE {
+            return self.chain(a) < self.chain(b);
+        }
+        let (mut ia, mut ib) = (la, lb);
+        while ia > 0 && ib > 0 {
+            ia -= 1;
+            ib -= 1;
+            if ba[ia] != bb[ib] {
+                return ba[ia] < bb[ib];
+            }
+        }
+        la < lb
     }
 
     fn is_descendant(&self, mut n: u32, anc: u32) -> bool {
@@ -101,6 +147,25 @@ impl Expander {
 
     /// Looks `name` up among the exported macros of crate `c` and, failing that, of its dependencies.
     fn exported(&self, c: u16, name: u32, depth: u32) -> Option<u32> {
+        // Memoize the maximum remaining depth already explored per crate so diamond dependency DAGs
+        // (especially 76-400 crate Bevy graphs) stay O(V + E) instead of O(deg^depth) while preserving
+        // the exact DFS visitation order and result.
+        let nc = self.crates.len();
+        if nc <= 64 {
+            let mut seen = [0u8; 64];
+            self.exported_in(c, name, depth, &mut seen[..nc])
+        } else {
+            let mut seen = vec![0u8; nc];
+            self.exported_in(c, name, depth, &mut seen)
+        }
+    }
+
+    fn exported_in(&self, c: u16, name: u32, depth: u32, seen: &mut [u8]) -> Option<u32> {
+        let slot = &mut seen[c as usize];
+        if *slot > depth as u8 {
+            return None;
+        }
+        *slot = (depth + 1) as u8;
         if let Some(&m) = self.exports.get(&(c, name)) {
             // A `macro` (2.0) item is no `#[macro_export]`: a crate that depends on its crate reaches it by path or
             // through a `use`, not by its bare name, except for the preludes core and std give (`derive`, `test`).
@@ -119,24 +184,114 @@ impl Expander {
         // (`std_panic`: before 2021 `panic!(s)` panics with `s` itself, which core's `panic_2015` cannot); every
         // other prelude macro is core's either way (std re-exports them).
         let deps = &self.crates[c as usize].deps;
-        let mut std_first = deps.iter().filter(|(n, _)| n == "std").chain(deps.iter().filter(|(n, _)| n != "std"));
-        std_first.find_map(|&(_, d)| self.exported(d, name, depth - 1))
+        for (n, d) in deps {
+            if n == "std"
+                && let Some(m) = self.exported_in(*d, name, depth - 1, seen)
+            {
+                return Some(m);
+            }
+        }
+        for (n, d) in deps {
+            if n != "std"
+                && let Some(m) = self.exported_in(*d, name, depth - 1, seen)
+            {
+                return Some(m);
+            }
+        }
+        None
     }
 
-    /// Any definition named `name` in crate `c` (for paths through modules).
-    fn any_in_crate(&self, c: u16, name: u32) -> Option<u32> {
-        self.by_name.get(&name)?.iter().copied().find(|&m| self.macros[m as usize].crate_id == c)
+    /// Enclosing `MOD` nodes of `n` from the crate root down to the innermost `MOD`.
+    fn mod_chain(&self, mut n: u32) -> Vec<u32> {
+        let mut mods = vec![];
+        while n != NONE {
+            if self.arena.kind(n as usize) == k::MOD {
+                mods.push(n);
+            }
+            n = self.arena.parent[n as usize];
+        }
+        mods.reverse();
+        mods
+    }
+
+    /// Any definition named `name` in crate `c` (for paths through modules). When multiple definitions share `name` in
+    /// crate `c` (e.g. `serde_with`'s `de::impls::macros::foreach_map` and `ser::impls::macros::foreach_map`), prefer
+    /// the one whose enclosing module path matches the explicit module segments of `segs` and, on ties, shares the
+    /// deepest common ancestor `MOD` with `at`.
+    fn any_in_crate_near(&self, c: u16, name: u32, at: u32, segs: &[(u32, u32)]) -> Option<u32> {
+        let list = self.by_name.get(&name)?;
+        let mut iter = list.iter().copied().filter(|&m| self.macros[m as usize].crate_id == c);
+        let first = iter.next()?;
+        let Some(second) = iter.next() else {
+            return Some(first);
+        };
+        let at_mods = self.mod_chain(at);
+        let path_mods: Vec<u32> = segs[..segs.len().saturating_sub(1)]
+            .iter()
+            .map(|&(s, _)| s)
+            .filter(|&s| {
+                s != DOLLAR_CRATE
+                    && !matches!(
+                        String::from_utf8_lossy(self.syms.text(&self.src, s)).as_ref(),
+                        "crate" | "self" | "super"
+                    )
+            })
+            .collect();
+        let score = |m: u32| -> (usize, usize) {
+            let def = self.macros[m as usize].def_node;
+            if def == NONE {
+                return (0, 0);
+            }
+            let d_mods = self.mod_chain(def);
+            let seg_match = path_mods
+                .iter()
+                .rev()
+                .zip(d_mods.iter().rev())
+                .take_while(|&(&seg, &mn)| self.arena.payload[mn as usize] == seg)
+                .count();
+            let common = at_mods.iter().zip(&d_mods).take_while(|(a, b)| a == b).count();
+            (seg_match, common)
+        };
+        let mut best = first;
+        let mut best_score = score(first);
+        for m in std::iter::once(second).chain(iter) {
+            let sc = score(m);
+            if sc > best_score {
+                best = m;
+                best_score = sc;
+            }
+        }
+        Some(best)
     }
 
     /// Resolves the macro called by the `MACRO_CALL` node `call`.
     pub fn resolve_call(&self, call: u32) -> Option<u32> {
         let a = &self.arena;
-        let segs: Vec<(u32, u32)> = a
-            .children(call as usize)
-            .filter(|&c| a.kind(c) == k::PATH_SEG)
-            .map(|c| (a.payload[c], a.tok_lo[c]))
-            .collect();
-        self.resolve_path(call, &segs, a.flags(call as usize) & crate::arena::F_GLOBAL != 0)
+        let global = a.flags(call as usize) & crate::arena::F_GLOBAL != 0;
+        let mut stack = [(0u32, 0u32); 8];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<(u32, u32)>> = None;
+        for c in a.children(call as usize) {
+            if a.kind(c) == k::PATH_SEG {
+                let seg = (a.payload[c], a.tok_lo[c]);
+                if let Some(v) = heap.as_mut() {
+                    v.push(seg);
+                } else if len < stack.len() {
+                    stack[len] = seg;
+                    len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(&stack);
+                    v.push(seg);
+                    heap = Some(v);
+                }
+            }
+        }
+        let segs = match heap.as_deref() {
+            Some(v) => v,
+            None => &stack[..len],
+        };
+        self.resolve_path(call, segs, global)
     }
 
     /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
@@ -427,13 +582,17 @@ impl Expander {
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|&(_, c)| c)
-                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16))
+                .or_else(|| self.crate_by_name.get(name).copied())
         };
-        let direct = match self.sym_text(first).as_str() {
+        let first_cow = String::from_utf8_lossy(self.syms.text(&self.src, first));
+        let direct = match first_cow.as_ref() {
             "crate" | "self" | "super" => Some(own),
             // An `extern crate` alias (`_serde::__require_serde_not_serde_core!()` after `extern crate serde as
             // _serde;`: serde's no-op, not serde_core's `compile_error!` that ron's dependency on serde_core gave).
-            name => by_name(name).or_else(|| self.extern_alias(own, first).and_then(|a| by_name(&self.sym_text(a)))),
+            name => by_name(name).or_else(|| {
+                self.extern_alias(own, first)
+                    .and_then(|a| by_name(String::from_utf8_lossy(self.syms.text(&self.src, a)).as_ref()))
+            }),
         };
         if direct.is_some() || depth >= 4 {
             return direct;
@@ -479,9 +638,10 @@ impl Expander {
         let first = segs[0].0;
         let own = self.crate_of(call);
         if segs.len() == 1 && !global {
+            let list = self.by_name.get(&last)?;
             // Textual scope: the nearest preceding visible definition.
             let mut best: Option<u32> = None;
-            for &m in self.by_name.get(&last)? {
+            for &m in list {
                 let info = &self.macros[m as usize];
                 if info.crate_id != own || self.arena.kind(info.def_node as usize) != k::MACRO_RULES {
                     continue;
@@ -498,7 +658,7 @@ impl Expander {
             // A `macro` (2.0) item of a block around the call: block items are in scope in the whole block, and the
             // innermost block wins (two fns of `std::ffi::os_str` each define their own `macro spec_str`).
             let mut inner: Option<(u32, usize)> = None;
-            for &m in self.by_name.get(&last)? {
+            for &m in list {
                 let info = &self.macros[m as usize];
                 if info.crate_id != own || self.arena.kind(info.def_node as usize) != k::MACRO2 {
                     continue;
@@ -507,7 +667,7 @@ impl Expander {
                 if block == NONE || self.arena.kind(block as usize) != k::E_BLOCK || !self.is_descendant(call, block) {
                     continue;
                 }
-                let depth = self.chain(block).len();
+                let depth = self.chain_len(block);
                 if inner.is_none_or(|(_, d)| depth > d) {
                     inner = Some((m, depth));
                 }
@@ -516,20 +676,20 @@ impl Expander {
                 return Some(m);
             }
             // Items and the macro-use prelude: exported macros of this crate and its dependencies.
-            return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));
+            return self.exported(own, last, 4).or_else(|| self.any_in_crate_near(own, last, call, segs));
         }
         if first == DOLLAR_CRATE {
             // As for a path into a named crate (below): futures-util's `$crate::join_internal!` is its `pub use
             // futures_macro::join_internal;`, not core's `join_internal`.
             let c = self.path_crate(call, segs, dollar)?;
-            return self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last));
+            return self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate_near(c, last, call, segs));
         }
         match self.path_crate(call, segs, dollar) {
             // That crate's own macros; its `use`s and then its dependencies' exports come after (`resolve_path_in`).
-            Some(c) => self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate(c, last)),
+            Some(c) => self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate_near(c, last, call, segs)),
             // A module path: the macro is this crate's, or one of its dependencies' that a `use` brought in
             // (`io::const_error!` in std is core's `macro const_error`, re-exported through alloc's and std's `io`).
-            None => self.any_in_crate(own, last).or_else(|| self.exported(own, last, 4)),
+            None => self.any_in_crate_near(own, last, call, segs).or_else(|| self.exported(own, last, 4)),
         }
     }
 }

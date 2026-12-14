@@ -145,7 +145,7 @@ impl crate::cx::Cx<'_> {
             return Instance::Item { def: item, args: args.to_vec() };
         }
         let Some(p) = self.shares().filter(|&p| crate::ceval_share::old_args(p, args)) else {
-            return self.lc.tcx.solver.resolve_instance(item, args, 0);
+            return self.resolve_instance_uncached(item, args);
         };
         let mut stack = [0u32; 9];
         let heap;
@@ -163,7 +163,7 @@ impl crate::cx::Cx<'_> {
         if let Some(inst) = self.sh.instances.get(key) {
             return inst;
         }
-        let inst = self.lc.tcx.solver.resolve_instance(item, args, 0);
+        let inst = self.resolve_instance_uncached(item, args);
         let shareable = match &inst {
             Instance::Item { args, .. } | Instance::Shim { args, .. } => crate::ceval_share::old_args(p, args),
             Instance::Virtual { .. } | Instance::Unresolved(..) => true,

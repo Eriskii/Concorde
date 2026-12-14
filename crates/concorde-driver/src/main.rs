@@ -104,8 +104,7 @@ fn default_threads() -> usize {
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
-/// The values of a rustc flag given as `-X value` or `-Xvalue`, in order; for `-L` and `-l` without a `KIND=` prefix
-/// (`-L native=dir`, `-l static=name`) or a `:rename` suffix (`-l name:other`).
+/// The raw values of a short flag given as `-X value` or `-Xvalue`, in order.
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     let mut v = vec![];
     let mut i = 0;
@@ -117,19 +116,51 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
             args[i].strip_prefix(flag).filter(|s| !s.is_empty()).map(str::to_string)
         };
         if let Some(val) = val {
-            let val = match flag {
-                "-L" => val.split_once('=').map_or(val.as_str(), |(_, x)| x),
-                "-l" => {
-                    let v = val.split_once('=').map_or(val.as_str(), |(_, x)| x);
-                    v.split(':').next().unwrap_or(v)
-                }
-                _ => val.as_str(),
-            };
-            v.push(val.to_string());
+            v.push(val);
         }
         i += 1;
     }
     v
+}
+
+/// Parses `-L [KIND=]DIR` and `-F DIR` into `(lib_dirs, framework_dirs)`. Note that `-F` is also rustc's `--forbid`
+/// lint flag, so `-F` values are treated as framework search directories only when they look like paths or exist as
+/// directories on disk.
+fn parse_lib_search(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut lib_dirs = vec![];
+    let mut framework_dirs = vec![];
+    for val in flag_values(args, "-L") {
+        match val.split_once('=') {
+            Some(("framework", dir)) => framework_dirs.push(dir.to_string()),
+            Some((_, dir)) => lib_dirs.push(dir.to_string()),
+            None => lib_dirs.push(val),
+        }
+    }
+    for val in flag_values(args, "-F") {
+        if val.contains('/') || std::path::Path::new(&val).is_dir() {
+            framework_dirs.push(val);
+        }
+    }
+    (lib_dirs, framework_dirs)
+}
+
+/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (stripping modifiers and `:rename`/`:weak`).
+fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut libs = vec![];
+    let mut frameworks = vec![];
+    for val in flag_values(args, "-l") {
+        let (kind, rest) = match val.split_once('=') {
+            Some((k, x)) => (k.split(':').next().unwrap_or(k), x),
+            None => ("", val.as_str()),
+        };
+        let name = rest.split(':').next().unwrap_or(rest).to_string();
+        if kind == "framework" {
+            frameworks.push(name);
+        } else {
+            libs.push(name);
+        }
+    }
+    (libs, frameworks)
 }
 
 /// The values of a long option given as `--name value` or `--name=value`, in order.
@@ -237,6 +268,8 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             (k.replace('_', "-") == "ub-checks").then_some(!matches!(v, "n" | "no" | "off" | "false"))
         })
         .unwrap_or_else(|| cg.debug_assertions());
+    let (lib_dirs, framework_dirs) = parse_lib_search(args);
+    let (libs, frameworks) = parse_link_libs(args);
     pipeline::Cfg {
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
@@ -250,8 +283,10 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         cfgs,
         // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
         test: args.iter().any(|a| a == "--test").then(|| z.iter().any(|v| v.replace('_', "-") == "panic-abort-tests")),
-        lib_dirs: flag_values(args, "-L"),
-        libs: flag_values(args, "-l"),
+        lib_dirs,
+        libs,
+        framework_dirs,
+        frameworks,
         externs: long_values(args, "--extern").iter().map(|e| extern_arg(e)).collect(),
         crate_name: long_values(args, "--crate-name").pop(),
         crate_type: long_values(args, "--crate-type").pop(),
@@ -412,5 +447,45 @@ fn run(
             error(&format!("internal error: {}", panic_message(&p)));
             std::process::exit(101);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_link_libs_and_frameworks() {
+        let a = args(&[
+            "-l",
+            "objc",
+            "-l",
+            "dylib=z",
+            "-l",
+            "framework=AppKit",
+            "-lframework=Metal:weak",
+            "-l",
+            "framework:+weak=QuartzCore",
+            "-l",
+            "static=foo:bar",
+            "-L",
+            "native=/tmp/lib",
+            "-L",
+            "framework=/opt/Frameworks",
+            "-F",
+            "/Library/Frameworks",
+            "-F",
+            "unsafe_code",
+        ]);
+        let (libs, frameworks) = parse_link_libs(&a);
+        assert_eq!(libs, vec!["objc", "z", "foo"]);
+        assert_eq!(frameworks, vec!["AppKit", "Metal", "QuartzCore"]);
+        let (lib_dirs, fw_dirs) = parse_lib_search(&a);
+        assert_eq!(lib_dirs, vec!["/tmp/lib"]);
+        assert_eq!(fw_dirs, vec!["/opt/Frameworks", "/Library/Frameworks"]);
     }
 }

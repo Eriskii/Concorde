@@ -167,7 +167,7 @@ fn expand_round(
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
-        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room, deferred)?;
+        let (base, first_roots, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room, deferred)?;
         drop(span);
         bs.parse_ms = ms(t);
         if concorde_cpu::trace::front("") {
@@ -175,7 +175,7 @@ fn expand_round(
         }
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: link");
-        ex.link_bodies(&st, base, &errors);
+        ex.link_bodies_fast(&st, base, &errors, &first_roots);
         bs.attach_ms = ms(t);
         drop(span);
         let _span = concorde_cpu::trace::span("bodies: expand macro calls");

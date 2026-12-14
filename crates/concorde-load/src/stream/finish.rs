@@ -202,12 +202,44 @@ impl Loaded {
     /// is cheaper than building the hash index).
     fn resolve_names_by_scan(&mut self) {
         let fixups = std::mem::take(&mut self.st.name_fixups);
+        if fixups.is_empty() {
+            return;
+        }
         let mut left = Vec::new();
-        for (m, name) in fixups {
-            let found = (0..self.syms.count() as u32).find(|&id| self.symbol_text(id) == name.as_bytes());
-            match found {
-                Some(id) => self.modules[m as usize].name = id,
-                None => left.push((m, name)),
+        if fixups.len() <= 4 {
+            for (m, name) in fixups {
+                let found = (0..self.syms.count() as u32).find(|&id| self.symbol_text(id) == name.as_bytes());
+                match found {
+                    Some(id) => self.modules[m as usize].name = id,
+                    None => left.push((m, name)),
+                }
+            }
+        } else {
+            let mut want: concorde_cpu::FxMap<&[u8], Vec<usize>> =
+                concorde_cpu::FxMap::with_capacity_and_hasher(fixups.len(), Default::default());
+            for (idx, (_, name)) in fixups.iter().enumerate() {
+                want.entry(name.as_bytes()).or_default().push(idx);
+            }
+            let mut resolved = vec![NONE; fixups.len()];
+            let mut remaining = want.len();
+            for id in 0..self.syms.count() as u32 {
+                if let Some(indices) = want.remove(self.symbol_text(id)) {
+                    for idx in indices {
+                        resolved[idx] = id;
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            drop(want);
+            for ((m, name), id) in fixups.into_iter().zip(resolved) {
+                if id != NONE {
+                    self.modules[m as usize].name = id;
+                } else {
+                    left.push((m, name));
+                }
             }
         }
         self.st.name_fixups = left;

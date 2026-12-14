@@ -150,25 +150,29 @@ inline uint find_assoc(
     return NONE;
 }
 
-// The first bound in scope of type parameter `pdef` (a DEF of kind TY_PARAM) that provides `name`: the parameter's
-// own bounds, then `where P: ..` clauses of the enclosing owner and of its parent owner. Returns the bound node.
+// The first bound in scope of a type parameter (`target_cls == RC_DEF`, `target == pnode`) or `Self`
+// (`target_cls == RC_SELF_TY_PARAM`, or `target_cls == RC_SELF_TY_ALIAS` with `target == impl_def`) that provides
+// `name`: the parameter's own bounds (for `RC_DEF`), then `where ...: ..` clauses of the enclosing owner and of its
+// parent owner. Returns the bound node.
 inline uint find_param_bound(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* ppos,
-    device const uint* pres, device const uint* pflags, thread const NameTab& t, uint at_node, uint pnode,
-    uint name, thread uint* hops, thread uint& nh, thread uint& item
+    device const uint* pres, device const uint* pflags, thread const NameTab& t, uint at_node, uint target_cls,
+    uint target, uint name, thread uint* hops, thread uint& nh, thread uint& item
 ) {
     // The parameter's own bounds.
-    uint c = pnode + 1u, end = pnode + size[pnode], f = 0u;
-    while (c < end) {
-        FUEL_STEP(t.fu, f, PB_KIDS);
-        if (kind_of(head[c]) == K_TRAIT_BOUND) {
-            uint tr = bound_trait(ppos, pres, pflags, t, c);
-            if (tr != NONE) {
-                item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
-                if (item != NONE) return c;
+    if (target_cls == RC_DEF) {
+        uint c = target + 1u, end = target + size[target], f = 0u;
+        while (c < end) {
+            FUEL_STEP(t.fu, f, PB_KIDS);
+            if (kind_of(head[c]) == K_TRAIT_BOUND) {
+                uint tr = bound_trait(ppos, pres, pflags, t, c);
+                if (tr != NONE) {
+                    item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
+                    if (item != NONE) return c;
+                }
             }
+            c += size[c];
         }
-        c += size[c];
     }
     // Where clauses of the enclosing owners.
     uint owner = enclosing_owner(head, parent, at_node, t.fu);
@@ -186,8 +190,18 @@ inline uint find_param_bound(
                         x += size[x];
                     }
                     uint p = (bt == NONE) ? NONE : ppos[bt];
-                    if (p != NONE && (pflags[p] & PF_REST_MASK) == 0u && res_class(pres[p]) == RC_DEF &&
-                        t.d0[res_payload(pres[p])].x == pnode) {
+                    bool match = false;
+                    if (p != NONE && (pflags[p] & PF_REST_MASK) == 0u) {
+                        uint r = pres[p];
+                        if (target_cls == RC_DEF) {
+                            match = res_class(r) == RC_DEF && t.d0[res_payload(r)].x == target;
+                        } else if (target_cls == RC_SELF_TY_PARAM) {
+                            match = res_class(r) == RC_SELF_TY_PARAM;
+                        } else if (target_cls == RC_SELF_TY_ALIAS) {
+                            match = res_class(r) == RC_SELF_TY_ALIAS && res_payload(r) == target;
+                        }
+                    }
+                    if (match) {
                         x = w + 1u;
                         fx = 0u;
                         while (x < xend) {

@@ -386,7 +386,9 @@ pub(crate) fn back(
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing };
+        let link_frameworks =
+            crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
+        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
         let Lowered { m: mut ma, .. } = a;
@@ -471,8 +473,9 @@ pub(crate) fn back(
     }
 
     sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
+    let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
     drop(dump);
-    let lowered = Lowered { m, ls, root_const, missing };
+    let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake)?;
     Ok(BackOut { user_files, keep, typed })
 }

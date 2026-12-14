@@ -70,26 +70,61 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
     let a = &ex.arena;
     let mut st = CfgAttrStats::default();
     let mut at = b as usize;
+    let (d0, d1, d2, d3, d4, d5, d6, d7) =
+        (dst[0].0, dst[1].0, dst[2].0, dst[3].0, dst[4].0, dst[5].0, dst[6].0, dst[7].0);
     for r in &w.rows {
+        let len = r[8];
+        if len == 0 {
+            continue;
+        }
         let local = (at - b as usize) as u32;
-        for j in 0..r[8] {
-            let o = (r[6] + j) as usize;
-            let (head, parent, size) = if j == 0 {
-                (r[0], if r[1] == NONE { NONE } else { r[1] + b }, r[2])
-            } else {
-                // A node of a run: its parent is in the run, at the same offset.
-                (a.head[o], a.parent[o] - r[6] + local + b, a.size[o])
-            };
-            let (mut tok_lo, mut payload) = if j == 0 { (r[3], r[5]) } else { (a.tok_lo[o], a.payload[o]) };
-            let tok_hi = if j == 0 { r[4] } else { a.tok_hi[o] };
-            cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
-            // SAFETY: `at < b + w.n`, owned by this call.
-            unsafe {
-                for (col, v) in [head, parent, size, tok_lo, tok_hi, payload, o as u32, r[7]].into_iter().enumerate() {
-                    *dst[col].0.add(at) = v;
+        let base_old = r[6];
+        let flags = r[7];
+        // First node of the row (or single emitted node).
+        let head = r[0];
+        let parent = if r[1] == NONE { NONE } else { r[1] + b };
+        let size = r[2];
+        let mut tok_lo = r[3];
+        let tok_hi = r[4];
+        let mut payload = r[5];
+        cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
+        // SAFETY: `at < b + w.n`, owned by this call.
+        unsafe {
+            *d0.add(at) = head;
+            *d1.add(at) = parent;
+            *d2.add(at) = size;
+            *d3.add(at) = tok_lo;
+            *d4.add(at) = tok_hi;
+            *d5.add(at) = payload;
+            *d6.add(at) = base_old;
+            *d7.add(at) = flags;
+        }
+        at += 1;
+        // Remaining nodes of a clean run: parents shift by `local + b - base_old`.
+        if len > 1 {
+            let par_shift = (local + b).wrapping_sub(base_old);
+            for j in 1..len {
+                let o = (base_old + j) as usize;
+                let head = a.head[o];
+                let parent = a.parent[o].wrapping_add(par_shift);
+                let size = a.size[o];
+                let mut tok_lo = a.tok_lo[o];
+                let tok_hi = a.tok_hi[o];
+                let mut payload = a.payload[o];
+                cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
+                // SAFETY: `at < b + w.n`, owned by this call.
+                unsafe {
+                    *d0.add(at) = head;
+                    *d1.add(at) = parent;
+                    *d2.add(at) = size;
+                    *d3.add(at) = tok_lo;
+                    *d4.add(at) = tok_hi;
+                    *d5.add(at) = payload;
+                    *d6.add(at) = o as u32;
+                    *d7.add(at) = flags;
                 }
+                at += 1;
             }
-            at += 1;
         }
     }
     st
@@ -101,17 +136,31 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
 /// only).
 pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u32]) -> usize {
     use concorde_syntax::ast::{TRAIT_BOUND, TY_PATH};
+    if leaves.is_empty() {
+        return 0;
+    }
     let (mut n, mut next, mut end) = (0, 0, 0);
-    for j in 0..head.len() {
+    let mut j = leaves[0] as usize;
+    while j < head.len() {
         while next < leaves.len() && leaves[next] as usize <= j {
             let l = leaves[next] as usize;
             end = end.max(l + size[l] as usize);
             next += 1;
         }
-        let kd = (head[j] & 0xFFFF) as u16;
-        if j < end && flags[j] & flag::NOT_HEADER == 0 && (kd == TY_PATH || kd == TRAIT_BOUND) {
-            n += 1;
+        if j >= end {
+            if next >= leaves.len() {
+                break;
+            }
+            j = leaves[next] as usize;
+            continue;
         }
+        if flags[j] & flag::NOT_HEADER == 0 {
+            let kd = (head[j] & 0xFFFF) as u16;
+            if kd == TY_PATH || kd == TRAIT_BOUND {
+                n += 1;
+            }
+        }
+        j += 1;
     }
     n
 }

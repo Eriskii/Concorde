@@ -44,10 +44,16 @@ pub(crate) struct Tail {
     pub est: usize,
 }
 
+/// Upper bound on spliced column capacity for `ex`: includes headroom for synthesized `mod_root` `ITEM_LIST` nodes
+/// and glob fn-delegation nodes so `splice` never fails when macro-heavy graphs exceed the initial `est`.
+fn splice_need(ex: &Expander) -> usize {
+    ex.arena.len() + ex.mod_root.len() + (ex.arena.len() / 16).max(4096)
+}
+
 impl Tail {
     /// Buffers for the expander's arena and tokens as they are now (the second world of a shared build).
     pub(crate) fn fresh(ctx: &MetalContext, ex: &Expander) -> Result<Tail, String> {
-        let n = ex.arena.len();
+        let n = splice_need(ex);
         Ok(Tail {
             cols: splice::Cols::alloc(ctx, n)?,
             tb: upload::TokBufs::alloc(ctx, ex)?,
@@ -142,13 +148,14 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
     // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
     // them.
-    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(ex.arena.len()), ex.crates.len() + 1)?;
+    let need = splice_need(&ex);
+    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(need), ex.crates.len() + 1)?;
     let resolve_warm = upload::make_resident(&ctx, &[], &[], resolve_reserve.buffers())?;
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
     let mut cols = cols;
-    if cols.cap() < ex.arena.len() {
-        cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
+    if cols.cap() < need {
+        cols = splice::Cols::alloc(&ctx, need)?;
     }
     tm.stage = ms(t);
     drop(span);

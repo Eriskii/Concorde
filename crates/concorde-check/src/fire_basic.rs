@@ -222,7 +222,7 @@ impl Chk<'_> {
             self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
         }
         if fk == tk::NEVER {
-            if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
+            if self.node_kind(p.node) == k::E_BLOCK && self.block_has_tail(p.node) {
                 self.never_to.insert(p.node, p.b);
             }
             if self.is_unresolved_var(to) {
@@ -614,6 +614,12 @@ impl Chk<'_> {
         // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
         // a `str`.
         if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
+            return Fire::Wait;
+        }
+        // Both pointees unknown (`&mut e.left` coerced to `attr_target: &mut ?E` before `e` and `e.left` are typed, as
+        // in `syn::stmt::parsing::stmt_expr`): wait for the pointees so deref/unsize coercion runs instead of unifying
+        // `?F = ?E` (`Box<Expr>` with `Expr`) without dereferencing `Box`.
+        if self.phase == 0 && sa != sb && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
             return Fire::Wait;
         }
         // A call whose output is this input's pointee `?T`, in an expected position whose type comes later (rule

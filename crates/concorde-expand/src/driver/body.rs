@@ -198,6 +198,36 @@ impl Expander {
         self.kill_scan(vec![(base, self.arena.len())]);
     }
 
+    /// Fast path of `link_bodies` when the assembler already linked every piece's root parent to `st.order[i]` and
+    /// recorded each piece's first root node (`NONE` for empty pieces), avoiding a full-arena `roots_from` scan.
+    pub fn link_bodies_fast(
+        &mut self,
+        st: &StagedBodies,
+        base: usize,
+        errors: &[crate::parse::SynError],
+        first_roots: &[u32],
+    ) {
+        let lo = st.lo;
+        for e in errors {
+            let node = st.order.get(e.file).copied().unwrap_or(NONE);
+            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: NONE, message: e.message.clone() });
+            self.diags.push(Diag {
+                node,
+                msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),
+            });
+        }
+        let span = concorde_cpu::trace::span("link: roots");
+        self.body_root.reserve(st.order.len());
+        for (&leaf, &root) in st.order.iter().zip(first_roots) {
+            if root != NONE {
+                self.body_root.entry(leaf).or_insert(root);
+            }
+        }
+        drop(span);
+        let _span = concorde_cpu::trace::span("link: kill and scan");
+        self.kill_scan(vec![(base, self.arena.len())]);
+    }
+
     /// The nodes from `base` on that have no parent (the roots of a parse appended there), in order: found on the pool
     /// (a scan of millions of nodes after a body round).
     pub(super) fn roots_from(&self, base: usize) -> Vec<u32> {

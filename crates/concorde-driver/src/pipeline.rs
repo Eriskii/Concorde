@@ -40,6 +40,10 @@ pub struct Cfg {
     /// directories are also where `extern crate name;` finds a library's manifest (`libs.rs`).
     pub lib_dirs: Vec<String>,
     pub libs: Vec<String>,
+    /// macOS framework search directories (`-L framework=DIR`, `-F DIR`) and frameworks (`-l framework=NAME`,
+    /// besides `#[link(name = "..", kind = "framework")]` attributes).
+    pub framework_dirs: Vec<String>,
+    pub frameworks: Vec<String>,
     /// `--extern name[=path]`: library crates compiled from source with this one (`libs.rs`).
     pub externs: Vec<(String, Option<String>)>,
     /// `--crate-name`, `--crate-type`, `--out-dir` (where a library's manifest goes) and `--env-set` (`env!`).

@@ -68,7 +68,10 @@ impl Chk<'_> {
                 if self.kind(t) == concorde_ty::consts::tk::NEVER
                     && let Some(&to) = self.never_to.get(&(g as u32))
                 {
-                    t = self.resolve(to);
+                    let r = self.resolve(to);
+                    if !self.is_infer(r) {
+                        t = r;
+                    }
                 }
                 let bi = self.body_of(g as u32);
                 self.norm_now(bi, t)

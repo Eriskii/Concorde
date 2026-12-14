@@ -216,3 +216,53 @@ fn macro_rules_chain_defers_proc_macro_stub() {
         assert!(has_point, "depth_first={depth_first}: struct Point must be present in the expanded arena");
     }
 }
+
+/// Sibling modules defining same-named non-`#[macro_use]` helper macros (`serde_with`'s
+/// `de::impls::macros::foreach_map` vs `ser::impls::macros::foreach_map`) must resolve to the
+/// nearest enclosing module's macro (and honor explicit module path segments) rather than blindly
+/// picking the first definition in the crate.
+#[test]
+fn same_name_macros_in_sibling_modules() {
+    let code = r#"
+        mod de {
+            pub mod impls {
+                use self::macros::*;
+                mod macros {
+                    macro_rules! foreach_map {
+                        ($m:ident) => { $m!(FromDe, extra); };
+                    }
+                    pub(crate) use foreach_map;
+                }
+                macro_rules! make_de { ($name:ident, extra) => { struct $name; }; }
+                foreach_map!(make_de);
+            }
+        }
+        mod ser {
+            pub mod impls {
+                use self::macros::*;
+                mod macros {
+                    macro_rules! foreach_map {
+                        ($m:ident) => { $m!(FromSer); };
+                    }
+                    pub(crate) use foreach_map;
+                }
+                macro_rules! make_ser { ($name:ident) => { struct $name; }; }
+                foreach_map!(make_ser);
+            }
+            pub mod dup {
+                use super::impls::macros::foreach_map;
+                macro_rules! make_dup { ($name:ident) => { struct DupSer; }; }
+                foreach_map!(make_dup);
+            }
+        }
+    "#;
+    let ex = rounds(code, true);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    let has = |name: &str| {
+        (0..ex.arena.len())
+            .any(|i| ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == name)
+    };
+    assert!(has("FromDe"), "de::impls should expand de's foreach_map");
+    assert!(has("FromSer"), "ser::impls should expand ser's foreach_map");
+    assert!(has("DupSer"), "ser::dup should expand ser's foreach_map");
+}

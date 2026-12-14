@@ -49,11 +49,50 @@ inline ulong int_literal(device const uchar* src, uint lo, uint hi, thread TyFue
     return v;
 }
 
+// Value of `<int_prim>::MAX`, `<int_prim>::MIN`, or `<int_prim>::BITS` (if it fits in 64 bits, sign-extended).
+inline bool prim_int_const(uint ty_sym, device const uchar* src, uint lo, uint hi, thread ulong& out) {
+    uint len = hi - lo;
+    uint item = 0u;  // 1 = MAX, 2 = MIN, 3 = BITS
+    if (len == 3u && src[lo] == 'M' && src[lo + 1u] == 'A' && src[lo + 2u] == 'X') item = 1u;
+    else if (len == 3u && src[lo] == 'M' && src[lo + 1u] == 'I' && src[lo + 2u] == 'N') item = 2u;
+    else if (len == 4u && src[lo] == 'B' && src[lo + 1u] == 'I' && src[lo + 2u] == 'T' && src[lo + 3u] == 'S') item = 3u;
+    else return false;
+    uint bits = 0u;
+    bool sig = false;
+    switch (ty_sym) {
+        case SYM_I8: bits = 8u; sig = true; break;
+        case SYM_I16: bits = 16u; sig = true; break;
+        case SYM_I32: bits = 32u; sig = true; break;
+        case SYM_I64: case SYM_ISIZE: bits = 64u; sig = true; break;
+        case SYM_I128: bits = 128u; sig = true; break;
+        case SYM_U8: bits = 8u; break;
+        case SYM_U16: bits = 16u; break;
+        case SYM_U32: bits = 32u; break;
+        case SYM_U64: case SYM_USIZE: bits = 64u; break;
+        case SYM_U128: bits = 128u; break;
+        default: return false;
+    }
+    if (item == 3u) { out = ulong(bits); return true; }
+    if (item == 2u) {
+        if (!sig) { out = 0ul; return true; }
+        if (bits > 64u) return false;
+        out = ulong(0) - (1ul << (bits - 1u));
+        return true;
+    }
+    if (bits > 64u) return false;
+    if (sig) {
+        out = (1ul << (bits - 1u)) - 1ul;
+    } else {
+        out = (bits == 64u) ? ~0ul : ((1ul << bits) - 1ul);
+    }
+    return true;
+}
+
 inline uint4 const_leaf(
     device const uchar* tkind, device const uint* taux, device const uint* tlo_b, device const uint* thi_b,
     device const uchar* src, uint lo, uint hi, thread TyFuel* fu
 ) {
-    // Strip one pair of braces: `{ N }`.
+    // Strip one pair of braces: `{ N }`, `{ usize::MAX }`.
     if (hi - lo >= 2u && tkind[lo] == 17u && tkind[hi - 1u] == 18u) { lo++; hi--; }
     bool neg = false;
     if (hi > lo && tkind[lo] == TOK_PUNCT && taux[lo] == '-') { neg = true; lo++; }
@@ -64,11 +103,49 @@ inline uint4 const_leaf(
             if (neg) v = ulong(0) - v;
             return uint4(1u, uint(v), uint(v >> 32), 0u);
         }
+        if (!neg && k == TOK_LIT_CHAR) {
+            uint a = tlo_b[lo], b = thi_b[lo];
+            if (b - a == 3u && src[a] == '\'' && src[a + 2u] == '\'' && src[a + 1u] != '\\' && src[a + 1u] < 0x80u) {
+                return uint4(1u, uint(src[a + 1u]), 0u, 0u);
+            }
+            if (b - a == 4u && src[a] == '\'' && src[a + 1u] == '\\' && src[a + 3u] == '\'') {
+                uchar e = src[a + 2u];
+                uint ch = NONE;
+                if (e == '0') ch = 0u;
+                else if (e == 'n') ch = 10u;
+                else if (e == 'r') ch = 13u;
+                else if (e == 't') ch = 9u;
+                else if (e == '\\') ch = 92u;
+                else if (e == '\'') ch = 39u;
+                else if (e == '"') ch = 34u;
+                if (ch != NONE) return uint4(1u, ch, 0u, 0u);
+            }
+        }
         if (!neg && k == TOK_IDENT) {
             uint s = taux[lo];
             if (s == SYM_TRUE) return uint4(4u, 1u, 0u, 0u);
             if (s == SYM_FALSE) return uint4(4u, 0u, 0u, 0u);
             return uint4(2u, s, 0u, 0u);
+        }
+    }
+    // `<int_prim>::MAX`, `<int_prim>::MIN`, `<int_prim>::BITS` (also `<<int_prim>>::...`).
+    uint ty_tok = NONE, item_tok = NONE;
+    if (hi - lo == 4u && tkind[lo] == TOK_IDENT && tkind[lo + 1u] == TOK_PUNCT && taux[lo + 1u] == ':' &&
+        tkind[lo + 2u] == TOK_PUNCT && taux[lo + 2u] == ':' && tkind[lo + 3u] == TOK_IDENT) {
+        ty_tok = lo;
+        item_tok = lo + 3u;
+    } else if (hi - lo == 6u && tkind[lo] == TOK_PUNCT && taux[lo] == '<' && tkind[lo + 1u] == TOK_IDENT &&
+               tkind[lo + 2u] == TOK_PUNCT && taux[lo + 2u] == '>' && tkind[lo + 3u] == TOK_PUNCT &&
+               taux[lo + 3u] == ':' && tkind[lo + 4u] == TOK_PUNCT && taux[lo + 4u] == ':' &&
+               tkind[lo + 5u] == TOK_IDENT) {
+        ty_tok = lo + 1u;
+        item_tok = lo + 5u;
+    }
+    if (ty_tok != NONE) {
+        ulong v = 0ul;
+        if (prim_int_const(taux[ty_tok], src, tlo_b[item_tok], thi_b[item_tok], v)) {
+            if (neg) v = ulong(0) - v;
+            return uint4(1u, uint(v), uint(v >> 32), 0u);
         }
     }
     return uint4(3u, 0u, 0u, 0u);

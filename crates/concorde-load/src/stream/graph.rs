@@ -62,6 +62,7 @@ pub struct Graph {
     /// `(module, worker, worker-local symbol)` of the others.
     pub mod_names: Vec<(u32, u16, u32)>,
     pub data: Vec<DataFile>,
+    data_paths: concorde_cpu::FxSet<std::path::PathBuf>,
     pub root_files: Vec<(u16, u32)>,
     /// Files per level: `(count, bytes)`.
     pub level_sizes: Vec<(usize, usize)>,
@@ -92,6 +93,7 @@ impl Graph {
             name_fixups: Vec::new(),
             mod_names: Vec::new(),
             data: Vec::new(),
+            data_paths: Default::default(),
             root_files: Vec::new(),
             level_sizes: Vec::new(),
             missing: Vec::new(),
@@ -352,7 +354,7 @@ impl Graph {
                 match d {
                     Ok(mut d) => {
                         d.includer = gf;
-                        if !self.data.iter().any(|x| x.path == d.path) {
+                        if self.data_paths.insert(d.path.clone()) {
                             self.data.push(d);
                         }
                     }

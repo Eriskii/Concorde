@@ -262,29 +262,49 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         if (rest != 1u || nseg < 2u) { info.z = 5u; return info; }
         if (cls == RC_DEF && (c.nt.d0[pay].y & 0xFFu) == DK_TY_PARAM) {
             uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
-                                          c.nt.d0[pay].x, name, hops, nh, item);
-            if (bnode == NONE) { info.z = 6u; return info; }
+                                          RC_DEF, c.nt.d0[pay].x, name, hops, nh, item);
+            uint bw = kid_w(c, bnode);
+            if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
             mode = 3u;
-            push_kid(k, w, kid_w(c, bnode));
+            push_kid(k, w, bw);
         } else if (cls == RC_SELF_TY_PARAM) {
-            mode = 4u;
             item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, pay, name, hops, nh);
-            if (item == NONE) { info.z = 6u; return info; }
-        } else if (cls == RC_SELF_TY_ALIAS && (c.nt.d0[pay].y & 0xFFu) == DK_IMPL &&
-                   (flags_of(c.head[c.nt.d0[pay].x]) & A_F_TRAIT) != 0u) {
-            uint impl_ = c.nt.d0[pay].x;
-            uint tp = impl_ + 1u, iend = impl_ + c.size[impl_], f = 0u;
-            while (tp < iend && !is_ty_kind(kind_of(c.head[tp]))) {
-                FUEL_STEP(c.nt.fu, f, IMPL_TRAIT);
-                tp += c.size[tp];
+            if (item != NONE) {
+                mode = 4u;
+            } else {
+                uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
+                                              RC_SELF_TY_PARAM, NONE, name, hops, nh, item);
+                uint bw = kid_w(c, bnode);
+                if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
+                mode = 3u;
+                push_kid(k, w, bw);
             }
-            uint td = bound_trait(c.ppos, c.pres, c.pflags, c.nt, tp);
-            uint kw = kid_w(c, tp);
-            if (td == NONE || kw == NONE) { info.z = 5u; return info; }
-            mode = 5u;
-            push_kid(k, w, kw);
-            item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, name, hops, nh);
-            if (item == NONE) { info.z = 6u; return info; }
+        } else if (cls == RC_SELF_TY_ALIAS && (c.nt.d0[pay].y & 0xFFu) == DK_IMPL) {
+            uint impl_ = c.nt.d0[pay].x;
+            if ((flags_of(c.head[impl_]) & A_F_TRAIT) != 0u) {
+                uint tp = impl_ + 1u, iend = impl_ + c.size[impl_], f = 0u;
+                while (tp < iend && !is_ty_kind(kind_of(c.head[tp]))) {
+                    FUEL_STEP(c.nt.fu, f, IMPL_TRAIT);
+                    tp += c.size[tp];
+                }
+                uint td = (tp < iend) ? bound_trait(c.ppos, c.pres, c.pflags, c.nt, tp) : NONE;
+                uint kw = (tp < iend) ? kid_w(c, tp) : NONE;
+                if (td != NONE && kw != NONE) {
+                    item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, name, hops, nh);
+                    if (item != NONE) {
+                        mode = 5u;
+                        push_kid(k, w, kw);
+                    }
+                }
+            }
+            if (item == NONE) {
+                uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
+                                              RC_SELF_TY_ALIAS, pay, name, hops, nh, item);
+                uint bw = kid_w(c, bnode);
+                if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
+                mode = 3u;
+                push_kid(k, w, bw);
+            }
         } else {
             info.z = 5u;
             return info;

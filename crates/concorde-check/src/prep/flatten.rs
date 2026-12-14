@@ -301,6 +301,11 @@ impl<'a> Flattener<'a> {
                 }
                 return;
             }
+            // A statement before a skipped nested item in a block (`unsafe { return x; } fn parse() {}`, `loop { .. } fn
+            // read() {}`) is a statement, not the block's tail expression.
+            if parent != NONE && self.b.kind[parent as usize] == k::E_BLOCK {
+                self.semi_last(parent as usize + 1, parent);
+            }
             self.b.n_items += 1;
             return;
         }

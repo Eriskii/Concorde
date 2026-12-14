@@ -201,7 +201,7 @@ pub(crate) fn codegen(
                 &mut runs,
                 gpu,
                 undo,
-                crate::codegen::on_gpu_for(cfg.build_script),
+                crate::codegen::on_gpu(),
             )?;
             rejected.extend(cg_rej);
             Ok::<_, String>((rejected, t_imports, runs, used_gpu))

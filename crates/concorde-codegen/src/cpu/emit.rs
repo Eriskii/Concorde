@@ -136,9 +136,20 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
 }
 
 /// Emit op into `out` (its words, starting at op offset `w0`) with its stencil id (`Tables::stencil_id`) already
-/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`) or forwarding `S_B`
-/// via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`). `pc0` is its virtual address.
-pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, mov_b: u32, out: &mut [u32], pc0: u64) -> OpStatus {
+/// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`), forwarding `S_B`
+/// via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`), or forwarding a pointer into `x9` (`fwd_x9`: `mov x9, x0`).
+/// `pc0` is its virtual address.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_op_id(
+    x: &EmitCtx,
+    op: &Op,
+    id: u32,
+    skip_first: bool,
+    mov_b: u32,
+    fwd_x9: bool,
+    out: &mut [u32],
+    pc0: u64,
+) -> OpStatus {
     let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
@@ -231,6 +242,9 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, mov_b: u32, o
             out[0] = mov_b;
             out[1] = b[sw];
             out[2..nw].copy_from_slice(&b[sw + 2..sw + nw]);
+        } else if fwd_x9 {
+            out[0] = 0xAA00_03E9;
+            out[1..nw].copy_from_slice(&b[sw + 1..sw + nw]);
         } else {
             out[..nw - skip].copy_from_slice(&b[sw + skip..sw + nw]);
         }
@@ -242,6 +256,11 @@ pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, skip_first: bool, mov_b: u32, o
                     continue;
                 }
                 if wi == 0 { 1 } else { wi }
+            } else if fwd_x9 {
+                if wi == 0 {
+                    continue;
+                }
+                wi
             } else {
                 if wi < skip {
                     continue;

@@ -279,6 +279,12 @@ impl Early {
         };
         es.late_ms = t.elapsed().as_secs_f64() * 1e3;
         drop(span);
+        // Under burst-locked `CONCORDE_DEFER_GPU_LOCK=1`, all body-parse GPU command buffers (`early`, `deferred`,
+        // `late_gpu`) have now completed and retired: release the cross-process GPU lock immediately so other processes
+        // can use the GPU while this process assembles bodies, expands body macros, and splices.
+        if std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1") {
+            concorde_gpu::release_lock_when_idle();
+        }
         let _span = concorde_cpu::trace::span("assemble parsed pieces");
         let t = std::time::Instant::now();
         let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));

@@ -39,6 +39,8 @@ impl Tables {
         let rule = (self.blob[self.blob[6] as usize + (code >> 2) as usize] >> ((code & 3) * 8)) & 0xFF;
         if rule == RULE_B12 as u32 {
             sub = (op.b >= 4096) as u32;
+        } else if code == OP_PROLOGUE as u32 && sub == 0 && op.a < 4096 {
+            sub = if op.a == 0 { 3 } else { 2 };
         }
         self.lut((((code * 8) + op.ty as u32) * 8 + sub) as usize)
     }
@@ -139,6 +141,25 @@ impl Tables {
         } else {
             0x1E60_4001
         }
+    }
+
+    /// Zero-word-delta pointer forwarding into `x9`: replaces leading `ldr x9, [sp, #slot]` with `mov x9, x0`
+    /// (`0xAA00_03E9`) when `prev` just stored 64-bit `x0` into `#slot` (twin of `can_forward_x9` in
+    /// `cg_prelude.metal`).
+    #[inline]
+    pub fn can_forward_x9(&self, prev: &Op, curr: &Op, curr_id: u32) -> bool {
+        if curr_id == NO_STENCIL {
+            return false;
+        }
+        let cx9 = (self.info(curr_id).1 >> 25) & 3;
+        if cx9 == 0 {
+            return false;
+        }
+        if self.op_prod_kind(prev) != 4 {
+            return false;
+        }
+        let slot = if cx9 == 1 { curr.a } else { curr.d };
+        prev.d == slot && (slot & 7) == 0 && (slot >> 3) < 4096
     }
 }
 

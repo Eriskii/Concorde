@@ -53,10 +53,6 @@ fn apply_units(args: &[String]) {
     }
 }
 
-/// Set in `wants_gpu()` (single-threaded `__mod_init_func` before boot threads spawn) when this invocation is an
-/// unpinned Cargo `build_script_build` compilation.
-static BUILD_SCRIPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Whether `args` is an unpinned Cargo build-script compilation (`--crate-name build_script_build` or
 /// `build-script-build` under Cargo, without explicit `CONCORDE_THREADS`, `CONCORDE_UNITS`, or `--units`).
 fn is_cargo_build_script(args: &[String]) -> bool {
@@ -88,20 +84,18 @@ fn wants_gpu() -> bool {
             return false;
         }
         if is_cargo_build_script(&rargs) {
-            BUILD_SCRIPT.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`) spawns so
-            // 6 concurrent Cargo `build_script_build` processes share the machine cleanly (`6 * 3 = 18` cores)
-            // instead of spawning ~288 threads thrashing the cores and VM locks.
+            // Cap global `cpu_threads` to 3..=4 before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`)
+            // spawns so concurrent Cargo `build_script_build` processes share CPU cleanly without 288-thread thrash.
             let mut bs_caps = caps;
-            bs_caps.cpu_threads = (caps.cpu_threads / 6).clamp(2, 3);
+            bs_caps.cpu_threads = (caps.cpu_threads / 4).clamp(3, 4);
             bs_caps.pinned = true;
             concorde_cpu::Capabilities::set_global(bs_caps);
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
-            // worker thread spawns. Setting these defaults (when unset) keeps lex, body parse, check, and codegen
-            // on CPU and defers `concorde-gpu.lock` until `resolve`+`collect` (~22 ms instead of ~180 ms).
+            // worker thread spawns. Setting these defaults (when unset) uses burst-locked GPU body parse (`Early`),
+            // `resolve`+`collect`+`body_paths`, and 0.9 ms GPU codegen while releasing `concorde-gpu.lock` across
+            // CPU lex, body macro rounds, check, and lowering.
             for (k, v) in [
                 ("CONCORDE_LOAD_LEX", "cpu"),
-                ("CONCORDE_BODY_PARSE", "cpu"),
                 ("CONCORDE_CHECK_CPU_ONLY", "1"),
                 ("CONCORDE_DEFER_GPU_LOCK", "1"),
             ] {
@@ -140,8 +134,8 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         if std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
             v.extend(concorde_lower::specs());
         }
-        // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu_for`).
-        if crate::codegen::on_gpu_for(BUILD_SCRIPT.load(std::sync::atomic::Ordering::Relaxed)) {
+        // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
+        if crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
         }
     }
@@ -336,7 +330,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
     let threads = std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         let caps = concorde_cpu::Capabilities::global();
         if build_script && !caps.pinned {
-            (caps.cpu_threads / 6).clamp(2, 3)
+            (caps.cpu_threads / 4).clamp(3, 4)
         } else {
             default_threads()
         }

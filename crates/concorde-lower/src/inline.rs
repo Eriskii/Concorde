@@ -2,26 +2,29 @@
 //!
 //! Normal builds (`!is_pm_host`) return in a single branch (`0` overhead, 100% deterministic across shards).
 //! Standalone proc-macro host binaries (`!opts.keep && user_file.contains("concorde-pm-")`) enable cycle-free
-//! (`depth <= 3`, active-def stack `[u32; 4]`), zero-drop `#[inline]` inlining up to `24` expression nodes
-//! (`1,024`-node callers), including nested calls, `if`, guard-free `match`, `&&`/`||`, integer arithmetic,
-//! assignments, and zero-drop `let` statements, directly accelerating `-O0` host execution (`Logos`, `Reflect`,
-//! `Deserialize`, `ShaderType`, `Component`, `SliceIter`, `Vec`, `BTree`).
+//! (`depth <= 4`, active-frame stack `[InlineFrame; 4]`), zero-drop `#[inline]` inlining up to `40` expression nodes
+//! (`2,048`-node callers), including nested calls, early `return` (redirected to the inlined callee's `exit_blk` via
+//! `InlineFrame`), `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and zero-drop `let`
+//! statements, directly accelerating `-O0` host execution (`Logos`, `Reflect`, `Deserialize`, `ShaderType`, `Component`,
+//! `SliceIter`, `Vec`, `BTreeMap`).
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Base, Fx, Pl};
+use crate::fx::{Base, Fx, InlineFrame, Pl};
 use crate::shared::ab;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::Block;
 use concorde_resolve::consts::res;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
-const PM_MAX_DEPTH: usize = 3;
-const PM_MAX_NODES: usize = 24;
-const PM_MAX_CALLER: usize = 1024;
+const PM_MAX_DEPTH: usize = 4;
+const PM_MAX_NODES: usize = 40;
+const PM_MAX_CALLER: usize = 2048;
 const PM_MAX_PARAMS: usize = 6;
-const PM_MAX_BODY_KINDS: usize = 96;
+const PM_MAX_STMTS: usize = 10;
+const PM_MAX_BODY_KINDS: usize = 160;
 
 impl crate::cx::Cx<'_> {
     /// Whether `def` has `#[inline]` / `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
@@ -95,9 +98,10 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Standalone proc-macro host check: up to `24` expression nodes, allowing nested calls, `if`, guard-free `match`,
-/// `&&`/`||`, integer arithmetic, assignments, and simple `let`/expression statements (still rejecting `return`, `?`,
-/// `break`, `continue`, loops, `let ... else`, `super let`, closures, coroutines, guarded/or patterns).
+/// Standalone proc-macro host check: up to `40` expression nodes, allowing nested calls, early `return`, `if`,
+/// guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and simple `let`/expression statements
+/// (still rejecting `?`, `break`, `continue`, loops, `let ... else`, `super let`, closures, coroutines, guarded/or
+/// patterns).
 fn check_pm_host_body(tb: &TypedBody) -> bool {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
         return false;
@@ -113,10 +117,10 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
         return false;
     }
     let bkids = body.kid_list(block);
-    if bkids.is_empty() || bkids.len() > 6 {
+    if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
         return false;
     }
-    let mut stack = [0u32; 64];
+    let mut stack = [0u32; 128];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
@@ -216,10 +220,12 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             | k::E_STRUCT
             | k::E_FIELD_INIT
             | k::E_ARRAY
+            | k::E_INDEX
             | k::E_CALL
             | k::E_METHOD
             | k::E_IF
             | k::E_MATCH
+            | k::E_RETURN
             | k::E_ASSIGN
             | k::E_ASSIGN_OP
             | k::PAT_WILD
@@ -251,7 +257,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
 /// directly assigned to (`param = ...` / `param += ...`) anywhere in `root` (zero heap allocations).
 fn param_slot_addressed(tb: &TypedBody, root: u32, bnode: u32) -> bool {
     let body = &tb.body;
-    let mut stack = [0u32; 64];
+    let mut stack = [0u32; 128];
     let mut top = 1usize;
     stack[0] = root;
     while top > 0 {
@@ -310,7 +316,47 @@ fn param_slot_addressed(tb: &TypedBody, root: u32, bnode: u32) -> bool {
     false
 }
 
+/// Whether `def` is already active in `frames[..depth]` (cycle guard for recursive inlining).
+#[inline]
+fn inline_stack_has_def(frames: &[InlineFrame; PM_MAX_DEPTH], depth: usize, def: u32) -> bool {
+    frames[..depth].iter().any(|f| f.def == def)
+}
+
+/// Returns the innermost active inline frame (`None` when lowering the outer caller).
+#[inline]
+fn active_inline_frame(frames: &[InlineFrame; PM_MAX_DEPTH], depth: u8) -> Option<InlineFrame> {
+    (depth > 0).then(|| frames[depth as usize - 1])
+}
+
 impl Fx<'_, '_, '_> {
+    /// Lowers `return [expr]` inside an active inlined callee: stores the return value into the callee's `ret_dst`,
+    /// drops only the callee's own scopes/temporaries/partial args, and jumps to `exit_blk` (preserving the outer
+    /// caller's control flow).
+    pub(crate) fn inline_return_expr(&mut self, n: u32) -> R<V> {
+        let frame = active_inline_frame(&self.inline_frames, self.inline_depth)
+            .ok_or("inline_return_expr without active inline frame")?;
+        if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let rtl = self.tl(frame.ret_ty)?;
+            let eval_dst = frame.ret_dst.filter(|&d| !self.parts_in(d, rtl.size));
+            let (v, _) = self.expr_dest(self.kids(n)[0], eval_dst)?;
+            if let Some(d) = frame.ret_dst {
+                if self.parts_in(d, rtl.size) {
+                    self.drop_exit(frame.scope_depth, frame.marks)?;
+                    self.store_v(d, v, &rtl);
+                } else {
+                    self.store_v(d, v, &rtl);
+                    self.drop_exit(frame.scope_depth, frame.marks)?;
+                }
+            } else {
+                self.drop_exit(frame.scope_depth, frame.marks)?;
+            }
+        } else {
+            self.drop_exit(frame.scope_depth, frame.marks)?;
+        }
+        self.goto(frame.exit_blk);
+        Ok(V::Zst)
+    }
+
     /// Attempts to inline an eligible `#[inline]` function `d<a..>(vals) -> ret` directly into the caller's
     /// `FuncBuilder` during standalone proc-macro host builds (`Cx::is_pm_host`). Returns `Ok(Some(v))` when inlined,
     /// `Ok(None)` to emit a normal call.
@@ -328,7 +374,7 @@ impl Fx<'_, '_, '_> {
             || depth >= PM_MAX_DEPTH
             || self.tb.body.kind.len() > PM_MAX_CALLER
             || (self.become_call.is_some() && self.become_call == self.cur_call)
-            || self.inline_stack[..depth].contains(&d)
+            || inline_stack_has_def(&self.inline_frames, depth, d)
         {
             return Ok(None);
         }
@@ -408,17 +454,21 @@ impl Fx<'_, '_, '_> {
             }
         }
         let block = body.kids(0).into_iter().rev().find(|&c| body.kind[c as usize] == k::E_BLOCK).unwrap();
-        // Reject any `STMT_LET` whose local needs drop or represents inline asm.
+        // Single linear pass over the callee block: reject drop-bearing `STMT_LET` / inline asm, detect `E_RETURN`.
+        let mut has_return = false;
         let end = body.end(block) as usize;
         for n in (block as usize)..end {
-            if body.kind[n] == k::STMT_LET {
+            let kd = body.kind[n];
+            if kd == k::E_RETURN {
+                has_return = true;
+            } else if kd == k::STMT_LET {
                 let Some(&pat) = body.kid_list(n as u32).first() else { return Ok(None) };
                 let sym = body.payload[pat as usize];
                 if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
                     return Ok(None);
                 }
-                let raw_ty = tb.pexp[pat as usize];
-                let raw_ty = if raw_ty == 0 { tb.ty[pat as usize] } else { raw_ty };
+                let raw_ty = tb.pexp.get(pat as usize).copied().unwrap_or(0);
+                let raw_ty = if raw_ty == 0 { tb.ty.get(pat as usize).copied().unwrap_or(0) } else { raw_ty };
                 if raw_ty == 0 {
                     return Ok(None);
                 }
@@ -473,6 +523,17 @@ impl Fx<'_, '_, '_> {
             }
             _ => None,
         };
+        let (rtl, ret_dst, exit_blk) = if has_return {
+            let rtl = self.tl(ret)?;
+            let rd = if rtl.size == 0 {
+                None
+            } else {
+                Some(dst.unwrap_or_else(|| self.obj(rtl.size, rtl.align)))
+            };
+            (Some(rtl), rd, self.b.new_block())
+        } else {
+            (None, dst, Block(0))
+        };
 
         // Swap per-body state cleanly and always restore (even on Err).
         let saved_tb = std::mem::replace(&mut self.tb, tb);
@@ -496,6 +557,7 @@ impl Fx<'_, '_, '_> {
             self.term_block,
             self.super_ext,
             self.hold_temps,
+            self.promote_base,
             self.tail_level.take(),
             self.ext_at.take(),
         );
@@ -505,14 +567,17 @@ impl Fx<'_, '_, '_> {
         self.term_block = false;
         self.super_ext = false;
         self.hold_temps = false;
-        self.inline_stack[depth] = d;
+        self.promote_base = false;
+
+        let scope_depth = self.scopes.len();
+        let marks = (self.temps.len(), self.arg_ents.len());
+        self.inline_frames[depth] = InlineFrame { def: d, ret_ty: ret, ret_dst, exit_blk, scope_depth, marks };
         self.inline_depth = (depth + 1) as u8;
 
         self.push_scope();
-        let tmark = self.temps.len();
         let res = (|| -> R<V> {
             let v = if let Some(tail) = single_tail {
-                self.expr_dest(tail, dst)?.0
+                self.expr_dest(tail, ret_dst)?.0
             } else {
                 let last = bkids.len() - 1;
                 for &s in &bkids[..last] {
@@ -522,7 +587,7 @@ impl Fx<'_, '_, '_> {
                 if self.nk(last_s) == k::STMT_EXPR {
                     let ks = self.kids(last_s);
                     if ks.len() == 1 {
-                        self.expr_dest(ks[0], dst)?.0
+                        self.expr_dest(ks[0], ret_dst)?.0
                     } else {
                         self.stmt(last_s)?;
                         self.undef(ret)?
@@ -532,13 +597,26 @@ impl Fx<'_, '_, '_> {
                     self.undef(ret)?
                 }
             };
-            self.flush_temps(tmark)?;
-            self.pop_scope()?;
-            Ok(v)
+            if let Some(rtl) = rtl.as_ref() {
+                if let Some(rd) = ret_dst {
+                    self.store_v(rd, v, rtl);
+                }
+                self.flush_temps(marks.0)?;
+                self.pop_scope()?;
+                self.enter(exit_blk);
+                Ok(self.finish_result(ret_dst, rtl))
+            } else {
+                self.flush_temps(marks.0)?;
+                self.pop_scope()?;
+                Ok(v)
+            }
         })();
         if res.is_err() {
-            self.temps.truncate(tmark);
-            let _ = self.pop_scope_quiet();
+            self.temps.truncate(marks.0);
+            self.arg_ents.truncate(marks.1);
+            while self.scopes.len() > scope_depth {
+                let _ = self.pop_scope_quiet();
+            }
         }
 
         self.inline_depth = depth as u8;
@@ -549,6 +627,7 @@ impl Fx<'_, '_, '_> {
             self.term_block,
             self.super_ext,
             self.hold_temps,
+            self.promote_base,
             self.tail_level,
             self.ext_at,
         ) = saved_ext;
@@ -569,5 +648,142 @@ impl Fx<'_, '_, '_> {
         self.tb = saved_tb;
 
         res.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_check::ast::Body;
+
+    fn close(body: &mut Body, n: u32) {
+        body.size[n as usize] = body.len() as u32 - n;
+    }
+
+    fn local_ref(body: &mut Body, parent: u32, bnode: u32) -> u32 {
+        let p = body.push(k::E_PATH, 0, 0, parent, [0, 0]);
+        body.res[p as usize] = res::make(res::LOCAL, bnode);
+        p
+    }
+
+    /// Builds a synthetic `fn(x) { let a = x; if a { return x; } a }` body (with early `return` + `let` + `if`).
+    fn build_early_return_body(extra_stmt: Option<u16>) -> (TypedBody, u32, u32) {
+        let mut b = Body::default();
+        let root = b.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+        let params = b.push(k::PARAMS, 0, 0, root, [0, 0]);
+        let p0 = b.push(k::PARAM, 0, 0, params, [0, 0]);
+        let pat_x = b.push(k::PAT_IDENT, 0, 0, p0, [0, 0]);
+        close(&mut b, p0);
+        close(&mut b, params);
+
+        let blk = b.push(k::E_BLOCK, 0, 0, root, [0, 0]);
+        // `let a = x;`
+        let s_let = b.push(k::STMT_LET, k::F_LET_INIT, 0, blk, [0, 0]);
+        let pat_a = b.push(k::PAT_IDENT, 0, 0, s_let, [0, 0]);
+        let _init = local_ref(&mut b, s_let, pat_x);
+        close(&mut b, s_let);
+
+        // `if a { return x; }`
+        let s_if = b.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+        let e_if = b.push(k::E_IF, 0, 0, s_if, [0, 0]);
+        let _cond = local_ref(&mut b, e_if, pat_a);
+        let then_blk = b.push(k::E_BLOCK, 0, 0, e_if, [0, 0]);
+        let s_ret = b.push(k::STMT_SEMI, 0, 0, then_blk, [0, 0]);
+        let e_ret = b.push(k::E_RETURN, k::F_HAS_VALUE, 0, s_ret, [0, 0]);
+        let _ret_val = local_ref(&mut b, e_ret, pat_x);
+        close(&mut b, e_ret);
+        close(&mut b, s_ret);
+        close(&mut b, then_blk);
+        close(&mut b, e_if);
+        close(&mut b, s_if);
+
+        if let Some(bad_kind) = extra_stmt {
+            let s_bad = b.push(k::STMT_SEMI, 0, 0, blk, [0, 0]);
+            let _e = b.push(bad_kind, 0, 0, s_bad, [0, 0]);
+            close(&mut b, s_bad);
+        }
+
+        // Tail: `a`
+        let s_tail = b.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+        let _tail = local_ref(&mut b, s_tail, pat_a);
+        close(&mut b, s_tail);
+        close(&mut b, blk);
+        close(&mut b, root);
+
+        let n = b.len();
+        let tb = TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() };
+        (tb, blk, pat_x)
+    }
+
+    #[test]
+    fn pm_host_inline_accepts_early_return_and_rejects_loops_and_try() {
+        let (ok_tb, blk, pat_x) = build_early_return_body(None);
+        assert!(check_pm_host_body(&ok_tb), "early return + let + if must be eligible for pm_host inlining");
+        assert!(!param_slot_addressed(&ok_tb, blk, pat_x), "`return x` does not take `x`'s stack address");
+
+        for disallowed in [k::E_TRY, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
+            let (bad_tb, _, _) = build_early_return_body(Some(disallowed));
+            assert!(!check_pm_host_body(&bad_tb), "kind {disallowed} must be rejected");
+        }
+    }
+
+    #[test]
+    fn nested_inline_early_return_preserves_outer_control_flow() {
+        // Simulate an outer caller invoking inlined `outer_inline` (def 10), which invokes nested inlined
+        // `inner_inline` (def 20), where both callees contain early `return` statements targeting their own
+        // `(ret_dst, exit_blk, scope_depth, marks)` frames without ever touching the outer caller's return path.
+        let mut frames = [InlineFrame::EMPTY; PM_MAX_DEPTH];
+        let mut depth = 0u8;
+
+        // Outer caller: no active inline frame (`return` emits real function return).
+        assert!(active_inline_frame(&frames, depth).is_none());
+
+        // Enter `outer_inline` (def 10 -> exit_blk 100, ret_dst Fr(64), scope_depth 1, marks (2, 1)).
+        let outer_dst = Pl { b: Base::Fr(64), off: 0, meta: None };
+        assert!(!inline_stack_has_def(&frames, depth as usize, 10));
+        frames[depth as usize] = InlineFrame {
+            def: 10,
+            ret_ty: 1,
+            ret_dst: Some(outer_dst),
+            exit_blk: Block(100),
+            scope_depth: 1,
+            marks: (2, 1),
+        };
+        depth += 1;
+        assert!(inline_stack_has_def(&frames, depth as usize, 10));
+
+        // Enter nested `inner_inline` (def 20 -> exit_blk 200, ret_dst Fr(80), scope_depth 2, marks (4, 1)).
+        let inner_dst = Pl { b: Base::Fr(80), off: 0, meta: None };
+        assert!(!inline_stack_has_def(&frames, depth as usize, 20));
+        frames[depth as usize] = InlineFrame {
+            def: 20,
+            ret_ty: 2,
+            ret_dst: Some(inner_dst),
+            exit_blk: Block(200),
+            scope_depth: 2,
+            marks: (4, 1),
+        };
+        depth += 1;
+        // Cycle guard blocks re-inlining either active callee (`10` or `20`).
+        assert!(inline_stack_has_def(&frames, depth as usize, 10));
+        assert!(inline_stack_has_def(&frames, depth as usize, 20));
+
+        // Early `return` inside `inner_inline` targets ONLY `inner_inline`'s exit block & slot.
+        let inner = active_inline_frame(&frames, depth).expect("inner frame");
+        assert_eq!((inner.def, inner.exit_blk, inner.scope_depth, inner.marks), (20, Block(200), 2, (4, 1)));
+        assert_eq!(inner.ret_dst.unwrap().b, Base::Fr(80));
+
+        // Pop `inner_inline`: control resumes inside `outer_inline`, and def 20 can be inlined again later.
+        depth -= 1;
+        assert!(!inline_stack_has_def(&frames, depth as usize, 20));
+
+        // Early `return` inside `outer_inline` targets ONLY `outer_inline`'s exit block & slot.
+        let outer = active_inline_frame(&frames, depth).expect("outer frame");
+        assert_eq!((outer.def, outer.exit_blk, outer.scope_depth, outer.marks), (10, Block(100), 1, (2, 1)));
+        assert_eq!(outer.ret_dst.unwrap().b, Base::Fr(64));
+
+        // Pop `outer_inline`: outer caller control flow is completely restored (`active_inline_frame == None`).
+        depth -= 1;
+        assert!(active_inline_frame(&frames, depth).is_none());
     }
 }

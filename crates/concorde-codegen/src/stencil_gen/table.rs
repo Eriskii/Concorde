@@ -66,12 +66,14 @@ fn is_branch_word(w: u32) -> bool {
         || (w & 0x7E00_0000) == 0x3600_0000
 }
 
-/// Store-to-load forwarding metadata packed into `info1[16..25]` (kind codes: 0 none, 1 byte-clean `w0`,
+/// Store-to-load forwarding metadata packed into `info1[16..27]` (kind codes: 0 none, 1 byte-clean `w0`,
 /// 2 half-clean `w0`, 3 zero-extended `w0`, 4 `x0`, 5 `s0`, 6 `d0`):
 /// - bits 16..19 (`prod_kind`): stencil ends with `str{b,h,w,x,s,d} r0, [sp, #d]` (clean zero-ext for sub-64b GPR).
 /// - bits 19..22 (`cons_kind`): stencil begins with `ldr{b,h,w,x,s,d} r0, [sp, #a]` (`S_A`).
 /// - bits 22..25 (`cons_b_kind`): word 0 is `ldr* r0, [sp, #a]` (`S_A`) and word 1 is `ldr{b,h,w,x,s,d} r1, [sp, #b]`
 ///   (`S_B`), enabling zero-word-delta `mov r1, r0; ldr* r0, [sp, #a]` forwarding when `prev.d == curr.b`.
+/// - bits 25..27 (`cons_x9`): word 0 is `ldr x9, [sp, #slot]` (`1` for `S_A` like `OP_LOAD`, `2` for `S_D` like
+///   `OP_STORE`), enabling zero-word-delta `mov x9, x0` pointer forwarding when `prev` wrote 64-bit `x0` to `#slot`.
 fn peephole_flags(s: &super::Stencil) -> u32 {
     let nw = s.words.len();
     if nw == 0 {
@@ -104,45 +106,52 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
     });
     let mut cons = 0u32;
     let mut cons_b = 0u32;
+    let mut cons_x9 = 0u32;
     if !has_back_branch {
         let mut h0 = s.holes.iter().filter(|h| h.word == 0);
-        if let (Some(h), None) = (h0.next(), h0.next())
-            && h.src == S_A
-        {
+        if let (Some(h), None) = (h0.next(), h0.next()) {
             let fw = s.words[0];
-            cons = match (fw, h.kind) {
-                (0x3940_03E0, K_LDST0) => 1,
-                (0x7940_03E0, K_LDST1) => 2,
-                (0xB940_03E0, K_LDST2) => 3,
-                (0xF940_03E0, K_LDST3) => 4,
-                (0xBD40_03E0, K_LDST2) => 5,
-                (0xFD40_03E0, K_LDST3) => 6,
-                _ => 0,
-            };
-            if nw >= 2 && is_sp_load_r0(fw, h.kind) {
-                let mut h1 = s.holes.iter().filter(|h| h.word == 1);
-                if let (Some(h1), None) = (h1.next(), h1.next())
-                    && h1.src == S_B
-                {
-                    cons_b = match (s.words[1], h1.kind) {
-                        (0x3940_03E1, K_LDST0) => 1,
-                        (0x7940_03E1, K_LDST1) => 2,
-                        (0xB940_03E1, K_LDST2) => 3,
-                        (0xF940_03E1, K_LDST3) => 4,
-                        (0xBD40_03E1, K_LDST2) => 5,
-                        (0xFD40_03E1, K_LDST3) => 6,
-                        _ => 0,
-                    };
+            if fw == 0xF940_03E9 && h.kind == K_LDST3 {
+                cons_x9 = match h.src {
+                    S_A => 1,
+                    S_D => 2,
+                    _ => 0,
+                };
+            } else if h.src == S_A {
+                cons = match (fw, h.kind) {
+                    (0x3940_03E0, K_LDST0) => 1,
+                    (0x7940_03E0, K_LDST1) => 2,
+                    (0xB940_03E0, K_LDST2) => 3,
+                    (0xF940_03E0, K_LDST3) => 4,
+                    (0xBD40_03E0, K_LDST2) => 5,
+                    (0xFD40_03E0, K_LDST3) => 6,
+                    _ => 0,
+                };
+                if nw >= 2 && is_sp_load_r0(fw, h.kind) {
+                    let mut h1 = s.holes.iter().filter(|h| h.word == 1);
+                    if let (Some(h1), None) = (h1.next(), h1.next())
+                        && h1.src == S_B
+                    {
+                        cons_b = match (s.words[1], h1.kind) {
+                            (0x3940_03E1, K_LDST0) => 1,
+                            (0x7940_03E1, K_LDST1) => 2,
+                            (0xB940_03E1, K_LDST2) => 3,
+                            (0xF940_03E1, K_LDST3) => 4,
+                            (0xBD40_03E1, K_LDST2) => 5,
+                            (0xFD40_03E1, K_LDST3) => 6,
+                            _ => 0,
+                        };
+                    }
                 }
             }
         }
     }
-    (prod << 16) | (cons << 19) | (cons_b << 22)
+    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25)
 }
 
 /// Layout (all `u32` words): header | lut (u16 packed) | info (2 words each) | code words | holes | rules (u8 packed).
 /// `info[2i] = word_off | n_words << 16 | n_holes << 24`,
-/// `info[2i+1] = hole_off | prod << 16 | cons << 19 | cons_b << 22`.
+/// `info[2i+1] = hole_off | prod << 16 | cons << 19 | cons_b << 22 | cons_x9 << 25`.
 /// A hole is `word_idx | kind << 8 | src << 16`.
 pub fn serialize(t: &Table) -> (Vec<u32>, Meta) {
     let mut words = Vec::new();

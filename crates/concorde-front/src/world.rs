@@ -147,8 +147,8 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     }
     // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
     // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
-    // them. Skipped when `CONCORDE_DEFER_GPU_LOCK` is set so the GPU lock isn't acquired until `resolve`.
-    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some();
+    // them. Skipped when `CONCORDE_DEFER_GPU_LOCK=1` is set so the GPU lock isn't acquired until `resolve`.
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let need = splice_need(&ex);
     let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(need), ex.crates.len() + 1)?;
     let resolve_warm = if defer_gpu_lock {

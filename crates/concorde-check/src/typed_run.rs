@@ -520,7 +520,10 @@ pub fn run_typed_shared<'w>(
         );
         let graves = &graves;
         std::thread::scope(|sc| {
-            for _ in 0..threads {
+            for w_idx in 0..threads {
+                // Even workers drain LPT `heavy` chunks at t=0 (preventing giant-DFA stragglers), while odd workers
+                // immediately sweep `0, 1, 2, ...` so `ImportCx` streams in-order imports from t=0 with zero tail.
+                let heavy_first = w_idx % 2 == 0;
                 let b = std::thread::Builder::new().stack_size(256 << 20);
                 b.spawn_scoped(sc, move || {
                     let ts = Instant::now();
@@ -529,17 +532,20 @@ pub fn run_typed_shared<'w>(
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     // The interner this worker's solver started from, and the env table it reads, if any.
                     let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
-                    // LPT heavy/giant chunks go first to prevent stragglers, then forward sweep `0..n_chunks` for
-                    // streaming in-order import while the GPU feeder claims GPU-suitable chunks from the back.
                     loop {
                         concorde_cpu::chaos::pause();
                         if let Some(j) = fin.try_pop() {
                             fin.run(j);
                             continue;
                         }
-                        let Some(c) = claim_heavy(states, heavy, heavy_next)
-                            .or_else(|| co_check::claim_front(states, cpu_next))
-                        else {
+                        let next_c = if heavy_first {
+                            claim_heavy(states, heavy, heavy_next)
+                                .or_else(|| co_check::claim_front(states, cpu_next))
+                        } else {
+                            co_check::claim_front(states, cpu_next)
+                                .or_else(|| claim_heavy(states, heavy, heavy_next))
+                        };
+                        let Some(c) = next_c else {
                             break;
                         };
                         if on.1.is_none()
@@ -732,7 +738,7 @@ mod tests {
 
     #[test]
     fn heavy_front_and_adaptive_gpu_back_claim_every_chunk_once() {
-        let n = 512usize;
+        let n = 4096usize;
         let states: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(co_check::UNCLAIMED)).collect();
         let heavy: Vec<usize> = (0..n).filter(|&c| c % 17 == 0).rev().collect();
         let suitable: Vec<bool> = (0..n).map(|c| c % 17 != 0 && c % 3 != 0).collect();
@@ -741,18 +747,28 @@ mod tests {
         let gpu_next = AtomicUsize::new(n);
         let counts: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
         let gpu_claimed = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(5);
 
         std::thread::scope(|sc| {
-            for _ in 0..4 {
-                sc.spawn(|| {
-                    while let Some(c) = claim_heavy(&states, &heavy, &heavy_next)
-                        .or_else(|| co_check::claim_front(&states, &cpu_next))
-                    {
-                        counts[c].fetch_add(1, Ordering::Relaxed);
+            let (states_r, heavy_r, heavy_next_r, cpu_next_r, counts_r, start_r) =
+                (&states[..], &heavy[..], &heavy_next, &cpu_next, &counts[..], &start);
+            for w_idx in 0..4 {
+                let heavy_first = w_idx % 2 == 0;
+                sc.spawn(move || {
+                    start_r.wait();
+                    while let Some(c) = if heavy_first {
+                        claim_heavy(states_r, heavy_r, heavy_next_r)
+                            .or_else(|| co_check::claim_front(states_r, cpu_next_r))
+                    } else {
+                        co_check::claim_front(states_r, cpu_next_r)
+                            .or_else(|| claim_heavy(states_r, heavy_r, heavy_next_r))
+                    } {
+                        counts_r[c].fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
             sc.spawn(|| {
+                start.wait();
                 loop {
                     let batch = co_check::claim_back_gpu(&states, &suitable, &cpu_next, &gpu_next, 16, 4);
                     if batch.is_empty() {

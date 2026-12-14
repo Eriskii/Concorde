@@ -11,17 +11,9 @@ use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
 /// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
-/// except for unpinned Cargo `build_script_build` binaries (which use fast CPU codegen so concurrent build scripts
-/// release the cross-process GPU lock right after `front`), unless `CONCORDE_CG=gpu|cpu` overrides explicitly.
-pub fn on_gpu_for(build_script: bool) -> bool {
-    if !concorde_cpu::Capabilities::global().has_gpu() {
-        return false;
-    }
-    match std::env::var("CONCORDE_CG").as_deref() {
-        Ok("cpu") => false,
-        Ok("gpu") => true,
-        _ => !build_script,
-    }
+/// unless `CONCORDE_CG=cpu` selects the CPU twin.
+pub fn on_gpu() -> bool {
+    concorde_cpu::Capabilities::global().has_gpu() && !std::env::var("CONCORDE_CG").is_ok_and(|v| v == "cpu")
 }
 
 /// Threads that look the imports up in libSystem.

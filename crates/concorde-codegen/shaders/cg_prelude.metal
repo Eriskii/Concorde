@@ -23,6 +23,7 @@ inline uint stencil_id(device const uint* blob, Op op) {
     uint sub = op.flags & 7u;
     uint rule = (blob[blob[6] + (code >> 2)] >> ((code & 3u) * 8u)) & 0xFFu;
     if (rule == RULE_B12) sub = (op.b >= 4096u) ? 1u : 0u;
+    else if (code == OP_PROLOGUE && sub == 0u && op.a < 4096u) sub = (op.a == 0u) ? 3u : 2u;
     return blob_lut(blob, ((code * 8u) + op.ty) * 8u + sub);
 }
 
@@ -118,4 +119,15 @@ inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_i
     if (cons_b <= 3u) return 0x2A0003E1u;
     if (cons_b == 4u) return 0xAA0003E1u;
     return (cons_b == 5u) ? 0x1E204001u : 0x1E604001u;
+}
+
+// Zero-word-delta pointer forwarding into `x9`: replaces leading `ldr x9, [sp, #slot]` with `mov x9, x0`
+// (`0xAA0003E9`) when `prev` just stored 64-bit `x0` into `#slot` (twin: `Tables::can_forward_x9`).
+inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_id) {
+    if (curr_id == NO_STENCIL) return false;
+    uint cx9 = (blob[blob[3] + 2u * curr_id + 1u] >> 25) & 3u;
+    if (cx9 == 0u) return false;
+    if (op_prod_kind(blob, prev) != 4u) return false;
+    uint slot = (cx9 == 1u) ? curr.a : curr.d;
+    return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
 }

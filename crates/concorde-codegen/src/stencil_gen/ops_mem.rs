@@ -90,12 +90,17 @@ pub fn define(g: &mut Gen) {
     a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
     a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
     g.def(OP_PROLOGUE, TY_I64, 0, a);
-    // Variant 2: a frame under 4 KiB, one `sub` (what the optimizer gives such a function, `opt::func`).
+    // Variant 2: a frame under 4 KiB, one `sub`.
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);
     a.sub_hole(SP, SP, false, K_ADD12, S_A);
     g.def(OP_PROLOGUE, TY_I64, 2, a);
+    // Variant 3: zero-sized frame (no `sub sp`).
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    g.def(OP_PROLOGUE, TY_I64, 3, a);
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);

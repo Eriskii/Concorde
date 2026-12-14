@@ -163,6 +163,7 @@ kernel void cg_emit(
             && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
         uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
         uint mov_b = (skip == 0u && can_prev) ? forward_b_mov(blob, ops[gid - 1u], op, id) : 0u;
+        bool fwd_x9 = (skip == 0u && mov_b == 0u && can_prev) && can_forward_x9(blob, ops[gid - 1u], op, id);
         uint info0 = blob[blob[3] + 2u * id];
         uint info1 = blob[blob[3] + 2u * id + 1u];
         uint nw = (info0 >> 16) & 0xFFu;
@@ -172,6 +173,9 @@ kernel void cg_emit(
             out[0] = mov_b;
             out[1] = sw[0];
             for (uint i = 2u; i < nw; i++) out[i] = sw[i];
+        } else if (fwd_x9) {
+            out[0] = 0xAA0003E9u;
+            for (uint i = 1u; i < nw; i++) out[i] = sw[i];
         } else {
             for (uint i = skip; i < nw; i++) out[i - skip] = sw[i];
         }
@@ -183,6 +187,9 @@ kernel void cg_emit(
             if (mov_b != 0u) {
                 if (wi == 1u) continue;
                 dst_i = (wi == 0u) ? 1u : wi;
+            } else if (fwd_x9) {
+                if (wi == 0u) continue;
+                dst_i = wi;
             } else {
                 if (wi < skip) continue;
                 dst_i = wi - skip;

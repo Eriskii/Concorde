@@ -467,6 +467,9 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn return_expr(&mut self, n: u32) -> R<V> {
+        if self.inline_depth > 0 {
+            return self.inline_return_expr(n);
+        }
         let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
             let dst = match self.ret_place()? {
                 Some(d) => {

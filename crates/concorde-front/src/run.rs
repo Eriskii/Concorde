@@ -380,9 +380,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
     // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless
-    // `CONCORDE_DEFER_GPU_LOCK` is set (concurrent Cargo `build_script_build` processes defer acquiring the
-    // cross-process GPU lock until `resolve + collect` so expansion/bodies/splice run lock-free in parallel).
-    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some();
+    // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes only hold the cross-process
+    // GPU lock during short GPU bursts — `early` body parse and `resolve + collect` — releasing it immediately while
+    // CPU expansion, body macros, and splice run).
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let mut awake =
         if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     tm.ctx = ms(w);
@@ -452,11 +453,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    // The body parser (`CONCORDE_BODY_PARSE=cpu`, `CONCORDE_DEFER_GPU_LOCK`, or `!caps.has_gpu()`: its CPU twin parses
-    // the bodies), and the bodies of the files linked already, parsed on the GPU+CPU while the items expand (`early.rs`).
+    // The body parser (`CONCORDE_BODY_PARSE=cpu` or `!caps.has_gpu()`: its CPU twin parses the bodies), and the bodies
+    // of the files linked already, parsed on the GPU+CPU while the items expand (`early.rs`). Under
+    // `CONCORDE_DEFER_GPU_LOCK=1`, the GPU lock is released automatically as soon as `early`'s burst finishes so other
+    // concurrent processes use the GPU while this one finishes item expansion.
     let gpu_parser = if !opts.bodies
         || !caps.has_gpu()
-        || defer_gpu_lock
         || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
     {
         None
@@ -468,6 +470,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         Some(p) => crate::early::Early::start(&ex, (&ctx, p))?,
         None => None,
     };
+    if defer_gpu_lock && early.is_some() {
+        concorde_gpu::release_lock_when_idle();
+    }
     // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
     drop(span);

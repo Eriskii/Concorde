@@ -50,7 +50,8 @@ impl BodySrc {
         let ex = &w.ex;
         let fn_by_tok = fn_by_tok.unwrap_or_else(|| items_by_tok(ex));
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
-        let gpu = if std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
+        let front_parsed = w.bodies.is_some() || w.timings.bodies > 0.0;
+        let gpu = if front_parsed || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
             None
         } else {
             Some(concorde_syntax::parse::Parser::new(&w.ctx)?)
@@ -58,7 +59,7 @@ impl BodySrc {
         let leaf_rec = w.bodies.as_ref().map(|b| super::records::leaf_index(b, &w.merged_old)).unwrap_or_default();
         Ok(BodySrc {
             fn_by_tok,
-            syn: Syn::new(8)?,
+            syn: Syn::shared()?,
             gpu,
             n_file_toks,
             base_len: ex.src.base.len() as u32,

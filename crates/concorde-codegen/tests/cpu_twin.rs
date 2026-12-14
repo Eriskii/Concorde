@@ -1320,3 +1320,140 @@ fn extended_forwarding_and_sb_mov_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "fwd_ext_strip: ok={ok} out={out:?}");
 }
+
+/// Zero-word-delta `x9` pointer forwarding (`mov x9, x0`, `0xAA00_03E9`) across `OP_PTRIDX`/`OP_FRAMEADDR`/`OP_LOAD`
+/// into `OP_LOAD`/`OP_STORE`, plus automatic short `OP_PROLOGUE` selection (`0 B` -> 2 words, `< 4 KiB` -> 3 words,
+/// `>= 4 KiB` -> 4 words): must emit `mov x9, x0`, match `StencilCheck::op_words`, execute accurately, and stay
+/// byte-identical between GPU and CPU (whole and stripped).
+#[test]
+fn pointer_x9_forwarding_and_short_prologue_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::{Caps, Op};
+    use concorde_codegen::opcodes::{OP_JMP_EQ, OP_PROLOGUE, OP_PTRIDX, TY_I32, TY_I64, TY_PTR};
+
+    let sc = StencilCheck::new();
+    let pro = |a: u32| Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a, b: 0 };
+    assert_eq!(sc.op_words(&pro(0)), 2, "zero-frame prologue should be 2 words");
+    assert_eq!(sc.op_words(&pro(64)), 3, "< 4 KiB prologue should be 3 words");
+    assert_eq!(sc.op_words(&pro(4080)), 3, "4080 B prologue should be 3 words");
+    assert_eq!(sc.op_words(&pro(4096)), 4, ">= 4 KiB prologue should be 4 words");
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 6, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let zero_frame = m.declare_func();
+    let big_frame = m.declare_func();
+    let dead = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // 0-byte frame (`OP_PROLOGUE` variant 3: 2 words).
+    {
+        let mut b = FuncBuilder::new(&mut m, zero_frame, 0);
+        b.ret();
+        b.finish();
+    }
+    // >= 4 KiB frame (`OP_PROLOGUE` variant 0: 4 words).
+    {
+        let mut b = FuncBuilder::new(&mut m, big_frame, 0);
+        let pad = b.slot_bytes(4096, 16);
+        let p = b.slot(TY_PTR);
+        b.frame_addr(p, pad);
+        let v = b.konst_new(TY_I64, 55);
+        b.store(TY_I64, p, v, 0);
+        let out = b.slot(TY_I64);
+        b.load(TY_I64, out, p, 0);
+        b.ret_val(TY_I64, out);
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, dead, 0);
+        b.ret();
+        b.finish();
+    }
+    // `< 4 KiB` frame (`OP_PROLOGUE` variant 2: 3 words) exercising `mov x9, x0` on `OP_STORE` & `OP_LOAD`.
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        b.call(zero_frame, &[], None);
+        let from_big = b.call(big_frame, &[], Some(TY_I64)).unwrap();
+        let want55 = b.konst_new(TY_I64, 55);
+        let ok0 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, from_big, want55, ok0);
+        b.br(trap);
+        b.place(ok0);
+
+        let arr = b.slot_bytes(32, 8);
+        let base_p = b.slot(TY_PTR);
+        let val = b.konst_new(TY_I64, 12345);
+        // 1. `OP_FRAMEADDR -> OP_STORE`: `mov x9, x0` via `S_D`.
+        b.frame_addr(base_p, arr);
+        b.store(TY_I64, base_p, val, 0);
+
+        // 2. `OP_PTRIDX -> OP_STORE`: `mov x9, x0` via `S_D`.
+        let idx2 = b.konst_new(TY_I64, 2);
+        let elem_p = b.slot(TY_PTR);
+        let val2 = b.konst_new(TY_I64, 98765);
+        b.op(OP_PTRIDX, TY_I64, 3, elem_p, base_p, idx2);
+        b.store(TY_I64, elem_p, val2, 0);
+
+        // 3. `OP_PTRIDX -> OP_LOAD`: `mov x9, x0` via `S_A`.
+        let elem_p2 = b.slot(TY_PTR);
+        b.op(OP_PTRIDX, TY_I64, 3, elem_p2, base_p, idx2);
+        let got2 = b.slot(TY_I64);
+        b.load(TY_I64, got2, elem_p2, 0);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got2, val2, ok1);
+        b.br(trap);
+        b.place(ok1);
+
+        // 4. Chained `OP_LOAD(TY_PTR) -> OP_LOAD(TY_I64)`: `mov x9, x0` via `S_A` on `**pp`.
+        let pp_slot = b.slot(TY_PTR);
+        let pp_addr = b.slot(TY_PTR);
+        b.frame_addr(pp_addr, pp_slot);
+        b.store(TY_PTR, pp_addr, elem_p2, 0);
+        let p_deref = b.slot(TY_PTR);
+        b.load(TY_PTR, p_deref, pp_addr, 0);
+        let got3 = b.slot(TY_I64);
+        b.load(TY_I64, got3, p_deref, 0);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got3, val2, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "fwd_x9_whole").expect("fwd_x9_whole compiles");
+    let bin = std::fs::read(&path).unwrap();
+    let mov_x9_count = bin.chunks_exact(4).filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xAA00_03E9).count();
+    assert!(mov_x9_count >= 4, "expected >= 4 `mov x9, x0` pointer forwardings, got {mov_x9_count}");
+    assert!(codesign_ok(&path), "fwd_x9_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "fwd_x9_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/fwd_x9_strip"), format!("{c}/fwd_x9_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "fwd_x9_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "fwd_x9_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "fwd_x9_strip: ok={ok} out={out:?}");
+}

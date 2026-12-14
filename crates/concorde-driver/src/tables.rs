@@ -4,12 +4,26 @@
 use crate::pipeline::{Cfg, Side};
 use crate::score::Score;
 use concorde_check::prep::{
-    BlockUses, BodySrc, Early, Flat, Picked, Tables, WorldRefs, block_uses_beside, prepare_flat_ahead,
-    prepare_world_tables_beside,
+    BlockUses, BodySrc, Early, Flat, Picked, Tables, WorldRefs, prepare_flat_ahead, prepare_world_tables_beside,
 };
 use concorde_cpu::trace;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
+
+/// Read-only view sent to a scoped helper thread running `prepare_flat_ahead(..., None)` concurrently with
+/// `World::body_paths()` on the driver thread.
+struct PrepRo<'a>(&'a concorde_front::World, &'a BodySrc);
+
+impl<'a> PrepRo<'a> {
+    fn parts(self) -> (&'a concorde_front::World, &'a BodySrc) {
+        (self.0, self.1)
+    }
+}
+
+// SAFETY: `prepare_flat_ahead(..., None)` only reads `world.ex`, `world.corpus.parsed.ast.tok_lo`, `src.fn_by_tok`,
+// and `src.pre` (all immutable/`Sync`), while the driver thread concurrently runs `world.body_paths()` on
+// `world.{ctx, pending, deferred, resolved}` (disjoint fields; `corpus` is immutable).
+unsafe impl Send for PrepRo<'_> {}
 
 /// What `tables_and_sources` gives back.
 pub(crate) type Fetched =
@@ -18,10 +32,9 @@ pub(crate) type Fetched =
 /// What the driver picks of the tables: per crate whether the program links it, and the defs with a body.
 pub(crate) type Pick = (Vec<bool>, Vec<u32>);
 
-/// The tables (`concorde_check::prep`), the body sources, the bodies flattened and taken (with the records on them but
-/// the block traits: `true`) beside the tables when that could be done (`ahead`: not in a world shared with the macro
-/// host, whose bodies are those the host did not check, known after the tables), and every body's paths if this thread
-/// fetched them (for `World::bodies`) with their block `use`s (`Tables::add_block_uses`).
+/// The tables (`concorde_check::prep`), the body sources, the bodies flattened and taken beside `world.body_paths()`
+/// and the tables when `ahead` is true (records applied right after in `back.rs`), and every body's paths fetched on
+/// this thread (for `World::bodies`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn tables_and_sources(
     cfg: &Cfg,
@@ -35,11 +48,6 @@ pub(crate) fn tables_and_sources(
     ahead: bool,
 ) -> Result<Fetched, String> {
     let (pre, items) = side;
-    // Every body's paths are still being made (`World::body_paths`: the GPU's share queued behind collect in the front,
-    // the CPU twin's made beside collect): the tables go ahead without them, their solver world and serial tail on a
-    // thread of their own (`prepare_world_tables_beside`), and this thread fetches them meanwhile. The traits of block
-    // `use`s, which need the records, are added beside the body preparation, and the records waited for where
-    // preparation puts them onto the flat bodies (`prepare_flat`, then `resolve_flat`).
     if let Some(pre) = &pre {
         sc.notes.push(format!(
             "flattened {} bodies ahead, beside the front's last stages: {:.1} ms",
@@ -48,58 +56,44 @@ pub(crate) fn tables_and_sources(
         ));
     }
     let (mut pre, mut items) = (pre, Some(items));
-    // The body sources (the parsers and the item nodes by token) are made on this thread first, while the tables'
-    // thread is at work; without the records' leaf index, which the body preparation makes beside itself. Then this
-    // thread fetches every body's paths and, as soon as the tables' thread hands out the defs and what `pick` made of
-    // them (`Picked`, before the serial tail), takes the bodies flattened ahead into the batch and puts the records onto
-    // them, all but the block traits (`prepare_flat_ahead`, on threads of its own). Not in a world shared with the macro
-    // host (`ahead` false: its bodies are those the host did not check, known after the tables).
     let mut made_src = None;
     let picked: Picked<(Vec<bool>, Vec<u32>)> = std::sync::OnceLock::new();
     let mut flat_ahead = None;
-    let mut block_uses = None;
     let fetch = || {
         let s = trace::span("tables: BodySrc (beside the tables)");
         let mut made = BodySrc::with_items(world, items.take());
         drop(s);
-        let bodies = world.body_paths();
-        if let Ok(src) = made.as_mut() {
+        let bodies = if ahead && let Ok(src) = made.as_mut() {
             src.pre = pre.take();
-            if ahead && let Some((info, (_, defs))) = picked.wait() {
-                let s = trace::span("bodies prep: beside the tables");
-                let old = &world.merged_old[..];
-                let records = match &bodies {
-                    Ok(Some(b)) => Some((b, old)),
-                    _ => None,
-                };
-                let refs = WorldRefs {
-                    corpus: &world.corpus,
-                    resolved: &world.resolved,
-                    ctx: &world.ctx,
-                    bodies: None,
-                    merged_old: old,
-                };
-                let src_r = &*src;
-                let take = || prepare_flat_ahead(&world.ex, &refs, src_r, info, defs, cfg.threads, records);
-                // The block `use`s of the records beside it (the tables' block traits are made of them).
-                let (made, uses) = match records {
-                    Some((b, _)) => {
-                        let (u, f) = block_uses_beside(b, dump, take);
-                        (f, Some(u))
-                    }
-                    None => (take(), None),
-                };
-                block_uses = uses;
-                flat_ahead = made.map(|(f, ix)| {
-                    let applied = ix.is_some();
-                    if let Some(ix) = ix {
-                        src.leaf_rec = ix;
-                    }
-                    (f, applied)
+            let ro = PrepRo(world, &*src);
+            let picked_r = &picked;
+            let threads = cfg.threads;
+            let (bodies, flat_res) = std::thread::scope(|scope| {
+                let h = scope.spawn(move || {
+                    let (w, src_r) = ro.parts();
+                    let (info, (_, defs)) = picked_r.wait().as_ref()?;
+                    let _s = trace::span("bodies prep: beside body_paths & tables");
+                    let refs = WorldRefs {
+                        corpus: &w.corpus,
+                        resolved: &w.resolved,
+                        ctx: &w.ctx,
+                        bodies: None,
+                        merged_old: &w.merged_old[..],
+                    };
+                    prepare_flat_ahead(&w.ex, &refs, src_r, info, defs, threads, None)
                 });
-                drop(s);
+                let bodies = world.body_paths();
+                let flat_res = h.join().expect("prepare_flat_ahead thread");
+                (bodies, flat_res)
+            });
+            flat_ahead = flat_res.map(|(f, _)| (f, false));
+            bodies
+        } else {
+            if let Ok(src) = made.as_mut() {
+                src.pre = pre.take();
             }
-        }
+            world.body_paths()
+        };
         made_src = Some(made);
         bodies
     };
@@ -108,5 +102,5 @@ pub(crate) fn tables_and_sources(
         prepare_world_tables_beside(world, dump, strips, cfg.threads, fetch, early, picked_ref, pick);
     let bodies = bodies?;
     let src = made_src.expect("the tables' fetch ran")?;
-    Ok((tables, src, flat_ahead, bodies, block_uses))
+    Ok((tables, src, flat_ahead, bodies, None))
 }

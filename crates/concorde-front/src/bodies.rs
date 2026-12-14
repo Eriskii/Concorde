@@ -198,7 +198,13 @@ fn expand_round(
         let t = std::time::Instant::now();
         let _span = concorde_cpu::trace::span_with(|| format!("bodies: parse round ({} tokens)", st.hi - st.lo));
         let parsed = match g.as_mut() {
-            Some(g) => g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
+            Some(g) => {
+                let p = g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?;
+                if std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1") {
+                    concorde_gpu::release_lock_when_idle();
+                }
+                p
+            }
             None => syn.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
         };
         bs.parse_ms = ms(t);

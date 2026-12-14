@@ -35,6 +35,29 @@ pub struct Pl {
     pub meta: Option<Slot>,
 }
 
+/// One active inlined callee frame (`inline.rs`): redirects early `return` inside an inlined callee to store its value
+/// into `ret_dst`, drop only the callee's own scopes/temporaries/partial args, and branch to `exit_blk`.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineFrame {
+    pub def: u32,
+    pub ret_ty: u32,
+    pub ret_dst: Option<Pl>,
+    pub exit_blk: Block,
+    pub scope_depth: usize,
+    pub marks: (usize, usize),
+}
+
+impl InlineFrame {
+    pub const EMPTY: InlineFrame = InlineFrame {
+        def: 0,
+        ret_ty: 0,
+        ret_dst: None,
+        exit_blk: Block(0),
+        scope_depth: 0,
+        marks: (0, 0),
+    };
+}
+
 #[derive(Clone, Copy)]
 pub struct DropEnt {
     pub pl: Pl,
@@ -304,8 +327,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_call_dst: Option<(u32, Slot)>,
     /// Call arguments built in the copy the callee owns (`eval_args`): `emit_call` passes them without another copy.
     pub built_args: Vec<Pl>,
-    /// Active leaf-inlined callee defs (`inline.rs`: fixed stack guarding against cycles and capping depth).
-    pub inline_stack: [u32; 4],
+    /// Active inlined callee frames (`inline.rs`: fixed stack guarding against cycles, capping depth `<= 4`, and
+    /// redirecting early `return` to the callee's exit block).
+    pub inline_frames: [InlineFrame; 4],
     pub inline_depth: u8,
 }
 
@@ -408,7 +432,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sret_dst: None,
             sc_call_dst: None,
             built_args: vec![],
-            inline_stack: [0; 4],
+            inline_frames: [InlineFrame::EMPTY; 4],
             inline_depth: 0,
         }
     }

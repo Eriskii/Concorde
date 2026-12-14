@@ -1845,6 +1845,7 @@ fn reg_cache_x12_x15_executes_and_matches_cpu_twin() {
         b.finish();
     }
     {
+        let main_start = m.n_ops;
         let mut b = FuncBuilder::new(&mut m, main, 0);
         assert_eq!(b.first_block(), 0);
         assert!(!b.needs_far());
@@ -1954,11 +1955,14 @@ fn reg_cache_x12_x15_executes_and_matches_cpu_twin() {
         let n = b.konst_new(TY_I64, 3);
         b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
         let rc = b.konst_new(TY_I32, 0);
-        b.ret_val(TY_I32, rc);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
 
         b.place(trap);
         b.trap();
         b.finish();
+        // `main` uses `k = 4` (`x19`, callee-saved), so save/restore `x19, x20` via `OP_PROLOGUE` variant 5.
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
     }
 
     let (path, _) = both(&ctx, &be, &cpu, &m, "reg_cache_whole").expect("reg_cache_whole compiles");
@@ -2149,4 +2153,224 @@ fn frameless_leaf_and_icf_execute_and_match_cpu_twin() {
     assert!(codesign_ok(&cp), "frameless_icf_strip: codesign");
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "frameless_icf_strip: ok={ok} out={out:?}");
+}
+
+/// Wave 21 Rule-0 test: multi-arg `OP_PARAM 0..=7` frameless leaves (including `uxtb`/`uxth` narrow zero-extension)
+/// AND whole-function callee-saved `x19..x22` (`k = 4..=7`, `OP_PROLOGUE` `sub = 5/6/7`, `OP_RET`/`OP_RETI` `sub = 2/3`)
+/// surviving across loop back-edges and nested calls that also use `x19..x22`, with 100% GPU == CPU byte-identity.
+#[test]
+fn multi_arg_frameless_and_callee_saved_x19_x22_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 12, blocks: 64 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let f_leaf3 = m.declare_func();
+    let f_narrow = m.declare_func();
+    let f_inner = m.declare_func();
+    let f_loop = m.declare_func();
+    let f_pair1 = m.declare_func();
+    let f_large = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // 1. 3-arg frameless leaf `f_leaf3(a: i64, b: i64, c: i32) -> i64 = (a + b) + (c as u64)` (`sub = 4` / `sub = 1`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_leaf3, 0);
+        let p0 = b.slot(TY_I64);
+        let p1 = b.slot(TY_I64);
+        let p2 = b.slot(TY_I32);
+        let t0 = b.slot(TY_I64);
+        let t1 = b.slot(TY_I64);
+        let t2 = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | fd(2) | FLAG_REG_ONLY_D, p1, 0, 0);
+        b.op(OP_PARAM, TY_I32, 2 | fd(3) | FLAG_REG_ONLY_D, p2, 0, 0);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2) | fd(1) | FLAG_REG_ONLY_D, t0, p0, p1);
+        b.op(OP_ZEXT, TY_I64, 2 | ca(3) | FLAG_DEAD_D, t1, p2, 0);
+        b.op(OP_ADD, TY_I64, cb(1) | FLAG_DEAD_D, t2, t1, t0);
+        b.op(OP_RETI, TY_I64, 1, 0, t2, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+
+    // 2. Narrow frameless leaf `f_narrow(a: u8, b: u16) -> u32 = (a as u32) + (b as u32)`: verifies `uxtb`/`uxth` on `OP_PARAM`.
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_narrow, 0);
+        let p0 = b.slot(TY_I8);
+        let p1 = b.slot(TY_I16);
+        let z0 = b.slot(TY_I32);
+        let z1 = b.slot(TY_I32);
+        let out = b.slot(TY_I32);
+        b.op(OP_PARAM, TY_I8, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
+        b.op(OP_PARAM, TY_I16, 1 | fd(2) | FLAG_REG_ONLY_D, p1, 0, 0);
+        b.op(OP_ZEXT, TY_I32, ca(1) | fd(1) | FLAG_REG_ONLY_D, z0, p0, 0);
+        b.op(OP_ZEXT, TY_I32, 1 | ca(2) | FLAG_DEAD_D, z1, p1, 0);
+        b.op(OP_ADD, TY_I32, cb(1) | FLAG_DEAD_D, out, z1, z0);
+        b.op(OP_RETI, TY_I32, 1, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+
+    // 3. Nested callee `f_inner(v: i64) -> i64 = v + 1` using `sub = 6` / `sub = 3` and clobbering ALL of `x19..x22`.
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_inner, 0);
+        let pv = b.slot(TY_I64);
+        let c1 = b.slot(TY_I64);
+        let c2 = b.slot(TY_I64);
+        let c3 = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(4) | FLAG_REG_ONLY_D, pv, 0, 0);
+        b.op(OP_CONST, TY_I64, fd(5) | FLAG_REG_ONLY_D, c1, 0xDEAD, 0);
+        b.op(OP_CONST, TY_I64, fd(6) | FLAG_REG_ONLY_D, c2, 0xBEEF, 0);
+        b.op(OP_CONST, TY_I64, fd(7) | FLAG_REG_ONLY_D, c3, 0xCAFE, 0);
+        b.op(OP_ADDI, TY_I64, ca(4) | FLAG_DEAD_D, out, pv, 1);
+        b.op(OP_RETI, TY_I64, 3, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 32;
+    }
+
+    // 4. Loop caller `f_loop(n: i64, step: i64) -> i64`: pins `i=x19`, `acc=x20`, `n=x21`, `step=x22` across
+    //    loop back-edges AND calls to `f_inner` (`sub = 6` / `sub = 3`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_loop, 0);
+        let s_i = b.slot(TY_I64);
+        let s_acc = b.slot(TY_I64);
+        let s_n = b.slot(TY_I64);
+        let s_step = b.slot(TY_I64);
+        let s_tmp = b.slot(TY_I64);
+        let hdr = b.new_block();
+        let done = b.new_block();
+
+        b.op(OP_PARAM, TY_I64, fd(6) | FLAG_REG_ONLY_D, s_n, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | fd(7) | FLAG_REG_ONLY_D, s_step, 0, 0);
+        b.op(OP_CONST, TY_I64, fd(4) | FLAG_REG_ONLY_D, s_i, 0, 0);
+        b.op(OP_CONST, TY_I64, fd(5) | FLAG_REG_ONLY_D, s_acc, 0, 0);
+        b.place(hdr);
+        b.op(OP_JMP_ULE, TY_I64, ca(6) | cb(4), done.0, s_n, s_i); // exit if n <= i
+        b.op(OP_ARG, TY_I64, ca(7), 0, s_step, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_inner.0, 0);
+        b.op(OP_RETVAL, TY_I64, FLAG_DEAD_D, s_tmp, 0, 0);
+        b.op(OP_ADD, TY_I64, cb(5) | fd(5) | FLAG_REG_ONLY_D, s_acc, s_tmp, s_acc);
+        b.op(OP_ADDI, TY_I64, ca(4) | fd(4) | FLAG_REG_ONLY_D, s_i, s_i, 1);
+        b.br(hdr);
+        b.place(done);
+        b.op(OP_RETI, TY_I64, 3 | ca(5), 0, s_acc, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 32;
+    }
+
+    // 5. 1-pair callee-saved function `f_pair1(x: i64, y: i64) -> i64 = x + y` (`sub = 5` / `sub = 2`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_pair1, 0);
+        let sx = b.slot(TY_I64);
+        let sy = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(4) | FLAG_REG_ONLY_D, sx, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | fd(5) | FLAG_REG_ONLY_D, sy, 0, 0);
+        let zero = b.konst_new(TY_I64, 0);
+        b.call(f_inner, &[(TY_I64, zero)], Some(TY_I64));
+        b.op(OP_ADD, TY_I64, ca(4) | cb(5) | FLAG_DEAD_D, out, sx, sy);
+        b.op(OP_RETI, TY_I64, 2, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 5;
+        m.ops.as_mut_slice()[start].a += 16;
+    }
+
+    // 6. Large-frame (`>= 4096`) 2-pair callee-saved function `f_large(x: i64) -> i64 = x + f_inner(x)` (`sub = 7` / `sub = 3`).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_large, 0);
+        let _big = b.slot_bytes(4096, 16);
+        let sx = b.slot(TY_I64);
+        let r = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(4) | FLAG_REG_ONLY_D, sx, 0, 0);
+        b.op(OP_ARG, TY_I64, ca(4), 0, sx, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_inner.0, 0);
+        b.op(OP_RETVAL, TY_I64, FLAG_DEAD_D, r, 0, 0);
+        b.op(OP_ADD, TY_I64, cb(4) | FLAG_DEAD_D, out, r, sx);
+        b.op(OP_RETI, TY_I64, 3, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 7;
+        m.ops.as_mut_slice()[start].a += 32;
+    }
+
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let k10 = b.konst_new(TY_I64, 10);
+        let k20 = b.konst_new(TY_I64, 20);
+        let k12 = b.konst_new(TY_I32, 12);
+        let r_leaf3 = b.call(f_leaf3, &[(TY_I64, k10), (TY_I64, k20), (TY_I32, k12)], Some(TY_I64)).unwrap();
+
+        // Pass dirty high bits in `x0` (`0xABCD_0005`) and `x1` (`0x1234_0010`) into `f_narrow(u8, u16)` -> `5 + 16 = 21`!
+        let dirty0 = b.konst_new(TY_I64, 0xABCD_0005);
+        let dirty1 = b.konst_new(TY_I64, 0x1234_0010);
+        let r_narrow = b.call(f_narrow, &[(TY_I64, dirty0), (TY_I64, dirty1)], Some(TY_I32)).unwrap();
+        let r_narrow64 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, 2, r_narrow64, r_narrow, 0);
+
+        let k5 = b.konst_new(TY_I64, 5);
+        let r_loop = b.call(f_loop, &[(TY_I64, k5), (TY_I64, k10)], Some(TY_I64)).unwrap(); // 5 * 11 = 55
+        let r_pair1 = b.call(f_pair1, &[(TY_I64, k10), (TY_I64, k20)], Some(TY_I64)).unwrap(); // 30
+        let r_large = b.call(f_large, &[(TY_I64, k20)], Some(TY_I64)).unwrap(); // 20 + 21 = 41
+
+        // Total: 42 + 21 + 55 + 30 + 41 = 189.
+        let s1 = b.bin_new(OP_ADD, TY_I64, r_leaf3, r_narrow64);
+        let s2 = b.bin_new(OP_ADD, TY_I64, r_loop, r_pair1);
+        let s3 = b.bin_new(OP_ADD, TY_I64, s1, s2);
+        let total = b.bin_new(OP_ADD, TY_I64, s3, r_large);
+        let want189 = b.konst_new(TY_I64, 189);
+        let ok = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, total, want189, ok);
+        b.br(trap);
+        b.place(ok);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "x19_x22_whole").expect("x19_x22_whole compiles");
+    assert!(codesign_ok(&path), "x19_x22_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "x19_x22_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/x19_x22_strip"), format!("{c}/x19_x22_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "x19_x22_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "x19_x22_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "x19_x22_strip: ok={ok} out={out:?}");
 }

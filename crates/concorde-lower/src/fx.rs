@@ -331,6 +331,8 @@ pub struct Fx<'c, 'a, 'm> {
     /// redirecting early `return` to the callee's exit block).
     pub inline_frames: [InlineFrame; 4],
     pub inline_depth: u8,
+    /// Whether the outermost function being lowered belongs to the user crate or a workspace library crate.
+    pub inline_root_user: bool,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -358,6 +360,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             b.placed = Some(vec![]);
             Box::new(CoroFx::colour())
         });
+        let inline_root_user = cx.in_user_crates(tb.def);
         Fx {
             cx,
             b,
@@ -434,6 +437,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             built_args: vec![],
             inline_frames: [InlineFrame::EMPTY; 4],
             inline_depth: 0,
+            inline_root_user,
         }
     }
 
@@ -614,17 +618,11 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             let policy = self.cx.opt_policy();
             if policy.peephole {
                 let fn_start = self.b.first_op();
-                if self.cx.is_pm_host {
-                    crate::peephole::optimize_fn(
-                        &mut self.cx.peephole,
-                        self.b.m,
-                        fn_start,
-                        self.b.first_block(),
-                        policy.peephole_unlimited,
-                    );
-                } else if self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS {
-                    // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `peephole::optimize_reachable`)
-                    // so the ~88% unreachable dead functions pay 0 ms (`OP_PROLOGUE` ignores `op.d` in codegen).
+                if policy.peephole_unlimited
+                    || self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS
+                {
+                    // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `optimize_and_prune_reachable`)
+                    // after `self.b.finish()` so dead unreached functions pay 0 ms and `x19..x22` pinning sees final frames.
                     self.b.m.ops.as_mut_slice()[fn_start].d = 1;
                 }
             }

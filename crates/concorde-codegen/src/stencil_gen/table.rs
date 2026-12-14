@@ -259,6 +259,7 @@ pub fn metal_defines() -> String {
         ("OP_NOP", OP_NOP),
         ("OP_CALL", OP_CALL),
         ("OP_TAILCALL", OP_TAILCALL),
+        ("OP_PARAM", OP_PARAM),
         ("OP_ARG", OP_ARG),
         ("OP_STORE", OP_STORE),
         ("OP_ATOMIC_STORE", OP_ATOMIC_STORE),

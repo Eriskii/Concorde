@@ -230,8 +230,6 @@ pub struct Cx<'a> {
     pub mangle: crate::mangle::Cache,
     /// Per-shard lock-free L1 cache for 0-arg and 1-arg `resolve_instance` (`((item as u64) << 32) | arg0`).
     pub inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
-    /// Reusable epoch-stamped scratch buffers for `peephole::optimize_fn` (1 per shard, zero per-fn heap allocations).
-    pub peephole: crate::peephole::Scratch,
     /// A prior lowering of the same world whose module this one starts from (`prior.rs`): a key it lowered is its
     /// function. Set aside during const evaluation (a scratch module holds none of its functions).
     pub prior: Option<&'a crate::prior::OnPrior>,
@@ -283,7 +281,6 @@ impl<'a> Cx<'a> {
             coro: Default::default(),
             mangle: Default::default(),
             inst_cache_1: FxMap::default(),
-            peephole: Default::default(),
             user_file: String::new(),
             panic_abort: false,
             user_ovf: true,

@@ -60,12 +60,12 @@ pub const N_OPCODES: usize = 128;
 // Variant selection rules (per opcode).
 numbered! { RULE_FLAGS = 0, RULE_B12 = 1 }
 
-/// Register-cache fields in `Op::flags` (bits 3..=12, selecting temporary registers `x12..x15` / `w12..w15` via
-/// `1..=4 -> 11 + k`; `0` = uncached):
+/// Register-cache fields in `Op::flags` (bits 3..=12, selecting `k in 1..=3 -> x12..x14` / `w12..w14` intra-block
+/// caller-saved scratch or `k in 4..=7 -> x19..x22` / `w19..w22` whole-function callee-saved registers; `0` = none):
 /// - `FLAG_CA_SHIFT` (bits 3..6): cached `S_A` operand (`cons` / `cons_x9 == 1|3` / `OP_ARG` / `OP_STORE` value).
 /// - `FLAG_CB_SHIFT` (bits 6..9): cached `S_B` operand (`cons_b`) or `S_D` pointer (`cons_x9 == 2`).
-/// - `FLAG_FD_SHIFT` (bits 9..12): mirror produced `w0`/`x0` into `w{11+k}`/`x{11+k}` (`fill_d`).
-/// - `FLAG_REG_ONLY_D` (bit 12): when `fill_d` is active, omit the trailing `str r0, [sp, #d]` (dead in memory).
+/// - `FLAG_FD_SHIFT` (bits 9..12): mirror produced `w0`/`x0` (or `OP_PARAM` `r{0..7}`) into `cache_reg(k)`.
+/// - `FLAG_REG_ONLY_D` (bit 12): when `fill_d` is active, omit the trailing `str` to `[sp, #d]` (dead in memory).
 pub const FLAG_CA_SHIFT: u16 = 3;
 pub const FLAG_CB_SHIFT: u16 = 6;
 pub const FLAG_FD_SHIFT: u16 = 9;

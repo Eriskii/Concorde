@@ -230,25 +230,37 @@ impl Tables {
         false
     }
 
-    /// Register-cache mirror word `mov x{11+fd}/w{11+fd}, x0/w0` when `op` has `FLAG_FD_SHIFT` in `1..=4` and
-    /// produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin of `fill_d_mov` in `cg_prelude.metal`).
+    /// Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has `FLAG_FD_SHIFT` in `1..=7` and either is
+    /// a GPR `OP_PARAM` (`sub = 0..=7`) or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin of
+    /// `fill_d_mov` in `cg_prelude.metal`).
     #[inline]
     pub fn fill_d_mov(&self, op: &Op) -> u32 {
         let fd = ((op.flags >> FLAG_FD_SHIFT) & 7) as u32;
-        if !(1..=4).contains(&fd) {
+        if fd == 0 {
             return 0;
+        }
+        let rd = cache_reg(fd);
+        if op.code == OP_PARAM {
+            let src = (op.flags & 7) as u32;
+            return match op.ty {
+                TY_I8 => 0x5300_1C00 | (src << 5) | rd,
+                TY_I16 => 0x5300_3C00 | (src << 5) | rd,
+                TY_I32 => 0x2A00_03E0 | (src << 16) | rd,
+                TY_I64 | TY_PTR => 0xAA00_03E0 | (src << 16) | rd,
+                _ => 0,
+            };
         }
         let prod = self.op_prod_kind(op);
         if !(1..=4).contains(&prod) {
             return 0;
         }
-        let rd = 11 + fd;
         (if prod == 4 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | rd
     }
 
-    /// Zero-word-delta `x12..x15` register-cache operand replacements for a stencil op: returns `(rep_w0, rep_w1)`
-    /// replacing word 0 / word 1 `ldr` with `mov` when `FLAG_CA_SHIFT` / `FLAG_CB_SHIFT` is in `1..=4` and the
-    /// replaced slot is aligned and in direct reach (twin of `cache_replacements` in `cg_prelude.metal`).
+    /// Zero-word-delta `x12..x14` / `x19..x22` register-cache operand replacements for a stencil op: returns
+    /// `(rep_w0, rep_w1)` replacing word 0 / word 1 `ldr` with `mov` when `FLAG_CA_SHIFT` / `FLAG_CB_SHIFT` is in
+    /// `1..=7` and the replaced slot is aligned and in direct reach (twin of `cache_replacements` in
+    /// `cg_prelude.metal`).
     #[inline]
     pub fn cache_replacements(&self, op: &Op, info1: u32) -> (u32, u32) {
         let ca = ((op.flags >> FLAG_CA_SHIFT) & 7) as u32;
@@ -257,8 +269,8 @@ impl Tables {
         let cons_b = (info1 >> 22) & 7;
         let cons_x9 = (info1 >> 25) & 3;
         let mut rep_w0 = 0u32;
-        if (1..=4).contains(&ca) {
-            let ra = 11 + ca;
+        if ca != 0 {
+            let ra = cache_reg(ca);
             if (1..=4).contains(&cons) {
                 let s = fwd_scale(cons);
                 if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
@@ -275,29 +287,31 @@ impl Tables {
                 }
             }
         }
-        if rep_w0 == 0 && (1..=4).contains(&cb) && cons_x9 == 2 && (op.d & 7) == 0 && (op.d >> 3) < 4096 {
-            let rb = 11 + cb;
+        if rep_w0 == 0 && cb != 0 && cons_x9 == 2 && (op.d & 7) == 0 && (op.d >> 3) < 4096 {
+            let rb = cache_reg(cb);
             rep_w0 = 0xAA00_03E9 | (rb << 16);
         }
         let mut rep_w1 = 0u32;
-        if (1..=4).contains(&cb) && (1..=4).contains(&cons_b) {
+        if cb != 0 && (1..=4).contains(&cons_b) {
             let s = fwd_scale(cons_b);
             if (op.b & ((1u32 << s) - 1)) == 0 && (op.b >> s) < 4096 {
-                let rb = 11 + cb;
+                let rb = cache_reg(cb);
                 rep_w1 = (if cons_b == 4 { 0xAA00_03E1 } else { 0x2A00_03E1 }) | (rb << 16);
             }
-        } else if (1..=4).contains(&ca)
-            && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE)
-            && (op.ty <= 3 || op.ty == 7)
-        {
+        } else if ca != 0 && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE) && (op.ty <= 3 || op.ty == 7) {
             let s = if op.ty == 3 || op.ty == 7 { 3 } else { op.ty as u32 };
             if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
-                let ra = 11 + ca;
+                let ra = cache_reg(ca);
                 rep_w1 = (if s == 3 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16);
             }
         }
         (rep_w0, rep_w1)
     }
+}
+
+#[inline]
+fn cache_reg(k: u32) -> u32 {
+    if k <= 3 { 11 + k } else { 15 + k }
 }
 
 #[inline]

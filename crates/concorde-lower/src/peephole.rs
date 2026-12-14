@@ -1,22 +1,26 @@
 //! Zero-allocation epoch-stamped per-function basic-block IR peephole, fused `OP_ICMP + OP_JMPZ/JMPNZ`, `OP_NOP`
-//! compaction, destination copy coalescing, single-use `FLAG_DEAD_D` (`0x8000`) stamping, 4-register (`x12..x15`)
-//! basic-block register caching, and frameless register-only leaf promotion.
+//! compaction, destination copy coalescing, whole-function callee-saved `x19..x22` scalar pinning, single-use
+//! `FLAG_DEAD_D` (`0x8000`) stamping, 3-register (`x12..x14`) basic-block register caching, and multi-arg frameless
+//! register-only leaf promotion.
 //!
-//! - **Normal builds**: deferred via `OP_PROLOGUE.d = 1` in `Fx::finish` and run in parallel strictly on reachable
-//!   live functions in `optimize_reachable` (zero peephole work on the ~88% dead unreached functions!).
-//! - **Standalone proc-macro host builds (`is_pm_host`)**: run inline in `Fx::finish` via `optimize_fn` (unlimited size).
+//! All builds (normal + `is_pm_host`) defer peephole via `OP_PROLOGUE.d = 1` in `Fx::finish` and run in parallel
+//! strictly on reachable live functions inside `optimize_and_prune_reachable` (fused with parallel bottom-up `nounwind`
+//! LSDA pruning and in-place `measure_fn_words_and_pads`, zero work on the ~88% dead unreached functions!).
 //!
 //! Passes (100% deterministic across shard counts, zero per-function heap allocations):
 //! - **Pass A**: Clean non-aliased single-width (`1, 2, 4, 8` B) scalar slot detection (`OP_FRAMEADDR`, `OP_COPYN`,
 //!   overlapping widths -> poisoned), BB head marking, and pre-copy-prop destination coalescing.
-//! - **Pass B**: Intra-BB copy propagation and `OP_CONST` -> `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` immediate folding.
+//! - **Pass B**: Intra-BB copy propagation and `OP_CONST` -> `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI`/`OP_SHLI`/
+//!   `OP_LSHRI`/`OP_ASHRI` immediate folding.
 //! - **Pass C**: Function-wide backward pure-scalar DCE (`reads == 0 -> OP_NOP`), second destination copy coalescing
 //!   sweep, and fused `OP_ICMP_* + OP_JMPZ/OP_JMPNZ -> OP_JMP_EQ..=OP_JMP_SLE`.
 //! - **Pass D**: In-place `OP_NOP` compaction + `block_first_op` remapping.
+//! - **Pass D2**: Whole-function callee-saved `x19..x22` (`k = 4..=7`) pinning for hot multi-BB / call-crossing scalar
+//!   slots (`OP_PROLOGUE sub=5/6/7`, `OP_RET`/`OP_RETI sub=2/3`, exact `FLAG_REG_ONLY_D` when BB0-init & 100% cached).
 //! - **Pass E**: Adjacent single-use `FLAG_DEAD_D` (`0x8000`) stamping.
-//! - **Pass F**: Intra-BB 4-register (`x12..x15` / `w12..w15`) caching (`FLAG_CA_SHIFT`, `FLAG_CB_SHIFT`,
-//!   `FLAG_FD_SHIFT`, and pinned `FLAG_REG_ONLY_D`).
-//! - **Pass G**: Frameless register-only leaf promotion (`OP_PROLOGUE sub=4` = 0 words, `OP_RET`/`OP_RETI sub=1`).
+//! - **Pass F**: Intra-BB 3-register (`x12..x14` / `w12..w14`, `k = 1..=3`) caching (`FLAG_CA_SHIFT`, `FLAG_CB_SHIFT`,
+//!   `FLAG_FD_SHIFT`, and pinned `FLAG_REG_ONLY_D`, incl. `OP_PARAM 0..=7`).
+//! - **Pass G**: Multi-arg frameless register-only leaf promotion (`OP_PROLOGUE sub=4` = 0 words, `OP_RET`/`OP_RETI sub=1`).
 
 use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
 use concorde_codegen::opcodes::*;
@@ -54,9 +58,15 @@ pub struct Scratch {
     is_head: Vec<bool>,
     /// Compaction index map (`0..=len`) for remapping `block_first_op`.
     remap: Vec<u32>,
-    /// Reusable block-id and block-first-op scratch buffers for `optimize_reachable`.
+    /// Reusable block-id and block-first-op scratch buffers for `optimize_and_prune_reachable`.
     fn_blocks: Vec<u32>,
     fn_block_ops: Vec<u32>,
+    /// Reusable whole-function `x19..x22` pinning scratch buffers (zero per-function heap allocations).
+    pin_bad: Vec<u32>,
+    pin_cached: Vec<u32>,
+    pin_seg: Vec<u32>,
+    pin_bb0: Vec<u8>,
+    pin_cands: Vec<(u32, u32, u8, bool)>,
 }
 
 impl Scratch {
@@ -71,10 +81,15 @@ impl Scratch {
             self.copy_src.resize(cap, 0);
             self.const_epoch.resize(cap, 0);
             self.const_val.resize(cap, 0);
+            self.pin_bad.resize(cap, 0);
+            self.pin_cached.resize(cap, 0);
+            self.pin_seg.resize(cap, 0);
+            self.pin_bb0.resize(cap, 0);
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.slot_epoch.fill(0);
+            self.pin_bad.fill(0);
             self.epoch = 1;
         }
         self.is_head.clear();
@@ -448,10 +463,10 @@ fn int_kind_1_4(ty: u8) -> u8 {
     }
 }
 
-/// Exact GPR producer kind (`1` byte-clean `w0`, `2` half-clean `w0`, `3` zero-ext `w0`, `4` `x0`, `0` ineligible),
-/// matching `concorde_codegen::cpu::tables::Tables::op_prod_kind` on integer/pointer ops (`x12..x15` cache).
+/// Exact GPR `r0` store-to-load forwarding producer kind (`1` byte-clean `w0`, `2` half-clean `w0`, `3` zero-ext
+/// `w0`, `4` `x0`, `0` ineligible), matching `concorde_codegen::cpu::tables::Tables::op_prod_kind`.
 #[inline]
-fn gpr_prod_kind(op: &Op) -> u8 {
+fn gpr_fwd_prod_kind(op: &Op) -> u8 {
     match op.code {
         OP_CONST | OP_COPY | OP_LOAD | OP_TRUNC => int_kind_1_4(op.ty),
         // Guard `OP_FRAMEADDR` with `a >= 1 << 24` because `FuncBuilder::finish` rewrites `op.flags = 1` on those.
@@ -485,6 +500,17 @@ fn gpr_prod_kind(op: &Op) -> u8 {
     }
 }
 
+/// Exact GPR `fill_d_mov` cache producer kind (`1..=4`, `0` ineligible) for `FLAG_FD_SHIFT` (`x12..x14`, `x19..x22`)
+/// and `FLAG_REG_ONLY_D`: extends `gpr_fwd_prod_kind` to ALL register-passed `OP_PARAM` `sub = 0..=7` (`TY_I8..=TY_I64`,
+/// `TY_PTR`), matching `Tables::fill_d_mov` and `cg_prelude.metal`.
+#[inline]
+fn gpr_fill_d_kind(op: &Op) -> u8 {
+    if op.code == OP_PARAM && (op.flags & 7) <= 7 {
+        return int_kind_1_4(op.ty);
+    }
+    gpr_fwd_prod_kind(op)
+}
+
 /// Exact GPR `FLAG_CA_SHIFT` consumer kind (`1..=4` for `op.a`, `0` ineligible), matching
 /// `concorde_codegen::cpu::tables::Tables::cache_replacements` and `cg_prelude.metal`.
 #[inline]
@@ -499,10 +525,12 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
         },
         OP_LOAD | OP_ATOMIC_LOAD | OP_PTRIDX => 4,
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDI
-        | OP_SUBI | OP_ANDI | OP_ORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT
-        | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE => int_kind_1_4(op.ty),
+        | OP_SUBI | OP_ANDI | OP_ORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ADDOVF_U | OP_SUBOVF_U
+        | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT
+        | OP_JMP_ULE => int_kind_1_4(op.ty),
         // Signed narrow ops use `ldrsb`/`ldrsh` (`cons == 0`); 32/64-bit use unsigned `ldr w0`/`x0`.
-        OP_SDIV | OP_SREM | OP_ASHR | OP_ASHRI | OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
+        OP_SDIV | OP_SREM | OP_ASHR | OP_ASHRI | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S | OP_ICMP_SLT
+        | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
             TY_I32 => 3,
             TY_I64 => 4,
             _ => 0,
@@ -520,12 +548,14 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
         OP_STORE => (4, 0),
         OP_ATOMIC_STORE if op.ty != TY_I128 => (4, 0),
         OP_PTRIDX => (4, 2),
-        OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ICMP_EQ
-        | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE => {
+        OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDOVF_U
+        | OP_SUBOVF_U | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE
+        | OP_JMP_ULT | OP_JMP_ULE => {
             let k = int_kind_1_4(op.ty);
             if k != 0 { (k, 2) } else { (0, 0) }
         }
-        OP_SDIV | OP_SREM | OP_ASHR | OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
+        OP_SDIV | OP_SREM | OP_ASHR | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S | OP_ICMP_SLT | OP_ICMP_SLE
+        | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
             TY_I32 => (3, 2),
             TY_I64 => (4, 2),
             _ => (0, 0),
@@ -596,7 +626,7 @@ fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
         return false;
     }
     let cons = gpr_cons_a_kind(curr);
-    cons != 0 && gpr_prod_kind(prev) == cons && prev.d == curr.a && aligned_and_in_reach(curr.a, cons)
+    cons != 0 && gpr_fwd_prod_kind(prev) == cons && prev.d == curr.a && aligned_and_in_reach(curr.a, cons)
 }
 
 /// Conservative exact subset of `Tables::forward_b_mov` on integer/pointer ops.
@@ -605,7 +635,7 @@ fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
     let (cons_b, field) = gpr_cons_b_kind(curr);
     field == 2
         && cons_b != 0
-        && gpr_prod_kind(prev) == cons_b
+        && gpr_fwd_prod_kind(prev) == cons_b
         && prev.d == curr.b
         && curr.a != curr.b
         && aligned_and_in_reach(curr.b, cons_b)
@@ -614,7 +644,7 @@ fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
 /// Conservative exact subset of `Tables::can_forward_x9` (`1` = `OP_LOAD` ptr `a`, `2` = `OP_STORE` ptr `d`).
 #[inline]
 fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
-    if gpr_prod_kind(prev) != 4 {
+    if gpr_fwd_prod_kind(prev) != 4 {
         return 0;
     }
     if curr.code == OP_LOAD && prev.d == curr.a && aligned_and_in_reach(curr.a, 4) {
@@ -661,8 +691,227 @@ fn exact_can_skip_store(curr: &Op, next: &Op) -> bool {
     }
 }
 
-/// Promotes a 100% register-only leaf function (`0` stack writes, `0` stack reads, no calls/stack-ops) to frameless
-/// execution: `OP_PROLOGUE(sub=4)` (`0` words) and `OP_RET`/`OP_RETI(sub=1)` (`1`-word `ret` / `2`-word `ldv+ret`).
+/// Pass D2: Whole-function callee-saved `x19..x22` (`k = 4..=7`) scalar slot pinning for multi-BB / call-crossing
+/// functions. Allocates 1 pair (`x19, x20`, `+16` B, `OP_PROLOGUE sub=5`, `OP_RET`/`OP_RETI sub=2`) for 1–2 slots when
+/// `old_a + 16 < 4096`, or 2 pairs (`x19..x22`, `+32` B, `OP_PROLOGUE sub=6/7`, `OP_RET`/`OP_RETI sub=3`) for 3–4 slots
+/// or frames with `old_a + 16 >= 4096`. Sets `FLAG_REG_ONLY_D` strictly when 100% of reads are cached AND the slot is
+/// provably initialized before any read in entry block 0.
+fn pin_callee_saved_slots(
+    sc: &mut Scratch,
+    ops: &mut [Op],
+    new_len: usize,
+    max_off: usize,
+    unlimited: bool,
+    after_b_finish: bool,
+) {
+    if !after_b_finish || (!unlimited && new_len > 1024) || new_len < 4 {
+        return;
+    }
+    let old_a = ops[0].a;
+    if ops[0].code != OP_PROLOGUE
+        || (ops[0].flags & 7) != 0
+        || (old_a & 15) != 0
+        || old_a >= 16384 - 32
+        || (old_a as usize) < max_off
+    {
+        return;
+    }
+    let mut has_multi_bb = false;
+    let mut worth_frame = false;
+    let mut bb0_end = new_len;
+    for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
+        if idx > 1 && sc.is_head[idx] {
+            has_multi_bb = true;
+            worth_frame = true;
+            if bb0_end == new_len {
+                bb0_end = idx;
+            }
+        }
+        match op.code {
+            OP_TAILCALL | OP_TAILCALLIND | OP_INSN => return,
+            OP_RET if (op.flags & 7) != 0 || op.ty != TY_I8 => return,
+            OP_RETI
+                if (op.flags & 7) != 0
+                    || !matches!(op.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR | TY_I128) =>
+            {
+                return;
+            }
+            OP_CALL | OP_CALLIND | OP_CALLEXT | OP_TLSADDR | OP_FRAMEADDR | OP_COPYN | OP_MEMCPY | OP_PARAMSTK
+            | OP_ARGSTK => {
+                worth_frame = true;
+            }
+            _ => {}
+        }
+        if bb0_end == new_len && ends_bb(op.code) {
+            bb0_end = idx + 1;
+        }
+    }
+    // Single-BB call-free pure scalar leaves stay framed=0 so Pass F (`x12..x14`) + Pass G promote them to 0-word leaves.
+    if !worth_frame {
+        return;
+    }
+
+    let ep = sc.epoch;
+    sc.pin_cached[..max_off].fill(0);
+    sc.pin_seg[..max_off].fill(0);
+    sc.pin_bb0[..max_off].fill(0);
+    let mut seg_id = 1u32;
+    for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
+        if idx > 1 && sc.is_head[idx] {
+            seg_id += 1;
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let s = slot_of(op, a.field);
+            let si = s as usize;
+            if si >= max_off {
+                continue;
+            }
+            let sz = sc.clean_size(s, max_off);
+            if sz == 0 {
+                continue;
+            }
+            if sc.pin_seg[si] == 0 {
+                sc.pin_seg[si] = seg_id;
+            } else if sc.pin_seg[si] != seg_id {
+                sc.pin_seg[si] = u32::MAX;
+            }
+            let kind = match sz {
+                1 => 1,
+                2 => 2,
+                4 => 3,
+                8 => 4,
+                _ => 0,
+            };
+            if !a.input {
+                let is_scalar_d_write = op.code == OP_PARAM || op_writes_single_scalar_d(op);
+                if a.field != 0
+                    || !is_scalar_d_write
+                    || gpr_fill_d_kind(op) != kind
+                    || !aligned_and_in_reach(s, kind)
+                {
+                    sc.pin_bad[si] = ep;
+                } else if idx < bb0_end && sc.pin_bb0[si] == 0 {
+                    sc.pin_bb0[si] = 1;
+                }
+            } else if idx < bb0_end && sc.pin_bb0[si] == 0 {
+                sc.pin_bb0[si] = 2;
+            }
+        }
+        let cak = gpr_cons_a_kind(op);
+        if cak != 0 {
+            let s = op.a as usize;
+            if s < max_off
+                && sc.clean_size(op.a, max_off) == (1u8 << (cak - 1))
+                && aligned_and_in_reach(op.a, cak)
+            {
+                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+            }
+        }
+        let (cbk, cbf) = gpr_cons_b_kind(op);
+        if cbk != 0 {
+            let b_slot = slot_of(op, cbf);
+            let s = b_slot as usize;
+            if s < max_off
+                && sc.clean_size(b_slot, max_off) == (1u8 << (cbk - 1))
+                && aligned_and_in_reach(b_slot, cbk)
+            {
+                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+            }
+        }
+        if op.code == OP_TLSADDR {
+            seg_id += 1;
+        }
+    }
+
+    let min_ops = if has_multi_bb { 3 } else { 4 };
+    sc.pin_cands.clear();
+    for s in 0..max_off {
+        if sc.slot_epoch[s] != ep || sc.pin_bad[s] == ep || sc.pin_seg[s] != u32::MAX {
+            continue;
+        }
+        let sz = sc.slot_sz[s];
+        let kind = match sz {
+            1 => 1u8,
+            2 => 2,
+            4 => 3,
+            8 => 4,
+            _ => continue,
+        };
+        let writes = sc.writes[s];
+        let reads = sc.reads[s];
+        let cached = sc.pin_cached[s];
+        if writes == 0 || cached < 2 || writes.saturating_add(cached) < min_ops || !aligned_and_in_reach(s as u32, kind)
+        {
+            continue;
+        }
+        let reg_only = cached == reads && sc.pin_bb0[s] == 1;
+        let score = cached.saturating_mul(2).saturating_add(if reg_only { writes } else { 0 });
+        sc.pin_cands.push((score, s as u32, kind, reg_only));
+    }
+    if sc.pin_cands.is_empty() {
+        return;
+    }
+    sc.pin_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let n_pin = sc.pin_cands.len().min(4);
+    let mut pinned = [(u32::MAX, 0u8, false); 4];
+    for i in 0..n_pin {
+        let (_, slot, kind, reg_only) = sc.pin_cands[i];
+        pinned[i] = (slot, kind, reg_only);
+    }
+
+    let two_pairs = n_pin >= 3 || old_a + 16 >= 4096;
+    if two_pairs {
+        ops[0].a = old_a + 32;
+        ops[0].flags = if ops[0].a < 4096 { 6 } else { 7 };
+    } else {
+        ops[0].a = old_a + 16;
+        ops[0].flags = 5;
+    }
+    let ret_sub: u16 = if two_pairs { 3 } else { 2 };
+
+    for op in &mut ops[1..new_len] {
+        if matches!(op.code, OP_RET | OP_RETI) {
+            op.flags = (op.flags & !7) | ret_sub;
+        }
+        let cak = gpr_cons_a_kind(op);
+        if cak != 0 {
+            let a_slot = op.a;
+            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
+                if slot == a_slot && kind == cak {
+                    op.flags |= ((4 + idx) as u16) << FLAG_CA_SHIFT;
+                    break;
+                }
+            }
+        }
+        let (cbk, cbf) = gpr_cons_b_kind(op);
+        if cbk != 0 {
+            let b_slot = slot_of(op, cbf);
+            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
+                if slot == b_slot && kind == cbk {
+                    op.flags |= ((4 + idx) as u16) << FLAG_CB_SHIFT;
+                    break;
+                }
+            }
+        }
+        if op.code == OP_PARAM || op_writes_single_scalar_d(op) {
+            let d_slot = op.d;
+            for (idx, &(slot, kind, reg_only)) in pinned.iter().enumerate().take(n_pin) {
+                if slot == d_slot && gpr_fill_d_kind(op) == kind {
+                    op.flags |= ((4 + idx) as u16) << FLAG_FD_SHIFT;
+                    if reg_only {
+                        op.flags |= FLAG_REG_ONLY_D;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Promotes a 100% register-only leaf function (`0` stack writes, `0` stack reads, no calls/stack-ops, using only
+/// caller-saved `x12..x14` `k = 1..=3` + `OP_PARAM 0..=7`) to frameless execution: `OP_PROLOGUE(sub=4)` (`0` words)
+/// and `OP_RET`/`OP_RETI(sub=1)` (`1`-word `ret` / `2`-word `ldv+ret`).
 fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_off: usize, after_b_finish: bool) {
     if new_len < 2 || ops[0].code != OP_PROLOGUE || (ops[0].flags & 7) != 0 {
         return;
@@ -680,7 +929,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_STORE
             | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_ICMP_EQ..=OP_ICMP_SLE
             | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_RET | OP_RETI => true,
-            OP_PARAM => (op.flags & 7) == 0 && matches!(op.ty, TY_I64 | TY_PTR),
+            OP_PARAM => (op.flags & 7) <= 7,
             _ => false,
         };
         if !allowed {
@@ -690,13 +939,13 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
         // 1. Verify zero stack writes: any output slot must be provably elided by `FLAG_REG_ONLY_D` or `can_skip_store`.
         if n > 0 && !acc[0].input {
             let fd = (op.flags >> FLAG_FD_SHIFT) & 7;
-            let reg_only_ok = (1..=4).contains(&fd) && (op.flags & FLAG_REG_ONLY_D) != 0 && gpr_prod_kind(op) != 0;
+            let reg_only_ok = (1..=3).contains(&fd) && (op.flags & FLAG_REG_ONLY_D) != 0 && gpr_fill_d_kind(op) != 0;
             let skip_ok = i + 1 < new_len && !is_head[i + 1] && exact_can_skip_store(op, &ops[i + 1]);
             if !reg_only_ok && !skip_ok {
                 return;
             }
         }
-        // 2. Verify zero stack reads: every input slot must be served from `x12..x15` (`CA`/`CB`) or adjacent forwarding.
+        // 2. Verify zero stack reads: every input slot must be served from `x12..x14` (`CA`/`CB`) or adjacent forwarding.
         let ca = (op.flags >> FLAG_CA_SHIFT) & 7;
         let cb = (op.flags >> FLAG_CB_SHIFT) & 7;
         let prev_ok = i > 1 && !is_head[i];
@@ -707,14 +956,14 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             let ok = match a.field {
                 1 => {
                     if op.code == OP_LOAD {
-                        ((1..=4).contains(&ca) && aligned_and_in_reach(op.a, 4))
+                        ((1..=3).contains(&ca) && aligned_and_in_reach(op.a, 4))
                             || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 1)
                     } else if op.code == OP_STORE {
                         let ak = gpr_cons_a_kind(op);
-                        (1..=4).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak)
+                        (1..=3).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak)
                     } else {
                         let ak = gpr_cons_a_kind(op);
-                        ((1..=4).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak))
+                        ((1..=3).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak))
                             || (prev_ok && exact_can_forward(&ops[i - 1], op))
                     }
                 }
@@ -723,12 +972,12 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
                     bf == 2
                         && bk != 0
                         && aligned_and_in_reach(op.b, bk)
-                        && ((1..=4).contains(&cb) || (prev_ok && exact_forward_b_mov(&ops[i - 1], op)))
+                        && ((1..=3).contains(&cb) || (prev_ok && exact_forward_b_mov(&ops[i - 1], op)))
                 }
                 0 => {
                     op.code == OP_STORE
                         && aligned_and_in_reach(op.d, 4)
-                        && ((1..=4).contains(&cb) || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 2))
+                        && ((1..=3).contains(&cb) || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 2))
                 }
                 _ => false,
             };
@@ -744,24 +993,6 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             op.flags = (op.flags & !7) | 1;
         }
     }
-}
-
-/// Runs Passes A–G on the function spanning `fn_start..m.n_ops` with blocks `first_blk..m.n_blocks`, compacting
-/// `OP_NOP`s in-place and keeping `m.n_ops`, `m.block_first_op`, and `m.bound_words` exact (used on `is_pm_host`).
-pub fn optimize_fn(sc: &mut Scratch, m: &mut ModuleBuf, fn_start: usize, first_blk: usize, unlimited: bool) {
-    let fn_end = m.n_ops;
-    let len = fn_end.saturating_sub(fn_start);
-    if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
-        return;
-    }
-    let old_bound: u64 = m.ops.as_slice()[fn_start..fn_end].iter().map(|o| op_bound(o) as u64).sum();
-    let n_blocks = m.n_blocks;
-    let ops = &mut m.ops.as_mut_slice()[fn_start..fn_end];
-    let blocks = &mut m.block_first_op.as_mut_slice()[first_blk..n_blocks];
-    let new_len = optimize_ops(sc, ops, blocks, fn_start, unlimited, false);
-    m.n_ops = fn_start + new_len;
-    let new_bound: u64 = m.ops.as_slice()[fn_start..fn_start + new_len].iter().map(|o| op_bound(o) as u64).sum();
-    m.bound_words = m.bound_words - old_bound + new_bound;
 }
 
 /// Disjoint mutable op-buffer pointer for parallel `optimize_reachable` (each live function owns `ops[s..e]`).
@@ -1525,12 +1756,22 @@ pub(crate) fn optimize_ops(
         return new_len;
     }
 
+    // --- Pass D2: Whole-function callee-saved `x19..x22` (`k = 4..=7`) pinning ---
+    pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish);
+
     // --- Pass E: Adjacent single-use `FLAG_DEAD_D` (`0x8000`) stamping ---
     for i in 1..new_len - 1 {
-        if sc.is_head[i + 1] || !op_writes_single_scalar_d(&ops[i]) {
+        if sc.is_head[i + 1]
+            || !op_writes_single_scalar_d(&ops[i])
+            || ((ops[i].flags >> FLAG_FD_SHIFT) & 7) != 0
+        {
             continue;
         }
         if ops[i].code == OP_FRAMEADDR && ops[i].a >= (1 << 24) {
+            continue;
+        }
+        // Non-`x0` / narrow `OP_PARAM` cannot forward via `r0`; leave clean for Pass F (`x12..x14`) + `FLAG_REG_ONLY_D`.
+        if ops[i].code == OP_PARAM && gpr_fwd_prod_kind(&ops[i]) == 0 {
             continue;
         }
         let d = ops[i].d;
@@ -1539,22 +1780,22 @@ pub(crate) fn optimize_ops(
         }
     }
 
-    // --- Pass F: Intra-BB 4-register (`x12..x15` / `w12..w15`) caching + pinned `FLAG_REG_ONLY_D` ---
+    // --- Pass F: Intra-BB 3-register (`x12..x14` / `w12..w14`, `k = 1..=3`) caching + pinned `FLAG_REG_ONLY_D` ---
     // Cap Pass F on normal builds to `<= 1024` ops and basic blocks `<= 128` ops to avoid quadratic scans on huge cold
     // `std` tables while keeping 100% of hot loops & user/generic functions cached.
     if !unlimited && new_len > 1024 {
         return new_len;
     }
-    let mut reg_slot = [u32::MAX; 4];
-    let mut reg_kind = [0u8; 4];
-    let mut reg_pinned_until = [0usize; 4];
+    let mut reg_slot = [u32::MAX; 3];
+    let mut reg_kind = [0u8; 3];
+    let mut reg_pinned_until = [0usize; 3];
     let mut cur_bb_end = 1usize;
     let mut skip_bb = false;
     for i in 1..new_len {
         if sc.is_head[i] || i >= cur_bb_end {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            reg_slot = [u32::MAX; 3];
+            reg_kind = [0u8; 3];
+            reg_pinned_until = [0usize; 3];
             let mut e = i;
             while e < new_len {
                 if e > i && sc.is_head[e] {
@@ -1576,38 +1817,43 @@ pub(crate) fn optimize_ops(
             continue;
         }
         if ops[i].code == OP_TLSADDR || ops[i].code == OP_INSN {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            reg_slot = [u32::MAX; 3];
+            reg_kind = [0u8; 3];
+            reg_pinned_until = [0usize; 3];
             continue;
         }
-        // 1. Satisfy `CA` (`op.a`) and `CB` (`op.b` or `OP_STORE`/`OP_ATOMIC_STORE` ptr `op.d`) from `x12..x15`.
-        let ca_kind = gpr_cons_a_kind(&ops[i]);
-        if ca_kind != 0 {
-            let a_slot = ops[i].a;
-            for k in 0..4 {
-                if reg_slot[k] == a_slot && reg_kind[k] == ca_kind {
-                    ops[i].flags |= ((k + 1) as u16) << FLAG_CA_SHIFT;
-                    break;
+        // 1. Satisfy `CA` (`op.a`) and `CB` (`op.b` or `OP_STORE`/`OP_ATOMIC_STORE` ptr `op.d`) from `x12..x14`,
+        //    preserving any whole-function `x19..x22` (`4..=7`) tags already stamped by Pass D2.
+        if ((ops[i].flags >> FLAG_CA_SHIFT) & 7) == 0 {
+            let ca_kind = gpr_cons_a_kind(&ops[i]);
+            if ca_kind != 0 {
+                let a_slot = ops[i].a;
+                for k in 0..3 {
+                    if reg_slot[k] == a_slot && reg_kind[k] == ca_kind {
+                        ops[i].flags |= ((k + 1) as u16) << FLAG_CA_SHIFT;
+                        break;
+                    }
                 }
             }
         }
-        let (cb_kind, cb_field) = gpr_cons_b_kind(&ops[i]);
-        if cb_kind != 0 {
-            let b_slot = slot_of(&ops[i], cb_field);
-            for k in 0..4 {
-                if reg_slot[k] == b_slot && reg_kind[k] == cb_kind {
-                    ops[i].flags |= ((k + 1) as u16) << FLAG_CB_SHIFT;
-                    break;
+        if ((ops[i].flags >> FLAG_CB_SHIFT) & 7) == 0 {
+            let (cb_kind, cb_field) = gpr_cons_b_kind(&ops[i]);
+            if cb_kind != 0 {
+                let b_slot = slot_of(&ops[i], cb_field);
+                for k in 0..3 {
+                    if reg_slot[k] == b_slot && reg_kind[k] == cb_kind {
+                        ops[i].flags |= ((k + 1) as u16) << FLAG_CB_SHIFT;
+                        break;
+                    }
                 }
             }
         }
-        // 2. Invalidate any cached register whose slot is written by `ops[i]`.
+        // 2. Invalidate any cached scratch register whose slot is written by `ops[i]`.
         let (acc, n) = op_accesses(&ops[i]);
         for a in &acc[..n] {
             if !a.input {
                 let w = slot_of(&ops[i], a.field);
-                for k in 0..4 {
+                for k in 0..3 {
                     if reg_slot[k] == w {
                         reg_slot[k] = u32::MAX;
                         reg_kind[k] = 0;
@@ -1617,16 +1863,16 @@ pub(crate) fn optimize_ops(
             }
         }
         if ends_bb(ops[i].code) {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            reg_slot = [u32::MAX; 3];
+            reg_kind = [0u8; 3];
+            reg_pinned_until = [0usize; 3];
             continue;
         }
-        // 3. Allocate a cache register for `ops[i].d` when it has cacheable intra-BB uses (skipping `FLAG_DEAD_D`).
-        if (ops[i].flags & FLAG_DEAD_D) != 0 {
+        // 3. Allocate a scratch cache register (`x12..x14`) for `ops[i].d` when not pinned to `x19..x22` or `FLAG_DEAD_D`.
+        if (ops[i].flags & FLAG_DEAD_D) != 0 || ((ops[i].flags >> FLAG_FD_SHIFT) & 7) != 0 {
             continue;
         }
-        let prod = gpr_prod_kind(&ops[i]);
+        let prod = gpr_fill_d_kind(&ops[i]);
         if prod == 0 {
             continue;
         }
@@ -1683,7 +1929,7 @@ pub(crate) fn optimize_ops(
             && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize]));
         // Pick a free register, else an unpinned dead register, else the unpinned register with the furthest next use.
         let mut chosen: Option<usize> = None;
-        for k in 0..4 {
+        for k in 0..3 {
             if reg_slot[k] == u32::MAX {
                 chosen = Some(k);
                 break;
@@ -1692,7 +1938,7 @@ pub(crate) fn optimize_ops(
         if chosen.is_none() {
             let mut best_k = None;
             let mut best_next = 0usize;
-            for k in 0..4 {
+            for k in 0..3 {
                 if i < reg_pinned_until[k] {
                     continue;
                 }
@@ -1888,15 +2134,17 @@ mod tests {
         let mut blocks = vec![];
         let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
         assert_eq!(new_len, 15);
-        assert_eq!(ops[0].flags, 0, "spilled v4 slot must prevent frameless promotion");
-        for r in 1..=4 {
+        assert_eq!(ops[0].flags, 0, "spilled slots must prevent frameless promotion");
+        for r in 1..=3 {
             assert_eq!(fd(ops[r].flags), r as u16);
             assert_ne!(ops[r].flags & FLAG_REG_ONLY_D, 0);
         }
+        assert_eq!(fd(ops[4].flags), 0, "4th value spills when 3 scratch regs x12..x14 are pinned");
+        assert_eq!(ops[4].flags & FLAG_REG_ONLY_D, 0);
         assert_eq!(fd(ops[5].flags), 0);
         assert_eq!(ops[5].flags & FLAG_REG_ONLY_D, 0);
         assert_eq!((ca(ops[8].flags), cb(ops[8].flags)), (1, 2));
-        assert_eq!((ca(ops[9].flags), cb(ops[9].flags)), (3, 4));
+        assert_eq!((ca(ops[9].flags), cb(ops[9].flags)), (3, 0));
     }
 
     #[test]
@@ -1931,7 +2179,7 @@ mod tests {
     }
 
     #[test]
-    fn frameless_leaf_promotes_register_only_leaves_and_rejects_calls_or_param1() {
+    fn frameless_leaf_promotes_multi_arg_and_narrow_param_leaves_and_rejects_calls() {
         let mut sc = Scratch::default();
         // 1. Register-only leaf: `fn get_field(p: &S) -> u64 { p.f1 }` (`param 0 -> load [p+8] -> reti`).
         let mut leaf = vec![
@@ -1956,17 +2204,85 @@ mod tests {
         assert_eq!(with_call[0].flags, 0);
         assert_eq!(with_call[2].flags, 0);
 
-        // 3. Multi-param leaf (`OP_PARAM k=1` spills x1 to stack) must stay framed (`flags == 0`).
-        let mut two_param = vec![
+        // 3. Multi-arg leaf (`OP_PARAM k=0, 1, 2` incl. narrow `TY_I8`) promotes to 0-word frameless leaf!
+        let mut three_param = vec![
             op(OP_PROLOGUE, TY_I64, 0, 192, 0),
             op(OP_PARAM, TY_I64, 16, 0, 0),
             Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            op(OP_ADD, TY_I64, 32, 16, 24),
-            op(OP_RETI, TY_I64, 0, 32, 0),
+            Op { code: OP_PARAM, ty: TY_I8, flags: 2, d: 32, a: 0, b: 0 },
+            op(OP_ADD, TY_I64, 40, 16, 24),
+            Op { code: OP_ZEXT, ty: TY_I64, flags: TY_I8 as u16, d: 48, a: 32, b: 0 },
+            op(OP_ADD, TY_I64, 56, 40, 48),
+            op(OP_RETI, TY_I64, 0, 56, 0),
         ];
-        let _ = optimize_ops(&mut sc, &mut two_param, &mut blocks, 0, false, true);
-        assert_eq!(two_param[0].flags, 0);
-        assert_eq!(two_param[4].flags & 7, 0);
+        let _ = optimize_ops(&mut sc, &mut three_param, &mut blocks, 0, false, true);
+        assert_eq!((three_param[0].flags, three_param[0].a), (4, 0), "3-arg leaf must promote to frameless");
+        assert_eq!(fd(three_param[1].flags), 1);
+        assert_ne!(three_param[1].flags & FLAG_REG_ONLY_D, 0);
+        assert_eq!(fd(three_param[2].flags), 2);
+        assert_ne!(three_param[2].flags & FLAG_REG_ONLY_D, 0);
+        assert_eq!(fd(three_param[3].flags), 3);
+        assert_ne!(three_param[3].flags & FLAG_REG_ONLY_D, 0);
+        assert_eq!(three_param[7].flags & 7, 1, "3-arg frameless leaf must get OP_RETI(sub=1)");
+    }
+
+    #[test]
+    fn callee_saved_x19_x22_pins_hot_loop_and_call_crossing_slots_cleanly() {
+        let mut sc = Scratch::default();
+        // 1. Multi-BB loop with 2 hot slots (`i` @ 16, `sum` @ 24) + `OP_CALL` + `OP_ADDOVF_U`:
+        //    both initialized in BB 0 and 100% cached -> 1 pair (`sub=5`, `a=64+16=80`, `RETI sub=2`, `FLAG_REG_ONLY_D`)!
+        let mut loop2 = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I64, 16, 0, 0),               // i = arg0 (BB0 init)
+            op(OP_CONST, TY_I64, 24, 0, 0),               // sum = 0 (BB0 init)
+            op(OP_JMP_EQ, TY_I64, 1, 16, 24),             // BB1 head at op 3: loop header
+            op(OP_CALL, TY_I64, 0, 7, 0),                 // call crosses loop (x19/x20 survive!)
+            op(OP_ADDOVF_U, TY_I64, 32, 24, 16),          // reads sum & i from x19/x20!
+            op(OP_COPY, TY_I64, 24, 32, 0),               // writes sum (slot 32 is clean, wait: 32 is pair -> copy)
+            op(OP_ADDI, TY_I64, 16, 16, 1),               // writes i -> FD=x19/x20
+            op(OP_BR, TY_I8, 0, 0, 0),
+            op(OP_RETI, TY_I64, 0, 24, 0),                // BB2 head at op 9: return sum (reads x19/x20!)
+        ];
+        let mut blocks = vec![3, 9];
+        let n = optimize_ops(&mut sc, &mut loop2, &mut blocks, 0, false, true);
+        assert_eq!(n, 10);
+        assert_eq!((loop2[0].flags, loop2[0].a), (5, 80), "2 pinned slots < 4 KiB -> prologue sub=5, a+16");
+        assert_eq!(loop2[9].flags & 7, 2, "1 pair -> OP_RETI sub=2");
+        let i_reg = fd(loop2[1].flags);
+        let s_reg = fd(loop2[2].flags);
+        assert!((4..=5).contains(&i_reg) && (4..=5).contains(&s_reg) && i_reg != s_reg);
+        assert_ne!(loop2[1].flags & FLAG_REG_ONLY_D, 0, "BB0-init 100%-cached slot i must set FLAG_REG_ONLY_D");
+        assert_ne!(loop2[2].flags & FLAG_REG_ONLY_D, 0, "BB0-init 100%-cached slot sum must set FLAG_REG_ONLY_D");
+        assert_eq!(ca(loop2[5].flags), s_reg, "OP_ADDOVF_U must consume sum from callee-saved register");
+        assert_eq!(cb(loop2[5].flags), i_reg, "OP_ADDOVF_U must consume i from callee-saved register");
+        assert_eq!(ca(loop2[9].flags), s_reg, "OP_RETI(sub=2) must consume sum from callee-saved register");
+
+        // 2. Large frame (`old_a = 4096`) with 1 pinned slot -> must use 2-pair `sub=7`, `a=4096+32`, `RETI sub=3`!
+        let mut big = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 4096, 0),
+            op(OP_PARAM, TY_I64, 16, 0, 0),
+            op(OP_CALL, TY_I64, 0, 1, 0),
+            op(OP_ADDI, TY_I64, 16, 16, 1),
+            op(OP_ADD, TY_I64, 24, 16, 16),
+            op(OP_RETI, TY_I64, 0, 24, 0),
+        ];
+        let mut b2 = vec![];
+        let _ = optimize_ops(&mut sc, &mut big, &mut b2, 0, false, true);
+        assert_eq!((big[0].flags, big[0].a), (7, 4128), "frame >= 4096 must use prologue sub=7 (+32 B)");
+        assert_eq!(big[5].flags & 7, 3, "prologue sub=7 must pair with OP_RETI sub=3");
+        assert_eq!(fd(big[1].flags), 4);
+
+        // 3. Function with `OP_TAILCALL` must NOT pin `x19..x22` (stays `prologue flags == 0`).
+        let mut tc = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I64, 16, 0, 0),
+            op(OP_CALL, TY_I64, 0, 1, 0),
+            op(OP_ADDI, TY_I64, 16, 16, 1),
+            op(OP_ADD, TY_I64, 24, 16, 16),
+            op(OP_TAILCALL, TY_I64, 0, 2, 0),
+        ];
+        let _ = optimize_ops(&mut sc, &mut tc, &mut b2, 0, false, true);
+        assert_eq!(tc[0].flags, 0, "OP_TAILCALL must disable x19..x22 pinning");
     }
 
     #[test]

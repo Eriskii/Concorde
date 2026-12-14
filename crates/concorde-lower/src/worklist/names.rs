@@ -26,7 +26,7 @@ pub(super) fn symbols(
     let mut plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
     if !keep && cx.prior.is_none() {
-        let do_peephole = policy.peephole && !cx.is_pm_host;
+        let do_peephole = policy.peephole;
         if policy.nounwind_lsda || do_peephole {
             let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
             crate::peephole::optimize_and_prune_reachable(

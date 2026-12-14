@@ -60,8 +60,11 @@ pub struct OptPolicy {
     /// Max explicit `#[inline]` body tier (`0` = off, `1` = `<= 24`, `2` = `<= 64`, `3` = `<= 96` nodes).
     pub inline_attr_tier: u8,
     /// Require explicit `#[inline]` bodies to be `LEAF_TINY_TAIL` (`<= 16`-node single-tail, loop/return-free, never
-    /// `fold*`) so Default & Size modes stay `<= 0 ms` compile-time and 100% `m9` backtrace-exact.
+    /// `fold*`) outside user-crate combinators so Default & Size modes stay `<= 0 ms` compile-time and 100% `m9`-exact.
     pub inline_attr_tiny_only: bool,
+    /// Allow panic-free, loop-free `<= 40`-node explicit `#[inline]` combinators (`LEAF_COMBINATOR`, e.g. `Iter::next`,
+    /// `Option::map`/`and_then`/`unwrap_or`, `Range::next`) strictly inside user/Cargo crate callers (`0 ms` on `std`).
+    pub inline_user_combinator: bool,
     /// Non-`#[inline]` auto-inlining level: `0` = off, `1` = `LEAF_PURE_GETTER` (`<= 10`-node call/branch/panic-free
     /// getter/wrapper), `2` = Tier-1 (`<= 24`-node) panic-free Free Fat-LTO.
     pub inline_auto_mode: u8,
@@ -88,6 +91,7 @@ impl OptPolicy {
                 strip_local_syms: true,
                 inline_attr_tier: 3,
                 inline_attr_tiny_only: false,
+                inline_user_combinator: false,
                 inline_auto_mode: 2,
                 inline_core_small: true,
                 inline_max_depth: 4,
@@ -105,6 +109,7 @@ impl OptPolicy {
                 strip_local_syms: false,
                 inline_attr_tier: 0,
                 inline_attr_tiny_only: true,
+                inline_user_combinator: false,
                 inline_auto_mode: 0,
                 inline_core_small: false,
                 inline_max_depth: 0,
@@ -120,6 +125,7 @@ impl OptPolicy {
                 strip_local_syms: false,
                 inline_attr_tier: 1,
                 inline_attr_tiny_only: true,
+                inline_user_combinator: true,
                 inline_auto_mode: 1,
                 inline_core_small: false,
                 inline_max_depth: 2,
@@ -135,6 +141,7 @@ impl OptPolicy {
                 strip_local_syms: false,
                 inline_attr_tier: 1,
                 inline_attr_tiny_only: true,
+                inline_user_combinator: false,
                 inline_auto_mode: 1,
                 inline_core_small: true,
                 inline_max_depth: 2,
@@ -150,6 +157,7 @@ impl OptPolicy {
                 strip_local_syms: false,
                 inline_attr_tier: 2,
                 inline_attr_tiny_only: false,
+                inline_user_combinator: false,
                 inline_auto_mode: 2,
                 inline_core_small: true,
                 inline_max_depth: 3,
@@ -166,6 +174,7 @@ impl OptPolicy {
                 strip_local_syms: false,
                 inline_attr_tier: 3,
                 inline_attr_tiny_only: false,
+                inline_user_combinator: false,
                 inline_auto_mode: 2,
                 inline_core_small: true,
                 inline_max_depth: 4,

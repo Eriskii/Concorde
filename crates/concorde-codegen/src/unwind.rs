@@ -26,10 +26,13 @@ use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound, with_far_ca
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
-/// `UNWIND_ARM64_MODE_FRAMELESS` (stack_size = 0), `UNWIND_ARM64_MODE_FRAME`, `UNWIND_HAS_LSDA`, personality index 1
+/// `UNWIND_ARM64_MODE_FRAMELESS` (stack_size = 0), `UNWIND_ARM64_MODE_FRAME`, callee-saved pair bits
+/// (`UNWIND_ARM64_FRAME_X19_X20_PAIR`, `UNWIND_ARM64_FRAME_X21_X22_PAIR`), `UNWIND_HAS_LSDA`, personality index 1
 /// (`UNWIND_PERSONALITY_MASK`).
 pub const ENC_FRAMELESS: u32 = 0x0200_0000;
 pub const ENC_FRAME: u32 = 0x0400_0000;
+pub const ENC_FRAME_X19_X20: u32 = 0x0000_0001;
+pub const ENC_FRAME_X21_X22: u32 = 0x0000_0002;
 pub const ENC_LSDA: u32 = 0x4000_0000;
 pub const ENC_PERSONALITY1: u32 = 0x1000_0000;
 /// Entries per regular second-level page (ld64's: a 4 KiB page of 8-byte entries after the 8-byte header).
@@ -214,17 +217,17 @@ pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Func
     // one entry. Functions the image leaves out have none.
     let mut ents: Vec<(u32, u32)> = Vec::new();
     for (i, &s) in starts.iter().enumerate().filter(|&(i, _)| live[i]) {
+        let sub = ops.get(s as usize).filter(|op| op.code == OP_PROLOGUE).map_or(0, |op| op.flags & 7);
+        let base_enc = match sub {
+            4 if !has[i] => ENC_FRAMELESS,
+            5 => ENC_FRAME | ENC_FRAME_X19_X20,
+            6 | 7 => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
+            _ => ENC_FRAME,
+        };
         if has[i] {
-            ents.push((s, ENC_FRAME | ENC_LSDA | ENC_PERSONALITY1));
-        } else {
-            let enc = if ops.get(s as usize).is_some_and(|op| op.code == OP_PROLOGUE && (op.flags & 7) == 4) {
-                ENC_FRAMELESS
-            } else {
-                ENC_FRAME
-            };
-            if ents.last().is_none_or(|e| e.1 != enc) {
-                ents.push((s, enc));
-            }
+            ents.push((s, base_enc | ENC_LSDA | ENC_PERSONALITY1));
+        } else if ents.last().is_none_or(|e| e.1 != base_enc) {
+            ents.push((s, base_enc));
         }
     }
     let lsda_funcs: Vec<usize> = (0..starts.len()).filter(|&i| has[i] && live[i]).collect();

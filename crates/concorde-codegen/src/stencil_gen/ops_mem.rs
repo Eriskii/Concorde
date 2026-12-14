@@ -103,6 +103,31 @@ pub fn define(g: &mut Gen) {
     g.def(OP_PROLOGUE, TY_I64, 3, a);
     // Variant 4: frameless register-only leaf (0 words; LR stays in `x30`, `sp` unchanged).
     g.def(OP_PROLOGUE, TY_I64, 4, Asm::new());
+    // Variant 5: frame < 4 KiB + 1 callee-saved pair (`x19` at `[x29, #-8]`, `x20` at `[x29, #-16]`, matching Apple
+    // `UNWIND_ARM64_FRAME_X19_X20_PAIR`). Caller adds `+16` to `a` so `[x29, #-16]` sits above local slots.
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.sub_hole(SP, SP, false, K_ADD12, S_A);
+    a.raw(0xA93F_4FB4, "stp x20, x19, [x29, #-16]");
+    g.def(OP_PROLOGUE, TY_I64, 5, a);
+    // Variant 6: frame < 4 KiB + 2 callee-saved pairs (`x19..x22`, matching `X19_X20_PAIR | X21_X22_PAIR`).
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.sub_hole(SP, SP, false, K_ADD12, S_A);
+    a.raw(0xA93F_4FB4, "stp x20, x19, [x29, #-16]");
+    a.raw(0xA93E_57B6, "stp x22, x21, [x29, #-32]");
+    g.def(OP_PROLOGUE, TY_I64, 6, a);
+    // Variant 7: frame < 16 MiB + 2 callee-saved pairs (`x19..x22`).
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
+    a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
+    a.raw(0xA93F_4FB4, "stp x20, x19, [x29, #-16]");
+    a.raw(0xA93E_57B6, "stp x22, x21, [x29, #-32]");
+    g.def(OP_PROLOGUE, TY_I64, 7, a);
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);

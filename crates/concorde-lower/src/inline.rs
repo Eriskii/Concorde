@@ -24,6 +24,7 @@ const PM_MAX_DEPTH: usize = 4;
 const PURE_GETTER_MAX_NODES: usize = 10;
 const TINY_TAIL_MAX_NODES: usize = 16;
 const TIER1_MAX_NODES: usize = 24;
+const COMBINATOR_MAX_NODES: usize = 40;
 const TIER2_MAX_NODES: usize = 64;
 const TIER3_MAX_NODES: usize = 96;
 const CORE_MAX_DEPTH: usize = 2;
@@ -39,6 +40,7 @@ pub struct BodyInfo {
     pub has_panic: bool,
     pub tiny_tail: bool,
     pub pure_getter: bool,
+    pub combinator: bool,
 }
 
 #[inline]
@@ -77,7 +79,7 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
 impl crate::cx::Cx<'_> {
     /// Cached per-def [`BodyInfo`] (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes;
     /// `tiny_tail` = single-tail, loop/return-free `<= 16`-node expression; `pure_getter` = call/branch/arithmetic/
-    /// index-free `<= 10`-node single-tail getter/wrapper).
+    /// index-free `<= 10`-node single-tail getter/wrapper; `combinator` = loop-free `<= 40`-node combinator).
     pub fn inline_body_info(&self, def: u32, tb: &TypedBody) -> BodyInfo {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
@@ -86,19 +88,21 @@ impl crate::cx::Cx<'_> {
                 has_panic: (bits & ab::LEAF_HAS_PANIC) != 0,
                 tiny_tail: (bits & ab::LEAF_TINY_TAIL) != 0,
                 pure_getter: (bits & ab::LEAF_PURE_GETTER) != 0,
+                combinator: (bits & ab::LEAF_COMBINATOR) != 0,
             };
         }
-        let (tier, tiny_tail, pure_getter) = classify_body_info(tb);
-        let has_panic = tier == 1 && !pure_getter && body_has_panic_or_backtrace(self, tb);
+        let (tier, tiny_tail, pure_getter, combinator) = classify_body_info(tb);
+        let has_panic = (tier == 1 || combinator) && !pure_getter && body_has_panic_or_backtrace(self, tb);
         self.sh.set_bits(
             def,
             ab::LEAF_KNOWN
                 | (tier << ab::LEAF_TIER_SHIFT)
                 | if has_panic { ab::LEAF_HAS_PANIC } else { 0 }
                 | if tiny_tail { ab::LEAF_TINY_TAIL } else { 0 }
-                | if pure_getter { ab::LEAF_PURE_GETTER } else { 0 },
+                | if pure_getter { ab::LEAF_PURE_GETTER } else { 0 }
+                | if combinator { ab::LEAF_COMBINATOR } else { 0 },
         );
-        BodyInfo { tier, has_panic, tiny_tail, pure_getter }
+        BodyInfo { tier, has_panic, tiny_tail, pure_getter, combinator }
     }
 }
 
@@ -156,34 +160,36 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Classifies `tb` into `(tier, tiny_tail, pure_getter)` (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes,
-/// `3` = `<= 96` nodes; `tiny_tail` = single-tail, loop/return/try-free `<= 16`-node body; `pure_getter` = call-free,
-/// branch-free, arithmetic-free, index-free, overloaded-deref-free `<= 10`-node single-tail getter/wrapper).
-fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
+/// Classifies `tb` into `(tier, tiny_tail, pure_getter, combinator)` (`0` = ineligible, `1` = `<= 24` nodes, `2` =
+/// `<= 64` nodes, `3` = `<= 96` nodes; `tiny_tail` = single-tail, loop/return/try-free `<= 16`-node body;
+/// `pure_getter` = call/branch/arithmetic/index/overloaded-deref-free `<= 10`-node single-tail getter/wrapper;
+/// `combinator` = loop-free `<= 40`-node body for user/Cargo-crate `#[inline]` combinator elision in Default `-O0`).
+fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool, bool) {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
-        return (0, false, false);
+        return (0, false, false, false);
     }
     if !check_simple_params(tb) {
-        return (0, false, false);
+        return (0, false, false, false);
     }
     let body = &tb.body;
     let Some(block) = body.kids(0).into_iter().rev().find(|&c| body.kind[c as usize] == k::E_BLOCK) else {
-        return (0, false, false);
+        return (0, false, false, false);
     };
     if body.flags[block as usize] != 0 || tb.adj.contains_key(&block) {
-        return (0, false, false);
+        return (0, false, false, false);
     }
     let bkids = body.kid_list(block);
     if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
-        return (0, false, false);
+        return (0, false, false, false);
     }
     let mut is_single_tail = bkids.len() == 1 && body.kind[bkids[0] as usize] == k::STMT_EXPR;
     let mut is_pure_getter = is_single_tail;
+    let mut has_loop = false;
     let mut stack = [0u32; 384];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
-            return (0, false, false);
+            return (0, false, false, false);
         }
         stack[top] = c;
         top += 1;
@@ -198,12 +204,12 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
         }
         count += 1;
         if count > TIER3_MAX_NODES {
-            return (0, false, false);
+            return (0, false, false, false);
         }
-        if matches!(
-            kd,
-            k::E_FOR | k::E_WHILE | k::E_LOOP | k::E_RETURN | k::E_TRY | k::E_BREAK | k::E_CONTINUE | k::STMT_LET
-        ) {
+        if matches!(kd, k::E_FOR | k::E_WHILE | k::E_LOOP) {
+            has_loop = true;
+            is_single_tail = false;
+        } else if matches!(kd, k::E_RETURN | k::E_TRY | k::E_BREAK | k::E_CONTINUE | k::STMT_LET) {
             is_single_tail = false;
         }
         if is_pure_getter
@@ -233,15 +239,15 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
         match kd {
             k::E_BLOCK => {
                 if fl & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY | k::F_BLOCK_LABEL) != 0 {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 for c in ks {
                     if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) {
-                        return (0, false, false);
+                        return (0, false, false, false);
                     }
                     stack[top] = c;
                     top += 1;
@@ -250,7 +256,7 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
             k::STMT_EXPR | k::STMT_SEMI => {
                 let ks = body.kid_list(n);
                 if ks.len() > 1 || top + ks.len() > stack.len() {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
@@ -259,16 +265,16 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
             }
             k::STMT_LET => {
                 if fl & k::F_SUPER != 0 || fl & k::F_LET_INIT == 0 {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 let ks = body.kid_list(n);
-                let Some(&pat) = ks.first() else { return (0, false, false) };
+                let Some(&pat) = ks.first() else { return (0, false, false, false) };
                 let idx = if fl & k::F_HAS_TY != 0 { 2 } else { 1 };
-                let Some(&init) = ks.get(idx) else { return (0, false, false) };
+                let Some(&init) = ks.get(idx) else { return (0, false, false, false) };
                 if fl & k::F_LET_ELSE != 0 {
-                    let Some(&else_blk) = ks.get(idx + 1) else { return (0, false, false) };
+                    let Some(&else_blk) = ks.get(idx + 1) else { return (0, false, false, false) };
                     if ks.len() != idx + 2 || top + 3 > stack.len() {
-                        return (0, false, false);
+                        return (0, false, false, false);
                     }
                     stack[top] = pat;
                     stack[top + 1] = init;
@@ -280,7 +286,7 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
                         || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
                         || top >= stack.len()
                     {
-                        return (0, false, false);
+                        return (0, false, false, false);
                     }
                     stack[top] = init;
                     top += 1;
@@ -288,11 +294,11 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
             }
             k::ARM => {
                 if fl & k::F_HAS_GUARD != 0 {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
@@ -301,7 +307,7 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
             }
             k::PAT_IDENT => {
                 if fl & k::F_HAS_SUB != 0 {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
             }
             k::E_PATH
@@ -343,14 +349,14 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
             | k::PAT_REST => {
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return (0, false, false);
+                    return (0, false, false, false);
                 }
                 for c in ks {
                     stack[top] = c;
                     top += 1;
                 }
             }
-            _ => return (0, false, false),
+            _ => return (0, false, false, false),
         }
     }
     let tier = if count <= TIER1_MAX_NODES {
@@ -360,7 +366,12 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool) {
     } else {
         3
     };
-    (tier, is_single_tail && count <= TINY_TAIL_MAX_NODES, is_pure_getter && count <= PURE_GETTER_MAX_NODES)
+    (
+        tier,
+        is_single_tail && count <= TINY_TAIL_MAX_NODES,
+        is_pure_getter && count <= PURE_GETTER_MAX_NODES,
+        !has_loop && count <= COMBINATOR_MAX_NODES,
+    )
 }
 
 #[cfg(test)]
@@ -491,7 +502,7 @@ impl Fx<'_, '_, '_> {
         if policy.inline_max_depth == 0 {
             return Ok(None);
         }
-        let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.cx.in_user_crates(self.tb.def) {
+        let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.inline_root_user {
             (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, policy.inline_user_max_caller as usize)
         } else if !self.args.is_empty() && self.tb.body.kind.len() <= policy.inline_generic_max_caller as usize {
             (
@@ -533,11 +544,18 @@ impl Fx<'_, '_, '_> {
         }
         let has_inline = (bits & ab::H_INLINE) != 0;
         let has_inline_always = (bits & ab::H_INLINE_ALWAYS) != 0;
-        let (max_tier, need_tiny, need_pure_getter) = if has_inline {
+        // Demand-only user/Cargo-crate combinator elision (`Iter::next`, `Option::map`/`and_then`, `Range::next`)
+        // in Default `-O0` (`0.0 ms` compile cost on `std`, 100% `m9` backtrace-safe).
+        let user_combinator = policy.inline_user_combinator && self.inline_root_user && depth < 2;
+        let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
             if max_inline_tier == 0 {
                 return Ok(None);
             }
-            (max_inline_tier, policy.inline_attr_tiny_only, false)
+            if policy.inline_attr_tiny_only && user_combinator {
+                (max_inline_tier.max(2), false, true, false)
+            } else {
+                (max_inline_tier, policy.inline_attr_tiny_only, false, false)
+            }
         } else {
             if policy.inline_auto_mode == 0 {
                 return Ok(None);
@@ -545,14 +563,17 @@ impl Fx<'_, '_, '_> {
             if bits & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL) != 0 {
                 return Ok(None);
             }
-            (1u32, false, policy.inline_auto_mode == 1)
+            (1u32, false, false, policy.inline_auto_mode == 1)
         };
         // Fast-reject cached ineligible callees before touching def name/path strings (95%+ of repeated calls).
         if bits & ab::LEAF_KNOWN != 0 {
             let tier = (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
+            let tiny_ok = (bits & ab::LEAF_TINY_TAIL) != 0;
+            let comb_ok = (bits & ab::LEAF_COMBINATOR) != 0 && (bits & ab::LEAF_HAS_PANIC) == 0;
             if tier == 0
                 || tier > max_tier
-                || (need_tiny && (bits & ab::LEAF_TINY_TAIL) == 0)
+                || (need_tiny && !tiny_ok)
+                || (allow_combinator && !tiny_ok && !comb_ok)
                 || (need_pure_getter && (bits & ab::LEAF_PURE_GETTER) == 0)
                 || (!has_inline && (bits & ab::LEAF_HAS_PANIC) != 0)
             {
@@ -560,7 +581,12 @@ impl Fx<'_, '_, '_> {
             }
         }
         if has_inline {
-            if need_tiny && matches!(self.cx.name_str(d), "fold" | "try_fold" | "rfold" | "try_rfold") {
+            if (need_tiny || allow_combinator)
+                && matches!(self.cx.name_str(d), "fold" | "try_fold" | "rfold" | "try_rfold")
+            {
+                return Ok(None);
+            }
+            if allow_combinator && is_panic_or_backtrace_path(self.cx.path_str(d)) {
                 return Ok(None);
             }
         } else {
@@ -579,6 +605,7 @@ impl Fx<'_, '_, '_> {
         if info.tier == 0
             || info.tier > max_tier
             || (need_tiny && !info.tiny_tail)
+            || (allow_combinator && !info.tiny_tail && !(info.combinator && !info.has_panic))
             || (need_pure_getter && !info.pure_getter)
             || (!has_inline && info.has_panic)
         {
@@ -1050,17 +1077,30 @@ mod tests {
             TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() }
         };
         // `1 + 1 + 2*n_adds` counted nodes (`E_BINARY` is NOT a `pure_getter` since debug arithmetic can overflow):
-        assert_eq!(classify_body_info(&make_chain(5)), (1, true, false), "12-node single-tail -> tier 1 + tiny_tail");
+        assert_eq!(
+            classify_body_info(&make_chain(5)),
+            (1, true, false, true),
+            "12-node single-tail -> tier 1 + tiny_tail + combinator"
+        );
         assert_eq!(
             classify_body_info(&make_chain(8)),
-            (1, false, false),
-            "18-node single-tail -> tier 1, not tiny_tail"
+            (1, false, false, true),
+            "18-node single-tail -> tier 1 + combinator (not tiny_tail)"
         );
-        assert_eq!(classify_body(&make_chain(20)), 2, "42 nodes -> tier 2 (<= 64)");
+        assert_eq!(
+            classify_body_info(&make_chain(18)),
+            (2, false, false, true),
+            "38-node loop-free body -> tier 2 + combinator (<= 40)"
+        );
+        assert_eq!(
+            classify_body_info(&make_chain(20)),
+            (2, false, false, false),
+            "42-node body -> tier 2, not combinator (> 40)"
+        );
         assert_eq!(classify_body(&make_chain(40)), 3, "82 nodes -> tier 3 (<= 96)");
         assert_eq!(classify_body(&make_chain(50)), 0, "102 nodes -> tier 0 (> 96)");
 
-        // Pure field getter `fn get(&self) -> T { &self.f }` (4 nodes) -> `(1, true, true)`.
+        // Pure field getter `fn get(&self) -> T { &self.f }` (4 nodes) -> `(1, true, true, true)`.
         let mut gb = Body::default();
         let gr = gb.push(k::FN, 0, 0, u32::MAX, [0, 0]);
         let gp = gb.push(k::PARAMS, 0, 0, gr, [0, 0]);
@@ -1079,12 +1119,12 @@ mod tests {
         close(&mut gb, gr);
         let gn = gb.len();
         let mut gtb = TypedBody { body: gb, ty: vec![0; gn], pexp: vec![0; gn], bm: vec![0; gn], ..Default::default() };
-        assert_eq!(classify_body_info(&gtb), (1, true, true), "field-ref getter must classify as pure_getter");
+        assert_eq!(classify_body_info(&gtb), (1, true, true, true), "field-ref getter must classify as pure_getter");
         // Overloaded `Deref::deref` can call user code & panic, so it must NOT classify as `pure_getter`.
         gtb.adj.insert(gpath, vec![Adj::Deref { overloaded: true }]);
         assert_eq!(
             classify_body_info(&gtb),
-            (1, true, false),
+            (1, true, false, true),
             "overloaded Deref must disqualify pure_getter"
         );
     }

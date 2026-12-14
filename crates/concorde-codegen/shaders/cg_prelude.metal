@@ -180,3 +180,65 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     }
     return false;
 }
+
+// Register-cache mirror word `mov x{11+fd}/w{11+fd}, x0/w0` when `op` has `FLAG_FD_SHIFT` (bits 9..12) in `1..=4`
+// and produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin: `Tables::fill_d_mov`).
+inline uint fill_d_mov(device const uint* blob, Op op) {
+    uint fd = (uint(op.flags) >> 9u) & 7u;
+    if (fd < 1u || fd > 4u) return 0u;
+    uint prod = op_prod_kind(blob, op);
+    if (prod < 1u || prod > 4u) return 0u;
+    uint rd = 11u + fd;
+    return ((prod == 4u) ? 0xAA0003E0u : 0x2A0003E0u) | rd;
+}
+
+// Zero-word-delta `x12..x15` register-cache operand replacements for a stencil op: returns `uint2(rep_w0, rep_w1)`
+// replacing word 0 / word 1 `ldr` with `mov` when `FLAG_CA_SHIFT` / `FLAG_CB_SHIFT` is in `1..=4` and the replaced
+// slot is aligned and in direct reach (twin: `Tables::cache_replacements`).
+inline uint2 cache_replacements(Op op, uint info1) {
+    uint ca = (uint(op.flags) >> 3u) & 7u;
+    uint cb = (uint(op.flags) >> 6u) & 7u;
+    uint cons = (info1 >> 19u) & 7u;
+    uint cons_b = (info1 >> 22u) & 7u;
+    uint cons_x9 = (info1 >> 25u) & 3u;
+    uint rep_w0 = 0u;
+    if (ca >= 1u && ca <= 4u) {
+        uint ra = 11u + ca;
+        if (cons >= 1u && cons <= 4u) {
+            uint s = fwd_scale(cons);
+            if ((op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u) {
+                rep_w0 = ((cons == 4u) ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u);
+            }
+        } else if (cons_x9 == 1u || cons_x9 == 3u) {
+            if ((op.a & 7u) == 0u && (op.a >> 3u) < 4096u) {
+                rep_w0 = 0xAA0003E9u | (ra << 16u);
+            }
+        } else if (op.code == OP_ARG && (op.ty <= 3u || op.ty == 7u)) {
+            uint s = (op.ty == 3u || op.ty == 7u) ? 3u : uint(op.ty);
+            if ((op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u) {
+                rep_w0 = ((s == 3u) ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u) | (uint(op.flags) & 7u);
+            }
+        }
+    }
+    if (rep_w0 == 0u && cb >= 1u && cb <= 4u && cons_x9 == 2u) {
+        if ((op.d & 7u) == 0u && (op.d >> 3u) < 4096u) {
+            uint rb = 11u + cb;
+            rep_w0 = 0xAA0003E9u | (rb << 16u);
+        }
+    }
+    uint rep_w1 = 0u;
+    if (cb >= 1u && cb <= 4u && cons_b >= 1u && cons_b <= 4u) {
+        uint s = fwd_scale(cons_b);
+        if ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) {
+            uint rb = 11u + cb;
+            rep_w1 = ((cons_b == 4u) ? 0xAA0003E1u : 0x2A0003E1u) | (rb << 16u);
+        }
+    } else if (ca >= 1u && ca <= 4u && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE) && (op.ty <= 3u || op.ty == 7u)) {
+        uint s = (op.ty == 3u || op.ty == 7u) ? 3u : uint(op.ty);
+        if ((op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u) {
+            uint ra = 11u + ca;
+            rep_w1 = ((s == 3u) ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u);
+        }
+    }
+    return uint2(rep_w0, rep_w1);
+}

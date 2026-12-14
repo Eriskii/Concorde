@@ -149,6 +149,28 @@ impl W<'_, '_> {
             }
             k::TY_PATH => self.path_atoms(t, out),
             k::TY_IMPL | k::TY_DYN => {
+                if ar.kind(t) == k::TY_IMPL
+                    && let Some(ub) = ar.kids(t).find(|&b| ar.kind(b) == k::USE_BOUND)
+                {
+                    for c in ar.kids(ub) {
+                        match ar.kind(c) {
+                            k::LIFETIME => {
+                                let a = self.lifetime(Some(c));
+                                out.push(a);
+                            }
+                            k::PATH_SEG => {
+                                let s = ar.payload(c);
+                                if s == ar.sym_self {
+                                    out.extend_from_slice(&self.sc.self_atoms);
+                                } else if self.sc.params.contains(&s) {
+                                    out.push(A_PARAM | s as u64);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 for b in ar.kids(t) {
                     match ar.kind(b) {
                         k::LIFETIME_BOUND => {
@@ -156,10 +178,36 @@ impl W<'_, '_> {
                             out.push(a);
                         }
                         k::TRAIT_BOUND => {
+                            let mut bound_lts = [0u32; 8];
+                            let mut n_bound = 0usize;
+                            for s in ar.kids(b) {
+                                if ar.kind(s) == k::BINDER {
+                                    for g in ar.kids(s) {
+                                        if ar.kind(g) == k::LIFETIME_PARAM && n_bound < bound_lts.len() {
+                                            bound_lts[n_bound] = ar.payload(g);
+                                            n_bound += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let base = out.len();
                             for s in ar.kids(b) {
                                 if ar.kind(s) == k::PATH_SEG {
                                     self.seg_args(s, out);
                                 }
+                            }
+                            if n_bound > 0 {
+                                let mut write = base;
+                                for read in base..out.len() {
+                                    let a = out[read];
+                                    let is_hr = a & !0xFFFF_FFFF == A_NAMED
+                                        && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32));
+                                    if !is_hr {
+                                        out[write] = a;
+                                        write += 1;
+                                    }
+                                }
+                                out.truncate(write);
                             }
                         }
                         _ => {}
@@ -236,13 +284,24 @@ impl W<'_, '_> {
     fn seg_args(&mut self, s: u32, out: &mut Vec<u64>) {
         let ar = self.ar;
         let fl = ar.flags(s);
-        // `Fn(A) -> R`: the inputs are the closure's arguments, not what it holds; only the output counts.
+        // `Fn(A) -> R`: the inputs are the closure's arguments, not what it holds; only the output counts, and elided
+        // lifetimes in `Fn(..) -> &..` are higher-ranked (bound by the `Fn` trait, not free lifetimes of the outer fn).
         if fl & k::F_PAREN_ARGS != 0 {
             if fl & k::F_HAS_RET != 0
                 && let Some(r) =
                     ar.kids(s).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).last()
             {
+                let base = out.len();
                 self.atoms(r, out);
+                let mut write = base;
+                for read in base..out.len() {
+                    let a = out[read];
+                    if a & !0xFFFF_FFFF != A_ELIDED {
+                        out[write] = a;
+                        write += 1;
+                    }
+                }
+                out.truncate(write);
             }
             return;
         }
@@ -771,6 +830,17 @@ impl Sigs {
         edition_2024: impl FnOnce() -> bool,
     ) -> std::sync::Arc<Sig> {
         self.map.entry(def).or_insert_with(|| std::sync::Arc::new(read(ar, w, def, edition_2024()))).clone()
+    }
+
+    #[inline]
+    pub fn get_shared_ref(
+        &mut self,
+        shared: &crate::build::SharedCache,
+        cx: &crate::Cx<'_>,
+        def: u32,
+        edition_2024: bool,
+    ) -> &Sig {
+        &**self.map.entry(def).or_insert_with(|| shared.sig_cached(cx, def, edition_2024))
     }
 
     #[inline]

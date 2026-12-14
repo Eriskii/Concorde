@@ -87,6 +87,7 @@ impl Drain {
                 if user && !opts.keep_going {
                     return Err(format!("lowering {}: {e}", describe(cx, &key)));
                 }
+                m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 let name = describe(cx, &key);
                 stub(cx, m, fid, &name);

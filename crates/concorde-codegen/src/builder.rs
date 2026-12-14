@@ -72,6 +72,16 @@ impl<'m> FuncBuilder<'m> {
         self.far = Some((s, false));
     }
 
+    /// Global block index of the first block belonging to this function.
+    pub fn first_block(&self) -> usize {
+        self.first_block
+    }
+
+    /// Whether any slot handed out in this function exceeded direct reach and will require `far::legalize`.
+    pub fn needs_far(&self) -> bool {
+        self.far.is_some_and(|f| f.1)
+    }
+
     /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
     /// taken, so they stay within direct reach in a function with more than 4 KiB (16 KiB for words) of other slots.
     pub fn reserve_small(&mut self, n: u32) {

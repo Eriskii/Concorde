@@ -109,7 +109,7 @@ impl B<'_, '_> {
         if self.fl(s) & k::F_HAS_TY != 0 && self.names_static(s) {
             let kids = self.kids(s);
             if let Some(&pat) = kids.iter().find(|&&c| crate::build::is_pat(self.kind(c))) {
-                for b in self.bindings(pat) {
+                for &b in self.bindings(pat).as_slice() {
                     let l = self.local(b);
                     let v = self.ir.locals[l as usize].val;
                     if v != NONE {
@@ -146,14 +146,18 @@ impl B<'_, '_> {
             .filter(|&c| !(k::TY_PATH..=k::TY_TYPEOF).contains(&self.kind(c)));
         let init = if fl & k::F_LET_INIT != 0 { rest.next() } else { None };
         let els = if fl & k::F_LET_ELSE != 0 { rest.next() } else { None };
+        let is_super = fl & k::F_SUPER != 0;
+        let saved_super = self.super_let;
+        self.super_let = is_super;
         let Some(init) = init else {
             // Declared without a value: its bindings start uninitialized.
-            for b in self.bindings(pat) {
+            for &b in self.bindings(pat).as_slice() {
                 let l = self.local(b);
                 self.declare(l);
                 let path = self.ir.locals[l as usize].path;
                 self.pt(op::DECL, path, 0, b);
             }
+            self.super_let = saved_super;
             return Ok(());
         };
         let saved_init = self.let_init;
@@ -163,6 +167,7 @@ impl B<'_, '_> {
             Ok(o) => o,
             Err(e) => {
                 self.let_init = saved_init;
+                self.super_let = saved_super;
                 self.pop_stmt_temps(s);
                 return Err(e);
             }
@@ -175,14 +180,19 @@ impl B<'_, '_> {
             self.goto(ok);
             self.goto(fail);
             self.enter(fail);
+            self.super_let = saved_super;
             if let Err(err) = self.effect(e) {
                 self.pop_stmt_temps(s);
                 return Err(err);
             }
             self.unreachable();
             self.enter(ok);
+            if is_super {
+                self.super_let = true;
+            }
         }
         let r = self.bind_pat(pat, o, true);
+        self.super_let = saved_super;
         self.pop_stmt_temps(s);
         r
     }

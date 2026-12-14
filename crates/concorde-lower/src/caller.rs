@@ -175,15 +175,13 @@ impl Cx<'_> {
 }
 
 impl Fx<'_, '_, '_> {
-    /// The `&'static Location` to pass for the current site: the incoming one inside a `#[track_caller]` fn, else
-    /// a constant for `self.site`.
-    pub fn caller_arg(&mut self) -> R<Slot> {
-        if let Some(s) = self.caller_loc {
-            return Ok(s);
-        }
+    /// Source byte offset of the current site (`self.site_tok` / `self.site` inside `self.tb`), captured eagerly so
+    /// deferred cold blocks (e.g. `panic_block` inside an inlined callee) retain the exact callee location after
+    /// `self.tb` is restored to the outer caller.
+    pub fn current_site_byte(&self) -> u32 {
         let n = self.site;
         let body = &self.tb.body;
-        let byte = if let Some(t) = self.site_tok {
+        if let Some(t) = self.site_tok {
             self.cx.site_byte(t)
         } else if n != NONE && (n as usize) < body.len() {
             match body.tok.get(n as usize).copied() {
@@ -192,11 +190,28 @@ impl Fx<'_, '_, '_> {
             }
         } else {
             NONE
-        };
-        let at = self.cx.line_col(byte);
+        }
+    }
+
+    /// Emits a `&'static Location` slot for `(caller_loc, site_byte)` (`caller_loc` when present, else `site_byte`).
+    pub fn location_slot_for(&mut self, caller_loc: Option<Slot>, site_byte: u32) -> R<Slot> {
+        if let Some(s) = caller_loc {
+            return Ok(s);
+        }
+        let at = self.cx.line_col(site_byte);
         let off = self.cx.location_data(self.b.m, at)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(p)
+    }
+
+    /// The `&'static Location` to pass for the current site: the incoming one inside a `#[track_caller]` fn, else
+    /// a constant for `self.site`.
+    pub fn caller_arg(&mut self) -> R<Slot> {
+        if let Some(s) = self.caller_loc {
+            return Ok(s);
+        }
+        let byte = self.current_site_byte();
+        self.location_slot_for(None, byte)
     }
 }

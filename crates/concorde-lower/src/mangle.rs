@@ -51,7 +51,7 @@ struct Scratch {
 type ClosureIx = FxMap<u32, (u32, u32)>;
 
 /// A symbol longer than this is cut back to its def path without arguments.
-const MAX_LEN: usize = 1 << 15;
+const MAX_LEN: usize = 512;
 const MAX_DEPTH: u32 = 200;
 
 /// rustc's order of core's auto traits in a `dyn` type (by their `DefPathHash`, read off rustc's symbols); other auto

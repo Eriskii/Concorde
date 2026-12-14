@@ -113,7 +113,7 @@ impl Chk<'_> {
             let gb = self.g(bi, body);
             if marker.is_none()
                 && b.kind[body as usize] == k::E_BLOCK
-                && b.fl(body) & (k::F_TRY | k::F_CONST) == 0
+                && b.fl(body) & k::F_TRY == 0
                 && Self::coro_block_flavor(b, body).is_none()
             {
                 self.unify(bt, ret);

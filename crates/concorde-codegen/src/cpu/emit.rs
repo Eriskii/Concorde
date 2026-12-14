@@ -137,8 +137,9 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
 
 /// Emit op into `out` (its words, starting at op offset `w0`) with its stencil id (`Tables::stencil_id`) already
 /// looked up (`NO_STENCIL` for the ops without one), optionally skipping word 0 (`skip_first`), skipping the trailing
-/// store (`skip_store`), forwarding `S_B` via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`), or forwarding a pointer into
-/// `x9` (`fwd_x9`: `mov x9, x0`). `pc0` is its virtual address.
+/// store (`skip_store`), forwarding `S_B` via `mov_b` (`mov r1, r0; ldr r0, [sp, #a]`), forwarding a pointer into
+/// `x9` (`fwd_x9`: `mov x9, x0`), or appending a register-cache mirror (`mov_d`: `mov r{12..15}, r0`). `pc0` is its
+/// virtual address.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_op_id(
     x: &EmitCtx,
@@ -148,6 +149,7 @@ pub fn emit_op_id(
     skip_store: bool,
     mov_b: u32,
     fwd_x9: bool,
+    mov_d: u32,
     out: &mut [u32],
     pc0: u64,
 ) -> OpStatus {
@@ -193,6 +195,10 @@ pub fn emit_op_id(
                 bad = true;
             }
             out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
+            n += 1;
+        }
+        if mov_d != 0 {
+            out[n] = mov_d;
         }
     } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
         let n = op.b;
@@ -239,20 +245,37 @@ pub fn emit_op_id(
         let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
+        let (rep_w0, rep_w1) = x.t.cache_replacements(op, info1);
         let nw = ((info0 >> 16) & 0xFF) as usize;
         let end_w = nw - skip_st;
         let nh = (info0 >> 24) as usize;
         let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
-        if mov_b != 0 {
+        let body_len = if mov_b != 0 {
             out[0] = mov_b;
-            out[1] = b[sw];
+            out[1] = if rep_w0 != 0 { rep_w0 } else { b[sw] };
             out[2..end_w].copy_from_slice(&b[sw + 2..sw + end_w]);
+            end_w
         } else if fwd_x9 {
             out[0] = 0xAA00_03E9;
-            out[1..end_w].copy_from_slice(&b[sw + 1..sw + end_w]);
+            if end_w >= 2 {
+                out[1] = if rep_w1 != 0 { rep_w1 } else { b[sw + 1] };
+                out[2..end_w].copy_from_slice(&b[sw + 2..sw + end_w]);
+            }
+            end_w
         } else {
             out[..end_w - skip].copy_from_slice(&b[sw + skip..sw + end_w]);
-        }
+            if skip == 0 {
+                if rep_w0 != 0 && end_w >= 1 {
+                    out[0] = rep_w0;
+                }
+                if rep_w1 != 0 && end_w >= 2 {
+                    out[1] = rep_w1;
+                }
+            } else if rep_w1 != 0 && end_w >= 2 {
+                out[0] = rep_w1;
+            }
+            end_w - skip
+        };
         let hs = b[5] as usize + (info1 & 0xFFFF) as usize;
         for &h in &b[hs..hs + nh] {
             let wi = (h & 0xFF) as usize;
@@ -260,17 +283,23 @@ pub fn emit_op_id(
                 continue;
             }
             let dst_i = if mov_b != 0 {
-                if wi == 1 {
+                if wi == 1 || (wi == 0 && rep_w0 != 0) {
                     continue;
                 }
                 if wi == 0 { 1 } else { wi }
             } else if fwd_x9 {
-                if wi == 0 {
+                if wi == 0 || (wi == 1 && rep_w1 != 0) {
                     continue;
                 }
                 wi
             } else {
                 if wi < skip {
+                    continue;
+                }
+                if wi == 0 && rep_w0 != 0 {
+                    continue;
+                }
+                if wi == 1 && rep_w1 != 0 {
                     continue;
                 }
                 wi - skip
@@ -283,6 +312,9 @@ pub fn emit_op_id(
                 0
             });
             out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4 * dst_i as u64, &mut bad);
+        }
+        if mov_d != 0 {
+            out[body_len] = mov_d;
         }
     }
     OpStatus { no_stencil: false, bad, bad_id }

@@ -12,7 +12,7 @@
 
 use crate::merge_data::Maps;
 use concorde_codegen::cpu::StencilCheck;
-use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, ModuleBuf, Op, REF_DATA};
+use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, ModuleBuf, Op, REF_DATA, REF_TLV};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::OnceLock;
@@ -644,6 +644,7 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                     op.a = imports[op.a as usize];
                     exts.push(new_op + k as u32);
                 }
+                OP_TLSADDR => refs.push(REF_TLV | op.a),
                 _ => {}
             }
             // (Only `GlobalAddr`'s `a` changes after this, which no op's words depend on.)

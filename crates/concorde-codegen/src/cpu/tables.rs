@@ -229,6 +229,75 @@ impl Tables {
         }
         false
     }
+
+    /// Register-cache mirror word `mov x{11+fd}/w{11+fd}, x0/w0` when `op` has `FLAG_FD_SHIFT` in `1..=4` and
+    /// produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin of `fill_d_mov` in `cg_prelude.metal`).
+    #[inline]
+    pub fn fill_d_mov(&self, op: &Op) -> u32 {
+        let fd = ((op.flags >> FLAG_FD_SHIFT) & 7) as u32;
+        if !(1..=4).contains(&fd) {
+            return 0;
+        }
+        let prod = self.op_prod_kind(op);
+        if !(1..=4).contains(&prod) {
+            return 0;
+        }
+        let rd = 11 + fd;
+        (if prod == 4 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | rd
+    }
+
+    /// Zero-word-delta `x12..x15` register-cache operand replacements for a stencil op: returns `(rep_w0, rep_w1)`
+    /// replacing word 0 / word 1 `ldr` with `mov` when `FLAG_CA_SHIFT` / `FLAG_CB_SHIFT` is in `1..=4` and the
+    /// replaced slot is aligned and in direct reach (twin of `cache_replacements` in `cg_prelude.metal`).
+    #[inline]
+    pub fn cache_replacements(&self, op: &Op, info1: u32) -> (u32, u32) {
+        let ca = ((op.flags >> FLAG_CA_SHIFT) & 7) as u32;
+        let cb = ((op.flags >> FLAG_CB_SHIFT) & 7) as u32;
+        let cons = (info1 >> 19) & 7;
+        let cons_b = (info1 >> 22) & 7;
+        let cons_x9 = (info1 >> 25) & 3;
+        let mut rep_w0 = 0u32;
+        if (1..=4).contains(&ca) {
+            let ra = 11 + ca;
+            if (1..=4).contains(&cons) {
+                let s = fwd_scale(cons);
+                if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
+                    rep_w0 = (if cons == 4 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16);
+                }
+            } else if cons_x9 == 1 || cons_x9 == 3 {
+                if (op.a & 7) == 0 && (op.a >> 3) < 4096 {
+                    rep_w0 = 0xAA00_03E9 | (ra << 16);
+                }
+            } else if op.code == OP_ARG && (op.ty <= 3 || op.ty == 7) {
+                let s = if op.ty == 3 || op.ty == 7 { 3 } else { op.ty as u32 };
+                if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
+                    rep_w0 = (if s == 3 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16) | (op.flags as u32 & 7);
+                }
+            }
+        }
+        if rep_w0 == 0 && (1..=4).contains(&cb) && cons_x9 == 2 && (op.d & 7) == 0 && (op.d >> 3) < 4096 {
+            let rb = 11 + cb;
+            rep_w0 = 0xAA00_03E9 | (rb << 16);
+        }
+        let mut rep_w1 = 0u32;
+        if (1..=4).contains(&cb) && (1..=4).contains(&cons_b) {
+            let s = fwd_scale(cons_b);
+            if (op.b & ((1u32 << s) - 1)) == 0 && (op.b >> s) < 4096 {
+                let rb = 11 + cb;
+                rep_w1 = (if cons_b == 4 { 0xAA00_03E1 } else { 0x2A00_03E1 }) | (rb << 16);
+            }
+        } else if (1..=4).contains(&ca)
+            && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE)
+            && (op.ty <= 3 || op.ty == 7)
+        {
+            let s = if op.ty == 3 || op.ty == 7 { 3 } else { op.ty as u32 };
+            if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
+                let ra = 11 + ca;
+                rep_w1 = (if s == 3 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16);
+            }
+        }
+        (rep_w0, rep_w1)
+    }
 }
 
 #[inline]

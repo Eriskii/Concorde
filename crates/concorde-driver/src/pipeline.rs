@@ -308,8 +308,23 @@ pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expa
     }
 }
 
-/// The capacity of the module lowering merges into.
+/// The default capacity of the module lowering merges into (medium-large crate graphs).
 pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
+
+/// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` body defs:
+/// avoids 572 MiB Metal buffer allocations on cold `std` / build scripts (~137 MiB = 6.5x headroom) while sizing
+/// multi-hundred-crate graphs (e.g. 380-crate Bevy: 349k defs, 1.43M funcs) up front so `merge` never reallocates.
+pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
+    if n_defs <= 70_000 && n_roots <= 48_000 {
+        Caps { ops: 1 << 23, funcs: 1 << 18, blocks: 1 << 21 }
+    } else if n_defs <= 150_000 && n_roots <= 110_000 {
+        Caps { ops: 1 << 24, funcs: 1 << 19, blocks: 1 << 22 }
+    } else if n_defs <= 260_000 && n_roots <= 200_000 {
+        LOWER_CAPS
+    } else {
+        Caps { ops: 1 << 27, funcs: 1 << 21, blocks: 1 << 24 }
+    }
+}
 
 /// Lowering's module, and its shards' modules and const evaluation scratch (`concorde_lower::Ahead`), made on the
 /// driver thread (which holds the Metal context) while the check runs on its own. Empty when the check did not run
@@ -321,11 +336,16 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    pub(crate) fn make(ctx: &concorde_gpu::MetalContext, threads: usize) -> Ahead {
+    pub(crate) fn make_for(
+        ctx: &concorde_gpu::MetalContext,
+        threads: usize,
+        n_roots: usize,
+        n_defs: usize,
+    ) -> Ahead {
         let span = trace::span("lowering's module (beside the check)");
-        let module = ModuleBuf::new(ctx, LOWER_CAPS).ok();
+        let module = ModuleBuf::new(ctx, lower_caps_for(n_roots, n_defs)).ok();
         drop(span);
-        Ahead { module, lower: Some(concorde_lower::Ahead::make(ctx, LOWER_SHARDS.min(threads))) }
+        Ahead { module, lower: Some(concorde_lower::Ahead::make_for(ctx, LOWER_SHARDS.min(threads), n_roots)) }
     }
 }
 
@@ -387,4 +407,28 @@ pub(crate) fn lib_krates(
         })
     });
     std::iter::once(user_entry).chain(libs).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOWER_CAPS, lower_caps_for};
+
+    #[test]
+    fn lower_caps_for_scales_across_all_tiers() {
+        let small = lower_caps_for(32_000, 54_516);
+        assert_eq!((small.ops, small.funcs, small.blocks), (1 << 23, 1 << 18, 1 << 21));
+
+        let medium = lower_caps_for(70_000, 120_000);
+        assert_eq!((medium.ops, medium.funcs, medium.blocks), (1 << 24, 1 << 19, 1 << 22));
+
+        // High root count promotes tier even when n_defs fits a smaller bucket.
+        let root_promoted = lower_caps_for(50_000, 60_000);
+        assert_eq!((root_promoted.ops, root_promoted.funcs, root_promoted.blocks), (1 << 24, 1 << 19, 1 << 22));
+
+        let large = lower_caps_for(180_000, 220_000);
+        assert_eq!((large.ops, large.funcs, large.blocks), (LOWER_CAPS.ops, LOWER_CAPS.funcs, LOWER_CAPS.blocks));
+
+        let bevy = lower_caps_for(260_000, 348_951);
+        assert_eq!((bevy.ops, bevy.funcs, bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
+    }
 }

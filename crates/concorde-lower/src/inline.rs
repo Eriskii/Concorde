@@ -1,12 +1,14 @@
-//! Standalone proc-macro host `#[inline]` function inlining (`Cx::is_pm_host`).
+//! 100%-deterministic multi-tier `#[inline]` function inlining across all builds.
 //!
-//! Normal builds (`!is_pm_host`) return in a single branch (`0` overhead, 100% deterministic across shards).
-//! Standalone proc-macro host binaries (`!opts.keep && user_file.contains("concorde-pm-")`) enable cycle-free
-//! (`depth <= 4`, active-frame stack `[InlineFrame; 4]`), zero-drop `#[inline]` inlining up to `40` expression nodes
-//! (`2,048`-node callers), including nested calls, early `return` (redirected to the inlined callee's `exit_blk` via
-//! `InlineFrame`), `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and zero-drop `let`
-//! statements, directly accelerating `-O0` host execution (`Logos`, `Reflect`, `Deserialize`, `ShaderType`, `Component`,
-//! `SliceIter`, `Vec`, `BTreeMap`).
+//! Each `#[inline]` (non-`#[cold]`, non-`#[inline(never)]`) def's body is classified once per build into a size tier
+//! (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes) cached in `Shared::attr_bits`.
+//! Call sites select `(max_tier, max_depth, max_caller)` solely from `(Cx::is_pm_host, in_user_crates(caller),
+//! !args.is_empty())`:
+//! - Standalone proc-macro hosts (`is_pm_host`): tier `<= 3` (`96` nodes), depth `<= 4`, caller `<= 3072`.
+//! - User/library crates & monomorphized generics: tier `<= 2` (`64` nodes), depth `<= 3`, caller `<= 1536`.
+//! - Non-generic `std` roots: tier `<= 1` (`24` nodes), depth `<= 2`, caller `<= 512`.
+//! Supports cycle-free nested calls, early `return` / `?` (`E_TRY`) via `[InlineFrame; 4]`, `for`/`while`/`loop`,
+//! `let .. else`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments, and zero-drop `let`.
 
 use crate::R;
 use crate::expr::V;
@@ -20,8 +22,12 @@ use concorde_resolve::consts::res;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 const PM_MAX_DEPTH: usize = 4;
-const PM_MAX_NODES: usize = 96;
+const TIER1_MAX_NODES: usize = 24;
+const TIER2_MAX_NODES: usize = 64;
+const TIER3_MAX_NODES: usize = 96;
 const PM_MAX_CALLER: usize = 3072;
+const USER_MAX_DEPTH: usize = 3;
+const USER_MAX_CALLER: usize = 1536;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
 const PM_MAX_BODY_KINDS: usize = 384;
@@ -32,15 +38,20 @@ impl crate::cx::Cx<'_> {
         self.item_attr(def, "inline") && !self.item_attr(def, "cold")
     }
 
-    /// Cached per-def structural check: whether `tb` is eligible for proc-macro host inlining.
-    pub fn is_inline_leaf_body(&self, def: u32, tb: &TypedBody) -> bool {
+    /// Whether `def` has `#[inline(always)]` (not `#[inline(never)]`) and is not `#[cold]`.
+    pub fn is_inline_always_attr(&self, def: u32) -> bool {
+        self.item_attr(def, "inline_always") && !self.item_attr(def, "cold")
+    }
+
+    /// Cached per-def structural tier (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes).
+    pub fn inline_body_tier(&self, def: u32, tb: &TypedBody) -> u32 {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
-            return bits & ab::LEAF_OK != 0;
+            return (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
         }
-        let ok = check_pm_host_body(tb);
-        self.sh.set_bits(def, ab::LEAF_KNOWN | if ok { ab::LEAF_OK } else { 0 });
-        ok
+        let tier = classify_body(tb);
+        self.sh.set_bits(def, ab::LEAF_KNOWN | (tier << ab::LEAF_TIER_SHIFT));
+        tier
     }
 }
 
@@ -98,33 +109,34 @@ fn is_syntax_only_kind(kd: u16) -> bool {
     )
 }
 
-/// Standalone proc-macro host check: up to `96` expression nodes, allowing nested calls, early `return`, `?` (`E_TRY`),
-/// `for`/`while`/`loop` with scoped `break`/`continue`, `let ... else`, `if`, guard-free `match`, `&&`/`||`, integer
-/// arithmetic, indexing, assignments, and simple `let`/expression statements (still rejecting `if/while let`,
-/// `super let`, labeled blocks, closures, coroutines, guarded/or patterns).
-fn check_pm_host_body(tb: &TypedBody) -> bool {
+/// Classifies `tb` into a deterministic inlining size tier (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64`
+/// nodes, `3` = `<= 96` nodes), allowing nested calls, early `return`, `?` (`E_TRY`), `for`/`while`/`loop` with scoped
+/// `break`/`continue`, `let ... else`, `if`, guard-free `match`, `&&`/`||`, integer arithmetic, indexing, assignments,
+/// and simple `let`/expression statements (rejecting `if/while let`, `super let`, labeled blocks, closures, coroutines,
+/// guarded/or patterns).
+fn classify_body(tb: &TypedBody) -> u32 {
     if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.kind.len() > PM_MAX_BODY_KINDS {
-        return false;
+        return 0;
     }
     if !check_simple_params(tb) {
-        return false;
+        return 0;
     }
     let body = &tb.body;
     let Some(block) = body.kids(0).into_iter().rev().find(|&c| body.kind[c as usize] == k::E_BLOCK) else {
-        return false;
+        return 0;
     };
     if body.flags[block as usize] != 0 || tb.adj.contains_key(&block) {
-        return false;
+        return 0;
     }
     let bkids = body.kid_list(block);
     if bkids.is_empty() || bkids.len() > PM_MAX_STMTS {
-        return false;
+        return 0;
     }
     let mut stack = [0u32; 384];
     let mut top = 0usize;
     for c in bkids {
         if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) || top >= stack.len() {
-            return false;
+            return 0;
         }
         stack[top] = c;
         top += 1;
@@ -138,22 +150,22 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             continue;
         }
         count += 1;
-        if count > PM_MAX_NODES {
-            return false;
+        if count > TIER3_MAX_NODES {
+            return 0;
         }
         let fl = body.flags[n as usize];
         match kd {
             k::E_BLOCK => {
                 if fl & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY | k::F_BLOCK_LABEL) != 0 {
-                    return false;
+                    return 0;
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return false;
+                    return 0;
                 }
                 for c in ks {
                     if !matches!(body.kind[c as usize], k::STMT_EXPR | k::STMT_SEMI | k::STMT_LET) {
-                        return false;
+                        return 0;
                     }
                     stack[top] = c;
                     top += 1;
@@ -162,7 +174,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             k::STMT_EXPR | k::STMT_SEMI => {
                 let ks = body.kid_list(n);
                 if ks.len() > 1 || top + ks.len() > stack.len() {
-                    return false;
+                    return 0;
                 }
                 for c in ks {
                     stack[top] = c;
@@ -171,16 +183,16 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             }
             k::STMT_LET => {
                 if fl & k::F_SUPER != 0 || fl & k::F_LET_INIT == 0 {
-                    return false;
+                    return 0;
                 }
                 let ks = body.kid_list(n);
-                let Some(&pat) = ks.first() else { return false };
+                let Some(&pat) = ks.first() else { return 0 };
                 let idx = if fl & k::F_HAS_TY != 0 { 2 } else { 1 };
-                let Some(&init) = ks.get(idx) else { return false };
+                let Some(&init) = ks.get(idx) else { return 0 };
                 if fl & k::F_LET_ELSE != 0 {
-                    let Some(&else_blk) = ks.get(idx + 1) else { return false };
+                    let Some(&else_blk) = ks.get(idx + 1) else { return 0 };
                     if ks.len() != idx + 2 || top + 3 > stack.len() {
-                        return false;
+                        return 0;
                     }
                     stack[top] = pat;
                     stack[top + 1] = init;
@@ -192,7 +204,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
                         || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
                         || top >= stack.len()
                     {
-                        return false;
+                        return 0;
                     }
                     stack[top] = init;
                     top += 1;
@@ -200,11 +212,11 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             }
             k::ARM => {
                 if fl & k::F_HAS_GUARD != 0 {
-                    return false;
+                    return 0;
                 }
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return false;
+                    return 0;
                 }
                 for c in ks {
                     stack[top] = c;
@@ -213,7 +225,7 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             }
             k::PAT_IDENT => {
                 if fl & k::F_HAS_SUB != 0 {
-                    return false;
+                    return 0;
                 }
             }
             k::E_PATH
@@ -255,17 +267,23 @@ fn check_pm_host_body(tb: &TypedBody) -> bool {
             | k::PAT_REST => {
                 let ks = body.kid_list(n);
                 if top + ks.len() > stack.len() {
-                    return false;
+                    return 0;
                 }
                 for c in ks {
                     stack[top] = c;
                     top += 1;
                 }
             }
-            _ => return false,
+            _ => return 0,
         }
     }
-    true
+    if count <= TIER1_MAX_NODES {
+        1
+    } else if count <= TIER2_MAX_NODES {
+        2
+    } else {
+        3
+    }
 }
 
 /// Returns whether binding node `bnode` has its own address taken (`&param` / `&mut param` / autoref borrow) or is
@@ -385,12 +403,16 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Attempts to inline an eligible `#[inline]` function `d<a..>(vals) -> ret` directly into the caller's
-    /// `FuncBuilder` during standalone proc-macro host builds (`Cx::is_pm_host`). Returns `Ok(Some(v))` when inlined,
-    /// `Ok(None)` to emit a normal call.
+    /// `FuncBuilder` (100% deterministic across shard counts). Returns `Ok(Some(v))` when inlined, `Ok(None)` to emit
+    /// a normal call.
     pub fn try_inline_leaf(&mut self, d: u32, a: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        if !self.cx.is_pm_host {
+        let (max_tier, max_depth, max_caller) = if self.cx.is_pm_host {
+            (3u32, PM_MAX_DEPTH, PM_MAX_CALLER)
+        } else if self.cx.in_user_crates(self.tb.def) || !self.args.is_empty() {
+            (2u32, USER_MAX_DEPTH, USER_MAX_CALLER)
+        } else {
             return Ok(None);
-        }
+        };
         let depth = self.inline_depth as usize;
         if self.cx.ceval.mode
             || self.coro.is_some()
@@ -398,17 +420,20 @@ impl Fx<'_, '_, '_> {
             || self.cx.small_reserve > 0
             || self.cx.inh_ctx
             || vals.len() > PM_MAX_PARAMS
-            || depth >= PM_MAX_DEPTH
-            || self.tb.body.kind.len() > PM_MAX_CALLER
+            || depth >= max_depth
+            || self.tb.body.kind.len() > max_caller
             || (self.become_call.is_some() && self.become_call == self.cur_call)
             || inline_stack_has_def(&self.inline_frames, depth, d)
         {
             return Ok(None);
         }
-        // Single-atomic-load fast rejection for non-inline and non-leaf defs.
+        // Single-atomic-load fast rejection for non-inline and over-tier defs (always deterministic).
         let bits = self.cx.sh.bits(d);
-        if bits & ab::LEAF_KNOWN != 0 && bits & ab::LEAF_OK == 0 {
-            return Ok(None);
+        if bits & ab::LEAF_KNOWN != 0 {
+            let tier = (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
+            if tier == 0 || tier > max_tier {
+                return Ok(None);
+            }
         }
         if bits & ab::HEADER != 0 && (bits & ab::H_INLINE == 0 || bits & ab::H_COLD != 0) {
             return Ok(None);
@@ -416,14 +441,18 @@ impl Fx<'_, '_, '_> {
         if !self.cx.is_inline_leaf_attr(d) {
             return Ok(None);
         }
-        // Only inline already-checked bodies (never trigger extra parsing/checking speculatively).
+        // Only inline already-checked bodies (Session is closed before lowering, so `sess.body(d)` is immutable).
         let Some(tb) = self.cx.sess.body(d) else {
             return Ok(None);
         };
-        if !self.cx.is_inline_leaf_body(d, &tb) {
+        let tier = self.cx.inline_body_tier(d, &tb);
+        if tier == 0 || tier > max_tier {
             return Ok(None);
         }
-        if self.cx.track_caller(d)
+        let callee_tc = self.cx.track_caller(d);
+        // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when `#[inline(always)]`
+        // (e.g. `Option::unwrap`) or on standalone proc-macro hosts, forwarding the caller's exact `Location` slot.
+        if (callee_tc && !self.cx.is_pm_host && !self.cx.is_inline_always_attr(d))
             || (self.nounwind && !self.cx.cannot_unwind(d))
             || self.cx.legacy_const_generics(d).is_some()
         {
@@ -517,13 +546,35 @@ impl Fx<'_, '_, '_> {
             .flatten();
         let scan_root = single_tail.unwrap_or(block);
 
+        // Snapshot IR/builder counts before mutating `self.b.m` so a failing inline attempt (e.g. a dead user caller
+        // speculatively inlining a non-user `core`/`std` blanket impl) rolls back cleanly and falls back to `OP_CALL`.
+        let saved_m = (self.b.m.n_ops, self.b.m.n_blocks, self.b.m.bound_words);
+        let saved_aux = (
+            self.flags.len(),
+            self.panics.len(),
+            self.pending_pads.len(),
+            self.far_ops.len(),
+            self.far_size,
+            self.far_align,
+            self.huge_ops.len(),
+            self.huge_size,
+            self.huge_align,
+            self.terminate,
+            self.sret_dst,
+            self.sc_call_dst,
+            self.cx.refs.as_ref().map_or(0, |r| r.log.len()),
+        );
+        let mut removed_built = [None; PM_MAX_PARAMS];
+        let mut n_removed_built = 0usize;
+
         // Bind caller argument values to the callee's parameter nodes (zero-copy when not addressed/mutated).
         let mut callee_locals: FxMap<u32, (Pl, u32)> = FxMap::default();
         for (&bnode, &(v, pt)) in param_nodes[..n_params].iter().zip(vals.iter()) {
             if let V::Mem(q) = v
                 && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
             {
-                self.built_args.swap_remove(i);
+                removed_built[n_removed_built] = Some(self.built_args.swap_remove(i));
+                n_removed_built += 1;
             }
             let tl = self.tl(pt)?;
             let pl = if tl.size == 0 {
@@ -568,6 +619,9 @@ impl Fx<'_, '_, '_> {
             (None, dst, Block(0))
         };
 
+        // Capture caller `Location` before swapping `self.tb` if inlining a `#[track_caller]` callee (`Option::unwrap`).
+        let tc_loc = if callee_tc { Some(self.caller_arg()?) } else { None };
+
         // Swap per-body state cleanly and always restore (even on Err).
         let saved_tb = std::mem::replace(&mut self.tb, tb);
         let saved_args = std::mem::replace(&mut self.args, a.to_vec());
@@ -579,6 +633,7 @@ impl Fx<'_, '_, '_> {
         let saved_move_cands = self.move_cands.take();
         let saved_site = std::mem::replace(&mut self.site, scan_root);
         let saved_site_tok = self.site_tok.take();
+        let saved_caller_loc = std::mem::replace(&mut self.caller_loc, tc_loc);
         let saved_cur_call = self.cur_call.take();
         let saved_become_call = self.become_call.take();
         let saved_dest = self.dest.take();
@@ -671,6 +726,7 @@ impl Fx<'_, '_, '_> {
         self.dest = saved_dest;
         self.become_call = saved_become_call;
         self.cur_call = saved_cur_call;
+        self.caller_loc = saved_caller_loc;
         self.site_tok = saved_site_tok;
         self.site = saved_site;
         self.move_cands = saved_move_cands;
@@ -682,7 +738,36 @@ impl Fx<'_, '_, '_> {
         self.args = saved_args;
         self.tb = saved_tb;
 
-        res.map(Some)
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => {
+                // Roll back the failed inline attempt and fall back cleanly to emitting a normal `OP_CALL`.
+                self.b.m.block_first_op.as_mut_slice()[saved_m.1..self.b.m.n_blocks].fill(0);
+                (self.b.m.n_ops, self.b.m.n_blocks, self.b.m.bound_words) = saved_m;
+                self.flags.truncate(saved_aux.0);
+                self.panics.truncate(saved_aux.1);
+                if self.pending_pads.len() > saved_aux.2 {
+                    self.pending_pads.truncate(saved_aux.2);
+                    self.pads.retain(|_, b| (b.0 as usize) < saved_m.1);
+                }
+                self.far_ops.truncate(saved_aux.3);
+                self.far_size = saved_aux.4;
+                self.far_align = saved_aux.5;
+                self.huge_ops.truncate(saved_aux.6);
+                self.huge_size = saved_aux.7;
+                self.huge_align = saved_aux.8;
+                self.terminate = saved_aux.9;
+                self.sret_dst = saved_aux.10;
+                self.sc_call_dst = saved_aux.11;
+                if let Some(r) = self.cx.refs.as_mut() {
+                    r.log.truncate(saved_aux.12);
+                }
+                for p in removed_built[..n_removed_built].iter().flatten() {
+                    self.built_args.push(*p);
+                }
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -753,16 +838,16 @@ mod tests {
     #[test]
     fn pm_host_inline_accepts_early_return_try_for_while_and_let_else() {
         let (ok_tb, blk, pat_x) = build_early_return_body(None);
-        assert!(check_pm_host_body(&ok_tb), "early return + let + if must be eligible for pm_host inlining");
+        assert_eq!(classify_body(&ok_tb), 1, "small early return + let + if must classify as tier 1");
         assert!(!param_slot_addressed(&ok_tb, blk, pat_x), "`return x` does not take `x`'s stack address");
 
-        // `?` (`E_TRY`), `for`, `while`, `loop`, `break`, and `continue` are all accepted for `is_pm_host` inlining.
+        // `?` (`E_TRY`), `for`, `while`, `loop`, `break`, and `continue` are all accepted.
         for allowed in [k::E_TRY, k::E_FOR, k::E_WHILE, k::E_LOOP, k::E_BREAK, k::E_CONTINUE] {
             let (tb, _, _) = build_early_return_body(Some(allowed));
-            assert!(check_pm_host_body(&tb), "kind {allowed} must be accepted for pm_host inlining");
+            assert!(classify_body(&tb) > 0, "kind {allowed} must be accepted for inlining");
         }
 
-        // `let Some(v) = x else { return x; };` is accepted for `is_pm_host` inlining.
+        // `let Some(v) = x else { return x; };` is accepted.
         let mut b = Body::default();
         let root = b.push(k::FN, 0, 0, u32::MAX, [0, 0]);
         let params = b.push(k::PARAMS, 0, 0, root, [0, 0]);
@@ -789,13 +874,51 @@ mod tests {
         close(&mut b, root);
         let n = b.len();
         let le_tb = TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() };
-        assert!(check_pm_host_body(&le_tb), "`let .. else` with early return must be accepted");
+        assert_eq!(classify_body(&le_tb), 1, "`let .. else` with early return must classify as tier 1");
 
-        // `if/while let` (`E_LET`), closures, and `await` remain rejected.
+        // `if/while let` (`E_LET`), closures, and `await` remain rejected (tier 0).
         for disallowed in [k::E_LET, k::E_CLOSURE, k::E_AWAIT] {
             let (bad_tb, _, _) = build_early_return_body(Some(disallowed));
-            assert!(!check_pm_host_body(&bad_tb), "kind {disallowed} must be rejected");
+            assert_eq!(classify_body(&bad_tb), 0, "kind {disallowed} must be rejected");
         }
+    }
+
+    #[test]
+    fn classify_body_tiers_scale_deterministically_by_node_count() {
+        let make_chain = |n_adds: usize| -> TypedBody {
+            let mut b = Body::default();
+            let root = b.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+            let params = b.push(k::PARAMS, 0, 0, root, [0, 0]);
+            let p0 = b.push(k::PARAM, 0, 0, params, [0, 0]);
+            let pat_x = b.push(k::PAT_IDENT, 0, 0, p0, [0, 0]);
+            close(&mut b, p0);
+            close(&mut b, params);
+            let blk = b.push(k::E_BLOCK, 0, 0, root, [0, 0]);
+            let s_tail = b.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+            // Build `x + (x + (... + x))`: each E_BINARY adds 2 nodes (`E_BINARY` + `E_PATH`), plus root `STMT_EXPR` + final `E_PATH`.
+            let mut open = Vec::with_capacity(n_adds);
+            let mut parent = s_tail;
+            for _ in 0..n_adds {
+                let bin = b.push(k::E_BINARY, 0, 0, parent, [0, 0]);
+                let _lhs = local_ref(&mut b, bin, pat_x);
+                open.push(bin);
+                parent = bin;
+            }
+            let _leaf = local_ref(&mut b, parent, pat_x);
+            for bin in open.into_iter().rev() {
+                close(&mut b, bin);
+            }
+            close(&mut b, s_tail);
+            close(&mut b, blk);
+            close(&mut b, root);
+            let n = b.len();
+            TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() }
+        };
+        // `1 + 1 + 2*n_adds` counted nodes:
+        assert_eq!(classify_body(&make_chain(5)), 1, "12 nodes -> tier 1 (<= 24)");
+        assert_eq!(classify_body(&make_chain(20)), 2, "42 nodes -> tier 2 (<= 64)");
+        assert_eq!(classify_body(&make_chain(40)), 3, "82 nodes -> tier 3 (<= 96)");
+        assert_eq!(classify_body(&make_chain(50)), 0, "102 nodes -> tier 0 (> 96)");
     }
 
     #[test]

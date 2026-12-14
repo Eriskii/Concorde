@@ -183,6 +183,11 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
+            "breakpoint" => {
+                // AArch64 `brk #0xf000` (same debug trap LLVM emits for `llvm.debugtrap` on Apple Silicon).
+                self.b.insn(0xD43E_0000);
+                Ok(V::Zst)
+            }
             "assume" | "cold_path" => Ok(V::Zst),
             // rustc's validity checks of `assume_init`, `mem::zeroed` and `mem::uninitialized` (`init_check.rs`).
             "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
@@ -208,7 +213,7 @@ impl Fx<'_, '_, '_> {
                 self.store_v(dst, xv, &xtl);
                 Ok(self.load_v(bp, &btl))
             }
-            "black_box" | "likely" | "unlikely" | "forget" | "ub_checks" => {
+            "black_box" | "rustc_peek" | "likely" | "unlikely" | "forget" | "ub_checks" => {
                 if name == "ub_checks" {
                     return Ok(V::Sc(self.konst(TY_I8, 0), TY_I8));
                 }
@@ -437,7 +442,7 @@ impl Fx<'_, '_, '_> {
                 self.copy(dst, src, tl.size);
                 Ok(self.load_v(dst, &tl))
             }
-            "write_via_move" | "volatile_store" | "unaligned_volatile_store" => {
+            "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
                 let p = sc(self, 0)?;
                 let (v, t) = vals[1];
                 let tl = self.tl(t)?;

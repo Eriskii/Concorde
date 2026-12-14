@@ -83,10 +83,17 @@ impl Syn {
             let mut fs = starts;
             fs.push(n as u32);
             let toks = Tokens { kind: &kind, flags: &flags, lo: &iota, aux: &aux, file_start: &fs };
-            let pool = Pool::new(threads.max(1));
-            let parser = CpuParser::new(program)?;
+            static BG_PARSER: std::sync::OnceLock<Result<CpuParser<'static>, String>> = std::sync::OnceLock::new();
+            let parser = BG_PARSER.get_or_init(|| CpuParser::new(program)).as_ref().map_err(Clone::clone)?;
             opts.file_entry = entries;
-            let out = parser.parse_deep(&pool, &toks, &opts)?.0;
+            let out = if threads <= 1 {
+                let pool = Pool::new(1);
+                parser.parse_deep(&pool, &toks, &opts)?.0
+            } else {
+                static BG_POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+                let pool = BG_POOL.get_or_init(|| Pool::new(threads));
+                parser.parse_deep(pool, &toks, &opts)?.0
+            };
             let errors = out
                 .errors
                 .iter()

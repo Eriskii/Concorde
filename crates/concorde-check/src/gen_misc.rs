@@ -154,6 +154,7 @@ impl Chk<'_> {
                                 let l = self.s.tcx.intern_list(&args);
                                 let ft = self.mk(tk::FN_DEF, d, l);
                                 self.unify(t, ft);
+                                self.register_fn_preds(bi, adt, &args);
                                 self.callee.insert(g, Callee { def: d, args });
                             }
                             _ => {
@@ -253,7 +254,9 @@ impl Chk<'_> {
             },
         };
         self.unify(t, at);
+        let adt = self.ent(at)[1];
         let args = self.list(self.ent(at)[2]);
+        self.register_fn_preds(bi, adt, &args);
         let fields = self.f.fields.get(&def).cloned().unwrap_or_default();
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
         let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kid_list(n).last().copied() } else { None };

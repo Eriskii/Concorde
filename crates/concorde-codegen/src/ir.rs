@@ -130,6 +130,8 @@ pub struct Measured {
 
 /// Marks a data offset among `Measured::refs`.
 pub const REF_DATA: u32 = 1 << 31;
+/// Marks a thread-local variable index (`OP_TLSADDR`) among `Measured::refs`.
+pub const REF_TLV: u32 = 1 << 30;
 
 /// One function of `Measured`.
 #[derive(Clone, Copy, Default, Debug)]
@@ -324,13 +326,14 @@ pub fn with_far_call(mut op: Op, far_calls: bool) -> Op {
 /// `< 128 MiB` binaries preserve identical bounds and LSDA `uleb128` widths; back ends add `+2` words per promoted call
 /// when far-call promotion activates (`FAR_CALL_WORDS`).
 pub fn op_bound(op: &Op) -> u32 {
-    match op.code {
+    let base = match op.code {
         OP_CONST => 5,
         OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
         OP_CALL if (op.flags & 7) == 0 => 1,
         OP_TAILCALL if (op.flags & 7) == 0 => 3,
         c => MAX_WORDS[c as usize] as u32,
-    }
+    };
+    base + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
 }
 
 pub fn copy_chunks(n: u32) -> u32 {

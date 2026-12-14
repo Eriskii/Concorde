@@ -127,9 +127,18 @@ impl Fx<'_, '_, '_> {
     /// `(data, meta)` of a pointer value of type `t`.
     pub fn ptr_parts(&mut self, v: V, t: u32) -> R<(Slot, Option<Slot>)> {
         if self.cx.is_fat(t) {
-            let V::Mem(p) = v else { return Err(format!("fat pointer value of type {} is {v:?}", self.cx.show(t))) };
-            let (d, m) = self.load_fat(p);
-            Ok((d, Some(m)))
+            match v {
+                V::Mem(p) => {
+                    let (d, m) = self.load_fat(p);
+                    Ok((d, Some(m)))
+                }
+                V::Sc(s, TY_I128) => {
+                    let (d, m) = self.load_fat(Pl { b: Base::Fr(s), off: 0, meta: None });
+                    Ok((d, Some(m)))
+                }
+                V::Sc(s, _) => Ok((s, Some(self.konst(TY_I64, 0)))),
+                V::Zst => Ok((self.tmp(TY_PTR), Some(self.tmp(TY_I64)))),
+            }
         } else {
             Ok((self.sc(v, TY_PTR)?, None))
         }

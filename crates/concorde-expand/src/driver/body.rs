@@ -21,7 +21,7 @@ use super::*;
 use crate::parse::FragParser;
 
 /// Nodes per unit of work of `roots_from`.
-const ROOTS_RANGE: usize = 1 << 16;
+const ROOTS_RANGE: usize = 1 << 13;
 
 /// The piece a root belongs to: the last one starting at or before its first token. Roots come in token order, so
 /// a cursor finds it; a root before the cursor (none in a valid parse) is looked up.
@@ -229,10 +229,13 @@ impl Expander {
     }
 
     /// The nodes from `base` on that have no parent (the roots of a parse appended there), in order: found on the pool
-    /// (a scan of millions of nodes after a body round).
+    /// (a scan of millions of nodes after a body round), or directly on the calling thread for small segments.
     pub(super) fn roots_from(&self, base: usize) -> Vec<u32> {
         let parent = &self.arena.parent;
         let n = parent.len().saturating_sub(base);
+        if n <= 2 * ROOTS_RANGE {
+            return (base..parent.len()).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
+        }
         let ranges = n.div_ceil(ROOTS_RANGE);
         let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..ranges).map(|_| Default::default()).collect();
         self.pool.for_each_claimed(ranges, 2, |r| {

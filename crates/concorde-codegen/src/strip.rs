@@ -19,7 +19,7 @@
 //! stencil).
 
 use crate::cpu::par_chunks;
-use crate::ir::{LPAD_CATCH, Measured, ModuleBuf, Op, REF_DATA, RelocTarget};
+use crate::ir::{LPAD_CATCH, Measured, ModuleBuf, Op, REF_DATA, REF_TLV, RelocTarget};
 use crate::opcodes::*;
 use concorde_cpu::shared_pool;
 
@@ -39,6 +39,23 @@ pub struct Funcs {
     refs: Vec<Option<(u32, u32, u32)>>,
     /// Per function id: its function (index into `starts`; `u32::MAX` for none). Left empty by `all`.
     pub of_id: Vec<u32>,
+    /// Per listed data item (`ModuleBuf::data_items`): whether live code/data reaches it. Left empty by `all`.
+    pub item_live: Vec<bool>,
+    /// Per thread-local variable (`ModuleBuf::tlvs`): whether live code reaches it via `OP_TLSADDR`. Left empty by `all`.
+    pub tlv_live: Vec<bool>,
+}
+
+/// Byte intervals `(off, end)` in `m.tdata` for every TLV (`(0, 0)` for zero-initialized / empty TLVs).
+pub(crate) fn tlv_ranges(m: &ModuleBuf) -> Vec<(u32, u32)> {
+    let mut ranges = vec![(0u32, 0u32); m.tlvs.len()];
+    let mut next_off = m.tdata.len() as u32;
+    for (i, tlv) in m.tlvs.iter().enumerate().rev() {
+        if !tlv.zero {
+            ranges[i] = (tlv.off, next_off);
+            next_off = tlv.off;
+        }
+    }
+    ranges
 }
 
 impl Funcs {
@@ -55,7 +72,10 @@ impl Funcs {
     pub fn reachable(m: &ModuleBuf) -> Funcs {
         let mut f = Funcs::of(m);
         f.of_id = functions_of_ids(m, &f);
-        f.live = walk(m, &f);
+        let (live, item_live, tlv_live) = walk(m, &f);
+        f.live = live;
+        f.item_live = item_live;
+        f.tlv_live = tlv_live;
         f
     }
 
@@ -157,13 +177,15 @@ impl Out {
     }
 }
 
-/// The worklists of `walk`: functions (indices into `starts`, in the order they were found) and data items (indices into
-/// `data_items`) kept.
+/// The worklists of `walk`: functions (indices into `starts`, in the order they were found), data items (indices into
+/// `data_items`), and thread-locals (indices into `tlvs`) kept.
 struct Marks {
     live: Vec<bool>,
     funcs: Vec<u32>,
     item_live: Vec<bool>,
     items: Vec<u32>,
+    tlv_live: Vec<bool>,
+    tlvs: Vec<u32>,
 }
 
 impl Marks {
@@ -185,6 +207,14 @@ impl Marks {
         {
             self.item_live[i] = true;
             self.items.push(i as u32);
+        }
+    }
+
+    fn tlv(&mut self, i: u32) {
+        let i = i as usize;
+        if i < self.tlv_live.len() && !self.tlv_live[i] {
+            self.tlv_live[i] = true;
+            self.tlvs.push(i as u32);
         }
     }
 }
@@ -233,9 +263,9 @@ fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
     of_id
 }
 
-/// Which functions (indices into `f.starts`) the image keeps: a worklist from the roots over what each function it
-/// reaches refers to and the relocations of each data item.
-fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
+/// Which functions (indices into `f.starts`), data items, and TLVs the image keeps: a worklist from the roots over
+/// what each function it reaches refers to and the relocations of each reachable data item or thread-local variable.
+fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let ops = m.ops();
     let n = ops.len() as u32;
     let of_id = &f.of_id;
@@ -250,9 +280,20 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     if !rels.is_sorted_by_key(|r| r.0) {
         rels.sort_by_key(|r| r.0);
     }
+    let tlv_rng = tlv_ranges(m);
+    let mut trels: Vec<(u32, RelocTarget)> = m.tdata_relocs.iter().map(|r| (r.at, r.target)).collect();
+    if !trels.is_sorted_by_key(|r| r.0) {
+        trels.sort_by_key(|r| r.0);
+    }
     let refs = m.measured.as_deref().map_or(&[][..], |ms| &ms.refs[..]);
-    let mut w =
-        Marks { live: vec![false; f.starts.len()], funcs: vec![], item_live: vec![false; items.len()], items: vec![] };
+    let mut w = Marks {
+        live: vec![false; f.starts.len()],
+        funcs: vec![],
+        item_live: vec![false; items.len()],
+        items: vec![],
+        tlv_live: vec![false; m.tlvs.len()],
+        tlvs: vec![],
+    };
     let follow = |w: &mut Marks, t: RelocTarget| match t {
         RelocTarget::Func(x) => w.func(id(x.0), f),
         RelocTarget::Data(o) => w.item(item_of(o)),
@@ -277,9 +318,12 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     for r in &rels[k..] {
         follow(&mut w, r.1);
     }
-    // The thread-local template's pointers are roots too.
-    for r in &m.tdata_relocs {
-        follow(&mut w, r.target);
+    // Any `tdata_relocs` outside every non-zero TLV interval (should be empty for `add_tlv`) remain roots.
+    if !trels.is_empty() {
+        let first_tlv_off = m.tlvs.iter().find(|t| !t.zero).map_or(m.tdata.len() as u32, |t| t.off);
+        for r in trels.iter().take_while(|r| r.0 < first_tlv_off) {
+            follow(&mut w, r.1);
+        }
     }
     // Functions are taken in the order they were found (the prefetches then have time to arrive).
     let mut next = 0;
@@ -289,6 +333,16 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
             let lo = rels.partition_point(|r| r.0 < at);
             for r in rels[lo..].iter().take_while(|r| r.0 < at + len) {
                 follow(&mut w, r.1);
+            }
+            continue;
+        }
+        if let Some(i) = w.tlvs.pop() {
+            let (at, end) = tlv_rng[i as usize];
+            if at < end {
+                let lo = trels.partition_point(|r| r.0 < at);
+                for r in trels[lo..].iter().take_while(|r| r.0 < end) {
+                    follow(&mut w, r.1);
+                }
             }
             continue;
         }
@@ -309,6 +363,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
             for &x in &refs[p as usize][lo as usize..hi as usize] {
                 if x & REF_DATA != 0 {
                     w.item(item_of(x & !REF_DATA));
+                } else if x & REF_TLV != 0 {
+                    w.tlv(x & !REF_TLV);
                 } else {
                     w.func(id(x), f);
                 }
@@ -321,9 +377,10 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
                 OP_CALL | OP_TAILCALL | OP_FUNCADDR => w.func(id(op.a), f),
                 // (`sub` 1 is rodata, 2 an import.)
                 OP_GLOBALADDR if op.flags & 7 == 0 => w.item(item_of(op.a)),
+                OP_TLSADDR => w.tlv(op.a),
                 _ => {}
             }
         }
     }
-    w.live
+    (w.live, w.item_live, w.tlv_live)
 }

@@ -358,6 +358,73 @@ pub fn impl_trait_sites(dump: &Dump<'_>) -> Vec<Site> {
     out
 }
 
+/// Formats the AST tokens of a `TY_IMPL` node (`impl FnOnce(T) -> U`, `impl [const] Iterator<Item = T>`, ...)
+/// in rustc's `pprust` spacing so APIT synthetic `PARAM`s print with their written bounds.
+fn format_impl_tokens(toks: &[&str]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&str> = None;
+    let mut paren_depth: usize = 0;
+    let mut has_comma = [false; 16];
+    for (i, &tok) in toks.iter().enumerate() {
+        let next = toks.get(i + 1).copied();
+        if tok == "," {
+            if next == Some(">") {
+                continue;
+            }
+            if next == Some(")") && paren_depth > 0 && has_comma[paren_depth.min(15)] {
+                continue;
+            }
+            if paren_depth > 0 {
+                has_comma[paren_depth.min(15)] = true;
+            }
+        }
+        if let Some(p) = prev {
+            let no_space_before = matches!(tok, ")" | "]" | ">" | "," | ";" | "::" | ":")
+                || (matches!(tok, "(" | "<")
+                    && !matches!(p, "impl" | "+" | "->" | "=" | "," | ";" | ":" | "dyn" | "mut" | "const"));
+            let no_space_after = matches!(p, "(" | "[" | "<" | "::" | "&" | "?" | "*" | "~")
+                || (p == "!" && !matches!(tok, "+" | ")" | "," | ">" | "]" | ";"));
+            if !no_space_before && !no_space_after {
+                out.push(' ');
+            }
+        }
+        out.push_str(tok);
+        prev = Some(tok);
+        if tok == "(" {
+            paren_depth += 1;
+            if paren_depth < 16 {
+                has_comma[paren_depth] = false;
+            }
+        } else if tok == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+        }
+    }
+    out
+}
+
+fn impl_trait_name(dump: &Dump<'_>, im: u32) -> Option<String> {
+    let ast = &dump.c.parsed.ast;
+    let t0 = *ast.tok_lo.as_slice().get(im as usize)? as usize;
+    let t1 = *ast.tok_hi.as_slice().get(im as usize)? as usize;
+    let kinds = dump.c.parsed.lex.kind.as_slice();
+    if t0 >= t1 || t1 > kinds.len() {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(t1 - t0);
+    for t in t0..t1 {
+        if kinds[t] == 19 {
+            continue;
+        }
+        raw.push(dump.c.parsed.tok_text(t));
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+    let s = format_impl_tokens(&refs);
+    s.starts_with("impl ").then_some(s)
+}
+
 /// `sites`: `impl_trait_sites(dump)`.
 pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[Site]) {
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
@@ -366,6 +433,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
+    let mut impl_name_syms: concorde_cpu::FxMap<String, u32> = concorde_cpu::FxMap::default();
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let sizedness =
         ["core::marker::Sized", "core::marker::MetaSized", "core::marker::PointeeSized"].map(|p| f.lookup(p));
@@ -396,8 +464,29 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             w.gen_total[d as usize] = own_off + w.gen_own[d as usize];
             f.gen_total[d as usize] = w.gen_total[d as usize];
         }
-        let params: Vec<u32> =
-            (0..order.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
+        let params: Vec<u32> = order
+            .iter()
+            .enumerate()
+            .map(|(j, &im)| {
+                let sym = match impl_trait_name(dump, im) {
+                    Some(name) => *impl_name_syms.entry(name).or_insert_with_key(|k| {
+                        let id = f.syms.len() as u32;
+                        f.syms.push(k.clone());
+                        id
+                    }),
+                    None => impl_sym,
+                };
+                tcx.mk(tk::PARAM, own_off + explicit + j as u32, sym)
+            })
+            .collect();
+        if !params.is_empty() {
+            let mut own = Vec::with_capacity(explicit as usize + params.len());
+            for j in 0..explicit {
+                own.push(tcx.mk(tk::PARAM, own_off + j, impl_sym));
+            }
+            own.extend_from_slice(&params);
+            f.own_idents.insert(d, own);
+        }
         let mut repl: Vec<u32> = params[..impls.len()].to_vec();
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in order.iter().enumerate() {
@@ -443,17 +532,61 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         w.preds.extend(rows);
         w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
         if !ret_impls.is_empty() {
+            // Nested return-position `impl Trait` (`-> impl Iterator<Item = (T, impl FnOnce(...) -> ...)>`,
+            // addr2line's `preload_units`): expand nested `TY_IMPL`s in pre-order into sibling opaque defs and
+            // substitute them into their enclosing opaque's bound/projection rows.
+            let mut ret_order: Vec<u32> = ret_impls.clone();
+            let mut ret_inner: Vec<std::ops::Range<usize>> = vec![];
+            let mut rq = 0;
+            while rq < ret_order.len() && ret_order.len() < MAX_NESTED_IMPLS {
+                let start = ret_order.len();
+                impl_nodes(dump, ret_order[rq], &mut ret_order);
+                ret_inner.push(start..ret_order.len());
+                rq += 1;
+            }
+            ret_inner.resize(ret_order.len(), 0..0);
             let ident = identity(f, w, tcx, d, impl_sym);
-            for (k_, &im) in ret_impls.iter().enumerate() {
-                // The opaque type's id is needed inside its own bounds: the def is created first, rows filled after.
+            let mut ret_ods = Vec::with_capacity(ret_order.len());
+            let mut ret_opaques = Vec::with_capacity(ret_order.len());
+            for (k_, &im) in ret_order.iter().enumerate() {
+                // The opaque type's id is needed inside its own bounds: every def is created first, rows filled after.
                 let od = new_opaque_def(f, w, d, k_, im, vec![]);
                 let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
-                let rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0);
+                ret_ods.push(od);
+                ret_opaques.push(o);
+            }
+            for (j, &im) in ret_order.iter().enumerate() {
+                let od = ret_ods[j];
+                let o = ret_opaques[j];
+                let mut rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0);
+                if !ret_inner[j].is_empty() {
+                    let sub = &ret_opaques[ret_inner[j].clone()];
+                    let mut next = 0;
+                    for r in rows.iter_mut() {
+                        if r.kind == ppk::PROJ {
+                            r.b = replace_in_order(tcx, r.b, leaf, sub, &mut next);
+                        } else if r.kind == ppk::TRAIT && r.a != 0 {
+                            let list = tcx.list(r.a).to_vec();
+                            if list.iter().skip(1).any(|&x| {
+                                x & concorde_ty::consts::CONST_TAG == 0
+                                    && tcx.ent(x)[3] & concorde_ty::consts::tf::HAS_ERROR != 0
+                            }) {
+                                let mut new_list = list;
+                                for x in new_list.iter_mut().skip(1) {
+                                    if *x & concorde_ty::consts::CONST_TAG == 0 {
+                                        *x = replace_in_order(tcx, *x, leaf, sub, &mut next);
+                                    }
+                                }
+                                r.a = tcx.intern_list(&new_list);
+                            }
+                        }
+                    }
+                }
                 w.pred_first[od as usize] = w.preds.len() as u32;
                 w.pred_count[od as usize] = rows.len() as u32;
                 w.preds.extend(rows);
-                repl.push(o);
             }
+            repl.extend_from_slice(&ret_opaques[..ret_impls.len()]);
         }
         let mut next = 0;
         w.ty_of[d as usize] = replace_in_order(tcx, sig, leaf, &repl, &mut next);
@@ -825,5 +958,38 @@ mod tests {
         assert_eq!(rows[1].kind, ppk::PROJ);
         assert_eq!(rows[1].a, expected_proj_lhs);
         assert_eq!(rows[1].b, target_ty);
+    }
+
+    #[test]
+    fn format_impl_tokens_matches_rustc_pprust_spacing() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["impl", "FnOnce", "(", "T", ")", "->", "U"], "impl FnOnce(T) -> U"),
+            (&["impl", "FnMut", "(", "&", "T", ")", "->", "bool"], "impl FnMut(&T) -> bool"),
+            (&["impl", "FnMut", "(", "&", "mut", "T", ")", "->", "bool"], "impl FnMut(&mut T) -> bool"),
+            (&["impl", "FnMut", "(", "&", "'a", "mut", "T", ")", "->", "bool"], "impl FnMut(&'a mut T) -> bool"),
+            (&["impl", "FnMut", "(", "Acc", ",", "T", ")", "->", "R", "+", "'a"], "impl FnMut(Acc, T) -> R + 'a"),
+            (&["impl", "[", "const", "]", "Iterator", "<", "Item", "=", "T", ">"], "impl [const] Iterator<Item = T>"),
+            (
+                &["impl", "[", "const", "]", "FnMut", "(", "usize", ")", "->", "R", "+", "[", "const", "]", "Destruct"],
+                "impl [const] FnMut(usize) -> R + [const] Destruct",
+            ),
+            (&["impl", "Error", "+", "?", "Sized"], "impl Error + ?Sized"),
+            (&["impl", "FnMut", "(", "Acc", ",", "I", "::", "Item", ")", "->", "Acc"], "impl FnMut(Acc, I::Item) -> Acc"),
+            (&["impl", "FnOnce", "(", "T", ")", "->", "(", "T", ",", "R", ")"], "impl FnOnce(T) -> (T, R)"),
+            (&["impl", "for", "<", "'a", ">", "FnMut", "(", "&", "'a", "T", ")"], "impl for<'a> FnMut(&'a T)"),
+            (
+                &["impl", "IntoIterator", "<", "Item", "=", "impl", "Into", "<", "OsString", ">", ">"],
+                "impl IntoIterator<Item = impl Into<OsString>>",
+            ),
+            (&["impl", "Fn", "(", "*", "const", "u8", ")", "->", "*", "mut", "u8"], "impl Fn(*const u8) -> *mut u8"),
+            (&["impl", "Iterator", "<", "Item", "=", "[", "u8", ";", "4", "]", ">"], "impl Iterator<Item = [u8; 4]>"),
+            (&["impl", "FnOnce", "(", "(", "T", ",", ")", ")", "->", "U"], "impl FnOnce((T,)) -> U"),
+            (&["impl", "FnMut", "(", "A", ",", "B", ",", ")", "->", "R"], "impl FnMut(A, B) -> R"),
+            (&["impl", "!", "Unpin"], "impl !Unpin"),
+            (&["impl", "Fn", "(", ")", "->", "!", "+", "Send"], "impl Fn() -> ! + Send"),
+        ];
+        for &(toks, want) in cases {
+            assert_eq!(format_impl_tokens(toks), want, "toks={toks:?}");
+        }
     }
 }

@@ -28,8 +28,10 @@ pub mod ab {
     pub const INTRINSIC: u32 = 1 << 2;
     pub const PROMOTABLE: u32 = 1 << 3;
     pub const PANIC_HANDLER: u32 = 1 << 4;
-    /// Leaf-inlining eligibility cached per def (`inline.rs`).
-    pub const LEAF_OK: u32 = 1 << 12;
+    /// Leaf-inlining size tier cached per def (`inline.rs`): 2-bit tier (`0` = ineligible, `1` = `<= 24` nodes,
+    /// `2` = `<= 64` nodes, `3` = `<= 96` nodes) + `LEAF_KNOWN`.
+    pub const LEAF_TIER_SHIFT: u32 = 11;
+    pub const LEAF_TIER_MASK: u32 = 3 << LEAF_TIER_SHIFT;
     pub const LEAF_KNOWN: u32 = 1 << 13;
     /// The arena's bits are set.
     pub const ARENA: u32 = 1 << 15;
@@ -52,6 +54,7 @@ pub mod ab {
     /// `#[inline]` / `#[inline(always)]` (excluding `#[inline(never)]`) and `#[cold]`.
     pub const H_INLINE: u32 = 1 << 29;
     pub const H_COLD: u32 = 1 << 30;
+    pub const H_INLINE_ALWAYS: u32 = 1 << 31;
 
     /// The arena's bit of attribute `name`, if it is one of them.
     pub fn arena(name: &str) -> Option<u32> {
@@ -79,6 +82,7 @@ pub mod ab {
             "used" => H_USED,
             "link_name" => H_LINK_NAME,
             "inline" => H_INLINE,
+            "inline_always" => H_INLINE_ALWAYS,
             "cold" => H_COLD,
             _ => return None,
         })

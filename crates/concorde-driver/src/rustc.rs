@@ -17,7 +17,9 @@
 //!   (what build scripts' nightly probes test).
 //! - `--error-format=json`: the build's error as a JSON diagnostic Cargo renders.
 //!
-//! Everything else rustc takes (`--check-cfg`, `--cap-lints`, `-C debuginfo`, `-C incremental`, `-C strip`, lints,
+//! - `-C strip=symbols` / `-C strip=true`: strips local `LC_SYMTAB` symbols (`CONCORDE_STRIP_SYMS=1`).
+//!
+//! Everything else rustc takes (`--check-cfg`, `--cap-lints`, `-C debuginfo`, `-C incremental`, lints,
 //! `--diagnostic-width`, ...) is accepted and changes nothing here.
 
 use crate::libs;

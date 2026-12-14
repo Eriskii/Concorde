@@ -90,8 +90,8 @@ enum Found {
 type Std<T> = std::sync::Mutex<Vec<T>>;
 
 /// Macro nodes per unit of work of the resolution, and what one counts for in `Expander::par`'s threshold.
-const RESOLVE_BLOCK: usize = 256;
-const PAR_PER_BLOCK: usize = 8;
+const RESOLVE_BLOCK: usize = 64;
+const PAR_PER_BLOCK: usize = 16;
 
 impl Expander {
     /// Macro node `node` of a round (read-only: the round's nodes are resolved on the pool).
@@ -151,18 +151,28 @@ impl Expander {
         }
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         self.prescan_uses();
-        // Resolved on the pool (nothing is written), then taken in node order.
-        let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
-        self.par_each(found.len(), found.len() * PAR_PER_BLOCK, |b| {
-            let block = &nodes[b * RESOLVE_BLOCK..((b + 1) * RESOLVE_BLOCK).min(nodes.len())];
-            *found[b].lock().unwrap() = block.iter().map(|&node| self.found(node)).collect();
-        });
         let mut calls: Vec<BodyCall> = vec![];
-        for (node, f) in nodes.into_iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
-            match f {
-                Found::Skip => {}
-                Found::Later => self.body_pending.push(node),
-                Found::Call(c) => calls.push(c),
+        if nodes.len() < 4 * RESOLVE_BLOCK {
+            for node in nodes {
+                match self.found(node) {
+                    Found::Skip => {}
+                    Found::Later => self.body_pending.push(node),
+                    Found::Call(c) => calls.push(c),
+                }
+            }
+        } else {
+            // Resolved on the pool (nothing is written), then taken in node order.
+            let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
+            self.par_each(found.len(), found.len() * PAR_PER_BLOCK, |b| {
+                let block = &nodes[b * RESOLVE_BLOCK..((b + 1) * RESOLVE_BLOCK).min(nodes.len())];
+                *found[b].lock().unwrap() = block.iter().map(|&node| self.found(node)).collect();
+            });
+            for (node, f) in nodes.into_iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
+                match f {
+                    Found::Skip => {}
+                    Found::Later => self.body_pending.push(node),
+                    Found::Call(c) => calls.push(c),
+                }
             }
         }
         // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
@@ -203,6 +213,31 @@ impl Expander {
                 }
             }
         }
+        // Fast serial path for tiny tail body rounds (< 16 calls, no proc macros): avoids allocating `plan_calls`
+        // scratch/mutexes/boxes/flush buffers and reuses `self.scr` directly (byte-identical to `plan_calls` + `flush`).
+        if calls.len() < 16 && self.pm.is_none() {
+            let t = std::time::Instant::now();
+            for c in &calls {
+                let start = self.toks.len();
+                self.last_format = None;
+                match self.expand_call(c.m, &c.call, None, false) {
+                    Ok(arm) => {
+                        starts.push(start as u32);
+                        entries.push(c.entry);
+                        jobs.push((c.node, c.m, arm, self.last_format.take()));
+                        st.invocations += 1;
+                    }
+                    Err(msg) => {
+                        if self.toks.len() > start {
+                            self.truncate_toks(start);
+                        }
+                        self.diags.push(Diag { node: c.node, msg });
+                        st.failed += 1;
+                    }
+                }
+            }
+            st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
+        } else {
         // Builtins look symbols up while they are planned.
         self.syms.prepare(&self.src);
         let mut k = 0;
@@ -306,6 +341,7 @@ impl Expander {
             self.flush(&mut placed, end);
             drop(span);
             st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
         }
         if jobs.is_empty() {
             return Ok(());

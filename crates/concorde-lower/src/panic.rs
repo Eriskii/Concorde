@@ -15,7 +15,9 @@ pub struct PanicSite {
     pub blk: Block,
     pub lang: &'static str,
     pub args: Vec<Slot>,
-    pub site: u32,
+    /// Pre-captured `#[track_caller]` location slot (if any) and source byte offset at `panic_block` time.
+    pub caller_loc: Option<Slot>,
+    pub site_byte: u32,
     /// The landing pad of the call (the live drop entries at the check).
     pub unwind: u32,
 }
@@ -26,21 +28,26 @@ impl Fx<'_, '_, '_> {
     pub fn panic_block(&mut self, lang: &'static str, args: &[Slot]) -> Block {
         let blk = self.b.new_block();
         let unwind = self.unwind_pad();
-        self.panics.push(PanicSite { blk, lang, args: args.to_vec(), site: self.site, unwind });
+        let caller_loc = self.caller_loc;
+        let site_byte = if caller_loc.is_some() { u32::MAX } else { self.current_site_byte() };
+        self.panics.push(PanicSite { blk, lang, args: args.to_vec(), caller_loc, site_byte, unwind });
         blk
     }
 
     pub fn emit_panics(&mut self) -> R<()> {
         for p in std::mem::take(&mut self.panics) {
             self.b.place(p.blk);
-            self.site = p.site;
+            let loc = self.location_slot_for(p.caller_loc, p.site_byte)?;
             let def =
                 self.cx.def_at("core::panicking::", p.lang).ok_or_else(|| format!("no lang item fn {}", p.lang))?;
             let usize_ty = ty::UINT0 + 5;
             let vals: Vec<(V, u32)> = p.args.iter().map(|&s| (V::Sc(s, TY_I64), usize_ty)).collect();
-            let saved = self.unwind_override.replace(p.unwind);
-            self.call_def(def, vec![], vals, ty::NEVER)?;
-            self.unwind_override = saved;
+            let saved_unwind = self.unwind_override.replace(p.unwind);
+            let saved_loc = self.caller_loc.replace(loc);
+            let res = self.call_def(def, vec![], vals, ty::NEVER);
+            self.caller_loc = saved_loc;
+            self.unwind_override = saved_unwind;
+            res?;
         }
         Ok(())
     }

@@ -43,10 +43,12 @@ impl StencilCheck {
         StencilCheck { t: Tables::new() }
     }
 
-    /// Instruction words the back end emits for `op` (0 for an op without a stencil).
+    /// Instruction words the back end emits for `op` (upper bound including register-cache mirror when active; 0 for
+    /// an op without a stencil).
     #[inline]
     pub fn op_words(&self, op: &crate::ir::Op) -> u32 {
         self.t.op_words(op)
+            + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
     }
 
     /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one).
@@ -406,8 +408,8 @@ fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
     abits.into_iter().map(AtomicU32::into_inner).collect()
 }
 
-/// `(stencil_id, words, skip_first, skip_store)` for `ops[idx]` inside `..end` under store-to-load forwarding,
-/// trailing dead-store elision, and `far_calls`.
+/// `(stencil_id, words, skip_first, skip_store, mov_d)` for `ops[idx]` inside `..end` under store-to-load forwarding,
+/// trailing dead-store elision, `x12..x15` register-cache mirrors, and `far_calls`.
 #[inline]
 fn measure_op_at(
     ops: &[crate::ir::Op],
@@ -416,29 +418,39 @@ fn measure_op_at(
     idx: usize,
     end: usize,
     far_calls: bool,
-) -> (u32, u32, bool, bool) {
+) -> (u32, u32, bool, bool, u32) {
     let op_i = with_far_call(ops[idx], far_calls);
     let (id, mut w) = tab.op_id_words(&op_i);
     let can_next = idx + 1 < end && !is_bit(bh, idx + 1);
     if op_i.code == OP_CONST {
-        let skip_st = can_next && tab.can_skip_store(&op_i, &ops[idx + 1]);
+        let mov_d = tab.fill_d_mov(&op_i);
+        let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
+            || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));
+        if mov_d != 0 {
+            w += 1;
+        }
         if skip_st {
             w -= 1;
         }
-        return (id, w, false, skip_st);
+        return (id, w, false, skip_st, mov_d);
     }
     if op_i.code == OP_COPYN || op_i.code == OP_MEMCPY || id == tables::NO_STENCIL {
-        return (id, w, false, false);
+        return (id, w, false, false, 0);
     }
     let skip = idx > 0 && !is_bit(bh, idx) && tab.can_forward(&ops[idx - 1], &op_i, id);
-    let skip_st = can_next && tab.can_skip_store(&op_i, &ops[idx + 1]);
+    let mov_d = tab.fill_d_mov(&op_i);
+    let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
+        || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));
     if skip {
         w -= 1;
+    }
+    if mov_d != 0 {
+        w += 1;
     }
     if skip_st {
         w -= 1;
     }
-    (id, w, skip, skip_st)
+    (id, w, skip, skip_st, mov_d)
 }
 
 impl CpuBackend {
@@ -455,7 +467,7 @@ impl CpuBackend {
             par_chunks(pool, n, CH, &|lo, hi| {
                 let mut sum = 0u32;
                 for idx in lo..hi {
-                    let (_, w, _, _) = measure_op_at(ops, tab, bh, idx, n, far_calls);
+                    let (_, w, _, _, _) = measure_op_at(ops, tab, bh, idx, n, far_calls);
                     unsafe { *sp.p().add(idx) = w };
                     sum += w;
                 }
@@ -739,11 +751,22 @@ impl CpuBackend {
                 debug_assert!(w0 + nw <= text_words);
                 let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
                 let op_i = with_far_call(ops[i], far_calls);
-                let (id, _, skip, skip_st) = measure_op_at(ops, tab, &bh, i, n, far_calls);
+                let (id, _, skip, skip_st, mov_d) = measure_op_at(ops, tab, &bh, i, n, far_calls);
                 let can_prev = !skip && i > 0 && !is_bit(&bh, i);
                 let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
                 let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
-                let st = emit::emit_op_id(&ctx, &op_i, id, skip, skip_st, mov_b, fwd_x9, words, text_vm + 4 * w0 as u64);
+                let st = emit::emit_op_id(
+                    &ctx,
+                    &op_i,
+                    id,
+                    skip,
+                    skip_st,
+                    mov_b,
+                    fwd_x9,
+                    mov_d,
+                    words,
+                    text_vm + 4 * w0 as u64,
+                );
                 if st.bad_id {
                     bad.push((i as u32, BAD_ID_MSG, true));
                 }
@@ -760,8 +783,8 @@ impl CpuBackend {
                 let ko = KeptOff(kept_off.as_mut_ptr());
                 par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
                     let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
-                    // Per op of the function: `(stencil_id, skip_first, skip_store)`, and its offset (one more: end).
-                    let (mut ids, mut offs) = (Vec::<(u32, bool, bool)>::new(), Vec::<u32>::new());
+                    // Per op of the function: `(stencil_id, skip_first, skip_store, mov_d)`, and its offset (one more: end).
+                    let (mut ids, mut offs) = (Vec::<(u32, bool, bool, u32)>::new(), Vec::<u32>::new());
                     for u in lo..hi {
                         // Unit 0: the ops before the first function.
                         let (s, e, live, b0) = match u.checked_sub(1) {
@@ -773,8 +796,8 @@ impl CpuBackend {
                         offs.clear();
                         let mut b = b0;
                         for idx in s..e {
-                            let (id, w, skip, skip_st) = measure_op_at(ops, tab, &bh, idx, e, unit_far);
-                            ids.push((id, skip, skip_st));
+                            let (id, w, skip, skip_st, mov_d) = measure_op_at(ops, tab, &bh, idx, e, unit_far);
+                            ids.push((id, skip, skip_st, mov_d));
                             offs.push(b);
                             b = b.wrapping_add(w);
                         }
@@ -800,7 +823,7 @@ impl CpuBackend {
                                 &mut scratch[..nw]
                             };
                             let op_i = with_far_call(ops[i], unit_far);
-                            let (id, skip, skip_st) = ids[i - s];
+                            let (id, skip, skip_st, mov_d) = ids[i - s];
                             let can_prev = !skip && i > s && !is_bit(&bh, i);
                             let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
                             let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
@@ -812,6 +835,7 @@ impl CpuBackend {
                                 skip_st,
                                 mov_b,
                                 fwd_x9,
+                                mov_d,
                                 words,
                                 text_vm + 4 * w0 as u64,
                             );

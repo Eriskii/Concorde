@@ -1807,3 +1807,211 @@ fn flag_dead_d_elides_stores_across_sa_sb_x9_and_matches_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "dead_d_strip: ok={ok} out={out:?}");
 }
+
+/// Rule-0 test for the `x12..x15` 4-register basic-block cache (`FLAG_CA_SHIFT`, `FLAG_CB_SHIFT`, `FLAG_FD_SHIFT`,
+/// `FLAG_REG_ONLY_D`): exercises `OP_CONST` (reg-only & write-through), `S_A`/`S_B` binary ops, `skip` + `CB`,
+/// `mov_b` + `CA`, `OP_STORE` with `CB`+`CA` and `fwd_x9`+`CA`, `OP_LOAD` with `CA`, `OP_ARG` (`k=0..=2`) with `CA`,
+/// and narrow `TY_I8`/`TY_I16`/`TY_I32` `w12..w15` caching — verifying execution and GPU == CPU byte-identity.
+#[test]
+fn reg_cache_x12_x15_executes_and_matches_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 4, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let f_sum3 = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let mut b = FuncBuilder::new(&mut m, f_sum3, 0);
+        let p0 = b.param(TY_I64, 0);
+        let p1 = b.param(TY_I64, 1);
+        let p2 = b.param(TY_I64, 2);
+        let s01 = b.bin_new(OP_ADD, TY_I64, p0, p1);
+        let s012 = b.bin_new(OP_ADD, TY_I64, s01, p2);
+        b.ret_val(TY_I64, s012);
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        assert_eq!(b.first_block(), 0);
+        assert!(!b.needs_far());
+        let trap = b.new_block();
+
+        // 1. `OP_CONST` reg-only (`x12 = 10`, stack slot poisoned with 999 to prove store was skipped!) and
+        //    write-through (`x13 = 32` AND stack slot = 32).
+        let s10 = b.konst_new(TY_I64, 999);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s10, 10, 0);
+        let s32 = b.konst_new(TY_I64, 777);
+        b.op(OP_CONST, TY_I64, fd(2), s32, 32, 0);
+
+        // 2. Binary op reading `CA=1` (`x12=10`) & `CB=2` (`x13=32`), writing `FD=3 | FLAG_REG_ONLY_D` (`x14=42`).
+        let s42 = b.konst_new(TY_I64, 555);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, s42, s10, s32);
+
+        // 3. `skip == 1` (`can_forward` `S_A` from `r0 = 42`) COMBINED with `CB=1` (`S_B` from `x12 = 10`) -> 52.
+        let s52 = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, cb(1), s52, s42, s10);
+
+        // 4. `mov_b != 0` (`S_B` from `r0 = 52`) COMBINED with `CA=3` (`S_A` from `x14 = 42`) -> `42 + 52 = 94`.
+        let s94 = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, ca(3), s94, s42, s52);
+        let want94 = b.konst_new(TY_I64, 94);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, s94, want94, ok1);
+        b.br(trap);
+        b.place(ok1);
+
+        // Re-populate `x12..x15` in this new basic block (`ok1`), test `OP_STORE` (`CB`+`CA` and `fwd_x9`+`CA`),
+        // `OP_LOAD` (`CA`), and `OP_ARG` (`k=0..=2`, `CA=1..=3`).
+        let arr = b.slot_bytes(16, 8);
+        let p_arr = b.slot(TY_PTR);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s10, 10, 0);
+        b.op(OP_CONST, TY_I64, fd(2), s32, 32, 0);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, s42, s10, s32);
+        b.op(OP_FRAMEADDR, TY_PTR, fd(4) | FLAG_REG_ONLY_D, p_arr, arr, 0);
+        // `OP_STORE` with `CB=4` (`x9 = x15`) and `CA=3` (`x0 = x14 = 42`) at offset 0:
+        b.op(OP_STORE, TY_I64, cb(4) | ca(3), p_arr, s42, 0);
+        // `OP_FRAMEADDR` -> `OP_STORE` (`fwd_x9` on word 0) COMBINED with `CA=1` (`x0 = x12 = 10`) at offset 8:
+        let p_arr2 = b.slot(TY_PTR);
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_arr2, arr, 0);
+        b.op(OP_STORE, TY_I64, ca(1), p_arr2, s10, 8);
+        // `OP_LOAD` with `CA=4` (`x9 = x15`) at offsets 0 and 8:
+        let l0 = b.slot(TY_I64);
+        let l8 = b.slot(TY_I64);
+        b.op(OP_LOAD, TY_I64, ca(4), l0, p_arr, 0);
+        b.op(OP_LOAD, TY_I64, ca(4), l8, p_arr, 8);
+        // `OP_ARG` (`k=0, 1, 2`) reading `CA=1, 2, 3` (`x12=10, x13=32, x14=42`) -> `f_sum3(10, 32, 42) = 84`.
+        b.op(OP_ARG, TY_I64, ca(1), 0, s10, 0);
+        b.op(OP_ARG, TY_I64, 1 | ca(2), 0, s32, 0);
+        b.op(OP_ARG, TY_I64, 2 | ca(3), 0, s42, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_sum3.0, 0);
+        let sum3 = b.slot(TY_I64);
+        b.op(OP_RETVAL, TY_I64, 0, sum3, 0, 0);
+
+        // Check `l0 + l8 + sum3 + s32(from stack!) == 42 + 10 + 84 + 32 = 168`.
+        let t1 = b.bin_new(OP_ADD, TY_I64, l0, l8);
+        let t2 = b.bin_new(OP_ADD, TY_I64, t1, sum3);
+        let t3 = b.bin_new(OP_ADD, TY_I64, t2, s32);
+        let want168 = b.konst_new(TY_I64, 168);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, t3, want168, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        // 5. Narrow `TY_I8` / `TY_I16` / `TY_I32` `w12..w14` cache roundtrip: `3 + 5 = 8`, `100 + 200 = 300`, `1000 + 2000 = 3000`.
+        let b3 = b.slot(TY_I8);
+        let b5 = b.slot(TY_I8);
+        let b8 = b.slot(TY_I8);
+        b.op(OP_CONST, TY_I8, fd(1) | FLAG_REG_ONLY_D, b3, 3, 0);
+        b.op(OP_CONST, TY_I8, fd(2) | FLAG_REG_ONLY_D, b5, 5, 0);
+        b.op(OP_ADD, TY_I8, ca(1) | cb(2), b8, b3, b5);
+        let want8 = b.konst_new(TY_I8, 8);
+        let ok3 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I8, b8, want8, ok3);
+        b.br(trap);
+        b.place(ok3);
+
+        let h1 = b.slot(TY_I16);
+        let h2 = b.slot(TY_I16);
+        let h3 = b.slot(TY_I16);
+        b.op(OP_CONST, TY_I16, fd(3) | FLAG_REG_ONLY_D, h1, 100, 0);
+        b.op(OP_CONST, TY_I16, fd(4) | FLAG_REG_ONLY_D, h2, 200, 0);
+        b.op(OP_ADD, TY_I16, ca(3) | cb(4), h3, h1, h2);
+        let want300 = b.konst_new(TY_I16, 300);
+        let ok4 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I16, h3, want300, ok4);
+        b.br(trap);
+        b.place(ok4);
+
+        let w1 = b.slot(TY_I32);
+        let w2 = b.slot(TY_I32);
+        let w3 = b.slot(TY_I32);
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, w1, 1000, 0);
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, w2, 2000, 0);
+        b.op(OP_ADD, TY_I32, ca(1) | cb(2), w3, w1, w2);
+        let want3000 = b.konst_new(TY_I32, 3000);
+        let ok5 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I32, w3, want3000, ok5);
+        b.br(trap);
+        b.place(ok5);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "reg_cache_whole").expect("reg_cache_whole compiles");
+    assert!(codesign_ok(&path), "reg_cache_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "reg_cache_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/reg_cache_strip"), format!("{c}/reg_cache_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "reg_cache_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "reg_cache_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "reg_cache_strip: ok={ok} out={out:?}");
+}
+
+/// Fuzz all `CA`/`CB`/`FD`/`REG_ONLY_D`/`DEAD_D` flag combinations (including out-of-range 5..=7 values) across every
+/// opcode in `opcheck`: GPU and CPU twin must produce 100% byte-identical Mach-O executables (both whole and stripped).
+#[test]
+fn reg_cache_random_flags_gpu_matches_cpu_twin() {
+    use concorde_codegen::ir::op_bound;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let (mut m, _) = opcheck::build(&ctx).expect("opcheck build");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let n_ops = m.n_ops;
+    for op in &mut m.ops.as_mut_slice()[..n_ops] {
+        let r = next_u64();
+        let ca = ((r & 7) as u16) << FLAG_CA_SHIFT;
+        let cb = (((r >> 3) & 7) as u16) << FLAG_CB_SHIFT;
+        let fd = (((r >> 6) & 7) as u16) << FLAG_FD_SHIFT;
+        let reg_only = if (r >> 9) & 1 != 0 { FLAG_REG_ONLY_D } else { 0 };
+        let dead_d = if (r >> 10) & 1 != 0 { FLAG_DEAD_D } else { 0 };
+        op.flags = (op.flags & 7) | ca | cb | fd | reg_only | dead_d;
+    }
+    m.bound_words = m.ops().iter().map(|op| op_bound(op) as u64).sum();
+
+    assert!(both(&ctx, &be, &cpu, &m, "reg_cache_fuzz_whole").is_some(), "reg_cache_fuzz_whole compiles");
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/reg_cache_fuzz_strip"), format!("{c}/reg_cache_fuzz_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "reg_cache_fuzz_strip: GPU vs CPU differ");
+}

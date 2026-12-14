@@ -371,7 +371,7 @@ pub(crate) fn back(
         Some((prior, m)) => (m, Some(prior)),
         None => match ahead.module.take() {
             Some(m) => (m, None),
-            None => (ModuleBuf::new(&world.ctx, LOWER_CAPS)?, None),
+            None => (ModuleBuf::new(&world.ctx, lower_caps_for(roots.len(), sc.checked))?, None),
         },
     };
     sc.stage("module alloc", ms(t));
@@ -466,7 +466,8 @@ pub(crate) fn back(
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
     let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
-    let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
+    let root_const: Vec<bool> =
+        if cfg.timings || cfg.keep_going { roots.iter().map(|&d| is_const(&p.sworld, d)).collect() } else { vec![] };
     let lo = lw.opts(roots, shards, keep);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");

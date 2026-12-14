@@ -242,6 +242,17 @@ impl Score {
         self.user_stubs += l.user_stubs;
     }
 
+    /// Fast path when no scoreboard is printed (`!cfg.timings && !cfg.keep_going`): counts only reachable lowering
+    /// stubs without normalizing strings, allocating maps, or spawning a scoreboard thread.
+    pub fn take_lowering_reach(&mut self, ls: &Stats) {
+        self.reach_stubs += ls.stubs.iter().filter(|s| s.reachable).count();
+    }
+
+    /// Fast path when no scoreboard is printed: counts only reachable back-end rejections without allocating.
+    pub fn take_rejected_reach(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats) {
+        self.reach_stubs += rj.iter().filter(|r| ls.reachable.get(r.func) == Some(&true)).count();
+    }
+
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
     pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
         if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {

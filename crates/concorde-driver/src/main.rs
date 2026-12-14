@@ -53,6 +53,16 @@ fn apply_units(args: &[String]) {
     }
 }
 
+/// Honors `-C strip=symbols` / `-C strip=true` by setting `CONCORDE_STRIP_SYMS=1` (when unset) before worker threads
+/// start so `LC_SYMTAB` local symbols are stripped automatically for Cargo `strip = "symbols"` profiles.
+fn apply_strip_symbols(args: &[String]) {
+    if codegen_opts(args).strip_symbols() && std::env::var_os("CONCORDE_STRIP_SYMS").is_none() {
+        // SAFETY: called strictly single-threaded in `wants_gpu()` (`__mod_init_func`) or in `main()` before
+        // `concorde_gpu::boot::main_entered()` releases boot threads or spawns any worker threads.
+        unsafe { std::env::set_var("CONCORDE_STRIP_SYMS", "1") };
+    }
+}
+
 /// Whether `args` is an unpinned Cargo build-script compilation (`--crate-name build_script_build` or
 /// `build-script-build` under Cargo, without explicit `CONCORDE_THREADS`, `CONCORDE_UNITS`, or `--units`).
 fn is_cargo_build_script(args: &[String]) -> bool {
@@ -79,6 +89,7 @@ fn wants_gpu() -> bool {
             return false;
         }
         apply_units(&args);
+        apply_strip_symbols(&rargs);
         let caps = concorde_cpu::Capabilities::global();
         if !caps.has_gpu() {
             return false;
@@ -115,6 +126,7 @@ fn wants_gpu() -> bool {
         return false;
     }
     apply_units(&args);
+    apply_strip_symbols(&args);
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
@@ -255,11 +267,11 @@ fn codegen_opts(args: &[String]) -> CodegenOpts {
     while i < args.len() {
         let opt = match args[i].as_str() {
             "-O" => Some("opt-level=3".to_string()),
-            "-C" => {
+            "-C" | "--codegen" => {
                 i += 1;
                 args.get(i).cloned()
             }
-            a => a.strip_prefix("-C").map(str::to_string),
+            a => a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen=")).map(str::to_string),
         };
         if let Some(o) = opt {
             let (k, val) = match o.split_once('=') {
@@ -296,6 +308,11 @@ impl CodegenOpts {
     /// rustc's default: overflow checks follow debug assertions.
     fn overflow_checks(&self) -> bool {
         self.flag("overflow-checks").unwrap_or_else(|| self.debug_assertions())
+    }
+
+    /// Whether `-C strip=symbols` or `-C strip=true` was selected (last `-C strip=...` wins).
+    fn strip_symbols(&self) -> bool {
+        matches!(self.last("strip"), Some(Some("symbols" | "true")))
     }
 }
 
@@ -406,6 +423,7 @@ fn main() {
             Ok(rustc::Job::Build(cfg, out)) => {
                 let t0 = std::time::Instant::now();
                 apply_units(&args);
+                apply_strip_symbols(rargs);
                 concorde_gpu::boot::main_entered();
                 concorde_cpu::crash::install();
                 return run(*cfg, None, Some(out), t0);
@@ -417,6 +435,7 @@ fn main() {
         }
     }
     apply_units(&args);
+    apply_strip_symbols(rustc_args.as_deref().unwrap_or(&args));
     // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
@@ -586,5 +605,18 @@ mod tests {
         let (lib_dirs, fw_dirs) = parse_lib_search(&a);
         assert_eq!(lib_dirs, vec!["/tmp/lib", "/usr/lib/system"]);
         assert_eq!(fw_dirs, vec!["/opt/Frameworks", "/Library/Frameworks"]);
+    }
+
+    #[test]
+    fn parses_strip_symbols_option() {
+        assert!(codegen_opts(&args(&["-C", "strip=symbols"])).strip_symbols());
+        assert!(codegen_opts(&args(&["-Cstrip=symbols"])).strip_symbols());
+        assert!(codegen_opts(&args(&["-C", "strip=true"])).strip_symbols());
+        assert!(codegen_opts(&args(&["--codegen", "strip=symbols"])).strip_symbols());
+        assert!(codegen_opts(&args(&["--codegen=strip=symbols"])).strip_symbols());
+        assert!(!codegen_opts(&args(&["-C", "strip=debuginfo"])).strip_symbols());
+        assert!(!codegen_opts(&args(&["-C", "strip=none"])).strip_symbols());
+        assert!(!codegen_opts(&args(&["-C", "strip=symbols", "-C", "strip=none"])).strip_symbols());
+        assert!(!codegen_opts(&args(&["-O", "-C", "opt-level=2"])).strip_symbols());
     }
 }

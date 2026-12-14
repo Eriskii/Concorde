@@ -9,15 +9,19 @@ use concorde_ty::consts::tk;
 
 impl<'a> B<'a, '_> {
     /// The binding nodes of pattern `p` (an or-pattern's first alternative's).
-    pub fn bindings(&self, p: u32) -> Vec<u32> {
+    pub fn bindings(&self, p: u32) -> SmallU32 {
         let end = self.tb.body.end(p);
-        (p..end)
-            .filter(|&x| {
-                let kd = self.kind(x);
-                (kd == k::PAT_IDENT || (kd == k::PAT_FIELD && self.kids(x).is_empty())) && self.is_binding(x)
-            })
-            .filter(|&x| self.alias_root(x) == x)
-            .collect()
+        let mut out = SmallU32::default();
+        for x in p..end {
+            let kd = self.kind(x);
+            if (kd == k::PAT_IDENT || (kd == k::PAT_FIELD && self.kids(x).is_empty()))
+                && self.is_binding(x)
+                && self.alias_root(x) == x
+            {
+                out.push(x);
+            }
+        }
+        out
     }
 
     /// `o` dereferenced as the matched type's builtin pointer says.

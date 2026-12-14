@@ -701,17 +701,17 @@ pub(crate) fn build_image_with_far(
         regions.push([blob.len() as u32, bytes.len() as u32, field as u32, addend]);
         blob.extend_from_slice(bytes);
     };
+    // Every function when the caller did not say which the image keeps (only looked for when needed).
+    let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
+    let fs = funcs.or(all.as_ref());
     // Fixups first: its length is needed by the header.
     let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
     let sp = concorde_cpu::trace::span("image: imports, plan data");
     let it = import_table(m);
-    let plan = plan_data(m, &it);
+    let plan = plan_data(m, &it, fs);
     fixups(m, &plan, &it, &mut wf);
     drop(sp);
     let fixups_len = wf.buf.len() as u32;
-    // Every function when the caller did not say which the image keeps (only looked for when needed).
-    let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
-    let fs = funcs.or(all.as_ref());
     let ex = export_trie(m, fs, fixups_len);
     let exports_len = ex.bytes.len() as u32;
 

@@ -408,7 +408,15 @@ impl Chk<'_> {
             self.unsupported(bi, "operator trait");
             return Fire::Done;
         }
-        let rv = self.fresh();
+        // A concrete scalar right operand (`u32`, `i32`, `f32`, ...) cannot coerce to any other type: pass it directly
+        // to trait selection so overloaded bounds (`Int: Shl<i32> + Shl<u32>`, compiler_builtins `float_to_int_inner`)
+        // select the matching impl instead of picking the first bound on a fresh variable and mismatching `u32` vs `i32`.
+        let sr_ = self.shallow(r);
+        let rv = if matches!(self.kind(sr_), tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR) {
+            sr_
+        } else {
+            self.fresh()
+        };
         let st = self.solve_trait(bi, tr, &[hl, rv], true);
         if st != Status::Ok {
             // Several impls (`&u32: Mul<u32>` and `Mul<&u32>`): the right operand's type is the argument, and the

@@ -53,7 +53,7 @@ fn declares_macro(ex: &Expander, i: usize) -> bool {
 }
 
 /// Nodes per unit of work of `unparsed_leaves`.
-const LEAF_CHUNK: usize = 1 << 16;
+const LEAF_CHUNK: usize = 1 << 13;
 
 /// `unparsed_leaves` among the nodes `lo..hi`.
 fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usize) -> Vec<u32> {

@@ -17,31 +17,39 @@ pub(super) fn symbols(
     let span = concorde_cpu::trace::span("lower: what the executable keeps");
     let plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
-    let mut kept = vec![false; m.n_funcs];
-    for (k, &r) in kept.iter_mut().zip(&plan.of_id) {
-        *k = r != u32::MAX && plan.live[r as usize];
-    }
     let mut names: Vec<Box<str>> = vec![Box::default(); m.n_funcs];
-    let mine: Vec<(Key, u32)> =
-        cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();
-    // This context's functions (the base's: few), then the shards'.
-    for (k, f) in mine {
-        names[f as usize] = cx.symbol(&k);
-    }
-    if let Some(n) = namer {
-        n.name(cx, &kept, &mut names);
-    }
-    // A prior lowering's functions: the symbols its executable has, else made here from their keys.
-    if let (Some(p), Some(pn)) = (cx.prior, prior) {
-        for f in 0..p.prior.n_funcs.min(names.len()) {
-            if !kept[f] || !names[f].is_empty() {
-                continue;
+    if cx.is_pm_host || std::env::var_os("CONCORDE_STRIP_SYMS").is_some() {
+        for (name, fid) in &m.exports {
+            if let Some(n) = names.get_mut(*fid as usize) {
+                *n = name.as_str().into();
             }
-            match pn.get(f).filter(|s| !s.is_empty()) {
-                Some(s) => names[f] = s.clone(),
-                None => {
-                    if let Some(k) = p.key_of(f as u32, &mut cx.lc.tcx.solver.tcx) {
-                        names[f] = cx.symbol(&k);
+        }
+    } else {
+        let mut kept = vec![false; m.n_funcs];
+        for (k, &r) in kept.iter_mut().zip(&plan.of_id) {
+            *k = r != u32::MAX && plan.live[r as usize];
+        }
+        let mine: Vec<(Key, u32)> =
+            cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();
+        // This context's functions (the base's: few), then the shards'.
+        for (k, f) in mine {
+            names[f as usize] = cx.symbol(&k);
+        }
+        if let Some(n) = namer {
+            n.name(cx, &kept, &mut names);
+        }
+        // A prior lowering's functions: the symbols its executable has, else made here from their keys.
+        if let (Some(p), Some(pn)) = (cx.prior, prior) {
+            for f in 0..p.prior.n_funcs.min(names.len()) {
+                if !kept[f] || !names[f].is_empty() {
+                    continue;
+                }
+                match pn.get(f).filter(|s| !s.is_empty()) {
+                    Some(s) => names[f] = s.clone(),
+                    None => {
+                        if let Some(k) = p.key_of(f as u32, &mut cx.lc.tcx.solver.tcx) {
+                            names[f] = cx.symbol(&k);
+                        }
                     }
                 }
             }

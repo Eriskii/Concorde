@@ -329,6 +329,8 @@ pub(crate) struct B<'a, 'c> {
     /// Initializer expression of the innermost enclosing `STMT_LET` (`NONE` when outside one), for temporary lifetime
     /// extension checks.
     pub let_init: u32,
+    /// True while binding a `super let` (`k::F_SUPER`): bindings and extended temporaries live in the parent scope.
+    pub super_let: bool,
     pub exits: Vec<Exit>,
     pub path_ix: FxMap<Place, u32>,
     /// Two-phase loans reserved and not yet activated, with the call node that activates them.
@@ -769,6 +771,7 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         stmt_temps: std::mem::take(&mut keep.stmt_temps),
         stmt_marks: std::mem::take(&mut keep.stmt_marks),
         let_init: NONE,
+        super_let: false,
         exits: std::mem::take(&mut keep.exits),
         path_ix: std::mem::take(&mut keep.path_ix),
         pending: std::mem::take(&mut keep.pending),
@@ -1333,24 +1336,59 @@ impl B<'_, '_> {
         }
     }
 
-    /// True if `node` is the receiver of a zero-extra-arg method call whose return type carries no loans (so a borrow
-    /// of the receiver cannot outlive the call expression).
+    /// True if `node` is the receiver of a method call whose return type carries no loans and whose extra arguments
+    /// cannot receive a loan via `&mut` invariance (so a borrow of the receiver cannot outlive the call expression).
     fn is_dead_method_recv(&mut self, node: u32) -> bool {
         let p = self.tb.body.parent[node as usize];
         if p == concorde_check::ast::NONE || self.kind(p) != k::E_METHOD {
             return false;
         }
         let kids = self.kids(p);
-        kids.first() == Some(&node) && kids.len() <= 2 && !self.carries(self.nty(p))
+        kids.first() == Some(&node)
+            && !self.carries(self.nty(p))
+            && kids.get(2..).is_none_or(|args| args.iter().all(|&a| self.cx.tys.kind(self.nty(a)) != tk::REF_MUT))
     }
 
-    /// Whether explicit borrow `borrow_node` (`&expr` / `&mut expr`) is in a temporary-lifetime-extending position of
-    /// the innermost enclosing `let pat = init;` initializer.
+    /// Whether borrow `borrow_node` (`&expr`, `&mut expr`, or an overloaded `Deref`/`Index` projection under one) is
+    /// in a temporary-lifetime-extending position of the innermost enclosing `let pat = init;` initializer.
     fn is_extended_in_let(&self, borrow_node: u32) -> bool {
-        if self.let_init == NONE || self.kind(borrow_node) != k::E_REF {
+        if self.let_init == NONE {
             return false;
         }
         let mut cur = borrow_node;
+        // Phase 1: when borrowing inside a place projection (`&*make_deref()`, `&make_vec()[i]`, `&make_deref().f`),
+        // walk up through extending place projections until the enclosing non-raw `&` / `&mut` (`E_REF`).
+        if self.kind(cur) != k::E_REF {
+            let mut found_ref = false;
+            for _ in 0..64 {
+                let p = self.tb.body.parent[cur as usize];
+                if p == concorde_check::ast::NONE {
+                    return false;
+                }
+                match self.kind(p) {
+                    k::E_PAREN => {}
+                    k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => {}
+                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => {
+                        if self.kids(p).first() != Some(&cur) {
+                            return false;
+                        }
+                    }
+                    k::E_REF if self.fl(p) & k::F_REF_RAW == 0 && self.kids(p).first() == Some(&cur) => {
+                        cur = p;
+                        found_ref = true;
+                        break;
+                    }
+                    _ => return false,
+                }
+                cur = p;
+            }
+            if !found_ref {
+                return false;
+            }
+        } else if self.fl(cur) & k::F_REF_RAW != 0 {
+            return false;
+        }
+        // Phase 2: walk up from the extending `&` / `&mut` through extending value expressions to `self.let_init`.
         for _ in 0..64 {
             if cur == self.let_init {
                 return true;
@@ -1368,9 +1406,16 @@ impl B<'_, '_> {
                 | k::E_STRUCT
                 | k::E_FIELD_INIT
                 | k::E_CAST
-                | k::E_REF
                 | k::STMT_EXPR => {}
+                k::E_REF => {
+                    if self.fl(p) & k::F_REF_RAW != 0 {
+                        return false;
+                    }
+                }
                 k::E_BLOCK => {
+                    if self.fl(p) & (k::F_ASYNC | k::F_GEN) != 0 {
+                        return false;
+                    }
                     let last = self
                         .tb
                         .body
@@ -1381,15 +1426,39 @@ impl B<'_, '_> {
                         return false;
                     }
                 }
+                k::E_IF => {
+                    let kids = self.kids(p);
+                    let has_else = self.fl(p) & k::F_HAS_ELSE != 0;
+                    let is_branch = kids
+                        .iter()
+                        .position(|&c| c == cur)
+                        .is_some_and(|i| i % 2 == 1 || (has_else && i + 1 == kids.len()));
+                    if !is_branch {
+                        return false;
+                    }
+                }
+                k::ARM => {
+                    if self.kids(p).last() != Some(&cur) {
+                        return false;
+                    }
+                }
+                k::E_MATCH => {
+                    if self.kind(cur) != k::ARM {
+                        return false;
+                    }
+                }
                 k::E_CALL => {
                     let Some(&callee) = self.tb.body.kid_list(p).first() else { return false };
                     let r = self.tb.body.res[callee as usize];
                     let chosen = self.tb.callee.get(&callee).or_else(|| self.tb.callee.get(&p)).map(|c| c.0);
-                    let def = chosen.or_else(|| {
-                        (concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF
-                            && self.tb.body.rest[callee as usize] == 0)
-                            .then(|| concorde_resolve::consts::res::payload(r))
-                    });
+                    let ct = self.cx.tys.ent(self.nty(callee));
+                    let def = chosen
+                        .or_else(|| (ct[0] == tk::FN_DEF).then_some(ct[1]))
+                        .or_else(|| {
+                            (concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF
+                                && self.tb.body.rest[callee as usize] & concorde_resolve::consts::pf::REST_MASK == 0)
+                                .then(|| concorde_resolve::consts::res::payload(r))
+                        });
                     let is_ctor = (concorde_resolve::consts::res::class(r)
                         == concorde_resolve::consts::res::SELF_CTOR
                         && chosen.is_none())
@@ -1529,7 +1598,11 @@ impl B<'_, '_> {
     }
 
     pub fn declare(&mut self, l: u32) {
-        if !self.scope_marks.is_empty() {
+        if self.super_let && self.scope_marks.len() > 2 {
+            let pos = *self.scope_marks.last().unwrap();
+            self.scope_locals.insert(pos, l);
+            *self.scope_marks.last_mut().unwrap() += 1;
+        } else if !self.scope_marks.is_empty() {
             self.scope_locals.push(l);
         }
     }

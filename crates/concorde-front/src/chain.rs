@@ -34,12 +34,12 @@ use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
 
 /// Share of body nodes routed to the CPU twin while the GPU runs `collect`. On wide primary builds (`threads >= 8`,
-/// not beside a macro host), 16+ CPU cores sit idle during `collect` (`~10 ms`), so resolving 55% of body nodes on
-/// the CPU hides completely behind `collect` and cuts the deferred GPU `body_paths` wait behind `tables` in half.
+/// not beside a macro host), 16+ CPU cores sit idle during `collect` (`~10 ms`), so resolving 82% of body nodes on
+/// the CPU hides completely behind `collect` (`~4 ms`) and slashes the deferred GPU `body_paths` wait behind `tables`.
 fn cpu_share() -> u32 {
     let threads = concorde_cpu::Capabilities::global().cpu_threads as u32;
     if !concorde_cpu::is_beside() && threads >= 8 {
-        55
+        82
     } else {
         (threads * 2).clamp(10, 20)
     }

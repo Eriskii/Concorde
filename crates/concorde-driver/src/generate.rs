@@ -176,17 +176,21 @@ pub(crate) fn codegen(
     );
     let t = Instant::now();
     let span = trace::span("codegen");
-    // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
-    // by function) is made on a thread of its own while codegen runs; any back-end keep-awake lease stops and drains
-    // concurrently so it adds zero wait to the critical path.
+    // Only build the full scoreboard (normalizing 3.7k+ stub strings into maps) when it will actually be printed or
+    // dumped (`--timings`, `--keep-going`, or `CONCORDE_FAIL_LIST`); normal builds only need `sc.reach_stubs`.
+    let want_score = cfg.timings || cfg.keep_going || std::env::var_os("CONCORDE_FAIL_LIST").is_some();
     let (cg, lowered) = std::thread::scope(|scope| {
         if let Some(a) = awake {
             scope.spawn(move || drop(a));
         }
-        let h = scope.spawn(|| {
-            let _s = trace::span("scoreboard: lowering's stubs");
-            Score::of_lowering(ls, root_const)
-        });
+        let h = if want_score {
+            Some(scope.spawn(move || {
+                let _s = trace::span("scoreboard: lowering's stubs");
+                Score::of_lowering(ls, root_const)
+            }))
+        } else {
+            None
+        };
         let cg = || {
             // The `-l`s, `-L`s, `-F`s, and `#[link(..., kind = "framework")]`s of the user and library crates (deduped
             // so large multi-crate Cargo builds do not pass dozens of duplicate `target/*/deps` paths).
@@ -228,14 +232,22 @@ pub(crate) fn codegen(
             rejected.extend(cg_rej);
             Ok::<_, String>((rejected, t_imports, runs, used_gpu))
         };
-        (cg(), h.join().expect("scoreboard thread"))
+        (cg(), h.map(|h| h.join().expect("scoreboard thread")))
     });
     if concorde_cpu::Capabilities::global().has_gpu() {
         concorde_gpu::release_lock_when_idle();
     }
-    sc.take_lowering(lowered);
+    if let Some(lowered) = lowered {
+        sc.take_lowering(lowered);
+    } else {
+        sc.take_lowering_reach(ls);
+    }
     let (rejected, t_imports, runs, used_gpu) = cg?;
-    sc.take_rejected(&rejected, ls, paths);
+    if want_score {
+        sc.take_rejected(&rejected, ls, paths);
+    } else {
+        sc.take_rejected_reach(&rejected, ls);
+    }
     let who = if used_gpu { "gpu" } else { "cpu" };
     sc.stage(&format!("codegen + link + sign ({who})"), ms(t));
     drop(span);
@@ -243,6 +255,8 @@ pub(crate) fn codegen(
     for (i, r) in runs.iter().enumerate() {
         sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
     }
-    sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    if want_score {
+        sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    }
     Ok(())
 }

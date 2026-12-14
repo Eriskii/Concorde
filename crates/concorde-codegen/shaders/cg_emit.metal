@@ -127,10 +127,17 @@ kernel void cg_emit(
             out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u) : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u);
             n = 1u;
         }
-        if (!(can_next && can_skip_store(blob, op, ops[gid + 1u]))) {
+        uint mov_d = fill_d_mov(blob, op);
+        bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+            || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+        if (!skip_st) {
             uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
             if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
             out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+            n++;
+        }
+        if (mov_d != 0u) {
+            out[n] = mov_d;
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         uint n = op.b;
@@ -168,24 +175,42 @@ kernel void cg_emit(
         bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
             && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
         uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
-        uint skip_st = (can_next && can_skip_store(blob, op, ops[gid + 1u])) ? 1u : 0u;
+        uint mov_d = fill_d_mov(blob, op);
+        uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+            || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;
         uint mov_b = (skip == 0u && can_prev) ? forward_b_mov(blob, ops[gid - 1u], op, id) : 0u;
         bool fwd_x9 = (skip == 0u && mov_b == 0u && can_prev) && can_forward_x9(blob, ops[gid - 1u], op, id);
         uint info0 = blob[blob[3] + 2u * id];
         uint info1 = blob[blob[3] + 2u * id + 1u];
+        uint2 reps = cache_replacements(op, info1);
+        uint rep_w0 = reps.x;
+        uint rep_w1 = reps.y;
         uint nw = (info0 >> 16) & 0xFFu;
         uint end_w = nw - skip_st;
         uint nh = info0 >> 24;
         device const uint* sw = blob + blob[4] + (info0 & 0xFFFFu);
+        uint body_len;
         if (mov_b != 0u) {
             out[0] = mov_b;
-            out[1] = sw[0];
+            out[1] = (rep_w0 != 0u) ? rep_w0 : sw[0];
             for (uint i = 2u; i < end_w; i++) out[i] = sw[i];
+            body_len = end_w;
         } else if (fwd_x9) {
             out[0] = 0xAA0003E9u;
-            for (uint i = 1u; i < end_w; i++) out[i] = sw[i];
+            if (end_w >= 2u) {
+                out[1] = (rep_w1 != 0u) ? rep_w1 : sw[1];
+            }
+            for (uint i = 2u; i < end_w; i++) out[i] = sw[i];
+            body_len = end_w;
         } else {
             for (uint i = skip; i < end_w; i++) out[i - skip] = sw[i];
+            if (skip == 0u) {
+                if (rep_w0 != 0u && end_w >= 1u) out[0] = rep_w0;
+                if (rep_w1 != 0u && end_w >= 2u) out[1] = rep_w1;
+            } else if (rep_w1 != 0u && end_w >= 2u) {
+                out[0] = rep_w1;
+            }
+            body_len = end_w - skip;
         }
         device const uint* hs = blob + blob[5] + (info1 & 0xFFFFu);
         for (uint i = 0; i < nh; i++) {
@@ -194,19 +219,24 @@ kernel void cg_emit(
             if (wi >= end_w) continue;
             uint dst_i;
             if (mov_b != 0u) {
-                if (wi == 1u) continue;
+                if (wi == 1u || (wi == 0u && rep_w0 != 0u)) continue;
                 dst_i = (wi == 0u) ? 1u : wi;
             } else if (fwd_x9) {
-                if (wi == 0u) continue;
+                if (wi == 0u || (wi == 1u && rep_w1 != 0u)) continue;
                 dst_i = wi;
             } else {
                 if (wi < skip) continue;
+                if (wi == 0u && rep_w0 != 0u) continue;
+                if (wi == 1u && rep_w1 != 0u) continue;
                 dst_i = wi - skip;
             }
             uint kind = (h >> 8) & 0xFFu;
             uint src = (h >> 16) & 0xFFu;
             ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);
             out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4ul * dst_i, bad);
+        }
+        if (mov_d != 0u) {
+            out[body_len] = mov_d;
         }
     }
     if (bad) {

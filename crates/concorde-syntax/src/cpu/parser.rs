@@ -220,7 +220,11 @@ impl<'p> CpuParser<'p> {
     ) -> Result<(Run<'a>, Done), String> {
         let (n, n_files) = (toks.n(), toks.n_files());
         let cuts = opts.resolve(n, n_files);
-        let mut pool_cap = opts.capacity.map_or(n / 2 + 8192, |c| c.0);
+        // Deep fragment/body parses (`deep && !file_entry.is_empty()`) emit ~0.7-1.2 AST nodes per token in the first
+        // pass (unlike header-only file parses at ~0.22 nodes/token); size `pool_cap` to `n + n / 4 + 8192` so deep
+        // body batches do not overflow `recs`, re-fault pages, and rerun the entire pass from scratch.
+        let default_cap = if deep && !opts.file_entry.is_empty() { n + n / 4 + 8192 } else { n / 2 + 8192 };
+        let mut pool_cap = opts.capacity.map_or(default_cap, |c| c.0);
         let mut unit_cap_scale = 2usize;
         // The order the files run in comes from their sizes in `file_start` (bytes, or tokens).
         let sizes: Vec<u32> = toks.file_start.windows(2).map(|w| w[1] - w[0]).collect();

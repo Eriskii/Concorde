@@ -177,4 +177,41 @@ impl Chk<'_> {
             hops += 1;
         }
     }
+
+    /// Registers only `Fn`/`FnMut`/`FnOnce`/`AsyncFn*` trait bounds and their `Output`/`CallOnceFuture` projections of
+    /// an ADT constructor (`struct Deferred<F: FnMut()>(F)`), so closures passed to tuple-struct/variant constructors
+    /// and struct literals deduce their expected `Fn*` kind and signature without emitting unrelated struct bounds.
+    pub fn register_fn_preds(&mut self, bi: usize, def: u32, args: &[u32]) {
+        let w = self.w;
+        let [afn, afn_mut, afn_once] = self.lang.async_fns;
+        let fn_traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, afn, afn_mut, afn_once];
+        let fn_projs = [self.lang.fn_once_output, self.lang.call_once_future, self.lang.call_ref_future];
+        let mut es: Vec<u32> = Vec::new();
+        for pr in w.preds_of(def) {
+            if pr.tags & ppk::TAG_PRED == 0 || pr.neg {
+                continue;
+            }
+            match pr.kind {
+                ppk::TRAIT if pr.a != 0 && pr.b != NONE && fn_traits.contains(&pr.b) => {
+                    es.clear();
+                    for j in 0..self.s.tcx.list(pr.a).len() {
+                        let e = self.s.tcx.list(pr.a)[j];
+                        es.push(self.s.tcx.subst(e, args));
+                    }
+                    for e in es.iter_mut() {
+                        *e = self.norm_aliases(bi, *e);
+                    }
+                    let l = self.s.tcx.intern_list(&es);
+                    self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
+                }
+                ppk::PROJ if pr.a != 0 && self.s.tcx.ent(pr.a)[1] != NONE && fn_projs.contains(&self.s.tcx.ent(pr.a)[1]) => {
+                    let alias = self.s.tcx.subst(pr.a, args);
+                    let term = self.s.tcx.subst(pr.b, args);
+                    let term = self.norm_aliases(bi, term);
+                    self.push_proj(bi, alias, term);
+                }
+                _ => {}
+            }
+        }
+    }
 }

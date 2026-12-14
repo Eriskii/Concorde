@@ -312,10 +312,10 @@ pub(crate) fn co_check<'w>(
             if release_early {
                 concorde_gpu::release_lock_when_idle();
             }
-            let ahead = Ahead::make(refs.ctx, threads);
             let _sp = trace::span("lowering's roots (beside the check)");
             let pre_roots = roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice());
             drop(_sp);
+            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), pre_roots.0.len());
             let ex_copy = split_copy.then(|| {
                 let _sp = trace::span("copy expander for host lowering (beside the check)");
                 ex.reading_copy()

@@ -240,7 +240,7 @@ fn unwind_tables_skip_functions_left_out() {
 /// What lowering's merge records (`ModuleBuf::measured`), worked out from the ops of a module whose functions all start
 /// at a `Prologue` (the ops before `lo` are left to the back end).
 fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
-    use concorde_codegen::ir::{LPAD_CATCH, MeasuredFn, REF_DATA};
+    use concorde_codegen::ir::{LPAD_CATCH, MeasuredFn, REF_DATA, REF_TLV};
     let sc = concorde_codegen::cpu::StencilCheck::new();
     let ops = m.ops();
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
@@ -254,8 +254,9 @@ fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
         let mut pads = false;
         for op in &ops[first as usize..end] {
             match op.code {
-                OP_CALL | OP_FUNCADDR => refs.push(op.a),
-                OP_GLOBALADDR if op.flags & 1 == 0 => refs.push(REF_DATA | op.a),
+                OP_CALL | OP_TAILCALL | OP_FUNCADDR => refs.push(op.a),
+                OP_GLOBALADDR if op.flags & 7 == 0 => refs.push(REF_DATA | op.a),
+                OP_TLSADDR => refs.push(REF_TLV | op.a),
                 _ => {}
             }
             pads |= matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0;
@@ -303,4 +304,64 @@ fn measured_by_the_frontend_gives_the_same_bytes() {
         assert_eq!(strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec()), by, "{name}: forgotten");
         eprintln!("{name}: {} of {} functions kept", own.kept_funcs, own.funcs);
     }
+}
+
+/// Dead-stripping prunes unreferenced thread-local variables' `tdata_relocs` roots (and their unreachable target
+/// functions), while keeping live TLVs' `tdata_relocs` roots — identically whether unmeasured or `Measured` (`REF_TLV`).
+#[test]
+fn dead_tlv_relocs_are_pruned_and_live_tlv_relocs_kept() {
+    let ctx = MetalContext::empty().unwrap();
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg_live = m.add_rodata(b"t", 1);
+    let msg_dead = m.add_rodata(b"d", 1);
+    let main = m.declare_func();
+    let via_live_tlv = m.declare_func();
+    let via_dead_tlv = m.declare_func();
+    m.entry_func = main.0;
+
+    let live_tlv = m.add_tlv(Some(&[0; 8]), 8, 8);
+    let dead_tlv = m.add_tlv(Some(&[0; 8]), 8, 8);
+    let live_off = m.tlvs[live_tlv as usize].off;
+    let dead_off = m.tlvs[dead_tlv as usize].off;
+    m.add_tdata_reloc(live_off, RelocTarget::Func(via_live_tlv), 0);
+    m.add_tdata_reloc(dead_off, RelocTarget::Func(via_dead_tlv), 0);
+
+    for (f, msg) in [(via_live_tlv, msg_live), (via_dead_tlv, msg_dead)] {
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        put(&mut b, write, msg);
+        b.ret();
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let p = b.tls_addr(live_tlv);
+        let fp = b.slot(TY_PTR);
+        b.load(TY_PTR, fp, p, 0);
+        b.call_ind(fp, &[], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+
+    let kept = |m: &ModuleBuf| {
+        let fs = concorde_codegen::strip::Funcs::reachable(m);
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        let fn_live: Vec<bool> = ffo.iter().map(|&o| fs.live[fs.holder(o).unwrap()]).collect();
+        (fn_live, fs.tlv_live)
+    };
+    assert_eq!(kept(&m), (vec![true, true, false], vec![true, false]));
+
+    let strip = CpuBackend::new().dead_strip(true);
+    let path = format!("{}/tlv-strip", dir());
+    let tm = strip.compile(&m, &path).unwrap();
+    assert_eq!((tm.kept_funcs, tm.funcs), (2, 3));
+    assert!(Command::new("codesign").args(["-v", "--strict", &path]).output().unwrap().status.success());
+    assert_eq!(run(&path), (0, "t".into()));
+
+    let unmeasured = strip.compile_bytes(&m, "tlv").unwrap().0.bytes().to_vec();
+    m.measured = Some(Box::new(measure(&m, 0)));
+    assert_eq!(kept(&m), (vec![true, true, false], vec![true, false]));
+    let measured = strip.compile_bytes(&m, "tlv").unwrap().0.bytes().to_vec();
+    assert_eq!(unmeasured, measured, "measured vs unmeasured dead TLV strip differ");
 }

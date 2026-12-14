@@ -57,7 +57,7 @@ impl Chk<'_> {
         // 781) coerces its tail to its type, which the position's coercion site decides first.
         let gn = self.g(bi, n);
         if !self.tail_coerce[gn as usize]
-            && b.fl(n) & (k::F_TRY | k::F_CONST) == 0
+            && b.fl(n) & k::F_TRY == 0
             && Self::coro_block_flavor(b, n).is_none()
             && b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
             && self.in_expected_position(bi, n)
@@ -94,7 +94,7 @@ impl Chk<'_> {
                 } else if self.tail_coerce[self.g(bi, n) as usize]
                     && match tail_kind {
                         k::E_BLOCK => {
-                            b.fl(e) & (k::F_TRY | k::F_CONST) == 0
+                            b.fl(e) & k::F_TRY == 0
                                 && Self::coro_block_flavor(b, e).is_none()
                                 && b.children(e)
                                     .filter(|&c| {
@@ -263,7 +263,7 @@ impl Chk<'_> {
                 let arm = cs[2 * i + 1];
                 let ga = self.g(bi, arm);
                 let arm_has_tail = b.kind[arm as usize] == k::E_BLOCK
-                    && b.fl(arm) & (k::F_TRY | k::F_CONST) == 0
+                    && b.fl(arm) & k::F_TRY == 0
                     && Self::coro_block_flavor(b, arm).is_none()
                     && b.children(arm)
                         .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))

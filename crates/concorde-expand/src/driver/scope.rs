@@ -179,7 +179,7 @@ impl ResolveCache {
 /// New nodes worth a pool job for `prescan_uses` (a serial scan takes about 0.5 ns a node).
 const PRESCAN_MIN: usize = 1 << 17;
 /// Nodes per unit of work of `prescan_uses`.
-const PRESCAN_CHUNK: usize = 1 << 15;
+const PRESCAN_CHUNK: usize = 1 << 13;
 
 impl Expander {
     /// Ancestors of `n` from the root down to `n`, following `FILE` links to declarations and invocations.

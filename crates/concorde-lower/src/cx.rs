@@ -228,6 +228,8 @@ pub struct Cx<'a> {
     pub mangle: crate::mangle::Cache,
     /// Per-shard lock-free L1 cache for 0-arg and 1-arg `resolve_instance` (`((item as u64) << 32) | arg0`).
     pub inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
+    /// Reusable epoch-stamped scratch buffers for `peephole::optimize_fn` (1 per shard, zero per-fn heap allocations).
+    pub peephole: crate::peephole::Scratch,
     /// A prior lowering of the same world whose module this one starts from (`prior.rs`): a key it lowered is its
     /// function. Set aside during const evaluation (a scratch module holds none of its functions).
     pub prior: Option<&'a crate::prior::OnPrior>,
@@ -279,6 +281,7 @@ impl<'a> Cx<'a> {
             coro: Default::default(),
             mangle: Default::default(),
             inst_cache_1: FxMap::default(),
+            peephole: Default::default(),
             user_file: String::new(),
             panic_abort: false,
             user_ovf: true,
@@ -874,6 +877,9 @@ impl<'a> Cx<'a> {
                             inline_never = true;
                         } else {
                             v |= ab::H_INLINE;
+                            if self.attr_has_tok(c, b"always") {
+                                v |= ab::H_INLINE_ALWAYS;
+                            }
                         }
                     } else if let Some(b) = ab::header(s) {
                         v |= b;
@@ -881,7 +887,7 @@ impl<'a> Cx<'a> {
                 }
             }
             if inline_never {
-                v &= !ab::H_INLINE;
+                v &= !(ab::H_INLINE | ab::H_INLINE_ALWAYS);
             }
             v
         })?;

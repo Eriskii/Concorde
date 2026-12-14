@@ -459,25 +459,26 @@ pub fn take_solution(fs: &flow::Scratch, s: &mut State, a: u8, out: &[u64]) {
         _ => (s.iw, false),
     };
     let (off, adj) = if backward { (&fs.succ_off, &fs.succ) } else { (&fs.pred_off, &fs.pred) };
-    let mut inb = vec![0u64; nb * w];
+    let dst = match a {
+        0 => {
+            s.live_in.clear();
+            s.live_in.extend_from_slice(out);
+            &mut s.live_out
+        }
+        1 => &mut s.loan_in,
+        2 => &mut s.move_in,
+        _ => &mut s.init_in,
+    };
+    reset(dst, nb * w);
     for b in 0..nb {
         if !fs.reach[b] {
             continue;
         }
         for &n in &adj[off[b] as usize..off[b + 1] as usize] {
             for k in 0..w {
-                inb[b * w + k] |= out[n as usize * w + k];
+                dst[b * w + k] |= out[n as usize * w + k];
             }
         }
-    }
-    match a {
-        0 => {
-            s.live_out = inb;
-            s.live_in = out.to_vec();
-        }
-        1 => s.loan_in = inb,
-        2 => s.move_in = inb,
-        _ => s.init_in = inb,
     }
 }
 

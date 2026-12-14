@@ -32,6 +32,19 @@ impl Chk<'_> {
         b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
     }
 
+    /// Global node of a block's tail expression (`None` if the block has no tail expression).
+    fn block_tail_expr(&self, g: u32) -> Option<u32> {
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let n = g - base;
+        let last = b
+            .children(n)
+            .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
+            .last()?;
+        (b.kind[last as usize] == k::STMT_EXPR).then(|| base + b.kid_list(last)[0])
+    }
+
     pub fn record_adj(&mut self, node: u32, a: Adj) {
         if node != NONE {
             self.adj.entry(node).or_default().push(a);
@@ -222,8 +235,22 @@ impl Chk<'_> {
             self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
         }
         if fk == tk::NEVER {
-            if self.node_kind(p.node) == k::E_BLOCK && self.block_has_tail(p.node) {
-                self.never_to.insert(p.node, p.b);
+            let mut cur = p.node;
+            for depth in 0..16 {
+                if cur == NONE || self.node_kind(cur) != k::E_BLOCK {
+                    break;
+                }
+                if depth > 0 {
+                    let bi_c = self.body_of(cur);
+                    let b_c = self.bodies[bi_c];
+                    let n_c = cur - self.bi[bi_c].base;
+                    if b_c.fl(n_c) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b_c, n_c).is_some() {
+                        break;
+                    }
+                }
+                let Some(tail) = self.block_tail_expr(cur) else { break };
+                self.never_to.insert(cur, p.b);
+                cur = tail;
             }
             if self.is_unresolved_var(to) {
                 self.diverging.push((p.b, p.body));
@@ -484,12 +511,15 @@ impl Chk<'_> {
         if self.local_pending(bi, p.node) {
             return Fire::Wait;
         }
-        // Target known and not a pointer-like type: nothing but unification can happen.
+        // Target known and not a pointer-like type (or an expected block coercing its tail to a `fn(...)` pointer):
+        // nothing but unification can happen on the block node itself.
         if !self.is_infer(to)
-            && matches!(
+            && (matches!(
                 self.kind(to),
                 tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::SLICE | tk::STR
-            )
+            ) || (self.kind(to) == tk::FN_PTR
+                && p.node != NONE
+                && self.tail_coerce.get(p.node as usize).copied().unwrap_or(false)))
         {
             self.unify(p.a, p.b);
             return Fire::Done;
@@ -505,7 +535,8 @@ impl Chk<'_> {
         // array element: rules 780, 781) waits in phase 0 for the type the position gives it, when it could unsize
         // (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`; `f(if c { Box::new(D) } else {
         // Box::new(S) })` against `Box<dyn Debug>`: the first arm decided the `if`'s type and the second was stored as
-        // that type). A block's tail does the same (`cm::TAIL`). Fn items and closures meet by their own rule (`coerce_many`).
+        // that type). A block's tail does the same (`cm::TAIL`, also for fn items / closures that may reify to an
+        // expected `fn(...)` pointer). Fn items and closures meet by their own rule (`coerce_many`).
         // (A pointer to something unsized already, `Box<dyn Tr>`, `&[T]`, `&str`, has nothing left to unsize to: it
         // decides at once. Waiting let a later statement decide the type: `let mut v = vec![if c { b as Box<dyn Tr> }
         // else { .. }].pop().unwrap(); .. v = Box::new(String::new());` made it a `Box<String>`.)
@@ -513,9 +544,10 @@ impl Chk<'_> {
             || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]))))
             && !self.points_to_unsized(from);
         if self.phase == 0
-            && unsizes
-            && ((p.c == cm::TAIL && self.tail_of_expected_block(p.node))
-                || (p.c == cm::ARM && self.arm_of_ref_operand(p.node)))
+            && (((unsizes || matches!(fk, tk::FN_DEF | tk::CLOSURE))
+                && p.c == cm::TAIL
+                && self.tail_of_expected_block(p.node))
+                || (unsizes && p.c == cm::ARM && self.arm_of_ref_operand(p.node)))
         {
             return Fire::Wait;
         }
@@ -1288,6 +1320,12 @@ impl Chk<'_> {
                 if self.is_infer(ev) {
                     self.unify(ev, args[1]);
                 } else if self.has_vars(args[1]) {
+                    // Wait through phase 0 before emitting `F: From<?E>`: if an operand's own bounds (e.g.
+                    // `F: FnMut(..) -> Result<T, E>` in gimli's `DwarfPackage::load`) bind `?E = E`, emitting
+                    // `E: From<?E>` prematurely hits a `where E: From<Error>` param-env clause and binds `?E = Error`.
+                    if self.phase == 0 {
+                        return Fire::Wait;
+                    }
                     // The operand's error type (or a wrapper like `WithSpan<?E2>` in naga's `validate_call`) still
                     // holds inference variables while the function's is known: `?` converts through `F: From<E>`
                     // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
@@ -1594,5 +1632,232 @@ mod tests {
             typed[0].ty[make_call as usize], res_u32,
             "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`"
         );
+    }
+
+    /// Regressions for `alloc::vec::in_place_collect::{impl#1}::from_iter` (fn-item reification through `const { if .. }`)
+    /// and `core::char::methods::encode_utf16_raw` (nested diverging tail `E_BLOCK` propagating `never_to`).
+    #[test]
+    fn const_block_if_reifies_fn_items_and_nested_never_block_propagates() {
+        use crate::ast::lit;
+        use crate::cx::Adj;
+
+        let mut tcx = base_tcx();
+        let fn_list = tcx.intern_list(&[0, ty::UNIT]);
+        let fn_ptr = tcx.mk(tk::FN_PTR, fn_list, 0);
+        let div_list = tcx.intern_list(&[0, ty::NEVER]);
+        let div_sig = tcx.mk(tk::FN_PTR, div_list, 0);
+        let test_list = tcx.intern_list(&[0, fn_ptr]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=fn f1(), 2=fn f2(), 3=fn diverge() -> !, 4=fn test() -> fn()
+        let n_defs = 5usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        for d in 1..=4 {
+            w.defs[d] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        }
+        w.ty_of[1] = fn_ptr;
+        w.ty_of[2] = fn_ptr;
+        w.ty_of[3] = div_sig;
+        w.ty_of[4] = test_sig;
+
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+
+        // `fn test() -> fn() { if true {} else { { diverge() } }; const { if true { f1 } else { f2 } } }`
+        let mut b = Body { def: 4, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let body_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+
+        // Statement 1: `if true {} else { { diverge() } };`
+        let s1 = push(&mut b, k::STMT_SEMI, 0, 0, body_blk);
+        let if_div = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, s1);
+        let c1 = push(&mut b, k::E_LIT, 0, 0, if_div);
+        b.lit[c1 as usize] = lit::BOOL;
+        close(&mut b, c1);
+        let unit_arm = push(&mut b, k::E_BLOCK, 0, 0, if_div);
+        close(&mut b, unit_arm);
+        let outer_div = push(&mut b, k::E_BLOCK, 0, 0, if_div);
+        let outer_div_st = push(&mut b, k::STMT_EXPR, 0, 0, outer_div);
+        let inner_div = push(&mut b, k::E_BLOCK, 0, 0, outer_div_st);
+        let inner_div_st = push(&mut b, k::STMT_EXPR, 0, 0, inner_div);
+        let div_call = push(&mut b, k::E_CALL, 0, 0, inner_div_st);
+        let div_path = push(&mut b, k::E_PATH, 0, 0, div_call);
+        b.res[div_path as usize] = res::make(res::DEF, 3);
+        close(&mut b, div_path);
+        close(&mut b, div_call);
+        close(&mut b, inner_div_st);
+        close(&mut b, inner_div);
+        close(&mut b, outer_div_st);
+        close(&mut b, outer_div);
+        close(&mut b, if_div);
+        close(&mut b, s1);
+
+        // Tail: `const { if true { f1 } else { f2 } }`
+        let tail_st = push(&mut b, k::STMT_EXPR, 0, 0, body_blk);
+        let const_blk = push(&mut b, k::E_BLOCK, k::F_CONST, 0, tail_st);
+        let const_st = push(&mut b, k::STMT_EXPR, 0, 0, const_blk);
+        let if_fn = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, const_st);
+        let c2 = push(&mut b, k::E_LIT, 0, 0, if_fn);
+        b.lit[c2 as usize] = lit::BOOL;
+        close(&mut b, c2);
+        let arm1 = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
+        let arm1_st = push(&mut b, k::STMT_EXPR, 0, 0, arm1);
+        let f1_path = push(&mut b, k::E_PATH, 0, 0, arm1_st);
+        b.res[f1_path as usize] = res::make(res::DEF, 1);
+        close(&mut b, f1_path);
+        close(&mut b, arm1_st);
+        close(&mut b, arm1);
+        let arm2 = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
+        let arm2_st = push(&mut b, k::STMT_EXPR, 0, 0, arm2);
+        let f2_path = push(&mut b, k::E_PATH, 0, 0, arm2_st);
+        b.res[f2_path as usize] = res::make(res::DEF, 2);
+        close(&mut b, f2_path);
+        close(&mut b, arm2_st);
+        close(&mut b, arm2);
+        close(&mut b, if_fn);
+        close(&mut b, const_st);
+        close(&mut b, const_blk);
+        close(&mut b, tail_st);
+        close(&mut b, body_blk);
+        close(&mut b, fn_n);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(typed[0].ty[arm1 as usize], fn_ptr, "arm1 block must have fn() type");
+        assert_eq!(typed[0].ty[arm2 as usize], fn_ptr, "arm2 block must have fn() type");
+        assert_eq!(typed[0].adj.get(&f1_path), Some(&vec![Adj::Reify]));
+        assert_eq!(typed[0].adj.get(&f2_path), Some(&vec![Adj::Reify]));
+        assert_eq!(typed[0].ty[outer_div as usize], ty::UNIT, "outer diverging arm block must coerce to ()");
+        assert_eq!(typed[0].ty[inner_div as usize], ty::UNIT, "nested diverging tail block must coerce to ()");
+        assert_eq!(typed[0].ty[div_call as usize], ty::NEVER, "leaf diverging call must remain !");
+    }
+
+    /// Regression for `std::sys::platform_version::darwin::{parse_version_from_plist, string_version_key}`:
+    /// passing a non-mutating closure to `struct Deferred<F: FnMut()>(F)` must register `F: FnMut()` so
+    /// closure kind inference produces `FnMut` (1), matching rustc.
+    #[test]
+    fn tuple_struct_ctor_fn_mut_bound_infers_closure_kind_fn_mut() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::consts::{LANG, lk};
+        use concorde_ty::solve_cpu::world::{LangDefs, Pred};
+
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let fn_mut_args = tcx.intern_list(&[p0, ty::UNIT]);
+        let test_list = tcx.intern_list(&[0, ty::UNIT]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=struct Deferred<F: FnMut()>(F), 2=field 0: F, 3=trait FnMut<Args>, 4=fn test()
+        let n_defs = 5usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            preds: vec![Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fn_mut_args, b: 3 }],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 1;
+        w.gen_own[1] = 1;
+        w.pred_first[1] = 0;
+        w.pred_count[1] = 1;
+        w.defs[2] = DefInfo { kind: dk::FIELD, parent: 1, name: 0, node: 0 };
+        w.ty_of[2] = p0;
+        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.gen_total[3] = 2;
+        w.lang[3] = lk::FN_MUT as u8;
+        w.lang_def[lk::FN_MUT as usize - 1] = 3;
+        w.defs[4] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[4] = test_sig;
+
+        let mut f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        for name in ["m", "Deferred", "0", "FnMut", "test"] {
+            f.paths.push_child(NONE, name);
+        }
+        f.ctor[1] = 1;
+        f.fields.insert(1, vec![2]);
+
+        let mut b = Body { def: 4, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
+        let call = push(&mut b, k::E_CALL, 0, 0, stmt);
+        let path = push(&mut b, k::E_PATH, 0, 0, call);
+        b.res[path as usize] = res::make(res::DEF, 1);
+        close(&mut b, path);
+        let cl = push(&mut b, k::E_CLOSURE, 0, 0, call);
+        let cl_body = push(&mut b, k::E_TUPLE, 0, 0, cl);
+        close(&mut b, cl_body);
+        close(&mut b, cl);
+        close(&mut b, call);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let mut lang = Lang::new(&f);
+        lang.fn_mut = 3;
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        assert_eq!(chk.cl_info.get(&cl).map(|i| i.kind), Some(1), "Deferred<F: FnMut()>(|| ()) must infer FnMut");
+        let (_, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
     }
 }

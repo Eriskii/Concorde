@@ -452,6 +452,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             return r;
         }
         // (The references the plain lowering logged stay: the same, in the same order, `refs.rs`.)
+        m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
         (m.n_ops, m.n_blocks, m.bound_words) = saved;
         cx.colour_retry = true;
         let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -461,6 +462,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         match rc {
             Ok(Ok(())) => Ok(()),
             _ => {
+                m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid))
             }
@@ -488,6 +490,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 if !out_of_reach || cx.small_reserve > 0 {
                     std::panic::resume_unwind(p);
                 }
+                m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 // The reserve is for this function only: it must not outlive the retry, even when the retry panics (a
                 // reserve left behind put every later function of the shard's slots out of reach).
@@ -607,13 +610,14 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             self.colour_finish()?;
         } else if self.coro.is_some() {
             self.coro_finish()?;
-        } else if !self.cx.ceval.mode {
-            let allow_dead_d = self.cx.small_reserve == 0;
-            if self.cx.is_pm_host {
-                crate::peephole::optimize_fn(self.b.m, self.b.first_op(), self.init_blk.0 as usize, allow_dead_d);
-            } else if allow_dead_d {
-                crate::peephole::mark_dead_adjacent_fast(self.b.m, self.b.first_op(), self.init_blk.0 as usize);
-            }
+        } else if !self.cx.ceval.mode && self.cx.small_reserve == 0 && !self.b.needs_far() {
+            crate::peephole::optimize_fn(
+                &mut self.cx.peephole,
+                self.b.m,
+                self.b.first_op(),
+                self.b.first_block(),
+                self.cx.is_pm_host,
+            );
         }
         self.b.finish();
         Ok(())

@@ -490,7 +490,7 @@ pub(crate) fn measured(
     prior: concorde_codegen::ir::Measured,
     own: concorde_codegen::ir::Measured,
 ) -> concorde_codegen::ir::Measured {
-    use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, REF_DATA};
+    use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, REF_DATA, REF_TLV};
     use concorde_codegen::opcodes::*;
     let ops = m.ops();
     let (lo, hi) = (prior.hi, own.lo);
@@ -515,6 +515,7 @@ pub(crate) fn measured(
             match op.code {
                 OP_CALL | OP_TAILCALL | OP_FUNCADDR => mine.push(op.a),
                 OP_GLOBALADDR if op.flags & 7 == 0 => mine.push(REF_DATA | op.a),
+                OP_TLSADDR => mine.push(REF_TLV | op.a),
                 _ => {}
             }
             words += stencils.op_words(op);

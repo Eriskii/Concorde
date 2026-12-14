@@ -28,7 +28,7 @@ impl Chk<'_> {
         let go = self.g(bi, o);
         let ok = match b.kind[o as usize] {
             k::E_BLOCK => {
-                b.fl(o) & (k::F_TRY | k::F_CONST) == 0
+                b.fl(o) & k::F_TRY == 0
                     && Self::coro_block_flavor(b, o).is_none()
                     && b.kid_list(o).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
             }
@@ -82,7 +82,7 @@ impl Chk<'_> {
         let mut root = b.unparen(g - base);
         for _ in 0..64 {
             if b.kind[root as usize] != k::E_BLOCK
-                || b.fl(root) & (k::F_TRY | k::F_CONST) != 0
+                || b.fl(root) & k::F_TRY != 0
                 || Self::coro_block_flavor(b, root).is_some()
             {
                 break;

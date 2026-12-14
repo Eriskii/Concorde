@@ -94,19 +94,23 @@ impl Chk<'_> {
             _ => 0,
         } | (full & concorde_ty::consts::fnh::VARIADIC);
         self.call_args(bi, g, args, &ins[1..], out, hdr);
-        self.args_wait_for_selection(n0, n1);
-        let _ = tk::INFER;
+        self.args_wait_for_selection(n0, n1, ins[0]);
         self.callee.insert(g, Callee { def: item, args: fargs });
         Fire::Done
     }
 
-    /// An argument whose formal type is a parameter of the method that one of its obligations names as a trait
-    /// argument (`fn join<Separator>(&self, sep: Separator) where Self: Join<Separator>`) waits in phase 0 for the
-    /// obligation's selection to decide it, then coerces (rustc selects the pending obligations before it checks the
-    /// arguments): `als.join(&val_sep)` with `val_sep: String` on a `Vec<String>` whose element type a later round
-    /// decides is `Join<&str>`, and `&String` deref-coerces (clap's `HelpTemplate::spec_vals`). `n0..n1` are the
-    /// method's obligations, the coercion sites follow them.
-    fn args_wait_for_selection(&mut self, n0: usize, n1: usize) {
+    /// An argument whose formal type is an unresolved variable `?T` that either a non-`&mut` receiver (`ins[0]`, e.g.
+    /// `Option::<&[u8]>::unwrap_or(&[])` in object's ELF `imports`, when the argument is an array ref that may unsize)
+    /// or one of the method's obligations names as a trait argument (`fn join<Separator>(&self, sep: Separator) where
+    /// Self: Join<Separator>`) waits in phase 0 for the receiver or obligation's selection to decide `?T`, then coerces
+    /// (`n0..n1` are the method's obligations, the coercion sites follow them).
+    ///
+    /// Note: `&mut self` receivers (`Vec::push(&mut self, v)`) are intentionally excluded because a local container's
+    /// element type `?T` is decided by its first `push` argument, not by the receiver (`logos-codegen`
+    /// `fragments.push(&str)` followed by `fragments.push(&String)`).
+    fn args_wait_for_selection(&mut self, n0: usize, n1: usize, recv_in: u32) {
+        let r = self.shallow(recv_in);
+        let recv_is_mut = self.kind(r) == tk::REF_MUT;
         for j in n1..self.pend.len() {
             let q = self.pend[j];
             if q.kind != pk::COERCE || q.c != crate::cx::cm::PLAIN {
@@ -116,10 +120,13 @@ impl Chk<'_> {
             if !self.is_unresolved_var(to) {
                 continue;
             }
-            let named = (n0..n1).any(|k| {
-                let o = self.pend[k];
-                o.kind == pk::OBLIG && self.list(o.b).into_iter().skip(1).any(|x| self.shallow(x) == to)
-            });
+            let Some((v, _)) = self.s.tcx.as_infer(to) else { continue };
+            let recv_decides = !recv_is_mut && self.is_array_ref(q.a) && self.mentions_var(recv_in, v);
+            let named = recv_decides
+                || (n0..n1).any(|k| {
+                    let o = self.pend[k];
+                    o.kind == pk::OBLIG && self.list(o.b).into_iter().skip(1).any(|x| self.shallow(x) == to)
+                });
             if named {
                 self.pend[j].c = crate::cx::cm::DECIDED_EARLIER;
             }

@@ -358,7 +358,7 @@ fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u3
         RawSlice::new(aux_v.as_mut_ptr(), n),
     );
     let t = &ex.toks;
-    const BLOCK: usize = 512;
+    const BLOCK: usize = 64;
     ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
         for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
             let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
@@ -400,7 +400,7 @@ fn gather(
         RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
     );
     let t = &ex.toks;
-    const BLOCK: usize = 512;
+    const BLOCK: usize = 64;
     ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
         for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
             let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
@@ -555,7 +555,7 @@ impl<'a> Part<'a> {
 }
 
 /// Nodes per unit of work of `Part::blocks`.
-const BLOCKS_RANGE: usize = 1 << 16;
+const BLOCKS_RANGE: usize = 1 << 13;
 
 /// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces; `blk`:
 /// each part's `Part::blocks`), with token indices moved to the staged range, root parents linked directly to
@@ -587,7 +587,7 @@ fn assemble(
     let roots_out = RawSlice::new(first_roots.as_mut_ptr(), src.len());
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
-    const BLOCK: usize = 256;
+    const BLOCK: usize = 64;
     ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
         for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
             let (w, p) = src[i];

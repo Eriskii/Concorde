@@ -6,6 +6,7 @@
 //! 16-aligned. Chain format `DYLD_CHAINED_PTR_64`, stride 4, one chain per 16 KiB page, sorted by offset.
 
 use crate::ir::{ModuleBuf, Reloc, RelocTarget};
+use crate::strip::{Funcs, tlv_ranges};
 
 pub const PAGE: u32 = 0x4000;
 pub const TLV_DESC: u32 = 24;
@@ -58,7 +59,7 @@ fn align16(v: u32) -> u32 {
     (v + 15) & !15
 }
 
-pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>) -> DataPlan {
+pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> DataPlan {
     let data_len = align16(m.data.len() as u32);
     let n_tlv = m.tlvs.len() as u32;
     let tvars_off = data_len;
@@ -71,10 +72,48 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>) -> DataPlan {
     let mut bytes = vec![0u8; total as usize];
     bytes[..m.data.len()].copy_from_slice(&m.data);
     bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()].copy_from_slice(&m.tdata);
+    // Prune rebase relocations inside dead-stripped data items and dead-stripped TLVs when `funcs` carries liveness.
+    let items = &m.data_items;
+    let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
+    let prune_items = !items.is_empty() && item_live.len() == items.len();
+    let item_dead = |o: u32| -> bool {
+        if !prune_items {
+            return false;
+        }
+        let Some(i) = items.partition_point(|x| x.0 <= o).checked_sub(1) else {
+            return false;
+        };
+        o < items[i].0 + items[i].1 && !item_live[i]
+    };
+    let tlv_live = funcs.map_or(&[][..], |f| &f.tlv_live[..]);
+    let tlv_spans: Vec<(u32, u32, usize)> =
+        if !m.tdata_relocs.is_empty() && !m.tlvs.is_empty() && tlv_live.len() == m.tlvs.len() {
+            tlv_ranges(m)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (lo, hi))| (lo < hi).then_some((lo, hi, i)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let tlv_dead = |o: u32| -> bool {
+        if tlv_spans.is_empty() {
+            return false;
+        }
+        let Some(k) = tlv_spans.partition_point(|x| x.0 <= o).checked_sub(1) else {
+            return false;
+        };
+        o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
+    };
     // (offset, is_rebase, index)
     // The template's pointers are rebases like the data image's (index past `m.relocs`).
-    let all: Vec<Reloc> =
-        m.relocs.iter().copied().chain(m.tdata_relocs.iter().map(|r| Reloc { at: tdata_off + r.at, ..*r })).collect();
+    let all: Vec<Reloc> = m
+        .relocs
+        .iter()
+        .copied()
+        .filter(|r| !item_dead(r.at))
+        .chain(m.tdata_relocs.iter().filter(|r| !tlv_dead(r.at)).map(|r| Reloc { at: tdata_off + r.at, ..*r }))
+        .collect();
     let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());
     fx.extend(all.iter().enumerate().map(|(i, r)| (r.at, true, i)));
     fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));

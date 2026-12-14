@@ -24,7 +24,13 @@ kernel void cg_measure(
     uint w;
     if (op.code == OP_CONST) {
         w = op_words(blob, op);
-        if (can_next && can_skip_store(blob, op, ops[gid + 1u])) {
+        uint mov_d = fill_d_mov(blob, op);
+        bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+            || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+        if (mov_d != 0u) {
+            w += 1u;
+        }
+        if (skip_st) {
             w -= 1u;
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
@@ -38,10 +44,16 @@ kernel void cg_measure(
             w = stencil_words(blob, id);
             bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
                 && ((dims.y & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+            uint mov_d = fill_d_mov(blob, op);
+            bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+                || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
             if (can_prev && can_forward(blob, ops[gid - 1u], op, id)) {
                 w -= 1u;
             }
-            if (can_next && can_skip_store(blob, op, ops[gid + 1u])) {
+            if (mov_d != 0u) {
+                w += 1u;
+            }
+            if (skip_st) {
                 w -= 1u;
             }
         }

@@ -87,12 +87,88 @@ pub fn dump_with_items<'a>(
     items: &[(&str, String, String)],
 ) -> Dump<'a> {
     let mut dump = Dump::new(corpus, resolved, lowered, Default::default());
+    if items.is_empty() {
+        return dump;
+    }
     // The span join reads defs and spans only (no paths), so the overrides go into the same dump.
     let mut overrides = std::collections::HashMap::new();
+    let p = &corpus.parsed;
+    let has_exp = p.paths.last().is_some_and(|x| x.as_os_str() == "<expansion>");
+    let n_files = if has_exp { p.paths.len().saturating_sub(1) } else { p.paths.len() };
+    let starts = &p.file_start[..n_files.min(p.file_start.len())];
+    let base_len = if has_exp {
+        p.file_start.get(n_files).copied().unwrap_or(0)
+    } else {
+        p.file_start.last().copied().unwrap_or(u32::MAX)
+    };
+    let (tok_hi, lex_lo, lex_hi) =
+        (p.ast.tok_hi.as_slice(), p.lex.lo.as_slice(), p.lex.hi.as_slice());
+    let n_toks = lex_hi.len();
     for (krate, text, strip) in items {
         let oi = OracleItems::parse(text);
         if let Some(c) = corpus.specs.iter().position(|c| c.name == *krate) {
-            overrides.extend(dump.join_paths(&oi, c as u32, strip));
+            let c_id = c as u32;
+            overrides.extend(dump.join_paths(&oi, c_id, strip));
+            // Also adopt rustc's path overrides for named items whose DefPath carries a disambiguator
+            // (`ForceResult::Leaf#1`, colliding with a type parameter of the same name) or an enclosing
+            // anonymous const block (`Swizzle::concat_swizzle::{constant#0}::SimdShuffleIdx`). Locate by
+            // source byte offset (`file_start`) so body-parsed inner items match their original file spans too.
+            let mut special: concorde_cpu::FxMap<&str, Vec<(&str, &str)>> = concorde_cpu::FxMap::default();
+            for (span, entries) in &oi.by_span {
+                for (path, kind) in entries {
+                    if matches!(kind.as_str(), "variant" | "struct" | "enum" | "union")
+                        && (path.contains("{constant#")
+                            || path.split("::").any(|seg| !seg.starts_with('{') && seg.contains('#')))
+                    {
+                        special.entry(span.as_str()).or_default().push((path.as_str(), kind.as_str()));
+                    }
+                }
+            }
+            if special.is_empty() {
+                continue;
+            }
+            let span_key_bytes = |t0: usize, t1: usize| -> Option<String> {
+                if t0 >= t1 || t1 > n_toks {
+                    return None;
+                }
+                let (b0, b1) = (lex_lo[t0], lex_hi[t1 - 1]);
+                if b0 >= base_len || b1 > base_len || b0 >= b1 {
+                    return None;
+                }
+                let f = starts.partition_point(|&s| s <= b0).checked_sub(1)?;
+                let file = p.paths[f]
+                    .to_string_lossy()
+                    .replace(strip.as_str(), "")
+                    .replace("library/core/src/../../", "library/");
+                Some(format!("{file}:{}-{}", b0 - starts[f], b1 - starts[f]))
+            };
+            for d in &dump.defs {
+                if d.krate != c_id || d.node == NONE {
+                    continue;
+                }
+                let want = match d.kind {
+                    dk::VARIANT => "variant",
+                    dk::STRUCT => "struct",
+                    dk::ENUM => "enum",
+                    dk::UNION => "union",
+                    _ => continue,
+                };
+                let t0 = dump.item_start_tok(d.node) as usize;
+                let t1 = tok_hi[d.node as usize] as usize;
+                let found = span_key_bytes(t0, t1)
+                    .and_then(|k| special.get(k.as_str()))
+                    .or_else(|| {
+                        (d.kind == dk::VARIANT && t0 + 1 < t1)
+                            .then(|| span_key_bytes(t0, t1 - 1))
+                            .flatten()
+                            .and_then(|k| special.get(k.as_str()))
+                    });
+                if let Some(cand) = found
+                    && let Some(&(path, _)) = cand.iter().find(|&&(_, k)| k == want)
+                {
+                    overrides.insert(d.id, path.to_string());
+                }
+            }
         }
     }
     dump.path_override = overrides;

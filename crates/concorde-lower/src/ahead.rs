@@ -21,12 +21,18 @@ impl Ahead {
     /// The modules of `shards` shards (with their initial op/block pages prefaulted off the critical path so shards
     /// don't contend on macOS `vm_map_lock` at `t = 0`) and the starting context's scratch.
     pub fn make(ctx: &concorde_gpu::MetalContext, shards: usize) -> Ahead {
+        Self::make_for(ctx, shards, 0)
+    }
+
+    /// Like `make`, sizing per-shard virtual capacities for a graph with `n_roots` roots (`shards::shard_caps_for`)
+    /// so multi-hundred-crate builds reuse all pre-allocated shard modules without reallocation.
+    pub fn make_for(ctx: &concorde_gpu::MetalContext, shards: usize, n_roots: usize) -> Ahead {
         const PAGE: usize = 16 << 10;
         const PREFAULT_OPS_BYTES: usize = 256 << 10;
         const PREFAULT_BLKS_BYTES: usize = 64 << 10;
         let _span = concorde_cpu::trace::span("lowering's shard modules and scratch (ahead)");
         let shard_modules = if shards > 1 {
-            let caps = crate::shards::shard_caps(1 << 14, shards);
+            let caps = crate::shards::shard_caps_for(1 << 14, shards, n_roots);
             (0..shards)
                 .map_while(|_| {
                     let mut m = ModuleBuf::new(ctx, caps).ok()?;

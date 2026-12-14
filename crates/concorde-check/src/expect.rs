@@ -52,7 +52,7 @@ impl Chk<'_> {
                     if blk == NONE || b.kind[blk as usize] != k::E_BLOCK {
                         return None;
                     }
-                    if b.fl(blk) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b, blk).is_some() {
+                    if b.fl(blk) & k::F_TRY != 0 || Self::coro_block_flavor(b, blk).is_some() {
                         return None;
                     }
                     let last = b
@@ -375,7 +375,7 @@ impl Chk<'_> {
                     let blk = b.parent[p as usize];
                     if blk == NONE
                         || b.kind[blk as usize] != k::E_BLOCK
-                        || b.fl(blk) & (k::F_TRY | k::F_CONST) != 0
+                        || b.fl(blk) & k::F_TRY != 0
                         || Self::coro_block_flavor(b, blk).is_some()
                     {
                         return false;
@@ -523,7 +523,7 @@ impl Chk<'_> {
         for _ in 0..64 {
             match b.kind[n as usize] {
                 k::E_CALL | k::E_METHOD => return true,
-                k::E_BLOCK if b.fl(n) & (k::F_TRY | k::F_CONST) == 0 && Self::coro_block_flavor(b, n).is_none() => {
+                k::E_BLOCK if b.fl(n) & k::F_TRY == 0 && Self::coro_block_flavor(b, n).is_none() => {
                     match b.kid_list(n).last() {
                         Some(&s) if b.kind[s as usize] == k::STMT_EXPR => n = b.unparen(b.kid_list(s)[0]),
                         _ => return false,
@@ -560,9 +560,9 @@ impl Chk<'_> {
             k::E_MATCH => b.kid_list(e).len() > 1,
             // Without a `break` a `loop` is `!`, which coerces to anything.
             k::E_LOOP => self.has_break[ge as usize],
-            // A plain or labeled block (not a coroutine, `try` or `const` one): a labeled one coerces its tail anyway.
+            // A plain, `const`, or labeled block (not a coroutine or `try` one): a labeled one coerces its tail anyway.
             k::E_BLOCK => {
-                if b.fl(e) & (k::F_TRY | k::F_CONST) != 0 || Self::coro_block_flavor(b, e).is_some() {
+                if b.fl(e) & k::F_TRY != 0 || Self::coro_block_flavor(b, e).is_some() {
                     return;
                 }
                 self.tail_coerce[ge as usize] = true;

@@ -308,6 +308,13 @@ impl Expander {
         syn: &mut dyn FragParser,
         mut backend: Option<&mut dyn RuleBackend>,
     ) -> Result<Option<RoundStats>, String> {
+        if self.pending.is_empty()
+            && self.derive_pending.is_empty()
+            && self.attr_pending.is_empty()
+            && self.unlinked.is_empty()
+        {
+            return Ok(None);
+        }
         let t0 = std::time::Instant::now();
         let calls = std::mem::take(&mut self.pending);
         let derives = std::mem::take(&mut self.derive_pending);

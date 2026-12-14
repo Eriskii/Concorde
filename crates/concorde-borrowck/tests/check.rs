@@ -270,7 +270,9 @@ mod e2e {
         d_box: u32,
         d_copy: u32,
         d_none: u32,
+        d_static: u32,
         ty_unit: u32,
+        ty_bool: u32,
         ty_i32: u32,
         ty_usize: u32,
         ty_ref_i32: u32,
@@ -290,6 +292,8 @@ mod e2e {
         ty_manually_drop_noncopy: u32,
         ty_arr_noncopy_2: u32,
         ty_arr_i32_2: u32,
+        ty_ref_arr_i32_2: u32,
+        ty_ref_slice_i32: u32,
         ty_arr_i32_0: u32,
         ty_ref_arr_i32_0: u32,
         ty_ref_mut_arr_i32_0: u32,
@@ -374,6 +378,7 @@ mod e2e {
             let d_md_f0 = add_def(&mut w, dk::FIELD, d_md, u32::MAX);
             let d_option = add_def(&mut w, dk::ENUM, 0, u32::MAX);
             let d_none = add_def(&mut w, dk::VARIANT, d_option, u32::MAX);
+            let d_static = add_def(&mut w, dk::STATIC, 0, u32::MAX);
             let d_impl_drop_adt = add_def(&mut w, dk::IMPL, 0, u32::MAX);
             let d_impl_drop_box = add_def(&mut w, dk::IMPL, 0, u32::MAX);
 
@@ -382,6 +387,7 @@ mod e2e {
 
             let empty_list = tcx.intern_list(&[]);
             let ty_unit = tcx.mk(tk::TUPLE, empty_list, 0);
+            let ty_bool = tcx.mk(tk::BOOL, 0, 0);
             let ty_i32 = tcx.mk(tk::INT, 32, 0);
             let ty_usize = tcx.mk(tk::UINT, 64, 0);
             let ty_ref_i32 = tcx.mk(tk::REF, ty_i32, 0);
@@ -408,6 +414,9 @@ mod e2e {
             let c0 = tcx.intern_list(&[ck::VALUE, ty_usize, 0, 0]);
             let ty_arr_noncopy_2 = tcx.mk(tk::ARRAY, ty_noncopy, c2);
             let ty_arr_i32_2 = tcx.mk(tk::ARRAY, ty_i32, c2);
+            let ty_ref_arr_i32_2 = tcx.mk(tk::REF, ty_arr_i32_2, 0);
+            let ty_slice_i32 = tcx.mk(tk::SLICE, ty_i32, 0);
+            let ty_ref_slice_i32 = tcx.mk(tk::REF, ty_slice_i32, 0);
             let ty_arr_i32_0 = tcx.mk(tk::ARRAY, ty_i32, c0);
             let ty_ref_arr_i32_0 = tcx.mk(tk::REF, ty_arr_i32_0, 0);
             let ty_ref_mut_arr_i32_0 = tcx.mk(tk::REF_MUT, ty_arr_i32_0, 0);
@@ -468,7 +477,9 @@ mod e2e {
                 d_box,
                 d_copy,
                 d_none,
+                d_static,
                 ty_unit,
+                ty_bool,
                 ty_i32,
                 ty_usize,
                 ty_ref_i32,
@@ -488,6 +499,8 @@ mod e2e {
                 ty_manually_drop_noncopy,
                 ty_arr_noncopy_2,
                 ty_arr_i32_2,
+                ty_ref_arr_i32_2,
+                ty_ref_slice_i32,
                 ty_arr_i32_0,
                 ty_ref_arr_i32_0,
                 ty_ref_mut_arr_i32_0,
@@ -1385,6 +1398,319 @@ mod e2e {
         a.close(st_out);
         a.close(asm_blk);
         a.local_path(blk, y, env.ty_i32);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn e0515_e0716_array_unsize_and_promotion_fixes() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. Negative (array-ref method receiver `[Deref, Unsize, Borrow]`):
+        //    `fn(a: &[i32; 2]) -> &[i32] { a.as_ref() }` -> ok (no false E0515).
+        let mut a = Ast::new(env.fn_body, env.ty_ref_slice_i32);
+        let arr_ref = a.add_param(env.ty_ref_arr_i32_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_slice_i32);
+        let meth = a.push(k::E_METHOD, 0, 0, blk, env.ty_ref_slice_i32);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.local_path(meth, arr_ref, env.ty_ref_arr_i32_2);
+        a.tb.adj.insert(
+            recv,
+            vec![Adj::Deref { overloaded: false }, Adj::Unsize, Adj::Borrow { mutable: false }],
+        );
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 2. Negative (local array method receiver `[Unsize, Borrow]` in `let`):
+        //    `fn(arr: [i32; 2]) { let s = arr.as_ref(); consume_ref(s); }` -> ok (no false E0716).
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let arr = a.add_param(env.ty_arr_i32_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let s = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_slice_i32);
+        a.tb.pexp[s as usize] = env.ty_ref_slice_i32;
+        a.tb.bm[s as usize] = 0;
+        let meth = a.push(k::E_METHOD, 0, 0, st, env.ty_ref_slice_i32);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.local_path(meth, arr, env.ty_arr_i32_2);
+        a.tb.adj.insert(recv, vec![Adj::Unsize, Adj::Borrow { mutable: false }]);
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(st);
+        let use_st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let call = a.push(k::E_CALL, 0, 0, use_st, env.ty_unit);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+        a.local_path(call, s, env.ty_ref_slice_i32);
+        a.close(call);
+        a.close(use_st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 3. Positive (returning slice borrowed from owned local array):
+        //    `fn(arr: [i32; 2]) -> &[i32] { arr.as_ref() }` -> E0515.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_slice_i32);
+        let arr = a.add_param(env.ty_arr_i32_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_slice_i32);
+        let meth = a.push(k::E_METHOD, 0, 0, blk, env.ty_ref_slice_i32);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.local_path(meth, arr, env.ty_arr_i32_2);
+        a.tb.adj.insert(recv, vec![Adj::Unsize, Adj::Borrow { mutable: false }]);
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![515]);
+
+        // 4. Negative (promoted array referencing static): `fn() -> &[&i32] { &[&STATIC] }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_slice_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_slice_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_slice_i32);
+        let arr = a.push(k::E_ARRAY, 0, 0, rf, env.ty_arr_i32_2);
+        let rf_st = a.push(k::E_REF, 0, 0, arr, env.ty_ref_i32);
+        let st_path = a.push(k::E_PATH, 0, 1, rf_st, env.ty_i32);
+        a.tb.body.res[st_path as usize] = res::def(env.d_static);
+        a.close(rf_st);
+        a.close(arr);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 5. Negative (promoted constant block `&{ 42 }`) vs Positive (`&{ let x = 42; x }`):
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        let inner = a.push(k::E_BLOCK, 0, 0, rf, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, inner, env.ty_i32);
+        a.close(inner);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        let inner = a.push(k::E_BLOCK, 0, 0, rf, env.ty_i32);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, inner, 0);
+        let x = a.push(k::PAT_IDENT, 0, 2, st, env.ty_i32);
+        a.tb.pexp[x as usize] = env.ty_i32;
+        a.tb.bm[x as usize] = 0;
+        a.push(k::E_LIT, 0, 0, st, env.ty_i32);
+        a.close(st);
+        a.local_path(inner, x, env.ty_i32);
+        a.close(inner);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![515]);
+
+        // 6. Negative (promoted non-capturing closure `&|| {}`): ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        a.push(k::E_CLOSURE, 0, 0, rf, env.ty_unit);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 7. Negative (mutable local array method receiver `[Deref(false), Unsize, Borrow(true)]`, e.g. `fds.as_mut_ptr()`):
+        //    `fn(mut fds: [i32; 2]) { let s = fds.as_ref(); consume_ref(s); }` -> ok (no false E0596/E0716).
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let ps = a.push(k::PARAMS, 0, 0, 0, 0);
+        let p = a.push(k::PARAM, 0, 0, ps, 0);
+        let fds = a.push(k::PAT_IDENT, k::F_PAT_MUT, 1, p, env.ty_arr_i32_2);
+        a.tb.pexp[fds as usize] = env.ty_arr_i32_2;
+        a.tb.bm[fds as usize] = 0;
+        a.close(p);
+        a.close(ps);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let s = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_slice_i32);
+        a.tb.pexp[s as usize] = env.ty_ref_slice_i32;
+        a.tb.bm[s as usize] = 0;
+        let meth = a.push(k::E_METHOD, 0, 0, st, env.ty_ref_slice_i32);
+        a.tb.callee.insert(meth, (env.fn_as_ref, vec![]));
+        let recv = a.local_path(meth, fds, env.ty_arr_i32_2);
+        a.tb.adj.insert(
+            recv,
+            vec![Adj::Deref { overloaded: false }, Adj::Unsize, Adj::Borrow { mutable: true }],
+        );
+        a.push(k::PATH_SEG, 0, 3, meth, 0);
+        a.close(meth);
+        a.close(st);
+        let use_st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let call = a.push(k::E_CALL, 0, 0, use_st, env.ty_unit);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+        a.local_path(call, s, env.ty_ref_slice_i32);
+        a.close(call);
+        a.close(use_st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 8. Negative (promoted mutable empty slice index `&mut [][..]`, e.g. `default_read_vectored`):
+        //    `fn() { let buf = id_ref(&mut [][..]); consume_ref(buf); }` -> ok (no false E0716).
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let buf = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_slice_i32);
+        a.tb.pexp[buf as usize] = env.ty_ref_slice_i32;
+        a.tb.bm[buf as usize] = 0;
+        let call = a.push(k::E_CALL, 0, 0, st, env.ty_ref_slice_i32);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_id_ref);
+        let rf = a.push(k::E_REF, k::F_REF_MUT, 0, call, env.ty_ref_slice_i32);
+        let idx = a.push(k::E_INDEX, 0, 0, rf, env.ty_ref_slice_i32);
+        let arr = a.push(k::E_ARRAY, 0, 0, idx, env.ty_arr_i32_0);
+        a.close(arr);
+        a.push(k::E_RANGE, 0, 0, idx, env.ty_unit);
+        a.close(idx);
+        a.close(rf);
+        a.close(call);
+        a.close(st);
+        let use_st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+        let call2 = a.push(k::E_CALL, 0, 0, use_st, env.ty_unit);
+        let callee2 = a.push(k::E_PATH, 0, 1, call2, 0);
+        a.tb.body.res[callee2 as usize] = res::def(env.fn_consume_ref);
+        a.local_path(call2, buf, env.ty_ref_slice_i32);
+        a.close(call2);
+        a.close(use_st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn e0716_let_extension_deref_index_if_match_and_super_let() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        let push_use_stmt = |a: &mut Ast, blk: u32, var: u32, var_ty: u32| {
+            let st = a.push(k::STMT_SEMI, 0, 0, blk, 0);
+            let call = a.push(k::E_CALL, 0, 0, st, env.ty_unit);
+            let callee = a.push(k::E_PATH, 0, 1, call, 0);
+            a.tb.body.res[callee as usize] = res::def(env.fn_consume_ref);
+            a.local_path(call, var, var_ty);
+            a.close(call);
+            a.close(st);
+        };
+
+        // 1. Negative (overloaded deref under `&` in `let`): `let r = &*make_deref(); consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[r as usize] = env.ty_ref_noncopy;
+        a.tb.bm[r as usize] = 0;
+        let rf = a.push(k::E_REF, 0, 0, st, env.ty_ref_noncopy);
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, rf, env.ty_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, deref, env.ty_deref_wrap);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(deref);
+        a.close(rf);
+        a.close(st);
+        push_use_stmt(&mut a, blk, r, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 2. Negative (overloaded index under `&` in `let`): `let r = &make_deref()[0]; consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[r as usize] = env.ty_ref_noncopy;
+        a.tb.bm[r as usize] = 0;
+        let rf = a.push(k::E_REF, 0, 0, st, env.ty_ref_noncopy);
+        let idx = a.push(k::E_INDEX, 0, 0, rf, env.ty_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, idx, env.ty_deref_wrap);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.push(k::E_LIT, 0, 0, idx, env.ty_usize);
+        a.close(idx);
+        a.close(rf);
+        a.close(st);
+        push_use_stmt(&mut a, blk, r, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 3. Negative (`if` branches in `let`): `let r = if c { &make_noncopy() } else { &make_noncopy() };` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let c = a.add_param(env.ty_bool);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[r as usize] = env.ty_ref_noncopy;
+        a.tb.bm[r as usize] = 0;
+        let eif = a.push(k::E_IF, k::F_HAS_ELSE, 0, st, env.ty_ref_noncopy);
+        a.local_path(eif, c, env.ty_bool);
+        for _ in 0..2 {
+            let b = a.push(k::E_BLOCK, 0, 0, eif, env.ty_ref_noncopy);
+            let rf = a.push(k::E_REF, 0, 0, b, env.ty_ref_noncopy);
+            let mk = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+            let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+            a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+            a.close(mk);
+            a.close(rf);
+            a.close(b);
+        }
+        a.close(eif);
+        a.close(st);
+        push_use_stmt(&mut a, blk, r, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 4. Negative (`match` arm in `let`): `let r = match x { _ => &make_noncopy() }; consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[r as usize] = env.ty_ref_noncopy;
+        a.tb.bm[r as usize] = 0;
+        let m = a.push(k::E_MATCH, 0, 0, st, env.ty_ref_noncopy);
+        a.local_path(m, x, env.ty_i32);
+        let arm = a.push(k::ARM, 0, 0, m, 0);
+        a.push(k::PAT_WILD, 0, 0, arm, env.ty_i32);
+        let rf = a.push(k::E_REF, 0, 0, arm, env.ty_ref_noncopy);
+        let mk = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(rf);
+        a.close(arm);
+        a.close(m);
+        a.close(st);
+        push_use_stmt(&mut a, blk, r, env.ty_ref_noncopy);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 5. Negative (`super let` inside block, e.g. `pin!`):
+        //    `let r = { super let x = make_noncopy(); &x }; consume_ref(r);` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let r = a.push(k::PAT_IDENT, 0, 2, st, env.ty_ref_noncopy);
+        a.tb.pexp[r as usize] = env.ty_ref_noncopy;
+        a.tb.bm[r as usize] = 0;
+        let inner = a.push(k::E_BLOCK, 0, 0, st, env.ty_ref_noncopy);
+        let sup = a.push(k::STMT_LET, k::F_LET_INIT | k::F_SUPER, 0, inner, 0);
+        let x = a.push(k::PAT_IDENT, 0, 3, sup, env.ty_noncopy);
+        a.tb.pexp[x as usize] = env.ty_noncopy;
+        a.tb.bm[x as usize] = 0;
+        let mk = a.push(k::E_CALL, 0, 0, sup, env.ty_noncopy);
+        let mk_fn = a.push(k::E_PATH, 0, 1, mk, 0);
+        a.tb.body.res[mk_fn as usize] = res::def(env.fn_make_noncopy);
+        a.close(mk);
+        a.close(sup);
+        let rf = a.push(k::E_REF, 0, 0, inner, env.ty_ref_noncopy);
+        a.local_path(rf, x, env.ty_noncopy);
+        a.close(rf);
+        a.close(inner);
+        a.close(st);
+        push_use_stmt(&mut a, blk, r, env.ty_ref_noncopy);
         a.close(blk);
         assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
     }

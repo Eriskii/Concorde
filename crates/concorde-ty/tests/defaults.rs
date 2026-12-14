@@ -43,9 +43,13 @@ pub struct DelimitedVec<T, D, P = Opt, const MIN: usize = 0, const MAX: usize = 
 pub type CommaDelimitedVec<T, P = Opt, const MIN: usize = 0, const MAX: usize = { usize::MAX }> = DelimitedVec<T, Comma, P, MIN, MAX>;
 pub struct RangedU8<const MIN: u8, const MAX: u8> {}
 pub struct RangedI8<const MIN: i8, const MAX: i8> {}
+pub struct RangedU128<const MIN: u128, const MAX: u128> {}
+pub struct RangedI128<const MIN: i128, const MAX: i128> {}
 pub fn unsynn_default(x: CommaDelimitedVec<u32>) {}
 pub fn deranged_u8(x: RangedU8<1, { u8::MAX }>) {}
 pub fn deranged_i8(x: RangedI8<{ i8::MIN }, { i8::MAX }>) {}
+pub fn deranged_u128(x: RangedU128<1, { u128::MAX }>) {}
+pub fn deranged_i128(x: RangedI128<{ i128::MIN }, { i128::MAX }>) {}
 "#;
 
 #[test]
@@ -84,6 +88,11 @@ fn defaults_read_the_use_sites_arguments() {
         ),
         ("deranged_u8", "fn(defaults::RangedU8<1, 255>)"),
         ("deranged_i8", "fn(defaults::RangedI8<18446744073709551488, 127>)"),
+        ("deranged_u128", "fn(defaults::RangedU128<1, 340282366920938463463374607431768211455>)"),
+        (
+            "deranged_i128",
+            "fn(defaults::RangedI128<170141183460469231731687303715884105728, 170141183460469231731687303715884105727>)",
+        ),
     ];
     for (name, ty) in want {
         let line = sig(name);

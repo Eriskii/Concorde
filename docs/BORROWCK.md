@@ -76,16 +76,18 @@ fuel (`flow::solve`), each 64-fact word an independent problem: the shape of the
 
 ## Error codes
 
-E0499, E0502, E0503, E0505, E0506 (conflicting accesses), E0382 / E0381 (use of a moved or uninitialized value,
-including constant-index array element move paths), E0384 (an immutable local assigned twice), E0596 / E0594 (a mutable
-borrow of or an assignment to an immutable place), E0597 (a local dead while borrowed), E0515 (a returned value holding
-a loan of a local or a non-promoted temporary, respecting rvalue static promotion), E0716 (a non-promoted, non-extended
-statement temporary dropped at `;` while still borrowed, respecting Rust temporary lifetime extension in `let`
-initializers), E0507 (a move out of data behind a reference), E0508 (a non-`Copy` move out of an array or slice by
-index), E0509 (a non-`Copy` move out of a type implementing `Drop`, exempting `Box<T>`). Primary spans are rustc's: the
-conflicting access, the use after the move, the borrow of a value that does not live long enough. Not modelled: closure
-and coroutine bodies, regions of the signature against the body (E0521, E0621, lifetime errors), E0373, match guards'
-fake borrows, union field overlap.
+E0499, E0502, E0503, E0505 (cannot move out of a borrowed place while a conflicting loan is live in NLL, exempting
+disjoint fields and loans whose last use precedes the move), E0506 (conflicting accesses), E0382 / E0381 (use of a
+moved or uninitialized value, including constant-index array element move paths), E0384 (an immutable local assigned
+twice), E0596 / E0594 (a mutable borrow of or an assignment to an immutable place), E0597 (a local dead while
+borrowed), E0515 (a returned value holding a loan of a local or a non-promoted temporary, respecting rvalue static
+promotion), E0716 (a non-promoted, non-extended statement temporary dropped at `;` while still borrowed, respecting Rust
+temporary lifetime extension in `let` initializers), E0507 (a non-`Copy` move out of data behind `&`, `&mut`, or
+overloaded `Deref`, exempting `Box<T>`, raw pointers, reborrows, `Copy` types, and by-ref pattern bindings), E0508 (a
+non-`Copy` move out of an array or slice by index), E0509 (a non-`Copy` move out of a type implementing `Drop`,
+exempting `Box<T>`). Primary spans are rustc's: the conflicting access, the use after the move, the borrow of a value
+that does not live long enough. Not modelled: closure and coroutine bodies, regions of the signature against the body
+(E0521, E0621, lifetime errors), E0373, match guards' fake borrows, union field overlap.
 
 ## The GPU (`gpu.rs`, `shaders/bck.metal`, `batch.rs`)
 

@@ -396,7 +396,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let t = Instant::now();
     let span = trace::span("front: adapt");
     let mut map = CrateMap::new(&ld);
-    let mut ex = adapt::expander(&ld, &map);
+    let mut ex = adapt::expander_with_cap(&ld, &map, ld.n_tokens * g.toks.0 / 10 + (1 << 16), est);
     adapt::link_empty_roots(&mut ld, &map, &ex);
     configure(opts, &map, &mut ex, beside);
     // A world shared with the host: the program's crates start after the host's root (expander ids).

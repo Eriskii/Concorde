@@ -49,23 +49,31 @@ impl CrateMap {
 
 /// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started).
 pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
+    expander_with_cap(ld, map, ld.n_tokens * 2, ld.n_nodes * 2)
+}
+
+/// Like [`expander`], reserving virtual capacity for `tok_cap` tokens and `node_cap` arena nodes up front so body
+/// staging and parsing never trigger multi-hundred-megabyte serial `Vec` reallocations.
+pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: usize) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
+    let tok_cap = tok_cap.max(n);
+    let node_cap = node_cap.max(na);
     let mut tasks = vec![];
-    let kind = upload::pending(ld.kind(), n * 2, &mut tasks);
-    let flags = upload::pending(ld.flags(), n * 2, &mut tasks);
-    let lo = upload::pending(ld.lo(), n * 2, &mut tasks);
-    let hi = upload::pending(ld.hi(), n * 2, &mut tasks);
-    let aux = upload::pending(ld.aux(), n * 2, &mut tasks);
+    let kind = upload::pending(ld.kind(), tok_cap, &mut tasks);
+    let flags = upload::pending(ld.flags(), tok_cap, &mut tasks);
+    let lo = upload::pending(ld.lo(), tok_cap, &mut tasks);
+    let hi = upload::pending(ld.hi(), tok_cap, &mut tasks);
+    let aux = upload::pending(ld.aux(), tok_cap, &mut tasks);
     let src_base = upload::pending(ld.src(), 0, &mut tasks);
     let arena_cols = [
-        upload::pending(ld.head(), na * 2, &mut tasks),
-        upload::pending(ld.parent(), na * 2, &mut tasks),
-        upload::pending(ld.size(), na * 2, &mut tasks),
-        upload::pending(ld.tok_lo(), na * 2, &mut tasks),
-        upload::pending(ld.tok_hi(), na * 2, &mut tasks),
-        upload::pending(ld.payload(), na * 2, &mut tasks),
+        upload::pending(ld.head(), node_cap, &mut tasks),
+        upload::pending(ld.parent(), node_cap, &mut tasks),
+        upload::pending(ld.size(), node_cap, &mut tasks),
+        upload::pending(ld.tok_lo(), node_cap, &mut tasks),
+        upload::pending(ld.tok_hi(), node_cap, &mut tasks),
+        upload::pending(ld.payload(), node_cap, &mut tasks),
     ];
-    let mut ctx = Vec::<u32>::with_capacity(n * 2);
+    let mut ctx = Vec::<u32>::with_capacity(tok_cap);
     let dst_ctx = upload::Dst(ctx.as_mut_ptr());
     for lo_i in (0..n).step_by(upload::CHUNK) {
         let len = (n - lo_i).min(upload::CHUNK);

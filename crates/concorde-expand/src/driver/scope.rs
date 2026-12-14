@@ -368,9 +368,22 @@ impl Expander {
         // A `use` of the name itself (`use proc_macro::quote;` for a `macro` item, which a bare name does not find in
         // a dependency: `exported`), after the renames.
         let bare = segs.len() == 1 && !global;
-        // So does a path into a crate (`futures::join!` is futures' `pub use futures_util::join;`, not the `join!` of
-        // core that a dependency's exports would give first).
-        let plain = if bare || rc.is_some() { plain } else { vec![] };
+        let mod_seg = (segs.len() >= 2).then(|| segs[segs.len() - 2].0);
+        let in_mod = |t: u32, seg: u32| -> bool {
+            let m = self.module_node(t);
+            (m != NONE && self.arena.payload[m as usize] == seg)
+                || (m == NONE && seg == concorde_lex::sym::KW_CRATE)
+        };
+        // Follow plain `use` imports for bare calls, cross-crate paths (`futures::join!`), and local-module re-exports
+        // whose enclosing `mod` matches the preceding path segment (`bevy_utils`: `pub mod cfg { pub use
+        // bevy_platform::cfg::{alloc, std}; }`, then `cfg::alloc!`).
+        let plain = if bare || rc.is_some() {
+            plain
+        } else if let Some(seg) = mod_seg {
+            plain.into_iter().filter(|&t| in_mod(t, seg)).collect()
+        } else {
+            vec![]
+        };
         for t in renamed.into_iter().chain(plain) {
             if seen.contains(&t) || seen.len() >= 256 {
                 continue;
@@ -381,16 +394,20 @@ impl Expander {
                 return Some(m);
             }
         }
-        // Then the glob imports (`use proc_macro::*;` with `#![feature(proc_macro_quote)]`: `quote!` is
-        // proc_macro's), as `path::name`.
-        if bare {
+        // Then the glob imports (`use proc_macro::*;` for bare calls, or `pub mod cfg { pub(crate) use
+        // bevy_platform::cfg::*; }` for module-qualified calls like `cfg::arc!` / `crate::cfg::arc!`), as `path::name`.
+        if bare || mod_seg.is_some() {
+            let last_seg = *segs.last()?;
             for t in globs {
+                if !bare && !mod_seg.is_some_and(|seg| in_mod(t, seg)) {
+                    continue;
+                }
                 if seen.contains(&t) || seen.len() >= 256 {
                     continue;
                 }
                 seen.push(t);
                 let (mut path, glob) = self.use_path(t);
-                path.push(segs[0]);
+                path.push(last_seg);
                 if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None) {
                     return Some(m);
                 }

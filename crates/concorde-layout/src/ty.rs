@@ -180,7 +180,7 @@ impl<C: TyCx> LayoutCx<C> {
                 l.fields = FieldsShape::Arbitrary { offsets: vec![0], in_memory_order: vec![0] };
                 l
             }
-            Kind::Adt(adt) => self.adt(&adt)?,
+            Kind::Adt(adt) => self.adt(t, &adt)?,
             Kind::Bad(why) => return Err(LayoutError::Unsupported(why)),
         })
     }
@@ -189,10 +189,30 @@ impl<C: TyCx> LayoutCx<C> {
         tys.iter().map(|&t| self.layout_of(t)).collect()
     }
 
-    fn adt(&mut self, adt: &Adt<C::Ty>) -> R<Layout> {
+    fn adt(&mut self, t: C::Ty, adt: &Adt<C::Ty>) -> R<Layout> {
         let mut variants: Vec<Vec<L>> = Vec::with_capacity(adt.variants.len());
-        for v in &adt.variants {
-            variants.push(self.layouts(v)?);
+        for (vi, v) in adt.variants.iter().enumerate() {
+            let mut fs = Vec::with_capacity(v.len());
+            for (fi, &ft) in v.iter().enumerate() {
+                match self.layout_of(ft) {
+                    Ok(l) => fs.push(l),
+                    Err(LayoutError::Unsupported(why)) => {
+                        let why = if why.contains(" in field ") {
+                            why
+                        } else {
+                            let name = self.tcx.text(t);
+                            if adt.kind == AdtKind::Enum {
+                                format!("{why} in field {vi}.{fi} of {name}")
+                            } else {
+                                format!("{why} in field {fi} of {name}")
+                            }
+                        };
+                        return Err(LayoutError::Unsupported(why));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            variants.push(fs);
         }
         let repr = &adt.repr;
         if repr.scalable && adt.kind == AdtKind::Struct {

@@ -1040,7 +1040,13 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             self.sc.out.push('p');
             return;
         }
-        let (t, v) = (l[1], l[2] as u64 | (l[3] as u64) << 32);
+        let t = l[1];
+        let v128 = if l.len() >= 6 {
+            Some((l[2] as u128) | ((l[3] as u128) << 32) | ((l[4] as u128) << 64) | ((l[5] as u128) << 96))
+        } else {
+            None
+        };
+        let v = l[2] as u64 | (l[3] as u64) << 32;
         self.give(l);
         let k = self.cx.ent(t)[0];
         if !matches!(k, tk::INT | tk::UINT | tk::BOOL | tk::CHAR) {
@@ -1048,6 +1054,15 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             return;
         }
         self.ty(t);
+        if let Some(x) = v128 {
+            if k == tk::INT && (x as i128) < 0 {
+                self.sc.out.push('n');
+                let _ = write!(self.sc.out, "{:x}_", (x as i128).unsigned_abs());
+            } else {
+                let _ = write!(self.sc.out, "{x:x}_");
+            }
+            return;
+        }
         let mut v = v;
         if k == tk::INT {
             let bits = [8u32, 16, 32, 64, 128, 64].get(self.cx.ent(t)[1] as usize).copied().unwrap_or(64).min(64);

@@ -5,11 +5,11 @@
 //! into chunks, and worker threads fill them while the main thread splices (`overlapped`); the arena columns, which
 //! only exist after the splice, are filled by all threads at once (`par`).
 
-use crate::inputs::rebase;
 use concorde_expand::driver::Expander;
+use concorde_expand::tok::EXT_BASE;
 use concorde_gpu::{GpuBuffer, MetalContext, PendingBatch, ops};
-use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One chunk of a copy.
 pub type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
@@ -27,28 +27,31 @@ pub fn workers() -> usize {
     }
 }
 
-fn drain(q: &Mutex<VecDeque<Task<'_>>>) {
+fn drain(slots: &[Mutex<Option<Task<'_>>>], next: &AtomicUsize) {
     loop {
-        // The guard must not live through the task (a `while let` on the lock would serialize every task).
-        let t = q.lock().unwrap().pop_front();
-        match t {
-            Some(t) => t(),
-            None => break,
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= slots.len() {
+            break;
+        }
+        if let Some(t) = slots[i].lock().unwrap().take() {
+            t();
         }
     }
 }
 
 /// Runs `tasks` on worker threads while `main` runs on this thread; returns after both finished.
 pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
-    let n = workers().min(tasks.len());
-    let q = Mutex::new(VecDeque::from(tasks));
+    // Cap helper threads to 4 so copies saturate memory bandwidth without oversubscribing `ex.pool` during `splice`.
+    let n = workers().min(tasks.len()).min(4);
+    let slots: Vec<Mutex<Option<Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..n {
-            s.spawn(|| drain(&q));
+            s.spawn(|| drain(&slots, &next));
         }
         let r = main();
         // The main thread helps with what is left.
-        drain(&q);
+        drain(&slots, &next);
         r
     })
 }
@@ -162,8 +165,8 @@ impl TokBufs {
     /// The copies that fill the buffers from `ex` (tokens and sources must not change until they are done).
     pub fn tasks<'a>(&'a mut self, ex: &'a Expander) -> Vec<Task<'a>> {
         let mut t = vec![];
-        let base_len = self.base_len;
-        let re = move |x: u32| rebase(x, base_len);
+        let delta = self.base_len.wrapping_sub(EXT_BASE);
+        let re = move |x: u32| if x >= EXT_BASE && x != u32::MAX { x.wrapping_add(delta) } else { x };
         copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut t);
         copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut t);
         copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut t);

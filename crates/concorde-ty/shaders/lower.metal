@@ -286,6 +286,9 @@ kernel void ty_step_a(
             } else if (leaf.x == 4u) {
                 row[0] = CK_VALUE; row[1] = TY_BOOL; row[2] = leaf.y; row[3] = 0u;
                 req_list(s, 4u, 4u);
+            } else if (leaf.x == 5u) {
+                row[0] = CK_VALUE; row[1] = TY_UINT0 + 4u; row[2] = leaf.y; row[3] = leaf.z; row[4] = leaf.z; row[5] = leaf.w;
+                req_list(s, 6u, 4u);
             } else {
                 uint pn = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, node, leaf.y, fu) : NONE;
                 uint c = UNSET;

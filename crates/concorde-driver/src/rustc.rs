@@ -458,7 +458,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
                 });
                 written.push((p, "metadata"));
             }
-            let m = libs::manifest_of(&cfg, &ty).map_err(fail)?;
+            let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
+            let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
             let text = m.to_text();
             // The metadata first: what Cargo's pipelining waits for.
             written.sort_by_key(|w| w.1 != "metadata");
@@ -589,7 +590,8 @@ fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<
         features: vec![],
         cfgs: m.cfgs.clone(),
     });
-    let loader = concorde_load::Loader::new(if root_src.len() < 4096 { 1 } else { 2 })?;
+    // Single-threaded loader (0 worker threads spawned): Cargo already parallelizes across crates.
+    let loader = concorde_load::Loader::new(1)?;
     let ld = loader.load(opts)?;
     let files = ld.files.iter().map(|f| f.path.clone()).collect();
     let data = ld.data.iter().map(|d| d.path.clone()).collect();
@@ -604,12 +606,16 @@ pub fn write_dep_info(path: &Path, targets: &[PathBuf], files: &[PathBuf], data:
     let mut seen: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
     deps.retain(|d| seen.insert(d.clone()));
     let all = deps.join(" ");
-    let mut s = String::new();
+    let mut s = String::with_capacity((targets.len() + 2) * (all.len() + 64));
     for t in std::iter::once(path).chain(targets.iter().map(PathBuf::as_path)) {
-        s.push_str(&format!("{}: {all}\n\n", esc(t)));
+        s.push_str(&esc(t));
+        s.push_str(": ");
+        s.push_str(&all);
+        s.push_str("\n\n");
     }
     for d in &deps {
-        s.push_str(&format!("{d}:\n"));
+        s.push_str(d);
+        s.push_str(":\n");
     }
     let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))

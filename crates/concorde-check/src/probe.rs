@@ -186,11 +186,15 @@ impl Chk<'_> {
             let l = self.list(self.ent(ss)[1]);
             let p = concorde_ty::solve_cpu::tcx::dyn_parts(&l).principal;
             let mut todo = vec![p];
+            let mut seen = vec![];
             while let Some(t) = todo.pop() {
-                if t == NONE || t == 0 || traits.contains(&t) {
+                if t == NONE || t == 0 || seen.contains(&t) {
                     continue;
                 }
-                traits.push(t);
+                seen.push(t);
+                if !traits.contains(&t) {
+                    traits.push(t);
+                }
                 for pr in self.w.preds_of(t) {
                     if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 {
                         todo.push(pr.b);

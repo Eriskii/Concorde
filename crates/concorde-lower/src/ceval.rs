@@ -815,14 +815,18 @@ impl Cx<'_> {
             // The value's type word: `usize` for integers (the header lowering's literals are), `bool` for a bool
             // (the header's `true` / `false`: `impl BitOr<HasIterator<true>> for HasIterator<false>` must match).
             let mut vty = ty::UINT0 + 5;
+            let mut is_signed = false;
             let value = if l.len() == 4 && l[0] == ck::UNEVAL && l[3] == CONST_ITEM {
                 let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
                 let ct = self.w.ty_of[l[1] as usize];
                 match self.mono(ct, &cargs) {
                     Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
                     r => {
-                        if matches!(r, Ok(ty::BOOL)) {
-                            vty = ty::BOOL;
+                        if let Ok(ct) = r {
+                            if ct == ty::BOOL {
+                                vty = ty::BOOL;
+                            }
+                            is_signed = self.tkind(ct) == concorde_ty::consts::tk::INT;
                         }
                         Some(self.eval_const(l[1], &cargs)?)
                     }
@@ -840,10 +844,13 @@ impl Cx<'_> {
                         return Ok(kept);
                     }
                     ct => {
-                        if matches!(ct, Some(ty::BOOL)) {
-                            vty = ty::BOOL;
+                        if let Some(ct) = ct {
+                            if ct == ty::BOOL {
+                                vty = ty::BOOL;
+                            }
+                            is_signed = self.tkind(ct) == concorde_ty::consts::tk::INT;
                         }
-                        Some(self.eval_anon(l[1], l[3] >> 2, args, ty::UINT0 + 5)?)
+                        Some(self.eval_anon(l[1], l[3] >> 2, args, ct.unwrap_or(ty::UINT0 + 5))?)
                     }
                 }
             } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
@@ -859,17 +866,61 @@ impl Cx<'_> {
                 } else {
                     None
                 };
-                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, own.as_deref().unwrap_or(args), ty::UINT0 + 5)?)
+                let eargs = own.as_deref().unwrap_or(args);
+                let mut et = ty::UINT0 + 5;
+                if let Ok(tb) = self.sig_const_body(l[1], l[3] >> 2)
+                    && let Some(blk) =
+                        tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK)
+                {
+                    let bt = tb.ty[blk as usize];
+                    if bt != 0
+                        && let Ok(mt) = self.mono(bt, eargs)
+                        && plain_scalar(self.tkind(mt))
+                    {
+                        et = mt;
+                    }
+                }
+                if et == ty::BOOL {
+                    vty = ty::BOOL;
+                }
+                is_signed = self.tkind(et) == concorde_ty::consts::tk::INT;
+                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, eargs, et)?)
             } else {
                 None
             };
             if let Some(v) = value {
                 let v = &v.bytes;
-                let mut b = [0u8; 8];
-                let k = v.len().min(8);
-                b[..k].copy_from_slice(&v[..k]);
-                let n = u64::from_le_bytes(b);
-                CONST_TAG | self.tcx().intern_list(&[ck::VALUE, vty, n as u32, (n >> 32) as u32])
+                if v.len() == 16 {
+                    let mut b = [0u8; 16];
+                    b.copy_from_slice(v);
+                    let x = u128::from_le_bytes(b);
+                    let fits64 = if is_signed { (x as i64) as i128 == x as i128 } else { x >> 64 == 0 };
+                    if fits64 {
+                        let n = x as u64;
+                        CONST_TAG | self.tcx().intern_list(&[ck::VALUE, vty, n as u32, (n >> 32) as u32])
+                    } else {
+                        CONST_TAG
+                            | self.tcx().intern_list(&[
+                                ck::VALUE,
+                                ty::UINT0 + 4,
+                                x as u32,
+                                (x >> 32) as u32,
+                                (x >> 64) as u32,
+                                (x >> 96) as u32,
+                            ])
+                    }
+                } else {
+                    let fill = if is_signed && !v.is_empty() && v.len() < 8 && v[v.len() - 1] & 0x80 != 0 {
+                        0xFF
+                    } else {
+                        0
+                    };
+                    let mut b = [fill; 8];
+                    let k = v.len().min(8);
+                    b[..k].copy_from_slice(&v[..k]);
+                    let n = u64::from_le_bytes(b);
+                    CONST_TAG | self.tcx().intern_list(&[ck::VALUE, vty, n as u32, (n >> 32) as u32])
+                }
             } else {
                 t
             }

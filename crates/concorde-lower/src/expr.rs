@@ -565,6 +565,14 @@ impl Fx<'_, '_, '_> {
             {
                 self.offset_of_expr(n)
             }
+            k::STMT_SEMI | k::STMT_LET => {
+                self.stmt(n)?;
+                Ok(V::Zst)
+            }
+            k::STMT_EXPR => match self.flatten_tail_stmts(n)? {
+                Some(e) => self.expr(e),
+                None => Ok(V::Zst),
+            },
             k::E_LET => Err("`let` outside a condition".into()),
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }

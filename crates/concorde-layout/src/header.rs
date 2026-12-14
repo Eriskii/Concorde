@@ -185,14 +185,22 @@ impl<'a> HeaderCx<'a> {
         let info: AdtInfo = self.table.adts.get(&def).cloned().ok_or_else(|| format!("no ADT info for def {def}"))?;
         let args = self.solver.tcx.list(args_list).to_vec();
         let mut variants = Vec::with_capacity(info.variants.len());
-        for v in &info.variants {
+        for (vi, v) in info.variants.iter().enumerate() {
             let mut fs = Vec::with_capacity(v.len());
-            for f in v {
+            for (fi, f) in v.iter().enumerate() {
                 self.stats.substitutions += 1;
                 fs.push(match *f {
                     Field::Ty(t) => {
                         let s = self.solver.tcx.subst(t, &args);
-                        self.normalize(s)?
+                        self.normalize(s).map_err(|why| {
+                            if why.contains(" in field ") {
+                                why
+                            } else if info.kind == AdtKind::Enum {
+                                format!("{why} in field {vi}.{fi} of {}", info.path)
+                            } else {
+                                format!("{why} in field {fi} of {}", info.path)
+                            }
+                        })?
                     }
                     Field::Pat { base, start, end } => {
                         let b = self.solver.tcx.subst(base, &args);

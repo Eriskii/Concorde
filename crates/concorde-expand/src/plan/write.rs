@@ -138,3 +138,56 @@ pub unsafe fn write_plan_raw_in(ops: &[PlanOp], def: &Toks, args: &Toks, dst: &C
         }
     }
 }
+
+/// Like `write_plan_raw`, but writes only the `kind`, `flags`, and `aux` columns (for GPU fragment parsing of deferred
+/// bodies, which never reads `lo`, `hi`, or `ctx`).
+///
+/// # Safety
+/// No other thread touches `kind`/`flags`/`aux` at `at..at + plan tokens`, and `src` is not written meanwhile.
+pub unsafe fn write_plan_raw_kfa(
+    ops: &[PlanOp],
+    src: &Toks,
+    kind: concorde_cpu::RawSlice<u8>,
+    flags: concorde_cpu::RawSlice<u8>,
+    aux: concorde_cpu::RawSlice<u32>,
+    at: usize,
+) {
+    for (n, o) in ops.iter().enumerate() {
+        let op_ = o[0] & 0xFF;
+        let d = at + o[5] as usize;
+        let cnt = match op_ {
+            P_COPY_DEF | P_COPY_ARG => {
+                let (s, c) = (o[1] as usize, o[2] as usize);
+                unsafe {
+                    if c <= 8 {
+                        for k in 0..c {
+                            kind.set(d + k, src.kind[s + k]);
+                            flags.set(d + k, src.flags[s + k]);
+                            aux.set(d + k, src.aux[s + k]);
+                        }
+                    } else {
+                        kind.slice_mut(d, d + c).copy_from_slice(&src.kind[s..s + c]);
+                        flags.slice_mut(d, d + c).copy_from_slice(&src.flags[s..s + c]);
+                        aux.slice_mut(d, d + c).copy_from_slice(&src.aux[s..s + c]);
+                    }
+                }
+                c
+            }
+            _ => {
+                unsafe {
+                    kind.set(d, (o[0] >> 8 & 255) as u8);
+                    flags.set(d, (o[0] >> 16 & 255) as u8);
+                    aux.set(d, o[3]);
+                }
+                1
+            }
+        };
+        let cont = o[0] & PF_CONT != 0 && n + 1 < ops.len();
+        if !cont && cnt > 0 {
+            unsafe { flags.set(d + cnt - 1, flags.get(d + cnt - 1) & !F_JOINT) };
+        }
+        if o[0] & PF_ALONE != 0 && cnt > 0 {
+            unsafe { flags.set(d + cnt - 1, flags.get(d + cnt - 1) | F_ALONE) };
+        }
+    }
+}

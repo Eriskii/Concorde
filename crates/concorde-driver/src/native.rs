@@ -26,7 +26,18 @@ use std::path::Path;
 /// Libraries libSystem re-exports (every Concorde executable links `/usr/lib/libSystem.B.dylib` as ordinal 1).
 /// Note: `resolv` is intentionally excluded because `libSystem.B.dylib` does not export `res_9_*`; `/usr/lib/libresolv.dylib`
 /// lives in the dyld shared cache and resolves cleanly via `dlopen`.
-const SYSTEM_LIBS: &[&str] = &["c", "System", "m", "dl", "pthread", "util"];
+const SYSTEM_LIBS: &[&str] = &["c", "System", "System.B", "m", "dl", "pthread", "util", "dispatch"];
+
+/// Whether `name` is provided by `/usr/lib/libSystem.B.dylib` (ordinal 1), including `/usr/lib/system/libsystem_*.dylib`
+/// sub-libraries such as `block2`'s `-l dylib=system_blocks` that dyld forbids linking directly.
+fn is_system_lib(name: &str) -> bool {
+    SYSTEM_LIBS.contains(&name) || name.starts_with("system_")
+}
+
+/// Whether `path` may live inside macOS 11+'s dyld shared cache (no on-disk file, resolved via `dlopen`).
+fn is_shared_cache_path(path: &str) -> bool {
+    path.starts_with("/System/") || path.starts_with("/Library/Frameworks/") || path.starts_with("/usr/lib/")
+}
 
 /// Standard macOS framework search directories (probed after `-F` and `-L` directories).
 const SYSTEM_FRAMEWORK_DIRS: &[&str] =
@@ -153,7 +164,7 @@ impl NativeLibs {
     ) -> Result<NativeLibs, String> {
         let mut out = NativeLibs::default();
         for name in names {
-            if SYSTEM_LIBS.contains(&name.as_str()) {
+            if is_system_lib(name) {
                 continue;
             }
             out.add_dylib(name, dirs)?;
@@ -247,7 +258,10 @@ impl NativeLibs {
                 return Ok(());
             }
             // macOS 11+ system frameworks live in the dyld shared cache (`Path::exists()` is false, `dlopen` succeeds).
-            if let Some((canon, exports)) = dlopen_shared(cand)? {
+            // Skip probing non-existent paths inside user `-L`/`-F` build directories (e.g. `target/*/deps`).
+            if is_shared_cache_path(cand)
+                && let Some((canon, exports)) = dlopen_shared(cand)?
+            {
                 if !self.paths.contains(&canon) {
                     self.paths.push(canon);
                     self.exports.push(exports);
@@ -376,9 +390,9 @@ unsafe extern "C" {
 /// as `Cocoa -> AppKit` or `AppKit -> Foundation`) of a loaded macOS image matching `req`.
 #[cfg(target_vendor = "apple")]
 fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usize, usize)>) {
-    // Snapshot loaded images once: `_dyld_*` indices stay valid while no new images are loaded here.
+    // Snapshot loaded images once with zero-copy `&str` names (`_dyld_get_image_name` returns static C strings).
     let count = unsafe { _dyld_image_count() };
-    let mut images: Vec<(String, *const u8, isize)> = Vec::with_capacity(count as usize);
+    let mut images: Vec<(&str, *const u8, isize)> = Vec::with_capacity(count as usize);
     for i in 0..count {
         let name_ptr = unsafe { _dyld_get_image_name(i) };
         let hdr = unsafe { _dyld_get_image_header(i) };
@@ -387,13 +401,13 @@ fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usiz
         }
         let slide = unsafe { _dyld_get_image_vmaddr_slide(i) };
         // SAFETY: dyld returns a static NUL-terminated C string for each loaded image.
-        let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy().into_owned();
+        let Ok(name) = unsafe { CStr::from_ptr(name_ptr) }.to_str() else { continue };
         images.push((name, hdr, slide));
     }
     let Some(root_idx) = images.iter().position(|(name, _, _)| image_matches(req, name)) else {
         return (req.to_string(), None, vec![]);
     };
-    let canon = images[root_idx].0.clone();
+    let canon = images[root_idx].0.to_string();
     let (direct, root_reexports) = parse_in_memory_macho(images[root_idx].1, images[root_idx].2);
     let mut reexports = vec![];
     let mut visited: FxSet<usize> = FxSet::default();
@@ -700,5 +714,24 @@ mod tests {
         // Umbrella framework re-export (`Cocoa` -> `AppKit`).
         let cocoa = NativeLibs::find(&[], &[], &toks(&["Cocoa"]), &[]).expect("Cocoa framework");
         assert_eq!(cocoa.ordinal_of("_NSApplicationMain"), Some(2));
+        // `libSystem` sub-libraries (including `block2`'s `-l dylib=system_blocks`) stay on ordinal 1 (no extra dylib).
+        let sys_only = NativeLibs::find(
+            &toks(&["c", "System", "m", "dl", "pthread", "util", "dispatch", "system_blocks"]),
+            &toks(&["/usr/lib/system"]),
+            &[],
+            &[],
+        )
+        .expect("libSystem sub-libs skipped");
+        assert!(sys_only.is_empty());
+        // Additional Bevy / winit / wgpu macOS frameworks resolve cleanly from dyld shared cache.
+        let bevy_fws = NativeLibs::find(
+            &[],
+            &toks(&["/nonexistent/target/debug/deps"]),
+            &toks(&["Carbon", "CoreVideo", "ApplicationServices", "AudioToolbox", "IOKit", "IOSurface"]),
+            &[],
+        )
+        .expect("Bevy macOS frameworks");
+        assert_eq!(bevy_fws.paths.len(), 6);
+        assert_eq!(bevy_fws.ordinal_of("_IOServiceMatching"), Some(6));
     }
 }

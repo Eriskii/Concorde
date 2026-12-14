@@ -175,21 +175,19 @@ pub fn crate_files(root: &Path) -> Vec<(PathBuf, String)> {
     let Ok(src) = std::fs::read_to_string(root) else { return vec![] };
     let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut out = vec![(root.to_path_buf(), src)];
-    let mut queue = vec![(root.to_path_buf(), dir)];
-    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![(0usize, dir)];
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
     seen.insert(root.to_path_buf());
-    while let Some((file, dir)) = queue.pop() {
-        let src = match out.iter().find(|x| x.0 == file) {
-            Some(x) => x.1.clone(),
-            None => continue,
-        };
-        for (f, d) in children(&dir, &src) {
+    while let Some((idx, dir)) = queue.pop() {
+        let next = children(&dir, &out[idx].1);
+        for (f, d) in next {
             if out.len() >= MAX_FILES || !seen.insert(f.clone()) {
                 continue;
             }
             if let Ok(s) = std::fs::read_to_string(&f) {
-                out.push((f.clone(), s));
-                queue.push((f, d));
+                let i = out.len();
+                out.push((f, s));
+                queue.push((i, d));
             }
         }
     }

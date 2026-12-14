@@ -12,7 +12,7 @@ use crate::bodies::{GPU_MIN_TOKENS, Gpu};
 use concorde_cpu::RawSlice;
 use concorde_expand::driver::Expander;
 use concorde_expand::parse::ENTRY_BLOCK;
-use concorde_expand::plan::{Cols, PlanOut, write_plan_raw};
+use concorde_expand::plan::{PlanOut, write_plan_raw_kfa};
 use concorde_syntax::frags::{FragTokens, PendingFrags};
 
 /// The deferred bodies' batch: what it holds and the parse in flight.
@@ -45,31 +45,43 @@ impl Deferred {
         }
         at.push(end);
         let mut toks = FragTokens::alloc(gpu.0, n)?;
-        // `write_plan_raw` only writes `lo`/`hi`/`ctx` (never reads them, and `begin_frags_in` does not use them),
-        // so reserve uninitialized capacity instead of serially zero-faulting 3 * `n` words.
-        let (mut lo, mut hi, mut cx) = (Vec::<u32>::with_capacity(n), Vec::<u32>::with_capacity(n), Vec::<u32>::with_capacity(n));
-        let cols = Cols {
-            kind: RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
-            flags: RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
-            lo: RawSlice::new(lo.as_mut_ptr(), n),
-            hi: RawSlice::new(hi.as_mut_ptr(), n),
-            aux: RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
-            ctx: RawSlice::new(cx.as_mut_ptr(), n),
-        };
+        let (tkind, tflags, taux) = (
+            RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
+            RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
+            RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
+        );
+        // Mirror `kind`/`flags`/`aux` in parallel while each piece is hot in L1 cache (skips allocating/writing
+        // throwaway `lo`/`hi`/`ctx` columns and avoids a 2 MB serial readback from Metal buffers).
+        let mut kind = Vec::<u8>::with_capacity(n);
+        let mut flags = Vec::<u8>::with_capacity(n);
+        let mut aux = Vec::<u32>::with_capacity(n);
+        let (ckind, cflags, caux) = (
+            RawSlice::new(kind.as_mut_ptr(), n),
+            RawSlice::new(flags.as_mut_ptr(), n),
+            RawSlice::new(aux.as_mut_ptr(), n),
+        );
         const BLOCK: usize = 64;
-        let (src, d_ref, at_ref, cols_ref) = (&ex.toks, d, &at, &cols);
+        let (src, d_ref, at_ref) = (&ex.toks, d, &at);
         ex.pool.for_each_claimed(d.len().div_ceil(BLOCK), 2, |b| {
             for i in b * BLOCK..((b + 1) * BLOCK).min(d_ref.len()) {
-                // SAFETY: piece `i` owns `at[i]..at[i + 1]` of the `n` tokens of every column.
-                unsafe { write_plan_raw(&d_ref[i].1.ops, src, cols_ref, at_ref[i] as usize) };
+                let lo = at_ref[i] as usize;
+                let hi = at_ref[i + 1] as usize;
+                // SAFETY: piece `i` owns `lo..hi` of the `n` tokens of every buffer.
+                unsafe {
+                    write_plan_raw_kfa(&d_ref[i].1.ops, src, tkind, tflags, taux, lo);
+                    ckind.slice_mut(lo, hi).copy_from_slice(tkind.slice(lo, hi));
+                    cflags.slice_mut(lo, hi).copy_from_slice(tflags.slice(lo, hi));
+                    caux.slice_mut(lo, hi).copy_from_slice(taux.slice(lo, hi));
+                }
             }
         });
+        // SAFETY: every element in `0..n` was written by its piece above.
+        unsafe {
+            kind.set_len(n);
+            flags.set_len(n);
+            aux.set_len(n);
+        }
         let leaves: Vec<u32> = d.iter().map(|x| x.0).collect();
-        let (kind, flags, aux) = (
-            toks.kind.as_slice()[..n].to_vec(),
-            toks.flags.as_slice()[..n].to_vec(),
-            toks.aux.as_slice()[..n].to_vec(),
-        );
         let entries = vec![ENTRY_BLOCK; leaves.len()];
         let starts = &at[..leaves.len()];
         let pending = gpu.1.begin_frags_in(gpu.0, toks, n, starts, &entries, None)?.ok_or("no deferred-body parse")?;

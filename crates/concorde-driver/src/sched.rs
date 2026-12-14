@@ -102,7 +102,9 @@ impl<'a> Lowering<'a> {
 
 /// Whether any back-end stage after `co_check` (lowering GPU merge or GPU codegen) will use the GPU.
 pub(crate) fn backend_uses_gpu(caps: Capabilities) -> bool {
-    caps.has_gpu() && (crate::codegen::on_gpu() || !std::env::var("CONCORDE_LOWER_MERGE").is_ok_and(|v| v == "cpu"))
+    caps.has_gpu()
+        && (crate::codegen::on_gpu()
+            || std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")))
 }
 
 /// Co-processing scheduler parameterized by the process's active `Capabilities`.

@@ -370,6 +370,13 @@ impl Fx<'_, '_, '_> {
                 let d = self.cx.ent(t)[1];
                 self.unit_ctor_or_fn(d, t)
             }
+            res::SELF_TY_ALIAS
+                if self.tb.body.rest[n as usize] & 0xFF == 0
+                    && matches!(self.cx.tkind(t), tk::ADT | tk::FN_DEF) =>
+            {
+                let d = self.cx.ent(t)[1];
+                self.unit_ctor_or_fn(d, t)
+            }
             c => Err(format!("path class {c}")),
         }
     }
@@ -399,6 +406,15 @@ impl Fx<'_, '_, '_> {
         }
         let tl = self.tl(t)?;
         let ty = tl.sc.ok_or("const parameter of a non-scalar type")?;
+        if ty == TY_I128 {
+            let v = if l.len() >= 6 {
+                (l[2] as u128) | ((l[3] as u128) << 32) | ((l[4] as u128) << 64) | ((l[5] as u128) << 96)
+            } else {
+                let n = l[2] as u64 | (l[3] as u64) << 32;
+                if self.cx.tkind(t) == tk::INT { (n as i64) as i128 as u128 } else { n as u128 }
+            };
+            return Ok(V::Sc(self.konst128(v), TY_I128));
+        }
         Ok(V::Sc(self.konst(ty, l[2] as u64 | (l[3] as u64) << 32), ty))
     }
 

@@ -220,10 +220,10 @@ fn defaults_range(
         }
         let r = wrec[x as usize];
         if r[3] == op::ARRAY_LEN || r[3] == op::CONST_ARG {
-            // 1, 4: a literal; 2: a path, which in the copy reads the use site's const argument (`T = [u8; N]`).
+            // 1, 4, 5: a literal; 2: a path, which in the copy reads the use site's const argument (`T = [u8; N]`).
             match wleaf[x as usize][0] {
                 2 => mention = true,
-                1 | 4 => {}
+                1 | 4 | 5 => {}
                 _ => return None,
             }
             continue;

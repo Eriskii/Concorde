@@ -515,8 +515,16 @@ impl Expander {
 
     pub(super) fn call_of_node(&self, node: u32) -> Option<Call> {
         let a = &self.arena;
-        let delim = a.children(node as usize).filter(|&c| a.kind(c) == k::DELIM).last()?;
-        let seg = a.children(node as usize).find(|&c| a.kind(c) == k::PATH_SEG)?;
+        let (mut seg, mut delim) = (None, None);
+        for c in a.children(node as usize) {
+            let kd = a.kind(c);
+            if kd == k::DELIM {
+                delim = Some(c);
+            } else if seg.is_none() && kd == k::PATH_SEG {
+                seg = Some(c);
+            }
+        }
+        let (delim, seg) = (delim?, seg?);
         Some(Call { node, args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1), path_tok: a.tok_lo[seg] })
     }
 }

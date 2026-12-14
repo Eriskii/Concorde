@@ -267,26 +267,29 @@ impl Chk<'_> {
         }
     }
 
-    /// The const of an array length: a literal, a const parameter, a const item (`[UNEVAL, def, args, 1]`, evaluated
-    /// by lowering), else the error const (no const evaluation here).
+    /// The const of an array length or const generic argument: a literal (int, negative int, char, bool), primitive
+    /// integer assoc const (`usize::MAX`, `i8::MIN`, `u32::BITS`), simple integer arithmetic, a const parameter, a
+    /// const item (`[UNEVAL, def, args, 1]`, evaluated by lowering), else the error const.
     pub fn len_const(&mut self, bi: usize, l: u32) -> u32 {
         let b = self.bodies[bi];
         let mut e =
             if matches!(b.kind[l as usize], k::ARRAY_LEN | k::CONST_ARG) { b.children(l).next() } else { Some(l) };
-        // `{ 4 }`, `{ false }`: one pair of braces around a literal, as the header lowering strips them.
+        // `{ 4 }`, `{ false }`, `{ MIN_YEAR }`, `{ usize::MAX }`: strip one pair of braces, matching `const_leaf`.
         if let Some(x) = e
             && b.kind[x as usize] == k::E_BLOCK
             && b.fl(x) == 0
             && let [s] = b.kid_list(x)[..]
             && b.kind[s as usize] == k::STMT_EXPR
             && let [c] = b.kid_list(s)[..]
-            && b.kind[c as usize] == k::E_LIT
         {
             e = Some(c);
         }
         if let Some(e) = e {
-            if let Some(n) = self.lit_len(bi, e) {
+            if let Some(n) = self.eval_const_int(bi, e, 0) {
                 return self.const_usize(n);
+            }
+            if let Some([w0, w1, w2, w3]) = self.eval_const_int_128(bi, e) {
+                return self.s.tcx.intern_list(&[ck::VALUE, ty::UINT0 + 4, w0, w1, w2, w3]);
             }
             // `[u8; _]`, `[0; _]`, `Foo::<_>` (`generic_arg_infer`): a const variable, decided like any other.
             if matches!(b.kind[e as usize], k::E_INFER | k::TY_INFER) {
@@ -338,14 +341,149 @@ impl Chk<'_> {
         }
     }
 
-    fn lit_len(&mut self, bi: usize, l: u32) -> Option<u64> {
+    fn prim_int_const(prim: u32, item: &str) -> Option<u64> {
+        let (bits, signed): (u32, bool) = match prim {
+            0 => (8, true),
+            1 => (16, true),
+            2 => (32, true),
+            3 | 5 => (64, true),
+            4 => (128, true),
+            6 => (8, false),
+            7 => (16, false),
+            8 => (32, false),
+            9 | 11 => (64, false),
+            10 => (128, false),
+            _ => return None,
+        };
+        match item {
+            "BITS" => Some(bits as u64),
+            "MIN" => {
+                if !signed {
+                    Some(0)
+                } else if bits <= 64 {
+                    Some(0u64.wrapping_sub(1u64 << (bits - 1)))
+                } else {
+                    None
+                }
+            }
+            "MAX" if bits <= 64 => {
+                if signed {
+                    Some((1u64 << (bits - 1)) - 1)
+                } else if bits == 64 {
+                    Some(u64::MAX)
+                } else {
+                    Some((1u64 << bits) - 1)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a simple integer/char const expression in a body (matching `concorde-ty`'s `const_leaf` encoding).
+    fn eval_const_int(&self, bi: usize, l: u32, depth: u8) -> Option<u64> {
+        if depth > 16 {
+            return None;
+        }
         let b = self.bodies[bi];
         let e = if b.kind[l as usize] == k::ARRAY_LEN { b.children(l).next()? } else { l };
-        if b.kind[e as usize] == k::E_LIT && b.lit[e as usize] == crate::ast::lit::INT {
-            self.int_value(bi, e)
-        } else {
-            None
+        match b.kind[e as usize] {
+            k::E_PAREN => self.eval_const_int(bi, b.children(e).next()?, depth + 1),
+            k::E_BLOCK => {
+                if b.fl(e) == 0
+                    && let [s] = b.kid_list(e)[..]
+                    && b.kind[s as usize] == k::STMT_EXPR
+                    && let [c] = b.kid_list(s)[..]
+                {
+                    self.eval_const_int(bi, c, depth + 1)
+                } else {
+                    None
+                }
+            }
+            k::E_LIT => match b.lit[e as usize] {
+                crate::ast::lit::INT => self.int_value(bi, e),
+                crate::ast::lit::CHAR | crate::ast::lit::BYTE => Some(b.litval[e as usize]),
+                _ => None,
+            },
+            k::E_UNARY => {
+                let c = b.children(e).next()?;
+                let v = self.eval_const_int(bi, c, depth + 1)?;
+                match b.fl(e) & 3 {
+                    k::U_NEG => Some(0u64.wrapping_sub(v)),
+                    k::U_NOT => Some(!v),
+                    _ => None,
+                }
+            }
+            k::E_BINARY => {
+                let kids = b.kid_list(e);
+                if kids.len() != 2 {
+                    return None;
+                }
+                let (lv, rv) =
+                    (self.eval_const_int(bi, kids[0], depth + 1)?, self.eval_const_int(bi, kids[1], depth + 1)?);
+                match b.fl(e) & 31 {
+                    k::B_ADD => Some(lv.wrapping_add(rv)),
+                    k::B_SUB => Some(lv.wrapping_sub(rv)),
+                    k::B_MUL => Some(lv.wrapping_mul(rv)),
+                    k::B_DIV if rv != 0 && lv <= i64::MAX as u64 && rv <= i64::MAX as u64 => Some(lv / rv),
+                    k::B_REM if rv != 0 && lv <= i64::MAX as u64 && rv <= i64::MAX as u64 => Some(lv % rv),
+                    k::B_SHL if rv < 64 => Some(lv.wrapping_shl(rv as u32)),
+                    k::B_SHR if rv < 64 && lv <= i64::MAX as u64 => Some(lv.wrapping_shr(rv as u32)),
+                    k::B_BITAND => Some(lv & rv),
+                    k::B_BITXOR => Some(lv ^ rv),
+                    k::B_BITOR => Some(lv | rv),
+                    _ => None,
+                }
+            }
+            k::E_PATH | k::TY_PATH if b.rest[e as usize] & 0xFF == 1 => {
+                let (prim, item) = self.prim_assoc_path(bi, e)?;
+                Self::prim_int_const(prim, item)
+            }
+            _ => None,
         }
+    }
+
+    fn prim_assoc_path(&self, bi: usize, e: u32) -> Option<(u32, &str)> {
+        let b = self.bodies[bi];
+        if !matches!(b.kind[e as usize], k::E_PATH | k::TY_PATH) || b.rest[e as usize] & 0xFF != 1 {
+            return None;
+        }
+        let prim = if b.fl(e) & k::F_QSELF != 0 {
+            let q = b.children(e).next()?;
+            (b.kind[q as usize] == k::TY_PATH && res::class(b.res[q as usize]) == res::PRIM)
+                .then(|| res::payload(b.res[q as usize]))?
+        } else if res::class(b.res[e as usize]) == res::PRIM {
+            res::payload(b.res[e as usize])
+        } else {
+            return None;
+        };
+        let seg = b.children(e).filter(|&c| b.kind[c as usize] == k::PATH_SEG).last()?;
+        let item = self.f.syms.get(b.payload[seg as usize] as usize)?;
+        Some((prim, item))
+    }
+
+    /// 128-bit `<u128|i128>::{MAX, MIN}` (with optional unary `-`), matching `concorde-ty`'s 6-word `ck::VALUE`.
+    fn eval_const_int_128(&self, bi: usize, mut e: u32) -> Option<[u32; 4]> {
+        let b = self.bodies[bi];
+        while b.kind[e as usize] == k::E_PAREN {
+            e = b.children(e).next()?;
+        }
+        let mut neg = false;
+        if b.kind[e as usize] == k::E_UNARY && b.fl(e) & 3 == k::U_NEG {
+            neg = true;
+            e = b.children(e).next()?;
+            while b.kind[e as usize] == k::E_PAREN {
+                e = b.children(e).next()?;
+            }
+        }
+        let (prim, item) = self.prim_assoc_path(bi, e)?;
+        let v: u128 = match (prim, item, neg) {
+            (10, "MAX", false) => u128::MAX,
+            (4, "MAX", false) => i128::MAX as u128,
+            (4, "MAX", true) => (-i128::MAX) as u128,
+            (4, "MIN", false) => i128::MIN as u128,
+            _ => return None,
+        };
+        Some([v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32])
     }
 
     pub fn lower_path_ty(&mut self, bi: usize, n: u32) -> u32 {

@@ -57,31 +57,44 @@ fn apply_units(args: &[String]) {
 /// prints, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    apply_units(&args);
-    if !concorde_cpu::Capabilities::global().has_gpu() {
-        return false;
-    }
     if rustc::wanted(&args) {
+        if !rustc::builds_program(&rustc::args_of(&args)) {
+            return false;
+        }
+        apply_units(&args);
+        if !concorde_cpu::Capabilities::global().has_gpu() {
+            return false;
+        }
         // Run by a build tool, which keeps what the compiler prints (Cargo shows it again on later fresh builds): the
         // wait for another process's GPU lock is not worth a line there.
         concorde_gpu::quiet_lock_wait();
-        return rustc::builds_program(&rustc::args_of(&args));
+        return true;
     }
     let library = args.get(1).is_some_and(|a| a == "build")
         && long_values(&args, "--crate-type").last().is_some_and(|t| t != "bin" && !args.iter().any(|a| a == "--test"));
-    !library
+    if library {
+        return false;
+    }
+    apply_units(&args);
+    concorde_cpu::Capabilities::global().has_gpu()
 }
 
-/// The front half's libraries plus the lexer's, parser's, lowering's merge kernel, and codegen's, built on boot threads.
+/// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];
     }
     let mut v = concorde_front::specs();
     if !v.is_empty() {
-        v.extend(concorde_lex::specs());
-        v.extend(concorde_syntax::specs());
-        v.extend(concorde_lower::specs());
+        if std::env::var_os("CONCORDE_LOAD_LEX").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
+            v.extend(concorde_lex::specs());
+        }
+        if std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
+            v.extend(concorde_syntax::specs());
+        }
+        if std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
+            v.extend(concorde_lower::specs());
+        }
         // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
         if crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
@@ -144,7 +157,8 @@ fn parse_lib_search(args: &[String]) -> (Vec<String>, Vec<String>) {
     (lib_dirs, framework_dirs)
 }
 
-/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (stripping modifiers and `:rename`/`:weak`).
+/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (stripping modifiers and `:rename`/`:weak`;
+/// ignoring `link-arg` and `raw-dylib` directives).
 fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut libs = vec![];
     let mut frameworks = vec![];
@@ -153,6 +167,9 @@ fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
             Some((k, x)) => (k.split(':').next().unwrap_or(k), x),
             None => ("", val.as_str()),
         };
+        if matches!(kind, "link-arg" | "raw-dylib") {
+            continue;
+        }
         let name = rest.split(':').next().unwrap_or(rest).to_string();
         if kind == "framework" {
             frameworks.push(name);
@@ -324,6 +341,32 @@ fn usage() -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Fast path for non-program rustc invocations (Cargo's `--crate-type lib/rlib/proc-macro` manifests, `--print`,
+    // `-vV`): skips GPU boot handshake, crash signal installation, and trace sampler startup.
+    let rustc_mode = rustc::wanted(&args);
+    let rustc_args = rustc_mode.then(|| rustc::args_of(&args));
+    if let Some(rargs) = rustc_args.as_deref()
+        && !rustc::builds_program(rargs)
+    {
+        match rustc::job(rargs) {
+            Ok(rustc::Job::Exit(code)) => {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(rustc::Job::Build(cfg, out)) => {
+                let t0 = std::time::Instant::now();
+                apply_units(&args);
+                concorde_gpu::boot::main_entered();
+                concorde_cpu::crash::install();
+                return run(*cfg, None, Some(out), t0);
+            }
+            Err((report, e)) => {
+                report.error(&e);
+                std::process::exit(1);
+            }
+        }
+    }
     apply_units(&args);
     // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
@@ -333,10 +376,9 @@ fn main() {
     // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();
-    // rustc's command line (`RUSTC=concorde cargo build`): versions, prints and libraries end here; a program's build
-    // runs below, then writes the outputs rustc would (`rustc.rs`).
-    if rustc::wanted(&args) {
-        match rustc::job(&rustc::args_of(&args)) {
+    // rustc's command line (`RUSTC=concorde cargo build`): program builds run below, then write rustc's outputs.
+    if let Some(rargs) = rustc_args.as_deref() {
+        match rustc::job(rargs) {
             Ok(rustc::Job::Exit(code)) => {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
@@ -472,8 +514,16 @@ mod tests {
             "framework:+weak=QuartzCore",
             "-l",
             "static=foo:bar",
+            "-l",
+            "dylib=system_blocks",
+            "-l",
+            "link-arg=-ObjC",
+            "-l",
+            "raw-dylib=kernel32",
             "-L",
             "native=/tmp/lib",
+            "-L",
+            "native=/usr/lib/system",
             "-L",
             "framework=/opt/Frameworks",
             "-F",
@@ -482,10 +532,10 @@ mod tests {
             "unsafe_code",
         ]);
         let (libs, frameworks) = parse_link_libs(&a);
-        assert_eq!(libs, vec!["objc", "z", "foo"]);
+        assert_eq!(libs, vec!["objc", "z", "foo", "system_blocks"]);
         assert_eq!(frameworks, vec!["AppKit", "Metal", "QuartzCore"]);
         let (lib_dirs, fw_dirs) = parse_lib_search(&a);
-        assert_eq!(lib_dirs, vec!["/tmp/lib"]);
+        assert_eq!(lib_dirs, vec!["/tmp/lib", "/usr/lib/system"]);
         assert_eq!(fw_dirs, vec!["/opt/Frameworks", "/Library/Frameworks"]);
     }
 }

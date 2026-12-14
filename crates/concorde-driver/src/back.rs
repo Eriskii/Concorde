@@ -48,7 +48,9 @@ pub(crate) fn back(
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
-    concorde_syntax::register(&mut world.ctx)?;
+    if sched.caps.has_gpu() && std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
+        concorde_syntax::register(&mut world.ctx)?;
+    }
     // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; drained concurrently during codegen.
     let mut awake = backend_uses_gpu(sched.caps)
         .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())

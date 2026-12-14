@@ -168,3 +168,23 @@ fn struct_dst_layouts() {
     assert_eq!(cx.layout_of(non_tail).unwrap_err(), LayoutError::UnexpectedUnsized);
     assert_eq!(cx.layout_of(always_sized).unwrap_err(), LayoutError::UnexpectedUnsized);
 }
+
+#[test]
+fn nested_adt_error_context() {
+    let mut t = Toy::default();
+    let u32_ = t.int(Integer::I32);
+    let bad = t.add(Kind::Bad("error type (error)".into()));
+    let inner = t.structure(Repr::default(), vec![u32_, bad]);
+    let outer = t.structure(Repr::default(), vec![u32_, inner]);
+    let en = t.adt(AdtKind::Enum, Repr::default(), vec![vec![u32_], vec![u32_, bad]], vec![0, 1]);
+
+    let mut cx = LayoutCx::new(t);
+    assert_eq!(
+        cx.layout_of(outer).unwrap_err(),
+        LayoutError::Unsupported(format!("error type (error) in field 1 of #{inner}"))
+    );
+    assert_eq!(
+        cx.layout_of(en).unwrap_err(),
+        LayoutError::Unsupported(format!("error type (error) in field 1.1 of #{en}"))
+    );
+}

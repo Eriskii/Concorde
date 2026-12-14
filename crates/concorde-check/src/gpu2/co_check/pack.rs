@@ -306,7 +306,9 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
     if (def as usize) >= w.ty_of.len() {
         return None;
     }
-    let (params, ret) = if b.ret_override != 0 {
+    let (params, ret) = if b.ret_override == UNSET {
+        return None;
+    } else if b.ret_override != 0 {
         if !is_closed(tcx, b.ret_override) {
             return None;
         }

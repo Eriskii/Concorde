@@ -83,8 +83,8 @@ pub struct DropCache {
     pub all_drop_adts: FxMap<u32, ()>,
     /// `core::cell::UnsafeCell` def if present (interior mutability blocks rvalue promotion).
     pub unsafe_cell: Option<u32>,
-    /// Symbol id of `"rustc_promotable"` in `Facts::syms` if present.
-    pub sym_promotable: Option<u32>,
+    /// Lazily resolved symbol id of `"rustc_promotable"` in `Facts::syms` (`None` = not yet looked up).
+    pub sym_promotable: Option<Option<u32>>,
     /// Memoized `fn def -> has #[rustc_promotable]`.
     pub promotable_fn: FxMap<u32, bool>,
 }
@@ -96,8 +96,13 @@ impl DropCache {
         }
         self.all_drop_adts = crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed);
         self.unsafe_cell = cx.f.def("core::cell::UnsafeCell");
-        self.sym_promotable = cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32);
         self.ready = true;
+    }
+
+    pub fn sym_promotable(&mut self, cx: &Cx<'_>) -> Option<u32> {
+        *self
+            .sym_promotable
+            .get_or_insert_with(|| cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32))
     }
 }
 
@@ -188,8 +193,9 @@ pub(crate) struct B<'a, 'c> {
 pub type Gave = &'static str;
 
 /// Sound O(N) pre-check: returns `true` only when `tb` mathematically cannot emit any borrowck error (all types
-/// trivially `Copy` — no `&mut`, no non-`Copy` moves; no borrows, assignments, uninitialized lets, methods, indexing,
-/// derefs, closures, or `ref` bindings). Skips IR construction and dataflow completely on trivial scalar/`Copy` bodies.
+/// `Copy` — no `&mut`, no non-`Copy` moves; no mutable borrows, assignments, uninitialized lets, overloaded
+/// deref/index, closures, `ref` bindings, or loan-returning method calls). Skips IR construction and dataflow
+/// completely on trivial scalar/`Copy` bodies.
 pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> bool {
     let b = &tb.body;
     let n = b.len();
@@ -197,15 +203,19 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
         return false;
     }
     if !tb.adj.is_empty() {
-        for adjs in tb.adj.values() {
+        for (&node, adjs) in &tb.adj {
             for a in adjs {
-                if matches!(
-                    a,
-                    concorde_check::cx::Adj::Borrow { .. }
-                        | concorde_check::cx::Adj::Deref { overloaded: true }
-                        | concorde_check::cx::Adj::Unsize
-                ) {
-                    return false;
+                match a {
+                    concorde_check::cx::Adj::Borrow { mutable: false } => {
+                        let p = b.parent.get(node as usize).copied().unwrap_or(concorde_check::ast::NONE);
+                        if p == concorde_check::ast::NONE || b.kind[p as usize] != k::E_METHOD {
+                            return false;
+                        }
+                    }
+                    concorde_check::cx::Adj::Borrow { mutable: true }
+                    | concorde_check::cx::Adj::Deref { overloaded: true }
+                    | concorde_check::cx::Adj::Unsize => return false,
+                    _ => {}
                 }
             }
         }
@@ -217,29 +227,6 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             }
         }
     }
-    for i in 0..n {
-        let kd = b.kind[i];
-        let fl = b.flags[i];
-        match kd {
-            k::E_REF
-            | k::E_ASSIGN
-            | k::E_ASSIGN_OP
-            | k::E_METHOD
-            | k::E_INDEX
-            | k::E_FORMAT_ARGS
-            | k::E_CLOSURE => return false,
-            k::E_UNARY if fl & 3 == k::U_DEREF => return false,
-            k::E_BLOCK if fl & (k::F_ASYNC | k::F_GEN) != 0 => return false,
-            k::STMT_LET if fl & k::F_LET_INIT == 0 => return false,
-            k::PAT_IDENT | k::PAT_FIELD
-                if fl & k::F_PAT_REF != 0 || matches!(tb.bm.get(i).copied(), Some(1 | 2)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    // Every type in `ret`, `ty`, and `pexp` must be `Copy` (excludes `&mut`, non-`Copy` ADTs, generics, closures).
     let copy_ok = |t: u32, sc: &mut crate::Scratch| -> bool {
         if t == 0 || !cx.tys.ok(t) {
             return true;
@@ -278,12 +265,89 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             _ => false,
         }
     };
+    let no_carry = |t: u32, sc: &mut crate::Scratch| -> bool {
+        if t == 0 || !cx.tys.ok(t) {
+            return true;
+        }
+        let e = cx.tys.ents[t as usize];
+        match e[0] {
+            tk::REF | tk::REF_MUT => false,
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::STR
+            | tk::FN_DEF
+            | tk::FN_PTR => true,
+            _ => {
+                let idx = t as usize;
+                if idx >= sc.carry_dense.len() {
+                    sc.carry_dense.resize(cx.tys.ents.len(), 0);
+                }
+                match sc.carry_dense[idx] {
+                    1 => true,
+                    2 => false,
+                    _ => {
+                        let c = cx.tys.carries(t, &mut sc.carry);
+                        sc.carry_dense[idx] = 1 + c as u8;
+                        !c
+                    }
+                }
+            }
+        }
+    };
     if !copy_ok(tb.ret, sc) {
         return false;
     }
-    for &t in &tb.ty {
+    for i in 0..n {
+        let kd = b.kind[i];
+        let fl = b.flags[i];
+        let t = tb.ty.get(i).copied().unwrap_or(0);
         if t != 0 && !copy_ok(t, sc) {
             return false;
+        }
+        match kd {
+            k::E_ASSIGN | k::E_ASSIGN_OP | k::E_INDEX | k::E_FORMAT_ARGS | k::E_CLOSURE => return false,
+            k::E_REF if fl & k::F_REF_RAW == 0 || fl & k::F_REF_MUT != 0 => return false,
+            k::E_METHOD => {
+                // Allow a method call only when it cannot take `&mut self` and its return type carries no loans
+                // (so any shared autoref borrow dies immediately at the call and cannot conflict or escape).
+                if t == 0 || !no_carry(t, sc) {
+                    return false;
+                }
+                let Some(&(d, _)) = tb.callee.get(&(i as u32)) else { return false };
+                let sr = sc
+                    .sigs
+                    .map
+                    .get(&d)
+                    .map(|s| s.self_ref)
+                    .unwrap_or_else(|| crate::sig::self_ref_of(cx.ar, cx.w, d));
+                if sr == 2 {
+                    return false;
+                }
+            }
+            k::E_UNARY if fl & 3 == k::U_DEREF => {
+                // Allow only builtin deref of `&T` / `*const T` / `*mut T` (never overloaded `Deref`, `&mut`, or `Box`).
+                let Some(c) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
+                    return false;
+                };
+                let ct = tb.ty.get(c as usize).copied().unwrap_or(0);
+                if !matches!(cx.tys.kind(ct), tk::REF | tk::PTR_CONST | tk::PTR_MUT) {
+                    return false;
+                }
+            }
+            k::E_BLOCK if fl & (k::F_ASYNC | k::F_GEN) != 0 => return false,
+            k::STMT_LET if fl & k::F_LET_INIT == 0 => return false,
+            k::PAT_IDENT | k::PAT_FIELD
+                if fl & k::F_PAT_REF != 0 || matches!(tb.bm.get(i).copied(), Some(1 | 2)) =>
+            {
+                return false;
+            }
+            _ => {}
         }
     }
     for &t in &tb.pexp {
@@ -457,11 +521,32 @@ impl B<'_, '_> {
         if self.carries(t) { self.new_val() } else { NONE }
     }
 
+    #[inline]
     pub fn carries(&mut self, t: u32) -> bool {
         if !self.cx.tys.ok(t) {
             return false;
         }
         let i = t as usize;
+        match self.cx.tys.ents[i][0] {
+            tk::REF | tk::REF_MUT => return true,
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::STR
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::DYN
+            | tk::FOREIGN
+            | tk::PARAM
+            | tk::INFER
+            | tk::ERROR => return false,
+            _ => {}
+        }
         if i >= self.carry_dense.len() {
             self.carry_dense.resize(self.cx.tys.ents.len(), 0);
         }
@@ -476,13 +561,30 @@ impl B<'_, '_> {
         }
     }
 
+    #[inline]
     pub fn is_copy(&mut self, t: u32) -> bool {
         if !self.cx.tys.ok(t) {
             return true;
         }
-        // A type without parameters is `Copy` or not whatever the param env.
         let i = t as usize;
-        let free = self.cx.tys.ents[i][3] & concorde_ty::consts::tf::HAS_PARAM == 0;
+        let e = self.cx.tys.ents[i];
+        match e[0] {
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::REF
+            | tk::FN_DEF
+            | tk::FN_PTR => return true,
+            tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN => return false,
+            _ => {}
+        }
+        // A type without parameters is `Copy` or not whatever the param env.
+        let free = e[3] & concorde_ty::consts::tf::HAS_PARAM == 0;
         if free {
             if i >= self.copy_dense.len() {
                 self.copy_dense.resize(self.cx.tys.ents.len(), 0);
@@ -576,12 +678,17 @@ impl B<'_, '_> {
         l
     }
 
+    #[inline]
     pub fn alias_root(&self, node: u32) -> u32 {
         let al = &self.tb.body.alias;
-        let mut d = node;
-        for _ in 0..64 {
+        let Some(&a) = al.get(node as usize) else { return node };
+        if a == concorde_check::ast::NONE {
+            return node;
+        }
+        let mut d = a;
+        for _ in 0..63 {
             match al.get(d as usize) {
-                Some(&a) if a != concorde_check::ast::NONE => d = a,
+                Some(&next) if next != concorde_check::ast::NONE => d = next,
                 _ => break,
             }
         }

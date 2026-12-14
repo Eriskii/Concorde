@@ -194,7 +194,19 @@ fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<Str
 
 fn position(ex: &Expander, call: &Call, what: &str) -> Result<String, String> {
     let tok = ex.expansion_cause(call.path_tok) as usize;
-    let (path, line, col) = ex.locate(tok).ok_or("no source position")?;
+    let loc = ex.locate(tok).or_else(|| {
+        // Fallback when a proc macro or synthetic expansion emitted a token with no recorded span: walk enclosing
+        // AST nodes from `call.node` to the nearest real source token.
+        let mut n = call.node;
+        while n != crate::arena::NONE {
+            if let Some(loc) = ex.locate(ex.arena.tok_lo[n as usize] as usize) {
+                return Some(loc);
+            }
+            n = ex.arena.parent[n as usize];
+        }
+        None
+    });
+    let (path, line, col) = loc.ok_or("no source position")?;
     Ok(match what {
         "line" => line.to_string(),
         "column" => col.to_string(),

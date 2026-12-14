@@ -14,6 +14,10 @@ fn is_stmt(kind: u16) -> bool {
     matches!(kind, k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI | k::STMT_MACRO)
 }
 
+fn is_item(kind: u16) -> bool {
+    ((k::MOD..=k::MACRO2).contains(&kind) && kind != k::FILE) || kind == k::REUSE
+}
+
 impl<'a> Flattener<'a> {
     /// The source byte range of expander node `i` (`[NONE, NONE]` if it has none).
     pub fn span_of(&self, i: usize) -> [u32; 2] {
@@ -285,7 +289,7 @@ impl<'a> Flattener<'a> {
             return;
         }
         // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
-        if ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE) || kd == k::REUSE {
+        if is_item(kd) {
             // An attribute macro or custom derive on it that expanded to statements (`concorde-expand`
             // `driver/attrs.rs`): an attribute's replace the item, a derive's follow it.
             if let Some(&e) = ex.exp_of.get(&(i as u32))
@@ -320,7 +324,7 @@ impl<'a> Flattener<'a> {
             if inner.len() == 1
                 && a.kind(inner[0]) == xk::E_MACRO
                 && let Some(roots) = self.exp_roots(inner[0])
-                && roots.iter().all(|&r| is_stmt(a.kind(r)))
+                && roots.iter().all(|&r| is_stmt(a.kind(r)) || is_item(a.kind(r)))
             {
                 let before = self.b.len();
                 for r in roots {

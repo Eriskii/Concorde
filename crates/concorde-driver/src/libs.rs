@@ -83,7 +83,9 @@ fn abs(p: &str) -> String {
 
 impl Manifest {
     pub fn to_text(&self) -> String {
-        let mut s = format!("{MAGIC}\n");
+        let mut s = String::with_capacity(4096);
+        s.push_str(MAGIC);
+        s.push('\n');
         let mut line = |k: &str, v: &str| {
             s.push_str(k);
             s.push('\t');
@@ -227,19 +229,25 @@ pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
 pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
     let root = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let src = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", cfg.file))?;
-    let name = crate_name(&root, &src, cfg.crate_name.as_deref());
+    manifest_of_src(cfg, ty, &root, &src)
+}
+
+/// Like `manifest_of`, reusing already-read root source text `src` (avoids reading `lib.rs` twice in `rustc.rs`).
+pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Manifest, String> {
+    let name = crate_name(root, src, cfg.crate_name.as_deref());
     let mut env: Vec<(String, String)> = cfg.env_set.clone();
+    let n_set = env.len();
     for (k, v) in std::env::vars() {
-        if !env.iter().any(|e| e.0 == k) {
+        if !env[..n_set].iter().any(|e| e.0 == k) {
             env.push((k, v));
         }
     }
-    env.sort();
+    env.sort_unstable();
     let m = Manifest {
-        name: name.clone(),
+        name,
         crate_type: ty.to_string(),
         edition: cfg.edition,
-        root,
+        root: root.to_path_buf(),
         given: cfg.shown_path(&cfg.file),
         cfgs: cfg.user_cfgs(),
         overflow_checks: cfg.overflow_checks,

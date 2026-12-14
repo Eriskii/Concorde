@@ -70,9 +70,9 @@ inline bool inst_defaults(
         FUEL_STEP(c.fu, f, INST_SCAN);
         uint4 r = wrec[x];
         if (r.w == OP_ARRAY_LEN || r.w == OP_CONST_ARG) {
-            uint lk = c.wleaf[x].x;  // 1, 4: a literal; 2: a path (`const_leaf`)
+            uint lk = c.wleaf[x].x;  // 1, 4, 5: a literal; 2: a path (`const_leaf`)
             if (lk == 2u) mention = true;
-            else if (lk != 1u && lk != 4u) return false;
+            else if (lk != 1u && lk != 4u && lk != 5u) return false;
             continue;
         }
         if (r.w != OP_PATH) continue;

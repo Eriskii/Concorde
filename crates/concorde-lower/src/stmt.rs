@@ -15,13 +15,31 @@ impl Fx<'_, '_, '_> {
         match self.nk(c) {
             k::STMT_LET => self.let_stmt(c)?,
             k::STMT_EXPR | k::STMT_SEMI => {
-                let e = self.kids(c)[0];
-                let (v, t) = self.expr_t(e)?;
-                // (A zero-sized value with drop glue, `B;` for a unit struct with a `Drop` impl, is dropped too.)
-                if self.cx.needs_drop(t) {
-                    let tl = self.tl(t)?;
-                    let p = self.v_place(v, &tl);
-                    self.reg_temp(p, t);
+                let kids = self.kids(c);
+                if kids.is_empty() {
+                    // Empty macro expansion in statement position.
+                } else if kids.iter().any(|&k_| matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI)) {
+                    for k_ in kids {
+                        if matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) {
+                            self.stmt(k_)?;
+                        } else {
+                            let (v, t) = self.expr_t(k_)?;
+                            if self.cx.needs_drop(t) {
+                                let tl = self.tl(t)?;
+                                let p = self.v_place(v, &tl);
+                                self.reg_temp(p, t);
+                            }
+                        }
+                    }
+                } else {
+                    let e = kids[0];
+                    let (v, t) = self.expr_t(e)?;
+                    // (A zero-sized value with drop glue, `B;` for a unit struct with a `Drop` impl, is dropped too.)
+                    if self.cx.needs_drop(t) {
+                        let tl = self.tl(t)?;
+                        let p = self.v_place(v, &tl);
+                        self.reg_temp(p, t);
+                    }
                 }
             }
             kd => return Err(format!("unsupported statement {}", concorde_check::ast::k::kind_name(kd))),

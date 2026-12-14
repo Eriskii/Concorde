@@ -2,8 +2,9 @@
 // arguments) and the headers of fn signatures and fn pointer types. `wleaf[w] = (kind, a, b, c)`.
 //
 // Const leaves: kind 1 = integer (a, b = low and high 32 bits, sign-extended to 64 bits), 2 = identifier (a = symbol),
-// 3 = anything else (an expression this stage does not evaluate), 4 = bool (a = 0/1). Signature headers: x = header
-// word (`FNH_*`, ABI code << FNH_ABI_SHIFT), y = 1 for `async`.
+// 3 = anything else (an expression this stage does not evaluate), 4 = bool (a = 0/1), 5 = 128-bit integer where
+// words 1 and 2 are equal (a = w0, b = w1 = w2, c = w3: `u128::MAX`, `i128::MAX`, `-i128::MAX`, `i128::MIN`). Signature
+// headers: x = header word (`FNH_*`, ABI code << FNH_ABI_SHIFT), y = 1 for `async`.
 
 struct LeafParams { uint n_syms_unused; uint pad0; uint pad1; uint pad2; };
 
@@ -88,6 +89,29 @@ inline bool prim_int_const(uint ty_sym, device const uchar* src, uint lo, uint h
     return true;
 }
 
+// 128-bit `<u128|i128>::{MAX, MIN}` values that do not fit in 64 bits; in all four cases words 1 and 2 match.
+inline bool prim_int_const_128(
+    uint ty_sym, device const uchar* src, uint lo, uint hi, bool neg, thread uint4& out
+) {
+    if (ty_sym != SYM_U128 && ty_sym != SYM_I128) return false;
+    uint len = hi - lo;
+    bool is_max = len == 3u && src[lo] == 'M' && src[lo + 1u] == 'A' && src[lo + 2u] == 'X';
+    bool is_min = len == 3u && src[lo] == 'M' && src[lo + 1u] == 'I' && src[lo + 2u] == 'N';
+    if (ty_sym == SYM_U128 && is_max && !neg) {
+        out = uint4(5u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        return true;
+    }
+    if (ty_sym == SYM_I128 && is_max) {
+        out = neg ? uint4(5u, 1u, 0u, 0x80000000u) : uint4(5u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
+        return true;
+    }
+    if (ty_sym == SYM_I128 && is_min && !neg) {
+        out = uint4(5u, 0u, 0u, 0x80000000u);
+        return true;
+    }
+    return false;
+}
+
 inline uint4 const_leaf(
     device const uchar* tkind, device const uint* taux, device const uint* tlo_b, device const uint* thi_b,
     device const uchar* src, uint lo, uint hi, thread TyFuel* fu
@@ -146,6 +170,10 @@ inline uint4 const_leaf(
         if (prim_int_const(taux[ty_tok], src, tlo_b[item_tok], thi_b[item_tok], v)) {
             if (neg) v = ulong(0) - v;
             return uint4(1u, uint(v), uint(v >> 32), 0u);
+        }
+        uint4 out128 = uint4(0u);
+        if (prim_int_const_128(taux[ty_tok], src, tlo_b[item_tok], thi_b[item_tok], neg, out128)) {
+            return out128;
         }
     }
     return uint4(3u, 0u, 0u, 0u);

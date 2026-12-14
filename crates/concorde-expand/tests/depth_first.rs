@@ -266,3 +266,132 @@ fn same_name_macros_in_sibling_modules() {
     assert!(has("FromSer"), "ser::impls should expand ser's foreach_map");
     assert!(has("DupSer"), "ser::dup should expand ser's foreach_map");
 }
+
+/// Local module re-exports of cross-crate macro aliases (`bevy_utils`: `pub mod cfg { pub(crate) use
+/// bevy_platform::cfg::*; pub use bevy_platform::cfg::{alloc, std}; }`, then `cfg::alloc!` and `cfg::arc!`)
+/// must resolve through both plain and glob `use` imports in the named module.
+#[test]
+fn local_module_reexported_macro_aliases() {
+    let platform = r#"
+        #[macro_export]
+        macro_rules! enabled { ($($p:tt)*) => { $($p)* }; }
+        #[macro_export]
+        macro_rules! define_alias {
+            ($p:ident) => { pub use $crate::enabled as $p; };
+        }
+        pub mod cfg {
+            define_alias!(alloc);
+            define_alias!(arc);
+        }
+    "#;
+    let utils = r#"
+        pub mod cfg {
+            pub(crate) use platform::cfg::*;
+            pub use platform::cfg::alloc;
+        }
+        cfg::alloc! {
+            struct FromPlain;
+        }
+        cfg::arc! {
+            struct FromGlob;
+        }
+        mod sub {
+            use crate::cfg;
+            cfg::alloc! {
+                struct FromSubPlain;
+            }
+            cfg::arc! {
+                struct FromSubGlob;
+            }
+        }
+    "#;
+    let (mut ex, mut syn) = two_crates("platform", platform, "utils", utils);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    let has = |name: &str| {
+        (0..ex.arena.len())
+            .any(|i| ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == name)
+    };
+    assert!(has("FromPlain"), "cfg::alloc! must resolve through plain use in mod cfg");
+    assert!(has("FromGlob"), "cfg::arc! must resolve through glob use in mod cfg");
+    assert!(has("FromSubPlain"), "sub::cfg::alloc! must resolve through plain use in mod cfg");
+    assert!(has("FromSubGlob"), "sub::cfg::arc! must resolve through glob use in mod cfg");
+}
+
+/// Proc-macro output tokens carry synthesized `EXT_BASE` byte offsets whose real source span is recorded in
+/// `ProcMacros::ext_pos`: `file!()`, `line!()`, and `column!()` inside macros emitted by a proc macro (e.g.
+/// `#[tracing::instrument]` emitting `debug!(...)` -> `concat!(file!(), ":", line!())`) must locate the span
+/// instead of failing with `"no source position"`.
+#[test]
+fn locate_proc_macro_output_file_and_line() {
+    use concorde_expand::procmacro::{BANG, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
+    use std::sync::{Arc, Mutex};
+
+    struct EmitLocHost;
+    impl PmHost for EmitLocHost {
+        fn expand(
+            &mut self,
+            _index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            _input: &[PmTok],
+            _cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            let span = globals[1];
+            Ok(PmOut {
+                tokens: Ok(vec![
+                    PmTok { tag: tag::IDENT, text: "const".into(), span, ..Default::default() },
+                    PmTok { tag: tag::IDENT, text: "LINE".into(), span, ..Default::default() },
+                    PmTok { tag: tag::OP, text: ":".into(), span, ..Default::default() },
+                    PmTok { tag: tag::IDENT, text: "u32".into(), span, ..Default::default() },
+                    PmTok { tag: tag::OP, text: "=".into(), span, ..Default::default() },
+                    PmTok { tag: tag::IDENT, text: "line".into(), span, ..Default::default() },
+                    PmTok { tag: tag::OP, text: "!".into(), span, ..Default::default() },
+                    PmTok {
+                        tag: tag::OPEN,
+                        kind: concorde_expand::procmacro::delim::PAREN,
+                        span,
+                        ..Default::default()
+                    },
+                    PmTok {
+                        tag: tag::CLOSE,
+                        kind: concorde_expand::procmacro::delim::PAREN,
+                        span,
+                        ..Default::default()
+                    },
+                    PmTok { tag: tag::OP, text: ";".into(), span, ..Default::default() },
+                ]),
+                diags: vec![],
+            })
+        }
+    }
+
+    let stub = r#"
+        #[rustc_builtin_macro]
+        #[macro_export]
+        macro_rules! line { () => {} }
+        #[macro_export]
+        macro_rules! emit_loc { ($($t:tt)*) => {} }
+    "#;
+    let user = "\n\nemit_loc!();\n";
+    let (mut ex, mut syn) = two_crates("pm", stub, "user", user);
+    ex.files = vec![
+        concorde_expand::driver::FileMeta { path: "pm.rs".into(), start: 0 },
+        concorde_expand::driver::FileMeta { path: "user.rs".into(), start: stub.len() as u32 },
+    ];
+    let mut crates = concorde_cpu::FxMap::default();
+    crates.insert(0u16, vec![PmDecl { name: "emit_loc".into(), kind: BANG, index: 0, attrs: vec![] }]);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(EmitLocHost))), crates);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::CONST_INIT && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1, "expected 1 CONST_INIT leaf emitted by proc macro");
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 1, "expected line!() in proc-macro output to expand; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+}

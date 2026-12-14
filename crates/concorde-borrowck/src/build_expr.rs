@@ -48,10 +48,10 @@ impl B<'_, '_> {
     }
 
     fn apply_adjs(&mut self, n: u32, o: Op) -> Result<Op, Gave> {
-        let tb = self.tb;
-        if !self.has_adj.get(n as usize).copied().unwrap_or(false) {
+        if self.has_adj.is_empty() || !self.has_adj.get(n as usize).copied().unwrap_or(false) {
             return Ok(o);
         }
+        let tb = self.tb;
         let Some(adjs) = tb.adj.get(&n) else { return Ok(o) };
         let mut cur = o;
         let receiver_of = self.receiver_of(n);
@@ -892,7 +892,7 @@ impl B<'_, '_> {
         if let Some(&b) = self.drop_cache.promotable_fn.get(&d) {
             return b;
         }
-        let b = self.drop_cache.sym_promotable.is_some_and(|sym| {
+        let b = self.drop_cache.sym_promotable(self.cx).is_some_and(|sym| {
             let node = self.cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
             node != u32::MAX && self.cx.ar.has_attr(node, sym)
         });

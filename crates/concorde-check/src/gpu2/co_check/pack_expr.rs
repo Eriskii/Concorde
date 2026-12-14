@@ -135,7 +135,7 @@ impl Packer<'_> {
 
     pub(super) fn pack_path(&mut self, n: u32, t: u32) -> Option<()> {
         let p = self.b.parent[n as usize];
-        if p != NONE && self.b.kind[p as usize] == k::E_STRUCT {
+        if p != NONE && self.b.kind[p as usize] == k::E_STRUCT && self.b.first_of(p, k::E_PATH) == Some(n) {
             return Some(());
         }
         if let Some((d, args)) = self.call_callee_args[n as usize].take() {

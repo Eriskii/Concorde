@@ -13,9 +13,9 @@ pub struct FileMeta {
 }
 
 impl Expander {
-    /// The file a token comes from (tokens of synthesized text have none).
+    /// The file a token comes from (following proc-macro output spans recorded in `ext_pos` back to source offsets).
     pub fn file_of_tok(&self, tok: usize) -> Option<usize> {
-        let lo = *self.toks.lo.get(tok)?;
+        let lo = self.site_of(*self.toks.lo.get(tok)?);
         if lo >= EXT_BASE || self.files.is_empty() {
             return None;
         }
@@ -24,9 +24,13 @@ impl Expander {
 
     /// `(file path, line, column)`, 1-based, of the first byte of token `tok`.
     pub fn locate(&self, tok: usize) -> Option<(PathBuf, u32, u32)> {
-        let f = self.file_of_tok(tok)?;
-        let (lo, start) = (self.toks.lo[tok] as usize, self.files[f].start as usize);
-        let text = &self.src.base[start..lo];
+        let lo = self.site_of(*self.toks.lo.get(tok)?);
+        if lo >= EXT_BASE || self.files.is_empty() {
+            return None;
+        }
+        let f = self.files.partition_point(|f| f.start <= lo).max(1) - 1;
+        let (lo, start) = ((lo as usize).min(self.src.base.len()), self.files[f].start as usize);
+        let text = &self.src.base[start..lo.max(start)];
         let line = 1 + newlines(text) as u32;
         let col = 1 + text.iter().rev().take_while(|&&b| b != b'\n').count() as u32;
         Some((self.files[f].path.clone(), line, col))

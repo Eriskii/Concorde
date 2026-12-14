@@ -100,6 +100,21 @@ pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> Fx
     if drop == 0 || drop == u32::MAX {
         return m;
     }
+    if let Some(&seg) = w.tseg.get(drop as usize)
+        && seg[0] < seg[2]
+        && (seg[2] as usize) <= w.tent.len()
+    {
+        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+            let r = &w.impls[entry[2] as usize];
+            if (r.self_ty as usize) < ents.len() {
+                let e = ents[r.self_ty as usize];
+                if e[0] == tk::ADT && lifetimes.contains_key(&e[1]) {
+                    m.insert(e[1], ());
+                }
+            }
+        }
+        return m;
+    }
     for r in &w.impls {
         if r.trait_def != drop || r.self_ty as usize >= ents.len() {
             continue;
@@ -118,6 +133,21 @@ pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()>
     let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
     let mut m: FxMap<u32, ()> = FxMap::default();
     if drop == 0 || drop == u32::MAX {
+        return m;
+    }
+    if let Some(&seg) = w.tseg.get(drop as usize)
+        && seg[0] < seg[2]
+        && (seg[2] as usize) <= w.tent.len()
+    {
+        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+            let r = &w.impls[entry[2] as usize];
+            if (r.self_ty as usize) < ents.len() {
+                let e = ents[r.self_ty as usize];
+                if e[0] == tk::ADT && e[1] != boxed {
+                    m.insert(e[1], ());
+                }
+            }
+        }
         return m;
     }
     for r in &w.impls {

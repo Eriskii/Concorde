@@ -89,20 +89,27 @@ pub(crate) fn codegen(
             Score::of_lowering(ls, root_const)
         });
         let cg = || {
-            // The `-l`s, `-L`s, `-F`s, and `#[link(..., kind = "framework")]`s of the user and library crates.
-            let names: Vec<String> =
-                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect();
-            let dirs: Vec<String> =
-                cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect();
-            let frameworks: Vec<String> = cfg
-                .frameworks
-                .iter()
-                .chain(cr.libs.iter().flat_map(|m| &m.1.frameworks))
-                .chain(&link_frameworks)
-                .cloned()
-                .collect();
-            let fw_dirs: Vec<String> =
-                cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)).cloned().collect();
+            // The `-l`s, `-L`s, `-F`s, and `#[link(..., kind = "framework")]`s of the user and library crates (deduped
+            // so large multi-crate Cargo builds do not pass dozens of duplicate `target/*/deps` paths).
+            let dedup = |it: Vec<String>| -> Vec<String> {
+                let mut seen = concorde_cpu::FxSet::default();
+                it.into_iter().filter(|s| seen.insert(s.clone())).collect()
+            };
+            let names = dedup(
+                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect(),
+            );
+            let dirs = dedup(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect());
+            let frameworks = dedup(
+                cfg.frameworks
+                    .iter()
+                    .chain(cr.libs.iter().flat_map(|m| &m.1.frameworks))
+                    .chain(&link_frameworks)
+                    .cloned()
+                    .collect(),
+            );
+            let fw_dirs = dedup(
+                cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)).cloned().collect(),
+            );
             let libs = crate::native::NativeLibs::find(&names, &dirs, &frameworks, &fw_dirs)?;
             let mut rejected =
                 crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;

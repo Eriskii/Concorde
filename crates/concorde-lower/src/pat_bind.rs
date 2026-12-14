@@ -77,7 +77,15 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             k::PAT_TUPLE_STRUCT => {
-                let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
+                let def = match self.pat_def(pat) {
+                    Some(d) => d,
+                    None if self.cx.tkind(ty) == tk::ADT
+                        && self.cx.w.kind(self.cx.ent(ty)[1]) == concorde_resolve::consts::dk::STRUCT =>
+                    {
+                        self.cx.ent(ty)[1]
+                    }
+                    None => return Err("tuple-struct pattern path".into()),
+                };
                 let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);

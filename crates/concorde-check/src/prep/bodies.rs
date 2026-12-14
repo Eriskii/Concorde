@@ -373,9 +373,13 @@ pub fn prepare_sig_consts(
         else {
             continue;
         };
-        // A discriminant has the enum's discriminant type (`repr(int)`, else `isize`); an array length or const
-        // argument is typed `usize`.
-        let ret = if a.kind(leaf) == k::DISCR { discr_ty(dump, node) } else { concorde_ty::consts::ty::UINT0 + 5 };
+        // A discriminant has the enum's discriminant type (`repr(int)`, else `isize`); an array length is `usize`;
+        // a const generic argument (`CONST_ARG`) may have any const-param type (`u8`/`i8`/../`u128`), so infer it.
+        let ret = match a.kind(leaf) {
+            k::DISCR => discr_ty(dump, node),
+            k::CONST_ARG => concorde_ty::consts::UNSET,
+            _ => concorde_ty::consts::ty::UINT0 + 5,
+        };
         picked.push((owner, len, fnode, leaf as u32, ret));
     }
     let leaves: Vec<u32> = picked.iter().map(|p| p.3).collect();

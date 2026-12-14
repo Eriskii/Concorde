@@ -418,18 +418,28 @@ impl<'a> Printer<'a> {
         let l = self.view.list(c);
         match l[0] {
             ck::VALUE => {
-                let (t, lo, hi) = (l[1], l[2] as u64, l[3] as u64);
-                let v = lo | hi << 32;
+                let t = l[1];
                 let e = self.view.ty(t);
-                match e.kind {
-                    tk::BOOL => out.push_str(if v != 0 { "true" } else { "false" }),
-                    tk::CHAR => out.push_str(&format!("{:?}", char::from_u32(v as u32).unwrap_or('?'))),
-                    tk::INT => {
-                        let bits = [8u32, 16, 32, 64, 128, 64][e.a as usize];
-                        let sh = 64 - bits.min(64);
-                        out.push_str(&(((v << sh) as i64) >> sh).to_string());
+                if l.len() >= 6 {
+                    let v = (l[2] as u128) | ((l[3] as u128) << 32) | ((l[4] as u128) << 64) | ((l[5] as u128) << 96);
+                    if e.kind == tk::INT {
+                        out.push_str(&(v as i128).to_string());
+                    } else {
+                        out.push_str(&v.to_string());
                     }
-                    _ => out.push_str(&v.to_string()),
+                } else {
+                    let (lo, hi) = (l[2] as u64, l[3] as u64);
+                    let v = lo | hi << 32;
+                    match e.kind {
+                        tk::BOOL => out.push_str(if v != 0 { "true" } else { "false" }),
+                        tk::CHAR => out.push_str(&format!("{:?}", char::from_u32(v as u32).unwrap_or('?'))),
+                        tk::INT => {
+                            let bits = [8u32, 16, 32, 64, 128, 64][e.a as usize];
+                            let sh = 64 - bits.min(64);
+                            out.push_str(&(((v << sh) as i64) >> sh).to_string());
+                        }
+                        _ => out.push_str(&v.to_string()),
+                    }
                 }
             }
             ck::PARAM => out.push_str(&self.names.sym(l[2])),

@@ -87,7 +87,7 @@ impl Fx<'_, '_, '_> {
         let saved_super = std::mem::replace(&mut self.super_ext, ext);
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
-                let e = self.kids(c)[0];
+                let Some(e) = self.flatten_tail_stmts(c)? else { continue };
                 let mark = self.temps.len();
                 let late = self.node_edition(n) < 2024;
                 if late {
@@ -137,6 +137,41 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Unwraps a tail `STMT_EXPR` node (including a macro expansion that spliced multiple statements under it, such as
+    /// `cfg_aliases! { .. }` in `nix/build.rs`), executing any leading statements and returning the trailing expression
+    /// if one exists.
+    pub(crate) fn flatten_tail_stmts(&mut self, c: u32) -> R<Option<u32>> {
+        let kids = self.kids(c);
+        let Some((&last, init)) = kids.split_last() else {
+            return Ok(None);
+        };
+        if init.is_empty() && !matches!(self.nk(last), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) {
+            return Ok(Some(last));
+        }
+        for &k_ in init {
+            if matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) {
+                self.stmt(k_)?;
+            } else {
+                let mark = self.temps.len();
+                let (v, t) = self.expr_t(k_)?;
+                if self.cx.needs_drop(t) {
+                    let tl = self.tl(t)?;
+                    let p = self.v_place(v, &tl);
+                    self.reg_temp(p, t);
+                }
+                self.flush_temps(mark)?;
+            }
+        }
+        match self.nk(last) {
+            k::STMT_LET | k::STMT_SEMI => {
+                self.stmt(last)?;
+                Ok(None)
+            }
+            k::STMT_EXPR => self.flatten_tail_stmts(last),
+            _ => Ok(Some(last)),
+        }
+    }
+
     /// `expr_into` of a block that is a terminating scope (a branch, a loop body, a match arm): see `term_block`.
     pub fn term_into(&mut self, n: u32, dst: Option<Pl>) -> R<()> {
         self.term_block = self.nk(n) == k::E_BLOCK;
@@ -164,8 +199,12 @@ impl Fx<'_, '_, '_> {
             }
         }
         let mark = self.temps.len();
-        let val = match tail {
-            Some(c) => self.expr_t(self.kids(c)[0])?,
+        let tail_expr = match tail {
+            Some(c) => self.flatten_tail_stmts(c)?,
+            None => None,
+        };
+        let val = match tail_expr {
+            Some(e) => self.expr_t(e)?,
             None => (V::Zst, concorde_ty::consts::ty::UNIT),
         };
         let tr = self.cx.def_at("core::ops::try_trait::", "Try").ok_or("no core::ops::try_trait::Try")?;

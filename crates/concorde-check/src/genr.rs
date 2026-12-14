@@ -126,6 +126,9 @@ impl Chk<'_> {
                 }
             }
         }
+        if self.bi[bi].ret == concorde_ty::consts::UNSET {
+            self.bi[bi].ret = self.fresh();
+        }
         let ret = self.bi[bi].ret;
         if let Some(body) = b.children(0).find(|&c| b.kind[c as usize] == k::E_BLOCK) {
             let bt = self.ty[(base + body) as usize];
@@ -217,7 +220,7 @@ impl Chk<'_> {
             }
             k::E_PATH => {
                 let p = b.parent[n as usize];
-                if p == crate::ast::NONE || b.kind[p as usize] != k::E_STRUCT {
+                if p == crate::ast::NONE || b.kind[p as usize] != k::E_STRUCT || b.first_of(p, k::E_PATH) != Some(n) {
                     self.gen_path(bi, n)
                 }
             }

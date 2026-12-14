@@ -127,6 +127,15 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+/// Kicks off background initialization of the GPU co-lexer thread without blocking when a Metal GPU is available and
+/// device boot is ready (no-op otherwise). Safe to call at the start of a front-end run so large files can offload to
+/// the GPU as soon as they are read.
+pub fn prewarm_gpu_lexer() {
+    if enabled() {
+        let _ = GPU_LEX.get_or_init(GpuLexClient::spawn);
+    }
+}
+
 /// Ensures the background GPU co-lexer thread is initialized and waits until it is ready (or failed). Intended for
 /// tests and benchmarks; normal loads warm up asynchronously without blocking.
 pub fn warm_gpu_lexer() -> bool {

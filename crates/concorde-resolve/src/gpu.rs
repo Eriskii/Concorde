@@ -147,9 +147,11 @@ impl<'a> Gpu<'a> {
         let share = share.min(Self::room(cap).saturating_sub(own));
         let fits = {
             let s = self.st.borrow();
-            let mut b = s.bound.clone();
-            b.pool = s.shares + s.extra.iter().map(|e| e.1 as u64).sum::<u64>();
-            s.loops == 0 || b.ms_with(cap, share + own) <= safety::TARGET_MS
+            let pool_now = s.shares + s.extra.iter().map(|e| e.1 as u64).sum::<u64>();
+            s.loops == 0
+                || safety::branchy_buffer_ms(&s.bound.caps, 0, pool_now)
+                    + safety::branchy_buffer_ms(&[cap as u64], 0, share + own)
+                    <= safety::TARGET_MS
         };
         if !fits {
             self.cut()?;

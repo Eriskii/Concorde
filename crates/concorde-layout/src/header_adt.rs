@@ -105,7 +105,12 @@ fn parse_repr(d: &Dump, n: u32) -> Repr {
 
 impl AdtTable {
     pub fn build(d: &Dump, w: &World) -> AdtTable {
-        let mut adts = FxMap::default();
+        let n_adts = d
+            .defs
+            .iter()
+            .filter(|def| matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION) && def.node != NONE)
+            .count();
+        let mut adts = FxMap::with_capacity_and_hasher(n_adts, Default::default());
         for def in &d.defs {
             let kind = match def.kind {
                 dk::STRUCT => AdtKind::Struct,
@@ -136,17 +141,17 @@ impl AdtTable {
                     })
                     .collect()
             };
+            let mut repr = parse_repr(d, n);
             let (variants, discrs) = if kind == AdtKind::Enum {
                 let vars: Vec<u32> = d
                     .children(n)
                     .into_iter()
                     .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice()[c as usize] == 0)
                     .collect();
-                (vars.iter().map(|&v| fields_of(v)).collect(), enum_discrs(d, n, &vars))
+                (vars.iter().map(|&v| fields_of(v)).collect(), enum_discrs(d, n, &vars, &repr))
             } else {
                 (vec![fields_of(n)], Ok(vec![]))
             };
-            let mut repr = parse_repr(d, n);
             let path = d.path(def.id);
             if path == "alloc::boxed::Box" {
                 repr.linear = true;
@@ -178,8 +183,9 @@ fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
         // From the nearest variant up to this one with a discriminant written: the others may name this one (`Y =
         // Foo::X as isize - 3`, `X = Boo::Y as isize * 2, Y = 9`).
         let j = (0..=i).rev().find(|&j| d.children(vars[j]).into_iter().any(|c| d.kind(c) == ast::DISCR)).unwrap_or(0);
-        let bits = *enum_discrs_at(d, e.node, &vars[j..=i], depth - 1).ok()?.get(i - j)?;
-        let ty = parse_repr(d, e.node).discr_type();
+        let repr = parse_repr(d, e.node);
+        let bits = *enum_discrs_at(d, e.node, &vars[j..=i], &repr, depth - 1).ok()?.get(i - j)?;
+        let ty = repr.discr_type();
         let n = ty.integer().size() * 8;
         let v = if ty.is_signed() && n < 128 && bits >> (n - 1) & 1 == 1 { bits | !((1u128 << n) - 1) } else { bits };
         return Some(v as i128);
@@ -196,14 +202,13 @@ fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
 
 /// Discriminant bits of each variant: the written literal or the previous plus one, truncated to the discriminant
 /// type (`repr(int)`, else `isize`).
-fn enum_discrs(d: &Dump, e: u32, vars: &[u32]) -> Result<Vec<u128>, String> {
-    enum_discrs_at(d, e, vars, 4)
+fn enum_discrs(d: &Dump, e: u32, vars: &[u32], repr: &Repr) -> Result<Vec<u128>, String> {
+    enum_discrs_at(d, e, vars, repr, 4)
 }
 
 /// `enum_discrs` with `depth` bounding the chain of names the expressions follow.
-fn enum_discrs_at(d: &Dump, e: u32, vars: &[u32], depth: u32) -> Result<Vec<u128>, String> {
+fn enum_discrs_at(d: &Dump, e: u32, vars: &[u32], repr: &Repr, depth: u32) -> Result<Vec<u128>, String> {
     let p = &d.c.parsed;
-    let repr = parse_repr(d, e);
     let bytes = repr.discr_type().integer().size();
     let mut next: Option<i128> = Some(0);
     let mut out = Vec::new();

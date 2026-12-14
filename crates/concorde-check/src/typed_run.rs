@@ -447,6 +447,7 @@ pub fn run_typed_shared<'w>(
     let check_ns = AtomicU64::new(0);
     let (n_before, shared) = {
         use crate::gpu2::co_check;
+        co_check::reset_stats();
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
         let use_gpu = co_check::enabled() && n_chunks >= 4;
@@ -630,6 +631,7 @@ pub fn run_typed_shared<'w>(
         let _span = concorde_cpu::trace::span("check: free the workers' solvers");
         drop(graves)
     });
+    crate::gpu2::co_check::report_stats(n);
     let setup_ms = *setup.lock().unwrap();
     let run = TypedRun {
         typed: vec![],

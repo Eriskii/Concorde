@@ -62,28 +62,37 @@ the cores and the GPU. What does not depend on a stage's end runs beside it:
   whichever thread finds the next one checked. Beside the check, on the driver thread: the signature consts' preparation
   (checked by the import thread after the middle chunk), lowering's module and right-sized shard allocations
   (`pipeline::Ahead`), lowering's roots; on another thread lowering's ADT table.
-- **Lowering** (`concorde-lower`, docs/LOWER.md): persistent shard workers claim instances in a shared set (each
-  function lowered once) with `Arc`-backed base maps, idle shards take each other's work, and the merge places
-  everything by key (the executable is the same for any shard and thread count). On GPU builds, `gpu_merge`
-  (`shaders/merge.metal`) rewrites shard ops and blocks into the final `ModuleBuf` on the Metal GPU concurrently while
-  the CPU runs `refs::replay` and `Namer` (`CONCORDE_LOWER_MERGE=cpu` selects the CPU twin). An `Awake` lease keeps the
-  GPU warm across `co_check -> lower gpu_merge -> codegen`.
+- **Borrow check** (`concorde-borrowck`, `docs/BORROWCK.md`): NLL borrow checker with bounded Metal GPU bit-word
+  dataflow solver, scheduled in parallel beside lowering via `PhaseSched` off the critical path, sharing the frozen
+  interner with zero copies via `tyq::Snapshot::from_tcx(tcx)`.
+- **Lowering** (`concorde-lower`, docs/LOWER.md): persistent shard workers (prewarmed via `warm_pool`) claim
+  instances in a shared set (each function lowered once) with `Arc`-backed `BaseMap`s, idle shards take each other's
+  work, and the merge places everything by key (the executable is the same for any shard and thread count). On GPU
+  builds, `gpu_merge` (`shaders/merge.metal`) rewrites shard ops and blocks into the final `ModuleBuf` concurrently
+  with `refs::replay` and `Namer` when opted in (`CONCORDE_LOWER_MERGE=gpu`), while an `Awake` lease keeps the GPU
+  warm across `co_check -> lower -> codegen`.
 - **Codegen** (`codegen.rs`, `concorde-codegen`): dead-stripped GPU codegen (`Backend::compile_stripped`, byte-identical
   to `CpuBackend::new().dead_strip(true)`) is **on by default** whenever `Capabilities::global().has_gpu()` is true
   (`CONCORDE_CG=cpu` forces the CPU twin). When fewer than half of the ops are live (`live_ops * 2 < m.n_ops`, e.g.
   ~18k of 2.4M ops on `std` hello), `Backend` compacts only the live ops, dense branch targets, function starts, and
   unwind record indices into persistent `Scratch` Metal buffers (`concorde_gpu::ensure_cap`), dispatching ~130x fewer
-  GPU threads with zero per-call `MTLBuffer` churn on repeated compiles; dense modules keep the 1-bit `op_live` bitmask
-  path. Any live function rejected by the GPU falls through seamlessly to the CPU stub-and-retry loop.
+  GPU threads with zero per-call `MTLBuffer` churn on repeated compiles; outputs `<= 32 MiB` emit into a reusable
+  unified-memory `GpuBuffer` and flush via parallel `pwrite`s (avoiding `MAP_SHARED` vnode wiring and `touch` faults).
+  Dense modules keep the 1-bit `op_live` bitmask path. Any live function rejected by the GPU falls through seamlessly
+  to the CPU stub-and-retry loop.
 - **Exit**: standard process exit (normal drops and OS teardown).
 
 A program with proc macros runs the macro host's build inside this schedule ("Proc macros").
 
 ## Memory
 
-The loader's columns are handed to the expander without a copy (`Loaded::take_columns`). `concorde_ty::solve_cpu::Tcx`
-stores its frozen prefix tables (`base_ents`, `base_pool`) and hash-map layers in shared `Arc`s: cloning an interner for
-the check workers, env workers, and lowering shards copies **0 bytes** of the base tables (~100 MB eliminated), appending
+`concorde-driver` installs `concorde_cpu::FastAlloc` as `#[global_allocator]`: a three-tier allocator (lock-free
+thread-local small-size bins, slab pages, and direct OS passthrough for large allocations) that cuts per-build
+allocator contention and peak memory (`hello_m3` ~228 ms total, ~1.6 GB RSS / ~2.2 GB peak footprint; 21x–34x faster
+than `rustc -Zbuild-std` and 1.55x–3.45x faster than `rustc` with prebuilt std on the Cargo corpus). The loader's
+columns are handed to the expander without a copy (`Loaded::take_columns`), and `concorde_ty::solve_cpu::Tcx` stores
+its frozen prefix tables (`base_ents`, `base_pool`) in shared `Arc`s so cloning an interner for check workers, env
+workers, `concorde-borrowck`, and lowering shards copies **0 bytes** of the base tables (~100 MB eliminated), appending
 only newly interned types/lists to per-worker `own_ents`/`own_pool` vectors.
 
 A build touches about 2.2 GB. The front's GPU scratch pool (about 240 MB, idle since the signature consts' preparation)

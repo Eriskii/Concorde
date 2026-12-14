@@ -351,6 +351,11 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
     let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
+    // Pre-warm the loader's GPU co-lexer asynchronously when the GPU device is already ready so large files offload
+    // immediately without stalling `load()`.
+    if concorde_cpu::Capabilities::global().has_gpu() {
+        concorde_load::prewarm_gpu_lexer();
+    }
     // A program with proc macros runs its front beside its macro host's build, which it waits for: until its proc
     // macros' turn its threads take the cores the host's build leaves (`Utility`, pools of its own). In a world shared
     // with the host there is no other build: the host's is this front's first part.

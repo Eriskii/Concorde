@@ -25,7 +25,7 @@ pub mod toks;
 pub mod walk;
 pub use driver::{LazyStats, Loader};
 pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
-pub use stream::{StreamStats, gpu_lex_files_count, warm_gpu_lexer};
+pub use stream::{StreamStats, gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};
 
 /// The standard library's sources of the `rustc` on `PATH` (`<sysroot>/lib/rustlib/src/rust/library`), for tools and
 /// tests (a build gets its library directory from the driver).

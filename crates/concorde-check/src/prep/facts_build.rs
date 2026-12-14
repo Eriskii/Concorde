@@ -24,13 +24,33 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 /// caller computes on other threads and after the solver world.
 pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
+    let mut parents = Vec::with_capacity(n);
+    let mut names = Vec::with_capacity(n);
+    let mut module_of = Vec::with_capacity(n);
+    let mut krate = Vec::with_capacity(n);
+    let mut cont_def: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 8, Default::default());
+    for x in &d.defs {
+        parents.push(x.parent);
+        names.push(x.name);
+        module_of.push(x.module);
+        krate.push(x.krate);
+        if x.cidx != NONE {
+            cont_def.insert(x.cidx, x.id);
+        }
+    }
     let mut f = Facts {
-        parents: d.defs.iter().map(|x| x.parent).collect(),
-        names: d.defs.iter().map(|x| x.name).collect(),
-        module_of: d.defs.iter().map(|x| x.module).collect(),
+        parents,
+        names,
+        module_of,
+        krate,
+        ctor: vec![0; n],
+        fields: FxMap::with_capacity_and_hasher(n / 12, Default::default()),
+        variants: FxMap::with_capacity_and_hasher(n / 24, Default::default()),
+        param_index: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
+        param_defs: FxMap::with_capacity_and_hasher(n / 12, Default::default()),
+        field_vis: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
         ..Default::default()
     };
-    let cont_def: FxMap<u32, u32> = d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.id)).collect();
     let in_impl = |x: &concorde_resolve::output::Def| {
         matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
             && d.defs.get(x.parent as usize).is_some_and(|p| p.kind == dk::IMPL)
@@ -40,11 +60,9 @@ pub fn facts(d: &Dump<'_>) -> Facts {
             f.field_vis.insert(x.id, m);
         }
     }
-    f.krate = d.defs.iter().map(|x| x.krate).collect();
-    f.ctor = vec![0; n];
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     f.has_self = has_self_all(d, head, size);
-    let mut pos_in: FxMap<u32, u32> = FxMap::default();
+    let mut pos_in: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 12, Default::default());
     for def in &d.defs {
         let id = def.id;
         match def.kind {
@@ -285,80 +303,108 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     let parsed = &d.c.parsed;
     let (p, n_tok, tok_lo) = (Toks::new(parsed), parsed.n_tokens(), parsed.ast.tok_lo.as_slice());
     let n_nodes = tok_lo.len();
-    let mut toks = vec![];
-    for def in &d.defs {
-        if !matches!(def.kind, dk::ASSOC_FN | dk::TRAIT)
-            || def.node == NONE
-            || def.parent == NONE
-            || def.node as usize >= n_nodes
-        {
-            continue;
-        }
-        if def.kind == dk::ASSOC_FN && !matches!(d.defs[def.parent as usize].kind, dk::IMPL | dk::TRAIT) {
-            continue;
-        }
-        let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
-        // Forward from the item's first token over its attribute groups and doc comments (a long doc comment is one
-        // token per line: `Iterator::intersperse` has 50 before its `#[unstable]`).
-        let mut t = t0;
-        for _ in 0..512 {
-            if t < n_tok && is_comment(p.get(t)) {
-                t += 1;
-                continue;
-            }
-            let Some(next) = attr_toks(p, t, n_tok, &mut toks) else { break };
-            if let Some(ft) = unstable_feature(&toks) {
-                f.unstable.insert(def.id, ft);
-            }
-            t = next;
-        }
-        // Backward from it, in case the item starts after its attributes.
-        let mut end = t0;
-        for _ in 0..512 {
-            if end == 0 {
-                break;
-            }
-            let prev = p.get(end - 1);
-            if is_comment(prev) {
-                end -= 1;
-                continue;
-            }
-            if prev != b"]" {
-                break;
-            }
-            let Some(hash) = attr_before(p, end) else { break };
-            if attr_toks(p, hash, n_tok, &mut toks).is_some()
-                && let Some(ft) = unstable_feature(&toks)
-            {
-                f.unstable.insert(def.id, ft);
-            }
-            end = hash;
-        }
-    }
-    // `#[rustc_legacy_const_generics(i, ..)]` on fns (core_arch's intrinsics: `vshrn_n_u16(a, 4)` passes the const
-    // generic argument `4` at argument position 1). The attributes are a fn's first children.
     let sym = d.c.sym_bytes_fn();
+    let legacy_sym = (0..d.c.sym_text_count()).find(|&s| *sym(s) == *b"rustc_legacy_const_generics").unwrap_or(NONE);
     let (head, size, payload) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.payload.as_slice());
     let tok_hi = parsed.ast.tok_hi.as_slice();
-    for def in &d.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || def.node as usize >= n_nodes {
-            continue;
-        }
-        let node = def.node as usize;
-        let end = node + size[node].max(1) as usize;
-        let mut c = node + 1;
-        while c < end && concorde_syntax::ast::kind_of(head[c]) == k::ATTR {
-            if *sym(payload[c]) == *b"rustc_legacy_const_generics" {
-                let pos: Vec<u32> = (tok_lo[c] as usize..(tok_hi[c] as usize).min(n_tok))
-                    .filter_map(|t| std::str::from_utf8(p.get(t)).ok()?.parse::<u32>().ok())
-                    .collect();
-                if !pos.is_empty() {
-                    f.legacy_const.insert(def.id, pos);
+    let all_defs = d.defs.as_slice();
+    let scan_slice = |defs: &[concorde_resolve::output::Def]| -> (Vec<(u32, String)>, Vec<(u32, Vec<u32>)>) {
+        let mut unst = Vec::new();
+        let mut leg = Vec::new();
+        let mut toks = Vec::with_capacity(64);
+        for def in defs {
+            if def.node == NONE || def.node as usize >= n_nodes {
+                continue;
+            }
+            if matches!(def.kind, dk::ASSOC_FN | dk::TRAIT)
+                && def.parent != NONE
+                && (def.kind != dk::ASSOC_FN || matches!(all_defs[def.parent as usize].kind, dk::IMPL | dk::TRAIT))
+            {
+                let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
+                let mut found: Option<String> = None;
+                let mut t = t0;
+                for _ in 0..512 {
+                    if t < n_tok && is_comment(p.get(t)) {
+                        t += 1;
+                        continue;
+                    }
+                    let Some(next) = attr_toks(p, t, n_tok, &mut toks) else { break };
+                    if let Some(ft) = unstable_feature(&toks) {
+                        found = Some(ft);
+                    }
+                    t = next;
+                }
+                let mut end = t0;
+                for _ in 0..512 {
+                    if end == 0 {
+                        break;
+                    }
+                    let prev = p.get(end - 1);
+                    if is_comment(prev) {
+                        end -= 1;
+                        continue;
+                    }
+                    if prev != b"]" {
+                        break;
+                    }
+                    let Some(hash) = attr_before(p, end) else { break };
+                    if attr_toks(p, hash, n_tok, &mut toks).is_some()
+                        && let Some(ft) = unstable_feature(&toks)
+                    {
+                        found = Some(ft);
+                    }
+                    end = hash;
+                }
+                if let Some(ft) = found {
+                    unst.push((def.id, ft));
                 }
             }
-            c += size[c].max(1) as usize;
+            if legacy_sym != NONE && matches!(def.kind, dk::FN | dk::ASSOC_FN) {
+                let node = def.node as usize;
+                let end = node + size[node].max(1) as usize;
+                let mut c = node + 1;
+                while c < end && concorde_syntax::ast::kind_of(head[c]) == k::ATTR {
+                    if payload[c] == legacy_sym {
+                        let pos: Vec<u32> = (tok_lo[c] as usize..(tok_hi[c] as usize).min(n_tok))
+                            .filter_map(|t| std::str::from_utf8(p.get(t)).ok()?.parse::<u32>().ok())
+                            .collect();
+                        if !pos.is_empty() {
+                            leg.push((def.id, pos));
+                        }
+                    }
+                    c += size[c].max(1) as usize;
+                }
+            }
+        }
+        (unst, leg)
+    };
+    let parts: Vec<(Vec<(u32, String)>, Vec<(u32, Vec<u32>)>)> = if d.defs.len() >= 4096 {
+        const PIECES: usize = 4;
+        let per = d.defs.len().div_ceil(PIECES);
+        let scan_ref = &scan_slice;
+        std::thread::scope(|sc| {
+            let mut it = d.defs.chunks(per);
+            let first = it.next().unwrap();
+            let hs: Vec<_> = it.map(|ch| sc.spawn(move || scan_ref(ch))).collect();
+            let mut out = Vec::with_capacity(PIECES);
+            out.push(scan_ref(first));
+            out.extend(hs.into_iter().map(|h| h.join().expect("stability chunk")));
+            out
+        })
+    } else {
+        vec![scan_slice(&d.defs)]
+    };
+    let total_unst: usize = parts.iter().map(|p| p.0.len()).sum();
+    f.unstable = FxMap::with_capacity_and_hasher(total_unst + total_unst / 4, Default::default());
+    for (unst, leg) in parts {
+        for (id, ft) in unst {
+            f.unstable.insert(id, ft);
+        }
+        for (id, pos) in leg {
+            f.legacy_const.insert(id, pos);
         }
     }
+    let mut toks = vec![];
     // The methods of an unstable trait are unstable under its feature (unless marked themselves).
     for def in &d.defs {
         if def.kind == dk::ASSOC_FN
@@ -452,7 +498,7 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         // The whole wrapper moves in (a closure would capture only the field it names).
         let dump = dr;
         let d = dump.0;
-        let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+        let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 16, Default::default());
         for def in &d.defs {
             if def.parent == NONE || def.parent % SHARDS != s {
                 continue;
@@ -473,8 +519,11 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         let first = shard(0);
         std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
     });
-    // The shards' lists of one key together, sorted as `method_indices_of` sorts them.
-    let (mut by_name, mut inherent): MethodIndices = Default::default();
+    // The shards' lists of one key together, sorted once at the end.
+    let by_cap: usize = parts.iter().map(|p| p.0.len()).sum();
+    let inh_cap: usize = parts.iter().map(|p| p.1.len()).sum();
+    let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(by_cap, Default::default());
+    let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for (b, i) in parts {
         for (k, v) in b {
             by_name.entry(k).or_default().extend(v);
@@ -492,7 +541,8 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     (by_name, inherent)
 }
 
-/// The method indices from the impl records (def, trait, simplified self type) and the associated items.
+/// The method indices from the impl records (def, trait, simplified self type) and the associated items (unsorted; the
+/// caller merges shards and sorts once).
 fn method_indices_of(
     impls: impl Iterator<Item = (u32, u32, u32)>,
     assoc: impl Iterator<Item = ((u32, u32), u32)>,
@@ -516,12 +566,6 @@ fn method_indices_of(
         } else if let Some(&simp) = inh_simp.get(&parent) {
             inherent.entry((simp, name)).or_default().push((parent, item));
         }
-    }
-    for v in by_name.values_mut() {
-        v.sort_unstable();
-    }
-    for v in inherent.values_mut() {
-        v.sort_unstable();
     }
     (by_name, inherent)
 }
@@ -668,18 +712,34 @@ impl ScopeIndex {
     /// `#[prelude_import]` glob apply it to every module; `preludes` are found by path).
     pub fn modules(&self, want: FxSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
         let [core_prelude, std_prelude] = preludes;
-        let mut out = Scopes::default();
+        let mut seen = FxSet::default();
+        let mut collect_one = |c: u32| {
+            let mut v = Vec::new();
+            seen.clear();
+            self.visible(c, &mut seen, &mut v);
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let core_pre = core_prelude.map(&mut collect_one);
+        let std_pre = std_prelude.map(&mut collect_one);
+        let mut crate_pre: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(self.prelude.len(), Default::default());
+        for (&kr, &p) in &self.prelude {
+            crate_pre.insert(kr, collect_one(p));
+        }
+        let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
         for m in want {
-            let mut set: Vec<u32> = vec![];
-            self.visible(m, &mut FxSet::default(), &mut set);
+            let mut set: Vec<u32> = Vec::with_capacity(64);
+            seen.clear();
+            self.visible(m, &mut seen, &mut set);
             if let Some(&kr) = self.crate_of_module.get(&m) {
-                if let Some(p) = self.prelude.get(&kr) {
-                    self.visible(*p, &mut FxSet::default(), &mut set);
+                if let Some(p) = crate_pre.get(&kr) {
+                    set.extend_from_slice(p);
                 }
                 let name = d.c.specs.get(kr as usize).map_or("", |c| c.name.as_str());
-                let pre = if name == "core" || name == "alloc" { core_prelude } else { std_prelude };
+                let pre = if name == "core" || name == "alloc" { &core_pre } else { &std_pre };
                 if let Some(p) = pre {
-                    self.visible(p, &mut FxSet::default(), &mut set);
+                    set.extend_from_slice(p);
                 }
             }
             set.sort_unstable();
@@ -691,10 +751,15 @@ impl ScopeIndex {
 
     /// The traits a glob import of each container of `globbed` brings (its own names and its globs', no prelude).
     pub fn exported(&self, globbed: &[u32]) -> Scopes {
-        let mut exported = Scopes::default();
+        let mut exported = Scopes::with_capacity_and_hasher(globbed.len(), Default::default());
+        let mut seen = FxSet::default();
         for &c in globbed {
+            if exported.contains_key(&c) {
+                continue;
+            }
             let mut set: Vec<u32> = vec![];
-            self.visible(c, &mut FxSet::default(), &mut set);
+            seen.clear();
+            self.visible(c, &mut seen, &mut set);
             set.sort_unstable();
             set.dedup();
             exported.insert(c, set);
@@ -715,16 +780,14 @@ pub struct BlockUses {
 pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
     use concorde_resolve::consts::pf;
     use concorde_syntax::ast::{E_BLOCK, F_GLOB, USE_TREE, flags_of, kind_of};
-    let mut out = BlockUses::default();
-    let Some(br) = br else { return out };
+    let Some(br) = br else { return BlockUses::default() };
     let (head, parent) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.parent.as_slice());
-    // Defs are numbered in arena order: the def of a node by binary search.
+    let defs = d.defs.as_slice();
+    let br_ro = super::Ro(br);
     let def_of = |n: u32| {
-        let i = d.defs.partition_point(|x| x.node < n);
-        d.defs.get(i).filter(|x| x.node == n).map(|x| x.id)
+        let i = defs.partition_point(|x| x.node < n);
+        defs.get(i).filter(|x| x.node == n).map(|x| x.id)
     };
-    // The block of body `leaf` a `use` leaf is a statement of (a `use` tree is a few nodes deep: the leaf, its
-    // groups, the item).
     let block_of = |n: u32, leaf: u32| {
         let mut q = n;
         for _ in 0..64 {
@@ -738,24 +801,58 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
         }
         None
     };
-    for (t, &leaf) in br.bodies.iter().enumerate() {
-        let mut owner = None;
-        for r in br.of(t) {
-            let h = head[r[0] as usize];
-            if kind_of(h) != USE_TREE || res::class(r[1]) != res::DEF || r[2] & (pf::REST_MASK | pf::UNRESOLVED) != 0 {
-                continue;
-            }
-            let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { break };
-            let Some(blk) = block_of(r[0], leaf) else { continue };
-            let target = &d.defs[res::payload(r[1]) as usize];
-            if flags_of(h) & F_GLOB != 0 {
-                if target.cidx != NONE {
-                    out.globs.push((o, blk, target.cidx));
+    let scan = |range: std::ops::Range<usize>| -> BlockUses {
+        let br = br_ro.0;
+        let mut out = BlockUses::default();
+        for t in range {
+            let leaf = br.bodies[t];
+            let mut owner = None;
+            for r in br.of(t) {
+                let h = head[r[0] as usize];
+                if kind_of(h) != USE_TREE
+                    || res::class(r[1]) != res::DEF
+                    || r[2] & (pf::REST_MASK | pf::UNRESOLVED) != 0
+                {
+                    continue;
                 }
-            } else if target.kind == dk::TRAIT {
-                out.traits.push((o, blk, target.id));
+                let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { break };
+                let Some(blk) = block_of(r[0], leaf) else { continue };
+                let target = &defs[res::payload(r[1]) as usize];
+                if flags_of(h) & F_GLOB != 0 {
+                    if target.cidx != NONE {
+                        out.globs.push((o, blk, target.cidx));
+                    }
+                } else if target.kind == dk::TRAIT {
+                    out.traits.push((o, blk, target.id));
+                }
             }
         }
+        out
+    };
+    let n = br.bodies.len();
+    if n < 2048 {
+        return scan(0..n);
+    }
+    const PIECES: usize = 4;
+    let per = n.div_ceil(PIECES);
+    let scan_ref = &scan;
+    let parts: Vec<BlockUses> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..PIECES)
+            .map(|p| {
+                let lo = (p * per).min(n);
+                let hi = ((p + 1) * per).min(n);
+                sc.spawn(move || scan_ref(lo..hi))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(PIECES);
+        out.push(scan_ref(0..per.min(n)));
+        out.extend(hs.into_iter().map(|h| h.join().expect("block_uses chunk")));
+        out
+    });
+    let mut out = BlockUses::default();
+    for p in parts {
+        out.traits.extend(p.traits);
+        out.globs.extend(p.globs);
     }
     out
 }

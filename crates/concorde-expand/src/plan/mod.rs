@@ -55,8 +55,18 @@ pub struct PlanOut {
     pub stack: Vec<u32>,
 }
 
+impl PlanOut {
+    pub fn clear(&mut self) {
+        self.status = PS_OK;
+        self.n_tok = 0;
+        self.ops.clear();
+        self.defers.clear();
+        self.stack.clear();
+    }
+}
+
 struct P<'a> {
-    out: PlanOut,
+    out: &'a mut PlanOut,
     t: &'a Toks,
     cap: usize,
     defer: bool,
@@ -174,14 +184,35 @@ pub fn plan_entry_in(
     src: &Source,
     ctx_base: u32,
     op_cap: usize,
-    mut host: Option<Intern>,
+    host: Option<Intern>,
     defer: bool,
     entry: &Entry,
 ) -> PlanOut {
-    let mut p = P { out: PlanOut::default(), t, cap: op_cap, defer };
+    let mut out = PlanOut::default();
+    plan_entry_into(prog, arm, tab, t, def, src, ctx_base, op_cap, host, defer, entry, &mut out);
+    out
+}
+
+/// `plan_entry_in` reusing an existing `PlanOut` buffer across invocations on a worker thread.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_entry_into(
+    prog: &Program,
+    arm: u32,
+    tab: &Tables,
+    t: &Toks,
+    def: &Toks,
+    src: &Source,
+    ctx_base: u32,
+    op_cap: usize,
+    mut host: Option<Intern>,
+    defer: bool,
+    entry: &Entry,
+    out: &mut PlanOut,
+) {
+    out.clear();
+    let mut p = P { out, t, cap: op_cap, defer };
     let st = run(prog, arm, tab, t, def, src, ctx_base, &mut p, &mut host, entry);
     p.out.status = if p.out.status != PS_OK { p.out.status } else { st };
-    p.out
 }
 
 #[allow(clippy::too_many_arguments)]

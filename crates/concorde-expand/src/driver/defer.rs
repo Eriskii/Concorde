@@ -86,7 +86,7 @@ impl Expander {
             DeferKind::Rules { pc, n, depth, stack } => {
                 let rec = DeferRec { out_off: 0, pc, n, depth, stack: 0 };
                 let st = &self.defer_stack[stack as usize..(stack + 2 * depth) as usize];
-                crate::expand::expand_region(
+                crate::expand::expand_region_with(
                     &self.prog,
                     e.arm,
                     &mut self.toks,

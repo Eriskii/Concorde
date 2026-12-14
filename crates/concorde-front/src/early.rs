@@ -127,7 +127,7 @@ impl Early {
         let late_n: usize = late.iter().map(|&i| (end(i) - st.starts[i]) as usize).sum();
         // The CPU twin parses the longest late pieces while the GPU parses the others: the GPU parse is bound by the
         // depth of its longest units, which the CPU runs at native speed.
-        let share = if dcur > 0 { CPU_SHARE_DEFERRED } else { CPU_SHARE };
+        let share = late_cpu_share_pct(dcur > 0);
         let to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n, share);
         let (mut on_gpu, mut on_cpu) = ((vec![], vec![]), (vec![], vec![]));
         for (k, &i) in late.iter().enumerate() {
@@ -139,27 +139,37 @@ impl Early {
         let t = std::time::Instant::now();
         let mut es =
             EarlyStats { start_ms: self.start_ms, reused: n - late.len(), late_tokens: late_n, ..Default::default() };
-        let (toks, starts, gpu_n) = gather(ex, gpu.0, &on_gpu.0)?;
-        let mut gpu_at = starts.clone();
-        gpu_at.push(gpu_n as u32);
-        let pending = if gpu_n > 0 {
-            Some(gpu.1.begin_frags_in(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None)?.ok_or("no late parse")?)
+        let (gpu_at, pending) = if !on_gpu.0.is_empty() {
+            let (toks, starts, gpu_n) = gather(ex, gpu.0, &on_gpu.0)?;
+            let mut gpu_at = starts.clone();
+            gpu_at.push(gpu_n as u32);
+            let pending = if gpu_n > 0 {
+                Some(gpu.1.begin_frags_in(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None)?.ok_or("no late parse")?)
+            } else {
+                None
+            };
+            (gpu_at, pending)
         } else {
-            None
+            (vec![0u32], None)
         };
-        let (ctoks, cstarts, cpu_n) = gather(ex, gpu.0, &on_cpu.0)?;
+        // Gather CPU late pieces directly into plain Vecs (avoiding Metal MTLBuffer allocation/mapping overhead).
+        let (ckind, cflags, caux, cstarts, cpu_n) = gather_cpu(ex, &on_cpu.0);
+        es.late_cpu_tokens = cpu_n;
         let mut cpu_at = cstarts.clone();
         cpu_at.push(cpu_n as u32);
         let span = concorde_cpu::trace::span("late pieces on the CPU twin");
         let late_cpu = if cpu_n > 0 {
-            let (kind, flags, aux) =
-                (&ctoks.kind.as_slice()[..cpu_n], &ctoks.flags.as_slice()[..cpu_n], &ctoks.aux.as_slice()[..cpu_n]);
-            Some(syn.parse_cols(kind, flags, aux, &cstarts, &on_cpu.1, true)?)
+            Some(syn.parse_cols(&ckind, &cflags, &caux, &cstarts, &on_cpu.1, true)?)
         } else {
             None
         };
         es.late_cpu_ms = t.elapsed().as_secs_f64() * 1e3;
         drop(span);
+        // Compute CPU late piece blocks immediately so CPU work overlaps any remaining GPU time on the deferred batch.
+        let ta_cpu = std::time::Instant::now();
+        let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
+        let bc = lc.blocks(ex.pool);
+        let assemble_cpu = ta_cpu.elapsed().as_secs_f64() * 1e3;
         // The early batch and the deferred bodies' batch were committed long before the late pieces: their parses are
         // waited for, and their pieces' node ranges found (`Part::blocks`, a scan of every node), while the late GPU
         // pieces may still be parsing.
@@ -180,13 +190,12 @@ impl Early {
         es.early_gpu_ms = fs.gpu_ms;
         let ta = std::time::Instant::now();
         let span = concorde_cpu::trace::span("assemble: blocks of the early parts");
-        let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
         let no_at = [0u32];
         let ld = dparsed.as_ref().map_or_else(|| Part::empty(&no_at), |(r, at)| Part::gpu(r, at));
         let pe = Part::gpu(&early, &self.at);
-        let (be, bc, bd) = (pe.blocks(ex.pool), lc.blocks(ex.pool), ld.blocks(ex.pool));
+        let (be, bd) = (pe.blocks(ex.pool), ld.blocks(ex.pool));
         drop(span);
-        let assemble_early = ta.elapsed().as_secs_f64() * 1e3;
+        let assemble_early = assemble_cpu + ta.elapsed().as_secs_f64() * 1e3;
         let span = concorde_cpu::trace::span("wait: late GPU pieces");
         let late_gpu = match pending {
             Some(p) => {
@@ -234,14 +243,64 @@ fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, pct: us
     out
 }
 
-/// Percent of the late tokens the CPU twin takes (the longest pieces).
-const CPU_SHARE: usize = 30;
+/// Baseline percent of late tokens the CPU twin takes (the longest pieces) on machines with >= 12 worker threads.
+const CPU_SHARE: usize = 40;
 
-/// The same once the deferred bodies' batch took its pieces (`deferred.rs`): what is left is about 437k tokens of the
-/// std graph's 758k, and the GPU's part is bound by its longest units, so the CPU takes more of them. Late parse (CPU
-/// twin and the wait for the GPU) with the batch: 7.7 ms at 30%, 3.8 at 50, 4.3-4.6 at 70; without it 7.8-10.2 at 30,
-/// 5.6-7.3 at 40, 6.6-6.8 at 50 (single runs, load 8-11, the user's GPU jobs running).
+/// Baseline percent once the deferred bodies' batch took its pieces (`deferred.rs`).
 const CPU_SHARE_DEFERRED: usize = 50;
+
+/// Capability-aware percent of late tokens routed to the CPU twin so both the GPU and CPU workers finish together.
+fn late_cpu_share_pct(has_deferred: bool) -> usize {
+    let caps = concorde_cpu::Capabilities::global();
+    if !caps.has_gpu() {
+        return 100;
+    }
+    let workers = caps.default_worker_threads();
+    let base = if has_deferred { CPU_SHARE_DEFERRED } else { CPU_SHARE };
+    if workers >= 12 { base } else { (base * workers / 12).clamp(15, base) }
+}
+
+/// The tokens `ranges` of the expander's buffer gathered into plain CPU vectors in parallel on `ex.pool`.
+fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, usize) {
+    let mut starts = Vec::with_capacity(ranges.len());
+    let mut n = 0usize;
+    for &(a, b) in ranges {
+        starts.push(n as u32);
+        n += (b - a) as usize;
+    }
+    if n == 0 {
+        return (vec![], vec![], vec![], starts, 0);
+    }
+    let mut kind_v = Vec::<u8>::with_capacity(n);
+    let mut flags_v = Vec::<u8>::with_capacity(n);
+    let mut aux_v = Vec::<u32>::with_capacity(n);
+    let (kind, flags, aux) = (
+        RawSlice::new(kind_v.as_mut_ptr(), n),
+        RawSlice::new(flags_v.as_mut_ptr(), n),
+        RawSlice::new(aux_v.as_mut_ptr(), n),
+    );
+    let t = &ex.toks;
+    const BLOCK: usize = 512;
+    ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
+        for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
+            let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
+            let (d, e) = (starts[i] as usize, starts[i] as usize + (b - a));
+            // SAFETY: range `i` owns `d..e` of the `n` elements reserved above.
+            unsafe {
+                kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]);
+                flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]);
+                aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]);
+            }
+        }
+    });
+    // SAFETY: every element in `0..n` was written by exactly one range above.
+    unsafe {
+        kind_v.set_len(n);
+        flags_v.set_len(n);
+        aux_v.set_len(n);
+    }
+    (kind_v, flags_v, aux_v, starts, n)
+}
 
 /// The tokens `ranges` of the expander's buffer one after another in GPU-visible columns (copied on the pool), where
 /// each range starts there, and how many tokens there are.
@@ -339,6 +398,9 @@ impl<'a> Part<'a> {
         let (parent, tok_lo) = (self.cols[1], self.cols[3]);
         let pieces = self.at.len() - 1;
         let n = parent.len();
+        if n == 0 || pieces == 0 {
+            return vec![(0, 0); pieces];
+        }
         let piece_of = |i: usize| self.at.partition_point(|&s| s <= tok_lo[i]).saturating_sub(1).min(pieces - 1);
         // Per range of nodes, the first root of each piece met in it (pieces come in node order).
         let ranges = n.div_ceil(BLOCKS_RANGE);

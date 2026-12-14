@@ -288,9 +288,10 @@ impl Resolved {
         let up = |v: &[u32]| ctx.upload_slice(if v.is_empty() { &[0u32][..] } else { v });
         let mf_file: Vec<u32> = input.mod_files.iter().map(|m| m.file_node).collect();
         let mf_decl: Vec<u32> = input.mod_files.iter().map(|m| m.decl_node).collect();
-        let mut segw = a::<u32>(ctx, nc * 4 + lim.imports * 4 + lim.imports * 4 + 64)?;
-        segw.as_mut_slice()[..nc * 4].copy_from_slice(&segw_init);
-        let t = crate::reserve::tables(ctx, lim, nc, reserve)?;
+        let mut t = crate::reserve::tables(ctx, lim, nc, reserve)?;
+        t.segw.as_mut_slice()[..nc * 4].copy_from_slice(&segw_init);
+        let dummy = ctx.alloc_zeroed::<u32>(4)?;
+        let dummy2 = dummy.reinterpret::<u32>();
         Ok(Resolved {
             params,
             limits: lim,
@@ -307,8 +308,8 @@ impl Resolved {
             mf_file: up(&mf_file)?,
             mf_decl: up(&mf_decl)?,
             synth: ctx.upload_slice(&synth)?,
-            dummy: ctx.alloc_zeroed(4)?,
-            dummy2: ctx.alloc_zeroed(4)?,
+            dummy,
+            dummy2,
             inode: t.inode,
             pnode: t.pnode,
             iflags: t.iflags,
@@ -343,7 +344,7 @@ impl Resolved {
             imp_item: t.imp_item,
             s_seg: t.s_seg,
             s_glob: t.s_glob,
-            segw,
+            segw: t.segw,
             imp0: t.imp0,
             imp1: t.imp1,
             imp2: t.imp2,

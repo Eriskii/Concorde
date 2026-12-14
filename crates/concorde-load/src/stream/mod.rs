@@ -21,7 +21,7 @@ mod file;
 mod finish;
 mod gpu_lex;
 mod graph;
-pub use gpu_lex::{gpu_lex_files_count, warm_gpu_lexer};
+pub use gpu_lex::{gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};
 mod place;
 mod prefault;
 mod queue;

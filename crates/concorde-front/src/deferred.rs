@@ -45,7 +45,9 @@ impl Deferred {
         }
         at.push(end);
         let mut toks = FragTokens::alloc(gpu.0, n)?;
-        let (mut lo, mut hi, mut cx) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+        // `write_plan_raw` only writes `lo`/`hi`/`ctx` (never reads them, and `begin_frags_in` does not use them),
+        // so reserve uninitialized capacity instead of serially zero-faulting 3 * `n` words.
+        let (mut lo, mut hi, mut cx) = (Vec::<u32>::with_capacity(n), Vec::<u32>::with_capacity(n), Vec::<u32>::with_capacity(n));
         let cols = Cols {
             kind: RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
             flags: RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),

@@ -68,17 +68,60 @@ impl BodySrc {
     }
 }
 
-/// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the last such node
-/// for a token): how a def's header node finds its arena node. 4 ms over the std graph's 5M nodes.
+/// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the
+/// last such node for a token): how a def's header node finds its arena node.
 pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
-    let mut fn_by_tok: FxMap<u32, u32> = FxMap::default();
-    for i in 0..ex.arena.len() {
-        // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`).
-        if matches!(
-            ex.arena.kind(i),
-            k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM | k::TYPE_ALIAS | k::REUSE | k::REUSE_ITEM
-        ) {
-            fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
+    let n = ex.arena.len();
+    let scan = |lo: usize, hi: usize| -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity((hi - lo) / 32);
+        for i in lo..hi {
+            // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`).
+            if matches!(
+                ex.arena.kind(i),
+                k::FN
+                    | k::CONST
+                    | k::STATIC
+                    | k::STRUCT
+                    | k::UNION
+                    | k::ENUM
+                    | k::TYPE_ALIAS
+                    | k::REUSE
+                    | k::REUSE_ITEM
+            ) {
+                out.push((ex.arena.tok_lo[i], i as u32));
+            }
+        }
+        out
+    };
+    if n < 65_536 {
+        let hits = scan(0, n);
+        let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(hits.len(), Default::default());
+        for (tok, idx) in hits {
+            fn_by_tok.insert(tok, idx);
+        }
+        return fn_by_tok;
+    }
+    const PIECES: usize = 4;
+    let per = n.div_ceil(PIECES);
+    let scan_ref = &scan;
+    let parts: Vec<Vec<(u32, u32)>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..PIECES)
+            .map(|p| {
+                let lo = (p * per).min(n);
+                let hi = ((p + 1) * per).min(n);
+                sc.spawn(move || scan_ref(lo, hi))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(PIECES);
+        out.push(scan_ref(0, per.min(n)));
+        out.extend(hs.into_iter().map(|h| h.join().expect("items_by_tok chunk")));
+        out
+    });
+    let total: usize = parts.iter().map(|v| v.len()).sum();
+    let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total, Default::default());
+    for part in parts {
+        for (tok, idx) in part {
+            fn_by_tok.insert(tok, idx);
         }
     }
     fn_by_tok

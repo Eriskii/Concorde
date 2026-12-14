@@ -104,8 +104,9 @@ Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
 crates/
   concorde-gpu       Metal context, buffers, batches, the guard; primitives (scan, compaction, radix sort, segmented
                      ops); stage interpreter (`stage`) & keep-awake lease (`awake`); boot (`boot_at_start!`)
-  concorde-cpu       CPU-side shared pieces: hardware capability registry (`Capabilities`/`Units`), page-aligned buffers,
-                     the thread pool, CRC32C hash maps (`FxMap`/`FxSet`), timeline tracer (`CONCORDE_TRACE`), crash reports
+  concorde-cpu       CPU-side shared pieces: hardware capability registry (`Capabilities`/`Units`), three-tier `FastAlloc`
+                     global allocator, page-aligned buffers, the thread pool, CRC32C hash maps (`FxMap`/`FxSet`),
+                     timeline tracer (`CONCORDE_TRACE`), crash reports
   concorde-load      the crate graph, cfg, module discovery, lex and header parse of the whole std graph (boot window)
   concorde-lex       source bytes to tokens and symbols (bounded GPU lexer + CPU twin)
   concorde-syntax    token trees, the AST arena, the header and body parsers (GPU, CPU twin)
@@ -113,10 +114,11 @@ crates/
   concorde-resolve   DefIds, module name tables, the import fixpoint, header and body paths
   concorde-ty        the type interner, item signatures (collect), the impl index, the CPU solver
   concorde-front     the front half in one driver: load, expansion, parse, splice, resolve, collect
-  concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2`)
+  concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2::co_check`)
+  concorde-borrowck  NLL borrow checker with bounded Metal GPU bit-word dataflow solver (runs beside lowering)
   concorde-layout    type layouts matching rustc 1.99 on aarch64-apple-darwin
   concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation
-  concorde-codegen   copy-and-patch ARM64 (dead-stripped GPU path default + byte-identical CPU twin), Mach-O writer, signing
+  concorde-codegen   copy-and-patch ARM64 (compacted dead-stripped GPU path default + byte-identical CPU twin), Mach-O writer, signing
   concorde-driver    the `concorde` binary: the stages of a build, rustc's command line, libraries, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
   concorde-testkit   corpora (rust-src, tests/ui, crates), the rustc differential runner, reports

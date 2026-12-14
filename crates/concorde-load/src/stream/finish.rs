@@ -119,7 +119,10 @@ pub(super) fn tables(
     let mut modules = g.modules;
     let mut branches = Vec::new();
     let mut diags = Vec::new();
-    ld.file_tok = vec![0];
+    ld.file_tok = Vec::with_capacity(n_files + 1);
+    ld.file_tok.push(0);
+    ld.file_node.reserve(n_files);
+    ld.file_err.reserve(n_files);
     for r in &results {
         let (tb, nb) = (r.tb, r.nb);
         ld.file_tok.push(tb + r.n);
@@ -171,19 +174,26 @@ pub(super) fn tables(
     }
     ld.st.syms_indexed = false;
     ld.resolve_names_by_scan();
-    let mut spans = Vec::new();
-    for (l, &(files, bytes)) in g.level_sizes.iter().enumerate() {
-        let mut st = LevelStats { level: l, files, bytes, ..Default::default() };
-        let (mut first, mut last) = (u64::MAX, 0u64);
-        for r in results.iter().filter(|r| ld.files[r.idx as usize].level as usize == l) {
-            st.tokens += r.n as usize;
-            st.nodes += r.m as usize;
-            first = first.min(r.span.0);
-            last = last.max(r.span.1);
+    let n_levels = g.level_sizes.len();
+    let mut level_stats: Vec<LevelStats> = g
+        .level_sizes
+        .iter()
+        .enumerate()
+        .map(|(l, &(files, bytes))| LevelStats { level: l, files, bytes, ..Default::default() })
+        .collect();
+    let mut bounds = vec![(u64::MAX, 0u64); n_levels];
+    for r in &results {
+        let l = ld.files[r.idx as usize].level as usize;
+        if l < n_levels {
+            level_stats[l].tokens += r.n as usize;
+            level_stats[l].nodes += r.m as usize;
+            bounds[l].0 = bounds[l].0.min(r.span.0);
+            bounds[l].1 = bounds[l].1.max(r.span.1);
         }
-        spans.push((super::clock::ms(first), super::clock::ms(last)));
-        ld.stats.levels.push(st);
     }
+    let spans: Vec<(f64, f64)> =
+        bounds.into_iter().map(|(first, last)| (super::clock::ms(first), super::clock::ms(last))).collect();
+    ld.stats.levels.extend(level_stats);
     Ok(spans)
 }
 

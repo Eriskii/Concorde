@@ -90,6 +90,7 @@ struct Scratch {
     status: Option<GpuBuffer<u32>>,
     op_live: Option<GpuBuffer<u32>>,
     imgbuf: Option<GpuBuffer<u8>>,
+    outbuf: Option<GpuBuffer<u8>>,
     c_ops: Option<GpuBuffer<Op>>,
     c_func_first: Option<GpuBuffer<u32>>,
     c_block_first: Option<GpuBuffer<u32>>,
@@ -336,7 +337,7 @@ impl Backend {
         ctx.declare_libraries(&specs())?;
         concorde_gpu::scan::register(ctx)?;
         let mut all: Vec<&str> = MY_KERNELS.to_vec();
-        all.extend(["scan_u32_blocks", "scan_u32_add_offsets"]);
+        all.extend(["scan_u32_blocks", "scan_u32_add_offsets", "ops_fill_u32"]);
         ctx.prewarm(&all)?;
         let shaders_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
@@ -405,6 +406,7 @@ impl Backend {
             status: sc_status,
             op_live: sc_op_live,
             imgbuf: sc_imgbuf,
+            outbuf: sc_outbuf,
             c_ops: sc_c_ops,
             c_func_first: sc_c_func_first,
             c_block_first: sc_c_block_first,
@@ -486,9 +488,20 @@ impl Backend {
             + 64;
         let bound = pre + img.hash_off as u64 + 64 + 32 * (pre / 4096 + 2);
         let t = Instant::now();
-        // Never overwrite an executable in place: the kernel caches code-signature state per vnode.
-        let _ = std::fs::remove_file(path);
-        let out = ctx.create_output_file(Path::new(path), bound as usize)?;
+        // For stripped/normal executables (<= 32 MiB), write into a reusable unified-memory `GpuBuffer` and flush with
+        // parallel `pwrite`s — avoiding `MAP_SHARED` vnode page wiring, single-threaded `touch` faults, and `munmap`
+        // teardown. Larger binaries keep zero-copy `create_output_file`.
+        const BUFFERED_OUT_MAX: u64 = 32 << 20;
+        let (mapped_out, zero_words) = if bound <= BUFFERED_OUT_MAX {
+            let aligned_bound = (bound as usize).next_multiple_of(4).max(64);
+            let reused = sc_outbuf.as_ref().is_some_and(|b| b.raw().length() >= aligned_bound);
+            let _ = ensure_cap(sc_outbuf, ctx, aligned_bound)?;
+            (None, if reused { (aligned_bound / 4) as u64 } else { 0 })
+        } else {
+            // Never overwrite an executable in place: the kernel caches code-signature state per vnode.
+            let _ = std::fs::remove_file(path);
+            (Some(ctx.create_output_file(Path::new(path), bound as usize)?), 0)
+        };
         tm.file_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
@@ -503,6 +516,10 @@ impl Backend {
             got_size: img.got_size,
             le_len: img.le_len,
             n_funcs: m.n_funcs as u32,
+        };
+        let out_ref = match &mapped_out {
+            Some(f) => f.buffer(),
+            None => sc_outbuf.as_ref().unwrap(),
         };
         let bufs = Bufs {
             sizes: &*sizes,
@@ -521,8 +538,8 @@ impl Backend {
             n_patches: img.patches.len(),
             n_regions: img.regions.len(),
             params,
-            out: out.buffer(),
-            out_pages: out.buffer().len().div_ceil(4096),
+            out: out_ref,
+            out_pages: (bound as usize).div_ceil(4096),
             n_ops,
             n_scan,
             n_blocks,
@@ -542,7 +559,7 @@ impl Backend {
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
-        let worst = stages::worst_ms(&bufs, n_ops, live_ops, self.stencil_steps, bound, max_copy);
+        let worst = stages::worst_ms(&bufs, n_ops, live_ops, self.stencil_steps, bound, max_copy, zero_words);
         if worst > concorde_gpu::safety::TARGET_MS {
             let _ = std::fs::remove_file(path);
             return Err(format!(
@@ -553,6 +570,9 @@ impl Backend {
         }
         tm.worst_ms = worst;
         let b = ctx.begin_batch()?;
+        if zero_words > 0 {
+            concorde_gpu::ops::encode_fill_u32(ctx, &b, &bufs.out.reinterpret::<u32>(), zero_words as usize, 0)?;
+        }
         for st in Stage::ALL {
             self.encode(ctx, m, &bufs, st, &b)?;
         }
@@ -578,24 +598,36 @@ impl Backend {
         let l = layout.as_slice();
         let file_size = l[LF_FILE_SIZE as usize] as usize;
         tm.text_bytes = (l[LF_TEXT_WORDS as usize] * 4) as usize;
-        drop(sc_guard);
-        if file_size > out.buffer().len() {
+        let out_cap = match &mapped_out {
+            Some(f) => f.buffer().len(),
+            None => bound as usize,
+        };
+        if file_size > out_cap {
             let _ = std::fs::remove_file(path);
             return Err(format!("output {file_size} exceeds mapped bound"));
         }
-        let t = Instant::now();
-        if touch {
-            // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
-            // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
-            let base = out.buffer().raw().contents().as_ptr().cast::<u8>();
-            for off in (0..file_size).step_by(16384) {
-                unsafe { AtomicU8::from_ptr(base.add(off)).fetch_or(0, Ordering::Relaxed) };
+        if let Some(out) = mapped_out {
+            drop(sc_guard);
+            let t = Instant::now();
+            if touch {
+                // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
+                // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
+                let base = out.buffer().raw().contents().as_ptr().cast::<u8>();
+                for off in (0..file_size).step_by(16384) {
+                    unsafe { AtomicU8::from_ptr(base.add(off)).fetch_or(0, Ordering::Relaxed) };
+                }
             }
+            tm.touch_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            out.finish(file_size, 0o755)?;
+            tm.finish_ms = t.elapsed().as_secs_f64() * 1e3;
+        } else {
+            let t = Instant::now();
+            let bytes = &sc_outbuf.as_ref().unwrap().as_slice()[..file_size];
+            crate::cpu::write_file(concorde_cpu::shared_pool(), Path::new(path), bytes)?;
+            drop(sc_guard);
+            tm.finish_ms = t.elapsed().as_secs_f64() * 1e3;
         }
-        tm.touch_ms = t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
-        out.finish(file_size, 0o755)?;
-        tm.finish_ms = t.elapsed().as_secs_f64() * 1e3;
         tm.file_bytes = file_size;
         tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         Ok(tm)

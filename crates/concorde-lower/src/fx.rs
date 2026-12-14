@@ -527,9 +527,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         if let Some(c) = self.coro.as_mut() {
             c.flag_slots = self.flags.clone();
         }
-        for f in std::mem::take(&mut self.flags) {
+        let flags = std::mem::take(&mut self.flags);
+        if !flags.is_empty() {
             let z = self.b.konst_new(TY_I8, 0);
-            self.b.copy(TY_I8, f, z);
+            for f in flags {
+                self.b.copy(TY_I8, f, z);
+            }
         }
         self.b.br(self.body_blk);
         self.b.block();

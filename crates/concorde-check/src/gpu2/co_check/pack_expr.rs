@@ -42,7 +42,7 @@ impl Packer<'_> {
             if self.tail_coerce[n as usize] {
                 if self.b.kind[e as usize] == k::E_BLOCK {
                     self.tail_coerce[e as usize] = true;
-                } else if self.b.kind[e as usize] != k::E_IF {
+                } else if !matches!(self.b.kind[e as usize], k::E_IF | k::E_MATCH) {
                     self.coercions.push((e, t, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, e) }));
                 }
             }

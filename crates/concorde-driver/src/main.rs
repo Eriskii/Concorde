@@ -21,6 +21,7 @@
 
 mod back;
 mod bodies;
+mod borrowck;
 mod cfgtext;
 mod check;
 mod codegen;

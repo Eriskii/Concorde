@@ -11,7 +11,7 @@ use crate::cx::is_pat_kind;
 use crate::facts::Facts;
 use crate::gpu::punify_metal::PIn;
 use crate::infer::{CLASS_ANY, CLASS_FLOAT, CLASS_INT};
-use concorde_resolve::consts::{dk, res};
+use concorde_resolve::consts::dk;
 use concorde_ty::consts::{UNSET, fnh, tk, ty};
 use concorde_ty::solve_cpu::{Tcx, World};
 
@@ -56,52 +56,6 @@ impl Packer<'_> {
         }
     }
 
-    fn pack_pat(&mut self, n: u32, kd: u16, t: u32) -> Option<()> {
-        if self.b.alias[n as usize] != NONE || self.bm[n as usize] != 0 {
-            return None;
-        }
-        match kd {
-            k::PAT_WILD => self.pairs.push((t, self.pexp_var[n as usize], 0)),
-            k::PAT_IDENT => {
-                let rr = self.b.res[n as usize];
-                if (rr != 0 && res::class(rr) == res::DEF)
-                    || self.b.fl(n) & k::F_PAT_REF != 0
-                    || self.b.children(n).next().is_some()
-                {
-                    return None;
-                }
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
-            }
-            k::PAT_REF => {
-                let kids = self.b.kid_list(n);
-                if kids.len() != 1 || !is_pat_kind(self.b.kind[kids[0] as usize]) {
-                    return None;
-                }
-                let rk = if self.b.fl(n) & k::F_PAT_MUT != 0 { tk::REF_MUT } else { tk::REF };
-                let rt = self.tcx.mk(rk, self.pexp_var[kids[0] as usize], 0);
-                self.pairs.push((self.pexp_var[n as usize], rt, 0));
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
-                self.bm[kids[0] as usize] = 0;
-            }
-            k::PAT_TUPLE => {
-                let kids = self.b.kid_list(n);
-                let mut es = Vec::with_capacity(kids.len());
-                for &c in &kids {
-                    if !is_pat_kind(self.b.kind[c as usize]) || self.b.kind[c as usize] == k::PAT_REST {
-                        return None;
-                    }
-                    self.bm[c as usize] = 0;
-                    es.push(self.pexp_var[c as usize]);
-                }
-                let tt = self.tcx.tuple(&es);
-                self.pairs.push((self.pexp_var[n as usize], tt, 0));
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
-            }
-            _ => return None,
-        }
-        Some(())
-    }
-
     fn pack_node(&mut self, n: u32) -> Option<()> {
         let kd = self.b.kind[n as usize];
         let t = self.v_ty[n as usize];
@@ -140,7 +94,9 @@ impl Packer<'_> {
             k::E_PATH => self.pack_path(n, t)?,
             k::E_STRUCT => self.pack_struct(n, t)?,
             k::E_IF => self.pack_if(n, t)?,
+            k::E_MATCH => self.pack_match(n, t)?,
             k::E_CALL => self.pack_call(n, t)?,
+            k::E_METHOD => self.pack_method(n, t)?,
             k::E_CAST => self.pack_cast(n, t)?,
             k::E_TUPLE => {
                 let kids = self.b.kid_list(n);
@@ -330,7 +286,7 @@ impl Packer<'_> {
             k::FN
             | k::PARAMS | k::PARAM | k::SELF_PARAM
             | k::CONST_INIT | k::ARRAY_LEN | k::DISCR
-            | k::STMT_EXPR | k::STMT_SEMI
+            | k::STMT_EXPR | k::STMT_SEMI | k::ARM
             | k::ATTR | k::ABI | k::LIFETIME | k::PATH_SEG | k::DELIM => {}
             _ if self.allowed_ty_node[n as usize] => {}
             _ => return None,
@@ -413,7 +369,7 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
 
     for n in 0..len as u32 {
         let kd = b.kind[n as usize];
-        if kd == k::E_LIT {
+        if kd == k::E_LIT || kd == k::PAT_LIT {
             pk.class[n as usize] = match b.lit[n as usize] {
                 lit::INT if b.suffix[n as usize] == NONE => CLASS_INT,
                 lit::FLOAT if b.suffix[n as usize] == NONE => CLASS_FLOAT,

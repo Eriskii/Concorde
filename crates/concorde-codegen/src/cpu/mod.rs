@@ -97,7 +97,7 @@ enum Sink<'p> {
 }
 
 /// Writes `bytes` to a new file at `path` (mode 0755) in pieces, on the pool's threads.
-fn write_file(pool: &Pool, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file(pool: &Pool, path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::FileExt;
     // A new file every time: the kernel caches code-signature state per vnode.
     let _ = std::fs::remove_file(path);

@@ -12,6 +12,7 @@ mod finish;
 mod known;
 mod pack;
 mod pack_expr;
+mod pack_ext;
 mod ty;
 
 pub use finish::finish_body;
@@ -100,8 +101,30 @@ pub enum PostCheck {
     UnOp { op_node: u32, is_neg: bool },
     Deref { op_node: u32, expected_op: u32 },
     Field { base: u32, expected_base: u32, derefs: u8 },
+    MethodRecv { recv: u32, expected_recv: u32, adj_kind: u8 },
     NonNever { expr: u32 },
     Cast { from_node: u32, target: u32 },
+}
+
+static STAT_PACKED: AtomicUsize = AtomicUsize::new(0);
+static STAT_SOLVED: AtomicUsize = AtomicUsize::new(0);
+static STAT_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Resets per-run GPU co-check counters (`CONCORDE_CO_CHECK_STATS=1`).
+pub fn reset_stats() {
+    STAT_PACKED.store(0, Ordering::Relaxed);
+    STAT_SOLVED.store(0, Ordering::Relaxed);
+    STAT_CHUNKS.store(0, Ordering::Relaxed);
+}
+
+/// Prints GPU co-check coverage counters to stderr when `CONCORDE_CO_CHECK_STATS=1`.
+pub fn report_stats(total_bodies: usize) {
+    if std::env::var_os("CONCORDE_CO_CHECK_STATS").is_some_and(|v| v == "1") {
+        let p = STAT_PACKED.load(Ordering::Relaxed);
+        let s = STAT_SOLVED.load(Ordering::Relaxed);
+        let c = STAT_CHUNKS.load(Ordering::Relaxed);
+        eprintln!("co_check: packed {p} / gpu_solved {s} / total {total_bodies} bodies ({c} gpu chunks)");
+    }
 }
 
 /// Packed flat-column representation of one eligible body, ready for `punify::drain_par` or `PunifyGpu::run`.
@@ -214,13 +237,18 @@ pub(crate) fn check_chunks_hybrid<'w>(
     }
 
     let mut gpu_done: Vec<Option<TypedBody>> = vec![None; packed.len()];
+    STAT_CHUNKS.fetch_add(batch.len(), Ordering::Relaxed);
+    STAT_PACKED.fetch_add(packed.len(), Ordering::Relaxed);
     if !packed.is_empty() {
         let _span = concorde_cpu::trace::span("check: GPU co-check batch");
         let drains: Vec<PIn> = packed.iter().map(|p| p.drain.clone()).collect();
         if let Ok((res, _ms)) = run_gpu_batch(gpu_tcx.to_ents_vec(), gpu_tcx.to_pool_vec(), drains) {
+            let mut solved = 0usize;
             for (i, ((b, p), r)) in packed_refs.iter().zip(&packed).zip(&res).enumerate() {
                 gpu_done[i] = finish_body(&mut gpu_tcx, b, p, r);
+                solved += gpu_done[i].is_some() as usize;
             }
+            STAT_SOLVED.fetch_add(solved, Ordering::Relaxed);
         }
     }
 

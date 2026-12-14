@@ -18,6 +18,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-borrowck"
+version = "0.1.0"
+dependencies = [
+ "concorde-check",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-resolve",
+ "concorde-syntax",
+ "concorde-ty",
+]
+
+[[package]]
 name = "concorde-check"
 version = "0.1.0"
 dependencies = [
@@ -53,6 +66,7 @@ dependencies = [
 name = "concorde-driver"
 version = "0.1.0"
 dependencies = [
+ "concorde-borrowck",
  "concorde-check",
  "concorde-codegen",
  "concorde-cpu",

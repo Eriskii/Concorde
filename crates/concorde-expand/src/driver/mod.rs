@@ -25,8 +25,8 @@ mod stage;
 
 use crate::arena::{Arena, NONE, k};
 use crate::cfg::CfgSet;
+use crate::expand::ExpandScratch;
 use crate::hygiene::Hygiene;
-use crate::matcher::{MatchCaps, MatchScratch};
 use crate::program::Program;
 use crate::tok::*;
 
@@ -197,7 +197,7 @@ pub struct Expander {
     exports: concorde_cpu::FxMap<(u16, u32), u32>,
     pending: Vec<u32>,
     derive_pending: Vec<u32>,
-    scr: MatchScratch,
+    scr: ExpandScratch,
     /// Links `mod name;` declarations to preloaded files (see `link_file`).
     pub mod_resolver: Option<ModResolver>,
     scanned: usize,
@@ -291,7 +291,7 @@ impl Expander {
             exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
-            scr: MatchScratch::new(MatchCaps::default()),
+            scr: ExpandScratch::default(),
             mod_resolver: None,
             scanned: 0,
             linked: vec![],
@@ -356,7 +356,7 @@ impl Expander {
             exports: self.exports.clone(),
             pending: vec![],
             derive_pending: vec![],
-            scr: MatchScratch::new(MatchCaps::default()),
+            scr: ExpandScratch::default(),
             mod_resolver: None,
             scanned: self.scanned,
             linked: self.linked.clone(),

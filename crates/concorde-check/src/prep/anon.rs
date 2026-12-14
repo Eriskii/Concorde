@@ -29,17 +29,80 @@ fn is_type(kind: u16) -> bool {
     (k::TY_PATH..=k::TY_TYPEOF).contains(&kind)
 }
 
-/// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`).
+/// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`),
+/// inspected directly without per-node `Vec` allocations.
 fn has_candidate(tcx: &Tcx, t: u32) -> bool {
     if t == 0 || t as usize >= tcx.n_ents() {
         return false;
     }
-    if tcx.kind(t) == tk::ERROR {
-        return true;
+    let [kd, a, b, _] = tcx.ent(t);
+    match kd {
+        tk::ERROR => true,
+        tk::TUPLE => tcx.list(a).iter().any(|&c| arg_has_candidate(tcx, c)),
+        tk::ARRAY => has_candidate(tcx, a) || is_expr(tcx, CONST_TAG | b),
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => has_candidate(tcx, a),
+        tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ADT
+        | tk::ALIAS_PROJ
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE => {
+            b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| arg_has_candidate(tcx, c))
+        }
+        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| arg_has_candidate(tcx, c)),
+        tk::DYN => {
+            let l = tcx.list(a);
+            let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
+            l[p.args].iter().any(|&c| arg_has_candidate(tcx, c))
+                || l[p.binds].chunks(2).any(|pair| arg_has_candidate(tcx, pair[1]))
+        }
+        _ => false,
     }
-    let mut kids = vec![];
-    tcx.kids(t, &mut kids);
-    kids.into_iter().any(|c| if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) })
+}
+
+#[inline]
+fn arg_has_candidate(tcx: &Tcx, c: u32) -> bool {
+    if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) }
+}
+
+fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
+    if t == 0 || t as usize >= memo.len() {
+        return false;
+    }
+    let m = memo[t as usize];
+    if m != 0 {
+        return m == 2;
+    }
+    // Mark in-progress as false to guard against any unexpected cycle.
+    memo[t as usize] = 1;
+    let [kd, a, b, _] = tcx.ent(t);
+    let check_arg = |c: u32, memo: &mut [u8]| {
+        if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate_memo(tcx, c, memo) }
+    };
+    let hit = match kd {
+        tk::ERROR => true,
+        tk::TUPLE => tcx.list(a).iter().any(|&c| check_arg(c, memo)),
+        tk::ARRAY => has_candidate_memo(tcx, a, memo) || is_expr(tcx, CONST_TAG | b),
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => has_candidate_memo(tcx, a, memo),
+        tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ADT
+        | tk::ALIAS_PROJ
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE => b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| check_arg(c, memo)),
+        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| check_arg(c, memo)),
+        tk::DYN => {
+            let l = tcx.list(a);
+            let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
+            l[p.args].iter().any(|&c| check_arg(c, memo))
+                || l[p.binds].chunks(2).any(|pair| check_arg(pair[1], memo))
+        }
+        _ => false,
+    };
+    memo[t as usize] = if hit { 2 } else { 1 };
+    hit
 }
 
 struct Rw<'a, 'b> {
@@ -501,6 +564,8 @@ pub fn anon_consts(
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
+    let sp = concorde_cpu::trace::span("anon consts: candidates");
+    let mut cand_memo = vec![0u8; tcx.n_ents()];
     // The impl records of each impl def with a trait ref whose arguments after `Self` have a candidate.
     let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
     for (ri, r) in w.impls.iter().enumerate() {
@@ -510,26 +575,29 @@ pub fn anon_consts(
                 .list(r.tref)
                 .iter()
                 .skip(1)
-                .any(|&a| if a & CONST_TAG != 0 { is_expr(tcx, a) } else { has_candidate(tcx, a) })
+                .any(|&a| if a & CONST_TAG != 0 { is_expr(tcx, a) } else { has_candidate_memo(tcx, a, &mut cand_memo) })
         {
             tref_recs.entry(r.def).or_default().push(ri);
         }
     }
-    let (wr, tr) = (&*w, &*tcx);
-    let sp = concorde_cpu::trace::span("anon consts: candidates");
-    let has = super::par_map(&dump.defs, threads, |def| {
-        if !kinds.contains(&def.kind) || def.node == u32::MAX {
-            return false;
-        }
-        let t = wr.ty_of[def.id as usize];
-        if def.kind == dk::IMPL && tref_recs.contains_key(&def.id) {
-            return true;
-        }
-        if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tr.kind(t) != tk::FN_PTR) {
-            return false;
-        }
-        has_candidate(tr, t)
-    });
+    let _ = threads;
+    let cands: Vec<&concorde_resolve::output::Def> = dump
+        .defs
+        .iter()
+        .filter(|def| {
+            if !kinds.contains(&def.kind) || def.node == u32::MAX {
+                return false;
+            }
+            let t = w.ty_of[def.id as usize];
+            if def.kind == dk::IMPL && tref_recs.contains_key(&def.id) {
+                return true;
+            }
+            if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tcx.kind(t) != tk::FN_PTR) {
+                return false;
+            }
+            has_candidate_memo(tcx, t, &mut cand_memo)
+        })
+        .collect();
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
     let mut sites = vec![];
@@ -537,8 +605,6 @@ pub fn anon_consts(
     let mut trefs: Vec<(usize, u32)> = vec![];
     // Type aliases first (an alias naming another one is rewritten in a later round, at most four deep): a field or
     // signature that names one takes its rewritten type (`Rw::walk`).
-    let cands: Vec<&concorde_resolve::output::Def> =
-        dump.defs.iter().zip(has).filter(|(_, h)| *h).map(|(d, _)| d).collect();
     let aliases: Vec<&concorde_resolve::output::Def> =
         cands.iter().copied().filter(|d| d.kind == dk::TY_ALIAS).collect();
     // Then impls, whose rewritten self types their items' `Self` takes.
@@ -659,13 +725,27 @@ pub fn anon_consts(
     drop(sp);
     let _sp = concorde_cpu::trace::span("anon consts: discriminants");
     let p = &dump.c.parsed;
+    let (head, size, tok_lo, tok_hi) = (
+        p.ast.head.as_slice(),
+        p.ast.size.as_slice(),
+        p.ast.tok_lo.as_slice(),
+        p.ast.tok_hi.as_slice(),
+    );
+    let mut toks = Vec::new();
     for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
-        for c in dump.children(def.node).into_iter().filter(|&c| dump.kind(c) == k::DISCR) {
-            let (t0, t1) = (p.ast.tok_lo.as_slice()[c as usize] as usize, p.ast.tok_hi.as_slice()[c as usize] as usize);
-            let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
-            if concorde_ty::const_expr::eval(&toks).is_none() {
-                sites.push((def.id, c));
+        let node = def.node as usize;
+        let end = node + size[node].max(1) as usize;
+        let mut c = node + 1;
+        while c < end {
+            if k::kind_of(head[c]) == k::DISCR {
+                let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
+                toks.clear();
+                toks.extend((t0..t1).map(|t| p.tok_text(t)));
+                if concorde_ty::const_expr::eval(&toks).is_none() {
+                    sites.push((def.id, c as u32));
+                }
             }
+            c += size[c].max(1) as usize;
         }
     }
     sites

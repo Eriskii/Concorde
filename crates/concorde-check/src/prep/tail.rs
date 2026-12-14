@@ -11,7 +11,9 @@ use concorde_ty::solve_cpu::{Tcx, World as SWorld};
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's
 /// `Fn*` builtins and `inst_sig` read `ty_of`), over the ADT's identity arguments.
 pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx) {
-    use concorde_ty::consts::{tk, ty};
+    use concorde_ty::consts::tk;
+    let mut l = Vec::with_capacity(8);
+    let mut ident = Vec::with_capacity(8);
     for d in 0..w.defs.len() as u32 {
         if f.ctor[d as usize] != 1 || !matches!(w.kind(d), dk::STRUCT | dk::VARIANT) {
             continue;
@@ -21,9 +23,9 @@ pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx) {
             if w.gen_total[adt as usize] != 0 {
                 continue;
             }
-            // No generics.
-            let fields = f.fields.get(&d).cloned().unwrap_or_default();
-            let mut l = vec![0u32];
+            let fields = f.fields.get(&d).map(|v| v.as_slice()).unwrap_or(&[]);
+            l.clear();
+            l.push(0u32);
             l.extend(fields.iter().map(|&x| w.ty_of[x as usize]));
             l.push(tcx.adt(adt, &[]));
             let lid = tcx.intern_list(&l);
@@ -33,16 +35,18 @@ pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx) {
         if f.const_params.contains_key(&adt) || params.len() != w.gen_total[adt as usize] as usize {
             continue;
         }
-        let ident: Vec<u32> =
-            params.iter().map(|&p| tcx.mk(tk::PARAM, f.param_index[&p], w.defs[p as usize].name)).collect();
-        let fields = f.fields.get(&d).cloned().unwrap_or_default();
-        let mut l = vec![0u32];
+        ident.clear();
+        for &p in params {
+            ident.push(tcx.mk(tk::PARAM, f.param_index[&p], w.defs[p as usize].name));
+        }
+        let fields = f.fields.get(&d).map(|v| v.as_slice()).unwrap_or(&[]);
+        l.clear();
+        l.push(0u32);
         l.extend(fields.iter().map(|&x| w.ty_of[x as usize]));
         l.push(tcx.adt(adt, &ident));
         let lid = tcx.intern_list(&l);
         w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, lid, 0);
     }
-    let _ = ty::UNIT;
 }
 
 /// The fns that are `async`, `gen` or both, as indices into `dump.defs` (a scan of the arena only, so it runs beside the

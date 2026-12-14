@@ -1,0 +1,274 @@
+//! Borrow checking of every typed body, std included (docs/BORROWCK.md): the facts of each body (loans, uses, moves,
+//! reborrows, two-phase borrows, scope ends) as points in blocks (`build`), loans carried between values by a flow
+//! graph and signatures (`sig`), then bitset dataflow (`flow`: liveness, loans in scope, maybe-moved,
+//! ever-initialized) and the checks at every point (`check`), with rustc's error codes.
+
+pub mod batch;
+pub mod build;
+mod build_ctl;
+mod build_expr;
+mod build_pat;
+pub mod check;
+pub mod flow;
+pub mod gpu;
+pub mod ir;
+pub mod show;
+pub mod sig;
+pub mod tyq;
+
+use concorde_check::facts::Facts;
+use concorde_check::typed::TypedBody;
+use concorde_ty::solve_cpu::World;
+use std::sync::Arc;
+
+/// What every body's check reads.
+pub struct Cx<'a> {
+    pub tys: tyq::Tys<'a>,
+    pub f: &'a Facts,
+    pub w: &'a World,
+    pub ar: sig::Arena<'a>,
+    /// `CONCORDE_BORROWCK_SHOW`: print the bodies whose def path contains it, and their points.
+    pub show: Option<String>,
+    /// `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once` (a call of a value through them borrows it, borrows it
+    /// mutably, or moves it).
+    pub fn_calls: [u32; 3],
+    /// Time the phases (`Stats::build_ns`, `flow_ns`, `check_ns`; a clock read costs about as much as a small body's
+    /// whole check).
+    pub timing: bool,
+}
+
+impl Cx<'_> {
+    /// The defs of `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once`.
+    pub fn fn_calls(f: &Facts) -> [u32; 3] {
+        [
+            "core::ops::function::Fn::call",
+            "core::ops::function::FnMut::call_mut",
+            "core::ops::function::FnOnce::call_once",
+        ]
+        .map(|p| f.def(p).unwrap_or(u32::MAX))
+    }
+}
+
+/// One error: rustc's code, the body node of its primary span, the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub code: u16,
+    pub node: u32,
+    pub msg: String,
+    /// The binding node of the local the error is about (`ir::NONE`: none).
+    pub subject: u32,
+}
+
+/// The errors of one body.
+#[derive(Clone, Debug)]
+pub struct BodyErrors {
+    pub index: usize,
+    pub def: u32,
+    pub errors: Vec<Error>,
+}
+
+/// Counts over a run (the dataflow's iteration maxima are the GPU kernel's fuel).
+#[derive(Clone, Default, Debug)]
+pub struct Stats {
+    pub bodies: usize,
+    pub skipped: usize,
+    pub points: usize,
+    pub blocks: usize,
+    pub loans: usize,
+    pub vals: usize,
+    pub paths: usize,
+    pub max_blocks: usize,
+    /// Most round-robin passes any problem took: liveness, loans, moves, inits.
+    pub max_passes: [u32; 4],
+    /// Bodies whose walk hit a construct it does not follow (their checks are skipped).
+    pub gave_up: usize,
+    pub build_ns: u64,
+    pub flow_ns: u64,
+    pub check_ns: u64,
+}
+
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.bodies += o.bodies;
+        self.skipped += o.skipped;
+        self.points += o.points;
+        self.blocks += o.blocks;
+        self.loans += o.loans;
+        self.vals += o.vals;
+        self.paths += o.paths;
+        self.max_blocks = self.max_blocks.max(o.max_blocks);
+        for i in 0..4 {
+            self.max_passes[i] = self.max_passes[i].max(o.max_passes[i]);
+        }
+        self.gave_up += o.gave_up;
+        self.build_ns += o.build_ns;
+        self.flow_ns += o.flow_ns;
+        self.check_ns += o.check_ns;
+    }
+}
+
+/// A worker's reusable state.
+#[derive(Default)]
+pub struct Scratch {
+    pub ir: ir::Ir,
+    pub sigs: sig::Sigs,
+    pub carry: concorde_ty::solve_cpu::tcx::FxMap<u32, bool>,
+    pub copy: concorde_ty::solve_cpu::tcx::FxMap<u32, tyq::Copyness>,
+    pub carry_dense: Vec<u8>,
+    pub copy_dense: Vec<u8>,
+    pub flow: flow::Scratch,
+    pub keep: build::Keep,
+}
+
+/// Checks body `tb` (its index `index` in the run).
+pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats) -> Vec<Error> {
+    let t0 = cx.timing.then(std::time::Instant::now);
+    let built = build::build(cx, tb, sc);
+    let t1 = cx.timing.then(std::time::Instant::now);
+    if let (Some(a), Some(b)) = (t0, t1) {
+        st.build_ns += (b - a).as_nanos() as u64;
+    }
+    if cx.show.is_some() {
+        let p = cx.show.as_deref().unwrap_or("");
+        if cx.f.paths.get(tb.def as usize).is_some_and(|x| x.contains(p)) {
+            eprint!("{}", show::body(cx, tb));
+            match &built {
+                Ok(_) => eprint!("{}", show::ir(&sc.ir)),
+                Err(e) => eprintln!("gave up: {e}"),
+            }
+        }
+    }
+    let Ok(mut errors) = built else {
+        st.gave_up += 1;
+        return vec![];
+    };
+    st.bodies += 1;
+    st.blocks += sc.ir.blocks.len();
+    st.max_blocks = st.max_blocks.max(sc.ir.blocks.len());
+    st.loans += sc.ir.loans.len();
+    st.vals += sc.ir.n_vals as usize;
+    st.paths += sc.ir.paths.len();
+    if cx.timing {
+        st.points += sc.ir.blocks.iter().map(|b| b.len()).sum::<usize>();
+    }
+    errors.extend(check::run(&sc.ir, &mut sc.flow, st, cx.timing));
+    if let Some(b) = t1 {
+        st.check_ns += b.elapsed().as_nanos() as u64;
+    }
+    if errors.len() > 1 {
+        group(&mut errors);
+    }
+    errors
+}
+
+/// Errors as rustc reports them: one per node and code; one use of a moved or uninitialized local, and one move out
+/// of a borrow, per local (the first); one E0596 per local, at its binding when it has several.
+pub fn group(errors: &mut Vec<Error>) {
+    errors.sort_by_key(|e| (e.node, e.code));
+    errors.dedup_by_key(|e| (e.node, e.code));
+    let mut seen: Vec<(u16, u32)> = vec![];
+    let mut many: Vec<u32> = vec![];
+    for e in errors.iter() {
+        if e.code == 596 && e.subject != ir::NONE {
+            if seen.contains(&(596, e.subject)) {
+                many.push(e.subject);
+            } else {
+                seen.push((596, e.subject));
+            }
+        }
+    }
+    seen.clear();
+    errors.retain_mut(|e| {
+        let key = match e.code {
+            381 | 382 => (382, e.subject),
+            507 | 508 => (507, e.subject),
+            596 => (596, e.subject),
+            _ => return true,
+        };
+        if e.subject == ir::NONE {
+            return true;
+        }
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        if e.code == 596 && many.contains(&e.subject) {
+            e.node = e.subject;
+        }
+        true
+    });
+    errors.sort_by_key(|e| (e.node, e.code));
+}
+
+/// Checks `bodies[i]` for every `i` with `which[i]`, on `threads` threads (bodies dealt in chunks by index, so the
+/// result does not depend on timing).
+pub fn check_all(cx: &Cx<'_>, bodies: &[Arc<TypedBody>], which: &[bool], threads: usize) -> (Vec<BodyErrors>, Stats) {
+    let threads = threads.max(1);
+    let chunk = 64;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run_worker = || {
+        let mut sc = Scratch::default();
+        let mut st = Stats::default();
+        let mut out = vec![];
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lo = c * chunk;
+            if lo >= bodies.len() {
+                break;
+            }
+            for i in lo..(lo + chunk).min(bodies.len()) {
+                if !which.get(i).copied().unwrap_or(false) {
+                    st.skipped += 1;
+                    continue;
+                }
+                let tb = &bodies[i];
+                let errors = check_body(cx, tb, &mut sc, &mut st);
+                if !errors.is_empty() {
+                    out.push(BodyErrors { index: i, def: tb.def, errors });
+                }
+            }
+        }
+        (out, st)
+    };
+    let parts: Vec<(Vec<BodyErrors>, Stats)> = if threads == 1 {
+        vec![run_worker()]
+    } else {
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (1..threads).map(|_| s.spawn(&run_worker)).collect();
+            let mut out = Vec::with_capacity(threads);
+            out.push(run_worker());
+            for h in hs {
+                out.push(h.join().expect("borrowck worker"));
+            }
+            out
+        })
+    };
+    let mut all = vec![];
+    let mut st = Stats::default();
+    for (o, s) in parts {
+        all.extend(o);
+        st.add(&s);
+    }
+    all.sort_by_key(|b| b.index);
+    (all, st)
+}
+
+/// Rustc's message head for an error code.
+pub fn code_name(code: u16) -> &'static str {
+    match code {
+        381 => "used binding is possibly-uninitialized",
+        382 => "use of moved value",
+        384 => "cannot assign twice to immutable variable",
+        499 => "cannot borrow as mutable more than once at a time",
+        502 => "cannot borrow as mutable because it is also borrowed as immutable",
+        503 => "cannot use because it was mutably borrowed",
+        505 => "cannot move out because it is borrowed",
+        506 => "cannot assign because it is borrowed",
+        507 => "cannot move out of a reference",
+        515 => "cannot return value referencing local data",
+        594 => "cannot assign: the place is not mutable",
+        596 => "cannot borrow as mutable: the place is not mutable",
+        597 => "borrowed value does not live long enough",
+        _ => "borrow check error",
+    }
+}

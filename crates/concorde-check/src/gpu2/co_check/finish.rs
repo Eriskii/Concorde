@@ -119,6 +119,25 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
                     tb.adj.insert(base, vec![Adj::Deref { overloaded: false }; derefs as usize]);
                 }
             }
+            PostCheck::MethodRecv { recv, expected_recv, adj_kind } => {
+                if tb.ty[recv as usize] != expected_recv {
+                    return None;
+                }
+                if adj_kind != 0 {
+                    if tb.adj.contains_key(&recv) {
+                        return None;
+                    }
+                    let adjs = match adj_kind {
+                        1 => vec![Adj::Borrow { mutable: false }],
+                        2 => vec![Adj::Borrow { mutable: true }],
+                        3 => vec![Adj::Deref { overloaded: false }],
+                        4 => vec![Adj::Deref { overloaded: false }, Adj::Borrow { mutable: false }],
+                        5 => vec![Adj::Deref { overloaded: false }, Adj::Borrow { mutable: true }],
+                        _ => return None,
+                    };
+                    tb.adj.insert(recv, adjs);
+                }
+            }
             PostCheck::NonNever { expr } => {
                 if tb.ty[expr as usize] == ty::NEVER {
                     return None;

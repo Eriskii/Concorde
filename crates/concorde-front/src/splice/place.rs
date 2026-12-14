@@ -18,7 +18,13 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
     use concorde_syntax::ast::CONST_INIT;
     let a = &ex.arena;
     let n = a.len();
-    let d: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
+    const { assert!(std::mem::size_of::<AtomicU8>() == 1 && std::mem::align_of::<AtomicU8>() == 1) };
+    // Allocate via `vec![0u8; n]` (OS `calloc` zero pages) rather than a serial `n`-element init loop that page-faults
+    // megabytes on one thread; parallel workers below fault touched pages concurrently.
+    let mut raw = std::mem::ManuallyDrop::new(vec![0u8; n]);
+    // SAFETY: `AtomicU8` has identical size, alignment, and zero bit-validity to `u8`, and `raw` is not dropped.
+    let d: Vec<AtomicU8> =
+        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity()) };
     let glob = std::sync::atomic::AtomicBool::new(false);
     ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
         let lo = b * DIRTY_BLOCK;

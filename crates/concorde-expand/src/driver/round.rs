@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::builtins::{self, Call};
-use crate::expand::{ExpandError, expand_rules_full};
+use crate::expand::{ExpandError, expand_rules_full_with};
 use crate::parse::FragParser;
 use crate::program::MF_OPAQUE;
 use crate::program::Program;
@@ -113,7 +113,7 @@ impl Expander {
         self.last.args = args;
         let defer = defer && self.opts.defer_bodies;
         let caps = crate::expand::ExpandCaps::default();
-        let r = match expand_rules_full(
+        let r = match expand_rules_full_with(
             &self.prog,
             m,
             &mut self.toks,
@@ -144,7 +144,7 @@ impl Expander {
                         }
                     }
                 };
-                let r = crate::expand::expand_rules_full(
+                let r = crate::expand::expand_rules_full_with(
                     &self.prog,
                     m,
                     &mut self.toks,
@@ -171,7 +171,7 @@ impl Expander {
                     let out = self.toks.len();
                     let caps = crate::expand::ExpandCaps::default();
                     let prog = &self.prog;
-                    let r2 = expand_rules_full(
+                    let r2 = expand_rules_full_with(
                         prog,
                         m,
                         &mut self.toks,

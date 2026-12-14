@@ -21,8 +21,9 @@ pub struct ImportTable<'a> {
 }
 
 pub fn import_table(m: &ModuleBuf) -> ImportTable<'_> {
-    let mut first: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-    let mut names = Vec::new();
+    let mut first: concorde_cpu::FxMap<&str, u32> =
+        concorde_cpu::FxMap::with_capacity_and_hasher(m.imports.len().min(1024), Default::default());
+    let mut names = Vec::with_capacity(m.imports.len().min(1024));
     let ordinal = m
         .imports
         .iter()
@@ -57,7 +58,7 @@ fn align16(v: u32) -> u32 {
     (v + 15) & !15
 }
 
-pub fn plan_data(m: &ModuleBuf) -> DataPlan {
+pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>) -> DataPlan {
     let data_len = align16(m.data.len() as u32);
     let n_tlv = m.tlvs.len() as u32;
     let tvars_off = data_len;
@@ -74,16 +75,20 @@ pub fn plan_data(m: &ModuleBuf) -> DataPlan {
     // The template's pointers are rebases like the data image's (index past `m.relocs`).
     let all: Vec<Reloc> =
         m.relocs.iter().copied().chain(m.tdata_relocs.iter().map(|r| Reloc { at: tdata_off + r.at, ..*r })).collect();
-    let mut fx: Vec<(u32, bool, usize)> = all.iter().enumerate().map(|(i, r)| (r.at, true, i)).collect();
+    let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());
+    fx.extend(all.iter().enumerate().map(|(i, r)| (r.at, true, i)));
     fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
-    fx.sort();
+    fx.sort_unstable();
     assert!(fx.windows(2).all(|w| w[1].0 >= w[0].0 + 8), "overlapping fixups in the data image");
-    let tlv_import =
-        m.imports.iter().position(|s| s == "__tlv_bootstrap").map_or(0, |i| import_table(m).ordinal[i]) as u64;
+    let tlv_import = if m.tlvs.is_empty() {
+        0
+    } else {
+        m.imports.iter().position(|s| s == "__tlv_bootstrap").map_or(0, |i| it.ordinal[i]) as u64
+    };
     let tls_base = if m.tdata.is_empty() { tbss_off } else { tdata_off };
     let pages = total.max(1).div_ceil(PAGE) as usize;
     let mut page_start = vec![0xFFFFu16; pages];
-    let mut relocs = Vec::new();
+    let mut relocs = Vec::with_capacity(all.len());
     for (k, &(at, is_rebase, idx)) in fx.iter().enumerate() {
         let page = (at / PAGE) as usize;
         if page_start[page] == 0xFFFF {

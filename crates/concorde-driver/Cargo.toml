@@ -21,6 +21,7 @@ concorde-expand = { path = "../concorde-expand" }
 concorde-resolve = { path = "../concorde-resolve" }
 concorde-ty = { path = "../concorde-ty" }
 concorde-check = { path = "../concorde-check" }
+concorde-borrowck = { path = "../concorde-borrowck" }
 concorde-syntax = { path = "../concorde-syntax" }
 concorde-layout = { path = "../concorde-layout" }
 concorde-codegen = { path = "../concorde-codegen" }

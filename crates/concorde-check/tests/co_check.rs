@@ -1325,3 +1325,397 @@ fn co_check_wave3_constructs_and_fallbacks() {
         }
     }
 }
+
+#[test]
+fn co_check_wave4_match_and_inherent_methods() {
+    let mut tcx = base_tcx();
+    let i32_ty = ty::INT0 + 2;
+    let param_t = tcx.mk(tk::PARAM, 0, 100);
+
+    // Defs:
+    //  0: MOD root
+    //  1: STRUCT Point { 2: x: i32 }
+    //  3: IMPL Point
+    //  4: fn Point::get_val(self) -> i32
+    //  5: fn Point::get_ref(&self) -> i32
+    //  6: fn Point::bump_mut(&mut self, d: i32) -> i32
+    //  7: fn Point::tr_clash(&self) -> i32
+    //  8: TRAIT ClashTr, 9: fn ClashTr::tr_clash(&self) -> i32
+    // 10: ENUM Opt<T> { 11: None [ctor=0] }
+    // 12: TRAIT Deref, 13: ASSOC_TY Deref::Target
+    // 14..19: positive test fns (5 bodies)
+    // 19..21: negative fallback fns (2 bodies)
+    let n_defs = 21usize;
+    let point_ty = tcx.adt(1, &[]);
+    let ref_point = tcx.mk(tk::REF, point_ty, 0);
+    let mut_ref_point = tcx.mk(tk::REF_MUT, point_ty, 0);
+    let opt_i32 = tcx.adt(10, &[i32_ty]);
+    let simp_point = concorde_ty::solve_cpu::simp_of(&tcx, point_ty);
+
+    let sym_get_val = 0u32;
+    let sym_get_ref = 1u32;
+    let sym_bump_mut = 2u32;
+    let sym_clash = 3u32;
+
+    let mut w = World {
+        defs: vec![DefInfo::default(); n_defs],
+        gen_total: vec![0; n_defs],
+        gen_own: vec![0; n_defs],
+        ty_of: vec![0; n_defs],
+        lang: vec![0; n_defs],
+        dflags: vec![0; n_defs],
+        pred_first: vec![0; n_defs],
+        pred_count: vec![0; n_defs],
+        impl_trait: vec![NONE; n_defs],
+        spec_parent: vec![NONE; n_defs],
+        tseg: vec![[0; 3]; n_defs],
+        ..Default::default()
+    };
+    w.lang_def.0.fill(NONE);
+
+    w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+    w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 1, node: 0 };
+    w.defs[2] = DefInfo { kind: dk::FIELD, parent: 1, name: 2, node: 0 };
+    w.ty_of[2] = i32_ty;
+    w.defs[3] = DefInfo { kind: dk::IMPL, parent: 0, name: 3, node: 0 };
+    w.ty_of[3] = point_ty;
+    w.defs[4] = DefInfo { kind: dk::ASSOC_FN, parent: 3, name: sym_get_val, node: 0 };
+    w.defs[5] = DefInfo { kind: dk::ASSOC_FN, parent: 3, name: sym_get_ref, node: 0 };
+    w.defs[6] = DefInfo { kind: dk::ASSOC_FN, parent: 3, name: sym_bump_mut, node: 0 };
+    w.defs[7] = DefInfo { kind: dk::ASSOC_FN, parent: 3, name: sym_clash, node: 0 };
+    w.ty_of[4] = fn_sig(&mut tcx, &[point_ty], i32_ty);
+    w.ty_of[5] = fn_sig(&mut tcx, &[ref_point], i32_ty);
+    w.ty_of[6] = fn_sig(&mut tcx, &[mut_ref_point, i32_ty], i32_ty);
+    w.ty_of[7] = fn_sig(&mut tcx, &[ref_point], i32_ty);
+
+    w.defs[8] = DefInfo { kind: dk::TRAIT, parent: 0, name: 8, node: 0 };
+    w.gen_total[8] = 1;
+    w.gen_own[8] = 1;
+    w.defs[9] = DefInfo { kind: dk::ASSOC_FN, parent: 8, name: sym_clash, node: 0 };
+    w.gen_total[9] = 1;
+    let ref_param = tcx.mk(tk::REF, param_t, 0);
+    w.ty_of[9] = fn_sig(&mut tcx, &[ref_param], i32_ty);
+
+    w.defs[10] = DefInfo { kind: dk::ENUM, parent: 0, name: 10, node: 0 };
+    w.gen_total[10] = 1;
+    w.gen_own[10] = 1;
+    w.defs[11] = DefInfo { kind: dk::VARIANT, parent: 10, name: 11, node: 0 };
+    w.defs[12] = DefInfo { kind: dk::TRAIT, parent: 0, name: 12, node: 0 };
+    w.defs[13] = DefInfo { kind: dk::ASSOC_TY, parent: 12, name: 13, node: 0 };
+
+    for d in 14..n_defs {
+        w.defs[d] = DefInfo { kind: dk::FN, parent: 0, name: d as u32, node: 0 };
+    }
+    w.ty_of[14] = fn_sig(&mut tcx, &[i32_ty], i32_ty);
+    w.ty_of[15] = fn_sig(&mut tcx, &[opt_i32, ty::BOOL], i32_ty);
+    w.ty_of[16] = fn_sig(&mut tcx, &[point_ty], i32_ty);
+    w.ty_of[17] = fn_sig(&mut tcx, &[ref_point], i32_ty);
+    w.ty_of[18] = fn_sig(&mut tcx, &[mut_ref_point], i32_ty);
+    w.ty_of[19] = fn_sig(&mut tcx, &[point_ty], i32_ty);
+    w.ty_of[20] = fn_sig(&mut tcx, &[i32_ty], i32_ty);
+    tcx.freeze();
+
+    let mut f = Facts {
+        ctor: vec![2; n_defs],
+        has_self: vec![false; n_defs],
+        module_of: vec![0; n_defs],
+        krate: vec![0; n_defs],
+        gen_total: w.gen_total.clone(),
+        parents: (0..n_defs).map(|d| w.defs[d].parent).collect(),
+        names: (0..n_defs as u32).collect(),
+        syms: vec!["get_val".into(), "get_ref".into(), "bump_mut".into(), "tr_clash".into()],
+        crate_features: vec![vec![]],
+        crate_edition: vec![2024],
+        ..Default::default()
+    };
+    f.ctor[11] = 0;
+    f.fields.insert(1, vec![2]);
+    for d in [4usize, 5, 6, 7, 9] {
+        f.has_self[d] = true;
+    }
+    f.inherent_methods.insert((simp_point, sym_get_val), vec![(3, 4)]);
+    f.inherent_methods.insert((simp_point, sym_get_ref), vec![(3, 5)]);
+    f.inherent_methods.insert((simp_point, sym_bump_mut), vec![(3, 6)]);
+    f.inherent_methods.insert((simp_point, sym_clash), vec![(3, 7)]);
+    f.methods_by_name.insert(sym_clash, vec![(8, 9)]);
+    f.scope_traits.insert(0, vec![8]);
+
+    // Pos 0 (def 14): fn match_int_div(x: i32) -> i32 { match x { 0 => { return -1; }, 1 => 10, n => n + 1 } }
+    let b0 = {
+        let mut a = Ast::new(14);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let px = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let m = a.node(k::E_MATCH, 0, 0, st);
+        let ux = a.node(k::E_PATH, 0, 0, m);
+        a.0.res[ux as usize] = res::make(res::LOCAL, px);
+        // Arm 0: 0 => { return -1; }
+        let a0 = a.node(k::ARM, 0, 0, m);
+        let pl0 = a.node(k::PAT_LIT, 0, 0, a0);
+        a.0.lit[pl0 as usize] = lit::INT;
+        let db = a.node(k::E_BLOCK, 0, 0, a0);
+        let rs = a.node(k::STMT_SEMI, 0, 0, db);
+        let er = a.node(k::E_RETURN, 0, 0, rs);
+        let neg = a.node(k::E_UNARY, k::U_NEG, 0, er);
+        let l1 = a.node(k::E_LIT, 0, 0, neg);
+        a.0.lit[l1 as usize] = lit::INT;
+        a.close(neg);
+        a.close(er);
+        a.close(rs);
+        a.close(db);
+        a.close(a0);
+        // Arm 1: 1 => 10
+        let a1 = a.node(k::ARM, 0, 0, m);
+        let pl1 = a.node(k::PAT_LIT, 0, 0, a1);
+        a.0.lit[pl1 as usize] = lit::INT;
+        let l10 = a.node(k::E_LIT, 0, 0, a1);
+        a.0.lit[l10 as usize] = lit::INT;
+        a.close(a1);
+        // Arm 2: n => n + 1
+        let a2 = a.node(k::ARM, 0, 0, m);
+        let pn = a.node(k::PAT_IDENT, 0, 0, a2);
+        let add = a.node(k::E_BINARY, k::B_ADD, 0, a2);
+        let un = a.node(k::E_PATH, 0, 0, add);
+        a.0.res[un as usize] = res::make(res::LOCAL, pn);
+        let l1b = a.node(k::E_LIT, 0, 0, add);
+        a.0.lit[l1b as usize] = lit::INT;
+        a.close(add);
+        a.close(a2);
+        a.close(m);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    // Pos 1 (def 15): fn match_opt_bool(o: Opt<i32>, b: bool) -> i32 {
+    //   let k = match o { None => 0, _ => 1 }; match b { true => k, false => 2 }
+    // }
+    let b1 = {
+        let mut a = Ast::new(15);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let po = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        let p1 = a.node(k::PARAM, 0, 0, ps);
+        let pb = a.node(k::PAT_IDENT, 0, 0, p1);
+        a.close(p1);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let s1 = a.node(k::STMT_LET, k::F_LET_INIT, 0, blk);
+        let pk = a.node(k::PAT_IDENT, 0, 0, s1);
+        let m1 = a.node(k::E_MATCH, 0, 0, s1);
+        let uo = a.node(k::E_PATH, 0, 0, m1);
+        a.0.res[uo as usize] = res::make(res::LOCAL, po);
+        let a0 = a.node(k::ARM, 0, 0, m1);
+        let pn = a.node(k::PAT_IDENT, 0, 0, a0);
+        a.0.res[pn as usize] = res::def(11); // None
+        let l0 = a.node(k::E_LIT, 0, 0, a0);
+        a.0.lit[l0 as usize] = lit::INT;
+        a.close(a0);
+        let a1 = a.node(k::ARM, 0, 0, m1);
+        let _pw = a.node(k::PAT_WILD, 0, 0, a1);
+        let l1 = a.node(k::E_LIT, 0, 0, a1);
+        a.0.lit[l1 as usize] = lit::INT;
+        a.close(a1);
+        a.close(m1);
+        a.close(s1);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let m2 = a.node(k::E_MATCH, 0, 0, st);
+        let ub = a.node(k::E_PATH, 0, 0, m2);
+        a.0.res[ub as usize] = res::make(res::LOCAL, pb);
+        let b_a0 = a.node(k::ARM, 0, 0, m2);
+        let pt = a.node(k::PAT_LIT, 0, 0, b_a0);
+        a.0.lit[pt as usize] = lit::BOOL;
+        let uk = a.node(k::E_PATH, 0, 0, b_a0);
+        a.0.res[uk as usize] = res::make(res::LOCAL, pk);
+        a.close(b_a0);
+        let b_a1 = a.node(k::ARM, 0, 0, m2);
+        let pf = a.node(k::PAT_LIT, 0, 0, b_a1);
+        a.0.lit[pf as usize] = lit::BOOL;
+        let l2 = a.node(k::E_LIT, 0, 0, b_a1);
+        a.0.lit[l2 as usize] = lit::INT;
+        a.close(b_a1);
+        a.close(m2);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    let push_method = |a: &mut Ast, parent: u32, recv_local: u32, sym: u32, with_arg: bool| {
+        let mc = a.node(k::E_METHOD, 0, 0, parent);
+        let ur = a.node(k::E_PATH, 0, 0, mc);
+        a.0.res[ur as usize] = res::make(res::LOCAL, recv_local);
+        let _seg = a.node(k::PATH_SEG, 0, sym, mc);
+        if with_arg {
+            let l = a.node(k::E_LIT, 0, 0, mc);
+            a.0.lit[l as usize] = lit::INT;
+        }
+        a.close(mc);
+    };
+
+    // Pos 2 (def 16): fn methods_by_val(mut p: Point) -> i32 { p.get_ref() + p.bump_mut(1) + p.get_val() }
+    let b2 = {
+        let mut a = Ast::new(16);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let pp = a.node(k::PAT_IDENT, k::F_PAT_MUT, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let add2 = a.node(k::E_BINARY, k::B_ADD, 0, st);
+        let add1 = a.node(k::E_BINARY, k::B_ADD, 0, add2);
+        push_method(&mut a, add1, pp, sym_get_ref, false);
+        push_method(&mut a, add1, pp, sym_bump_mut, true);
+        a.close(add1);
+        push_method(&mut a, add2, pp, sym_get_val, false);
+        a.close(add2);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    // Pos 3 (def 17): fn methods_on_ref(r: &Point) -> i32 { r.get_ref() + r.get_val() }
+    let b3 = {
+        let mut a = Ast::new(17);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let pr = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let add = a.node(k::E_BINARY, k::B_ADD, 0, st);
+        push_method(&mut a, add, pr, sym_get_ref, false);
+        push_method(&mut a, add, pr, sym_get_val, false);
+        a.close(add);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    // Pos 4 (def 18): fn methods_on_mut_ref(m: &mut Point) -> i32 { m.bump_mut(2) + m.get_ref() + m.get_val() }
+    let b4 = {
+        let mut a = Ast::new(18);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let pm = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let add2 = a.node(k::E_BINARY, k::B_ADD, 0, st);
+        let add1 = a.node(k::E_BINARY, k::B_ADD, 0, add2);
+        push_method(&mut a, add1, pm, sym_bump_mut, true);
+        push_method(&mut a, add1, pm, sym_get_ref, false);
+        a.close(add1);
+        push_method(&mut a, add2, pm, sym_get_val, false);
+        a.close(add2);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    // Neg 0 (def 19): fn trait_clash_falls_back(p: Point) -> i32 { p.tr_clash() } (trait method in scope -> None)
+    let neg0 = {
+        let mut a = Ast::new(19);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let pp = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        push_method(&mut a, st, pp, sym_clash, false);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    // Neg 1 (def 20): fn guarded_match_falls_back(x: i32) -> i32 { match x { n if n > 0 => 1, _ => 0 } }
+    let neg1 = {
+        let mut a = Ast::new(20);
+        let root = a.node(k::FN, 0, 0, NONE);
+        let ps = a.node(k::PARAMS, 0, 0, root);
+        let p0 = a.node(k::PARAM, 0, 0, ps);
+        let px = a.node(k::PAT_IDENT, 0, 0, p0);
+        a.close(p0);
+        a.close(ps);
+        let blk = a.node(k::E_BLOCK, 0, 0, root);
+        let st = a.node(k::STMT_EXPR, 0, 0, blk);
+        let m = a.node(k::E_MATCH, 0, 0, st);
+        let ux = a.node(k::E_PATH, 0, 0, m);
+        a.0.res[ux as usize] = res::make(res::LOCAL, px);
+        let a0 = a.node(k::ARM, k::F_HAS_GUARD, 0, m);
+        let pn = a.node(k::PAT_IDENT, 0, 0, a0);
+        let gt = a.node(k::E_BINARY, k::B_GT, 0, a0);
+        let un = a.node(k::E_PATH, 0, 0, gt);
+        a.0.res[un as usize] = res::make(res::LOCAL, pn);
+        let l0 = a.node(k::E_LIT, 0, 0, gt);
+        a.0.lit[l0 as usize] = lit::INT;
+        a.close(gt);
+        let l1 = a.node(k::E_LIT, 0, 0, a0);
+        a.0.lit[l1 as usize] = lit::INT;
+        a.close(a0);
+        a.close(m);
+        a.close(st);
+        a.close(blk);
+        a.close(root);
+        a.finish()
+    };
+
+    let pos = vec![b0, b1, b2, b3, b4];
+    let mut lang = Lang::new(&f);
+    lang.deref = 12;
+    lang.deref_target = 13;
+
+    let mut twin_tcx = tcx.clone();
+    let mut packed = Vec::with_capacity(pos.len());
+    let mut refs = Vec::with_capacity(pos.len());
+    for (i, b) in pos.iter().enumerate() {
+        let p = co_check::pack_body(&f, &w, &mut twin_tcx, b).unwrap_or_else(|| panic!("wave4 pos {i} should pack"));
+        packed.push(p);
+        refs.push(b);
+    }
+    let twin_out = co_check::solve_twin(&mut twin_tcx, &refs, &packed);
+    let mut gpu_tcx = twin_tcx.clone();
+    let mut gpu = PunifyGpu::new().expect("PunifyGpu");
+    let (gpu_out, ms) = co_check::solve_gpu_with(&mut gpu, &mut gpu_tcx, &refs, &packed).expect("GPU wave4 batch");
+    println!("co_check Wave 4 GPU batch ({} bodies): {ms:.3} ms", pos.len());
+
+    for i in 0..pos.len() {
+        let tw = twin_out[i].as_ref().unwrap_or_else(|| panic!("wave4 pos {i} should succeed on twin"));
+        let gp = gpu_out[i].as_ref().unwrap_or_else(|| panic!("wave4 pos {i} should succeed on GPU"));
+        let s = Solver::new(&w, tcx.clone());
+        let mut chk = Chk::new(&f, &w, s, &lang, vec![&pos[i]]);
+        chk.run();
+        let cpu_tb = chk.typed_with(false).remove(0);
+        let (c_tb, c_e, c_p) = export_and_import(&tcx, &chk.s.tcx, &cpu_tb);
+        let (t_tb, t_e, t_p) = export_and_import(&tcx, &twin_tcx, tw);
+        let (g_tb, g_e, g_p) = export_and_import(&tcx, &gpu_tcx, gp);
+        assert_typed_eq(&t_tb, &c_tb, &format!("wave4 twin vs cpu body {i}"));
+        assert_typed_eq(&g_tb, &c_tb, &format!("wave4 gpu vs cpu body {i}"));
+        assert_eq!((&t_e, &t_p), (&c_e, &c_p), "wave4 twin interner differs on body {i}");
+        assert_eq!((&g_e, &g_p), (&c_e, &c_p), "wave4 gpu interner differs on body {i}");
+    }
+
+    let mut neg_tcx = tcx.clone();
+    assert!(co_check::pack_body(&f, &w, &mut neg_tcx, &neg0).is_none(), "in-scope trait method must fall back");
+    assert!(co_check::pack_body(&f, &w, &mut neg_tcx, &neg1).is_none(), "guarded match arm must fall back");
+}

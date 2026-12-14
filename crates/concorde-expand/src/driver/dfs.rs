@@ -18,14 +18,13 @@
 //! was used yet, else from the wave where it is.
 
 use super::chain::{TokCall, item_calls_in};
-use super::jobs::{Planned, RuleJob, error_message};
+use super::jobs::{RuleJob, error_message};
 use super::outs::{MAX_CHAIN, Out};
 use super::*;
 use crate::builtins::Call;
-use crate::expand::{ExpandCaps, ExpandError, plan_rules_in};
+use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, plan_rules_in_with};
 use crate::isa::PS_NEEDS_HOST;
-use crate::matcher::{MatchCaps, MatchScratch};
-use crate::plan::{Cols, write_plan_raw_in};
+use crate::plan::{Cols, DeferRec, write_plan_raw_in};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -44,6 +43,19 @@ enum Parent {
     Spec(u32),
 }
 
+/// Lightweight outcome of a `Spec` expansion after its tokens are written directly into `Lane::toks`
+/// (avoids retaining `PlanOut::ops` per invocation).
+enum SpecPlan {
+    Done {
+        arm: u32,
+        n_tok: u32,
+        defers: Vec<DeferRec>,
+        stack: Vec<u32>,
+    },
+    Host,
+    Fail(String),
+}
+
 /// One call: of the first wave (`Parent::Root`), or nested.
 struct Spec {
     parent: Parent,
@@ -54,8 +66,8 @@ struct Spec {
     path_tok: u32,
     args: (u32, u32),
     /// `None`: a call past the last wave (its contexts are allocated, it is not expanded: as the waves do).
-    planned: Option<Planned>,
-    /// The output in the lane's scratch (`Planned::Done`).
+    planned: Option<SpecPlan>,
+    /// The output in the lane's scratch (`SpecPlan::Done`).
     lo: u32,
     hi: u32,
     /// First provisional context (the running number).
@@ -63,13 +75,14 @@ struct Spec {
     kids: Vec<u32>,
 }
 
-/// One worker's calls, their outputs, and its provisional contexts (running number -> call). Kept from round to round
-/// (`Expander::lanes`): the scratch's pages are faulted in once.
+/// One worker's calls, their outputs, its reusable matcher/plan scratch, and its provisional contexts (running number
+/// -> call). Kept from round to round (`Expander::lanes`): the scratch's pages and capacities are warmed once.
 #[derive(Default)]
 pub(crate) struct Lane {
     toks: Toks,
     specs: Vec<Spec>,
     prov_spec: Vec<u32>,
+    scr: ExpandScratch,
     /// A nested call needs the host.
     host: bool,
 }
@@ -123,7 +136,8 @@ impl Expander {
         let n = jobs.len();
         let threads = self.pool.threads().clamp(1, 126);
         let mut kept = std::mem::take(&mut self.lanes);
-        kept.resize_with(threads, Lane::default);
+        kept.resize_with(threads + 1, Lane::default);
+        kept.truncate(threads + 1);
         let lanes: Vec<Mutex<Lane>> = kept.into_iter().map(|mut l| (l.clear(), Mutex::new(l)).1).collect();
         // Per call: the worker that took it and its index in that worker's lane.
         let roots: Vec<Mutex<(usize, u32)>> = (0..n).map(|_| Mutex::new((0, 0))).collect();
@@ -137,7 +151,6 @@ impl Expander {
             let work = |id: usize| {
                 let id = id.min(threads - 1);
                 let mut lane = lanes[id].lock().unwrap();
-                let mut scr = MatchScratch::new(MatchCaps::default());
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= n {
@@ -145,7 +158,7 @@ impl Expander {
                     }
                     let j = order[k] as usize;
                     let job = &jobs[j];
-                    let w = (&mut *lane, &mut scr, id, job.scope, defer);
+                    let w = (&mut *lane, id, job.scope, defer);
                     let s = this.expand_spec(w, Parent::Root, job.m, job.call, job.ctx_base, 0);
                     *roots[j].lock().unwrap() = (id, s);
                 }
@@ -173,7 +186,7 @@ impl Expander {
     /// with provisional contexts. Returns its index in the lane, `None` if it is not one (a later round takes it, as
     /// the waves leave it).
     fn nested(&self, w: Worker, parent: Parent, c: &TokCall, depth: usize) -> Option<u32> {
-        let (lane, scr, id, scope, defer) = w;
+        let (lane, id, scope, defer) = w;
         let src: &Toks = match parent {
             Parent::Spec(_) => &lane.toks,
             _ => &self.toks,
@@ -194,13 +207,13 @@ impl Expander {
         lane.prov_spec.extend(std::iter::repeat_n(lane.specs.len() as u32, self.prog.macro_classes(m).len()));
         let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };
         let base = PROV | (id as u32) << W_SHIFT | prov;
-        Some(self.expand_spec((lane, scr, id, scope, defer), parent, m, call, base, depth))
+        Some(self.expand_spec((lane, id, scope, defer), parent, m, call, base, depth))
     }
 
     /// Expands call `c` of macro `m` (`depth`: its wave; its text where `parent` says) with contexts from `ctx_base`
     /// into the lane's scratch, then the calls of its output. Returns its index in the lane.
     fn expand_spec(&self, w: Worker, parent: Parent, m: u32, c: Call, ctx_base: u32, depth: usize) -> u32 {
-        let (lane, scr, id, scope, defer) = w;
+        let (lane, id, scope, defer) = w;
         let idx = lane.specs.len() as u32;
         let prov = ctx_base & LOCAL;
         let args = (c.args.0 as u32, c.args.1 as u32);
@@ -215,22 +228,34 @@ impl Expander {
             _ => &self.toks,
         };
         let caps = ExpandCaps::default();
-        let r = plan_rules_in(&self.prog, m, src, &self.toks, &self.src, c.args, ctx_base, scr, caps, None, defer);
-        let planned = match r {
-            Ok((arm, plan)) => Planned::Done { arm, plan },
+        let r = plan_rules_in_with(
+            &self.prog,
+            m,
+            src,
+            &self.toks,
+            &self.src,
+            c.args,
+            ctx_base,
+            &mut lane.scr,
+            caps,
+            None,
+            defer,
+        );
+        let arm = match r {
+            Ok(arm) => arm,
             Err(ExpandError::Plan(PS_NEEDS_HOST)) => {
                 // The first wave's are expanded in the replay (module comment).
                 lane.host |= depth > 0;
-                Planned::Host
+                lane.specs[idx as usize].planned = Some(SpecPlan::Host);
+                return idx;
             }
-            Err(e) => Planned::Fail(error_message(e)),
-        };
-        let Planned::Done { plan, .. } = &planned else {
-            lane.specs[idx as usize].planned = Some(planned);
-            return idx;
+            Err(e) => {
+                lane.specs[idx as usize].planned = Some(SpecPlan::Fail(error_message(e)));
+                return idx;
+            }
         };
         let lo = lane.toks.len();
-        let n = plan.n_tok as usize;
+        let n = lane.scr.plan.n_tok as usize;
         let cols = Cols::spare(&mut lane.toks, n);
         let args_src: &Toks = match parent {
             Parent::Spec(_) => &lane.toks,
@@ -238,16 +263,18 @@ impl Expander {
         };
         // SAFETY: `cols` is the scratch's spare capacity past its length, written by this plan alone; the sources are
         // the expander's buffer (not written while the lanes are made) and the scratch below its length.
-        unsafe { write_plan_raw_in(&plan.ops, &self.toks, args_src, &cols, 0) };
+        unsafe { write_plan_raw_in(&lane.scr.plan.ops, &self.toks, args_src, &cols, 0) };
         // SAFETY: the plan wrote all `n` tokens.
         unsafe { lane.toks.set_len(lo + n) };
+        let defers = std::mem::take(&mut lane.scr.plan.defers);
+        let stack = std::mem::take(&mut lane.scr.plan.stack);
         let s = &mut lane.specs[idx as usize];
         (s.lo, s.hi) = (lo as u32, (lo + n) as u32);
-        s.planned = Some(planned);
+        s.planned = Some(SpecPlan::Done { arm, n_tok: n as u32, defers, stack });
         let calls = item_calls_in(&lane.toks, lo, lo + n);
         let mut kids = Vec::with_capacity(calls.len());
         for k in calls {
-            if let Some(s) = self.nested((&mut *lane, &mut *scr, id, scope, defer), Parent::Spec(idx), &k, depth + 1) {
+            if let Some(s) = self.nested((&mut *lane, id, scope, defer), Parent::Spec(idx), &k, depth + 1) {
                 kids.push(s);
             }
         }
@@ -260,12 +287,12 @@ impl Expander {
     fn replay(
         &mut self,
         jobs: &[RuleJob],
-        lanes: &mut Vec<Lane>,
+        lanes: &mut [Lane],
         roots: &[(usize, u32)],
         outs: &mut Vec<Out>,
         st: &mut RoundStats,
     ) -> Dfs {
-        let host_roots = roots.iter().any(|&(w, i)| matches!(lanes[w].specs[i as usize].planned, Some(Planned::Host)));
+        let host_roots = roots.iter().any(|&(w, i)| matches!(lanes[w].specs[i as usize].planned, Some(SpecPlan::Host)));
         // Per lane and call: its output's place; per lane and provisional context: its real one.
         let mut place: Vec<Vec<u32>> = lanes.iter().map(|l| vec![NONE; l.specs.len()]).collect();
         let base = self.toks.len();
@@ -273,9 +300,9 @@ impl Expander {
         // The outputs to copy to their places, in order: (lane, call).
         let mut copies: Vec<(usize, u32)> = vec![];
         for &(w, i) in roots {
-            if let Some(Planned::Done { plan, .. }) = &lanes[w].specs[i as usize].planned {
+            if let Some(SpecPlan::Done { n_tok, .. }) = &lanes[w].specs[i as usize].planned {
                 place[w][i as usize] = end as u32;
-                end += plan.n_tok as usize;
+                end += *n_tok as usize;
                 copies.push((w, i));
             }
         }
@@ -285,32 +312,29 @@ impl Expander {
             copies.clear();
         }
         // The first wave's records, in job order; the calls of the outputs of the ones that needed the host, depth
-        // first in a lane of their own.
+        // first in the dedicated extra lane (the last slot of `lanes`).
         let first = outs.len();
-        let extra = lanes.len();
-        lanes.push(Lane::default());
-        place.push(vec![]);
+        let extra = lanes.len() - 1;
         let mut wave = vec![];
-        let mut scr = MatchScratch::new(MatchCaps::default());
         for (j, &(w, i)) in roots.iter().enumerate() {
             let job = &jobs[j];
             let args = (job.call.args.0 as u32, job.call.args.1 as u32);
             let s = &mut lanes[w].specs[i as usize];
             match s.planned.take().expect("a call of the first wave is planned") {
-                Planned::Done { arm, plan } => {
+                SpecPlan::Done { arm, n_tok, defers, stack } => {
                     let lo = place[w][i as usize];
-                    let mut o = Out::new(lo, lo + plan.n_tok, job.node, job.m, arm, job.ctx_base, args);
-                    (o.defers, o.stack) = (plan.defers, plan.stack);
+                    let mut o = Out::new(lo, lo + n_tok, job.node, job.m, arm, job.ctx_base, args);
+                    (o.defers, o.stack) = (defers, stack);
                     (o.scope, o.chain_of, o.path_tok) = (job.scope, job.chain_of, job.call.path_tok);
                     outs.push(o);
                     st.invocations += 1;
                     wave.extend(s.kids.iter().map(|&k| (w, k)));
                 }
-                Planned::Fail(msg) => {
+                SpecPlan::Fail(msg) => {
                     self.diags.push(Diag { node: job.scope, msg });
                     st.failed += 1;
                 }
-                Planned::Host => {
+                SpecPlan::Host => {
                     let start = self.toks.len();
                     match self.expand_call(job.m, &job.call, Some(job.ctx_base), true) {
                         Ok(arm) => {
@@ -322,7 +346,7 @@ impl Expander {
                             st.fallbacks += 1;
                             let lane = &mut lanes[extra];
                             for c in item_calls_in(&self.toks, lo, hi) {
-                                let wk = (&mut *lane, &mut scr, extra, job.scope, self.opts.defer_bodies);
+                                let wk = (&mut *lane, extra, job.scope, self.opts.defer_bodies);
                                 if let Some(k) = self.nested(wk, Parent::Out(x), &c, 1) {
                                     wave.push((extra, k));
                                 }
@@ -388,24 +412,24 @@ impl Expander {
                 let reloc = |t: u32| chain_of + (t - from);
                 let s = &mut lane.specs[i as usize];
                 match s.planned.take().expect("planned below the last wave") {
-                    Planned::Done { arm, plan } => {
+                    SpecPlan::Done { arm, n_tok, defers, stack } => {
                         let lo = end as u32;
-                        end += plan.n_tok as usize;
+                        end += n_tok as usize;
                         place[w][i as usize] = lo;
                         let b = bases[w][i as usize];
                         let mut o = Out::new(lo, end as u32, NONE, s.m, arm, b, (reloc(s.args.0), reloc(s.args.1)));
-                        (o.defers, o.stack) = (plan.defers, plan.stack);
+                        (o.defers, o.stack) = (defers, stack);
                         (o.scope, o.chain_of, o.path_tok) = (s.scope, chain_of, reloc(s.path_tok));
                         outs.push(o);
                         st.invocations += 1;
                         copies.push((w, i));
                         next.extend(s.kids.iter().map(|&k| (w, k)));
                     }
-                    Planned::Fail(msg) => {
+                    SpecPlan::Fail(msg) => {
                         self.diags.push(Diag { node: s.scope, msg });
                         st.failed += 1;
                     }
-                    Planned::Host => unreachable!("a lane with a nested call that needs the host goes wave by wave"),
+                    SpecPlan::Host => unreachable!("a lane with a nested call that needs the host goes wave by wave"),
                 }
             }
             wave = next;
@@ -453,6 +477,6 @@ impl Expander {
     }
 }
 
-/// What a lane's work needs: the lane, the matcher's scratch, the lane's id, the scope (the node of the first wave's
-/// output the calls descend from) and whether bodies are deferred.
-type Worker<'a> = (&'a mut Lane, &'a mut MatchScratch, usize, u32, bool);
+/// What a lane's work needs: the lane (with its reusable scratch), the lane's id, the scope (the node of the first
+/// wave's output the calls descend from) and whether bodies are deferred.
+type Worker<'a> = (&'a mut Lane, usize, u32, bool);

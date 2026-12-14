@@ -38,6 +38,7 @@ pub(crate) fn back(
 ) -> Result<BackOut, String> {
     let keep = host.is_some();
     let sched = PhaseSched::new(cfg.threads);
+    sched.warm_lower_pool();
     expand_diags(&front);
     if body_hash() {
         front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
@@ -299,6 +300,17 @@ pub(crate) fn back(
         }
         sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
     }
+    let bck = sched.start_borrowck(
+        cfg,
+        host.is_none() && !cfg.pm_host,
+        &ordered,
+        &tr.verdicts,
+        &p.facts,
+        &p.sworld,
+        &p.tcx,
+        &dump,
+        own,
+    );
     drop(ordered);
 
     let t = Instant::now();
@@ -455,6 +467,7 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake)?;

@@ -220,22 +220,24 @@ pub struct Cx<'a> {
     pub prior: Option<&'a crate::prior::OnPrior>,
 }
 
-/// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.
-pub struct RootIndex(Vec<(u32, u32)>);
+/// Dense O(1) lookup table from `def_id` to its index in `opts.roots` (`u32::MAX` for non-roots).
+pub struct RootIndex(Vec<u32>);
 
 impl RootIndex {
-    /// The index of `roots` by def.
+    /// Builds the dense root table indexed by `def_id`.
     pub fn of(roots: &[u32]) -> RootIndex {
-        let mut v: Vec<(u32, u32)> = roots.iter().enumerate().map(|(i, &d)| (d, i as u32)).collect();
-        if !v.is_sorted_by_key(|x| x.0) {
-            v.sort_unstable_by_key(|x| x.0);
+        let max = roots.iter().copied().max().map_or(0, |d| d as usize + 1);
+        let mut v = vec![u32::MAX; max];
+        for (i, &d) in roots.iter().enumerate() {
+            v[d as usize] = i as u32;
         }
         RootIndex(v)
     }
 
     /// The index of the root `def`, if it is one.
+    #[inline(always)]
     pub fn get(&self, def: u32) -> Option<u32> {
-        self.0.binary_search_by_key(&def, |x| x.0).ok().map(|i| self.0[i].1)
+        self.0.get(def as usize).copied().filter(|&i| i != u32::MAX)
     }
 }
 

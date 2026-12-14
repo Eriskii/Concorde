@@ -287,7 +287,19 @@ pub fn splice(
     // nodes the walk keeps and the dirty marks (`dirty`, on the expander's pool) here: pass 1 needs them all.
     let ((exp_at, order, want, opaque, local, dirty, any_glob), rank) = std::thread::scope(|s| {
         let h = s.spawn(|| ranks(ex));
-        let mut exp_at = vec![NONE; n_old];
+        let mut exp_at = Vec::<u32>::with_capacity(n_old);
+        {
+            const FILL_BLOCK: usize = 1 << 16;
+            let dst = concorde_cpu::RawSlice::new(exp_at.as_mut_ptr(), n_old);
+            ex.pool.for_each_claimed(n_old.div_ceil(FILL_BLOCK), 2, |b| {
+                let lo = b * FILL_BLOCK;
+                let hi = (lo + FILL_BLOCK).min(n_old);
+                // SAFETY: chunks tile `0..n_old` disjointly within the reserved capacity.
+                unsafe { dst.slice_mut(lo, hi).fill(NONE) };
+            });
+            // SAFETY: every element in `0..n_old` was initialized to `NONE`.
+            unsafe { exp_at.set_len(n_old) };
+        }
         for (&node, &e) in &ex.exp_of {
             exp_at[node as usize] = e;
         }
@@ -439,10 +451,17 @@ pub fn splice(
         return Err(format!("unsupported: {what}{at}"));
     }
     let deads: Vec<usize> = walked.iter().map(|w| w.dead).collect();
-    let decls: Vec<Vec<(u32, u32)>> =
-        walked.iter().zip(&base).map(|(w, &b)| w.decls.iter().map(|&(o, l)| (o, l + b)).collect()).collect();
-    let leaves: Vec<Vec<u32>> =
-        walked.iter().zip(&base).map(|(w, &b)| w.leaves.iter().map(|&l| l + b).collect()).collect();
+    let total_decls: usize = walked.iter().map(|w| w.decls.len()).sum();
+    let total_leaves: usize = walked.iter().map(|w| w.leaves.len()).sum();
+    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
+    // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
+    let mut body_leaves: Vec<u32> = Vec::with_capacity(total_leaves);
+    for (w, &b) in walked.iter().zip(&base) {
+        for &(o, l) in &w.decls {
+            decl_new.insert(o, l + b);
+        }
+        body_leaves.extend(w.leaves.iter().map(|&l| l + b));
+    }
     drop(walked);
     let n = total as usize;
     for c in [
@@ -456,13 +475,10 @@ pub fn splice(
     ] {
         c.truncate(n);
     }
-    let decl_new: FxMap<u32, u32> = decls.into_iter().flatten().collect();
     let opaque_defs: FxMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let local_rules_defs: FxMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
     let bodies = n_bodies > 0;
-    // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
-    let body_leaves: Vec<u32> = leaves.into_iter().flatten().collect();
     let mut m = Merged {
         n,
         old,

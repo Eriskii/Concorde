@@ -251,11 +251,13 @@ pub(super) fn worst_ms(
     stencil_steps: u64,
     file_bytes: u64,
     max_copy: u32,
+    zero_words: u64,
 ) -> f64 {
     use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
     let dead_ops = n_ops.saturating_sub(live_ops) as u64;
     let steps = live_ops as u64 * (6 + 3 + 5 + stencil_steps)
         + dead_ops * 6
+        + zero_words
         + file_bytes / 8
         + (x.blob_len / 4) as u64 * 6
         + x.out_pages as u64 * 66

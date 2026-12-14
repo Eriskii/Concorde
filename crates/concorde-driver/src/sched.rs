@@ -122,6 +122,46 @@ impl PhaseSched {
         self.threads > 1 || self.caps.has_gpu()
     }
 
+    /// Pre-spawns lowering's persistent worker pool off the critical path when multiple CPU threads are active.
+    pub(crate) fn warm_lower_pool(&self) {
+        let n = crate::pipeline::LOWER_SHARDS.min(self.threads);
+        if self.caps.cpu_threads > 1 && n > 1 {
+            std::thread::spawn(move || concorde_lower::warm_pool(n));
+        }
+    }
+
+    /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_borrowck(
+        &self,
+        cfg: &Cfg,
+        run: bool,
+        ordered: &[Arc<concorde_check::typed::TypedBody>],
+        verdicts: &[concorde_check::exec::Verdict],
+        facts: &concorde_check::facts::Facts,
+        sw: &concorde_ty::solve_cpu::World,
+        tcx: &concorde_ty::solve_cpu::Tcx,
+        dump: &concorde_ty::dump::Dump<'_>,
+        own: Vec<u32>,
+    ) -> Option<crate::borrowck::Running> {
+        if !run {
+            return None;
+        }
+        crate::borrowck::start(cfg, *self, ordered, verdicts, facts, sw, tcx, dump, own)
+    }
+
+    /// Joins the parallel borrow check before `dump`/`world`/`facts` are dropped and before codegen starts.
+    pub(crate) fn finish_borrowck(
+        &self,
+        bck: Option<crate::borrowck::Running>,
+        sc: &mut crate::score::Score,
+        ex: &Expander,
+        facts: &concorde_check::facts::Facts,
+        user_file: &str,
+    ) -> Result<(), String> {
+        crate::borrowck::finish(bck, sc, ex, facts, user_file)
+    }
+
     /// Runs `cpu` concurrently beside `driver` when the machine has spare capacity (`can_overlap`), else sequentially.
     pub(crate) fn co_run<A: Send, B>(&self, driver: impl FnOnce() -> B, cpu: impl FnOnce() -> A + Send) -> (A, B) {
         if self.can_overlap() {

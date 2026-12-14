@@ -32,16 +32,23 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
         NONE
     };
     let mut parent = vec![NONE; n];
-    let per = n.div_ceil(PARENT_THREADS).max(1);
-    std::thread::scope(|s| {
-        for (part, out) in ex.expansions.chunks(per).zip(parent.chunks_mut(per)) {
-            s.spawn(move || {
-                for (e, o) in part.iter().zip(out) {
-                    *o = parent_of(e);
-                }
-            });
+    let threads = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, PARENT_THREADS);
+    let per = n.div_ceil(threads).max(1);
+    if threads == 1 || n < 1024 {
+        for (e, o) in ex.expansions.iter().zip(&mut parent) {
+            *o = parent_of(e);
         }
-    });
+    } else {
+        std::thread::scope(|s| {
+            for (part, out) in ex.expansions.chunks(per).zip(parent.chunks_mut(per)) {
+                s.spawn(move || {
+                    for (e, o) in part.iter().zip(out) {
+                        *o = parent_of(e);
+                    }
+                });
+            }
+        });
+    }
     // Children of each expansion (slot n: the calls in source files), in document order, as one CSR table.
     let slot = |i: usize| if parent[i] == NONE { n } else { parent[i] as usize };
     let mut start = vec![0u32; n + 3];

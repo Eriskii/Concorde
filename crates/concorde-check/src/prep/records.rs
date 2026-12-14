@@ -13,7 +13,11 @@ use concorde_ty::solve_cpu::world::DefInfo;
 
 /// The record index of every body leaf, by its expander node.
 pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, u32> {
-    br.bodies.iter().enumerate().map(|(t, &leaf)| (merged_old[leaf as usize], t as u32)).collect()
+    let mut map = concorde_cpu::FxMap::with_capacity_and_hasher(br.bodies.len(), Default::default());
+    for (t, &leaf) in br.bodies.iter().enumerate() {
+        map.insert(merged_old[leaf as usize], t as u32);
+    }
+    map
 }
 
 /// Fills `res`, `rest` and `alias` of `b` from its records, and `block_traits` from `blocks` (`Facts::block_traits` of
@@ -44,8 +48,12 @@ pub fn add_blocks(b: &mut Body, blocks: &[(u32, u32)], merged_old: &[u32]) {
 
 /// The flat nodes of `b` by the expander node each was made from.
 fn by_old(b: &Body) -> Vec<(u32, u32)> {
-    let mut by_old: Vec<(u32, u32)> =
-        b.old.iter().enumerate().filter(|x| *x.1 != NONE).map(|(i, &o)| (o, i as u32)).collect();
+    let mut by_old: Vec<(u32, u32)> = Vec::with_capacity(b.old.len());
+    for (i, &o) in b.old.iter().enumerate() {
+        if o != NONE {
+            by_old.push((o, i as u32));
+        }
+    }
     by_old.sort_unstable();
     by_old
 }
@@ -57,6 +65,9 @@ fn flat_of(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32) -> Option
 }
 
 fn apply_with(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], defs: &[DefInfo]) -> usize {
+    if recs.is_empty() && blocks.is_empty() {
+        return 0;
+    }
     let kind = |d: u32| defs.get(d as usize).map_or(0, |x| x.kind);
     let parent = |d: u32| defs.get(d as usize).map_or(NONE, |x| x.parent);
     let by_old = by_old(b);

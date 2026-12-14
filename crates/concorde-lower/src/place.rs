@@ -137,7 +137,9 @@ impl Fx<'_, '_, '_> {
         let sz = tsize(ty);
         match p.b {
             Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
-                self.b.copy(ty, o + p.off, v)
+                if o + p.off != v {
+                    self.b.copy(ty, o + p.off, v);
+                }
             }
             Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
             _ => {
@@ -154,10 +156,19 @@ impl Fx<'_, '_, '_> {
         }
         if let (Base::Fr(a), Base::Fr(b)) = (dst.b, src.b) {
             let (a, b) = (a + dst.off, b + src.off);
+            if a == b {
+                return;
+            }
             if a < 4096 && b < 4096 && n <= 32768 {
                 self.b.op(OP_COPYN, TY_I8, 0, a, b, n);
                 return;
             }
+        }
+        if let (Base::Ptr(a), Base::Ptr(b)) = (dst.b, src.b)
+            && a == b
+            && dst.off == src.off
+        {
+            return;
         }
         let kind = self.write_kind(dst, n);
         let (d, s) = (self.addr_as(dst, kind), self.addr_as(src, crate::coro_live::EV_USE));
@@ -179,15 +190,19 @@ impl Fx<'_, '_, '_> {
             return;
         }
         let mut off = 0;
-        let z = self.konst(TY_I64, 0);
-        while off + 8 <= n {
-            self.st(p.at(off), TY_I64, z);
-            off += 8;
+        if off + 8 <= n {
+            let z = self.konst(TY_I64, 0);
+            while off + 8 <= n {
+                self.st(p.at(off), TY_I64, z);
+                off += 8;
+            }
         }
-        while off < n {
+        if off < n {
             let z8 = self.konst(TY_I8, 0);
-            self.st(p.at(off), TY_I8, z8);
-            off += 1;
+            while off < n {
+                self.st(p.at(off), TY_I8, z8);
+                off += 1;
+            }
         }
     }
 

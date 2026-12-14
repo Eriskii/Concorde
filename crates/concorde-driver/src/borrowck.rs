@@ -1,0 +1,358 @@
+//! Parallel NLL borrow checking of every typed body (`concorde-borrowck`, `docs/BORROWCK.md`) scheduled beside
+//! lowering via `PhaseSched`: started once the type check finishes (`start`), joined before codegen (`finish`).
+//!
+//! `CONCORDE_BORROWCK`:
+//! - unset / `silent` (default): runs borrowck across all clean bodies beside lowering and records stats/timings in
+//!   `--timings` notes without printing to stderr or failing the build (preserves `rustc` stderr parity in gate suites);
+//! - `report`: prints user-crate errors to stderr with a warning without failing the build;
+//! - `on` / `1`: prints user-crate errors and fails the build;
+//! - `off` / `0`: skips borrowck.
+//!
+//! Other knobs: `CONCORDE_BORROWCK_THREADS` (default 2), `CONCORDE_BORROWCK_GPU` (`1` or `check`),
+//! `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`, `CONCORDE_BORROWCK_REPEAT=N`.
+
+use crate::sched::PhaseSched;
+use concorde_borrowck::{BodyErrors, Cx, Stats, sig, tyq};
+use concorde_check::exec::Verdict;
+use concorde_check::facts::Facts;
+use concorde_check::typed::TypedBody;
+use concorde_cpu::trace;
+use concorde_ty::solve_cpu::World;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Silent,
+    Report,
+    On,
+}
+
+pub(crate) fn mode() -> Mode {
+    match std::env::var("CONCORDE_BORROWCK").as_deref() {
+        Ok("0" | "off") => Mode::Off,
+        Ok("on" | "1") => Mode::On,
+        Ok("report") => Mode::Report,
+        _ => Mode::Silent,
+    }
+}
+
+struct Done {
+    errors: Vec<BodyErrors>,
+    stats: Stats,
+    snap_ms: f64,
+    check_ms: f64,
+    gpu: Option<Result<concorde_borrowck::batch::GpuStats, String>>,
+}
+
+/// A borrow check running concurrently beside session setup and lowering.
+pub(crate) struct Running {
+    handle: Option<std::thread::JoinHandle<Done>>,
+    bodies: Vec<Arc<TypedBody>>,
+    /// Crates whose borrow errors count as user errors.
+    own: Vec<u32>,
+    mode: Mode,
+    t0: Instant,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // The worker reads the world by reference: join before the world drops on any early return/unwind.
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// World tables borrowed by the borrowck worker past `start`; `Running` always joins before any of them moves or drops.
+struct Refs {
+    facts: &'static Facts,
+    sw: &'static World,
+    head: &'static [u32],
+    size: &'static [u32],
+    payload: &'static [u32],
+}
+
+/// Starts the borrow check of `ordered` (clean bodies; `verdicts` in matching order) beside lowering using a zero-copy
+/// `tyq::Snapshot::from_tcx(tcx)` snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start(
+    cfg: &crate::pipeline::Cfg,
+    sched: PhaseSched,
+    ordered: &[Arc<TypedBody>],
+    verdicts: &[Verdict],
+    facts: &Facts,
+    sw: &World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    dump: &concorde_ty::dump::Dump<'_>,
+    own: Vec<u32>,
+) -> Option<Running> {
+    let mode = mode();
+    if mode == Mode::Off {
+        return None;
+    }
+    let t0 = Instant::now();
+    let _s = trace::span("borrowck: start (zero-copy Tcx snapshot)");
+    let snap = tyq::Snapshot::from_tcx(tcx);
+    let snap_ms = crate::pipeline::ms(t0);
+    let which: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect();
+    let bodies: Vec<Arc<TypedBody>> = ordered.to_vec();
+    let ast = &dump.c.parsed.ast;
+    // SAFETY: `Running` joins the thread (in `finish` or `Drop`) before the caller moves or frees `facts`, `sw`, or
+    // `dump`'s arena (`back.rs` declares `bck` after `world`, `dump`, and `p`, and calls `finish` before `drop(dump)`).
+    let refs = unsafe {
+        Refs {
+            facts: std::mem::transmute::<&Facts, &'static Facts>(facts),
+            sw: std::mem::transmute::<&World, &'static World>(sw),
+            head: std::mem::transmute::<&[u32], &'static [u32]>(ast.head.as_slice()),
+            size: std::mem::transmute::<&[u32], &'static [u32]>(ast.size.as_slice()),
+            payload: std::mem::transmute::<&[u32], &'static [u32]>(ast.payload.as_slice()),
+        }
+    };
+    let threads = std::env::var("CONCORDE_BORROWCK_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2usize)
+        .clamp(1, sched.threads.max(1));
+    let has_gpu = sched.caps.has_gpu();
+    let timings = cfg.timings;
+    let list = bodies.clone();
+    let handle = std::thread::Builder::new()
+        .name("borrowck".into())
+        .spawn(move || {
+            let t = Instant::now();
+            let _s = trace::span("borrowck");
+            let (ents, pool) = (snap.ents(), snap.pool());
+            let copy_impls = tyq::copy_impls(refs.sw, ents);
+            let drop_adts = tyq::drop_adts(refs.sw, ents, &refs.facts.lifetimes);
+            let boxed = refs.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+            let tys = tyq::Tys {
+                ents,
+                pool,
+                w: refs.sw,
+                lifetimes: &refs.facts.lifetimes,
+                boxed,
+                copy_trait: refs.sw.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1],
+                copy_impls: &copy_impls,
+                drop_adts: &drop_adts,
+            };
+            let ar = sig::Arena {
+                head: refs.head,
+                size: refs.size,
+                payload: refs.payload,
+                sym_static: refs.facts.sym_static,
+                sym_anon: refs.facts.sym_anon,
+                sym_self: sig::SYM_SELF,
+            };
+            let show = std::env::var("CONCORDE_BORROWCK_SHOW").ok();
+            let timing = timings || std::env::var_os("CONCORDE_BORROWCK_REPEAT").is_some();
+            let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls: Cx::fn_calls(refs.facts), timing };
+            let gpu_mode = has_gpu.then(|| std::env::var("CONCORDE_BORROWCK_GPU").ok().filter(|v| v != "0")).flatten();
+            if let Some(m) = gpu_mode {
+                let r = concorde_borrowck::batch::check_all_gpu(&cx, &list, &which, threads, m == "check");
+                match r {
+                    Ok((mut errors, stats, mut gs)) => {
+                        if m == "check" {
+                            let (cpu, _) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+                            let key = |v: &[BodyErrors]| -> Vec<(usize, u16, u32)> {
+                                v.iter().flat_map(|b| b.errors.iter().map(move |e| (b.index, e.code, e.node))).collect()
+                            };
+                            if key(&cpu) != key(&errors) {
+                                gs.mismatches += 1;
+                            }
+                        }
+                        errors.sort_by_key(|b| b.index);
+                        return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Ok(gs)) };
+                    }
+                    Err(e) => {
+                        let (errors, stats) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+                        return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Err(e)) };
+                    }
+                }
+            }
+            if let Some(n) = std::env::var("CONCORDE_BORROWCK_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) {
+                for i in 0..n {
+                    let t = Instant::now();
+                    let (_, s) = concorde_borrowck::check_all(&cx, &list, &which, 1);
+                    eprintln!(
+                        "[borrowck repeat {i}] {:.1} ms on 1 thread: build {:.1}, flow {:.1}, walk {:.1}",
+                        crate::pipeline::ms(t),
+                        s.build_ns as f64 / 1e6,
+                        s.flow_ns as f64 / 1e6,
+                        s.check_ns.saturating_sub(s.flow_ns) as f64 / 1e6
+                    );
+                }
+            }
+            let (errors, stats) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+            Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: None }
+        })
+        .ok()?;
+    Some(Running { handle: Some(handle), bodies, own, mode, t0 })
+}
+
+/// Source location for a borrow error: nearest node with a token, walked out through macro expansions.
+fn place_of(
+    ex: &concorde_expand::driver::Expander,
+    user_file: &str,
+    b: &concorde_check::ast::Body,
+    n: u32,
+) -> Option<String> {
+    let mut x = n;
+    let mut tok = None;
+    for _ in 0..4096 {
+        if x == concorde_check::ast::NONE || x as usize >= b.len() {
+            break;
+        }
+        if b.tok[x as usize] != concorde_check::ast::NONE {
+            tok = Some(b.tok[x as usize]);
+            break;
+        }
+        x = b.parent[x as usize];
+    }
+    let mut tok = tok?;
+    let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
+    for _ in 0..256 {
+        if c == 0 {
+            break;
+        }
+        let Some(d) = ex.hyg.ctx.get(c as usize).and_then(|d| ex.hyg.expn.get(d.expn as usize)) else { break };
+        tok = d.call_tok;
+        c = d.call_ctx;
+    }
+    let (path, line, col) = ex.locate(tok as usize)?;
+    let shown = match std::fs::canonicalize(user_file) {
+        Ok(root) if root == path => user_file.to_string(),
+        _ => path.to_string_lossy().to_string(),
+    };
+    Some(format!("{shown}:{line}:{col}"))
+}
+
+/// Joins the parallel borrow check, records scoreboard notes/timings, and reports/fails according to `Mode`.
+pub(crate) fn finish(
+    r: Option<Running>,
+    sc: &mut crate::score::Score,
+    ex: &concorde_expand::driver::Expander,
+    facts: &Facts,
+    user_file: &str,
+) -> Result<(), String> {
+    let Some(mut r) = r else { return Ok(()) };
+    let waited = Instant::now();
+    let span = trace::span("borrowck: join");
+    let done = r.handle.take().and_then(|h| h.join().ok());
+    drop(span);
+    let wait_ms = crate::pipeline::ms(waited);
+    let Some(done) = done else { return Err("internal error: the borrow checker's thread panicked".into()) };
+    let st = &done.stats;
+    let krate = |d: u32| facts.krate.get(d as usize).copied().unwrap_or(u32::MAX);
+    let mut own_errors = vec![];
+    let mut other: FxMap<u16, usize> = FxMap::default();
+    let list_path = std::env::var_os("CONCORDE_BORROWCK_LIST");
+    let mut lines = vec![];
+    for be in &done.errors {
+        let tb = &r.bodies[be.index];
+        let k = krate(be.def);
+        let item = facts.paths.get(be.def as usize).map_or("", |s| s.as_str());
+        for e in &be.errors {
+            let is_own = r.own.contains(&k);
+            if !is_own {
+                *other.entry(e.code).or_default() += 1;
+            }
+            if !is_own && list_path.is_none() {
+                continue;
+            }
+            let name = if e.subject != concorde_borrowck::ir::NONE {
+                facts.syms.get(tb.body.payload[e.subject as usize] as usize).cloned()
+            } else {
+                None
+            };
+            let what = concorde_borrowck::code_name(e.code);
+            let msg = match &name {
+                Some(n) => format!("error[E{:04}]: {what} (`{n}`)", e.code),
+                None => format!("error[E{:04}]: {what}", e.code),
+            };
+            let at = place_of(ex, user_file, &tb.body, e.node);
+            if list_path.is_some() {
+                lines.push(format!(
+                    "{k}\t{}\t{item}\t{}\t{msg}\t{} (node {})",
+                    e.code,
+                    at.as_deref().unwrap_or("?"),
+                    e.msg,
+                    e.node
+                ));
+            }
+            if is_own {
+                own_errors.push((msg, at, item.to_string()));
+            }
+        }
+    }
+    if let Some(path) = list_path {
+        let _ = std::fs::write(path, lines.join("\n") + "\n");
+    }
+    let total_ms = crate::pipeline::ms(r.t0);
+    sc.stage_sub(
+        &format!(
+            "borrow check of {} bodies, beside lowering [cpu, threads] (joined after {wait_ms:.1} ms of wait)",
+            st.bodies
+        ),
+        total_ms,
+    );
+    let mut codes: Vec<(u16, usize)> = other.into_iter().collect();
+    codes.sort();
+    sc.notes.push(format!(
+        "borrowck: {} bodies ({} not clean skipped, {} not followed), {} points, {} blocks (largest {}), {} loans; \
+         passes max {:?}; snap {:.2} ms, check {:.1} ms wall (build {:.1}, flow {:.1}, check {:.1} ms summed); \
+         user errors {}, other crates {:?}",
+        st.bodies,
+        st.skipped,
+        st.gave_up,
+        st.points,
+        st.blocks,
+        st.max_blocks,
+        st.loans,
+        st.max_passes,
+        done.snap_ms,
+        done.check_ms,
+        st.build_ns as f64 / 1e6,
+        st.flow_ns as f64 / 1e6,
+        (st.check_ns.saturating_sub(st.flow_ns)) as f64 / 1e6,
+        own_errors.len(),
+        codes
+    ));
+    match &done.gpu {
+        Some(Ok(g)) => sc.notes.push(format!(
+            "borrowck on the GPU: {} + {} items, {:.2} ms of GPU in {} command buffers, {} problems on the CPU, {} out \
+             of fuel, {} mismatches; stages {:?} ms",
+            g.items[0],
+            g.items[1],
+            g.gpu_ms,
+            g.buffers,
+            g.cpu_problems,
+            g.fuel_out,
+            g.mismatches,
+            g.stage_ms.map(|x| (x * 10.0).round() / 10.0)
+        )),
+        Some(Err(e)) => sc.notes.push(format!("borrowck on the GPU did not run: {e}")),
+        None => {}
+    }
+    if own_errors.is_empty() || r.mode == Mode::Silent {
+        return Ok(());
+    }
+    for (msg, at, item) in &own_errors {
+        eprintln!("{msg}");
+        match at {
+            Some(at) => eprintln!("  --> {at} (in `{item}`)"),
+            None => eprintln!("  --> in `{item}`"),
+        }
+    }
+    if r.mode == Mode::Report {
+        eprintln!(
+            "concorde: warning: {} borrow check errors (CONCORDE_BORROWCK=report: not failing the build)",
+            own_errors.len()
+        );
+        return Ok(());
+    }
+    let s = if own_errors.len() == 1 { "" } else { "s" };
+    Err(format!("could not compile: {} borrow check error{s}", own_errors.len()))
+}

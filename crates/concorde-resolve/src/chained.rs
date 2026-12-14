@@ -289,13 +289,12 @@ impl BodySplit {
         gpu: BodyRes,
     ) -> Result<BodyRes, String> {
         assert_eq!(bodies.len(), self.cpu_of.len(), "BodySplit: other bodies");
-        self.run_twin(r, arena, hyg, std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
+        self.run_twin(r, arena, hyg, concorde_cpu::Capabilities::global().default_worker_threads().min(8));
         let tw = self.twin.take().expect("the twin ran");
         let cpu = BodyRes { recs: tw.recs, off: tw.off, status: tw.status, ..Default::default() };
         cpu.check(tw.count_status).map_err(|e| format!("body paths, the CPU share: {e}"))?;
-        // Each body's source and index there, and its records' place; then the records copied on threads, each a run
-        // of bodies (on the critical path of the body preparation that waits for them: 0.7 -> 0.2 ms on std's 386k
-        // records).
+        // Each body's source and index there, and its records' place; then the records copied on the shared pool
+        // without spawning OS threads.
         let n = self.cpu_of.len();
         let (mut from, mut off, mut status) = (Vec::with_capacity(n), Vec::with_capacity(n + 1), Vec::with_capacity(n));
         let (mut g, mut c, mut at) = (0usize, 0usize, 0usize);
@@ -314,34 +313,53 @@ impl BodySplit {
         }
         off.push(at as u32);
         let mut recs: Vec<[u32; 3]> = Vec::with_capacity(at);
-        {
+        if at > 0 {
             let parts = MERGE_THREADS.min(n.div_ceil(MERGE_MIN).max(1));
-            let (from, off, src) = (&from, &off, |on_cpu: bool| if on_cpu { &cpu } else { &gpu });
-            let mut rest = &mut recs.spare_capacity_mut()[..at];
-            std::thread::scope(|sc| {
-                for k in 0..parts {
-                    let (lo, hi) = (n * k / parts, n * (k + 1) / parts);
-                    let (mine, tail) = std::mem::take(&mut rest).split_at_mut((off[hi] - off[lo]) as usize);
-                    rest = tail;
-                    let mut copy = move || {
-                        let mut w = 0;
-                        for &(on_cpu, t) in &from[lo..hi] {
-                            for r in src(on_cpu).of(t) {
-                                mine[w].write(*r);
-                                w += 1;
-                            }
-                        }
-                    };
-                    if k + 1 == parts {
-                        copy();
-                    } else {
-                        sc.spawn(copy);
+            let (from, off, cpu_r, gpu_r) = (&from, &off, &cpu, &gpu);
+            if parts <= 1 {
+                let dst = recs.spare_capacity_mut().as_mut_ptr();
+                let mut w = 0usize;
+                for &(on_cpu, t) in from {
+                    let s = if on_cpu { cpu_r.of(t) } else { gpu_r.of(t) };
+                    // SAFETY: `w + s.len() <= at <= recs.capacity()`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            s.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
+                            dst.add(w),
+                            s.len(),
+                        );
                     }
+                    w += s.len();
                 }
-            });
+            } else {
+                let out_addr = recs.spare_capacity_mut().as_mut_ptr() as usize;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                concorde_cpu::shared_pool().run(&|_| {
+                    let dst = out_addr as *mut std::mem::MaybeUninit<[u32; 3]>;
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= parts {
+                            break;
+                        }
+                        let (lo, hi) = (n * k / parts, n * (k + 1) / parts);
+                        let mut w = off[lo] as usize;
+                        for &(on_cpu, t) in &from[lo..hi] {
+                            let s = if on_cpu { cpu_r.of(t) } else { gpu_r.of(t) };
+                            // SAFETY: disjoint slice `off[lo]..off[hi] <= at`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    s.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
+                                    dst.add(w),
+                                    s.len(),
+                                );
+                            }
+                            w += s.len();
+                        }
+                    }
+                });
+            }
         }
-        // SAFETY: the threads above wrote every one of the `at` records (each run its bodies' records, the runs
-        // covering `0..at`).
+        // SAFETY: every element of `0..at` was initialized above.
         unsafe { recs.set_len(at) };
         Ok(BodyRes {
             bodies: bodies.to_vec(),

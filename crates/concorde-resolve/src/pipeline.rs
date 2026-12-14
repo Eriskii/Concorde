@@ -19,7 +19,7 @@ use crate::input::ResolveInput;
 use crate::rounds::{ROUNDS, encode_final, encode_paths, encode_rounds};
 use crate::submit::{At, Sent, wait_all};
 use crate::tables::{Limits, Resolved, bits};
-use concorde_gpu::{GpuBuffer, Len, MetalContext, ops, radix, scan};
+use concorde_gpu::{Len, MetalContext, ops, radix, scan};
 use std::time::Instant;
 
 #[repr(C)]
@@ -138,10 +138,6 @@ impl ResolveBegun {
     }
 }
 
-fn total_buf(ctx: &MetalContext) -> Result<GpuBuffer<u32>, String> {
-    ctx.alloc_zeroed(1)
-}
-
 /// The first command buffers of a run, committed: what `finish` waits for.
 struct Begun {
     sent: Vec<Sent>,
@@ -193,7 +189,6 @@ fn begin(
     let n_blocks_cap = a.head.len().div_ceil(1024) + 1;
     let bc_items = ctx.alloc_buffer::<u32>(n_blocks_cap)?;
     let bc_paths = ctx.alloc_buffer::<u32>(n_blocks_cap)?;
-    let (t_items, t_paths) = (total_buf(ctx)?, total_buf(ctx)?);
     g.single("res_init", 0, 0, |b| {
         b.set_buffer(0, &r.counts);
         match a.n_nodes {
@@ -227,9 +222,13 @@ fn begin(
         b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
     })?;
     let blocks = Len::device_at(&r.counts, slot::BLOCKS, n_blocks_cap);
-    scan::encode_scan_u32_total(ctx, &g.batch(), &bc_items, &bc_items, &t_items, blocks)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &bc_paths, &bc_paths, &t_paths, blocks)?;
-    g.collect(&[(slot::ITEMS, &t_items, 0), (slot::PATHS, &t_paths, 0)]);
+    {
+        let b = g.batch();
+        let (t_items, t_paths) = (ctx.scratch::<u32>(&b, 1)?, ctx.scratch::<u32>(&b, 1)?);
+        scan::encode_scan_u32_total(ctx, &b, &bc_items, &bc_items, &t_items, blocks)?;
+        scan::encode_scan_u32_total(ctx, &b, &bc_paths, &bc_paths, &t_paths, blocks)?;
+        g.collect(&[(slot::ITEMS, &t_items, 0), (slot::PATHS, &t_paths, 0)]);
+    }
     g.plan();
     g.dispatch("res_sel_emit", slot::BLOCKS, sel_cap, sel_share, |b| {
         b.set_buffer(0, a.head);
@@ -264,16 +263,20 @@ fn begin(
         b.set_buffer_offset(14, &r.status, g.pool_word() * 4);
     })?;
     let items = Len::device_at(&r.counts, slot::ITEMS, lim.items);
-    let (t_def, t_imp, t_ent) = (total_buf(ctx)?, total_buf(ctx)?, total_buf(ctx)?);
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_def, &r.s_def, &t_def, items)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_imp, &r.s_imp, &t_imp, items)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_ent, &r.s_ent, &t_ent, items)?;
-    g.collect(&[
-        (slot::DEFS, &t_def, 0),
-        (slot::IMP_REAL, &t_imp, 0),
-        (slot::ENTRIES, &t_ent, 0),
-        (slot::IMPORTS, &t_imp, nc32),
-    ]);
+    {
+        let b = g.batch();
+        let (t_def, t_imp, t_ent) =
+            (ctx.scratch::<u32>(&b, 1)?, ctx.scratch::<u32>(&b, 1)?, ctx.scratch::<u32>(&b, 1)?);
+        scan::encode_scan_u32_total(ctx, &b, &r.s_def, &r.s_def, &t_def, items)?;
+        scan::encode_scan_u32_total(ctx, &b, &r.s_imp, &r.s_imp, &t_imp, items)?;
+        scan::encode_scan_u32_total(ctx, &b, &r.s_ent, &r.s_ent, &t_ent, items)?;
+        g.collect(&[
+            (slot::DEFS, &t_def, 0),
+            (slot::IMP_REAL, &t_imp, 0),
+            (slot::ENTRIES, &t_ent, 0),
+            (slot::IMPORTS, &t_imp, nc32),
+        ]);
+    }
     g.plan();
 
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
@@ -317,9 +320,12 @@ fn begin(
         b.set_buffer_offset(12, &r.status, g.pool_word() * 4);
     })?;
     let defs = Len::device_at(&r.counts, slot::DEFS, lim.defs);
-    let t_cont = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_cont, &r.s_cont, &t_cont, defs)?;
-    g.collect(&[(slot::CONTS, &t_cont, 0)]);
+    {
+        let b = g.batch();
+        let t_cont = ctx.scratch::<u32>(&b, 1)?;
+        scan::encode_scan_u32_total(ctx, &b, &r.s_cont, &r.s_cont, &t_cont, defs)?;
+        g.collect(&[(slot::CONTS, &t_cont, 0)]);
+    }
     g.plan();
     g.dispatch_parts("res_def_module", slot::DEFS, c("DEF_MODULE"), g.share(pool::DEF_MODULE), |b, part, parts| {
         b.set_buffer(0, &r.d0);
@@ -401,9 +407,12 @@ fn begin(
         b.set_buffer_offset(8, &r.status, g.pool_word() * 4);
     })?;
     let imps = Len::device_at(&r.counts, slot::IMP_REAL, lim.imports);
-    let t_seg = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_seg, &r.s_seg, &t_seg, imps)?;
-    g.collect(&[(slot::SEGS, &t_seg, 0)]);
+    {
+        let b = g.batch();
+        let t_seg = ctx.scratch::<u32>(&b, 1)?;
+        scan::encode_scan_u32_total(ctx, &b, &r.s_seg, &r.s_seg, &t_seg, imps)?;
+        g.collect(&[(slot::SEGS, &t_seg, 0)]);
+    }
     let own = (&r.explicit_pre, nc + 1, At::ImpEmit);
     g.dispatch_own_pool("res_imp_emit", slot::IMP_REAL, c("IMP_EMIT"), g.share(pool::IMP_EMIT), own, |b| {
         b.set_buffer(0, a.head);
@@ -469,10 +478,7 @@ fn begin(
     let ents = Len::device_at(&r.counts, slot::ENTRIES, lim.entries);
     ops::encode_iota_u32(ctx, &g.batch(), &r.eperm, ents, 0)?;
     radix::encode_radix_sort_u64(ctx, &g.batch(), &r.ekey, &r.eperm, ents, key_bits)?;
-    g.dispatch("res_zero_u2", slot::CONTS, 0, 0, |b| {
-        b.set_buffer(0, &r.seg);
-        b.set_buffer(1, &r.gseg);
-    })?;
+    // `r.seg` and `r.gseg` start zero-filled from `reserve::tables` (fresh or untouched `Reserve`).
     g.dispatch("res_ent_post", slot::ENTRIES, 0, 0, |b| {
         b.set_buffer(0, &r.ekey);
         b.set_buffer(1, &r.eperm);
@@ -490,9 +496,12 @@ fn begin(
         b.set_buffer(1, &r.s_glob);
         b.set_bytes(2, &params);
     })?;
-    let t_glob = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &g.batch(), &r.s_glob, &r.s_glob, &t_glob, imps)?;
-    g.collect(&[(slot::GLOBS, &t_glob, 0)]);
+    {
+        let b = g.batch();
+        let t_glob = ctx.scratch::<u32>(&b, 1)?;
+        scan::encode_scan_u32_total(ctx, &b, &r.s_glob, &r.s_glob, &t_glob, imps)?;
+        g.collect(&[(slot::GLOBS, &t_glob, 0)]);
+    }
     g.plan();
     g.dispatch("res_glob_emit", slot::IMP_REAL, 0, 0, |b| {
         b.set_buffer(0, &r.imp0);

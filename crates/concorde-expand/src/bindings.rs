@@ -30,10 +30,40 @@ pub enum LookupErr {
     Index,
 }
 
+impl Default for Tables {
+    fn default() -> Self {
+        Tables {
+            arm: 0,
+            nit: [0; MAX_REPS],
+            cbase: [0; MAX_REPS],
+            bbase: [0; MAX_BINDINGS],
+            cfirst: vec![],
+            ccount: vec![],
+            bval: vec![],
+        }
+    }
+}
+
 impl Tables {
-    /// Replays the chain ending at `head`. `Err(PS_OVER_TABLES)` if the tables exceed `TAB_CAP`.
+    /// Replays the chain ending at `head`. `Err(PS_OVER_TABLES)` if the tables exceed `cap`.
     pub fn build(prog: &Program, arm: u32, log: &[[u32; 4]], head: u32, cap: usize) -> Result<Tables, u32> {
+        let mut t = Tables::default();
         let mut order = vec![];
+        t.build_into(&mut order, prog, arm, log, head, cap)?;
+        Ok(t)
+    }
+
+    /// Replays the chain ending at `head` into `self`, reusing `order` and the table buffers across invocations.
+    pub fn build_into(
+        &mut self,
+        order: &mut Vec<u32>,
+        prog: &Program,
+        arm: u32,
+        log: &[[u32; 4]],
+        head: u32,
+        cap: usize,
+    ) -> Result<(), u32> {
+        order.clear();
         let mut l = head;
         while l != LOG_NIL {
             order.push(l);
@@ -41,41 +71,38 @@ impl Tables {
         }
         order.reverse();
         let (nb, nr) = (prog.arm_bindings(arm) as usize, prog.arm_reps(arm) as usize);
-        let mut t = Tables {
-            arm,
-            nit: [0; MAX_REPS],
-            cbase: [0; MAX_REPS],
-            bbase: [0; MAX_BINDINGS],
-            cfirst: vec![],
-            ccount: vec![],
-            bval: vec![],
-        };
-        for &e in &order {
+        self.arm = arm;
+        self.nit[..nr].fill(0);
+        for &e in order.iter() {
             let w = log[e as usize][1];
             if w >> 24 == EV_ITER {
-                t.nit[(w & 0xFFFFFF) as usize] += 1;
+                self.nit[(w & 0xFFFFFF) as usize] += 1;
             }
         }
         let (mut c_total, mut b_total) = (0usize, 0usize);
         for r in 0..nr {
-            t.cbase[r] = c_total as u32;
+            self.cbase[r] = c_total as u32;
             let p = prog.rep_parent(arm, r as u32);
-            c_total += if p == 0xFF { 1 } else { t.nit[p as usize] as usize };
+            c_total += if p == 0xFF { 1 } else { self.nit[p as usize] as usize };
         }
-        let binfo: Vec<_> = (0..nb).map(|x| prog.bind_info(arm, x as u32)).collect();
-        for (x, bi) in binfo.iter().enumerate() {
-            t.bbase[x] = b_total as u32;
-            b_total += if bi.depth == 0 { 1 } else { t.nit[bi.chain[bi.depth as usize - 1] as usize] as usize };
+        let mut binfo = [crate::program::BindInfo { frag: 0, depth: 0, chain: [0xFF; MAX_DEPTH] }; MAX_BINDINGS];
+        for (x, bi) in binfo.iter_mut().enumerate().take(nb) {
+            *bi = prog.bind_info(arm, x as u32);
+            self.bbase[x] = b_total as u32;
+            b_total += if bi.depth == 0 { 1 } else { self.nit[bi.chain[bi.depth as usize - 1] as usize] as usize };
         }
         if c_total > cap || b_total > cap {
             return Err(PS_OVER_TABLES);
         }
-        t.cfirst = vec![0; c_total];
-        t.ccount = vec![0; c_total];
-        t.bval = vec![[0, 0]; b_total];
+        self.cfirst.clear();
+        self.cfirst.resize(c_total, 0);
+        self.ccount.clear();
+        self.ccount.resize(c_total, 0);
+        self.bval.clear();
+        self.bval.resize(b_total, [0, 0]);
         let mut cur = [0u32; MAX_REPS];
         let mut cnt = [0u32; MAX_REPS];
-        for &e in &order {
+        for &e in order.iter() {
             let [_, w, lo, hi] = log[e as usize];
             let id = (w & 0xFFFFFF) as usize;
             if w >> 24 == EV_ITER {
@@ -84,18 +111,18 @@ impl Tables {
                 let g = cnt[id];
                 cnt[id] += 1;
                 cur[id] = g;
-                let ix = (t.cbase[id] + pg) as usize;
-                if t.ccount[ix] == 0 {
-                    t.cfirst[ix] = g;
+                let ix = (self.cbase[id] + pg) as usize;
+                if self.ccount[ix] == 0 {
+                    self.cfirst[ix] = g;
                 }
-                t.ccount[ix] += 1;
+                self.ccount[ix] += 1;
             } else {
                 let bi = &binfo[id];
                 let g = if bi.depth == 0 { 0 } else { cur[bi.chain[bi.depth as usize - 1] as usize] };
-                t.bval[(t.bbase[id] + g) as usize] = [lo, hi];
+                self.bval[(self.bbase[id] + g) as usize] = [lo, hi];
             }
         }
-        Ok(t)
+        Ok(())
     }
 
     /// Iteration range `(first, count)` of repetition level `k` of binding `x` under global iteration `g` of

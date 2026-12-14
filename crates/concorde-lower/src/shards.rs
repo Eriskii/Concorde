@@ -232,6 +232,24 @@ impl ShardWorkers {
         }
     }
 
+    /// Pre-spawns at least `n` persistent worker threads (`SHARD_STACK` each) in a tree so they are already parked and
+    /// warm before lowering starts. Safe and idempotent if called concurrently or repeatedly.
+    fn warm(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let (lo, start_epoch) = {
+            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let old = g.spawned;
+            if n <= old {
+                return;
+            }
+            g.spawned = n;
+            (old, g.epoch)
+        };
+        self.spawn_range(lo, n, start_epoch);
+    }
+
     /// Runs `body(0..n)` on `n` persistent worker threads while the calling thread executes `on_wait()`, waiting for
     /// all `n` workers to finish before returning (even if `on_wait` unwinds).
     fn run(&self, n: usize, body: &(dyn Fn(usize) + Sync), on_wait: impl FnOnce()) {
@@ -269,6 +287,11 @@ impl ShardWorkers {
         }
         on_wait();
     }
+}
+
+/// Ensures at least `threads` persistent lowering shard workers are spawned and parked (`concorde_lower::warm_pool`).
+pub fn warm_pool(threads: usize) {
+    ShardWorkers::global().warm(threads);
 }
 
 /// A lowering context started from the state `ph`: shares the frozen base maps, ADT table and interner with zero deep
@@ -578,7 +601,7 @@ impl Fault {
             if done {
                 return;
             }
-            std::thread::park_timeout(std::time::Duration::from_micros(500));
+            std::thread::park_timeout(std::time::Duration::from_micros(100));
         }
     }
 }

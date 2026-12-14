@@ -14,9 +14,9 @@
 
 use super::*;
 use crate::bindings::Tables;
-use crate::expand::{ExpandCaps, ExpandError};
+use crate::expand::{ExpandCaps, ExpandError, ExpandScratch};
 use crate::isa::{MS_OK, PS_OK};
-use crate::matcher::{MatchCaps, MatchScratch, match_arm};
+use crate::matcher::match_arm;
 use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
 use concorde_cpu::RawSlice;
 use concorde_lex::cpu::CpuLexer;
@@ -327,7 +327,7 @@ impl Expander {
         let slots: Vec<Mutex<Option<Result<PlanOut, String>>>> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let work = |_id: usize| {
-            let mut scr = MatchScratch::new(MatchCaps::default());
+            let mut scr = ExpandScratch::default();
             loop {
                 let g = next.fetch_add(1, Ordering::Relaxed);
                 if g >= groups.len() {
@@ -339,7 +339,7 @@ impl Expander {
                 for (j, &(_, i)) in jobs.iter().enumerate().take(hi).skip(lo) {
                     let Piece::Plan(d) = pieces[i] else { unreachable!() };
                     let r = match &tab {
-                        Ok(tab) => self.plan_region(d, &e, tab),
+                        Ok(()) => self.plan_region(d, &e, &scr.tab),
                         Err(msg) => Err(msg.clone()),
                     };
                     *slots[j].lock().unwrap() = Some(r);
@@ -366,13 +366,14 @@ impl Expander {
         }
     }
 
-    /// The binding tables of expansion `e`'s arm on its arguments (what `expand_region` rebuilds for each body).
-    fn match_expansion(&self, e: &Exp, scr: &mut MatchScratch) -> Result<Tables, String> {
-        let m = match_arm(&self.prog, e.arm, &self.toks, &self.src, e.args.0 as usize, e.args.1 as usize, scr);
+    /// The binding tables of expansion `e`'s arm on its arguments, built into `scr.tab` (reusing buffers across groups).
+    fn match_expansion(&self, e: &Exp, scr: &mut ExpandScratch) -> Result<(), String> {
+        let m = match_arm(&self.prog, e.arm, &self.toks, &self.src, e.args.0 as usize, e.args.1 as usize, &mut scr.matcher);
         if m.status != MS_OK {
             return Err(deferred_err(ExpandError::Match(m.status)));
         }
-        Tables::build(&self.prog, e.arm, &scr.log, m.head, ExpandCaps::default().tab)
+        scr.tab
+            .build_into(&mut scr.order, &self.prog, e.arm, &scr.matcher.log, m.head, ExpandCaps::default().tab)
             .map_err(|s| deferred_err(ExpandError::Plan(s)))
     }
 
@@ -451,6 +452,7 @@ impl Expander {
         let next = AtomicUsize::new(0);
         let (syms, src) = (&self.syms, &self.src);
         let work = |_id: usize| {
+            let mut seen: concorde_cpu::FxSet<u32> = Default::default();
             loop {
                 let j0 = next.fetch_add(FIRSTS_BLOCK, Ordering::Relaxed);
                 if j0 >= texts.len() {
@@ -458,7 +460,7 @@ impl Expander {
                 }
                 for (j, slot) in firsts.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(texts.len())).skip(j0) {
                     let (t0, t1) = tok_range(j);
-                    let mut seen: concorde_cpu::FxSet<u32> = Default::default();
+                    seen.clear();
                     let mut f = vec![];
                     for q in t0..t1 {
                         let (kd, a) = (out.kind()[q], out.aux()[q]);

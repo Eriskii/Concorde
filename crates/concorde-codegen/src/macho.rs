@@ -74,9 +74,18 @@ fn symbols(m: &ModuleBuf, funcs: &Funcs, at: u32) -> Syms {
     // (function, id) of each named function the image keeps, in code order (the first id of a function counts).
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
     let mut kept: Vec<(u32, u32)> = Vec::new();
+    let has_of_id = funcs.of_id.len() >= ffo.len();
     for (id, (name, &first)) in m.names.iter().zip(ffo).enumerate() {
-        if !name.is_empty()
-            && let Ok(r) = funcs.starts.binary_search(&first)
+        if name.is_empty() {
+            continue;
+        }
+        let r = if has_of_id {
+            let r = funcs.of_id[id];
+            if r != u32::MAX && funcs.starts[r as usize] == first { Some(r as usize) } else { None }
+        } else {
+            funcs.starts.binary_search(&first).ok()
+        };
+        if let Some(r) = r
             && funcs.live[r]
         {
             kept.push((r as u32, id as u32));
@@ -519,11 +528,9 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     };
     // Fixups first: its length is needed by the header.
     let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    let sp = concorde_cpu::trace::span("image: plan data");
-    let plan = plan_data(m);
-    drop(sp);
-    let sp = concorde_cpu::trace::span("image: imports, fixups");
+    let sp = concorde_cpu::trace::span("image: imports, plan data");
     let it = import_table(m);
+    let plan = plan_data(m, &it);
     fixups(m, &plan, &it, &mut wf);
     drop(sp);
     let fixups_len = wf.buf.len() as u32;
@@ -574,6 +581,9 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     header(m, &mut wh, fixups_len, &plan, usects, &sy);
     assert_eq!(((wh.buf.len() as u32) + 15) & !15, text_off, "the header's length depends on the symbols");
     wh.pad_to(4);
+    blob.reserve(
+        wh.buf.len() + wf.buf.len() + 20 + hash_off as usize + m.imports.len() * 8 + ro_pad as usize + plan.total as usize,
+    );
     patches.append(&mut wh.patches);
     add(&mut blob, &mut regions, &wh.buf, LF_ZERO, 0);
 
@@ -592,32 +602,34 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
 
     if !m.imports.is_empty() {
         let n = m.imports.len() as u64;
-        let mut got = Vec::new();
+        let got_start = blob.len() as u32;
         for i in 0..n {
             let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
-            got.extend_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
+            blob.extend_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
         }
-        add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
+        regions.push([got_start, (n * 8) as u32, LF_GOT_OFF as u32, 0]);
     }
-    let mut unwind_recs = vec![];
-    if let Some(u) = uplan {
-        let at = (blob.len() + ubase as usize) as u32;
+    let unwind_recs = if let Some(u) = uplan {
+        let ro_start = blob.len();
+        let at = (ro_start + ubase as usize) as u32;
         patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
-        unwind_recs = u.recs;
-        unwind_recs.extend_from_slice(&sy.recs);
-        let mut b = m.rodata.clone();
-        b.resize(ubase as usize, 0);
-        b.extend_from_slice(&u.bytes);
-        b.resize(ro_pad as usize, 0);
-        add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+        let mut recs = u.recs;
+        recs.extend_from_slice(&sy.recs);
+        blob.extend_from_slice(&m.rodata);
+        blob.resize(ro_start + ubase as usize, 0);
+        blob.extend_from_slice(&u.bytes);
+        blob.resize(ro_start + ro_pad as usize, 0);
+        regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
+        recs
     } else {
-        unwind_recs = sy.recs;
         if ro_pad > 0 {
-            let mut b = m.rodata.clone();
-            b.resize(ro_pad as usize, 0);
-            add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+            let ro_start = blob.len();
+            blob.extend_from_slice(&m.rodata);
+            blob.resize(ro_start + ro_pad as usize, 0);
+            regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
         }
-    }
+        sy.recs
+    };
     let data_pad = plan.total;
     if data_pad > 0 {
         add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);

@@ -130,7 +130,7 @@ const PATHS_MARGIN: u64 = 2;
 
 /// Threads of the CPU twin.
 fn twin_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
+    concorde_cpu::Capabilities::global().default_worker_threads().min(8)
 }
 
 impl Resolved {
@@ -313,7 +313,7 @@ impl Resolved {
             }
             let batch = ctx.begin_batch()?;
             if let Some(a) = after {
-                let word = ctx.alloc_buffer::<u32>(1)?;
+                let word = ctx.scratch::<u32>(&batch, 1)?;
                 concorde_gpu::ops::encode_copy_u32(ctx, &batch, a, &word, 1usize)?;
             }
             let mut p = params;
@@ -515,7 +515,7 @@ pub(crate) fn encode_count(
     batch.set_bytes(30, &[nb as u32, j, k, 0]);
     batch.dispatch_threads(nb.div_ceil(k as usize).max(1), 64);
     if j + 1 == k {
-        let total = ctx.alloc_zeroed::<u32>(1)?;
+        let total = ctx.scratch::<u32>(batch, 1)?;
         scan::encode_scan_u32_total(ctx, batch, &b.counts, &b.counts, &total, 2 * nb + 2)?;
     }
     Ok(())

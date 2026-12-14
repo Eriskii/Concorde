@@ -279,35 +279,20 @@ fn tables<
             let _s = span("prepare_world: interner copy (beside)");
             Tcx::from_view(view, pool_words)
         });
-        let syms = sc.spawn(move || {
+        let syms_fm = sc.spawn(move || {
             let w = wr;
-            let _s = span("prepare_world: symbol texts (beside)");
-            facts_build::sym_texts(&w.0.corpus)
+            let _s = span("prepare_world: symbol texts + file map (beside)");
+            (facts_build::sym_texts(&w.0.corpus), file_map(w.0, strips))
         });
-        let fm = sc.spawn(move || {
-            let w = wr;
-            file_map(w.0, strips)
-        });
-        // The three site scans on threads of their own (one after the other they ended after the facts, 4.7 ms).
-        let impl_sites = sc.spawn(move || {
+        let sites_ab = sc.spawn(move || {
             let dump = dr;
-            let _s = span("prepare_world: impl Trait sites (beside)");
-            synth::impl_trait_sites(dump.0)
+            let _s = span("prepare_world: impl Trait + assoc bound sites (beside)");
+            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0))
         });
-        let bound_sites = sc.spawn(move || {
+        let sites_ft = sc.spawn(move || {
             let dump = dr;
-            let _s = span("prepare_world: assoc bound sites (beside)");
-            synth::assoc_bound_sites(dump.0)
-        });
-        let fn_sites = sc.spawn(move || {
-            let dump = dr;
-            let _s = span("prepare_world: async and input attribute sites (beside)");
-            (tail::async_sites(dump.0), tail::input_attr_sites(dump.0))
-        });
-        let tait_sites = sc.spawn(move || {
-            let dump = dr;
-            let _s = span("prepare_world: tait sites (beside)");
-            tait::tait_sites(dump.0)
+            let _s = span("prepare_world: async, input attr, tait sites (beside)");
+            (tail::async_sites(dump.0), tail::input_attr_sites(dump.0), tait::tait_sites(dump.0))
         });
         let facts = sc.spawn(move || {
             let dump = dr;
@@ -347,7 +332,8 @@ fn tables<
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
             facts.paths = paths.join().unwrap();
-            facts.syms = syms.join().unwrap();
+            let (syms, fm) = syms_fm.join().unwrap();
+            facts.syms = syms;
             let sym_of = |t: &str| facts.syms.iter().position(|s| s == t).map_or(u32::MAX, |i| i as u32);
             (facts.sym_static, facts.sym_anon) = (sym_of("static"), sym_of("_"));
             let mut tcx = tcx.join().unwrap();
@@ -365,26 +351,26 @@ fn tables<
             });
             drop(guard);
             let sp = span("prepare_world tail: join sites");
-            let sites = (impl_sites.join().unwrap(), bound_sites.join().unwrap(), tait_sites.join().unwrap());
+            let (impl_s, bound_s) = sites_ab.join().unwrap();
+            let (async_sites, input_attrs, tait_s) = sites_ft.join().unwrap();
             drop(sp);
             // Before the constructor signatures, which read the field types.
             let sp = span("prepare_world tail: type alias impl Trait");
-            tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.2);
+            tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &tait_s);
             drop(sp);
             let sp = span("prepare_world tail: ctor_sigs");
             tail::ctor_sigs(&facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: synth_params");
-            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
+            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &impl_s);
             drop(sp);
             let sp = span("prepare_world tail: synth_async, synth_splat, synth_pin");
-            let (async_sites, input_attrs) = fn_sites.join().unwrap();
             synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx, &async_sites);
             synth::synth_splat(dump, &facts, &mut sworld, &mut tcx, &input_attrs);
             pin_sig::synth_pin(dump, &facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
-            synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);
+            synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &bound_s);
             drop(sp);
             // After the other signature passes: a delegated fn copies its callee's signature and where-clauses.
             let sp = span("prepare_world tail: fn delegation");
@@ -398,15 +384,15 @@ fn tables<
             match picks {
                 Some((cell, t)) => {
                     let _ = cell.set((sworld, tcx, t));
-                    (facts, None)
+                    (facts, None, fm)
                 }
-                None => (facts, Some((sworld, tcx))),
+                None => (facts, Some((sworld, tcx)), fm),
             }
         };
-        let (mut facts, own, made) = match later {
+        let (mut facts, own, fm, made) = match later {
             None => {
-                let (f, o) = world();
-                (f, o, None)
+                let (f, o, fm) = world();
+                (f, o, fm, None)
             }
             Some(make) => {
                 let h = sc.spawn(world);
@@ -414,9 +400,9 @@ fn tables<
                 let made = make();
                 drop(sp);
                 let sp = span("prepare_world: wait for the tables");
-                let (f, o) = h.join().unwrap();
+                let (f, o, fm) = h.join().unwrap();
                 drop(sp);
-                (f, o, Some(made))
+                (f, o, fm, Some(made))
             }
         };
         let sworld = match (&own, cell) {
@@ -428,13 +414,11 @@ fn tables<
         let (scopes, ix, uses, exported) = scopes.join().unwrap();
         if records_later {
             facts.scope_traits = scopes;
-            let fm = fm.join().unwrap();
             return (facts, own, fm, made, Some(ix));
         }
         let (uses, exported) = uses.zip(exported).expect("the block uses of the world's records");
         (facts.body_traits, facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
         facts.scope_traits = scopes;
-        let fm = fm.join().unwrap();
         (facts, own, fm, made, None)
     });
     st.ms.push(("tables", ms(t)));

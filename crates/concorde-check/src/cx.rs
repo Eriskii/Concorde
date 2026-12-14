@@ -14,6 +14,7 @@ pub use concorde_ty::consts::ty as T;
 #[derive(Default, Clone)]
 pub struct Lang {
     pub ops: [u32; 18],
+    pub ops_output: [u32; 10],
     pub ops_assign: [u32; 10],
     pub neg: u32,
     pub not: u32,
@@ -84,8 +85,21 @@ impl Lang {
             ops_assign[5 + i] = op(ob[i], "bit");
         }
         let item = |t: &str, n: &str| l(&format!("{t}::{n}"));
+        let ops_output = [
+            item("core::ops::arith::Add", "Output"),
+            item("core::ops::arith::Sub", "Output"),
+            item("core::ops::arith::Mul", "Output"),
+            item("core::ops::arith::Div", "Output"),
+            item("core::ops::arith::Rem", "Output"),
+            item("core::ops::bit::Shl", "Output"),
+            item("core::ops::bit::Shr", "Output"),
+            item("core::ops::bit::BitAnd", "Output"),
+            item("core::ops::bit::BitXor", "Output"),
+            item("core::ops::bit::BitOr", "Output"),
+        ];
         Lang {
             ops,
+            ops_output,
             ops_assign,
             neg: op("Neg", "arith"),
             not: op("Not", "bit"),
@@ -414,6 +428,12 @@ impl<'w> Chk<'w> {
     pub fn list(&self, l: u32) -> Vec<u32> {
         self.s.tcx.list(l).to_vec()
     }
+    /// Sets the solver's active crate to body `bi`'s crate so downstream trait impls do not leak into upstream crates.
+    #[inline]
+    pub(crate) fn set_body_krate(&mut self, bi: usize) {
+        self.s.set_krate(self.f.krate.get(self.bi[bi].def as usize).copied());
+    }
+
     /// Queues a pending item of `kind` for body `bi` at global node `node` (`NONE`: none), with its operands.
     pub fn push(&mut self, kind: u8, bi: usize, node: u32, a: u32, b: u32, c: u32) {
         if self.by_body.len() <= bi {

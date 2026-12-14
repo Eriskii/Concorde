@@ -859,3 +859,138 @@ fn apple_arm64_packed_c_stack_args() {
     let (ok, out) = run(&path);
     assert!(ok && out == "ok\n", "packed_cabi: ok={ok} out={out:?}");
 }
+
+/// Far direct call/tailcall stencils (`sub = 1`: `adrp`/`add x16` + `blr`/`br x16`, +-4 GiB) and automatic
+/// `far_call_threshold` promotion must execute accurately and stay byte-identical between GPU and CPU (both whole and
+/// dead-stripped, and with unwind LSDAs).
+#[test]
+fn far_calls_and_threshold_promotion_identical_and_run() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::{OP_ADD, OP_ARG, OP_CALL, OP_JMP_EQ, OP_RETVAL, OP_TAILCALL, TY_I32, TY_I64, TY_PTR};
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be_near, _) = Backend::new(&mut ctx, None).unwrap();
+    let (be_far, _) = Backend::new(&mut ctx, None).unwrap();
+    let be_far = be_far.far_call_threshold(10);
+    let cpu_near = CpuBackend::new();
+    let cpu_far = CpuBackend::new().far_call_threshold(10);
+    let cpu_far_strip = CpuBackend::new().dead_strip(true).far_call_threshold(10);
+
+    let build_mod = |explicit_far: bool| -> ModuleBuf {
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 16 }).unwrap();
+        let write = m.import("_write");
+        let msg = m.add_rodata(b"ok\n", 1);
+        let leaf = m.declare_func();
+        let tramp = m.declare_func();
+        let dead = m.declare_func();
+        let main = m.declare_func();
+        m.entry_func = main.0;
+        let call_flag = u16::from(explicit_far);
+
+        {
+            let mut b = FuncBuilder::new(&mut m, leaf, 0);
+            let a = b.param(TY_I64, 0);
+            let c = b.param(TY_I64, 1);
+            let sum = b.bin_new(OP_ADD, TY_I64, a, c);
+            b.ret_val(TY_I64, sum);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, tramp, 0);
+            let a = b.param(TY_I64, 0);
+            let c = b.param(TY_I64, 1);
+            b.op(OP_ARG, TY_I64, 0, 0, a, 0);
+            b.op(OP_ARG, TY_I64, 1, 0, c, 0);
+            b.op(OP_TAILCALL, TY_I64, call_flag, 0, leaf.0, 0);
+            b.finish();
+        }
+        // Unreachable dead function calling `leaf` to exercise stripped + far promotion together.
+        {
+            let mut b = FuncBuilder::new(&mut m, dead, 0);
+            let x = b.konst_new(TY_I64, 1);
+            b.op(OP_ARG, TY_I64, 0, 0, x, 0);
+            b.op(OP_ARG, TY_I64, 1, 0, x, 0);
+            b.op(OP_CALL, TY_I64, call_flag, 0, leaf.0, 0);
+            let r = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, r, 0, 0);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, main, 0);
+            let x = b.konst_new(TY_I64, 19);
+            let y = b.konst_new(TY_I64, 23);
+            b.op(OP_ARG, TY_I64, 0, 0, x, 0);
+            b.op(OP_ARG, TY_I64, 1, 0, y, 0);
+            b.op(OP_CALL, TY_I64, call_flag, 0, tramp.0, 0);
+            let got = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, got, 0, 0);
+            let want = b.konst_new(TY_I64, 42);
+            let ok = b.new_block();
+            b.jmp_cmp(OP_JMP_EQ, TY_I64, got, want, ok);
+            b.trap();
+            b.place(ok);
+            let fd = b.konst_new(TY_I32, 1);
+            let ptr = b.slot(TY_PTR);
+            b.global_addr(ptr, true, msg);
+            let n = b.konst_new(TY_I64, 3);
+            b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+            let rc = b.konst_new(TY_I32, 0);
+            b.ret_val(TY_I32, rc);
+            b.finish();
+        }
+        m
+    };
+
+    // 1. Explicit `sub = 1` far call + far tailcall.
+    let m_explicit = build_mod(true);
+    let (path, _) = both(&ctx, &be_near, &cpu_near, &m_explicit, "far_explicit").expect("far_explicit compiles");
+    assert!(codesign_ok(&path), "far_explicit: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "far_explicit: ok={ok} out={out:?}");
+
+    // 2. Automatic promotion of near `OP_CALL`/`OP_TAILCALL` when `total >= far_call_threshold` (whole + stripped).
+    let m_near = build_mod(false);
+    let (g, c) = dirs();
+    let near_tm = cpu_near.compile(&m_near, &format!("{c}/far_auto_near_ref")).unwrap();
+    let far_tm = cpu_far.compile(&m_near, &format!("{c}/far_auto_far_ref")).unwrap();
+    // 3 near direct calls (tramp tailcall, dead call, main call), each expands by +2 words (+8 bytes).
+    assert_eq!(far_tm.text_bytes, near_tm.text_bytes + 3 * 8, "far promotion should widen all 3 direct calls");
+    let (path, _) = both(&ctx, &be_far, &cpu_far, &m_near, "far_auto_whole").expect("far_auto_whole compiles");
+    assert!(codesign_ok(&path), "far_auto_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "far_auto_whole: ok={ok} out={out:?}");
+
+    let (gp, cp) = (format!("{g}/far_auto_strip"), format!("{c}/far_auto_strip"));
+    let gtm = be_far.compile_stripped(&ctx, &m_near, &gp, true).unwrap();
+    let ctm = cpu_far_strip.compile(&m_near, &cp).unwrap();
+    assert_eq!(gtm.text_bytes, ctm.text_bytes, "far_auto_strip: text_bytes differ");
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "far_auto_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "far_auto_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "far_auto_strip: ok={ok} out={out:?}");
+
+    // 3. Pre-measured non-promoted path: `bound_words >= threshold > actual_words` (no promotion, GPU == CPU).
+    let fib = demos::fib_sum(&ctx).unwrap();
+    let fib_near = cpu_near.compile(&fib, &format!("{c}/far_fib_near")).unwrap();
+    let actual_words = (fib_near.text_bytes / 4) as u32;
+    assert!(fib.bound_words > actual_words as u64, "fib_sum should have bound_words > actual_words");
+    let (be_mid, _) = Backend::new(&mut ctx, None).unwrap();
+    let be_mid = be_mid.far_call_threshold(actual_words + 1);
+    let cpu_mid = CpuBackend::new().far_call_threshold(actual_words + 1);
+    let (path, _) = both(&ctx, &be_mid, &cpu_mid, &fib, "far_fib_mid").expect("far_fib_mid compiles");
+    assert!(codesign_ok(&path), "far_fib_mid: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == demos::fib_expected(), "far_fib_mid: ok={ok} out={out:?}");
+    let mid_tm = cpu_mid.compile(&fib, &format!("{c}/far_fib_mid_ref")).unwrap();
+    assert_eq!(mid_tm.text_bytes, fib_near.text_bytes, "below threshold must stay near");
+
+    // 4. Far-call promotion on a module with unwind LSDAs (`demos::landing_pads`), both whole and stripped.
+    let lp = demos::landing_pads(&ctx).unwrap();
+    assert!(both(&ctx, &be_far, &cpu_far, &lp, "far_lpad_whole").is_some(), "far_lpad_whole compiles");
+    let (gp, cp) = (format!("{g}/far_lpad_strip"), format!("{c}/far_lpad_strip"));
+    be_far.compile_stripped(&ctx, &lp, &gp, true).unwrap();
+    cpu_far_strip.compile(&lp, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "far_lpad_strip: GPU vs CPU differ");
+}

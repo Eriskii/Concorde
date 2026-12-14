@@ -471,7 +471,19 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 return e;
             }
             let a: Vec<String> = key.args.iter().map(|&x| cx.show(x)).collect();
-            format!("{e} (instance <{}>)", a.join(", "))
+            let via = if cx.key_has_infer(key) {
+                let tag = cx.infer_tag(key);
+                cx.sh
+                    .infer_origin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&tag)
+                    .map(|s| format!(" [via {s}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            format!("{e} (instance <{}>){via}", a.join(", "))
         })
     }
 
@@ -481,7 +493,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         cx.ovf = cx.overflow_checks(key);
         let ctx = cx.inherit_ctx(key);
         let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
+        let has_infer = cx.key_has_infer(key);
+        let tag = if has_infer { cx.infer_tag(key) } else { (key.kind, key.def, 0) };
+        let saved_tag = std::mem::replace(&mut cx.cur_key_tag, tag);
+        let saved_infer = std::mem::replace(&mut cx.cur_has_infer, has_infer);
         let r = Self::lower_key_dispatch(cx, m, key.clone(), fid);
+        cx.cur_key_tag = saved_tag;
+        cx.cur_has_infer = saved_infer;
         cx.ovf = ovf;
         cx.inh_ctx = inh;
         r
@@ -619,6 +637,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             self.coro_scope_end(self.scopes.len(), &ents);
         }
         ents
+    }
+
+    /// Pops a synthetic drop-ladder scope (`drop_fields`, `drop_elems`) without ending the dropped place's storage.
+    pub fn pop_drop_scope(&mut self) {
+        self.tail_level = self.level_stack.pop().flatten();
+        self.scopes.pop();
+        if self.coro.is_some() {
+            self.coro_scope_end(self.scopes.len(), &[]);
+        }
     }
 
     /// A loop (or labeled block) context starting now.

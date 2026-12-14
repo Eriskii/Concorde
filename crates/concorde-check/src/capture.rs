@@ -321,6 +321,7 @@ impl<'w> Chk<'w> {
         // Only the arity matters: the arguments are coerced to the bound's inputs (`F: FnMut(&T)` accepts `&mut T`).
         let vars: Vec<u32> = args.iter().map(|_| self.fresh()).collect();
         let tup = self.tuple(&vars);
+        self.set_body_krate(bi);
         let env = self.bi[bi].env;
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
         for (i, tr) in [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].into_iter().enumerate() {

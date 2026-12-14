@@ -361,20 +361,36 @@ impl Resolved {
         let n = b.recs.len();
         let recs: Vec<[u32; 4]> = b.recs.iter().map(|r| [r[0], r[1], r[2], 0]).collect();
         let bout = ctx.upload_slice(&recs)?;
-        // About 2.2 steps a record on the std graph.
+        // About 2.2 steps a record on the std graph; split into <= TARGET_MS parts on large graphs.
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(n as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
-        let p = pool_of(share, self.limits.pool_max);
-        let pw = ctx.upload_slice(&[p])?;
+        let k = Gpu::parts_for(cap::MERGE, share);
+        let per = n.div_ceil(k as usize).max(1);
+        let p = pool_of(share.div_ceil(k as u64), self.limits.pool_max).max(1);
         let mut bm = Bound::new("merge");
         bm.cap(cap::MERGE);
         bm.pool(p as u64);
         bm.check()?;
-        let batch = ctx.begin_batch()?;
-        self.bind_merge(ctx, &batch, arena, &bout, (&pw, 0));
-        batch.set_bytes(6, &(n as u32));
-        batch.dispatch_threads(n, 64);
-        let ms = batch.commit_and_wait()?;
-        if let Err(e) = bound::spent(bm.name, "pool", p, pw.as_slice()[0]) {
+        let mut ms = 0.0;
+        let mut fuel_err = None;
+        for part in 0..k {
+            let base = part as usize * per;
+            let len = n.saturating_sub(base).min(per);
+            if len == 0 {
+                break;
+            }
+            let pw = ctx.upload_slice(&[p])?;
+            let batch = ctx.begin_batch()?;
+            self.bind_merge(ctx, &batch, arena, &bout, (&pw, 0));
+            batch.set_bytes(6, &(n as u32));
+            batch.set_bytes(8, &(base as u32));
+            batch.dispatch_threads(len, 64);
+            ms += batch.commit_and_wait()?;
+            if let Err(e) = bound::spent(bm.name, "pool", p, pw.as_slice()[0]) {
+                fuel_err = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = fuel_err {
             if !(is_fuel(&e) && self.limits.redo) {
                 return Err(e);
             }

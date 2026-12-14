@@ -139,7 +139,7 @@ impl L<'_> {
 /// The list `[Self, args.., own args..]` of the alias type `ty_step_a` makes for shorthand W node `w`, as the kernel
 /// builds it (`None`: no shorthand, waiting, or the error type).
 fn lower_row(t: &L, s: &Src, w: u32, st: &mut Steps, si: &[usize; 4]) -> Option<Vec<u32>> {
-    let [node, kid0, nk, wop] = t.wrec[w as usize];
+    let [_, kid0, nk, wop] = t.wrec[w as usize];
     let info = t.winfo[w as usize];
     let mode = info[0] >> 28;
     if wop != op::PATH || mode == 0 || info[2] != 0 {
@@ -151,9 +151,7 @@ fn lower_row(t: &L, s: &Src, w: u32, st: &mut Steps, si: &[usize; 4]) -> Option<
         (own_t, own_t, t.kid(w, kid0, 0), 0)
     } else {
         let (list, kp) = if mode == 4 {
-            let p = s.ppos[node as usize];
-            let pay = crate::consts::res::payload(s.pres[p as usize]);
-            (t.gident[s.d0[pay as usize][0] as usize], 0)
+            (t.gident[s.d0[info[3] as usize][0] as usize], 0)
         } else {
             (t.kid(w, kid0, 0), 1)
         };

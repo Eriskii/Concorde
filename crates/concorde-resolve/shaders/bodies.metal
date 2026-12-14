@@ -449,7 +449,7 @@ kernel void res_body_paths(
             if (nested) {
                 o.res = res_make(RC_ERR, 0u); o.rest = 0u; o.flags = PF_UNRESOLVED;
             } else {
-                o = use_leaf_res(t, a, d0, n_defs, i, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
+                o = use_leaf_res(t, a, d0, n_defs, i, sc.blocks, sc.nb, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
             }
             if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
             if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
@@ -546,8 +546,10 @@ kernel void res_body_merge(
     device const uint*  counts [[buffer(5)]],   // counts[SLOT_PATHS]
     constant uint&      total  [[buffer(6)]],   // number of records
     device atomic_uint* pool   [[buffer(7)]],
-    uint r [[thread_position_in_grid]]
+    constant uint&      base   [[buffer(8)]],   // first record of this part
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint r = base + tid;
     if (r >= total) return;
     uint4 rec = bout[r];
     uint k = kind_of(head[rec.x]);

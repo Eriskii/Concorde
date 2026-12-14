@@ -204,9 +204,6 @@ impl<'a> Flattener<'a> {
             return;
         }
         let a = &ex.arena;
-        if ex.dead.get(i).is_some_and(|&d| d != 0) {
-            return;
-        }
         let kd = a.kind(i);
         if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
             return;
@@ -427,6 +424,16 @@ impl<'a> Flattener<'a> {
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;
+        // Macro-generated invisible parens (`vec![ #[cfg(false)] expr ]` -> `[ ($x) ]`) or statements whose
+        // expression was stripped by `#[cfg]` must not leave a 0-child `E_PAREN` / `STMT_EXPR` / `STMT_SEMI` behind.
+        let drop_empty = match kd {
+            k::E_PAREN | k::STMT_EXPR => true,
+            k::STMT_SEMI => a.children(i).any(|c| a.kind(c) != k::ATTR),
+            _ => false,
+        };
+        if drop_empty && !self.b.children(me).any(|c| self.b.kind[c as usize] != k::ATTR) {
+            self.b.truncate(me as usize);
+        }
     }
 }
 
@@ -623,4 +630,102 @@ pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Bo
     f.b.size[0] = f.b.len() as u32;
     label_hygiene(ex, &mut f.b);
     Some(f.b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_expand::arena::Arena;
+    use concorde_expand::driver::ExpandInput;
+    use concorde_expand::tok::{Source, Symbols, Toks};
+
+    fn push_arena(a: &mut Arena, kind: u16, flags: u32, parent: u32) -> usize {
+        let i = a.len();
+        a.head.push((flags << 16) | kind as u32);
+        a.parent.push(parent);
+        a.size.push(1);
+        a.tok_lo.push(0);
+        a.tok_hi.push(0);
+        a.payload.push(NONE);
+        i
+    }
+
+    fn close_arena(a: &mut Arena, i: usize) {
+        a.size[i] = (a.len() - i) as u32;
+    }
+
+    /// Regression for `bevy_gizmos_render::pipeline_2d`:
+    /// `vec![ #[cfg(false)] "SIXTEEN_BYTE_ALIGNMENT".into() ]` wraps the cfg-stripped element in invisible
+    /// `E_PAREN`s; flattening must omit the resulting 0-child `E_PAREN` (including nested parens and statements)
+    /// so `E_ARRAY` becomes empty `[]` and `genr.rs` never sees a 0-child `E_PAREN`.
+    #[test]
+    fn cfg_stripped_expr_inside_macro_parens_omits_empty_paren() {
+        let mut a = Arena::default();
+        // Root 0: `E_ARRAY` containing `[ ( dead ), (( dead )), ( live ) ]`.
+        let arr = push_arena(&mut a, k::E_ARRAY, 0, NONE);
+        let p1 = push_arena(&mut a, k::E_PAREN, 0, arr as u32);
+        let dead1 = push_arena(&mut a, k::E_PATH, 0, p1 as u32);
+        close_arena(&mut a, dead1);
+        close_arena(&mut a, p1);
+        let p2_out = push_arena(&mut a, k::E_PAREN, 0, arr as u32);
+        let p2_in = push_arena(&mut a, k::E_PAREN, 0, p2_out as u32);
+        let dead2 = push_arena(&mut a, k::E_PATH, 0, p2_in as u32);
+        close_arena(&mut a, dead2);
+        close_arena(&mut a, p2_in);
+        close_arena(&mut a, p2_out);
+        let p3 = push_arena(&mut a, k::E_PAREN, 0, arr as u32);
+        let live = push_arena(&mut a, k::E_PATH, 0, p3 as u32);
+        close_arena(&mut a, live);
+        close_arena(&mut a, p3);
+        close_arena(&mut a, arr);
+
+        // Root 1: `E_ARRAY` containing ONLY `[ ( dead ) ]` -> must flatten to empty `[]`.
+        let arr_empty = push_arena(&mut a, k::E_ARRAY, 0, NONE);
+        let p_only = push_arena(&mut a, k::E_PAREN, 0, arr_empty as u32);
+        let dead_only = push_arena(&mut a, k::E_PATH, 0, p_only as u32);
+        close_arena(&mut a, dead_only);
+        close_arena(&mut a, p_only);
+        close_arena(&mut a, arr_empty);
+
+        // Root 2: `E_BLOCK` containing `{ ( dead ); }` -> must flatten to empty block `{}`.
+        let blk = push_arena(&mut a, k::E_BLOCK, 0, NONE);
+        let st = push_arena(&mut a, k::STMT_SEMI, 0, blk as u32);
+        let p_st = push_arena(&mut a, k::E_PAREN, 0, st as u32);
+        let dead_st = push_arena(&mut a, k::E_PATH, 0, p_st as u32);
+        close_arena(&mut a, dead_st);
+        close_arena(&mut a, p_st);
+        close_arena(&mut a, st);
+        close_arena(&mut a, blk);
+
+        let n = a.len();
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(Vec::new()),
+            syms: Symbols::default(),
+            arena: a,
+            crates: vec![],
+        });
+        ex.dead = vec![0; n];
+        ex.dead[dead1] = 1;
+        ex.dead[dead2] = 1;
+        ex.dead[dead_only] = 1;
+        ex.dead[dead_st] = 1;
+
+        let mut f1 = Flattener { ex: &ex, b: Body::default() };
+        f1.emit(arr, NONE);
+        assert_eq!(f1.b.kid_list(0).len(), 1, "only the live parenthesized element should remain");
+        let kept_paren = f1.b.kid_list(0)[0];
+        assert_eq!(f1.b.kind[kept_paren as usize], k::E_PAREN);
+        assert_eq!(f1.b.kid_list(kept_paren).len(), 1);
+
+        let mut f2 = Flattener { ex: &ex, b: Body::default() };
+        f2.emit(arr_empty, NONE);
+        assert_eq!(f2.b.kind[0], k::E_ARRAY);
+        assert!(f2.b.kid_list(0).is_empty(), "single cfg-stripped element must flatten to empty []");
+
+        let mut f3 = Flattener { ex: &ex, b: Body::default() };
+        f3.emit(blk, NONE);
+        assert_eq!(f3.b.kind[0], k::E_BLOCK);
+        assert!(f3.b.kid_list(0).is_empty(), "stmt wrapping cfg-stripped paren must be omitted");
+    }
 }

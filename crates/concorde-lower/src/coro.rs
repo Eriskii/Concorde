@@ -45,18 +45,27 @@ pub struct CoroCx {
     seen: FxMap<u32, ()>,
     /// Coroutine types being measured (a coroutine that holds itself is an error, not a loop).
     active: Vec<u32>,
+    /// Active recursive coroutines temporarily given a placeholder shape (e.g. `Box::pin(self_async_fn()).await`).
+    pub placeholders: Vec<u32>,
+    /// Types laid out while `placeholders` was non-empty (evicted from `tls`/`lc.cache` once resolved).
+    pub placeholder_tls: Vec<u32>,
+    /// Shared `LayoutTable` set aside while `placeholders` is non-empty so placeholders never pollute other shards.
+    saved_table: Option<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
+    /// Coroutine currently in fixed-point verification after resolving a recursive placeholder.
+    pub verifying: Option<u32>,
     /// What the coroutine body lowered last saves (`coro_finish`).
     pub last: Option<Rc<CoroShape>>,
 }
 
 impl Cx<'_> {
-    /// Measures every coroutine type in `t` (through type arguments) whose saved locals this shard does not know yet:
-    /// its body is lowered into a scratch module (`kind::CORO`), which records them.
+    /// Measures every coroutine type reachable by value in `t`'s layout whose saved locals this shard does not know
+    /// yet: its body is lowered into a scratch module (`kind::CORO`), which records them. Does not follow pointers or
+    /// references (`Pin<Box<Self>>` in recursive `async fn`s does not depend on `Self`'s layout).
     pub fn measure_coros(&mut self, t: u32) -> R<()> {
         let mut stack = vec![t];
         let mut found = vec![];
         while let Some(x) = stack.pop() {
-            if x == 0 || x == u32::MAX || x & CONST_TAG != 0 {
+            if x == 0 || x == u32::MAX || x & CONST_TAG != 0 || x as usize >= self.tcx().n_ents() {
                 continue;
             }
             // (A coroutine seen while another one was measured may still be unmeasured: the by-move future of an
@@ -67,9 +76,26 @@ impl Cx<'_> {
             if self.coro.seen.insert(x, ()).is_some() {
                 continue;
             }
-            let mut kids = vec![];
-            self.tcx().kids(x, &mut kids);
-            stack.extend(kids.into_iter().filter(|&c| c & CONST_TAG == 0));
+            match self.tcx().kind(x) {
+                tk::ADT => {
+                    let kk = concorde_layout::TyCx::kind(&mut self.lc.tcx, x);
+                    if let concorde_layout::tycx::Kind::Adt(a) = kk {
+                        stack.extend(a.variants.iter().flatten().copied());
+                    }
+                }
+                tk::TUPLE | tk::ARRAY | tk::SLICE => {
+                    let mut kids = vec![];
+                    self.tcx().kids(x, &mut kids);
+                    stack.extend(kids.into_iter().filter(|&c| c & CONST_TAG == 0));
+                }
+                tk::CLOSURE => {
+                    let e = self.ent(x);
+                    if let Some(&ups) = self.tcx().list(e[2]).last() {
+                        stack.push(ups);
+                    }
+                }
+                _ => {}
+            }
         }
         // Inner coroutines first (found parents first).
         for x in found.into_iter().rev() {
@@ -77,16 +103,91 @@ impl Cx<'_> {
                 continue;
             }
             if self.coro.active.contains(&x) {
-                return Err(format!("the coroutine {} holds itself", self.show(x)));
+                // Recursive async fn referencing itself by value (e.g. `Box::pin(self_fn()).await`): install a
+                // temporary placeholder shape (> 16B -> `Abi::Ind`), keep it out of the shared `LayoutTable`, and
+                // fixed-point verify once the outer measurement finishes.
+                if self.coro.placeholders.is_empty() {
+                    self.coro.saved_table = self.lc.table.take();
+                }
+                if !self.coro.placeholders.contains(&x) {
+                    self.coro.placeholders.push(x);
+                }
+                let placeholder = Rc::new(CoroShape {
+                    locals: vec![concorde_layout::calc_coro::SavedLocal { size: 24, align: 8, niche: None }],
+                    variant_fields: vec![vec![0]],
+                    conflicts: vec![1],
+                });
+                self.lc.tcx.coro_body.insert(x, placeholder);
+                continue;
             }
             let key = self.coro_key(x, kind::CORO);
             self.coro.active.push(x);
             self.coro.last = None;
-            let r = self.scratch_lower(key);
+            let r = self.scratch_lower(key.clone());
             self.coro.active.pop();
-            r.map_err(|e| format!("measuring the coroutine {}: {e}", self.show(x)))?;
-            let n = self.coro.last.take().ok_or("a coroutine body that measured nothing")?;
-            self.lc.tcx.coro_body.insert(x, n);
+            let used_placeholder = self.coro.placeholders.iter().position(|&p| p == x);
+            if let Some(idx) = used_placeholder {
+                self.coro.placeholders.remove(idx);
+                self.lc.tcx.coro_body.remove(&x);
+                if self.coro.placeholders.is_empty() {
+                    for pt in self.coro.placeholder_tls.drain(..).chain(std::iter::once(x)) {
+                        self.tls.remove(&pt);
+                        self.lc.remove_cached(pt);
+                        self.coro.seen.remove(&pt);
+                    }
+                }
+            }
+            if let Err(e) = r {
+                if self.coro.placeholders.is_empty()
+                    && let Some(tb) = self.coro.saved_table.take()
+                {
+                    self.lc.table = Some(tb);
+                }
+                return Err(format!("measuring the coroutine {}: {e}", self.show(x)));
+            }
+            let mut shape = self.coro.last.take().ok_or("a coroutine body that measured nothing")?;
+            if used_placeholder.is_some() && self.coro.placeholders.is_empty() {
+                // Fixed-point verify with the real shape while `lc.table` is still detached: a valid
+                // `Box::pin(self_fn()).await` converges immediately (or in 2 passes if the real size crosses the 16B
+                // ABI threshold), whereas an invalid self-containing `self_fn().await` grows strictly on every pass
+                // and is rejected.
+                let mut converged = false;
+                for _ in 0..2 {
+                    self.lc.tcx.coro_body.insert(x, shape.clone());
+                    self.tls.remove(&x);
+                    self.lc.remove_cached(x);
+                    self.coro.verifying = Some(x);
+                    self.coro.last = None;
+                    let vr = self.scratch_lower(key.clone());
+                    self.coro.verifying = None;
+                    if let Err(e) = vr {
+                        self.lc.tcx.coro_body.remove(&x);
+                        self.tls.remove(&x);
+                        self.lc.remove_cached(x);
+                        if let Some(tb) = self.coro.saved_table.take() {
+                            self.lc.table = Some(tb);
+                        }
+                        return Err(format!("measuring the coroutine {}: {e}", self.show(x)));
+                    }
+                    let next = self.coro.last.take().ok_or("a coroutine body that measured nothing")?;
+                    if *next == *shape {
+                        converged = true;
+                        break;
+                    }
+                    shape = next;
+                }
+                if let Some(tb) = self.coro.saved_table.take() {
+                    self.lc.table = Some(tb);
+                }
+                if !converged {
+                    self.lc.tcx.coro_body.remove(&x);
+                    self.tls.remove(&x);
+                    self.lc.remove_cached(x);
+                    return Err(format!("the coroutine {} holds itself", self.show(x)));
+                }
+            } else {
+                self.lc.tcx.coro_body.insert(x, shape);
+            }
         }
         Ok(())
     }
@@ -779,7 +880,9 @@ impl Fx<'_, '_, '_> {
             self.scopes = vec![vec![]];
             self.temps = rest;
             self.drop_ent(e)?;
-            self.coro_temp_end(&e);
+            if !matches!(e.pl.b, Base::Obj(_)) || !self.temps.iter().any(|r| r.pl.b == e.pl.b) {
+                self.coro_temp_end(&e);
+            }
             self.b.br(next);
         }
         (self.scopes, self.temps, self.arg_ents) = saved;

@@ -755,3 +755,671 @@ macro_rules! wrap {
     let n_ctx = ex.hyg.ctx.len() as u32;
     assert!(ex.toks.ctx.iter().all(|&c| c < n_ctx), "rebased token context out of range");
 }
+
+/// Regression for Bevy 0.20.1 (`bevy_asset`):
+/// 1. `futures_util`'s `document_select_macro!` matches `($select:item $select_biased:item)` over two braced
+///    `#[macro_export] macro_rules!` items where the first is stripped by a false `#[cfg(feature = "std")]`,
+///    exporting `futures_util::select_biased` cleanly.
+/// 2. Explicit `use futures_util::{select_biased, FutureExt};` in `bevy_asset` (and block-local `use` overrides)
+///    must shadow `crossbeam_channel::select_biased` even when `crossbeam_channel` appears earlier in `deps`,
+///    while a non-macro `use crossbeam_channel::only_mod;` must not shadow `futures_util::only_mod!`.
+#[test]
+fn explicit_use_shadows_dep_macro_export_select_biased() {
+    let crossbeam = r#"
+        pub mod only_mod {
+            pub const X: usize = 0;
+        }
+        #[macro_export]
+        macro_rules! select_biased {
+            (recv($r:expr) => $body:expr) => {{ let _ = $r; $body }};
+        }
+    "#;
+    let futures_util = r#"
+        pub trait FutureExt {}
+        #[macro_export]
+        macro_rules! only_mod {
+            ($x:expr) => { $x + 10 };
+        }
+        macro_rules! document_select_macro {
+            ($select:item) => {
+                #[allow(clippy::too_long_first_doc_paragraph)]
+                /// Polls multiple futures.
+                $select
+            };
+            ($select:item $select_biased:item) => {
+                document_select_macro!($select);
+                #[allow(clippy::too_long_first_doc_paragraph)]
+                /// Polls multiple futures in order.
+                $select_biased
+            };
+        }
+        document_select_macro! {
+            #[cfg(feature = "std")]
+            #[macro_export]
+            macro_rules! select {
+                ($($tokens:tt)*) => { 0 }
+            }
+
+            #[macro_export]
+            macro_rules! select_biased {
+                ($p1:ident = $e1:expr => $b1:expr, $p2:ident = $e2:expr => $b2:expr) => {{
+                    let $p1 = $e1;
+                    let $p2 = $e2;
+                    $b1 + $b2
+                }}
+            }
+        }
+    "#;
+    let bevy_asset = r#"
+        mod processor {
+            use futures_util::{select_biased, FutureExt};
+            pub fn run() -> usize {
+                let _: Option<&dyn FutureExt> = None;
+                select_biased! {
+                    result = 1usize => result + 10,
+                    result = 2usize => result + 20
+                }
+            }
+        }
+        mod uses_crossbeam {
+            use crossbeam_channel::select_biased;
+            pub fn run() -> usize {
+                select_biased! {
+                    recv(1usize) => 7
+                }
+            }
+        }
+        mod block_override {
+            use crossbeam_channel::select_biased;
+            pub fn run() -> usize {
+                let a = {
+                    use futures_util::select_biased;
+                    select_biased! {
+                        result = 3usize => result,
+                        result = 4usize => result
+                    }
+                };
+                let b = select_biased! {
+                    recv(5usize) => 6
+                };
+                a + b
+            }
+        }
+        mod non_macro_use {
+            use crossbeam_channel::only_mod;
+            pub fn run() -> usize {
+                let _ = only_mod::X;
+                only_mod!(32)
+            }
+        }
+    "#;
+    let mut bytes = crossbeam.as_bytes().to_vec();
+    let split1 = bytes.len() as u32;
+    bytes.extend_from_slice(futures_util.as_bytes());
+    let split2 = bytes.len() as u32;
+    bytes.extend_from_slice(bevy_asset.as_bytes());
+    let fs = [0u32, split1, split2, bytes.len() as u32];
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let f1_tok = out.file_token_start[1];
+    let f2_tok = out.file_token_start[2];
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok, f2_tok]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let root1 = arena.end(0) as u32;
+    let root2 = arena.end(root1 as usize) as u32;
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "crossbeam_channel".into(),
+                edition: 2021,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "futures_util".into(),
+                edition: 2021,
+                root: root1,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "bevy_asset".into(),
+                edition: 2024,
+                root: root2,
+                cfg: Default::default(),
+                env: vec![],
+                // crossbeam_channel intentionally listed BEFORE futures_util, matching bevy_asset/Cargo.toml.
+                deps: vec![("crossbeam_channel".into(), 0), ("futures_util".into(), 1)],
+            },
+        ],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert!(ex.diags.is_empty(), "item-round diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "item-round syntax errors: {:?}", ex.syntax_errors);
+    // `futures_util::select` must be stripped by false `#[cfg(feature = "std")]`, while `select_biased` is exported.
+    assert!(
+        !ex.macros.iter().any(|m| m.crate_id == 1 && m.exported && ex.sym_text(m.name) == "select"),
+        "futures_util::select must be stripped when feature = \"std\" is off"
+    );
+    assert!(
+        ex.macros.iter().any(|m| m.crate_id == 1 && m.exported && ex.sym_text(m.name) == "select_biased"),
+        "futures_util::select_biased must be exported from document_select_macro!"
+    );
+    let leaves = ex.body_leaves(root2);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 5, "expected 5 body macro calls to expand; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+}
+
+/// Regression for Bevy 0.20.1 (`bevy_anti_alias::smaa::SmaaPlugin::build` / `bevy_asset::embedded_asset!`):
+/// `include_bytes!` / `include_str!` / `include!` emitted from a macro defined in another crate/directory must
+/// resolve relative paths against the outermost call site (`expansion_cause`), NOT the macro definition's file.
+#[test]
+fn include_bytes_in_macro_resolves_relative_to_callsite() {
+    let tmp = std::env::temp_dir().join(format!("concorde_inc_callsite_{}", std::process::id()));
+    let dep_dir = tmp.join("bevy_asset/src/io/embedded");
+    let caller_dir = tmp.join("bevy_anti_alias/src/smaa");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(&caller_dir).unwrap();
+    std::fs::write(caller_dir.join("smaa.wesl"), b"shader_ok").unwrap();
+
+    let dep = r#"
+        #[rustc_builtin_macro]
+        #[macro_export]
+        macro_rules! include_bytes { ($path:expr) => {} }
+
+        #[macro_export]
+        macro_rules! embedded_asset {
+            ($path:expr) => {{
+                $crate::embedded_asset!("src", $path)
+            }};
+            ($src:expr, $path:expr) => {{
+                let _ = $src;
+                $crate::include_bytes!($path)
+            }};
+        }
+    "#;
+    let caller = r#"
+        use bevy_asset::embedded_asset;
+        pub fn build() -> &'static [u8; 9] {
+            embedded_asset!("smaa.wesl")
+        }
+    "#;
+    let (mut ex, mut syn) = two_crates("bevy_asset", dep, "bevy_anti_alias", caller);
+    ex.files = vec![
+        concorde_expand::driver::FileMeta { path: dep_dir.join("mod.rs"), start: 0 },
+        concorde_expand::driver::FileMeta { path: caller_dir.join("mod.rs"), start: dep.len() as u32 },
+    ];
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let root1 = ex.crates[1].root;
+    let leaves = ex.body_leaves(root1);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(bs.invocations, 3, "expected 2 embedded_asset! + 1 include_bytes! expansions; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+}
+
+/// Regression for Bevy 0.20.1 (`bevy_render::render_resource::ShaderType` -> `bevy_anti_alias::smaa`):
+/// In `bevy_render::render_resource`:
+/// - earlier sibling private modules (`buffer_vec`) have private `use encase::ShaderType;`
+/// - `pub mod encase` has `pub use bevy_encase_derive::ShaderType; pub use encase::*;`
+/// - `render_resource` re-exports `pub use self::encase::{ShaderSize, ShaderType};`
+/// Resolving `use bevy_render::render_resource::ShaderType;` (and `ShaderSize` via glob) must honor module-path
+/// matching, `pub use` visibility, and explicit-over-glob shadowing so `bevy_encase_derive::ShaderType` wins over
+/// `encase::ShaderType`.
+#[test]
+fn module_reexport_explicit_shadows_glob_and_private_sibling_use() {
+    let encase = r#"
+        #[macro_export]
+        macro_rules! ShaderType { (from_encase) => { 1 }; }
+        #[macro_export]
+        macro_rules! ShaderSize { () => { 2 }; }
+    "#;
+    let bevy_encase_derive = r#"
+        #[macro_export]
+        macro_rules! ShaderType { (from_bevy) => { 42 }; }
+    "#;
+    let bevy_render = r#"
+        pub mod render_resource {
+            pub mod binding_types {
+                pub const SAMPLER: usize = 0;
+            }
+            mod buffer_vec {
+                use encase::ShaderType;
+                pub fn _internal() -> usize { ShaderType!(from_encase) }
+            }
+            pub use buffer_vec::*;
+            pub mod encase {
+                pub use bevy_encase_derive::ShaderType;
+                pub use encase::*;
+            }
+            pub use self::encase::{ShaderSize, ShaderType};
+        }
+    "#;
+    let bevy_anti_alias = r#"
+        mod smaa {
+            use bevy_render::render_resource::{ShaderSize, ShaderType};
+            pub fn run() -> usize {
+                ShaderType!(from_bevy) + ShaderSize!()
+            }
+        }
+        mod direct_encase {
+            use bevy_render::render_resource::encase::ShaderType;
+            pub fn run() -> usize {
+                ShaderType!(from_bevy)
+            }
+        }
+        mod cas_glob {
+            use bevy_render::{
+                render_resource::{
+                    binding_types::SAMPLER,
+                    *,
+                },
+            };
+            pub fn run() -> usize {
+                let _ = SAMPLER;
+                ShaderType!(from_bevy) + ShaderSize!()
+            }
+        }
+    "#;
+    let mut bytes = encase.as_bytes().to_vec();
+    let s1 = bytes.len() as u32;
+    bytes.extend_from_slice(bevy_encase_derive.as_bytes());
+    let s2 = bytes.len() as u32;
+    bytes.extend_from_slice(bevy_render.as_bytes());
+    let s3 = bytes.len() as u32;
+    bytes.extend_from_slice(bevy_anti_alias.as_bytes());
+    let fs = [0u32, s1, s2, s3, bytes.len() as u32];
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn
+        .parse(&toks, 0, toks.len(), &[0, out.file_token_start[1], out.file_token_start[2], out.file_token_start[3]])
+        .unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let r1 = arena.end(0) as u32;
+    let r2 = arena.end(r1 as usize) as u32;
+    let r3 = arena.end(r2 as usize) as u32;
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "encase".into(),
+                edition: 2021,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "bevy_encase_derive".into(),
+                edition: 2021,
+                root: r1,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "bevy_render".into(),
+                edition: 2024,
+                root: r2,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("encase".into(), 0), ("bevy_encase_derive".into(), 1)],
+            },
+            CrateInfo {
+                name: "bevy_anti_alias".into(),
+                edition: 2024,
+                root: r3,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("bevy_render".into(), 2)],
+            },
+        ],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = ex.body_leaves(r3);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 5, "expected 5 macro expansions; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+}
+
+#[test]
+fn attr_scan_and_late_linked_submodules_keep_crate_renames() {
+    use concorde_expand::driver::ModResolver;
+    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok};
+    use std::sync::{Arc, Mutex};
+
+    struct NoopHost;
+    impl PmHost for NoopHost {
+        fn expand(
+            &mut self,
+            _index: u32,
+            _globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            _cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+        }
+    }
+
+    // Replicates separate-host (`opts.share = None`) where `pm.attr_names` is populated before `ex.start()`:
+    // crate 0 has an attribute matching `pm.attr_names` in its root, while crate 2 (`icu_locale_core`) links a
+    // 5-level external module tree whose leaves use `pub use __struct_keyword as struct_keyword;` through
+    // `pub use macros::*;`, plus a preloaded `late.rs` linked by a macro-emitted `mod late;` in Round 0.
+    let files = [
+        // 0: crate 0 root ("core") — carries `#[make_ule]` so wave 1 `attr_scan` would previously force
+        // `scan_uses_write()` before crate 2's submodule files were linked, filing them under crate 0.
+        "#[make_ule]\npub struct CoreAnchor;\n",
+        // 1: crate 1 root ("pm_stub") — proc-macro attribute stub.
+        "#[macro_export]\nmacro_rules! make_ule { ($($t:tt)*) => {} }\n",
+        // 2: crate 2 root ("icu_locale_core")
+        "pub mod preferences;\nmacro_rules! emit_late { () => { pub mod late; }; }\nemit_late!();\n",
+        // 3: preferences/mod.rs
+        "pub mod unicode;\n",
+        // 4: preferences/unicode/mod.rs
+        "mod macros;\npub use macros::*;\npub mod keywords;\n",
+        // 5: preferences/unicode/macros/mod.rs
+        "mod struct_keyword;\npub use struct_keyword::struct_keyword;\n",
+        // 6: preferences/unicode/macros/struct_keyword.rs
+        "#[macro_export]\nmacro_rules! __struct_keyword { ($name:ident) => { pub struct $name; }; }\npub use __struct_keyword as struct_keyword;\n",
+        // 7: preferences/unicode/keywords/mod.rs
+        "mod regional_subdivision;\npub use regional_subdivision::*;\n",
+        // 8: preferences/unicode/keywords/regional_subdivision.rs
+        "use crate::preferences::unicode::struct_keyword;\nstruct_keyword!(RegionalSubdivision);\n",
+        // 9: late.rs (preloaded, linked only after Round 0 emits `pub mod late;`)
+        "#[macro_export]\nmacro_rules! __late_kw { ($name:ident) => { pub struct $name; }; }\npub use __late_kw as late_kw;\nlate_kw!(LateGenerated);\n",
+    ];
+    let mut bytes = Vec::new();
+    let mut fs = vec![0u32];
+    for f in files {
+        bytes.extend_from_slice(f.as_bytes());
+        fs.push(bytes.len() as u32);
+    }
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(2).unwrap();
+    let starts: Vec<u32> = (0..files.len()).map(|i| out.file_token_start[i]).collect();
+    let p = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let mut roots = vec![0u32];
+    for _ in 1..files.len() {
+        let prev = *roots.last().unwrap() as usize;
+        roots.push(arena.end(prev) as u32);
+    }
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "core".into(),
+                edition: 2024,
+                root: roots[0],
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "pm_stub".into(),
+                edition: 2024,
+                root: roots[1],
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "icu_locale_core".into(),
+                edition: 2024,
+                root: roots[2],
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("core".into(), 0), ("pm_stub".into(), 1)],
+            },
+        ],
+    });
+    let mod_roots = roots.clone();
+    ex.mod_resolver = Some(ModResolver::new(move |ex, mod_node| {
+        let name = ex.sym_text(ex.arena.payload[mod_node as usize]);
+        match name.as_str() {
+            "preferences" => Some(mod_roots[3]),
+            "unicode" => Some(mod_roots[4]),
+            "macros" => Some(mod_roots[5]),
+            "struct_keyword" => Some(mod_roots[6]),
+            "keywords" => Some(mod_roots[7]),
+            "regional_subdivision" => Some(mod_roots[8]),
+            "late" => Some(mod_roots[9]),
+            _ => None,
+        }
+    }));
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(1u16, vec![PmDecl { name: "make_ule".into(), kind: ATTR, index: 0, attrs: vec![] }]);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(NoopHost))), pm_crates);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert_eq!(ex.pending_calls(), 0, "all macro calls must resolve; diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+    let has_struct = |target: &str| {
+        (0..ex.arena.len()).any(|i| {
+            ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == target
+        })
+    };
+    assert!(has_struct("RegionalSubdivision"), "RegionalSubdivision must expand from 3-hop struct_keyword!");
+    assert!(has_struct("LateGenerated"), "LateGenerated must expand from macro-linked preloaded submodule");
+}
+
+/// Regression for Bevy 0.20.1 (`sysinfo-0.39.6/src/common/mod.rs:57-117`):
+/// Doc comments (`/// ...`) inside a `macro_rules!` transcriber template must be preserved (not stripped) so nested
+/// macro invocations like `uid!(u32)` -> `xid!(/// doc \n Uid, u32)` still satisfy `$(#[$outer:meta])+` arms.
+#[test]
+fn transcriber_preserves_doc_comments_for_nested_macros() {
+    let code = r#"
+        macro_rules! xid {
+            ($(#[$outer:meta])+ $name:ident, $type:ty $(, $trait:ty)?) => {
+                $(#[$outer])+
+                #[derive(Clone, Debug)]
+                pub struct $name(pub $type);
+            };
+        }
+        macro_rules! uid {
+            ($type:ty $(, $trait:ty)?) => {
+                xid!(
+                    /// A user id wrapping a platform specific type.
+                    Uid,
+                    $type $(, $trait)?
+                );
+            };
+        }
+        macro_rules! gid {
+            ($type:ty) => {
+                xid!(
+                    /// A group id wrapping a platform specific type.
+                    #[derive(Copy)]
+                    Gid,
+                    $type
+                );
+            };
+        }
+        uid!(u32, core::str::FromStr);
+        gid!(u32);
+    "#;
+    for depth_first in [true, false] {
+        let ex = rounds(code, depth_first);
+        assert_eq!(ex.pending_calls(), 0, "depth_first={depth_first}: unresolved calls; diags: {:?}", ex.diags);
+        assert!(ex.diags.is_empty(), "depth_first={depth_first}: unexpected diagnostics: {:?}", ex.diags);
+        assert!(ex.syntax_errors.is_empty(), "depth_first={depth_first}: unexpected syntax errors: {:?}", ex.syntax_errors);
+        let has_struct = |target: &str| {
+            (0..ex.arena.len()).any(|i| {
+                ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == target
+            })
+        };
+        assert!(has_struct("Uid"), "depth_first={depth_first}: Uid must be generated by uid! -> xid!");
+        assert!(has_struct("Gid"), "depth_first={depth_first}: Gid must be generated by gid! -> xid!");
+    }
+    same(code);
+}
+
+/// Regression for `b04_memoffset` (`#432`):
+/// `memoffset::offset_of!` expands to `$crate::_memoffset__offset_of_impl!` -> `$crate::__priv::mem::offset_of!`,
+/// where `memoffset` has `pub mod __priv { pub use core::mem; }` AND a crate-root `#[macro_export] macro_rules! offset_of!`.
+/// Submodule-qualified paths (`$crate::__priv::mem::offset_of!`) must follow module-prefix re-exports (`pub use core::mem;`)
+/// into `core::mem::offset_of!` instead of looping back onto `memoffset`'s own crate-root `offset_of!`.
+#[test]
+fn dollar_crate_submodule_reexport_does_not_self_loop_memoffset() {
+    let core_src = r#"
+        pub mod mem {
+            pub macro offset_of($parent:ty, $field:ident) {
+                42usize
+            }
+        }
+    "#;
+    let memoffset_src = r#"
+        pub mod __priv {
+            pub use core::mem;
+        }
+        #[macro_export]
+        macro_rules! offset_of {
+            ($parent:ty, $field:ident) => {
+                $crate::_memoffset__offset_of_impl!($parent, $field)
+            };
+        }
+        #[macro_export]
+        macro_rules! _memoffset__offset_of_impl {
+            ($parent:ty, $field:ident) => {
+                $crate::__priv::mem::offset_of!($parent, $field)
+            };
+        }
+    "#;
+    let user_src = r#"
+        use memoffset::offset_of;
+        struct Header { tag: u32 }
+        fn f() -> usize {
+            offset_of!(Header, tag)
+        }
+    "#;
+    let mut bytes = Vec::new();
+    let mut fs = vec![0u32];
+    for s in [core_src, memoffset_src, user_src] {
+        bytes.extend_from_slice(s.as_bytes());
+        fs.push(bytes.len() as u32);
+    }
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0, out.file_token_start[1], out.file_token_start[2]]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let r1 = arena.end(0) as u32;
+    let r2 = arena.end(r1 as usize) as u32;
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "core".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: "memoffset".into(),
+                edition: 2021,
+                root: r1,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("core".into(), 0)],
+            },
+            CrateInfo {
+                name: "user".into(),
+                edition: 2024,
+                root: r2,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![("core".into(), 0), ("memoffset".into(), 1)],
+            },
+        ],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = ex.body_leaves(r2);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 3, "offset_of! -> _impl! -> core::mem::offset_of!; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+}
+
+/// An infinitely self-recursive body macro must stop at `expand_in_bodies`'s round cap with a diagnostic rather than
+/// spinning forever.
+#[test]
+fn body_macro_recursion_limit_terminates() {
+    let code = r#"
+        macro_rules! spin {
+            () => { spin!() };
+        }
+        fn f() { spin!(); }
+    "#;
+    let (toks, src, syms) = support::lex(code);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src,
+        syms,
+        arena: p.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "t".into(),
+            edition: 2024,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = ex.body_leaves(0);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.rounds, 512, "should cap at MAX_BODY_ROUNDS");
+    assert!(
+        ex.diags.iter().any(|d| d.msg.contains("recursion limit")),
+        "expected recursion-limit diagnostic, got: {:?}",
+        ex.diags
+    );
+}

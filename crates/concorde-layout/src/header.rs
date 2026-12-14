@@ -294,10 +294,7 @@ impl TyCx for HeaderCx<'_> {
                     Some(u) if u[0] == tk::TUPLE => self.solver.tcx.list(u[1]).to_vec(),
                     _ => vec![],
                 };
-                match self.coro_body.get(&t) {
-                    Some(n) => Kind::Coroutine(ups, n.clone()),
-                    None => Kind::Bad("coroutine whose body has not been measured".into()),
-                }
+                Kind::Coroutine(ups, self.coro_body.get(&t).cloned())
             }
             tk::CLOSURE => {
                 let l = self.solver.tcx.list(e[2]);

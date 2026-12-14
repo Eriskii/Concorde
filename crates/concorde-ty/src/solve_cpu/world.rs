@@ -52,6 +52,11 @@ pub struct World {
     pub pred_count: Vec<u32>,
     pub preds: Vec<Pred>,
     pub impls: Vec<ImplRec>,
+    /// Per impl record (parallel to `impls`): the crate id that defines the impl (`NONE` if unknown).
+    pub impl_krate: Vec<u32>,
+    /// Per crate id `0..n_crates`: transitive reachability bitset of crates visible from that crate (reflexive).
+    /// Empty in synthetic worlds that do not restrict impl visibility by crate graph.
+    pub crate_deps: Vec<Vec<u64>>,
     /// Per def: the trait an impl def implements (`NONE` for inherent impls and other defs).
     pub impl_trait: Vec<u32>,
     /// Sorted trait impls `(trait, simplified self type, impl record)`.
@@ -154,6 +159,22 @@ impl World {
         let d = &self.defs[item as usize];
         let ns = if d.kind == concorde_resolve::consts::dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
         self.assoc.get(&(parent, ns | (d.name & 0x7FFF_FFFF))).copied()
+    }
+
+    /// Whether impl record `rec` is defined in a crate transitively reachable from `from_krate`.
+    /// Returns `true` when `crate_deps` is empty or `from_krate`/`impl_krate` is out of range.
+    #[inline]
+    pub fn impl_visible(&self, from_krate: u32, rec: u32) -> bool {
+        let Some(bits) = self.crate_deps.get(from_krate as usize) else {
+            return true;
+        };
+        let Some(&ik) = self.impl_krate.get(rec as usize) else {
+            return true;
+        };
+        if ik == NONE {
+            return true;
+        }
+        bits.get((ik as usize) >> 6).is_none_or(|&w| (w >> (ik & 63)) & 1 != 0)
     }
 
     /// Trait segment bounds: exact-key range and blanket range in `tent` for `(trait, simp)`.

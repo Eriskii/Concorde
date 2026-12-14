@@ -625,10 +625,16 @@ impl Chk<'_> {
         if self.phase == 0 && sa != sb && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
             return Fire::Wait;
         }
-        // A call whose output is this input's pointee `?T`, in an expected position whose type comes later (rule
+        // A constructor argument `&[T; N]` coerced to `&?B` (`Cow::Borrowed(&[])`) waits in phase 0 for an expected
+        // pointee (e.g. `[FontVariation]` from an enclosing `Self::List(...)`) so array-to-slice unsizing runs before
+        // `?B` locks onto `[?T; 0]`. `release_first_waits` releases it if no expectation arrives.
+        if p.c == cm::EXPECT && self.is_infer(sb) && self.phase == 0 && self.kind(sa) == tk::ARRAY {
+            return Fire::Wait;
+        }
+        // A call whose output holds this input's pointee `?T`, in an expected position whose type comes later (rule
         // 782): its output meets the expected type first (`Err(Clone::clone(&*b))` with `b: Box<Box<String>>`
-        // against a `String` clones the `String`), so the argument waits while its source only derefs to it. (An
-        // expected type known when the call fires decided `?T` there, rule 720: `let b: Big = mem::take(&mut
+        // against a `String` clones the `String`), so the argument waits while its source only derefs or unsizes to
+        // it. (An expected type known when the call fires decided `?T` there, rule 720: `let b: Big = mem::take(&mut
         // n.left)` with `left: Box<Big>`.) Not when the pointee is a pointer to something unsized:
         // `mem::replace(&mut self.0, Box::new(()))` with `self.0: Box<dyn Any + Send>` in std's
         // `RewrapBox::take_box`; its `?T` is the box.
@@ -636,7 +642,9 @@ impl Chk<'_> {
             && self.is_infer(sb)
             && self.phase == 0
             && self.arg_of_expected_call(p.node)
-            && (self.is_unresolved_var(sa) || (self.deref_step(bi, sa).is_some() && !self.points_to_unsized(sa)))
+            && (self.is_unresolved_var(sa)
+                || self.kind(sa) == tk::ARRAY
+                || (self.deref_step(bi, sa).is_some() && !self.points_to_unsized(sa)))
         {
             return Fire::Wait;
         }
@@ -1135,18 +1143,20 @@ impl Chk<'_> {
         }
         // `(|_| {}) as for<'a> fn(&'a ())`: a closure cast to a fn pointer is a coercion (the operand's adjustment
         // makes the pointer, and the closure's inputs come from the pointer's).
+        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
+        // the pointer's holes are the item's (`field_i as fn(_) -> _`, `Self::method as extern "C" fn(_, _, _) -> _`).
         if self.kind(target) == tk::FN_PTR {
             let op = base + b.kid_list(n)[0];
             let from = self.shallow(self.ty[op as usize]);
+            // Wait when the operand's type is still unresolved (e.g. type-relative `Self::method` pending
+            // `pk::PATHREL`) so reification / closure coercion runs once it resolves instead of leaving `_` holes.
+            if self.is_unresolved_var(from) && self.phase < 2 {
+                return Fire::Wait;
+            }
             if self.kind(from) == tk::CLOSURE && !self.coerce_to.contains_key(&op) {
                 self.coerce_site(bi, op, from, target);
                 return Fire::Done;
             }
-        }
-        // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
-        // the pointer's holes are the item's (`field_i as fn(_) -> _`, serde_derive's `deserialize_seq`).
-        if self.kind(target) == tk::FN_PTR {
-            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
             let infer = concorde_ty::consts::tf::HAS_INFER;
             if self.kind(from) == tk::FN_DEF
                 && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
@@ -1257,7 +1267,7 @@ impl Chk<'_> {
         // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
         // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
         // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
-        if e[1] == self.lang.result && self.phase == 0 && self.is_unresolved_var(args[1]) {
+        if e[1] == self.lang.result && self.phase == 0 && self.has_vars(args[1]) {
             let ret = self.try_target_of(bi, n);
             if self.is_unresolved_var(ret) {
                 return Fire::Wait;
@@ -1277,12 +1287,13 @@ impl Chk<'_> {
                 let ev = self.shallow(ra[1]);
                 if self.is_infer(ev) {
                     self.unify(ev, args[1]);
-                } else if self.is_unresolved_var(args[1]) {
-                    // The operand's error type unknown, the function's known: `?` converts through `F: From<E>`
+                } else if self.has_vars(args[1]) {
+                    // The operand's error type (or a wrapper like `WithSpan<?E2>` in naga's `validate_call`) still
+                    // holds inference variables while the function's is known: `?` converts through `F: From<E>`
                     // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
                     // (serde's `missing_field(..)?` in a derived `visit_map`: `E` is `__A::Error` through `impl<T>
                     // From<T> for T`).
-                    let from = self.f.lookup("core::convert::From");
+                    let from = self.lang.from;
                     if from != u32::MAX {
                         let l = self.s.tcx.intern_list(&[ev, args[1]]);
                         self.push(pk::OBLIG, bi, NONE, from, l, 0);
@@ -1300,5 +1311,288 @@ impl Chk<'_> {
         }
         let c = self.s.tcx.list(self.ent(t)[2] & !concorde_ty::consts::CONST_TAG);
         (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Chk, Lang};
+    use crate::exec::Verdict;
+    use crate::facts::Facts;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{fnh, tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, NS_VALUE};
+    use concorde_ty::solve_cpu::{Solver, Tcx, World, simp_of};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `objc2::declare_class!` (`winit::platform_impl::macos::app_state::ApplicationDelegate`):
+    /// `Self::method as extern "C" fn(_, _, _) -> _` must wait in `fire_cast` while `Self::method` is still pending
+    /// `pk::PATHREL` (`tk::INFER`), then unify all 4 `_` holes once `Self::method` resolves to `tk::FN_DEF`.
+    #[test]
+    fn pathrel_method_cast_to_fn_ptr_with_infer_holes() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u8_ty = ty::UINT0;
+        let u16_ty = ty::UINT0 + 1;
+        let u32_ty = ty::UINT0 + 2;
+        let app_ty = tcx.mk(tk::ADT, 1, empty);
+        let c_hdr = 1 << fnh::ABI_SHIFT;
+        let method_list = tcx.intern_list(&[c_hdr, u8_ty, u16_ty, u32_ty, ty::BOOL]);
+        let method_ty = tcx.mk(tk::FN_PTR, method_list, 0);
+        let reg_list = tcx.intern_list(&[0, ty::UNIT]);
+        let reg_ty = tcx.mk(tk::FN_PTR, reg_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=struct App, 2=impl App, 3=fn App::handler(u8, u16, u32) -> bool, 4=fn App::register()
+        let n_defs = 5usize;
+        let sym_handler = 0u32;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            spec_parent: vec![NONE; 1],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.defs[2] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        w.ty_of[2] = app_ty;
+        w.defs[3] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: sym_handler, node: 0 };
+        w.ty_of[3] = method_ty;
+        w.defs[4] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: 1, node: 0 };
+        w.ty_of[4] = reg_ty;
+
+        let simp = simp_of(&tcx, app_ty);
+        w.impls.push(ImplRec {
+            def: 2,
+            trait_def: NONE,
+            self_ty: app_ty,
+            flags: 0,
+            simp,
+            tref: 0,
+            node: 0,
+            reservation: false,
+        });
+        w.assoc.insert((2, NS_VALUE | sym_handler), 3);
+
+        let mut f = Facts {
+            syms: vec!["handler".into(), "register".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.inherent.insert(simp, vec![0]);
+        f.parents[2] = 0;
+        f.parents[3] = 2;
+        f.parents[4] = 2;
+
+        // Build AST for `fn register() { Self::handler as extern "C" fn(_, _, _) -> _; }`.
+        let mut b = Body { def: 4, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
+        let cast_n = push(&mut b, k::E_CAST, 0, 0, stmt);
+        let self_handler = push(&mut b, k::E_PATH, 0, 0, cast_n);
+        b.res[self_handler as usize] = res::make(res::SELF_TY_ALIAS, 2);
+        b.rest[self_handler as usize] = 1;
+        let seg_handler = push(&mut b, k::PATH_SEG, 0, sym_handler, self_handler);
+        close(&mut b, seg_handler);
+        close(&mut b, self_handler);
+        let fn_ptr_ty = push(&mut b, k::TY_FN, k::F_EXTERN | k::F_HAS_RET, NONE, cast_n);
+        for _ in 0..4 {
+            let hole = push(&mut b, k::TY_INFER, 0, 0, fn_ptr_ty);
+            close(&mut b, hole);
+        }
+        close(&mut b, fn_ptr_ty);
+        close(&mut b, cast_n);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        let cast_ty = typed[0].ty[cast_n as usize];
+        assert_eq!(cast_ty, method_ty, "cast must resolve all 4 `_` holes to extern \"C\" fn(u8, u16, u32) -> bool");
+        assert_eq!(chk.s.tcx.flags(cast_ty) & tf::HAS_INFER, 0);
+    }
+
+    /// Regression for `naga::valid::function::validate_call`:
+    /// `Result<i32, Wrap<?E>>?` inside `fn() -> Result<i32, Wrap<u32>>` must emit `Wrap<u32>: From<Wrap<?E>>`
+    /// even though `Wrap<?E>` is an ADT containing an inference variable rather than a bare `tk::INFER`.
+    #[test]
+    fn try_result_with_wrapped_infer_err_emits_from_oblig() {
+        let mut tcx = base_tcx();
+        let i32_ty = ty::INT0 + 2;
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let wrap_p0_args = tcx.intern_list(&[p0]);
+        let wrap_p0 = tcx.mk(tk::ADT, 2, wrap_p0_args);
+        let wrap_u32_args = tcx.intern_list(&[u32_ty]);
+        let wrap_u32 = tcx.mk(tk::ADT, 2, wrap_u32_args);
+        let res_p0_args = tcx.intern_list(&[i32_ty, wrap_p0]);
+        let res_p0 = tcx.mk(tk::ADT, 1, res_p0_args);
+        let res_u32_args = tcx.intern_list(&[i32_ty, wrap_u32]);
+        let res_u32 = tcx.mk(tk::ADT, 1, res_u32_args);
+        let from_tref = tcx.intern_list(&[p0, p0]);
+        let make_list = tcx.intern_list(&[0, res_p0]);
+        let make_sig = tcx.mk(tk::FN_PTR, make_list, 0);
+        let test_list = tcx.intern_list(&[0, res_u32]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=enum Result<T, E>, 2=struct Wrap<E>, 3=trait From<T>, 4=impl<T> From<T> for T,
+        //       5=fn make<E>() -> Result<i32, Wrap<E>>, 6=fn test() -> Result<i32, Wrap<u32>>,
+        //       7=variant Result::Ok, 8=field Ok.0 (Param(0))
+        let n_defs = 9usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            spec_parent: vec![NONE; 1],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 2;
+        w.gen_own[1] = 2;
+        w.defs[2] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.gen_total[2] = 1;
+        w.gen_own[2] = 1;
+        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.gen_total[3] = 2;
+        w.defs[4] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        w.gen_total[4] = 1;
+        w.gen_own[4] = 1;
+        w.impl_trait[4] = 3;
+        w.ty_of[4] = p0;
+        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.gen_total[5] = 1;
+        w.gen_own[5] = 1;
+        w.ty_of[5] = make_sig;
+        w.defs[6] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[6] = test_sig;
+        w.defs[7] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        w.gen_total[7] = 2;
+        w.defs[8] = DefInfo { kind: dk::FIELD, parent: 7, name: 0, node: 0 };
+        w.ty_of[8] = p0;
+
+        let simp_blanket = simp_of(&tcx, p0);
+        w.impls.push(ImplRec {
+            def: 4,
+            trait_def: 3,
+            self_ty: p0,
+            flags: 0,
+            simp: simp_blanket,
+            tref: from_tref,
+            node: 0,
+            reservation: false,
+        });
+        w.tent = vec![[3, simp_blanket, 0]];
+        w.tseg[3] = [0, 0, 1];
+
+        let mut f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.ctor[7] = 1;
+        f.fields.insert(7, vec![8]);
+
+        // Build AST for `fn test() -> Result<i32, Wrap<u32>> { Ok(make()?) }`.
+        let mut b = Body { def: 6, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
+        let ok_call = push(&mut b, k::E_CALL, 0, 0, stmt);
+        let ok_path = push(&mut b, k::E_PATH, 0, 0, ok_call);
+        b.res[ok_path as usize] = res::make(res::DEF, 7);
+        close(&mut b, ok_path);
+        let try_n = push(&mut b, k::E_TRY, 0, 0, ok_call);
+        let make_call = push(&mut b, k::E_CALL, 0, 0, try_n);
+        let make_path = push(&mut b, k::E_PATH, 0, 0, make_call);
+        b.res[make_path as usize] = res::make(res::DEF, 5);
+        close(&mut b, make_path);
+        close(&mut b, make_call);
+        close(&mut b, try_n);
+        close(&mut b, ok_call);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let mut lang = Lang::new(&f);
+        lang.result = 1;
+        lang.from = 3;
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(
+            typed[0].ty[make_call as usize], res_u32,
+            "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`"
+        );
     }
 }

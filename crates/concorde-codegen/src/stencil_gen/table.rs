@@ -82,6 +82,8 @@ pub fn metal_defines() -> String {
         ("OP_COPYN", OP_COPYN),
         ("OP_MEMCPY", OP_MEMCPY),
         ("OP_NOP", OP_NOP),
+        ("OP_CALL", OP_CALL),
+        ("OP_TAILCALL", OP_TAILCALL),
         ("K_LDST0", K_LDST0),
         ("K_LDST4", K_LDST4),
         ("K_ADD12", K_ADD12),

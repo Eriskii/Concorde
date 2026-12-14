@@ -13,9 +13,7 @@ use std::time::Instant;
 /// codesign (joined cleanly before `generate` returns: zero leaks, zero detached threads).
 pub(crate) struct Teardown {
     pub bodies: Vec<Arc<concorde_check::typed::TypedBody>>,
-    pub leaf_rec: concorde_cpu::FxMap<u32, u32>,
     pub fn_by_tok: concorde_cpu::FxMap<u32, u32>,
-    pub batch: concorde_check::prep::BodyBatch,
 }
 
 /// Wrapper sending `WorldRest` into a single scoped thread solely to run `WorldRest::free()` beside codegen.
@@ -97,13 +95,13 @@ pub(crate) fn generate(
     } else {
         (None, Some(DropRest(rest)))
     };
-    let Teardown { bodies, leaf_rec, fn_by_tok, batch } = teardown;
+    let Teardown { bodies, fn_by_tok } = teardown;
     std::thread::scope(|scope| {
         drop_bodies_parallel(bodies, cfg.threads, scope);
         if let Some(r) = drop_rest {
             scope.spawn(move || r.free());
         }
-        scope.spawn(move || drop((sworld, leaf_rec, fn_by_tok, batch)));
+        scope.spawn(move || drop((sworld, fn_by_tok)));
         codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut(), awake)
     })?;
     let Lowered { mut m, .. } = lowered;

@@ -149,8 +149,10 @@ with their scopes and shadowing; or-patterns binding a name once (the same name 
 pattern may bind two `x`s of different expansions); `self`; block-level items and `use`s (also for nested fns; every
 statement of a block is looked at); block-level `extern crate x [as y];` (the name, in the type namespace, is the root
 of crate `x` through the crate's extern prelude, or the own crate's for `self`: serde_derive's `const _: () = { extern
-crate serde as _serde; .. }`; a block `use` whose path starts with such a name is not resolved yet: block `use` paths
-start in the module scope); glob `use`s of blocks (after the block's explicit names, before the blocks around: `use
+crate serde as _serde; .. }`); relative block `use` paths check block-local items, block `extern crate`s, and
+explicit block `use` bindings in the enclosing blocks (up to 4 hops) before falling back to module scope (`enum
+ParseState { Start } use ParseState::*;`, `use $crate::proc::overloads; use overloads::regular::Regular;`); glob `use`s
+of blocks (after the block's explicit names, before the blocks around: `use
 E::*;` makes `A` in a pattern the variant); the items of `extern` blocks in blocks (`panic_impl` in
 `core::panicking::panic_fmt`, core_arch's LLVM intrinsics); def-site hygiene of `macro` (2.0) as a fallback (a path such
 a macro wrote that the call site leaves unresolved resolves in the module of the definition: `const_eval_select(..)` of

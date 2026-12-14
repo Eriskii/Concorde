@@ -95,6 +95,9 @@ impl World {
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
         let (impls, tent, tseg, spec_parent) = ip;
+        let impl_krate: Vec<u32> =
+            impls.iter().map(|im| d.defs.get(im.def as usize).map_or(NONE, |def| def.krate)).collect();
+        let crate_deps = crate_deps(d);
         let mut impl_trait = vec![NONE; ty_of.len()];
         for im in &impls {
             if im.def != NONE {
@@ -115,6 +118,8 @@ impl World {
             pred_count,
             preds,
             impls,
+            impl_krate,
+            crate_deps,
             impl_trait,
             tent,
             tseg,
@@ -130,6 +135,55 @@ impl World {
             discr_ty,
         }
     }
+}
+
+/// Transitive crate reachability bitset per crate `c in 0..n_crates` (reflexive: `c` reaches `c`), from
+/// `extern_prelude`, `macro_use`, and `specs[c].deps`.
+fn crate_deps(d: &Dump<'_>) -> Vec<Vec<u64>> {
+    let n = d.c.crates.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let words = n.div_ceil(64);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (c, ci) in d.c.crates.iter().enumerate() {
+        for &(_, dep) in &ci.extern_prelude {
+            let dep = dep as usize;
+            if dep < n {
+                adj[c].push(dep);
+            }
+        }
+        for &dep in &ci.macro_use {
+            let dep = dep as usize;
+            if dep < n {
+                adj[c].push(dep);
+            }
+        }
+        if let Some(sp) = d.c.specs.get(c) {
+            for &(_, dep) in &sp.deps {
+                if dep < n {
+                    adj[c].push(dep);
+                }
+            }
+        }
+    }
+    let mut out = vec![vec![0u64; words]; n];
+    let mut stack = Vec::new();
+    for c in 0..n {
+        let bits = &mut out[c];
+        bits[c >> 6] |= 1u64 << (c & 63);
+        stack.clear();
+        stack.push(c);
+        while let Some(u) = stack.pop() {
+            for &v in &adj[u] {
+                if (bits[v >> 6] >> (v & 63)) & 1 == 0 {
+                    bits[v >> 6] |= 1u64 << (v & 63);
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The discriminant types of the enums with a `repr(int)` (`World::discr_ty`).

@@ -317,7 +317,7 @@ pub fn lower_all<'a>(
     let entry = match cx.lang_start_for(main) {
         Some(start) => {
             let f = m.declare_func();
-            Fx::build_start(&mut cx, &mut m, f, main, start)?;
+            Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_start(cx, m, f, main, start))?;
             f
         }
         None => cx.func_id(&mut m, Key::item(main, vec![])),

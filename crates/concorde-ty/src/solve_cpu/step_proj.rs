@@ -71,7 +71,12 @@ impl Solver<'_> {
         let cands: Vec<u32> = exact
             .chain(blanket)
             .map(|j| self.w.tent[j][2])
-            .filter(|&x| x != r && self.w.impls[x as usize].tref == im.tref && self.w.impls[x as usize].flags & 1 == 0)
+            .filter(|&x| {
+                x != r
+                    && self.cur_krate.is_none_or(|k| self.w.impl_visible(k, x))
+                    && self.w.impls[x as usize].tref == im.tref
+                    && self.w.impls[x as usize].flags & 1 == 0
+            })
             .collect();
         let anc: Vec<u32> =
             cands.into_iter().filter(|&x| self.preds_follow(r, x) && !self.preds_follow(x, r)).collect();

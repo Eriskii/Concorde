@@ -695,6 +695,9 @@ impl Cx<'_> {
             _ => None,
         };
         let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
+        if !self.coro.placeholders.is_empty() {
+            self.coro.placeholder_tls.push(t);
+        }
         self.tls.insert(t, x.clone());
         Ok(x)
     }

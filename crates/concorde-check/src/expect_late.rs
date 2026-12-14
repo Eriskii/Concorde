@@ -227,7 +227,17 @@ impl Chk<'_> {
             cm::TAIL => self.tail_of_expected_block(q.node),
             cm::ARM => self.arm_of_ref_operand(q.node),
             cm::POINTEE_OUT | cm::POINTEE_SHARED_OUT | cm::ARG_EXPECTED => self.arg_of_expected_call(q.node),
-            cm::EXPECT => self.is_unresolved_var(q.b),
+            cm::EXPECT => {
+                let t = self.shallow(q.b);
+                if self.is_unresolved_var(t) {
+                    true
+                } else if matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+                    let pt = self.shallow(self.ent(t)[1]);
+                    self.is_unresolved_var(pt) && self.is_array_ref(q.a)
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -358,16 +368,17 @@ impl Chk<'_> {
         }
     }
 
-    /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` the call's output `out` (`mem::take(dest: &mut T) -> T`,
-    /// `Clone::clone(&self) -> Self`): an expected type of the call's value that comes later may decide `?T`
-    /// (`fire_coerce`, rule 782).
+    /// Whether input `inp` is `&?T` / `&mut ?T` with `?T` in the call's output `out` (`mem::take(dest: &mut T) -> T`,
+    /// `Clone::clone(&self) -> Self`, `Cow::Borrowed(&B) -> Cow<B>`): an expected type of the call's value that comes
+    /// later may decide `?T` (`fire_coerce`, rule 782).
     pub(crate) fn pointee_is_output(&mut self, inp: u32, out: u32) -> bool {
         let t = self.shallow(inp);
         if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
             return false;
         }
         let pt = self.shallow(self.ent(t)[1]);
-        self.is_unresolved_var(pt) && self.shallow(out) == pt
+        let Some((v, _)) = self.s.tcx.as_infer(pt) else { return false };
+        self.is_unresolved_var(pt) && self.var_in(out, &[], &|w| w == v)
     }
 
     /// Whether input `inp` is an unresolved variable `?T` that the output `out` holds (`Some(x)`, `gid(x)`,
@@ -382,5 +393,176 @@ impl Chk<'_> {
     /// Whether `t` holds the inference variable `v` (bindings not followed).
     pub(crate) fn mentions_var(&self, t: u32, v: u32) -> bool {
         self.s.tcx.any_node(t, tf::HAS_INFER, &|tcx, y| tcx.as_infer(y).is_some_and(|(w, _)| w == v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Adj, Chk, Lang};
+    use crate::exec::Verdict;
+    use crate::facts::Facts;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{tf, tk};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::DefInfo;
+    use concorde_ty::solve_cpu::{Solver, Tcx, World};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `parley::style::font::{impl#0}::empty`:
+    /// `Self::List(Cow::Borrowed(&[]))` must defer unifying `&[?E; 0]` with `&?B` until `Self::List`
+    /// supplies `Cow<[FontVariation]>`, then unsize `&[FontVariation; 0]` to `&[FontVariation]`.
+    #[test]
+    fn self_variant_cow_borrowed_empty_array_unsizes_to_slice() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        // Defs:
+        // 0=mod, 1=struct FontVariation, 2=enum Cow<B>, 3=variant Cow::Borrowed, 4=field Borrowed.0 (&B),
+        // 5=enum FontVariations, 6=variant FontVariations::List, 7=field List.0 (Cow<[FontVariation]>),
+        // 8=impl FontVariations, 9=fn empty() -> FontVariations
+        let fv_item_ty = tcx.mk(tk::ADT, 1, empty);
+        let slice_fv = tcx.mk(tk::SLICE, fv_item_ty, 0);
+        let cow_slice_args = tcx.intern_list(&[slice_fv]);
+        let cow_slice = tcx.mk(tk::ADT, 2, cow_slice_args);
+        let param_b = tcx.mk(tk::PARAM, 0, 1);
+        let ref_param_b = tcx.mk(tk::REF, param_b, 0);
+        let fvs_ty = tcx.mk(tk::ADT, 5, empty);
+        let fn_list = tcx.intern_list(&[0, fvs_ty]);
+        let fn_ty = tcx.mk(tk::FN_PTR, fn_list, 0);
+        tcx.freeze();
+
+        let n_defs = 11usize;
+        let sym_list = 0u32;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            spec_parent: vec![],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.defs[2] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        w.gen_total[2] = 1;
+        w.gen_own[2] = 1;
+        w.defs[3] = DefInfo { kind: dk::VARIANT, parent: 2, name: 0, node: 0 };
+        w.gen_total[3] = 1;
+        w.defs[4] = DefInfo { kind: dk::FIELD, parent: 3, name: 0, node: 0 };
+        w.ty_of[4] = ref_param_b;
+        w.defs[5] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        w.defs[6] = DefInfo { kind: dk::VARIANT, parent: 5, name: sym_list, node: 0 };
+        w.defs[7] = DefInfo { kind: dk::FIELD, parent: 6, name: 0, node: 0 };
+        w.ty_of[7] = cow_slice;
+        w.defs[8] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        w.ty_of[8] = fvs_ty;
+        w.defs[9] = DefInfo { kind: dk::FN, parent: 8, name: 2, node: 0 };
+        w.ty_of[9] = fn_ty;
+        // Register CoerceUnsized with no impls so `Cow` is not treated as a CoerceUnsized pointer.
+        w.defs[10] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1] = 10;
+
+        let mut f = Facts {
+            syms: vec!["List".into(), "B".into(), "empty".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.ctor[3] = 1;
+        f.ctor[6] = 1;
+        f.fields.insert(3, vec![4]);
+        f.fields.insert(6, vec![7]);
+        f.variants.insert(5, vec![6]);
+        f.parents[8] = 0;
+        f.parents[9] = 8;
+
+        // Build AST for `fn empty() -> FontVariations { Self::List(Cow::Borrowed(&[])) }`.
+        let mut b = Body { def: 9, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 2, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
+        let outer_call = push(&mut b, k::E_CALL, 0, 0, stmt);
+        let self_list = push(&mut b, k::E_PATH, 0, 0, outer_call);
+        b.res[self_list as usize] = res::make(res::SELF_TY_ALIAS, 8);
+        b.rest[self_list as usize] = 1;
+        let seg_list = push(&mut b, k::PATH_SEG, 0, sym_list, self_list);
+        close(&mut b, seg_list);
+        close(&mut b, self_list);
+        let cow_call = push(&mut b, k::E_CALL, 0, 0, outer_call);
+        let cow_path = push(&mut b, k::E_PATH, 0, 0, cow_call);
+        b.res[cow_path as usize] = res::make(res::DEF, 3);
+        close(&mut b, cow_path);
+        let ref_n = push(&mut b, k::E_REF, 0, 0, cow_call);
+        let arr_n = push(&mut b, k::E_ARRAY, 0, 0, ref_n);
+        close(&mut b, arr_n);
+        close(&mut b, ref_n);
+        close(&mut b, cow_call);
+        close(&mut b, outer_call);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(typed[0].ty[outer_call as usize], fvs_ty);
+        assert_eq!(typed[0].ty[cow_call as usize], cow_slice, "`Cow::Borrowed(&[])` must resolve to Cow<[FontVariation]>");
+        assert!(!typed[0].adj.contains_key(&cow_call), "`Cow` must not be CoerceUnsized");
+        let arr_ty = typed[0].ty[arr_n as usize];
+        let arr_ent = chk.s.tcx.ent(arr_ty);
+        assert_eq!(arr_ent[0], tk::ARRAY);
+        assert_eq!(arr_ent[1], fv_item_ty, "`[]` element type must resolve to FontVariation");
+        assert!(
+            typed[0].adj.get(&ref_n).is_some_and(|adjs| adjs.contains(&Adj::Unsize)),
+            "`&[]` must carry Adj::Unsize to `&[FontVariation]`"
+        );
+        for &n in &[blk, outer_call, self_list, cow_call, cow_path, ref_n, arr_n] {
+            let t = typed[0].ty[n as usize];
+            assert_eq!(
+                chk.s.tcx.flags(t) & tf::HAS_INFER,
+                0,
+                "expr node {n} still has an unresolved inference variable"
+            );
+        }
     }
 }

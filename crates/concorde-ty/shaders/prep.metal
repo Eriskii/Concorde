@@ -63,9 +63,11 @@ kernel void ty_classify(
     device uint* pflag        [[buffer(5)]],
     device uint* oflag        [[buffer(6)]],
     constant PrepParams& p    [[buffer(7)]],
+    constant uint& base       [[buffer(8)]],
     device atomic_uint* fu_buf [[buffer(30)]],
-    uint i [[thread_position_in_grid]]
+    uint tid [[thread_position_in_grid]]
 ) {
+    uint i = base + tid;
     if (i >= p.n_nodes) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_classify, TY_CAP_ty_classify);
     thread TyFuel* fu = &tf;

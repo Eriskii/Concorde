@@ -246,6 +246,7 @@ impl Fx<'_, '_, '_> {
     /// (`extend_to`), before its bindings (`ext_at`).
     pub fn extend_ent(&mut self, e: DropEnt) {
         let si = self.extend_to.min(self.scopes.len() - 1);
+        self.coro_extend_obj(e.pl, si);
         match self.ext_at {
             Some((s, ref mut at)) if s == si => {
                 self.scopes[si].insert(*at, e);
@@ -259,7 +260,7 @@ impl Fx<'_, '_, '_> {
         while self.temps.len() > mark {
             let e = self.temps.pop().unwrap();
             self.drop_ent(e)?;
-            self.coro_temp_end(&e);
+            self.coro_flush_temp_end(&e);
         }
         Ok(())
     }
@@ -385,7 +386,7 @@ impl Fx<'_, '_, '_> {
             for e in ents.iter().rev() {
                 self.drop_ent(*e)?;
             }
-            self.pop_scope_quiet();
+            self.pop_drop_scope();
             return Ok(());
         }
         // An enum's fields (its variant's) are dropped after its `Drop::drop` also when that unwinds: one entry for
@@ -403,7 +404,7 @@ impl Fx<'_, '_, '_> {
             self.scopes.last_mut().unwrap().push(e);
             self.drop_impl(pl, t)?;
             self.drop_ent(e)?;
-            self.pop_scope_quiet();
+            self.pop_drop_scope();
             return Ok(());
         }
         self.drop_impl(pl, t)?;
@@ -566,7 +567,7 @@ impl Fx<'_, '_, '_> {
         self.goto(head);
         self.b.place(done);
         if rest.is_some() {
-            self.pop_scope_quiet();
+            self.pop_drop_scope();
         }
         Ok(())
     }

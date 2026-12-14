@@ -223,7 +223,11 @@ impl Solver<'_> {
                     let cands: Vec<u32> = exact
                         .chain(blanket)
                         .map(|j| self.w.tent[j][2])
-                        .filter(|&x| x != r && self.w.assoc_like(self.w.impls[x as usize].def, item).is_some())
+                        .filter(|&x| {
+                            x != r
+                                && self.cur_krate.is_none_or(|k| self.w.impl_visible(k, x))
+                                && self.w.assoc_like(self.w.impls[x as usize].def, item).is_some()
+                        })
                         .collect();
                     let fit: Vec<u32> = cands.into_iter().filter(|&x| header(self, x).is_some()).collect();
                     match fit[..] {

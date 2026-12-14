@@ -78,9 +78,12 @@ impl Resolved {
         })?;
         // The merge, over the scanned record count at `counts[nb]`: about 2.2 steps a record on the std graph.
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(cap as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
-        g.threads_parts("res_body_merge", cap.max(1), 64, cap::MERGE, share, |b, _, _| {
+        let merge_n = cap.max(1);
+        g.threads_parts("res_body_merge", merge_n, 64, cap::MERGE, share, |b, part, parts| {
+            let per = merge_n.div_ceil(parts as usize).max(1);
             self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
             b.set_buffer_offset(6, &bufs.counts, nb * 4);
+            b.set_bytes(8, &((part as usize * per) as u32));
         })?;
         let sent = g.finish()?.into_iter().map(|s| (s, stat.reinterpret::<u32>())).collect();
         let paths = PathsBegun { nb, out_cap: cap, bufs, bout, gpu_ms: vec![], fuel: vec![], sent };

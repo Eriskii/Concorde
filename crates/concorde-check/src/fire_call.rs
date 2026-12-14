@@ -99,7 +99,7 @@ impl Chk<'_> {
     }
 
     /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.
-    fn is_array_ref(&mut self, t: u32) -> bool {
+    pub(crate) fn is_array_ref(&mut self, t: u32) -> bool {
         let s = self.shallow(t);
         if !matches!(self.kind(s), tk::REF | tk::REF_MUT) {
             return false;

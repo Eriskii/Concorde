@@ -29,6 +29,9 @@ pub trait TryInto<T> { type Error; }
 pub trait TryConv { fn try_conv<T>(self) -> Self::Error where Self: TryInto<T>; }
 pub struct Boxed<X>(X);
 impl<X> Boxed<X> { pub fn err<T>(self) -> Self::Error where Self: TryInto<T> { loop {} } }
+pub trait Float { type Unsigned; const SIGN_MASK: <Self>::Unsigned; fn mask(&self) -> <Self>::Unsigned; fn raw(&self) -> <(Self)>::Unsigned; }
+impl Float for f32 { type Unsigned = u32; const SIGN_MASK: <Self>::Unsigned = 0; const SIGN_MASK_PAREN: <(Self)>::Unsigned = 0; fn mask(&self) -> <Self>::Unsigned { 0 } fn raw(&self) -> <(Self)>::Unsigned { 0 } }
+pub fn uq_param<T: Float>(x: <(T)>::Unsigned) -> <T>::Unsigned { x }
 "#;
 
 /// Every shorthand W node's alias type against the twin's, and the static kid counts with their row room.
@@ -70,6 +73,13 @@ fn twenty_arguments() {
         ("sh::Nine::get", "-> <Self as sh::Nine<A0, A1, A2, A3, A4, A5, A6, A7, A8>>::Name".to_string()),
         ("sh::TryConv::try_conv", "-> <Self as sh::TryInto<T>>::Error".to_string()),
         ("sh::{impl#0}::err", "-> <sh::Boxed<X> as sh::TryInto<T>>::Error".to_string()),
+        ("sh::Float::mask", "-> <Self as sh::Float>::Unsigned".to_string()),
+        ("sh::Float::raw", "-> <Self as sh::Float>::Unsigned".to_string()),
+        ("sh::{impl#1}::SIGN_MASK", "<f32 as sh::Float>::Unsigned".to_string()),
+        ("sh::{impl#1}::SIGN_MASK_PAREN", "<f32 as sh::Float>::Unsigned".to_string()),
+        ("sh::{impl#1}::mask", "-> <f32 as sh::Float>::Unsigned".to_string()),
+        ("sh::{impl#1}::raw", "-> <f32 as sh::Float>::Unsigned".to_string()),
+        ("sh::uq_param", "fn(<T as sh::Float>::Unsigned) -> <T as sh::Float>::Unsigned".to_string()),
     ] {
         let line = find(&format!("\t{name}\t"));
         assert!(line.contains(&want), "{name}: {line}\n  want {want}");

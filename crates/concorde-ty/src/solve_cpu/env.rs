@@ -1,11 +1,12 @@
 //! Param envs from predicate rows: the where-clauses of a def and its generics parents (`World::generics_parent`), plus
 //! `Self: Trait` inside a trait, elaborated with supertraits.
 
+use super::fold::{Fold, Folder};
 use super::goal::*;
 use super::solver::Solver;
-use super::tcx::FxMap;
+use super::tcx::{FxMap, Tcx};
 use super::world::Pred;
-use crate::consts::{pk, ty};
+use crate::consts::{CONST_TAG, UNSET, pk, tf, tk, ty};
 use concorde_resolve::consts::dk;
 
 /// The deepest self type (in projections) whose item bounds `add_item_bounds_seen` elaborates.
@@ -288,6 +289,160 @@ impl Solver<'_> {
                 }
             }
         }
+        self.normalize_env_clauses(clauses, seen);
+    }
+
+    /// Normalizes `clauses` in-place against the env's projection-free `Clause::Proj` equalities (as rustc's
+    /// `normalize_param_env_or_error` does), so item bounds elaborated with unnormalized projections (e.g.
+    /// `T1: TemplateLineNames<<P as CoreStyle>::CustomIdent>` alongside `<P as CoreStyle>::CustomIdent = S`) match
+    /// normalized goals (`T1: TemplateLineNames<S>`).
+    ///
+    /// Two invariants guarantee zero projection cycles and preserve rigid-alias clauses like `FlattenCompat<I, U>`:
+    /// 1. Only `Clause::Proj` equalities whose RHS has no `ALIAS_PROJ` (`tf::HAS_PROJ == 0`) enter the rewrite map, so
+    ///    every rewrite strictly reduces projection count (DAG chains like `P::A = P::B, P::B = S` still converge
+    ///    across passes).
+    /// 2. For `args[0]` (`Self`), only strict subterms of a top-level `ALIAS_PROJ` are rewritten — never replacing a
+    ///    bare `Self` projection itself (which would turn `<<I::Item as IntoIterator>::IntoIter as Iterator>::Item =
+    ///    <I::Item as IntoIterator>::Item` into `<U as Iterator>::Item = <I::Item as IntoIterator>::Item`, cycling with
+    ///    `<I::Item as IntoIterator>::Item = <U as Iterator>::Item`).
+    fn normalize_env_clauses(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
+        if !clauses.iter().any(|c| matches!(c, Clause::Proj { .. })) {
+            return;
+        }
+        struct NormProj<'a>(&'a FxMap<u32, u32>);
+        impl Folder for NormProj<'_> {
+            fn mask(&self) -> u32 {
+                tf::HAS_PROJ
+            }
+            fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+                if t & CONST_TAG == 0
+                    && tcx.kind(t) == tk::ALIAS_PROJ
+                    && let Some(&rep) = self.0.get(&t)
+                {
+                    return Fold::Replace(rep);
+                }
+                Fold::Keep
+            }
+        }
+        let fold_self = |tcx: &mut Tcx, x: u32, projs: &FxMap<u32, u32>| -> u32 {
+            if tcx.arg_flags(x) & tf::HAS_PROJ == 0 {
+                return x;
+            }
+            let mut f = NormProj(projs);
+            if x & CONST_TAG == 0 && tcx.kind(x) == tk::ALIAS_PROJ {
+                let e = tcx.ent(x);
+                let orig = tcx.list(e[2]).to_vec();
+                let mut next = Vec::with_capacity(orig.len());
+                let mut diff = false;
+                for &a in &orig {
+                    let y = if tcx.arg_flags(a) & tf::HAS_PROJ != 0 { tcx.fold(a, &mut f) } else { a };
+                    diff |= y != a;
+                    next.push(y);
+                }
+                if diff { tcx.alias(e[1], &next) } else { x }
+            } else {
+                tcx.fold(x, &mut f)
+            }
+        };
+        let contains = |tcx: &Tcx, hay: u32, needle: u32| -> bool {
+            hay == needle
+                || (hay & CONST_TAG == 0
+                    && tcx.flags(hay) & tf::HAS_PROJ != 0
+                    && tcx.any_node(hay, tf::HAS_PROJ, &|_, x| x == needle))
+        };
+        let mut any_changed = false;
+        let mut projs: FxMap<u32, u32> = FxMap::default();
+        for _ in 0..4 {
+            projs.clear();
+            for &c in clauses.iter() {
+                if let Clause::Proj { item, args, term } = c
+                    && term != 0
+                    && term != UNSET
+                    && self.tcx.arg_flags(term) & tf::HAS_PROJ == 0
+                {
+                    let alias = self.tcx.mk(tk::ALIAS_PROJ, item, args);
+                    projs.entry(alias).or_insert(term);
+                }
+            }
+            if projs.is_empty() {
+                break;
+            }
+            let mut changed = false;
+            for c in clauses.iter_mut() {
+                match *c {
+                    Clause::Trait { trait_def, args } => {
+                        if !self.tcx.list(args).iter().any(|&x| self.tcx.arg_flags(x) & tf::HAS_PROJ != 0) {
+                            continue;
+                        }
+                        let orig = self.tcx.list(args).to_vec();
+                        let mut f = NormProj(&projs);
+                        let mut next = Vec::with_capacity(orig.len());
+                        let mut diff = false;
+                        for (idx, &x) in orig.iter().enumerate() {
+                            let y = if idx == 0 {
+                                fold_self(&mut self.tcx, x, &projs)
+                            } else if self.tcx.arg_flags(x) & tf::HAS_PROJ != 0 {
+                                self.tcx.fold(x, &mut f)
+                            } else {
+                                x
+                            };
+                            diff |= y != x;
+                            next.push(y);
+                        }
+                        if diff {
+                            let l = self.tcx.intern_list(&next);
+                            *c = Clause::Trait { trait_def, args: l };
+                            changed = true;
+                        }
+                    }
+                    Clause::Proj { item, args, term } => {
+                        let args_has = self.tcx.list(args).iter().any(|&x| self.tcx.arg_flags(x) & tf::HAS_PROJ != 0);
+                        let term_has = self.tcx.arg_flags(term) & tf::HAS_PROJ != 0;
+                        if !args_has && !term_has {
+                            continue;
+                        }
+                        let mut f = NormProj(&projs);
+                        let new_args = if args_has {
+                            let orig = self.tcx.list(args).to_vec();
+                            let mut next = Vec::with_capacity(orig.len());
+                            let mut diff = false;
+                            for (idx, &x) in orig.iter().enumerate() {
+                                let y = if idx == 0 {
+                                    fold_self(&mut self.tcx, x, &projs)
+                                } else if self.tcx.arg_flags(x) & tf::HAS_PROJ != 0 {
+                                    self.tcx.fold(x, &mut f)
+                                } else {
+                                    x
+                                };
+                                diff |= y != x;
+                                next.push(y);
+                            }
+                            if diff { self.tcx.intern_list(&next) } else { args }
+                        } else {
+                            args
+                        };
+                        let new_term = if term_has { self.tcx.fold(term, &mut f) } else { term };
+                        if new_args == args && new_term == term {
+                            continue;
+                        }
+                        let new_lhs = self.tcx.mk(tk::ALIAS_PROJ, item, new_args);
+                        if contains(&self.tcx, new_term, new_lhs) {
+                            continue;
+                        }
+                        *c = Clause::Proj { item, args: new_args, term: new_term };
+                        changed = true;
+                    }
+                }
+            }
+            any_changed |= changed;
+            if !changed {
+                break;
+            }
+        }
+        if any_changed {
+            seen.clear();
+            clauses.retain(|c| seen.insert(*c, ()).is_none());
+        }
     }
 }
 
@@ -296,7 +451,7 @@ mod tests {
     use super::super::world::{DefInfo, Pred, World};
     use super::super::{Solver, Tcx};
     use super::*;
-    use crate::consts::{NONE, tk};
+    use crate::consts::NONE;
     use crate::interner::TyView;
 
     /// `impl<T, const N: usize> S<T, N> where T: A { fn m() { fn inner<T, U: B, const M: usize>() {} } }`: the method
@@ -370,5 +525,189 @@ mod tests {
         let clauses = s.env_clauses(4);
         assert!(clauses.contains(&Clause::Trait { trait_def: 1, args: pack_self }));
         assert!(clauses.contains(&Clause::Trait { trait_def: 1, args: prev_pack }));
+    }
+
+    /// `taffy`-style chain: `P: GridContainerStyle<CustomIdent = S>` where `GridContainerStyle::TemplateLineNames` has
+    /// item bound `TemplateLineNames<Self::CustomIdent>`, `TemplateLineNames<S>: Iterator<Item = Self::LineNameSet>`,
+    /// and `LineNameSet: Iterator<Item = &S>`. Normalizing env clauses against `<P as CoreStyle>::CustomIdent = S`
+    /// allows `<T1 as Iterator>::Item` to normalize to `<T1 as TemplateLineNames<S>>::LineNameSet` and then `&S`.
+    /// Also verifies mutual projection cycles (`A::X = B::Y`, `B::Y = A::X`) do not collapse into tautologies.
+    #[test]
+    fn env_normalizes_clauses_through_proj_equalities() {
+        let mut ents = [[0u32; 4]; ty::SELF_PARAM as usize + 1];
+        ents[ty::SELF_PARAM as usize] = [tk::PARAM, 0, 0, tf::HAS_PARAM];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let s_param = tcx.mk(tk::PARAM, 0, 10);
+        let p_param = tcx.mk(tk::PARAM, 1, 11);
+        let tr_s_param = tcx.mk(tk::PARAM, 1, 12);
+
+        // Defs:
+        // 0 mod
+        // 1 trait Iterator { 2 assoc Item }
+        // 3 trait CoreStyle { 4 assoc CustomIdent }
+        // 5 trait TemplateLineNames<S>: Iterator<Item = Self::LineNameSet> { 6 assoc LineNameSet: Iterator<Item = &S> }
+        // 7 trait GridContainerStyle: CoreStyle { 8 assoc TemplateLineNames: TemplateLineNames<Self::CustomIdent> }
+        // 9 fn new<S, P: GridContainerStyle<CustomIdent = S>>()
+        // 10 trait Cycle { 11 assoc X }
+        // 12 fn cyc<A: Cycle<X = B::X>, B: Cycle<X = A::X>>()
+        let self_ty = ty::SELF_PARAM;
+        let self_list = tcx.intern_list(&[self_ty]);
+        let self_custom_ident = tcx.alias(4, &[self_ty]);
+        let self_tln = tcx.alias(8, &[self_ty]);
+        let self_tln_bound = tcx.intern_list(&[self_tln, self_custom_ident]);
+        let self_lns = tcx.alias(6, &[self_ty, tr_s_param]);
+        let self_iter_item = tcx.alias(2, &[self_ty]);
+        let lns_iter_list = tcx.intern_list(&[self_lns]);
+        let lns_iter_item = tcx.alias(2, &[self_lns]);
+        let ref_tr_s = tcx.mk(tk::REF, tr_s_param, 0);
+
+        let p_grid_list = tcx.intern_list(&[p_param]);
+        let p_custom_ident = tcx.alias(4, &[p_param]);
+
+        let a_p = tcx.mk(tk::PARAM, 0, 20);
+        let b_p = tcx.mk(tk::PARAM, 1, 21);
+        let a_x = tcx.alias(11, &[a_p]);
+        let b_x = tcx.alias(11, &[b_p]);
+
+        let def = |kind, parent, name| DefInfo { kind, parent, name, ..Default::default() };
+        let defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 1),
+            def(dk::ASSOC_TY, 1, 2),
+            def(dk::TRAIT, 0, 3),
+            def(dk::ASSOC_TY, 3, 4),
+            def(dk::TRAIT, 0, 5),
+            def(dk::ASSOC_TY, 5, 6),
+            def(dk::TRAIT, 0, 7),
+            def(dk::ASSOC_TY, 7, 8),
+            def(dk::FN, 0, 9),
+            def(dk::TRAIT, 0, 10),
+            def(dk::ASSOC_TY, 10, 11),
+            def(dk::FN, 0, 12),
+        ];
+        // Preds layout:
+        // def 5 (TemplateLineNames): super Iterator + super proj <Self as Iterator>::Item = <Self as TemplateLineNames<S>>::LineNameSet
+        // def 6 (LineNameSet): bound Iterator + bound proj <Self::LineNameSet as Iterator>::Item = &S
+        // def 7 (GridContainerStyle): super CoreStyle
+        // def 8 (TemplateLineNames assoc): bound <Self::TemplateLineNames>: TemplateLineNames<Self::CustomIdent>
+        // def 9 (new): P: GridContainerStyle + <P as CoreStyle>::CustomIdent = S
+        // def 12 (cyc): <A as Cycle>::X = <B as Cycle>::X, <B as Cycle>::X = <A as Cycle>::X
+        let preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: self_list, b: 1 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_SUPER, neg: false, a: self_iter_item, b: self_lns },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: lns_iter_list, b: 1 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_BOUND, neg: false, a: lns_iter_item, b: ref_tr_s },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: self_list, b: 3 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: self_tln_bound, b: 5 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: p_grid_list, b: 7 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: p_custom_ident, b: s_param },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: a_x, b: b_x },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: b_x, b: a_x },
+        ];
+        let mut w = World {
+            defs,
+            gen_total: vec![0, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1, 1, 2],
+            gen_own: vec![0; 13],
+            pred_first: vec![0, 0, 0, 0, 0, 0, 2, 4, 5, 6, 8, 8, 8],
+            pred_count: vec![0, 0, 0, 0, 0, 2, 2, 1, 1, 2, 0, 0, 2],
+            preds,
+            ..Default::default()
+        };
+        w.trait_tys.insert(1, vec![2]);
+        w.trait_tys.insert(3, vec![4]);
+        w.trait_tys.insert(5, vec![6]);
+        w.trait_tys.insert(7, vec![8]);
+
+        let t1 = tcx.alias(8, &[p_param]);
+        let want_lns = tcx.alias(6, &[t1, s_param]);
+        let want_ref_s = tcx.mk(tk::REF, s_param, 0);
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.env_of_def(9);
+        let sol1 = s.project(2, &[t1], env);
+        assert_eq!(sol1.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol1), want_lns);
+
+        let sol2 = s.project(2, &[want_lns], env);
+        assert_eq!(sol2.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol2), want_ref_s);
+
+        // Mutual projection cycle must keep both equalities intact (not collapse to tautologies).
+        let cyc_clauses = s.env_clauses(12);
+        let a_list = s.tcx.intern_list(&[a_p]);
+        let b_list = s.tcx.intern_list(&[b_p]);
+        assert!(cyc_clauses.contains(&Clause::Proj { item: 11, args: a_list, term: b_x }));
+        assert!(cyc_clauses.contains(&Clause::Proj { item: 11, args: b_list, term: a_x }));
+    }
+
+    /// `core::iter::FlattenCompat<I, U>` regression test: `I: Iterator, I::Item: IntoIterator<IntoIter = U, Item =
+    /// U::Item>, U: Iterator` where `IntoIterator::IntoIter: Iterator<Item = Self::Item>`. Normalizing env clauses
+    /// must NOT rewrite top-level `Self` (`<I::Item as IntoIterator>::IntoIter -> U`) and introduce a cycle
+    /// `<U as Iterator>::Item <-> <I::Item as IntoIterator>::Item`; `<U as Iterator>::Item` must stay `Rigid`.
+    #[test]
+    fn flatten_compat_env_stays_acyclic() {
+        let mut ents = [[0u32; 4]; ty::SELF_PARAM as usize + 1];
+        ents[ty::SELF_PARAM as usize] = [tk::PARAM, 0, 0, tf::HAS_PARAM];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let self_ty = ty::SELF_PARAM;
+        let i_param = tcx.mk(tk::PARAM, 0, 1);
+        let u_param = tcx.mk(tk::PARAM, 1, 2);
+
+        // Defs:
+        // 0 mod, 1 trait Iterator { 2 Item }, 3 trait IntoIterator { 4 Item, 5 IntoIter: Iterator<Item = Self::Item> },
+        // 6 impl FlattenCompat<I, U>
+        let self_into_iter = tcx.alias(5, &[self_ty]);
+        let self_into_item = tcx.alias(4, &[self_ty]);
+        let self_into_iter_list = tcx.intern_list(&[self_into_iter]);
+        let self_into_iter_item = tcx.alias(2, &[self_into_iter]);
+
+        let i_list = tcx.intern_list(&[i_param]);
+        let u_list = tcx.intern_list(&[u_param]);
+        let i_item = tcx.alias(2, &[i_param]);
+        let i_item_list = tcx.intern_list(&[i_item]);
+        let i_item_into_iter = tcx.alias(5, &[i_item]);
+        let i_item_into_item = tcx.alias(4, &[i_item]);
+        let u_item = tcx.alias(2, &[u_param]);
+
+        let def = |kind, parent, name| DefInfo { kind, parent, name, ..Default::default() };
+        let defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 1),
+            def(dk::ASSOC_TY, 1, 2),
+            def(dk::TRAIT, 0, 3),
+            def(dk::ASSOC_TY, 3, 4),
+            def(dk::ASSOC_TY, 3, 5),
+            def(dk::IMPL, 0, 6),
+        ];
+        let preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: self_into_iter_list, b: 1 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_BOUND, neg: false, a: self_into_iter_item, b: self_into_item },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: i_list, b: 1 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: i_item_list, b: 3 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: i_item_into_iter, b: u_param },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: i_item_into_item, b: u_item },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: u_list, b: 1 },
+        ];
+        let mut w = World {
+            defs,
+            gen_total: vec![0, 1, 1, 1, 1, 1, 2],
+            gen_own: vec![0; 7],
+            pred_first: vec![0, 0, 0, 0, 0, 0, 2],
+            pred_count: vec![0, 0, 0, 0, 0, 2, 5],
+            preds,
+            ..Default::default()
+        };
+        w.trait_tys.insert(1, vec![2]);
+        w.trait_tys.insert(3, vec![4, 5]);
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.env_of_def(6);
+        let u_sol = s.project(2, &[u_param], env);
+        assert_eq!(u_sol.ans.status, Status::Rigid);
+        assert_eq!(s.term(&u_sol), u_item);
+
+        let item_sol = s.project(4, &[i_item], env);
+        assert_eq!(item_sol.ans.status, Status::Ok);
+        assert_eq!(s.term(&item_sol), u_item);
     }
 }

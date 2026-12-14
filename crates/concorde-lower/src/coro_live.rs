@@ -257,10 +257,37 @@ impl Fx<'_, '_, '_> {
         self.coro_event(EV_DEADALL, k);
     }
 
+    /// Marks a temporary object extended to `scope` so a later borrow outside an extending context does not attach
+    /// it to its statement instead.
+    pub fn coro_extend_obj(&mut self, pl: Pl, scope: usize) {
+        if let (Base::Obj(o), Some(c)) = (pl.b, self.coro.as_mut())
+            && !c.objs[o as usize].scoped
+        {
+            if !c.super_let {
+                c.scoped.push((o, scope));
+            }
+            c.objs[o as usize].scoped = true;
+        }
+    }
+
     /// The temporary of entry `e` was dropped at the end of its statement: its storage ends (when the entry is all of
     /// its object: a drop ladder's entries are parts of one).
     pub fn coro_temp_end(&mut self, e: &DropEnt) {
         if let Some(o) = self.whole_obj(e) {
+            self.coro_event(EV_DEAD, o);
+        }
+    }
+
+    /// Like `coro_temp_end` for `flush_temps`: skips ending storage when `o` is still owned by an enclosing scope
+    /// or another live drop entry (e.g. a moved local discarded as a statement `x;`).
+    pub fn coro_flush_temp_end(&mut self, e: &DropEnt) {
+        let Some(o) = self.whole_obj(e) else { return };
+        let b = Base::Obj(o);
+        let owned = self.coro.as_ref().is_some_and(|c| c.scoped.iter().any(|&(co, _)| co == o))
+            || self.scopes.iter().flatten().any(|r| r.pl.b == b)
+            || self.temps.iter().any(|r| r.pl.b == b)
+            || self.arg_ents.iter().any(|r| r.pl.b == b);
+        if !owned {
             self.coro_event(EV_DEAD, o);
         }
     }
@@ -293,8 +320,9 @@ impl Fx<'_, '_, '_> {
         let an = Analysis::run(self, &flow, entry)?;
         let shape = Rc::new(an.shape.clone());
         let cty = c.cty;
+        let measuring_self = self.cx.coro.verifying == Some(cty) || self.cx.coro.placeholders.contains(&cty);
         match self.cx.lc.tcx.coro_body.get(&cty) {
-            Some(s) if **s != *shape => {
+            Some(s) if !measuring_self && **s != *shape => {
                 return Err("the coroutine's body saves other locals than its measurement".into());
             }
             Some(_) => {}

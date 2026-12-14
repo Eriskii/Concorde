@@ -178,15 +178,15 @@ pub(crate) fn back(
     {
         eprintln!("[hash] front: {}", concorde_front::digest::body_paths_line(b));
     }
-    let refs = WorldRefs {
-        corpus: &world.corpus,
-        resolved: &world.resolved,
-        ctx: &world.ctx,
-        bodies: world.bodies.as_ref(),
-        merged_old: &world.merged_old,
-    };
-    let facts = &tables.facts;
     let (batch, checked) = {
+        let refs = WorldRefs {
+            corpus: &world.corpus,
+            resolved: &world.resolved,
+            ctx: &world.ctx,
+            bodies: world.bodies.as_ref(),
+            merged_old: &world.merged_old,
+        };
+        let facts = &tables.facts;
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
         let checked = batch.as_mut().ok().map(|b| {
@@ -229,10 +229,15 @@ pub(crate) fn back(
         check_ms,
     } = checked.unwrap();
     p.tcx = new_tcx;
-    if let Some(pre) = &src.pre {
+    // Free prep-only buffers (`PreFlat`, GPU body parser, body leaf-record map, `BodyRes`) right after `co_check` so
+    // they do not overlap with `ModuleBuf` + lowering shards on large multi-hundred-crate builds (e.g. 380-crate Bevy).
+    if let Some(pre) = src.pre.take() {
         let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
         sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
     }
+    drop(src.gpu.take());
+    src.leaf_rec = Default::default();
+    drop(world.bodies.take());
     sc.stage("bodies: parse+expand, flatten, resolve", prep_ms);
     sc.stage_sub("param envs of all defs, overlapped with preparation and the check [cpu, threads]", env_ms);
     for (k, v) in &batch.ms {
@@ -244,6 +249,7 @@ pub(crate) fn back(
     sc.take_batch(&batch);
     sc.prepared = prepared;
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
+    drop(body_kind);
     for &(_, why) in &batch.fails {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
@@ -296,6 +302,7 @@ pub(crate) fn back(
     let typed = ordered.iter().map(|tb| &**tb).zip(&tr.verdicts);
     let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
     let failing = crate::errors::of_build(&places, &p.facts, &p.sworld, &p.tcx, &batch.fails, typed, &own, names);
+    drop(batch);
     if !failing.is_empty() {
         if !cfg.keep_going {
             return Err(crate::errors::report(&failing, &p.facts));
@@ -313,6 +320,7 @@ pub(crate) fn back(
         &dump,
         own,
     );
+    drop(tr);
 
     let t = Instant::now();
     let span_sess = trace::span("back: the session");
@@ -348,6 +356,13 @@ pub(crate) fn back(
     };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
+    let refs = WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: None,
+        merged_old: &world.merged_old,
+    };
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
     let shards = LOWER_SHARDS;
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
@@ -482,9 +497,7 @@ pub(crate) fn back(
     let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
     let teardown = Teardown {
         bodies: keep_alive,
-        leaf_rec: std::mem::take(&mut src.leaf_rec),
         fn_by_tok: std::mem::take(&mut src.fn_by_tok),
-        batch,
     };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })

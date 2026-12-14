@@ -101,6 +101,8 @@ impl Expander {
     /// declarations in them linked.
     pub(crate) fn kill_scan(&mut self, ranges: Vec<(usize, usize)>) {
         let mut ranges = ranges;
+        let mut all_chunks: Vec<(usize, usize)> = vec![];
+        let mut linked_wave = false;
         while !ranges.is_empty() {
             self.dead.resize(self.arena.len(), 0);
             let mut chunks: Vec<(usize, usize)> = vec![];
@@ -135,6 +137,9 @@ impl Expander {
                 self.diags.extend(ds);
                 evs.extend(es);
             }
+            if linked_wave {
+                self.note_linked_uses(&ranges);
+            }
             if any_kills {
                 evs.retain(|&(i, ev)| {
                     self.dead[i as usize] == 0 && (!matches!(ev, Ev::Derive) || self.has_derive(i as usize))
@@ -165,12 +170,16 @@ impl Expander {
                     Ev::Invis => self.arena.head[i as usize] |= crate::arena::F_PAREN_INVISIBLE << 16,
                 }
             }
-            self.attr_scan(&chunks);
+            all_chunks.extend_from_slice(&chunks);
             ranges = std::mem::take(&mut self.linked)
                 .into_iter()
                 .map(|f| (f as usize, self.arena.end(f as usize)))
                 .collect();
+            linked_wave = true;
         }
+        // Scan attribute macros after all reachable submodule files have been linked and cfg-evaluated, so
+        // `resolve_path` / `with_renames` never scans unlinked preloaded files.
+        self.attr_scan(&all_chunks);
     }
 
     /// Compiles the definitions, on the pool if there are enough of them.

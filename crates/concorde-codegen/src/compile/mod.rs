@@ -10,11 +10,11 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 
-use crate::ir::{ModuleBuf, Op, op_bound};
-use crate::macho::build_image_with;
+use crate::ir::{FAR_CALL_WORDS, ModuleBuf, Op, op_bound};
+use crate::macho::build_image_with_far;
 use crate::opcodes::{
-    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_COPYN, OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ,
-    OP_MEMCPY,
+    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_CALL, OP_COPYN, OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ,
+    OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
 };
 use crate::strip::Funcs;
 
@@ -103,6 +103,7 @@ pub struct Backend {
     stencils: GpuBuffer<u8>,
     /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
     stencil_steps: u64,
+    far_threshold: u32,
     scratch: Mutex<Scratch>,
 }
 
@@ -172,13 +173,19 @@ fn count_live_ops(n: usize, fs: &Funcs) -> usize {
     live
 }
 
-/// Fills the 1-bit-per-op `op_live` mask and returns tight live `(bound_words, max_copy)`.
-fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32) {
+#[inline]
+fn is_near_call(op: &Op) -> bool {
+    matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
+}
+
+/// Fills the 1-bit-per-op `op_live` mask and returns tight live `(bound_words, max_copy, near_calls)`.
+fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32, u64) {
     let ops = m.ops();
     let n = ops.len();
     bits.fill(0);
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
+    let mut near_calls = 0u64;
     let mut scan_range = |lo: usize, hi: usize| {
         if lo >= hi {
             return;
@@ -188,6 +195,8 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32) {
             bound_words += op_bound(op) as u64;
             if op.code == OP_COPYN || op.code == OP_MEMCPY {
                 max_copy = max_copy.max(op.b);
+            } else if is_near_call(op) {
+                near_calls += 1;
             }
         }
     };
@@ -198,7 +207,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32]) -> (u64, u32) {
             scan_range(fs.starts[r] as usize, fs.end(r, n) as usize);
         }
     }
-    (bound_words, max_copy)
+    (bound_words, max_copy, near_calls)
 }
 
 #[inline]
@@ -240,14 +249,14 @@ impl CompactMap {
 
 /// Compacts the kept prefix and live functions of `m` into `c_ops[..live_ops]`, remaps function starts into
 /// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, and computes tight
-/// `(bound_words, max_copy)`.
+/// `(bound_words, max_copy, near_calls)`.
 fn compact_live(
     m: &ModuleBuf,
     fs: &Funcs,
     live_ops: usize,
     c_ops: &mut [Op],
     c_func_first: &mut [u32],
-) -> (CompactMap, Vec<u32>, u64, u32) {
+) -> (CompactMap, Vec<u32>, u64, u32, u64) {
     let ops = m.ops();
     let n = ops.len();
     let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n)) as u32;
@@ -276,6 +285,7 @@ fn compact_live(
     let mut c_blocks = Vec::with_capacity(live_ops / 4);
     let mut bound_words = 0u64;
     let mut max_copy = 0u32;
+    let mut near_calls = 0u64;
     for &(lo, hi, clo) in &cmap.spans {
         let len = (hi - lo) as usize;
         let dst = &mut c_ops[clo as usize..clo as usize + len];
@@ -284,6 +294,8 @@ fn compact_live(
             bound_words += op_bound(op) as u64;
             if op.code == OP_COPYN || op.code == OP_MEMCPY {
                 max_copy = max_copy.max(op.b);
+            } else if is_near_call(op) {
+                near_calls += 1;
             } else if let Some(slot) = branch_block_mut(op) {
                 let bid = *slot as usize;
                 if bid >= orig_blocks.len() {
@@ -322,7 +334,7 @@ fn compact_live(
             *dst = if orig_o >= n as u32 { u32::MAX } else { cmap.map_op(orig_o) };
         }
     }
-    (cmap, c_blocks, bound_words, max_copy)
+    (cmap, c_blocks, bound_words, max_copy, near_calls)
 }
 
 impl Backend {
@@ -344,9 +356,21 @@ impl Backend {
         let stencils = ctx.upload_slice(STENCILS)?;
         let stencil_upload_ms = t.elapsed().as_secs_f64() * 1e3;
         Ok((
-            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS), scratch: Mutex::default() },
+            Backend {
+                stencils,
+                stencil_steps: stages::stencil_steps(STENCILS),
+                far_threshold: FAR_CALL_WORDS,
+                scratch: Mutex::default(),
+            },
             SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
         ))
+    }
+
+    /// Code-size threshold (in 32-bit instruction words) at or above which near direct calls (`OP_CALL`/`OP_TAILCALL`
+    /// with `flags & 7 == 0`) are promoted to far `adrp`/`add`/`blr` (`sub = 1`). Defaults to `FAR_CALL_WORDS` (128 MiB).
+    pub fn far_call_threshold(mut self, words: u32) -> Self {
+        self.far_threshold = words.max(1);
+        self
     }
 
     /// Compile `m` into an executable at `path`, keeping every function. One command buffer, one wait.
@@ -383,7 +407,8 @@ impl Backend {
         crate::macho::check_ids(m)?;
         let owned_fs = (strip && m.strip_plan.is_none()).then(|| Funcs::reachable(m));
         let fs = if strip { owned_fs.as_ref().or(m.strip_plan.as_deref()) } else { None };
-        let img = build_image_with(m, &ident, fs, &mut |_, _| {});
+        let may_be_far = m.bound_words >= self.far_threshold as u64;
+        let img = build_image_with_far(m, &ident, fs, may_be_far, &mut |_, _| {});
         if let Some(e) = &img.error {
             return Err(e.clone());
         }
@@ -412,11 +437,11 @@ impl Backend {
             c_block_first: sc_c_block_first,
         } = &mut *sc_guard;
 
-        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy) = if compact {
+        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, near_calls) = if compact {
             let f = fs.unwrap();
             let c_ops_buf = ensure_cap(sc_c_ops, ctx, live_ops)?;
             let c_ffo_buf = ensure_cap(sc_c_func_first, ctx, m.n_funcs.max(1))?;
-            let (cmap, c_blocks, bw, mc) =
+            let (cmap, c_blocks, bw, mc, nc) =
                 compact_live(m, f, live_ops, c_ops_buf.as_mut_slice(), c_ffo_buf.as_mut_slice());
             let nb = c_blocks.len();
             let c_bfo_buf = ensure_cap(sc_c_block_first, ctx, nb.max(1))?;
@@ -424,22 +449,24 @@ impl Backend {
                 c_bfo_buf.as_mut_slice()[..nb].copy_from_slice(&c_blocks);
             }
             let _ = ensure_cap(sc_op_live, ctx, 1)?;
-            (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc)
+            (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, nc)
         } else if let Some(f) = fs {
             let words = n.div_ceil(32).max(1);
             let live_buf = ensure_cap(sc_op_live, ctx, words)?;
-            let (bw, mc) = fill_live_bits(m, f, &mut live_buf.as_mut_slice()[..words]);
-            (None, n, n, m.n_blocks, true, bw, mc)
+            let (bw, mc, nc) = fill_live_bits(m, f, &mut live_buf.as_mut_slice()[..words]);
+            (None, n, n, m.n_blocks, true, bw, mc, nc)
         } else {
-            let mc = m
-                .ops()
-                .iter()
-                .filter(|o| o.code == OP_COPYN || o.code == OP_MEMCPY)
-                .map(|o| o.b)
-                .max()
-                .unwrap_or(0);
+            let mut mc = 0u32;
+            let mut nc = 0u64;
+            for o in m.ops() {
+                if o.code == OP_COPYN || o.code == OP_MEMCPY {
+                    mc = mc.max(o.b);
+                } else if is_near_call(o) {
+                    nc += 1;
+                }
+            }
             let _ = ensure_cap(sc_op_live, ctx, 1)?;
-            (None, n, n, m.n_blocks, false, m.bound_words, mc)
+            (None, n, n, m.n_blocks, false, m.bound_words, mc, nc)
         };
 
         let sizes = ensure_cap(sc_sizes, ctx, n_scan.max(1))?;
@@ -476,6 +503,52 @@ impl Backend {
             )
         };
         tm.buffers_ms = t_buf.elapsed().as_secs_f64() * 1e3;
+
+        // If the module could reach `far_threshold` (128 MiB by default), measure and scan once to check whether
+        // actual `.text` words cross the ARM64 `BL` range and need `sub = 1` far calls (`adrp`/`add`/`blr`, +-4 GiB).
+        // Modules below `far_threshold` stay on the 1-command-buffer fast path with zero extra overhead.
+        let (bound_words, far_calls, pre_measured) = if n_ops > 0 && bound_words >= self.far_threshold as u64 {
+            let probe_ms = stages::measure_scan_worst_ms(n_ops, live_ops);
+            if probe_ms > concorde_gpu::safety::TARGET_MS {
+                let _ = std::fs::remove_file(path);
+                return Err(format!(
+                    "codegen: the module ({n_ops} ops) could take {probe_ms:.0} ms of GPU time in measure+scan, \
+                     over the {} ms limit (docs/GPU-SAFETY.md)",
+                    concorde_gpu::safety::TARGET_MS
+                ));
+            }
+            let ops_ref = if compact { sc_c_ops.as_ref().unwrap() } else { ops_view.as_ref().unwrap_or(&m.ops) };
+            let t_enc = Instant::now();
+            let b = ctx.begin_batch()?;
+            self.encode_measure_scan(
+                ctx,
+                ops_ref,
+                &*sizes,
+                &*op_off,
+                &*total,
+                &*status,
+                sc_op_live.as_ref().unwrap(),
+                n_ops,
+                n_scan,
+                gpu_strip,
+                false,
+                &b,
+            )?;
+            tm.encode_ms += t_enc.elapsed().as_secs_f64() * 1e3;
+            let t_gpu = Instant::now();
+            tm.gpu_busy_ms += b.commit().wait()?;
+            tm.gpu_wall_ms += t_gpu.elapsed().as_secs_f64() * 1e3;
+            let exact = total.as_slice()[0];
+            if exact >= self.far_threshold {
+                total.as_mut_slice()[0] = 0;
+                status.as_mut_slice()[..4].fill(0);
+                (exact as u64 + 2 * near_calls, true, false)
+            } else {
+                (exact as u64, false, true)
+            }
+        } else {
+            (bound_words, false, false)
+        };
 
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64
@@ -556,6 +629,7 @@ impl Backend {
             },
             op_live: sc_op_live.as_ref().unwrap(),
             strip: gpu_strip,
+            far_calls,
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
@@ -573,13 +647,14 @@ impl Backend {
         if zero_words > 0 {
             concorde_gpu::ops::encode_fill_u32(ctx, &b, &bufs.out.reinterpret::<u32>(), zero_words as usize, 0)?;
         }
-        for st in Stage::ALL {
+        let run_stages = if pre_measured { &Stage::ALL[2..] } else { &Stage::ALL[..] };
+        for &st in run_stages {
             self.encode(ctx, m, &bufs, st, &b)?;
         }
-        tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
+        tm.encode_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        tm.gpu_busy_ms = b.commit().wait()?;
-        tm.gpu_wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        tm.gpu_busy_ms += b.commit().wait()?;
+        tm.gpu_wall_ms += t.elapsed().as_secs_f64() * 1e3;
 
         let st = status.as_slice();
         if st[0] != 0 || st[1] != 0 || st[2] != 0 {

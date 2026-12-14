@@ -67,6 +67,11 @@ impl<C: TyCx> LayoutCx<C> {
         self.cache.clear();
     }
 
+    /// Forgets the cached layout of a single type `t`.
+    pub fn remove_cached(&mut self, t: C::Ty) {
+        self.cache.remove(&t);
+    }
+
     pub fn layout_of(&mut self, t: C::Ty) -> R<L> {
         if let Some(r) = self.cache.get(&t) {
             return r.clone();
@@ -155,6 +160,8 @@ impl<C: TyCx> LayoutCx<C> {
                 univariant(&f, &Repr::default(), StructKind::AlwaysSized)?
             }
             Kind::Coroutine(tys, shape) => {
+                let shape = shape
+                    .ok_or_else(|| LayoutError::Unsupported("coroutine whose body has not been measured".into()))?;
                 // Fields: the captures, then the tag (`calc_coro`).
                 let f = self.layouts(&tys)?;
                 crate::calc_coro::coroutine_layout(&f, &shape)?.layout
@@ -256,5 +263,53 @@ fn nonnull(s: Scalar) -> Scalar {
             Scalar::Initialized { value, valid_range: valid_range.with_start(1) }
         }
         u => u,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    struct DummyCx;
+
+    impl TyCx for DummyCx {
+        type Ty = u32;
+        fn kind(&mut self, t: u32) -> Kind<u32> {
+            match t {
+                // 0: unmeasured coroutine
+                0 => Kind::Coroutine(vec![], None),
+                // 1: &mut UnmeasuredCoro
+                1 => Kind::Ref(0),
+                // 2: *const UnmeasuredCoro
+                2 => Kind::RawPtr(0),
+                // 3: Pin<&mut UnmeasuredCoro>
+                3 => Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Struct,
+                    repr: Repr::default(),
+                    variants: vec![vec![1]],
+                    discrs: vec![],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                _ => Kind::Bad("unknown".into()),
+            }
+        }
+        fn text(&mut self, t: u32) -> String {
+            format!("ty#{t}")
+        }
+    }
+
+    #[test]
+    fn pointer_to_unmeasured_coroutine_is_thin_sized_pointer() {
+        let mut cx = LayoutCx::new(DummyCx);
+        for t in [1, 2, 3] {
+            let l = cx.layout_of(t).expect("pointer/Pin to unmeasured coroutine must lay out");
+            assert_eq!(l.size, 8);
+            assert_eq!(l.align, 8);
+            assert!(matches!(l.backend_repr, BackendRepr::Scalar(_)));
+        }
+        let err = cx.layout_of(0).expect_err("by-value unmeasured coroutine must still error");
+        assert!(matches!(err, LayoutError::Unsupported(ref msg) if msg.contains("has not been measured")));
     }
 }

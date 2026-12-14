@@ -185,7 +185,7 @@ impl Tables {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
         ix.resolve_block_uses(&mut uses, dump);
-        let globbed: Vec<u32> = uses.globs.iter().map(|g| g.2).collect();
+        let globbed: Vec<(u32, u32)> = uses.globs.iter().map(|&(o, _, c)| (dump.defs[o as usize].module, c)).collect();
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
     }
@@ -259,7 +259,9 @@ fn tables<
     let (view, pool_words) = (il.view(), il.pool_words());
     // The body records are in `World::bodies` already (else the caller adds them: `records_later`).
     let ready = !records_later;
-    let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.2).collect::<Vec<u32>>();
+    let globbed = |u: &facts_build::BlockUses, d: &Dump<'_>| {
+        u.globs.iter().map(|&(o, _, c)| (d.defs[o as usize].module, c)).collect::<Vec<(u32, u32)>>()
+    };
     let cell = early.as_ref().map(|e| e.0);
     let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
@@ -276,7 +278,7 @@ fn tables<
             if let Some(u) = uses.as_mut() {
                 ix.resolve_block_uses(u, dump.0);
             }
-            let exported = uses.as_ref().map(|u| ix.exported(&globbed(u)));
+            let exported = uses.as_ref().map(|u| ix.exported(&globbed(u, dump.0)));
             (scopes, ix, uses, exported)
         });
         let tcx = sc.spawn(move || {
@@ -481,7 +483,7 @@ fn body_traits(
     dump: &Dump<'_>,
     w: &SWorld,
     uses: &facts_build::BlockUses,
-    exported: &facts_build::Scopes,
+    exported: &concorde_ty::solve_cpu::tcx::FxMap<(u32, u32), Vec<u32>>,
 ) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
     let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> = Default::default();
@@ -500,8 +502,9 @@ fn body_traits(
         }
     }
     let size = dump.c.parsed.ast.size.as_slice();
-    let globbed =
-        uses.globs.iter().flat_map(|&(o, b, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, b, t)));
+    let globbed = uses.globs.iter().flat_map(|&(o, b, c)| {
+        exported.get(&(dump.defs[o as usize].module, c)).into_iter().flatten().map(move |&t| (o, b, t))
+    });
     for (o, blk, t) in uses.traits.iter().copied().chain(globbed) {
         let v = blocks.entry(o).or_default();
         if !v.contains(&(blk, t)) {

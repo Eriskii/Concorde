@@ -309,9 +309,9 @@ pub mod cap {
     /// 84 (6.1x).
     pub const IMP_EMIT: u32 = 1 << 9;
     pub const WIDE_IMP_EMIT: u32 = 1 << 14;
-    /// 127 (4x).
-    pub const SYNTH: u32 = 1 << 9;
-    pub const WIDE_SYNTH: u32 = 1 << 12;
+    /// 127 on std (21 crates); scales with `n_crates * log2(n_ext)` (~5k on 380-crate Bevy).
+    pub const SYNTH: u32 = 1 << 13;
+    pub const WIDE_SYNTH: u32 = 1 << 15;
     /// 1,042, an import's resolution on the final tables (3.9x).
     pub const ROUND: u32 = 1 << 12;
     pub const WIDE_ROUND: u32 = 1 << 14;

@@ -28,12 +28,33 @@ impl Solver<'_> {
         let (fnptr, kind) = match e[0] {
             tk::FN_PTR => (t, None),
             tk::FN_DEF => {
-                let sig = *self.w.ty_of.get(e[1] as usize)?;
-                if sig == 0 || self.tcx.kind(sig) != tk::FN_PTR {
+                let def = e[1];
+                let sig = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
+                let args = self.tcx.list(e[2]).to_vec();
+                if sig != 0 && self.tcx.kind(sig) == tk::FN_PTR {
+                    (self.tcx.subst(sig, &args), None)
+                } else if matches!(self.w.kind(def), dk::VARIANT | dk::STRUCT) {
+                    // Tuple variant (`ConcreteInt::U32`) or tuple struct constructor used as a callable `FN_DEF`.
+                    let mut inputs = Vec::new();
+                    if let Some(fields) = self.w.fields.get(&def) {
+                        inputs.reserve(fields.len());
+                        for &f in fields {
+                            let ft = *self.w.ty_of.get(f as usize)?;
+                            if ft == 0 || ft == crate::consts::UNSET {
+                                return None;
+                            }
+                            inputs.push(self.tcx.subst(ft, &args));
+                        }
+                    }
+                    let adt = if self.w.kind(def) == dk::VARIANT { self.w.parent(def) } else { def };
+                    if adt == crate::consts::NONE {
+                        return None;
+                    }
+                    let output = self.tcx.adt(adt, &args);
+                    return Some(Sig { inputs, output, header: 0, closure_kind: None });
+                } else {
                     return None;
                 }
-                let args = self.tcx.list(e[2]).to_vec();
-                (self.tcx.subst(sig, &args), None)
             }
             tk::CLOSURE => {
                 // A coroutine is not callable.
@@ -54,6 +75,13 @@ impl Solver<'_> {
         }
         let l = self.tcx.list(self.tcx.ent(fnptr)[1]);
         Some(Sig { inputs: l[1..l.len() - 1].to_vec(), output: l[l.len() - 1], header: l[0], closure_kind: kind })
+    }
+
+    /// `(inputs, output)` of a callable type (`FN_PTR`, `FN_DEF` including tuple variant/struct constructors, or
+    /// non-coroutine `CLOSURE`).
+    pub fn fn_sig_io(&mut self, t: u32) -> Option<(Vec<u32>, u32)> {
+        let s = self.fn_sig(t)?;
+        Some((s.inputs, s.output))
     }
 
     /// The last field type of a struct, instantiated with `args_list`, if `adt` is a struct with fields and its tail
@@ -519,5 +547,97 @@ mod tests {
         let pmeta = s.project(4, &[ptr_wrap_os_str], 0);
         assert_eq!(pmeta.ans.status, Status::Ok);
         assert_eq!(s.term(&pmeta), ty::UNIT);
+    }
+
+    /// `naga::proc::constant_evaluator::math` regression: tuple variant (`enum ConcreteInt<const N: usize> { U32([u32; N]) }`)
+    /// and tuple struct (`struct Wrap<T>(T)`) constructors used as `FN_DEF` satisfy `FnOnce` (binding argument
+    /// inference vars) and normalize `FnOnce::Output` to the ADT.
+    #[test]
+    fn tuple_variant_and_struct_ctor_fn_sig_and_fnonce() {
+        use crate::consts::{CONST_TAG, ck};
+        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0];
+        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let u32_ty = ty::UINT0 + 2;
+        let usize_ty = ty::UINT0 + 5;
+        let n_param_const = CONST_TAG | tcx.intern_list(&[ck::PARAM, 0, 0, 0]);
+        let c1_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 1, 0]);
+        let c1_const = CONST_TAG | c1_raw;
+        let arr_u32_n = tcx.mk(tk::ARRAY, u32_ty, n_param_const & !CONST_TAG);
+        let arr_u32_1 = tcx.mk(tk::ARRAY, u32_ty, c1_raw);
+        let t_param = tcx.mk(tk::PARAM, 0, 0);
+
+        // Defs:
+        // 0 mod, 1 trait FnOnce<Args>, 2 assoc_ty FnOnce::Output,
+        // 3 enum ConcreteInt<const N: usize>, 4 variant ConcreteInt::U32, 5 field 0 ([u32; N]),
+        // 6 struct Wrap<T>, 7 field 0 (T).
+        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        let defs = vec![
+            def(dk::MOD, NONE),
+            def(dk::TRAIT, 0),
+            def(dk::ASSOC_TY, 1),
+            def(dk::ENUM, 0),
+            def(dk::VARIANT, 3),
+            def(dk::FIELD, 4),
+            def(dk::STRUCT, 0),
+            def(dk::FIELD, 6),
+        ];
+        let n = defs.len();
+        let mut lang = vec![0u8; n];
+        lang[1] = lk::FN_ONCE as u8;
+        lang[2] = lk::FN_ONCE_OUTPUT as u8;
+        let mut ty_of = vec![0u32; n];
+        ty_of[5] = arr_u32_n;
+        ty_of[7] = t_param;
+        let mut gen_total = vec![0u32; n];
+        gen_total[1] = 2;
+        gen_total[2] = 2;
+        gen_total[3] = 1;
+        gen_total[4] = 1;
+        gen_total[6] = 1;
+        let mut w = World {
+            defs,
+            gen_total,
+            gen_own: vec![0; n],
+            lang,
+            ty_of,
+            pred_first: vec![0; n],
+            pred_count: vec![0; n],
+            ..Default::default()
+        };
+        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
+        w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+        w.fields.insert(3, vec![4]);
+        w.fields.insert(4, vec![5]);
+        w.fields.insert(6, vec![7]);
+
+        let u32_ctor_args = tcx.intern_list(&[c1_const]);
+        let fn_def_variant = tcx.mk(tk::FN_DEF, 4, u32_ctor_args);
+        let concrete_int_1 = tcx.adt(3, &[c1_const]);
+
+        let wrap_args = tcx.intern_list(&[u32_ty]);
+        let fn_def_struct = tcx.mk(tk::FN_DEF, 6, wrap_args);
+        let wrap_u32 = tcx.adt(6, &[u32_ty]);
+
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.fn_sig_io(fn_def_variant), Some((vec![arr_u32_1], concrete_int_1)));
+        assert_eq!(s.fn_sig_io(fn_def_struct), Some((vec![u32_ty], wrap_u32)));
+
+        let elem_v = s.tcx.infer(10, 0);
+        let arr_v_1 = s.tcx.mk(tk::ARRAY, elem_v, c1_raw);
+        let arg_tup = s.tcx.tuple(&[arr_v_1]);
+        let sol = s.eval(1, &[fn_def_variant, arg_tup], 0);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.bindings(&sol), vec![(10, u32_ty)]);
+
+        let out = s.project(2, &[fn_def_variant, arg_tup], 0);
+        assert_eq!(out.ans.status, Status::Ok);
+        assert_eq!(s.term(&out), concrete_int_1);
+
+        let wrap_arg_tup = s.tcx.tuple(&[u32_ty]);
+        let wout = s.project(2, &[fn_def_struct, wrap_arg_tup], 0);
+        assert_eq!(wout.ans.status, Status::Ok);
+        assert_eq!(s.term(&wout), wrap_u32);
     }
 }

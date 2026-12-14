@@ -177,8 +177,10 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
     uint rest = c.pflags[p] & PF_REST_MASK;
     uint ch = node + 1u;
     bool qself = (flags_of(h) & A_F_QSELF) != 0u;
+    uint qnode = NONE;
     uint qkid = NONE;
     if (qself && ch < end) {
+        qnode = ch;
         qkid = kid_w(c, ch);
         ch += c.size[ch];
     }
@@ -231,7 +233,29 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
     uint name_seg = nth_seg(c, ch, end, nseg - 1u);
     uint name = (name_seg == NONE) ? NONE : c.payload[name_seg];
     uint tdef = NONE;
-    if (qself) {
+    bool uqself = qself && c.payload[node] == 0u;
+    if (uqself) {
+        // Unqualified `<Q>::Assoc` (e.g. `<Self>::Unsigned` from macro `$float:ty` expansion): unwrap any `TY_PAREN`
+        // layers around `Q` and dispatch through the same shorthand rules as `Self::Assoc` / `T::Assoc`.
+        uint qinner = qnode;
+        for (uint up = 0u; up < 8u && qinner != NONE && kind_of(c.head[qinner]) == K_TY_PAREN; up++) {
+            uint c2 = qinner + 1u, e2 = qinner + c.size[qinner], next = NONE;
+            for (uint f2 = 0u; c2 < e2 && next == NONE; c2 += c.size[c2]) {
+                FUEL_STEP(c.nt.fu, f2, KIDS_TY);
+                if (is_ty_kind(kind_of(c.head[c2]))) next = c2;
+            }
+            qinner = next;
+        }
+        if (qinner != NONE && kind_of(c.head[qinner]) == K_TY_PATH && (flags_of(c.head[qinner]) & A_F_QSELF) == 0u) {
+            uint qp = c.ppos[qinner];
+            if (qp != NONE && (c.pflags[qp] & PF_REST_MASK) == 0u) {
+                res = c.pres[qp];
+                cls = res_class(res);
+                pay = res_payload(res);
+            }
+        }
+    }
+    if (qself && !uqself) {
         if (qkid == NONE) { info.z = 3u; return info; }
         uint ntrait = c.payload[node];
         uint tseg = nth_seg(c, ch, end, ntrait == 0u ? 0u : ntrait - 1u);
@@ -259,7 +283,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
             for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
         }
     } else {
-        if (rest != 1u || nseg < 2u) { info.z = 5u; return info; }
+        if (rest != 1u || (!uqself && nseg < 2u) || (uqself && nseg != 1u)) { info.z = 5u; return info; }
         if (cls == RC_DEF && (c.nt.d0[pay].y & 0xFFu) == DK_TY_PARAM) {
             uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
                                           RC_DEF, c.nt.d0[pay].x, name, hops, nh, item);
@@ -271,6 +295,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
             item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, pay, name, hops, nh);
             if (item != NONE) {
                 mode = 4u;
+                tdef = pay;
             } else {
                 uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
                                               RC_SELF_TY_PARAM, NONE, name, hops, nh, item);

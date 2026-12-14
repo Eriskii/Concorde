@@ -79,6 +79,7 @@ impl Chk<'_> {
         if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_PROJ == 0 {
             return t;
         }
+        self.set_body_krate(bi);
         let env = self.bi[bi].env;
         let sol = self.s.normalize(t, env);
         match sol.ans.status {
@@ -136,6 +137,7 @@ impl Chk<'_> {
         if let Some(&c) = self.cap_copy.get(&(bi as u32, t)) {
             return c;
         }
+        self.set_body_krate(bi);
         let tr = self.f.lookup("core::marker::Copy");
         let env = self.bi[bi].env;
         let c = tr != u32::MAX && self.s.eval(tr, &[t], env).ans.status == Status::Ok;
@@ -145,6 +147,7 @@ impl Chk<'_> {
 
     /// `t: UseCloned` (ergonomic_clones: `x.use` and `use ||` captures clone such a value).
     pub fn is_use_cloned(&mut self, bi: usize, t: u32) -> bool {
+        self.set_body_krate(bi);
         let tr = self.f.lookup("core::clone::UseCloned");
         let env = self.bi[bi].env;
         tr != u32::MAX && self.s.eval(tr, &[t], env).ans.status == Status::Ok
@@ -154,6 +157,7 @@ impl Chk<'_> {
         if self.kind(t) != tk::ADT {
             return false;
         }
+        self.set_body_krate(bi);
         let tr = self.f.lookup("core::ops::drop::Drop");
         let env = self.bi[bi].env;
         tr != u32::MAX && self.s.eval(tr, &[t], env).ans.status == Status::Ok

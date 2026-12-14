@@ -92,6 +92,22 @@ impl Body {
         self.old.push(NONE);
         n
     }
+    pub fn truncate(&mut self, len: usize) {
+        self.tok.truncate(len);
+        self.kind.truncate(len);
+        self.flags.truncate(len);
+        self.payload.truncate(len);
+        self.size.truncate(len);
+        self.parent.truncate(len);
+        self.span.truncate(len);
+        self.res.truncate(len);
+        self.rest.truncate(len);
+        self.lit.truncate(len);
+        self.suffix.truncate(len);
+        self.litval.truncate(len);
+        self.alias.truncate(len);
+        self.old.truncate(len);
+    }
     pub fn end(&self, n: u32) -> u32 {
         n + self.size[n as usize]
     }

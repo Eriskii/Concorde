@@ -125,6 +125,10 @@ impl Fx<'_, '_, '_> {
             crate::expr::St::Vl(v, t) => {
                 let tl = self.tl(t)?;
                 let p = self.v_place(v, &tl);
+                if extend {
+                    let si = self.scopes.len() - 1;
+                    self.coro_extend_obj(p, si);
+                }
                 let mut own = None;
                 if self.cx.needs_drop(t) {
                     let saved = std::mem::replace(&mut self.extending, extend);

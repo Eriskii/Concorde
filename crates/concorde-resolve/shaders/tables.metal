@@ -116,11 +116,13 @@ inline uint def_of_node(device const uint* dnode, uint n_defs, uint node, thread
 }
 
 inline uint crate_of_node(device const uint4* crates, uint n_crates, uint node, thread RFuel& ovf) {
-    for (uint c = 0; c < n_crates; c++) {
+    uint lo = 0u, hi = n_crates;
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         if (!rtake(ovf, false)) break;
-        if (node >= crates[c].y && node < crates[c].z) return c;
+        uint mid = (lo + hi) >> 1;
+        if (node >= crates[mid].z) lo = mid + 1u; else hi = mid;
     }
-    return NONE;
+    return (lo < n_crates && node >= crates[lo].y && node < crates[lo].z) ? lo : NONE;
 }
 
 // ---- containers and visibility ---------------------------------------------------------------------------------
@@ -237,10 +239,8 @@ inline uint scope_def_of(
 ) {
     if (pn == NONE) return NONE;
     if (kind_of(head[pn]) == K_FILE) {
-        for (uint c = 0; c < n_crates; c++) {
-            if (!rtake(ovf, false)) return NONE;
-            if (crates[c].x == pn) return def_of_node(dnode, n_defs, pn, ovf);
-        }
+        uint c = crate_of_node(crates, n_crates, pn, ovf);
+        if (c != NONE && crates[c].x == pn) return def_of_node(dnode, n_defs, pn, ovf);
         uint j = lower_bound_u32(mf_file, n_mf, pn, ovf);
         return (j < n_mf && mf_file[j] == pn) ? def_of_node(dnode, n_defs, mf_decl[j], ovf) : NONE;
     }

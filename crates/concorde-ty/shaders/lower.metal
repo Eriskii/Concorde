@@ -336,10 +336,10 @@ kernel void ty_step_a(
             uint res = (p == NONE) ? 0u : pres[p];
             uint pf = (p == NONE) ? 0u : pflags[p];
             uint rest = pf & PF_REST_MASK;
-            if (res == 0u || res_class(res) == RC_ERR || (pf & PF_UNRESOLVED) != 0u) { set_out(s, TY_ERROR); break; }
+            uint mode = info.x >> 28;
+            if (mode == 0u && (res == 0u || res_class(res) == RC_ERR || (pf & PF_UNRESOLVED) != 0u)) { set_out(s, TY_ERROR); break; }
             uint cls = res_class(res);
             uint pay = res_payload(res);
-            uint mode = info.x >> 28;
             if (info.z == 8u) {
                 // A bare trait object (`bare_trait_kids`): the DYN list of OP_DYN with this trait as the principal, no
                 // auto traits; kids = the trait's `info.y` arguments, then the binding terms.
@@ -416,7 +416,7 @@ kernel void ty_step_a(
                     kp = own_t;
                 } else {
                     if (mode == 4u) {
-                        list = gident[d0[pay].x];
+                        list = gident[d0[info.w].x];
                     } else {
                         list = out[w + wkids[kid0]];
                         kp = 1u;

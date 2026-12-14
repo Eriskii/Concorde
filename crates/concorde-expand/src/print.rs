@@ -87,7 +87,7 @@ pub fn tokens_to_string(t: &Toks, src: &Source, syms: &Symbols, lo: usize, hi: u
     let mut s = String::new();
     let mut prev: Option<usize> = None;
     for i in lo..hi {
-        if t.flags[i] & F_INVIS != 0 {
+        if t.flags[i] & F_INVIS != 0 || t.kind[i] == kind::DOC {
             continue;
         }
         if let Some(p) = prev
@@ -135,7 +135,7 @@ pub fn push_token(s: &mut String, t: &Toks, src: &Source, syms: &Symbols, i: usi
 pub fn normalized(t: &Toks, src: &Source, syms: &Symbols, lo: usize, hi: usize) -> String {
     let mut s = String::new();
     for i in lo..hi {
-        if t.flags[i] & F_INVIS != 0 {
+        if t.flags[i] & F_INVIS != 0 || t.kind[i] == kind::DOC {
             continue;
         }
         let glued = i > lo && t.kind[i] == kind::PUNCT && t.kind[i - 1] == kind::PUNCT && t.flags[i - 1] & F_JOINT != 0;

@@ -295,7 +295,25 @@ impl Solver<'_> {
             }
             res.get(&(a, b)).copied().unwrap_or(false) && !res.get(&(b, a)).copied().unwrap_or(false)
         };
-        let drop: Vec<u32> = impls.iter().copied().filter(|&b| impls.iter().any(|&a| spec(self, a, b))).collect();
+        // An impl `a` can specialize and drop a more general impl `b` only when `a` actually holds (`Status::Ok`)
+        // without constraining goal inference variables beyond what `b` also constrained (`aa.binds == 0` or
+        // `aa.binds == ba.binds`): otherwise `Vec<u8, Global>: SpecExtend<u8, ?0>` drops the general `I: Iterator`
+        // impl in favor of the `Status::Ambig` `IntoIter<T, A2>` impl and hijacks `?0` to `IntoIter<u8, _>`.
+        let ans_of = |id: u32| -> Option<Answer> {
+            alive.iter().find(|(c, _)| c.kind == CandKind::Impl && c.id == id).and_then(|(_, e)| *e)
+        };
+        let can_drop = |a: u32, b: u32| -> bool {
+            let Some(aa) = ans_of(a) else { return true };
+            if aa.status != Status::Ok {
+                return false;
+            }
+            aa.binds == 0 || ans_of(b).is_some_and(|ba| aa.binds == ba.binds)
+        };
+        let drop: Vec<u32> = impls
+            .iter()
+            .copied()
+            .filter(|&b| impls.iter().any(|&a| can_drop(a, b) && spec(self, a, b)))
+            .collect();
         alive.retain(|(c, _)| !(c.kind == CandKind::Impl && drop.contains(&c.id)));
         true
     }

@@ -85,13 +85,16 @@ kernel void cg_emit(
     device const ulong* L           [[buffer(5)]],
     device uint*        file        [[buffer(6)]],
     device atomic_uint* status      [[buffer(7)]],
-    constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = strip (0 or 1)
+    constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: far_calls)
     device const uint*  op_live     [[buffer(9)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= counts.x) return;
-    if (counts.w != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
+    if ((counts.w & 1u) != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
     Op op = ops[gid];
+    if ((counts.w & 2u) != 0u && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
+        op.flags |= 1u;
+    }
     uint w0 = op_off[gid];
     device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
     ulong pc0 = L[LF_TEXT_VM] + 4ul * w0;

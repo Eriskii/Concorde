@@ -202,6 +202,16 @@ impl Chk<'_> {
                 let (pa, pb) = (self.ent(a)[1], self.ent(b)[1]);
                 self.fits(pa, pb, 0)
             }
+            (tk::REF, tk::PTR_CONST) | (tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
+                let (pa, pb) = (self.ent(a)[1], self.ent(b)[1]);
+                let (pa, pb) = (self.shallow(pa), self.shallow(pb));
+                self.fits(pa, pb, 0)
+                    || (self.kind(pa) == tk::ARRAY && self.kind(pb) == tk::SLICE && {
+                        let (ea, eb) = (self.ent(pa)[1], self.ent(pb)[1]);
+                        self.fits(ea, eb, 0)
+                    })
+                    || (self.kind(pb) == tk::DYN && self.kind(pa) != tk::DYN)
+            }
             (tk::ADT, tk::ADT) if self.ent(a)[1] == self.ent(b)[1] => {
                 let (la, lb) = (self.list(self.ent(a)[2]), self.list(self.ent(b)[2]));
                 match (la.first(), lb.first()) {
@@ -259,5 +269,147 @@ impl Chk<'_> {
         self.s.tcx.kids(a, &mut ka);
         self.s.tcx.kids(b, &mut kb);
         ka.len() == kb.len() && ka.iter().zip(&kb).all(|(&x, &y)| self.fits(x, y, depth + 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Chk, Lang};
+    use crate::exec::Verdict;
+    use crate::facts::Facts;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::DefInfo;
+    use concorde_ty::solve_cpu::{Solver, Tcx, World};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `rustix::backend::event::syscalls::select`:
+    /// `if c { &x } else { null() }` (without outer type annotation) must LUB-coerce `&u32` and `*const ?T`
+    /// to `*const u32` so `null()`'s `?T` resolves to `u32` instead of leaking `*const _`.
+    #[test]
+    fn if_arms_ref_and_null_ptr_coerce_to_const_ptr() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
+        let param_t = tcx.mk(tk::PARAM, 0, 0);
+        let ptr_t = tcx.mk(tk::PTR_CONST, param_t, 0);
+        let null_list = tcx.intern_list(&[0, ptr_t]);
+        let null_sig = tcx.mk(tk::FN_PTR, null_list, 0);
+        let test_list = tcx.intern_list(&[0, ty::BOOL, u32_ty, ty::UNIT]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=fn null<T>() -> *const T, 2=fn test(c: bool, x: u32)
+        let n_defs = 3usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 1;
+        w.gen_own[1] = 1;
+        w.ty_of[1] = null_sig;
+        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 1, node: 0 };
+        w.ty_of[2] = test_sig;
+
+        let f = Facts {
+            syms: vec!["null".into(), "test".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+
+        // Build AST for `fn test(c: bool, x: u32) { if c { &x } else { null() }; }`.
+        let mut b = Body { def: 2, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
+        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
+        close(&mut b, p0_pat);
+        close(&mut b, p0);
+        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
+        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
+        close(&mut b, p1_pat);
+        close(&mut b, p1);
+        close(&mut b, params_n);
+
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
+        let if_n = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, stmt);
+        let cond_n = push(&mut b, k::E_PATH, 0, 0, if_n);
+        b.res[cond_n as usize] = res::make(res::LOCAL, p0_pat);
+        close(&mut b, cond_n);
+        let then_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
+        let then_st = push(&mut b, k::STMT_EXPR, 0, 0, then_blk);
+        let ref_n = push(&mut b, k::E_REF, 0, 0, then_st);
+        let x_n = push(&mut b, k::E_PATH, 0, 0, ref_n);
+        b.res[x_n as usize] = res::make(res::LOCAL, p1_pat);
+        close(&mut b, x_n);
+        close(&mut b, ref_n);
+        close(&mut b, then_st);
+        close(&mut b, then_blk);
+        let else_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
+        let else_st = push(&mut b, k::STMT_EXPR, 0, 0, else_blk);
+        let null_call = push(&mut b, k::E_CALL, 0, 0, else_st);
+        let null_path = push(&mut b, k::E_PATH, 0, 0, null_call);
+        b.res[null_path as usize] = res::make(res::DEF, 1);
+        close(&mut b, null_path);
+        close(&mut b, null_call);
+        close(&mut b, else_st);
+        close(&mut b, else_blk);
+        close(&mut b, if_n);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(typed[0].ty[if_n as usize], ptr_u32, "`if` must coerce to `*const u32`");
+        assert_eq!(typed[0].ty[null_call as usize], ptr_u32, "`null()` must infer `*const u32`");
     }
 }

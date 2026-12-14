@@ -314,6 +314,7 @@ impl Expander {
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
         // round's outputs, so no copy sits in the range parsed below. Compute each live call's `Call` metadata once.
+        let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
         let mut call_meta: Vec<Option<Call>> = Vec::with_capacity(calls.len());
         for &node in &calls {
@@ -326,7 +327,7 @@ impl Expander {
                 continue;
             };
             call_meta.push(Some(call));
-            if !self.has_docs(call.args.0, call.args.1) {
+            if (held_from != u16::MAX && self.crate_of(node) >= held_from) || !self.has_docs(call.args.0, call.args.1) {
                 continue;
             }
             let Some(m) = self.resolve_call(node) else { continue };

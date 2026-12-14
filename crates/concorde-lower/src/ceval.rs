@@ -64,8 +64,23 @@ pub struct Scratch {
 /// scratch module and an interpreter stack). A deeper one is evaluated from the outermost's explicit stack instead.
 const NEST: usize = 8;
 
-/// A scratch module's capacity.
+/// A scratch module's capacity (grown on demand if a huge const or coroutine measurement overflows).
 const SCRATCH_CAPS: Caps = Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 };
+
+fn is_cap_panic(p: &Box<dyn std::any::Any + Send>) -> bool {
+    p.downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| p.downcast_ref::<&str>().copied())
+        .is_some_and(|s| s.contains("capacity") && s.contains("exceeded"))
+}
+
+fn scratch_caps_scaled(scale: usize) -> Caps {
+    Caps {
+        ops: SCRATCH_CAPS.ops * scale,
+        funcs: SCRATCH_CAPS.funcs * scale,
+        blocks: SCRATCH_CAPS.blocks * scale,
+    }
+}
 
 impl Scratch {
     /// `n` scratch modules and interpreter stacks made ahead (`crate::Ahead`, while the bodies are checked), with the
@@ -338,38 +353,51 @@ impl Cx<'_> {
     /// Lowers instance `key` alone into a scratch module and discards it (whatever it declares, queues or logs stays
     /// there): measuring a function's lowering (`coro.rs`, a coroutine's body area).
     pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
-        let mut m = match self.ceval.modules.pop() {
-            Some(m) => m,
-            None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
-        };
-        // It unwinds as the program does (`worklist.rs` gives a program that links std a personality): landing pads
-        // take frame slots.
-        if self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some() {
-            m.personality = Some((concorde_codegen::ir::FuncId(0), 0));
+        for scale in [1usize, 4, 16] {
+            let mut m = if scale == 1 {
+                match self.ceval.modules.pop() {
+                    Some(m) => m,
+                    None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
+                }
+            } else {
+                ModuleBuf::new(self.prov.refs.ctx, scratch_caps_scaled(scale))?
+            };
+            // It unwinds as the program does (`worklist.rs` gives a program that links std a personality): landing pads
+            // take frame slots.
+            if self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some() {
+                m.personality = Some((concorde_codegen::ir::FuncId(0), 0));
+            }
+            let mut st = ModState::default();
+            self.swap_state(&mut st);
+            let owners = self.owners.take();
+            let prior = self.prior.take();
+            let refs = self.refs.take();
+            let deferred = self.deferred.take();
+            let cur_fn = self.cur_fn;
+            // A function being lowered again with a narrow-slot pool (`Fx::lower_key`) must not give the measured one a pool.
+            let reserve = std::mem::take(&mut self.small_reserve);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let f = self.func_id(&mut m, key.clone());
+                Fx::lower_key(self, &mut m, &key, f)
+            }));
+            self.small_reserve = reserve;
+            self.cur_fn = cur_fn;
+            self.deferred = deferred;
+            self.owners = owners;
+            self.prior = prior;
+            self.refs = refs;
+            self.swap_state(&mut st);
+            m.personality = None;
+            if scale == 1 {
+                self.ceval.modules.push(recycle(m));
+            }
+            match r {
+                Ok(res) => return res,
+                Err(p) if scale < 16 && is_cap_panic(&p) => continue,
+                Err(p) => std::panic::resume_unwind(p),
+            }
         }
-        let mut st = ModState::default();
-        self.swap_state(&mut st);
-        let owners = self.owners.take();
-        let prior = self.prior.take();
-        let refs = self.refs.take();
-        let deferred = self.deferred.take();
-        let cur_fn = self.cur_fn;
-        // A function being lowered again with a narrow-slot pool (`Fx::lower_key`) must not give the measured one a pool.
-        let reserve = std::mem::take(&mut self.small_reserve);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let f = self.func_id(&mut m, key.clone());
-            Fx::lower_key(self, &mut m, &key, f)
-        }));
-        self.small_reserve = reserve;
-        self.cur_fn = cur_fn;
-        self.deferred = deferred;
-        self.owners = owners;
-        self.prior = prior;
-        self.refs = refs;
-        self.swap_state(&mut st);
-        m.personality = None;
-        self.ceval.modules.push(recycle(m));
-        r.unwrap_or_else(|p| std::panic::resume_unwind(p))
+        unreachable!()
     }
 
     /// The value of const instance `key` of type `t`. The outermost evaluation keeps an explicit stack: when a nested
@@ -486,33 +514,53 @@ impl Cx<'_> {
             return Err(NEEDED.into());
         }
         let tl = self.tl(t)?;
-        let mut m = match self.ceval.modules.pop() {
-            Some(m) => m,
-            None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
-        };
-        let mut st = ModState::default();
-        self.swap_state(&mut st);
-        // The scratch module lowers everything the run calls itself: no other shard's copy exists in it, and its
-        // references are not the program's (`refs.rs`).
-        let owners = self.owners.take();
-        let prior = self.prior.take();
-        let refs = self.refs.take();
-        self.const_active.push(ckey.clone());
-        let mode = std::mem::replace(&mut self.ceval.mode, true);
-        // (What the scratch module addresses is not what the function being lowered addresses.)
-        let static_refs = self.static_refs.len();
-        // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
         let key_s = key.clone();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key, &tl)));
-        self.ceval.mode = mode;
-        self.static_refs.truncate(static_refs);
-        self.const_active.pop();
-        self.owners = owners;
-        self.prior = prior;
-        self.refs = refs;
-        self.swap_state(&mut st);
-        self.ceval.modules.push(recycle(m));
-        let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
+        let mut r = None;
+        for scale in [1usize, 4, 16] {
+            let mut m = if scale == 1 {
+                match self.ceval.modules.pop() {
+                    Some(m) => m,
+                    None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
+                }
+            } else {
+                ModuleBuf::new(self.prov.refs.ctx, scratch_caps_scaled(scale))?
+            };
+            let mut st = ModState::default();
+            self.swap_state(&mut st);
+            // The scratch module lowers everything the run calls itself: no other shard's copy exists in it, and its
+            // references are not the program's (`refs.rs`).
+            let owners = self.owners.take();
+            let prior = self.prior.take();
+            let refs = self.refs.take();
+            self.const_active.push(ckey.clone());
+            let mode = std::mem::replace(&mut self.ceval.mode, true);
+            let reserve = std::mem::take(&mut self.small_reserve);
+            // (What the scratch module addresses is not what the function being lowered addresses.)
+            let static_refs = self.static_refs.len();
+            // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
+            let attempt =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key.clone(), &tl)));
+            self.small_reserve = reserve;
+            self.ceval.mode = mode;
+            self.static_refs.truncate(static_refs);
+            self.const_active.pop();
+            self.owners = owners;
+            self.prior = prior;
+            self.refs = refs;
+            self.swap_state(&mut st);
+            if scale == 1 {
+                self.ceval.modules.push(recycle(m));
+            }
+            match attempt {
+                Ok(res) => {
+                    r = Some(res);
+                    break;
+                }
+                Err(p) if scale < 16 && is_cap_panic(&p) => continue,
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+        let r = r.unwrap();
         // (Stopped for a const evaluated first: not a failure.)
         if self.ceval.need.is_some() {
             return Err(NEEDED.into());
@@ -975,10 +1023,17 @@ impl Cx<'_> {
             }
             match self.tcx().kind(t) {
                 concorde_ty::consts::tk::ADT => {}
-                concorde_ty::consts::tk::TUPLE | concorde_ty::consts::tk::ARRAY => {
+                concorde_ty::consts::tk::TUPLE | concorde_ty::consts::tk::ARRAY | concorde_ty::consts::tk::SLICE => {
                     let mut kids = vec![];
                     self.tcx().kids(t, &mut kids);
                     stack.extend(kids);
+                    continue;
+                }
+                concorde_ty::consts::tk::CLOSURE => {
+                    let e = self.ent(t);
+                    if let Some(&ups) = self.tcx().list(e[2]).last() {
+                        stack.push(ups);
+                    }
                     continue;
                 }
                 _ => continue,

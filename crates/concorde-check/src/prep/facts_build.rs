@@ -4,7 +4,7 @@ use crate::ast::{NONE, k};
 use crate::facts::Facts;
 use concorde_cpu::FxSet;
 use concorde_resolve::Resolved;
-use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res};
+use concorde_resolve::consts::{ABSENT, NS_TYPE, PUBLIC, dk, imp, res, slot};
 use concorde_resolve::harness::Corpus;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
@@ -656,35 +656,66 @@ pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
 /// Module container -> traits in scope there (`Facts::scope_traits`).
 pub type Scopes = FxMap<u32, Vec<u32>>;
 
-/// Every module that holds a fn: the modules `Facts::scope_traits` covers (the demand-driven path: any body may be
-/// asked for later).
+/// Whether a def of kind `kind` can own a checked body, initializer, discriminant or signature anon const.
+fn has_checked_body_or_const(kind: u32) -> bool {
+    matches!(
+        kind,
+        dk::FN
+            | dk::ASSOC_FN
+            | dk::CONST
+            | dk::ASSOC_CONST
+            | dk::STATIC
+            | dk::VARIANT
+            | dk::STRUCT
+            | dk::ENUM
+            | dk::UNION
+            | dk::TY_ALIAS
+            | dk::FIELD
+            | dk::IMPL
+            | dk::TRAIT
+    )
+}
+
+/// Every module that holds a fn, const, static, variant or type-level item (which may host checked bodies or signature
+/// anon consts): the modules `Facts::scope_traits` covers (the demand-driven path: any body may be asked for later).
 pub fn fn_modules(d: &Dump<'_>) -> FxSet<u32> {
-    d.defs.iter().filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE).map(|x| x.module).collect()
+    fn_modules_of(&d.defs)
+}
+
+fn fn_modules_of(defs: &[concorde_resolve::output::Def]) -> FxSet<u32> {
+    defs.iter().filter(|x| has_checked_body_or_const(x.kind) && x.module != NONE).map(|x| x.module).collect()
 }
 
 /// What the traits in scope are made of, from the resolver's tables: each container's explicit trait entries and glob
-/// targets, each crate's `#[prelude_import]` target, each module's crate. Built before the body records exist; the
-/// traits that the glob `use`s of blocks bring (`exported`) are read from it once they do.
+/// targets (with their visibility), each crate's `#[prelude_import]` target, each module's crate and parent chain.
+/// Built before the body records exist; the traits that the glob `use`s of blocks bring (`exported`) are read from it
+/// once they do.
 pub struct ScopeIndex {
-    explicit: FxMap<u32, Vec<u32>>,
+    /// Container -> `(trait_def, vis)` for explicit trait / trait-alias entries.
+    explicit: FxMap<u32, Vec<(u32, u32)>>,
     /// `(container, name) -> def` for `NS_TYPE` entries naming modules or traits (resolving block-local `use` aliases).
     type_entries: FxMap<(u32, u32), u32>,
-    globs: FxMap<u32, Vec<u32>>,
+    /// Container -> `(target_cidx, vis)` for glob imports.
+    globs: FxMap<u32, Vec<(u32, u32)>>,
     prelude: FxMap<u32, u32>,
     crate_of_module: FxMap<u32, u32>,
+    /// Crate -> root container index.
+    crate_root: FxMap<u32, u32>,
+    /// Container index -> enclosing module container index (`NONE` for crate roots).
+    cont_parent: Vec<u32>,
 }
 
 impl ScopeIndex {
     pub fn new(r: &Resolved, d: &Dump<'_>) -> ScopeIndex {
-        let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
+        let mut explicit: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
         let mut type_entries: FxMap<(u32, u32), u32> = FxMap::default();
-        for (c, ns, name, rs, _vis) in r.entries() {
+        for (c, ns, name, rs, vis) in r.entries() {
             if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
                 let dd = res::payload(rs);
                 // A trait alias brings the traits it names (`Chk::new` puts them in scope).
                 if let Some(def) = d.defs.get(dd as usize) {
                     if matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS) {
-                        explicit.entry(c).or_default().push(dd);
+                        explicit.entry(c).or_default().push((dd, vis));
                     }
                     if matches!(def.kind, dk::MOD | dk::TRAIT | dk::TRAIT_ALIAS) {
                         type_entries.insert((c, name), dd);
@@ -692,7 +723,7 @@ impl ScopeIndex {
                 }
             }
         }
-        let mut globs: FxMap<u32, Vec<u32>> = FxMap::default();
+        let mut globs: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
         let mut prelude: FxMap<u32, u32> = FxMap::default();
         for im in r.imports() {
             if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
@@ -702,12 +733,16 @@ impl ScopeIndex {
             if im.flags & imp::PRELUDE != 0 {
                 prelude.insert(im.krate, target);
             } else {
-                globs.entry(im.module).or_default().push(target);
+                globs.entry(im.module).or_default().push((target, im.vis));
             }
         }
         let crate_of_module: FxMap<u32, u32> =
             d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
-        ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module }
+        let crate_root: FxMap<u32, u32> =
+            d.defs.iter().filter(|x| x.cidx != NONE && x.parent == NONE).map(|x| (x.krate, x.cidx)).collect();
+        let n_conts = r.n(slot::CONTS);
+        let cont_parent: Vec<u32> = r.cinfo.as_slice()[..n_conts].iter().map(|x| x[1]).collect();
+        ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module, crate_root, cont_parent }
     }
 
     /// Looks up `name` in container `c` (and transitively through its glob imports) in the type namespace.
@@ -718,7 +753,7 @@ impl ScopeIndex {
         if let Some(&dd) = self.type_entries.get(&(c, name)) {
             return Some(dd);
         }
-        for &g in self.globs.get(&c).into_iter().flatten() {
+        for &(g, _) in self.globs.get(&c).into_iter().flatten() {
             if let Some(dd) = self.lookup_type(g, name, seen) {
                 return Some(dd);
             }
@@ -821,14 +856,42 @@ impl ScopeIndex {
         }
     }
 
-    /// Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
-    fn visible(&self, c: u32, seen: &mut FxSet<u32>, out: &mut Vec<u32>) {
-        if !seen.insert(c) {
+    /// Whether visibility `vis` (`PUBLIC` or restricting container) is accessible from module `from` (`NONE` matches
+    /// `PUBLIC` only).
+    fn accessible(&self, vis: u32, from: u32) -> bool {
+        if vis == PUBLIC {
+            return true;
+        }
+        let mut cur = from;
+        for _ in 0..64 {
+            if cur == NONE {
+                return false;
+            }
+            if cur == vis {
+                return true;
+            }
+            cur = self.cont_parent.get(cur as usize).copied().unwrap_or(NONE);
+        }
+        false
+    }
+
+    /// Traits in container `c` visible to module `from` (reached through container `via`; `via == from` at the root):
+    /// explicit entries and glob targets whose visibility permits both `from` and `via`, preventing private `use`s in
+    /// sibling modules from leaking through `pub use sibling::*` (e.g. `bevy_pbr::render::mesh`'s private
+    /// `use RelationshipSourceCollection;` leaking into `bevy_pbr::render::light` via `pub use mesh::*`).
+    fn visible(&self, c: u32, via: u32, from: u32, seen: &mut FxSet<(u32, u32)>, out: &mut Vec<u32>) {
+        if !seen.insert((c, via)) {
             return;
         }
-        out.extend(self.explicit.get(&c).into_iter().flatten().copied());
-        for &g in self.globs.get(&c).into_iter().flatten() {
-            self.visible(g, seen, out);
+        for &(dd, vis) in self.explicit.get(&c).into_iter().flatten() {
+            if self.accessible(vis, from) && (via == from || self.accessible(vis, via)) {
+                out.push(dd);
+            }
+        }
+        for &(g, gvis) in self.globs.get(&c).into_iter().flatten() {
+            if self.accessible(gvis, from) && (via == from || self.accessible(gvis, via)) {
+                self.visible(g, c, from, seen, out);
+            }
         }
     }
 
@@ -837,25 +900,26 @@ impl ScopeIndex {
     pub fn modules(&self, want: FxSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
         let [core_prelude, std_prelude] = preludes;
         let mut seen = FxSet::default();
-        let mut collect_one = |c: u32| {
+        let mut collect_one = |c: u32, from: u32| {
             let mut v = Vec::new();
             seen.clear();
-            self.visible(c, &mut seen, &mut v);
+            self.visible(c, from, from, &mut seen, &mut v);
             v.sort_unstable();
             v.dedup();
             v
         };
-        let core_pre = core_prelude.map(&mut collect_one);
-        let std_pre = std_prelude.map(&mut collect_one);
+        let core_pre = core_prelude.map(|p| collect_one(p, NONE));
+        let std_pre = std_prelude.map(|p| collect_one(p, NONE));
         let mut crate_pre: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(self.prelude.len(), Default::default());
         for (&kr, &p) in &self.prelude {
-            crate_pre.insert(kr, collect_one(p));
+            let root = self.crate_root.get(&kr).copied().unwrap_or(NONE);
+            crate_pre.insert(kr, collect_one(p, root));
         }
         let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
         for m in want {
             let mut set: Vec<u32> = Vec::with_capacity(64);
             seen.clear();
-            self.visible(m, &mut seen, &mut set);
+            self.visible(m, m, m, &mut seen, &mut set);
             if let Some(&kr) = self.crate_of_module.get(&m) {
                 if let Some(p) = crate_pre.get(&kr) {
                     set.extend_from_slice(p);
@@ -873,20 +937,20 @@ impl ScopeIndex {
         out
     }
 
-    /// The traits a glob import of each container of `globbed` brings (its own names and its globs', no prelude).
-    pub fn exported(&self, globbed: &[u32]) -> Scopes {
-        let mut exported = Scopes::with_capacity_and_hasher(globbed.len(), Default::default());
+    /// The traits a block-local glob import `(from_module, target_cidx)` brings (visible from `from_module`, no prelude).
+    pub fn exported(&self, globbed: &[(u32, u32)]) -> FxMap<(u32, u32), Vec<u32>> {
+        let mut exported = FxMap::with_capacity_and_hasher(globbed.len(), Default::default());
         let mut seen = FxSet::default();
-        for &c in globbed {
-            if exported.contains_key(&c) {
+        for &(from, c) in globbed {
+            if exported.contains_key(&(from, c)) {
                 continue;
             }
             let mut set: Vec<u32> = vec![];
             seen.clear();
-            self.visible(c, &mut seen, &mut set);
+            self.visible(c, from, from, &mut seen, &mut set);
             set.sort_unstable();
             set.dedup();
-            exported.insert(c, set);
+            exported.insert((from, c), set);
         }
         exported
     }
@@ -1042,4 +1106,101 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
         out.unresolved.extend(p.unresolved);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for `bevy_pbr::render::light::remove_light_view_entities`:
+    /// `mesh` has private `use RelationshipSourceCollection;` and private `use secret_prelude::*;`,
+    /// `render` has `pub use mesh::*;`, crate root has `pub use render::*;`, and `light` has `use crate::*;`.
+    /// `light` must see `mesh`'s `pub` / `pub(super)` / `pub(crate)` traits without leaking `mesh`'s private
+    /// trait imports, while `mesh` and `mesh::tests` (`use super::*;`) still see them.
+    #[test]
+    fn scope_index_respects_visibility_across_glob_reexports() {
+        // Containers: 0=crate root, 1=render, 2=mesh, 3=light, 4=secret_prelude, 5=mesh::tests
+        let cont_parent = vec![NONE, 0, 1, 1, NONE, 2];
+        let mut explicit: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
+        explicit.insert(
+            2,
+            vec![
+                (100, 2),      // private `use RelationshipSourceCollection;`
+                (102, PUBLIC), // `pub trait PubMeshTrait`
+                (103, 1),      // `pub(super) trait SuperMeshTrait`
+                (104, 0),      // `pub(crate) trait CrateMeshTrait`
+            ],
+        );
+        explicit.insert(4, vec![(101, PUBLIC)]); // `pub trait SecretTrait`
+
+        let mut globs: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
+        globs.insert(0, vec![(1, PUBLIC)]); // `pub use render::*;`
+        globs.insert(1, vec![(2, PUBLIC)]); // `pub use mesh::*;`
+        globs.insert(2, vec![(4, 2)]); // private `use secret_prelude::*;`
+        globs.insert(3, vec![(0, 3)]); // private `use crate::*;` in `light`
+        globs.insert(5, vec![(2, 5)]); // private `use super::*;` in `mesh::tests`
+
+        let ix = ScopeIndex {
+            explicit,
+            type_entries: FxMap::default(),
+            globs,
+            prelude: FxMap::default(),
+            crate_of_module: FxMap::default(),
+            crate_root: FxMap::default(),
+            cont_parent,
+        };
+
+        let visible_in = |m: u32| -> Vec<u32> {
+            let mut seen = FxSet::default();
+            let mut v = Vec::new();
+            ix.visible(m, m, m, &mut seen, &mut v);
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+
+        // Sibling `light` sees pub / pub(super) / pub(crate) traits from `mesh`, NOT private `use`s.
+        assert_eq!(visible_in(3), vec![102, 103, 104]);
+        // `mesh` itself and child `mesh::tests` (`use super::*;`) see everything in `mesh`.
+        assert_eq!(visible_in(2), vec![100, 101, 102, 103, 104]);
+        assert_eq!(visible_in(5), vec![100, 101, 102, 103, 104]);
+
+        // Block-local globs respect the caller's module visibility too.
+        let exp = ix.exported(&[(3, 2), (5, 2)]);
+        assert_eq!(exp.get(&(3, 2)), Some(&vec![102, 103, 104]));
+        assert_eq!(exp.get(&(5, 2)), Some(&vec![100, 101, 102, 103, 104]));
+    }
+
+    /// Regression for `naga::keywords::wgsl::RESERVED_SET`: a module with only `static`/`const`/type items
+    /// (zero `fn` items) must still be included in `fn_modules` so its traits/prelude are in `Facts::scope_traits`.
+    #[test]
+    fn fn_modules_includes_const_static_and_type_modules() {
+        let mk = |kind: u32, module: u32| concorde_resolve::output::Def {
+            id: 0,
+            node: 0,
+            kind,
+            attrs: 0,
+            name: 0,
+            parent: NONE,
+            module,
+            cidx: NONE,
+            krate: 0,
+            vis: PUBLIC,
+        };
+        let defs = vec![
+            mk(dk::MOD, 0),
+            mk(dk::STATIC, 1),
+            mk(dk::CONST, 2),
+            mk(dk::VARIANT, 3),
+            mk(dk::STRUCT, 4),
+            mk(dk::FN, 5),
+            mk(dk::EXTERN_CRATE, 6),
+        ];
+        let mods = fn_modules_of(&defs);
+        for m in [1, 2, 3, 4, 5] {
+            assert!(mods.contains(&m), "module {m} must be in fn_modules");
+        }
+        assert!(!mods.contains(&0), "MOD-only container 0 should not be added");
+        assert!(!mods.contains(&6), "EXTERN_CRATE-only container 6 should not be added");
+    }
 }

@@ -411,17 +411,28 @@ impl Rw<'_, '_> {
         {
             return new;
         }
-        // A non-generic type alias the header lowering expanded (sha2's `state: consts::State512` with `type State512 =
-        // [u64; STATE_LEN]`): the alias's own type, whose anonymous consts were rewritten first (`anon_consts`).
+        // A type alias the header lowering expanded (`type State512 = [u64; STATE_LEN]` or generic
+        // `type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>`): the alias's own type, whose anonymous
+        // consts were rewritten first (`anon_consts`), instantiated with the use site's arguments and defaults.
         if d.kind(n) == k::TY_PATH
             && let Some(rs) = self.paths.get(n)
             && res::class(rs) == res::DEF
             && self.w.kind(res::payload(rs)) == dk::TY_ALIAS
-            && self.w.gen_total[res::payload(rs) as usize] == 0
         {
-            let at = self.w.ty_of[res::payload(rs) as usize];
-            if at != 0 && at != t && !has_candidate(tcx, at) {
-                return at;
+            let alias = res::payload(rs);
+            let at = self.w.ty_of[alias as usize];
+            if at != 0 && !has_candidate(tcx, at) {
+                let ng = self.w.gen_total[alias as usize] as usize;
+                if ng == 0 {
+                    if at != t {
+                        return at;
+                    }
+                } else if let Some(sub) = self.subst_alias_node(tcx, alias, at, n, ng)
+                    && sub != t
+                    && !has_candidate(tcx, sub)
+                {
+                    return sub;
+                }
             }
         }
         let syn: Vec<u32> = match (tcx.kind(t), d.kind(n)) {
@@ -473,6 +484,63 @@ impl Rw<'_, '_> {
         }
         if new == kids { t } else { tcx.rebuild(t, &new) }
     }
+
+    /// Instantiates a rewritten generic type alias `alias` (`ty_of == at`, `ng > 0` params) at use-site path `n` by
+    /// rewriting its explicit type/const arguments and completing any omitted trailing default parameters.
+    fn subst_alias_node(&mut self, tcx: &mut Tcx, alias: u32, at: u32, n: u32, ng: usize) -> Option<u32> {
+        let d = self.d;
+        let seg = d.children(n).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG)?;
+        let written: Vec<u32> = d
+            .children(seg)
+            .into_iter()
+            .filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING))
+            .collect();
+        if written.len() > ng {
+            return None;
+        }
+        let mut explicit = Vec::with_capacity(written.len());
+        for m in written {
+            let c = d.out_of(m)?;
+            let v = match self.leaf(tcx, c, m) {
+                Some(x) => x,
+                None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
+                None => c,
+            };
+            explicit.push(v);
+        }
+        subst_alias(tcx, self.facts, alias, at, ng, &explicit)
+    }
+}
+
+/// Completes omitted default parameters of `alias` (`ng` total) after `explicit` and substitutes into `at`.
+fn subst_alias(
+    tcx: &mut Tcx,
+    facts: &crate::facts::Facts,
+    alias: u32,
+    at: u32,
+    ng: usize,
+    explicit: &[u32],
+) -> Option<u32> {
+    if explicit.len() > ng {
+        return None;
+    }
+    let mut args = Vec::with_capacity(ng);
+    args.extend_from_slice(explicit);
+    for i in explicit.len()..ng {
+        let pd = facts.param_defs.get(&alias).and_then(|v| {
+            v.iter().find(|&&d| facts.param_index.get(&d) == Some(&(i as u32))).copied()
+        });
+        let dt = pd.and_then(|d| facts.param_default.get(&d).copied())?;
+        if dt & CONST_TAG != 0 {
+            if is_expr(tcx, dt) {
+                return None;
+            }
+        } else if has_candidate(tcx, dt) {
+            return None;
+        }
+        args.push(tcx.subst(dt, &args));
+    }
+    Some(tcx.subst(at, &args))
 }
 
 /// The associated type `name` of trait `tr` (arguments `targs`) or of one of its supertraits: the item and its trait's
@@ -845,5 +913,69 @@ fn opaque_bound_consts(
             w.preds[i].a = a;
             w.preds[i].b = b;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::consts::{tf, ty};
+    use concorde_ty::interner::TyView;
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `wgpu_core::command::render` (`type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>`):
+    /// generic type aliases whose body was rewritten to hold `ck::UNEVAL` must substitute use-site arguments (and any
+    /// omitted default parameters) cleanly into the rewritten alias body.
+    #[test]
+    fn generic_type_alias_substitutes_rewritten_const_and_default() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let attach_ty = tcx.mk(tk::ADT, 1, empty); // RenderAttachment
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 1);
+        let max_const = CONST_TAG | tcx.intern_list(&[ck::UNEVAL, 10, 0, CONST_ITEM]);
+        // `type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>`
+        let av_body_args = tcx.intern_list(&[p0, max_const]);
+        let av_body = tcx.mk(tk::ADT, 2, av_body_args);
+        let expected_args = tcx.intern_list(&[attach_ty, max_const]);
+        let expected = tcx.mk(tk::ADT, 2, expected_args);
+
+        let mut facts = crate::facts::Facts::default();
+        let got = subst_alias(&mut tcx, &facts, 3, av_body, 1, &[attach_ty]);
+        assert_eq!(got, Some(expected));
+        assert!(!has_candidate(&tcx, got.unwrap()));
+
+        // Generic alias with an omitted trailing default parameter: `type WithDefault<T, U = ()> = Pair<T, U, MAX>`
+        let pair_body_args = tcx.intern_list(&[p0, p1, max_const]);
+        let pair_body = tcx.mk(tk::ADT, 4, pair_body_args);
+        let expected_pair_args = tcx.intern_list(&[attach_ty, ty::UNIT, max_const]);
+        let expected_pair = tcx.mk(tk::ADT, 4, expected_pair_args);
+        facts.param_defs.insert(5, vec![6, 7]);
+        facts.param_index.insert(6, 0);
+        facts.param_index.insert(7, 1);
+        facts.param_default.insert(7, ty::UNIT);
+
+        let got_def = subst_alias(&mut tcx, &facts, 5, pair_body, 2, &[attach_ty]);
+        assert_eq!(got_def, Some(expected_pair));
+        assert!(!has_candidate(&tcx, got_def.unwrap()));
     }
 }

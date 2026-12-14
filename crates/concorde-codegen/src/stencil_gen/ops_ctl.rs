@@ -114,6 +114,12 @@ pub fn define(g: &mut Gen) {
     let mut a = Asm::new();
     a.bl_hole(S_FUNC_A);
     g.def(OP_CALL, TY_I64, 0, a);
+    // Far direct call (sub 1, reach +-4 GiB): used when `.text` >= 128 MiB (`FAR_CALL_WORDS`).
+    let mut a = Asm::new();
+    a.adrp_hole(16, S_FUNC_A);
+    a.add_hole(true, 16, 16, false, K_PAGEOFF0, S_FUNC_A);
+    a.blr(16);
+    g.def(OP_CALL, TY_I64, 1, a);
     let mut a = Asm::new();
     a.ld(3, Ext::Zero, 16, SP, S_A);
     a.blr(16);
@@ -130,6 +136,14 @@ pub fn define(g: &mut Gen) {
     a.pop_frame();
     a.b_hole(S_FUNC_A);
     g.def(OP_TAILCALL, TY_I64, 0, a);
+    // Far direct tail call (sub 1, reach +-4 GiB).
+    let mut a = Asm::new();
+    a.mov_sp_from(SP, FP);
+    a.pop_frame();
+    a.adrp_hole(16, S_FUNC_A);
+    a.add_hole(true, 16, 16, false, K_PAGEOFF0, S_FUNC_A);
+    a.br(16);
+    g.def(OP_TAILCALL, TY_I64, 1, a);
     let mut a = Asm::new();
     a.ld(3, Ext::Zero, 16, SP, S_A);
     a.mov_sp_from(SP, FP);

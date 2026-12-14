@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use concorde_cpu::shared_pool;
 
 use crate::cpu::par_chunks;
-use crate::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
+use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound, with_far_call};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
@@ -131,13 +131,13 @@ pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
 
 /// The LSDA of the function of ops `s..e`, at offset 0 (record positions relative to it). Its last call site ends at op
 /// `end`, where the function ends in the image (the next function the image keeps, `strip.rs`).
-fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
+fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32, may_be_far: bool) -> Lsda {
     // Call sites: (first op, landing pad word of `Op::b`).
     let mut sites: Vec<(u32, u32)> = Vec::new();
     let mut bound = 0u64;
     for i in s..e {
         let op = &ops[i as usize];
-        bound += op_bound(op) as u64;
+        bound += op_bound(&with_far_call(*op, may_be_far)) as u64;
         if is_call(op.code) && sites.last().is_none_or(|x| x.1 != op.b) {
             sites.push((i, op.b));
         }
@@ -174,6 +174,10 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32) -> Lsda {
 /// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it), for the functions
 /// `funcs` keeps (`strip.rs`).
 pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
+    plan_with_far(m, base, pers_at, funcs, m.bound_words >= FAR_CALL_WORDS as u64)
+}
+
+pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs, may_be_far: bool) -> Plan {
     let ops = m.ops();
     let n = ops.len() as u32;
     let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
@@ -219,7 +223,7 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
     let built: Vec<Mutex<Lsda>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
     par_chunks(shared_pool(), lsda_funcs.len(), 64, &|lo, hi| {
         for (slot, &fi) in built[lo..hi].iter().zip(&lsda_funcs[lo..hi]) {
-            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi), kept_end[fi]);
+            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi), kept_end[fi], may_be_far);
         }
     });
     let mut lsda = Vec::new();

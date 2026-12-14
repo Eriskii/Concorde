@@ -93,8 +93,14 @@ impl Chk<'_> {
             );
             args.extend_from_slice(&all[1..]);
             for ab in b.children(seg).filter(|&c| b.kind[c as usize] == k::ASSOC_BINDING).collect::<Vec<_>>() {
-                if b.fl(ab) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) != 0 {
+                if b.fl(ab) & k::F_ASSOC_BOUND != 0 {
                     continue;
+                }
+                if b.fl(ab) & k::F_HAS_ARGS != 0 {
+                    let ga = b.children(ab).find(|&c| b.kind[c as usize] == k::GENERIC_ARGS);
+                    if ga.is_some_and(|g| b.children(g).any(|c| b.kind[c as usize] != k::LIFETIME)) {
+                        continue;
+                    }
                 }
                 let Some(tn) = b.children(ab).last() else { continue };
                 let term = self.lower_ty(bi, tn);

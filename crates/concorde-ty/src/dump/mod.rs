@@ -131,7 +131,9 @@ impl<'a> Dump<'a> {
         if let Some(p) = self.paths.lock().unwrap().get(&d) {
             return p.clone();
         }
-        let def = self.defs[d as usize];
+        let Some(&def) = self.defs.get(d as usize) else {
+            return format!("{{def#{d}}}");
+        };
         let p = if let Some(o) = self.path_override.get(&d) {
             o.clone()
         } else {
@@ -151,7 +153,7 @@ impl<'a> Dump<'a> {
     /// Ordinal of an impl, foreign mod or field among its parent's children of that kind, in def order (a tuple
     /// field's index).
     fn ordinal(&self, d: u32) -> usize {
-        self.ordinals[d as usize] as usize
+        self.ordinals.get(d as usize).copied().unwrap_or(0) as usize
     }
 }
 
@@ -165,16 +167,18 @@ impl Names for Dump<'_> {
     }
 
     fn def_name(&self, def: u32) -> String {
-        let d = self.defs[def as usize];
-        self.sym(d.name)
+        self.defs.get(def as usize).map_or_else(|| format!("{{def#{def}}}"), |d| self.sym(d.name))
     }
 
     fn parent_def(&self, def: u32) -> u32 {
-        self.defs[def as usize].parent
+        self.defs.get(def as usize).map_or(NONE, |d| d.parent)
     }
 
     fn generics_count(&self, def: u32) -> usize {
-        let n = self.defs[def as usize].node as usize;
-        self.l.ginfo.as_slice()[n][2] as usize
+        let Some(d) = self.defs.get(def as usize) else {
+            return 0;
+        };
+        let ginfo = self.l.ginfo.as_slice();
+        ginfo.get(d.node as usize).map_or(0, |g| g[2] as usize)
     }
 }

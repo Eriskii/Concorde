@@ -468,8 +468,13 @@ impl Fx<'_, '_, '_> {
 
     pub fn return_expr(&mut self, n: u32) -> R<V> {
         let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
-            let size = self.tl(self.ret_ty)?.size;
-            let dst = self.ret_place()?.filter(|&d| !self.parts_in(d, size));
+            let dst = match self.ret_place()? {
+                Some(d) => {
+                    let size = self.tl(self.ret_ty)?.size;
+                    (!self.parts_in(d, size)).then_some(d)
+                }
+                None => None,
+            };
             let (v, t) = self.expr_dest(self.kids(n)[0], dst)?;
             Some((v, t))
         } else {
@@ -615,7 +620,9 @@ impl Fx<'_, '_, '_> {
                 self.goto(brk);
             }
             None => {
-                let ret = self.ret_ty;
+                // Inside a coroutine body, `self.ret_ty` is the state wrapper (`Poll<Ret>` / `CoroutineState<Y, Ret>`),
+                // while `emit_return` (`coro_complete`) takes the coroutine's logical output `c.value_ty` (`Ret`).
+                let ret = if self.in_coro() { self.coro.as_ref().unwrap().value_ty } else { self.ret_ty };
                 let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
                 self.emit_return(Some((rr, ret)))?;
             }

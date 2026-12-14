@@ -96,10 +96,15 @@ impl Infer {
         }
     }
 
-    pub fn fresh(&mut self, tcx: &mut Tcx, class: u8) -> u32 {
+    pub fn fresh_var(&mut self, class: u8) -> u32 {
         let v = self.ivar.len() as u32;
         self.ivar.push(UNSET);
         self.class.push(class);
+        v
+    }
+
+    pub fn fresh(&mut self, tcx: &mut Tcx, class: u8) -> u32 {
+        let v = self.fresh_var(class);
         tcx.infer(v, class as u32)
     }
 

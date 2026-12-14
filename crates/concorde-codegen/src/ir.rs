@@ -304,11 +304,31 @@ impl ModuleBuf {
     }
 }
 
+/// Code-size threshold (in 32-bit instruction words = 128 MiB) at or above which ARM64 `BL`/`B` (`K_B26`, +-128 MiB)
+/// can no longer reach across `.text` and near direct calls (`OP_CALL`/`OP_TAILCALL` with `flags & 7 == 0`) are
+/// promoted to far `adrp`/`add x16` + `blr`/`br x16` (`sub = 1`, +-4 GiB).
+pub const FAR_CALL_WORDS: u32 = 1 << 25;
+
+/// Returns `op` with `sub = 1` (far call) when `far_calls` is true and `op` is a near direct call (`OP_CALL` or
+/// `OP_TAILCALL` with `flags & 7 == 0`).
+#[inline]
+pub fn with_far_call(mut op: Op, far_calls: bool) -> Op {
+    if far_calls && matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0 {
+        op.flags |= 1;
+    }
+    op
+}
+
 /// Upper bound on the words op `op` emits (`bound_words`).
+/// Near direct calls (`OP_CALL`/`OP_TAILCALL` with `flags & 7 == 0`) keep their near stencil widths (1 / 3 words) so
+/// `< 128 MiB` binaries preserve identical bounds and LSDA `uleb128` widths; back ends add `+2` words per promoted call
+/// when far-call promotion activates (`FAR_CALL_WORDS`).
 pub fn op_bound(op: &Op) -> u32 {
     match op.code {
         OP_CONST => 5,
         OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
+        OP_CALL if (op.flags & 7) == 0 => 1,
+        OP_TAILCALL if (op.flags & 7) == 0 => 3,
         c => MAX_WORDS[c as usize] as u32,
     }
 }

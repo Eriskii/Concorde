@@ -193,7 +193,7 @@ pub struct Expander {
     pub env_sealed: Vec<u16>,
     /// `use` leaves that rename (`use std::unreachable as never;`), by crate and new name, over the arena as far as it
     /// was scanned: where a macro name no definition has is looked up (`scope.rs`, `renamed`).
-    pub(crate) renames: std::sync::Mutex<scope::Renames>,
+    pub(crate) renames: std::sync::RwLock<scope::Renames>,
     root_crate: concorde_cpu::FxMap<u32, u16>,
     pub(crate) crate_by_name: concorde_cpu::FxMap<String, u16>,
     by_name: concorde_cpu::FxMap<u32, Vec<u32>>,

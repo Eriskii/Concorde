@@ -143,6 +143,23 @@ pub(crate) fn shard_caps(base_funcs: usize, n: usize) -> Caps {
     }
 }
 
+/// Root-count threshold above which per-shard virtual capacities scale up for multi-hundred-crate graphs (e.g. 380-crate
+/// Bevy); `std` (~15k roots) stays at lean `SHARD_*` so `Ahead::make` pre-allocated shard modules are reused with zero
+/// overhead.
+const LARGE_GRAPH_ROOTS: usize = 1 << 15;
+
+/// Per-shard module capacity scaled to shard count `n` and total root count `n_roots`.
+pub(crate) fn shard_caps_for(base_funcs: usize, n: usize, n_roots: usize) -> Caps {
+    let mut c = shard_caps(base_funcs, n);
+    if n_roots > LARGE_GRAPH_ROOTS {
+        let scale = n_roots.div_ceil(LARGE_GRAPH_ROOTS).next_power_of_two().clamp(1, 8);
+        c.ops = c.ops.max(SHARD_OPS * scale);
+        c.blocks = c.blocks.max(SHARD_BLOCKS * scale);
+        c.funcs = c.funcs.max(base_funcs + SHARD_FUNCS * scale.min(4));
+    }
+    c
+}
+
 /// Tree fanout when growing the persistent shard worker pool, and each worker thread's stack (64 MiB).
 const FAN: usize = 4;
 const SHARD_STACK: usize = 64 << 20;
@@ -440,8 +457,9 @@ pub(crate) fn run<'a>(
     drop(span);
     let n = opts.shards.min(opts.threads).max(1);
     let owners = RootIndex::of(&opts.roots);
-    // Each shard's module: the base's functions plus room for its share (scaled for small `n`); made ahead when it fits.
-    let caps = shard_caps(base.funcs, n);
+    // Each shard's module: the base's functions plus room for its share (scaled for small `n` and large multi-hundred-
+    // crate graphs); made ahead when it fits.
+    let caps = shard_caps_for(base.funcs, n, opts.roots.len());
     ahead.retain(|m| {
         m.func_first_op.len() >= caps.funcs && m.ops.len() >= caps.ops && m.block_first_op.len() >= caps.blocks
     });
@@ -613,5 +631,33 @@ impl Fault {
             }
             std::thread::park_timeout(std::time::Duration::from_micros(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_caps_scales_for_large_graphs_without_changing_std() {
+        let std_caps = shard_caps_for(1024, 16, 15_000);
+        assert_eq!(std_caps.ops, SHARD_OPS);
+        assert_eq!(std_caps.blocks, SHARD_BLOCKS);
+        assert_eq!(std_caps.funcs, 1024 + SHARD_FUNCS);
+
+        let med = shard_caps_for(1024, 16, 60_000);
+        assert_eq!(med.ops, SHARD_OPS * 2);
+        assert_eq!(med.blocks, SHARD_BLOCKS * 2);
+        assert_eq!(med.funcs, 1024 + SHARD_FUNCS * 2);
+
+        let bevy = shard_caps_for(4096, 16, 120_000);
+        assert_eq!(bevy.ops, SHARD_OPS * 4);
+        assert_eq!(bevy.blocks, SHARD_BLOCKS * 4);
+        assert_eq!(bevy.funcs, 4096 + SHARD_FUNCS * 4);
+
+        let huge = shard_caps_for(4096, 16, 400_000);
+        assert_eq!(huge.ops, SHARD_OPS * 8);
+        assert_eq!(huge.blocks, SHARD_BLOCKS * 8);
+        assert_eq!(huge.funcs, 4096 + SHARD_FUNCS * 4);
     }
 }

@@ -163,21 +163,9 @@ impl Chk<'_> {
 }
 
 impl Chk<'_> {
-    /// A source unsized to a `dyn` decides what the object needs of it. A closure unsized to `dyn Fn*(A) -> R`: the
-    /// object type is the closure's expected signature (rustc deduces it from the expected type), so selecting
-    /// `closure: Unsize<dyn ..>` binds the parameter and return types. Any other source that still has inference
-    /// variables (`[{integer}; 2]` as `dyn Foo`) gets the object's principal trait as an obligation, as rustc's
-    /// `Unsize` selection registers it, so the impl decides the variables (`impl Foo for [u8; 2]`).
-    pub fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
-        if self.kind(from) == tk::CLOSURE {
-            let tr = self.f.lookup("core::marker::Unsize");
-            if tr != u32::MAX {
-                self.use_eval = true;
-                let _ = self.solve_trait(bi, tr, &[from, to], true);
-                self.use_eval = false;
-            }
-            return;
-        }
+    /// Registers the projection bindings `<from as owner>::item == term` of `dyn` object `to` (including supertrait
+    /// bindings like `dyn ConditionalSendFuture<Output = T>` where `Output` belongs to `Future`).
+    fn push_dyn_binds(&mut self, bi: usize, from: u32, to: u32) {
         if self.kind(to) != tk::DYN {
             return;
         }
@@ -190,7 +178,7 @@ impl Chk<'_> {
         // source's projection (rustc's `Unsize` selection registers `<Src as Trait>::Item == _`), and so is a source
         // that still holds one (`Box::new(vec![1, 2].into_iter())` as `Box<dyn DoubleEndedIterator<Item = isize>>`
         // makes the literals `isize`). The item may belong to a supertrait without parameters of its own
-        // (`dyn DoubleEndedIterator<Item = _>`).
+        // (`dyn DoubleEndedIterator<Item = _>`, `dyn ConditionalSendFuture<Output = Result<T, E>>`).
         let from_open = self.has_vars(from);
         for i in parts.binds.clone().step_by(2) {
             let (item, term) = (l[i], l[i + 1]);
@@ -215,6 +203,42 @@ impl Chk<'_> {
             let alias = self.s.tcx.alias(item, &alias_args);
             self.push_proj(bi, alias, term);
         }
+    }
+
+    /// A source unsized to a `dyn` decides what the object needs of it. A closure unsized to `dyn Fn*(A) -> R`: the
+    /// object type is the closure's expected signature (rustc deduces it from the expected type), so selecting
+    /// `closure: Unsize<dyn ..>` binds the parameter and return types. Any other source that still has inference
+    /// variables (`[{integer}; 2]` as `dyn Foo`) gets the object's principal trait as an obligation, as rustc's
+    /// `Unsize` selection registers it, so the impl decides the variables (`impl Foo for [u8; 2]`).
+    pub fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
+        if self.kind(from) == tk::CLOSURE {
+            let tr = self.f.lookup("core::marker::Unsize");
+            let st = if tr != u32::MAX {
+                self.use_eval = true;
+                let st = self.solve_trait(bi, tr, &[from, to], true);
+                self.use_eval = false;
+                st
+            } else {
+                Status::Err
+            };
+            // A coroutine (`async move { ... }`) or closure unsized to a subtrait object like
+            // `dyn ConditionalSendFuture<Output = Result<T, E>>` may not prove `Send`/subtrait bounds before capture
+            // analysis settles, so `solve_trait(Unsize)` drops its bindings; still register the object's projection
+            // bounds (`<coro as Future>::Output == Result<T, E>`) so the body's return type is inferred.
+            if st != Status::Ok || self.s.tcx.coro_of(from).is_some() {
+                self.push_dyn_binds(bi, from, to);
+            }
+            return;
+        }
+        if self.kind(to) != tk::DYN {
+            return;
+        }
+        let l = self.list(self.ent(to)[1]);
+        let parts = dyn_parts(&l);
+        if parts.principal == NONE || parts.principal == 0 {
+            return;
+        }
+        self.push_dyn_binds(bi, from, to);
         // The object's own arguments may be what is still open (`Box::new(F)` as `Box<dyn X<?T>>`, with `impl X<isize>
         // for F`): the obligation decides them too, const arguments included (`&true` as `&dyn Traitor<?N>` with `impl
         // Traitor<2> for bool` makes `N` 2).
@@ -256,5 +280,149 @@ impl Chk<'_> {
             todo.extend_from_slice(&kids);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Chk, Lang, cm, pk};
+    use crate::facts::Facts;
+    use concorde_resolve::consts::dk;
+    use concorde_ty::consts::{coro, tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::consts::{LANG, lk};
+    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
+    use concorde_ty::solve_cpu::{Solver, Tcx, World};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `bevy_asset::loader::{impl#0}::load`:
+    /// `Pin<Box<async move { Ok(x.into()) }>> -> Pin<Box<dyn SubFuture<Output = Result<Foo, Bar>>>>`
+    /// must unify the coroutine's `Future::Output` with `Result<Foo, Bar>` (deciding `?ok = Foo`) even when
+    /// `SubFuture` (e.g. `ConditionalSendFuture: Future + ConditionalSend`) isn't yet proven via `Unsize`.
+    #[test]
+    fn pin_box_async_subtrait_dyn_unifies_future_output() {
+        let mut tcx = base_tcx();
+        // Defs: 0=mod, 1=Pin<P>, 2=Box<T>, 3=Result<T, E>, 4=Foo, 5=Bar,
+        //       6=Future, 7=Future::Output, 8=SubFuture, 9=fn load, 10=coro_def
+        let n_defs = 11usize;
+        let foo_ty = tcx.adt(4, &[]);
+        let bar_ty = tcx.adt(5, &[]);
+        let res_foo_bar = tcx.adt(3, &[foo_ty, bar_ty]);
+        // `dyn SubFuture<Output = Result<Foo, Bar>>`
+        let dyn_list = tcx.intern_list(&[8, 0, 0, 1, 7, res_foo_bar]);
+        let dyn_sub = tcx.mk(tk::DYN, dyn_list, 0);
+        let box_dyn = tcx.adt(2, &[dyn_sub]);
+        let pin_box_dyn = tcx.adt(1, &[box_dyn]);
+        let fn_list = tcx.intern_list(&[0, pin_box_dyn]);
+        let fn_ty = tcx.mk(tk::FN_PTR, fn_list, 0);
+        tcx.freeze();
+
+        let mut lang_def = LangDefs([NONE; LANG.len()]);
+        lang_def.0[lk::FUTURE as usize - 1] = 6;
+        lang_def.0[lk::FUTURE_OUTPUT as usize - 1] = 7;
+
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def,
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        for (d, kind, parent, gen_t) in [
+            (1, dk::STRUCT, 0, 1),
+            (2, dk::STRUCT, 0, 1),
+            (3, dk::ENUM, 0, 2),
+            (4, dk::STRUCT, 0, 0),
+            (5, dk::STRUCT, 0, 0),
+            (6, dk::TRAIT, 0, 1),
+            (7, dk::ASSOC_TY, 6, 0),
+            (8, dk::TRAIT, 0, 1),
+            (9, dk::FN, 0, 0),
+            (10, dk::STRUCT, 0, 0),
+        ] {
+            w.defs[d] = DefInfo { kind, parent, name: 0, node: 0 };
+            w.gen_total[d] = gen_t;
+        }
+        w.lang[6] = lk::FUTURE as u8;
+        w.lang[7] = lk::FUTURE_OUTPUT as u8;
+        w.ty_of[9] = fn_ty;
+
+        let mut f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.parents[9] = 0;
+
+        let mut b = Body { def: 9, ..Default::default() };
+        let fn_n = b.push(k::FN, 0, 0, NONE, [0, 0]);
+        let blk = b.push(k::E_BLOCK, 0, 0, fn_n, [0, 0]);
+        b.size[blk as usize] = 1;
+        b.size[fn_n as usize] = 2;
+
+        let mut lang = Lang::new(&f);
+        lang.pin = 1;
+        lang.boxed = 2;
+        lang.result = 3;
+
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.inf.set_body(0);
+
+        // Build `Coro` with `ret = ?ret`, where `?ret` is unified with `Result<?ok, Bar>`.
+        let ok_var = chk.fresh();
+        let ret_var = chk.fresh();
+        let res_ok_bar = chk.adt(3, &[ok_var, bar_ty]);
+        chk.unify(ret_var, res_ok_bar);
+
+        let marker = chk.tuple(&[ty::UINT0 + coro::ASYNC, ty::UNIT]);
+        let sig_list = chk.s.tcx.intern_list(&[0, ty::UNIT, ret_var]);
+        let sig = chk.mk(tk::FN_PTR, sig_list, 0);
+        let cl_list = chk.s.tcx.intern_list(&[marker, sig, ty::UNIT]);
+        let coro_ty = chk.mk(tk::CLOSURE, 10, cl_list);
+        assert!(chk.s.tcx.coro_of(coro_ty).is_some(), "must be recognized as an async coroutine");
+
+        let box_coro = chk.adt(2, &[coro_ty]);
+        let pin_box_coro = chk.adt(1, &[box_coro]);
+        // Coerce `Pin<Box<Coro>>` -> `Pin<Box<dyn SubFuture<Output = Result<Foo, Bar>>>>`.
+        chk.push(pk::COERCE, 0, blk, pin_box_coro, pin_box_dyn, cm::PLAIN);
+        chk.run();
+
+        assert_eq!(chk.resolve(ok_var), foo_ty, "`?ok` in `Result<?ok, Bar>` must resolve to `Foo`");
+        assert_eq!(chk.resolve(ret_var), res_foo_bar, "coroutine `Future::Output` must resolve to `Result<Foo, Bar>`");
     }
 }

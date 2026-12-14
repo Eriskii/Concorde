@@ -31,10 +31,8 @@ kernel void res_classify(
     uint fl = flags_of(h);
     bool root = false;
     if (kd == K_FILE) {
-        for (uint c = 0; c < P.n_crates; c++) {
-            if (!rtake(ovf, false)) break;
-            if (crates[c].x == i) root = true;
-        }
+        uint c = crate_of_node(crates, P.n_crates, i, ovf);
+        root = (c != NONE && crates[c].x == i);
     }
     uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i, ovf);
     uint pk = (pn == NONE) ? 0u : kind_of(head[pn]);
@@ -189,11 +187,8 @@ kernel void res_def_parent(
     uint par = NONE;
     if (pn != NONE) {
         if (kind_of(head[pn]) == K_FILE) {
-            bool root = false;
-            for (uint c = 0; c < P.n_crates; c++) {
-                if (!rtake(ovf, false)) break;
-                if (crates[c].x == pn) root = true;
-            }
+            uint c = crate_of_node(crates, P.n_crates, pn, ovf);
+            bool root = (c != NONE && crates[c].x == pn);
             if (root) {
                 par = def_of_node(dnode, n, pn, ovf);
             } else {

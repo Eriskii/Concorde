@@ -171,9 +171,11 @@ impl Chk<'_> {
         // The trait: explicit, else a bound of the owner (or the impl's trait for `Self::Assoc`) that provides `name`.
         let (tr, targs) = match tr_given {
             Some((tr, given)) => {
-                let mut a = vec![base];
-                a.extend(given.iter().map(|x| x.unwrap_or(concorde_ty::consts::ty::ERROR)));
-                (tr, a)
+                // Fill omitted default trait parameters (`<DepthOfField as SyncComponent<RenderApp>>::Target`
+                // where `trait SyncComponent<L, F = ()>`) and `_` inference holes, matching `gen_qself_path`.
+                let mut full = vec![Some(base)];
+                full.extend(given.iter().copied());
+                (tr, self.complete_args(tr, &full, false))
             }
             None => match self.find_bound_trait(bi, base, name, &owner) {
                 Some(x) => x,
@@ -272,5 +274,153 @@ impl Chk<'_> {
         let owners: Vec<u32> = found.iter().map(|f| f.2).collect();
         let pick = found.iter().position(|f| !owners.iter().any(|&o| o != f.2 && self.is_supertrait(f.2, o)));
         pick.or((!found.is_empty()).then_some(0)).map(|i| (found[i].0, found[i].1.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Chk, Lang};
+    use crate::facts::Facts;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, NS_TYPE};
+    use concorde_ty::solve_cpu::{Solver, Tcx, World, simp_of};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `bevy_post_process::dof` (`<DepthOfField as SyncComponent<RenderApp>>::Target`):
+    /// `lower_assoc_path` must fill omitted default trait parameters (`trait SyncComponent<L, F = ()>`)
+    /// via `complete_args` so projection normalizes directly to `u32` instead of leaking `_`.
+    #[test]
+    fn qself_assoc_path_fills_default_trait_param() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u32_ty = ty::UINT0 + 2;
+        let dof_ty = tcx.mk(tk::ADT, 1, empty);
+        let app_ty = tcx.mk(tk::ADT, 2, empty);
+        let tref = tcx.intern_list(&[dof_ty, app_ty, ty::UNIT]);
+        let fn_list = tcx.intern_list(&[0, ty::UNIT]);
+        let fn_ty = tcx.mk(tk::FN_PTR, fn_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=struct DepthOfField, 2=struct RenderApp, 3=trait SyncComponent<L, F = ()>,
+        //       4=TY_PARAM L, 5=TY_PARAM F, 6=ASSOC_TY Target, 7=impl SyncComponent<RenderApp, ()> for DepthOfField,
+        //       8=ASSOC_TY impl::Target (= u32), 9=fn test()
+        let n_defs = 10usize;
+        let sym_target = 0u32;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            spec_parent: vec![NONE; 1],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.defs[2] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.gen_total[3] = 3; // Self, L, F
+        w.gen_own[3] = 3;
+        w.defs[4] = DefInfo { kind: dk::TY_PARAM, parent: 3, name: 0, node: 0 };
+        w.defs[5] = DefInfo { kind: dk::TY_PARAM, parent: 3, name: 0, node: 0 };
+        w.defs[6] = DefInfo { kind: dk::ASSOC_TY, parent: 3, name: sym_target, node: 0 };
+        w.gen_total[6] = 3;
+        w.defs[7] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        w.impl_trait[7] = 3;
+        w.ty_of[7] = dof_ty;
+        w.defs[8] = DefInfo { kind: dk::ASSOC_TY, parent: 7, name: sym_target, node: 0 };
+        w.ty_of[8] = u32_ty;
+        w.defs[9] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[9] = fn_ty;
+
+        let simp = simp_of(&tcx, dof_ty);
+        w.impls.push(ImplRec {
+            def: 7,
+            trait_def: 3,
+            self_ty: dof_ty,
+            flags: 0,
+            simp,
+            tref,
+            node: 0,
+            reservation: false,
+        });
+        w.tent = vec![[3, simp, 0]];
+        w.tseg[3] = [0, NONE, 1];
+        w.assoc.insert((3, NS_TYPE | sym_target), 6);
+        w.assoc.insert((7, NS_TYPE | sym_target), 8);
+
+        let mut f = Facts {
+            syms: vec!["Target".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.param_defs.insert(3, vec![4, 5]);
+        f.param_index.insert(4, 1);
+        f.param_index.insert(5, 2);
+        f.param_default.insert(5, ty::UNIT);
+
+        // Build AST for `<DepthOfField as SyncComponent<RenderApp>>::Target` (nt = 1, 2 PATH_SEGs).
+        let mut b = Body { def: 9, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let qpath = push(&mut b, k::TY_PATH, k::F_QSELF, 1, NONE);
+        b.res[qpath as usize] = res::make(res::DEF, 3);
+        let self_ty = push(&mut b, k::TY_PATH, 0, 0, qpath);
+        b.res[self_ty as usize] = res::make(res::DEF, 1);
+        let self_seg = push(&mut b, k::PATH_SEG, 0, 0, self_ty);
+        close(&mut b, self_seg);
+        close(&mut b, self_ty);
+        let tr_seg = push(&mut b, k::PATH_SEG, k::F_ANGLE, 0, qpath);
+        let arg_ty = push(&mut b, k::TY_PATH, 0, 0, tr_seg);
+        b.res[arg_ty as usize] = res::make(res::DEF, 2);
+        let arg_seg = push(&mut b, k::PATH_SEG, 0, 0, arg_ty);
+        close(&mut b, arg_seg);
+        close(&mut b, arg_ty);
+        close(&mut b, tr_seg);
+        let assoc_seg = push(&mut b, k::PATH_SEG, 0, sym_target, qpath);
+        close(&mut b, assoc_seg);
+        close(&mut b, qpath);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let lowered = chk.lower_assoc_path(0, qpath);
+        assert_eq!(lowered, u32_ty, "`<DepthOfField as SyncComponent<RenderApp>>::Target` must normalize to u32");
     }
 }

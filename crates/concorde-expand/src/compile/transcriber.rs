@@ -29,11 +29,6 @@ fn flush(out: &mut Vec<Ins>, run: &mut Option<Run>) {
 }
 
 fn add(cx: &mut Cx, out: &mut Vec<Ins>, run: &mut Option<Run>, i: usize) {
-    if cx.env.toks.kind[i] == kind::DOC {
-        // Doc comments are stripped before expansion; a run is split around one so tokens stay contiguous.
-        flush(out, run);
-        return;
-    }
     let class = cx.class_of(i);
     if let Some(r) = run
         && r.start + r.len == i

@@ -433,3 +433,79 @@ fn the_trait_of_a_qualified_path_sees_block_uses() {
     assert_eq!(b.get("<TasPointee>::Metadata", 0), "assoc_ty t::p::Pointee::Metadata");
     assert_eq!(b.get("<TasPointee>::Metadata", 1), "none", "no `use` in `g`");
 }
+
+#[test]
+fn block_use_sees_block_local_items() {
+    // `tracing_subscriber::filter::env::directive::Directive::parse`: a block-local `enum ParseState` followed by
+    // `use ParseState::*;` (plus explicit `use ParseState::Start as S;` and a nested block). GPU == CPU twin!
+    let src = format!(
+        "{PRELUDE} fn parse(x: usize) -> usize {{
+            enum ParseState {{ Start, LevelOrTarget {{ start: usize }}, Complete }}
+            use ParseState::*;
+            let state = Start;
+            let _next = LevelOrTarget {{ start: x }};
+            let _nested = {{
+                use ParseState::Complete as Done;
+                Done
+            }};
+            match state {{ Start => 0, LevelOrTarget {{ start }} => start, Complete => 1 }}
+        }}"
+    );
+    let b = bodies(&src);
+    assert_eq!(b.get("Start", 0), "variant t::parse::ParseState::Start");
+    assert_eq!(b.get("LevelOrTarget", 0), "variant t::parse::ParseState::LevelOrTarget");
+    assert_eq!(b.get("Done", 0), "variant t::parse::ParseState::Complete");
+    assert_eq!(b.pat("Start", 0), "variant t::parse::ParseState::Start", "unit variant in pattern, not local");
+    assert_eq!(b.pat("Complete", 0), "variant t::parse::ParseState::Complete", "unit variant in pattern, not local");
+    assert_eq!(b.get("LevelOrTarget", 1), "variant t::parse::ParseState::LevelOrTarget");
+    let leaf = b
+        .paths
+        .iter()
+        .find(|p| {
+            b.w.corpus.parsed.kind(p.node as usize) == concorde_syntax::ast::USE_TREE
+                && b.text(p.node) == "ParseState::*"
+        })
+        .expect("use leaf record for `ParseState::*`");
+    assert_eq!(b.show(leaf), "enum t::parse::ParseState");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}
+
+#[test]
+fn chained_block_uses_resolve_relative_first_segment() {
+    // `naga::proc::overloads::regular`: `use crate::proc::overloads; use overloads::regular::{Regular, ConclusionRule};`
+    // plus a 2-hop chain and a block-local enum aliased via a block `use` then glob-imported. GPU == CPU twin!
+    let src = format!(
+        "{PRELUDE}
+        pub mod proc {{
+            pub mod overloads {{
+                pub mod regular {{
+                    pub struct Regular {{ pub x: u8 }}
+                    pub struct ConclusionRule;
+                }}
+            }}
+        }}
+        fn overloads_fn() {{
+            use crate::proc::overloads;
+            use overloads::regular::{{Regular, ConclusionRule}};
+            let _r = Regular {{ x: 1 }};
+            let _c = ConclusionRule;
+            {{
+                use overloads::regular as reg;
+                use reg::Regular as Reg2;
+                let _r2 = Reg2 {{ x: 2 }};
+            }}
+            enum LocalState {{ Go }}
+            use LocalState as LS;
+            use LS::*;
+            let _g = Go;
+        }}"
+    );
+    let b = bodies(&src);
+    assert_eq!(b.get("Regular", 0), "struct t::proc::overloads::regular::Regular", "use leaf");
+    assert_eq!(b.get("Regular", 1), "struct t::proc::overloads::regular::Regular", "struct literal path");
+    assert_eq!(b.get("ConclusionRule", 0), "struct t::proc::overloads::regular::ConclusionRule", "use leaf");
+    assert_eq!(b.get("ConclusionRule", 1), "struct t::proc::overloads::regular::ConclusionRule", "value path");
+    assert_eq!(b.get("Reg2", 0), "struct t::proc::overloads::regular::Regular", "2-hop aliased block use");
+    assert_eq!(b.get("Go", 0), "variant t::overloads_fn::LocalState::Go", "glob through aliased local enum");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}

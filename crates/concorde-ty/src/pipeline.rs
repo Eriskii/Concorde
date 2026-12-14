@@ -208,8 +208,7 @@ fn begin_run(
     let g = Prep { input, l: &l, lim, pp, dead };
     sub.fit(ctx, it, &mut b, &fuel::PREP_INIT)?;
     g.prep_init(ctx, &b)?;
-    sub.fit(ctx, it, &mut b, &fuel::PREP_CLASSIFY)?;
-    g.prep_classify(ctx, &b)?;
+    g.prep_classify(ctx, &mut sub, &mut b)?;
     sub.fit(ctx, it, &mut b, &fuel::PREP_B)?;
     g.prep_b(ctx, &b)?;
     for round in 0..INST_ROUNDS {
@@ -289,30 +288,75 @@ impl Prep<'_> {
 
     /// Node classification (`fuel::PREP_CLASSIFY`): the W, parameter and owner nodes (split from `PREP_INIT` so a wide
     /// run does not combine `ty_classify`'s `WALK + FLAT` cap with `ty_insert`/`ty_attrs`/`ty_gen_info`'s `FLAT` caps
-    /// in one command buffer).
-    fn prep_classify(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+    /// in one command buffer, and chunked across multiple command buffers when a huge graph's share exceeds one
+    /// buffer's room).
+    fn prep_classify(&self, ctx: &MetalContext, sub: &mut Submit, b: &mut CommandBatch) -> Result<(), String> {
         let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
         let (a, n, it) = (input.arena, input.n_nodes, &l.interner);
-        let wflag = ctx.scratch::<u32>(b, n)?;
-        let pflag = ctx.scratch::<u32>(b, n)?;
-        let oflag = ctx.scratch::<u32>(b, n)?;
-        thr(ctx, b, "ty_classify", n, |b| {
-            b.set_buffer(0, a.head);
-            b.set_buffer(1, a.parent);
-            b.set_buffer(2, a.size);
-            b.set_buffer(3, dead);
-            b.set_buffer(4, &wflag);
-            b.set_buffer(5, &pflag);
-            b.set_buffer(6, &oflag);
-            b.set_bytes(7, &pp);
-            it.bind_fuel(b, "ty_classify");
-        });
-        compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
-        drop(wflag);
-        compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
-        drop(pflag);
-        compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
-        drop(oflag);
+        let cap = fuel::cap("ty_classify", lim.wide) as u64;
+        let room = fuel::room(&[cap]).max(1);
+        let share = fuel::PREP_CLASSIFY.share(n as u64, lim.wide);
+        let k = share.div_ceil(room).clamp(1, 64) as usize;
+        if k == 1 {
+            sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
+            let wflag = ctx.scratch::<u32>(b, n)?;
+            let pflag = ctx.scratch::<u32>(b, n)?;
+            let oflag = ctx.scratch::<u32>(b, n)?;
+            thr(ctx, b, "ty_classify", n, |b| {
+                b.set_buffer(0, a.head);
+                b.set_buffer(1, a.parent);
+                b.set_buffer(2, a.size);
+                b.set_buffer(3, dead);
+                b.set_buffer(4, &wflag);
+                b.set_buffer(5, &pflag);
+                b.set_buffer(6, &oflag);
+                b.set_bytes(7, &pp);
+                b.set_bytes(8, &0u32);
+                it.bind_fuel(b, "ty_classify");
+            });
+            compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
+            drop(wflag);
+            compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
+            drop(pflag);
+            compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
+            drop(oflag);
+        } else {
+            let wflag = ctx.alloc_buffer::<u32>(n)?;
+            let pflag = ctx.alloc_buffer::<u32>(n)?;
+            let oflag = ctx.alloc_buffer::<u32>(n)?;
+            let per = n.div_ceil(k).max(1);
+            let part_group = fuel::Group {
+                name: fuel::PREP_CLASSIFY.name,
+                kernels: fuel::PREP_CLASSIFY.kernels,
+                steps: fuel::PREP_CLASSIFY.steps.div_ceil(k as u64),
+            };
+            for part in 0..k {
+                let base = part * per;
+                let len = n.saturating_sub(base).min(per);
+                if len == 0 {
+                    break;
+                }
+                sub.fit(ctx, it, b, &part_group)?;
+                thr(ctx, b, "ty_classify", len, |b| {
+                    b.set_buffer(0, a.head);
+                    b.set_buffer(1, a.parent);
+                    b.set_buffer(2, a.size);
+                    b.set_buffer(3, dead);
+                    b.set_buffer(4, &wflag);
+                    b.set_buffer(5, &pflag);
+                    b.set_buffer(6, &oflag);
+                    b.set_bytes(7, &pp);
+                    b.set_bytes(8, &(base as u32));
+                    it.bind_fuel(b, "ty_classify");
+                });
+            }
+            compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
+            drop(wflag);
+            compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
+            drop(pflag);
+            compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
+            drop(oflag);
+        }
         thr(ctx, b, "ty_clamp", 1, |b| {
             b.set_buffer(0, &l.cw);
             b.set_buffer(1, &l.cp);

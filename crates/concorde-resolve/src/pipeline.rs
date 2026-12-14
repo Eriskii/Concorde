@@ -414,7 +414,7 @@ fn begin(
         g.collect(&[(slot::SEGS, &t_seg, 0)]);
     }
     let own = (&r.explicit_pre, nc + 1, At::ImpEmit);
-    g.dispatch_own_pool("res_imp_emit", slot::IMP_REAL, c("IMP_EMIT"), g.share(pool::IMP_EMIT), own, |b| {
+    g.dispatch_own_pool("res_imp_emit", slot::IMP_REAL, c("IMP_EMIT"), g.share(pool::IMP_EMIT), own, |b, part, parts| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -443,7 +443,7 @@ fn begin(
         b.set_buffer(25, &r.pre_val);
         b.set_buffer(26, &r.pre_vis);
         b.set_buffer(27, &r.explicit_pre);
-        b.set_bytes(28, &params);
+        b.set_bytes(28, &pp(part, parts));
         b.set_buffer(29, &r.counts);
     })?;
     g.threads("res_prelude_init", nc, 0, 0, |b| {
@@ -457,7 +457,7 @@ fn begin(
         b.set_bytes(7, &params);
     })?;
 
-    g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH), |b| {
+    g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH).max(nc as u64 * 64), |b| {
         b.set_buffer(0, &r.croot);
         b.set_buffer(1, &r.croot_def);
         b.set_buffer(2, &r.crates);

@@ -19,6 +19,7 @@ impl<'w> Chk<'w> {
         let mut n = 0u32;
         for b in &bodies {
             let def = b.def;
+            s.set_krate(f.krate.get(def as usize).copied());
             let env = s.env_of_def(def);
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
@@ -289,6 +290,9 @@ impl<'w> Chk<'w> {
         let orgs = std::mem::take(&mut self.inf.deferred_org);
         let orgs = if orgs.len() == d.len() { orgs } else { vec![UNSET; d.len()] };
         for ((a, b), o) in d.into_iter().zip(orgs) {
+            if o != UNSET {
+                self.set_body_krate(self.body_of(o));
+            }
             let ra = self.resolve(a);
             let sol = self.s.normalize(ra, 0);
             if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {

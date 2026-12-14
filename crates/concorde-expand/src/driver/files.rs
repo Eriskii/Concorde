@@ -116,11 +116,21 @@ impl Expander {
         Ok(ranges)
     }
 
-    /// Reads `rel` relative to the directory of the file containing `tok`.
+    /// Reads `rel` relative to the directory of the file containing the outermost call site of `tok`
+    /// (`expansion_cause`, matching rustc's `source_callsite` for `include!` / `include_str!` / `include_bytes!`).
     pub fn read_relative(&self, tok: usize, rel: &str) -> Result<(PathBuf, Vec<u8>), String> {
-        let f = self.file_of_tok(tok).ok_or("the invocation is not in a source file")?;
-        let dir = self.files[f].path.parent().ok_or("file without directory")?;
-        let path = dir.join(rel);
+        let rel_path = std::path::Path::new(rel);
+        let path = if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else {
+            let cause = self.expansion_cause(tok as u32) as usize;
+            let f = self
+                .file_of_tok(cause)
+                .or_else(|| self.file_of_tok(tok))
+                .ok_or("the invocation is not in a source file")?;
+            let dir = self.files[f].path.parent().ok_or("file without directory")?;
+            dir.join(rel_path)
+        };
         let bytes = std::fs::read(&path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
         Ok((path, bytes))
     }

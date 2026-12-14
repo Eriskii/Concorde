@@ -42,6 +42,27 @@ pub fn chunks(bodies: &[Body], max_nodes: usize, max_bodies: usize) -> Vec<Vec<u
     out
 }
 
+/// Like [`chunks`], also splitting on crate boundaries so every chunk checks bodies of a single crate and
+/// `Solver::set_krate` never clears the solver cache mid-chunk.
+pub(crate) fn chunks_by_krate(bodies: &[Body], krate: &[u32], max_nodes: usize, max_bodies: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = vec![];
+    let (mut cur, mut n, mut ck) = (vec![], 0usize, None);
+    for (i, b) in bodies.iter().enumerate() {
+        let bk = krate.get(b.def as usize).copied();
+        if !cur.is_empty() && (n + b.len() > max_nodes || cur.len() >= max_bodies || bk != ck) {
+            out.push(std::mem::take(&mut cur));
+            n = 0;
+        }
+        ck = bk;
+        n += b.len();
+        cur.push(i);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn attempt<'w>(
     f: &'w Facts,
     w: &'w World,
@@ -79,7 +100,7 @@ pub fn run(
     max_bodies: usize,
 ) -> Run {
     let lang = Lang::new(f);
-    let cs = chunks(bodies, max_nodes, max_bodies);
+    let cs = chunks_by_krate(bodies, &f.krate, max_nodes, max_bodies);
     let pool = Pool::new(threads.max(1));
     let nw = pool.threads().max(1);
     type Done = (usize, Vec<(usize, BodyResult)>, WaveStats);

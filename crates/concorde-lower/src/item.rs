@@ -550,16 +550,21 @@ impl Fx<'_, '_, '_> {
         fx.begin_body();
         // `#[used]` statics in `__DATA,__mod_init_func` (constructors, the `ctor` crate's way: dyld calls each function
         // pointer in the section before the program's `main`): called first, in def order.
-        for d in fx.cx.init_func_statics() {
-            let t = fx.cx.static_ty(d)?;
-            let n = fx.tl(t)?.size / 8;
-            let off = fx.cx.static_data(fx.b.m, d, t)?;
+        let init_statics = fx.cx.init_func_statics();
+        if !init_statics.is_empty() {
+            // Reuse one `(p, f)` pair across all constructors so hundreds of `#[used]` `__mod_init_func` entries
+            // (e.g. `bevy_reflect` / `inventory`) never bloat `build_start`'s stack frame past direct slot reach.
             let p = fx.tmp(TY_PTR);
-            fx.b.global_addr(p, false, off);
-            for i in 0..n {
-                let f = fx.tmp(TY_PTR);
-                fx.b.load(TY_PTR, f, p, 8 * i);
-                fx.b.call_ind(f, &[], None);
+            let f = fx.tmp(TY_PTR);
+            for d in init_statics {
+                let t = fx.cx.static_ty(d)?;
+                let n = fx.tl(t)?.size / 8;
+                let off = fx.cx.static_data(fx.b.m, d, t)?;
+                fx.b.global_addr(p, false, off);
+                for i in 0..n {
+                    fx.b.load(TY_PTR, f, p, 8 * i);
+                    fx.b.call_ind(f, &[], None);
+                }
             }
         }
         let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
@@ -600,12 +605,20 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
+        let p = fx.tmp(TY_PTR);
         for &(f, off, t) in inits {
-            let v = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
             let tl = fx.tl(t)?;
-            let p = fx.tmp(TY_PTR);
-            fx.b.global_addr(p, false, off);
-            fx.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, v, &tl);
+            let dst = Pl { b: Base::Ptr(p), off: 0, meta: None };
+            if Abi::of(&tl) == Abi::Ind {
+                fx.b.global_addr(p, false, off);
+                fx.sret_dst = Some((t, dst));
+                let _ = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
+                fx.sret_dst = None;
+            } else {
+                let v = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
+                fx.b.global_addr(p, false, off);
+                fx.store_v(dst, v, &tl);
+            }
         }
         let r = fx.b.call(main, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
         fx.b.ret_val(TY_I64, r);

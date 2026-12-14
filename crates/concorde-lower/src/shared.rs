@@ -93,6 +93,9 @@ pub struct Shared {
     pub consts: Stripes<crate::ceval_share::Shared>,
     /// Resolved trait instances whose input and output arguments lie in the shared prefix, by `[item, args..]`.
     pub instances: Stripes<concorde_ty::solve_cpu::Instance>,
+    /// Diagnostic origin chain for any instance queued with an unresolved `tk::INFER` type argument (`cx.rs`).
+    /// Never locked on normal concrete builds.
+    pub infer_origin: std::sync::Mutex<crate::FxMap<(u8, u32, u64), String>>,
 }
 
 /// A map from words to values, in stripes with a lock each (a key is asked for by one or a few shards, rarely at once).
@@ -186,6 +189,7 @@ impl Shared {
             prefix: OnceLock::new(),
             consts: Stripes::new(),
             instances: Stripes::new(),
+            infer_origin: Default::default(),
         }
     }
 

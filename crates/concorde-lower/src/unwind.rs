@@ -231,13 +231,17 @@ impl<'m> Fx<'_, '_, 'm> {
         let resume = self.b.new_block();
         // The drop of an entry, then the block of the rest: (entry, rest) -> block.
         let mut chain: FxMap<(u32, u32), Block> = FxMap::default();
-        let mut drops: Vec<(Block, DropEnt, Block)> = vec![];
+        let mut drops: Vec<(Block, DropEnt, Block, bool)> = vec![];
         for (blk, live) in std::mem::take(&mut self.pending_pads) {
             let mut next = resume;
-            for e in live.iter().rev() {
+            for (i, e) in live.iter().enumerate().rev() {
                 next = *chain.entry((e.seq, next.0)).or_insert_with(|| {
                     let c = self.b.m.new_block();
-                    drops.push((c, *e, next));
+                    // An `arg_ents` entry for a moved local shares its `Base::Obj` with the local's scope entry
+                    // later in `live`: only end the object's storage on the last entry referencing it.
+                    let end_obj = !matches!(e.pl.b, crate::fx::Base::Obj(_))
+                        || !live[i + 1..].iter().any(|r| r.pl.b == e.pl.b);
+                    drops.push((c, *e, next, end_obj));
                     c
                 });
             }
@@ -255,10 +259,12 @@ impl<'m> Fx<'_, '_, 'm> {
         let t = self.terminate_pad(false);
         let saved = self.unwind_override.replace(t);
         let sync = self.coro.as_mut().map(|c| std::mem::replace(&mut c.sync_drops, true));
-        for (c, e, next) in drops {
+        for (c, e, next, end_obj) in drops {
             self.b.place(c);
             self.drop_ent(e)?;
-            self.coro_temp_end(&e);
+            if end_obj {
+                self.coro_temp_end(&e);
+            }
             self.b.br(next);
         }
         self.unwind_override = saved;

@@ -207,6 +207,10 @@ pub struct Cx<'a> {
     /// none), which owns the promoted constants made meanwhile.
     pub items: Vec<crate::merge::Item>,
     pub cur_fn: u32,
+    /// Instance currently being lowered (`(kind, def, infer_args_hash)`) and whether its args hold `tk::INFER`, used
+    /// solely to trace the root caller if a `HAS_INFER` instance fails lowering.
+    pub cur_key_tag: (u8, u32, u64),
+    pub cur_has_infer: bool,
     /// Phase A (unsharded): the statics each function addresses, `(function, static def)` in order, for the order of
     /// the static initializers (`refs::init_order`).
     pub static_refs: Vec<(u32, u32)>,
@@ -296,6 +300,8 @@ impl<'a> Cx<'a> {
             ceval: Default::default(),
             items: vec![],
             cur_fn: u32::MAX,
+            cur_key_tag: (0, u32::MAX, 0),
+            cur_has_infer: false,
             static_refs: vec![],
             static_vals: None,
             prior: None,
@@ -339,6 +345,27 @@ impl<'a> Cx<'a> {
             return f;
         }
         let id = m.declare_func();
+        if self.key_has_infer(&key) && self.cur_key_tag.1 != u32::MAX {
+            let tag = self.infer_tag(&key);
+            let missing = !self.sh.infer_origin.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&tag);
+            if missing {
+                let caller = if self.cur_has_infer {
+                    self.sh
+                        .infer_origin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&self.cur_key_tag)
+                        .cloned()
+                        .unwrap_or_else(|| self.path(self.cur_key_tag.1))
+                } else {
+                    self.path(self.cur_key_tag.1)
+                };
+                let callee = crate::worklist::describe(self, &key);
+                let args: Vec<String> = key.args.iter().map(|&x| self.show(x)).collect();
+                let entry = format!("{caller} -> {callee}<{}>", args.join(", "));
+                self.sh.infer_origin.lock().unwrap_or_else(|e| e.into_inner()).entry(tag).or_insert(entry);
+            }
+        }
         let root = key.kind == crate::inst::kind::ITEM
             && key.args.is_empty()
             && !key.inh
@@ -353,6 +380,37 @@ impl<'a> Cx<'a> {
         }
         self.log_func(id);
         id
+    }
+
+    /// Whether any type argument of `key` contains an unresolved `tk::INFER`.
+    pub fn key_has_infer(&self, key: &Key) -> bool {
+        if key.kind == crate::inst::kind::ANON_CONST {
+            return false;
+        }
+        let tcx = &self.lc.tcx.solver.tcx;
+        let n = tcx.n_ents();
+        key.args.iter().any(|&a| {
+            a != 0
+                && a & concorde_ty::consts::CONST_TAG == 0
+                && (a as usize) < n
+                && tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_INFER != 0
+        })
+    }
+
+    /// Cross-shard tag for an instance carrying `tk::INFER` arguments (for `Shared::infer_origin`).
+    pub fn infer_tag(&self, key: &Key) -> (u8, u32, u64) {
+        let tcx = &self.lc.tcx.solver.tcx;
+        let n = tcx.n_ents();
+        let mut h = 0xcbf29ce484222325u64;
+        for &a in &key.args {
+            let w = if a & concorde_ty::consts::CONST_TAG != 0 || (a as usize) >= n {
+                a as u64
+            } else {
+                crate::canon::type_hash(tcx, a) as u64
+            };
+            h = (h ^ w).wrapping_mul(0x100000001b3);
+        }
+        (key.kind, key.def, h)
     }
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).

@@ -683,6 +683,16 @@ impl Image {
 /// tables depend on which functions the image keeps), giving `shape` the image's `Shape` as soon as it is known (after the data plan, the fixups and the
 /// unwind plan, before the symbols: about half the template's time), with a bound of `Image::le_len`.
 pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape: &mut dyn FnMut(Shape, u64)) -> Image {
+    build_image_with_far(m, ident, funcs, m.bound_words >= crate::ir::FAR_CALL_WORDS as u64, shape)
+}
+
+pub(crate) fn build_image_with_far(
+    m: &ModuleBuf,
+    ident: &str,
+    funcs: Option<&Funcs>,
+    may_be_far: bool,
+    shape: &mut dyn FnMut(Shape, u64),
+) -> Image {
     assert!(ident.len() < IDENT_MAX);
     let mut blob = Vec::new();
     let mut regions = Vec::new();
@@ -708,7 +718,7 @@ pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
     let sp = concorde_cpu::trace::span("image: unwind plan");
-    let uplan = m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan(m, ubase, at, f));
+    let uplan = m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan_with_far(m, ubase, at, f, may_be_far));
     drop(sp);
     let error = uplan.as_ref().and_then(|p| p.bad_pad).map(|i| {
         format!(

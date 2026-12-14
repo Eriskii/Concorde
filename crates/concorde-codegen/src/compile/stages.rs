@@ -65,11 +65,42 @@ pub(super) struct Bufs<'a> {
     /// Per-op liveness bitset (`n_ops.div_ceil(32)` u32s) when `strip` is true; 1 dummy word otherwise.
     pub(super) op_live: &'a GpuBuffer<u32>,
     pub(super) strip: bool,
+    /// Promote near direct calls (`OP_CALL`/`OP_TAILCALL` `sub = 0`) to far `adrp`/`add`/`blr` (`sub = 1`).
+    pub(super) far_calls: bool,
     /// Upper bound on the number of 4 KiB pages of the output; the SHA stage launches this many threads.
     pub(super) out_pages: usize,
 }
 
 impl Backend {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_measure_scan(
+        &self,
+        ctx: &MetalContext,
+        ops: &GpuBuffer<crate::ir::Op>,
+        sizes: &GpuBuffer<u32>,
+        op_off: &GpuBuffer<u32>,
+        total: &GpuBuffer<u32>,
+        status: &GpuBuffer<u32>,
+        op_live: &GpuBuffer<u32>,
+        n_ops: usize,
+        n_scan: usize,
+        strip: bool,
+        far_calls: bool,
+        b: &CommandBatch,
+    ) -> Result<(), String> {
+        let flags = (strip as u32) | ((far_calls as u32) << 1);
+        let p = ctx.pipeline("cg_measure");
+        b.bind_pipeline(p);
+        b.set_buffer(0, ops);
+        b.set_buffer(1, &self.stencils);
+        b.set_buffer(2, sizes);
+        b.set_buffer(3, status);
+        b.set_bytes(4, &[n_ops as u32, flags]);
+        b.set_buffer(5, op_live);
+        b.dispatch_threads(n_ops, tg(p));
+        concorde_gpu::scan::encode_scan_u32_total(ctx, b, sizes, op_off, total, n_scan)
+    }
+
     pub(super) fn encode(
         &self,
         ctx: &MetalContext,
@@ -81,13 +112,14 @@ impl Backend {
         let n = x.n_ops;
         match stage {
             Stage::Measure => {
+                let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
                 let p = ctx.pipeline("cg_measure");
                 b.bind_pipeline(p);
                 b.set_buffer(0, x.ops);
                 b.set_buffer(1, &self.stencils);
                 b.set_buffer(2, x.sizes);
                 b.set_buffer(3, x.status);
-                b.set_bytes(4, &[n as u32, x.strip as u32]);
+                b.set_bytes(4, &[n as u32, flags]);
                 b.set_buffer(5, x.op_live);
                 b.dispatch_threads(n, tg(p));
             }
@@ -123,6 +155,7 @@ impl Backend {
                 b.dispatch_threads(x.blob_len / 4, tg(p));
             }
             Stage::Emit => {
+                let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
                 let p = ctx.pipeline("cg_emit");
                 b.bind_pipeline(p);
                 b.set_buffer(0, x.ops);
@@ -133,7 +166,7 @@ impl Backend {
                 b.set_buffer(5, x.layout);
                 b.set_buffer(6, x.out);
                 b.set_buffer(7, x.status);
-                b.set_bytes(8, &[n as u32, m.n_funcs as u32, x.n_blocks as u32, x.strip as u32]);
+                b.set_bytes(8, &[n as u32, m.n_funcs as u32, x.n_blocks as u32, flags]);
                 b.set_buffer(9, x.op_live);
                 b.dispatch_threads(n, tg(p));
             }
@@ -236,6 +269,14 @@ pub(super) fn stencil_steps(blob: &[u8]) -> u64 {
     let w = |i: usize| u32::from_le_bytes([blob[4 * i], blob[4 * i + 1], blob[4 * i + 2], blob[4 * i + 3]]);
     let (info, words) = (w(3) as usize, w(4) as usize);
     (info..words).step_by(2).map(|i| ((w(i) >> 16) & 0xFF) as u64 + 2 * (w(i) >> 24) as u64).max().unwrap_or(0)
+}
+
+/// Worst-case GPU time (ms) for a Measure + Scan pre-pass when checking whether `.text >= FAR_CALL_WORDS`.
+pub(super) fn measure_scan_worst_ms(n_ops: usize, live_ops: usize) -> f64 {
+    use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
+    let dead_ops = n_ops.saturating_sub(live_ops) as u64;
+    let steps = live_ops as u64 * (6 + 3) + dead_ops * 6;
+    steps as f64 / STEPS_PER_US / 1e3 + 9.0 * STEP_NS / 1e6
 }
 
 /// The command buffer's worst case in milliseconds by construction (docs/GPU-SAFETY.md): per op `cg_measure` (5 steps),

@@ -17,7 +17,7 @@
 
 use crate::ast::Body;
 use crate::cx::Lang;
-use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks};
+use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks_by_krate};
 use crate::facts::Facts;
 use crate::merge::{Base, Import, ImportState, Map};
 use crate::stats::WaveStats;
@@ -400,7 +400,7 @@ pub fn run_typed_shared<'w>(
 ) -> (TypedRun, Shared, Tcx) {
     let lang = Lang::new(f);
     // Chunks are runs of consecutive bodies.
-    let ranges: Vec<Range<usize>> = chunks(&bodies, max_nodes, max_bodies)
+    let ranges: Vec<Range<usize>> = chunks_by_krate(&bodies, &f.krate, max_nodes, max_bodies)
         .into_iter()
         .map(|c| {
             let r = c[0]..c[c.len() - 1] + 1;

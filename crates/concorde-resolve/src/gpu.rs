@@ -122,9 +122,10 @@ impl<'a> Gpu<'a> {
         (ms.max(0.0) * 1e3 * safety::STEPS_PER_US / safety::BRANCHY_DERATE) as u64
     }
 
-    /// Parts a dispatch of `cap` steps and a share of `share` is cut into, so that each part's share fits beside it.
+    /// Parts a dispatch of `cap` steps and a share of `share` is cut into, so that each part's share fits beside it
+    /// (leaving 1 step of headroom for `commit_current`'s minimum status pool when an own pool is attached).
     pub fn parts_for(cap: u32, share: u64) -> u32 {
-        share.div_ceil(Self::room(cap).max(1)).clamp(1, 1 << 16) as u32
+        share.div_ceil(Self::room(cap).saturating_sub(1).max(1)).clamp(1, 1 << 16) as u32
     }
 
     /// Makes room for a looping dispatch of `kernel` with at most `cap` steps per thread, a share of `share` steps of
@@ -147,7 +148,7 @@ impl<'a> Gpu<'a> {
         let share = share.min(Self::room(cap).saturating_sub(own));
         let fits = {
             let s = self.st.borrow();
-            let pool_now = s.shares + s.extra.iter().map(|e| e.1 as u64).sum::<u64>();
+            let pool_now = s.shares.max(1) + s.extra.iter().map(|e| e.1 as u64).sum::<u64>();
             s.loops == 0
                 || safety::branchy_buffer_ms(&s.bound.caps, 0, pool_now)
                     + safety::branchy_buffer_ms(&[cap as u64], 0, share + own)
@@ -305,8 +306,9 @@ impl<'a> Gpu<'a> {
     }
 
     /// `dispatch` for a kernel with a pool of its own besides the command buffer's (`res_imp_emit`, which has no buffer
-    /// slot left for the status words): armed with `value` at word `to.1` of `to.0` from the command buffer's pool
-    /// right before it, and counted with the command buffer's pools (`at` says where the host reads it back).
+    /// slot left for the status words), cut into parts (`parts_for`) when its share exceeds one command buffer's room:
+    /// part 0 arms `to.0[to.1]` from the command buffer's status pool, later parts arm it from itself so an emptied
+    /// pool stops all subsequent parts.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_own_pool(
         &self,
@@ -315,24 +317,32 @@ impl<'a> Gpu<'a> {
         cap: u32,
         share: u64,
         to: (&GpuBuffer<u32>, usize, At),
-        bind: impl FnOnce(&CommandBatch),
+        bind: impl Fn(&CommandBatch, u32, u32),
     ) -> Result<(), String> {
-        let value = pool_of(share.max(1), self.pool_max).max(1);
-        self.need(kernel, cap, 0, Some((to.2, value)))?;
-        {
-            let w = self.pool_word();
+        let k = Self::parts_for(cap, share);
+        let per = share.div_ceil(k as u64);
+        for part in 0..k {
+            let value = pool_of(per.max(1), self.pool_max).max(1);
+            self.need(kernel, cap, 0, Some((to.2, value)))?;
+            {
+                let w = self.pool_word();
+                let b = &self.batch();
+                b.bind_pipeline(self.ctx.pipeline("res_arm"));
+                if part == 0 {
+                    b.set_buffer_offset(0, &self.status, w * 4);
+                } else {
+                    b.set_buffer_offset(0, to.0, to.1 * 4);
+                }
+                b.set_buffer_offset(1, to.0, to.1 * 4);
+                b.set_bytes(2, &value);
+                b.dispatch_threads(1, 1);
+            }
             let b = &self.batch();
-            b.bind_pipeline(self.ctx.pipeline("res_arm"));
-            b.set_buffer_offset(0, &self.status, w * 4);
-            b.set_buffer_offset(1, to.0, to.1 * 4);
-            b.set_bytes(2, &value);
-            b.dispatch_threads(1, 1);
+            b.bind_pipeline(self.ctx.pipeline(kernel));
+            bind(b, part, k);
+            b.set_buffer_offset(BUF_N, self.counts, slot * 4);
+            b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
         }
-        let b = &self.batch();
-        b.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(b);
-        b.set_buffer_offset(BUF_N, self.counts, slot * 4);
-        b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
         Ok(())
     }
 

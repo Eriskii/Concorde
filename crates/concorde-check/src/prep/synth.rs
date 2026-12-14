@@ -82,10 +82,47 @@ const MAX_ASSOC_BOUND_DEPTH: u32 = 4;
 /// Synthetic parameters of one fn's argument-position `impl Trait`s, nested ones included (a bound on the walk).
 const MAX_NESTED_IMPLS: usize = 64;
 
+/// Minimal AST + lowered-output view needed by `bound_rows` / `assoc_bound_rows` (implemented for `Dump` and unit tests).
+trait AstDump {
+    fn kind(&self, n: u32) -> u16;
+    fn flags(&self, n: u32) -> u32;
+    fn payload(&self, n: u32) -> u32;
+    fn children(&self, n: u32) -> Vec<u32>;
+    fn out_of(&self, n: u32) -> Option<u32>;
+}
+
+impl AstDump for Dump<'_> {
+    fn kind(&self, n: u32) -> u16 {
+        Dump::kind(self, n)
+    }
+    fn flags(&self, n: u32) -> u32 {
+        Dump::flags(self, n)
+    }
+    fn payload(&self, n: u32) -> u32 {
+        Dump::payload(self, n)
+    }
+    fn children(&self, n: u32) -> Vec<u32> {
+        Dump::children(self, n)
+    }
+    fn out_of(&self, n: u32) -> Option<u32> {
+        Dump::out_of(self, n)
+    }
+}
+
+/// Whether an `ASSOC_BINDING` carries non-lifetime GAT arguments (lifetimes are erased, so lifetime-only GAT args
+/// like `Trigger<'t> = ...` or `Searcher<'a>: Clone` behave like plain projections).
+fn has_non_lifetime_args(dump: &impl AstDump, ab: u32) -> bool {
+    if dump.flags(ab) & k::F_HAS_ARGS == 0 {
+        return false;
+    }
+    let ga = dump.children(ab).into_iter().find(|&c| dump.kind(c) == k::GENERIC_ARGS);
+    ga.is_some_and(|g| dump.children(g).into_iter().any(|c| dump.kind(c) != k::LIFETIME))
+}
+
 /// The trait-ref list of the bound `b` (`[Self, args..]`) with `self_ty` for `Self`, and for the defaults that are
 /// `Self` (`Rhs = Self`): the header lowering gives a bound without a self type of its own (in `impl Trait`, in an
 /// associated-type bound) the error type there.
-fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Vec<u32> {
+fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Vec<u32> {
     let mut args = tcx.list(tref).to_vec();
     args[0] = self_ty;
     let explicit = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG).map_or(0, |seg| {
@@ -107,6 +144,21 @@ fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Ve
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bound_rows(
     dump: &Dump<'_>,
+    paths: &PathRes<'_>,
+    w: &World,
+    tcx: &mut Tcx,
+    holder: u32,
+    self_ty: u32,
+    fn_once_output: u32,
+    tags: u32,
+    depth: u32,
+) -> Vec<Pred> {
+    bound_rows_in(dump, paths, w, tcx, holder, self_ty, fn_once_output, tags, depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bound_rows_in(
+    dump: &impl AstDump,
     paths: &PathRes<'_>,
     w: &World,
     tcx: &mut Tcx,
@@ -147,7 +199,7 @@ pub(super) fn bound_rows(
             rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: ret });
         } else if dump.flags(seg) & k::F_ANGLE != 0 {
             for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
-                if dump.flags(ab) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) != 0 {
+                if dump.flags(ab) & k::F_ASSOC_BOUND != 0 || has_non_lifetime_args(dump, ab) {
                     continue;
                 }
                 let Some(term) = dump.children(ab).into_iter().last().and_then(|c| dump.out_of(c)) else { continue };
@@ -168,7 +220,7 @@ pub(super) fn bound_rows(
 /// is skipped).
 #[allow(clippy::too_many_arguments)]
 fn assoc_bound_rows(
-    dump: &Dump<'_>,
+    dump: &impl AstDump,
     paths: &PathRes<'_>,
     w: &World,
     tcx: &mut Tcx,
@@ -184,18 +236,12 @@ fn assoc_bound_rows(
         return;
     }
     for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
-        if dump.flags(ab) & k::F_ASSOC_BOUND == 0 {
+        if dump.flags(ab) & k::F_ASSOC_BOUND == 0 || has_non_lifetime_args(dump, ab) {
             continue;
-        }
-        if dump.flags(ab) & k::F_HAS_ARGS != 0 {
-            let ga = dump.children(ab).into_iter().find(|&c| dump.kind(c) == k::GENERIC_ARGS);
-            if ga.is_some_and(|g| dump.children(g).into_iter().any(|c| dump.kind(c) != k::LIFETIME)) {
-                continue;
-            }
         }
         let Some((item, iargs)) = assoc_item(w, tcx, tr, args, dump.payload(ab)) else { continue };
         let alias = tcx.alias(item, &iargs);
-        rows.extend(bound_rows(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
+        rows.extend(bound_rows_in(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
     }
 }
 
@@ -612,5 +658,172 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
             i += 1;
         }
         w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::consts::{CONST_TAG, ck, tf};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::DefInfo;
+
+    #[derive(Default)]
+    struct MockDump {
+        kind: Vec<u16>,
+        flags: Vec<u32>,
+        payload: Vec<u32>,
+        kids: Vec<Vec<u32>>,
+        out: Vec<Option<u32>>,
+    }
+
+    impl MockDump {
+        fn push(&mut self, kind: u16, flags: u32, payload: u32, out: Option<u32>) -> u32 {
+            let n = self.kind.len() as u32;
+            self.kind.push(kind);
+            self.flags.push(flags);
+            self.payload.push(payload);
+            self.kids.push(Vec::new());
+            self.out.push(out);
+            n
+        }
+
+        fn add_kid(&mut self, p: u32, c: u32) {
+            self.kids[p as usize].push(c);
+        }
+    }
+
+    impl AstDump for MockDump {
+        fn kind(&self, n: u32) -> u16 {
+            self.kind[n as usize]
+        }
+        fn flags(&self, n: u32) -> u32 {
+            self.flags[n as usize]
+        }
+        fn payload(&self, n: u32) -> u32 {
+            self.payload[n as usize]
+        }
+        fn children(&self, n: u32) -> Vec<u32> {
+            self.kids[n as usize].clone()
+        }
+        fn out_of(&self, n: u32) -> Option<u32> {
+            self.out[n as usize]
+        }
+    }
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        ents.push([tk::PARAM, 0, 0, tf::HAS_PARAM]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `bevy_ecs::observer::system_param::{impl#1}::propagate`:
+    /// nested `E: Outer<Assoc: Inner<Gat<'t> = Target<C, E::Assoc, T>>>` where `Gat` is a lifetime-only GAT on
+    /// supertrait `Base` of `Inner` must emit `<<E as Outer>::Assoc as Base>::Gat = Target<C, E::Assoc, T>`,
+    /// while a non-lifetime GAT `TyGat<'t, T> = bool` is still skipped.
+    #[test]
+    fn nested_assoc_bound_lifetime_only_gat_equality_emits_proj() {
+        let mut tcx = base_tcx();
+        let param_e = tcx.mk(tk::PARAM, 1, 10);
+        let param_t = tcx.mk(tk::PARAM, 2, 11);
+        let const_c = tcx.intern_list(&[ck::PARAM, 0, 12]) | CONST_TAG;
+        let alias_assoc = tcx.alias(2, &[param_e]);
+        let target_args = tcx.intern_list(&[const_c, alias_assoc, param_t]);
+        let target_ty = tcx.mk(tk::ADT, 7, target_args);
+        let super_list = tcx.intern_list(&[ty::SELF_PARAM]);
+        let inner_tref = tcx.intern_list(&[ty::ERROR]);
+
+        let n_defs = 8usize;
+        let (sym_assoc, sym_gat, sym_ty_gat) = (0u32, 1u32, 2u32);
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Outer
+        w.defs[2] = DefInfo { kind: dk::ASSOC_TY, parent: 1, name: sym_assoc, node: 0 };
+        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Base
+        w.defs[4] = DefInfo { kind: dk::ASSOC_TY, parent: 3, name: sym_gat, node: 0 };
+        w.defs[5] = DefInfo { kind: dk::ASSOC_TY, parent: 3, name: sym_ty_gat, node: 0 };
+        w.defs[6] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Inner: Base
+        w.defs[7] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 }; // Target
+        w.assoc.insert((1, NS_TYPE | sym_assoc), 2);
+        w.assoc.insert((3, NS_TYPE | sym_gat), 4);
+        w.assoc.insert((3, NS_TYPE | sym_ty_gat), 5);
+        w.pred_first[6] = 0;
+        w.pred_count[6] = 1;
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED | ppk::TAG_SUPER, neg: false, a: super_list, b: 3 });
+
+        let mut dump = MockDump::default();
+        let outer_seg = dump.push(k::PATH_SEG, k::F_ANGLE, 0, None);
+        let assoc_ab = dump.push(k::ASSOC_BINDING, k::F_ASSOC_BOUND, sym_assoc, None);
+        dump.add_kid(outer_seg, assoc_ab);
+        let inner_bound = dump.push(k::TRAIT_BOUND, 0, 0, Some(inner_tref));
+        dump.add_kid(assoc_ab, inner_bound);
+        let inner_seg = dump.push(k::PATH_SEG, k::F_ANGLE, 0, None);
+        dump.add_kid(inner_bound, inner_seg);
+
+        // `Gat<'t> = Target<C, E::Assoc, T>` (lifetime-only GAT -> must emit PROJ).
+        let gat_ab = dump.push(k::ASSOC_BINDING, k::F_HAS_ARGS, sym_gat, None);
+        let gat_ga = dump.push(k::GENERIC_ARGS, 0, 0, None);
+        let lt = dump.push(k::LIFETIME, 0, 0, None);
+        dump.add_kid(gat_ga, lt);
+        let gat_rhs = dump.push(k::TY_PATH, 0, 0, Some(target_ty));
+        dump.add_kid(gat_ab, gat_ga);
+        dump.add_kid(gat_ab, gat_rhs);
+        dump.add_kid(inner_seg, gat_ab);
+
+        // `TyGat<'t, T> = bool` (type-arg GAT -> must be skipped).
+        let ty_gat_ab = dump.push(k::ASSOC_BINDING, k::F_HAS_ARGS, sym_ty_gat, None);
+        let ty_gat_ga = dump.push(k::GENERIC_ARGS, 0, 0, None);
+        let lt2 = dump.push(k::LIFETIME, 0, 0, None);
+        let ty_arg = dump.push(k::TY_PATH, 0, 0, Some(param_t));
+        dump.add_kid(ty_gat_ga, lt2);
+        dump.add_kid(ty_gat_ga, ty_arg);
+        let ty_gat_rhs = dump.push(k::TY_PATH, 0, 0, Some(ty::BOOL));
+        dump.add_kid(ty_gat_ab, ty_gat_ga);
+        dump.add_kid(ty_gat_ab, ty_gat_rhs);
+        dump.add_kid(inner_seg, ty_gat_ab);
+
+        let pnodes = [inner_bound];
+        let pres = [res::def(6)];
+        let paths = PathRes { nodes: &pnodes, res: &pres };
+        let mut rows = vec![];
+        assoc_bound_rows(&dump, &paths, &w, &mut tcx, outer_seg, 1, &[param_e], u32::MAX, ppk::TAG_PRED, 0, &mut rows);
+
+        let expected_trait_args = tcx.intern_list(&[alias_assoc]);
+        let expected_proj_lhs = tcx.alias(4, &[alias_assoc]);
+        assert_eq!(rows.len(), 2, "expected TRAIT + lifetime-only GAT PROJ (and TyGat skipped), got {rows:?}");
+        assert_eq!(rows[0].kind, ppk::TRAIT);
+        assert_eq!(rows[0].a, expected_trait_args);
+        assert_eq!(rows[0].b, 6);
+        assert_eq!(rows[1].kind, ppk::PROJ);
+        assert_eq!(rows[1].a, expected_proj_lhs);
+        assert_eq!(rows[1].b, target_ty);
     }
 }

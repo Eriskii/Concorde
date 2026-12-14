@@ -270,13 +270,143 @@ pub(super) fn use_words(
     (sw, cnt)
 }
 
-/// `use_leaf_res`: what use-tree leaf `leaf` of a block imports, resolved in the owner's scope like `block_use` does:
-/// a glob's container, else the type namespace (traits brought into scope, also as `_`), else the value namespace.
+/// `resolve_block_use_segs`: resolves a block `use` path `sw[..cnt]` (of leaf `skip_lf`) in namespace `ns_last`: a
+/// relative first segment may name an item, an `extern crate`, or an explicit `use` binding declared in `blocks`
+/// (innermost first, up to 4 chained `use` hops), else the enclosing def / module scope.
+fn resolve_block_use_segs(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    blocks: &[u32],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    sw: &[u32],
+    cnt: u32,
+    skip_lf: u32,
+    ns_last: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let mut cur = [0u32; PATH_MAX_SEGS];
+    let mut n = (cnt as usize).min(PATH_MAX_SEGS);
+    cur[..n].copy_from_slice(&sw[..n]);
+    let mut cur_nb = blocks.len();
+    let mut skip = skip_lf;
+    let mut expanded = false;
+    for _ in 0..4u32 {
+        if n == 0 || cur[0] >= seg::SPECIAL {
+            break;
+        }
+        let ns0 = if n == 1 { ns_last } else { NS_TYPE };
+        let mut first = 0u32;
+        let mut q = cur_nb;
+        while q > 0 && first == 0 {
+            first = block_item(a, d0, blocks[q - 1], cur[0], ns0, o, m);
+            if first == 0 && ns0 == NS_TYPE {
+                first = block_extern_crate(t, a, blocks[q - 1], cur[0], cr, o, m);
+            }
+            q -= 1;
+        }
+        if first != 0 {
+            let p = resolve_tail(t, d0, &cur, n as u32, 1, first, NONE, mm, ns_last, 0, o, m);
+            if !expanded || !unresolved(&p) {
+                return p;
+            }
+            break;
+        }
+        // Check explicit (non-glob) `use` items in `blocks[..cur_nb]` binding `cur[0]`, splicing their target words
+        // before `cur[1..n]` (`use $crate::proc::overloads; use overloads::regular::Regular;` in `naga`).
+        let mut found_use = false;
+        let mut q = cur_nb;
+        'blocks: while q > 0 && !found_use {
+            let blk = blocks[q - 1];
+            let end = blk.wrapping_add(a.size(blk));
+            let mut c = blk + 1;
+            let mut fo = 0u32;
+            while c < end && !found_use {
+                fo += 1;
+                if fo > fuel::KIDS {
+                    *o |= ovf::FUEL;
+                    break;
+                }
+                let cur_stmt = c;
+                c = c.wrapping_add(a.size(cur_stmt));
+                if a.kind(cur_stmt) != kk(k::USE) {
+                    continue;
+                }
+                let uend = cur_stmt.wrapping_add(a.size(cur_stmt));
+                let mut lf2 = cur_stmt + 1;
+                let mut fi = 0u32;
+                while lf2 < uend {
+                    fi += 1;
+                    if fi > fuel::KIDS {
+                        *o |= ovf::FUEL;
+                        break;
+                    }
+                    let leaf = lf2;
+                    lf2 += 1;
+                    if leaf == skip {
+                        continue;
+                    }
+                    if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != 0 {
+                        continue;
+                    }
+                    let alias = a.payload[leaf as usize];
+                    if alias == sym::UNDERSCORE || (alias != NONE && alias != cur[0]) {
+                        continue;
+                    }
+                    let (sw2, cnt2) = use_words(t, a, leaf, cr, o, m);
+                    if cnt2 == 0 {
+                        continue;
+                    }
+                    let bound = if alias != NONE { alias } else { sw2[cnt2 - 1] };
+                    if bound != cur[0] {
+                        continue;
+                    }
+                    if (cnt2 == 1 && sw2[0] == cur[0]) || cnt2 + n - 1 > PATH_MAX_SEGS {
+                        continue;
+                    }
+                    let shift = cnt2 - 1;
+                    for j in (1..n).rev() {
+                        cur[j + shift] = cur[j];
+                    }
+                    cur[..cnt2].copy_from_slice(&sw2[..cnt2]);
+                    n = cnt2 + n - 1;
+                    cur_nb = q;
+                    skip = leaf;
+                    expanded = true;
+                    found_use = true;
+                    m.note(class::KIDS, fi);
+                    m.note(class::KIDS, fo);
+                    break 'blocks;
+                }
+                m.note(class::KIDS, fi);
+            }
+            m.note(class::KIDS, fo);
+            q -= 1;
+        }
+        if !found_use {
+            break;
+        }
+    }
+    let p = resolve_segs(t, a, d0, d, mm, cr, &cur, n as u32, ns_last, ed, o, m);
+    if expanded && unresolved(&p) {
+        return resolve_segs(t, a, d0, d, mm, cr, sw, cnt, ns_last, ed, o, m);
+    }
+    p
+}
+
+/// `use_leaf_res`: what use-tree leaf `leaf` of a block imports, resolved in `blocks` + the owner's scope like
+/// `block_use` does: a glob's container, else the type namespace (traits brought into scope, also as `_`), else the
+/// value namespace.
 pub(super) fn use_leaf_res(
     t: &Tab<'_>,
     a: &Arena<'_>,
     d0: &[[u32; 4]],
     leaf: u32,
+    blocks: &[u32],
     d: u32,
     mm: u32,
     cr: u32,
@@ -288,21 +418,21 @@ pub(super) fn use_leaf_res(
     if cnt == 0 {
         return PathOut { res: 0, rest: 0, flags: pf::UNRESOLVED };
     }
-    let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_TYPE, ed, o, m);
+    let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, NS_TYPE, ed, o, m);
     if a.flags(leaf) & k::F_GLOB != 0 || (p.res != 0 && res::class(p.res) != res::ERR) {
         return p;
     }
-    resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_VALUE, ed, o, m)
+    resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, NS_VALUE, ed, o, m)
 }
 
-/// `block_use`: the `use` leaf of block `blk` that binds `name`, resolved as a path in the owner's scope; 0 if none.
-/// With `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names
-/// (a block's explicit names come first, then its globs, then the blocks around).
+/// `block_use`: the `use` leaf of block `blocks.last()` that binds `name`, resolved in `blocks` + the owner's scope; 0
+/// if none. With `glob`, the glob leaves instead (`use super::*;` or `use LocalEnum::*;` in a body): `name` looked up
+/// in the container their path names (a block's explicit names come first, then its globs, then the blocks around).
 fn block_use(
     t: &Tab<'_>,
     a: &Arena<'_>,
     d0: &[[u32; 4]],
-    blk: u32,
+    blocks: &[u32],
     name: u32,
     ns: u32,
     glob: bool,
@@ -313,6 +443,7 @@ fn block_use(
     o: &mut u32,
     m: &mut Meter,
 ) -> u32 {
+    let Some(&blk) = blocks.last() else { return 0 };
     let end = blk.wrapping_add(a.size(blk));
     let mut c = blk + 1;
     let (mut fo, mut r) = (0u32, 0u32);
@@ -347,7 +478,7 @@ fn block_use(
                 continue;
             }
             if glob {
-                let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_TYPE, ed, o, m);
+                let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, NS_TYPE, ed, o, m);
                 if p.rest != 0 || res::class(p.res) != res::DEF {
                     continue;
                 }
@@ -368,7 +499,7 @@ fn block_use(
             if bound != name || alias == sym::UNDERSCORE {
                 continue;
             }
-            let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, ns, ed, o, m);
+            let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, ns, ed, o, m);
             if p.res != 0 && res::class(p.res) != res::ERR {
                 r = p.res;
                 m.note(class::KIDS, fi);
@@ -519,10 +650,10 @@ fn scope_first(
             first = block_extern_crate(t, a, blocks[r - 1], w0, cr, o, m);
         }
         if first == 0 {
-            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, false, d, mm, cr, ed, o, m);
+            first = block_use(t, a, d0, &blocks[..r], w0, ns0, false, d, mm, cr, ed, o, m);
         }
         if first == 0 {
-            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, true, d, mm, cr, ed, o, m);
+            first = block_use(t, a, d0, &blocks[..r], w0, ns0, true, d, mm, cr, ed, o, m);
         }
         r -= 1;
     }

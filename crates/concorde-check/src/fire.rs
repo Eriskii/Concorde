@@ -82,6 +82,7 @@ impl Chk<'_> {
 
     /// `solve_proj` with `r` resolved already (`resolved`).
     pub fn solve_proj_resolved(&mut self, bi: usize, item: u32, r: &[u32]) -> Result<u32, Status> {
+        self.set_body_krate(bi);
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
         let sol = self.s.project(item, r, env);
@@ -116,13 +117,15 @@ impl Chk<'_> {
 
     /// `solve_trait_ans` with `r` resolved already.
     fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
+        self.set_body_krate(bi);
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
         let sol = if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) };
         // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
         // obligations that held): rustc's fulfillment makes that progress too.
         if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {
-            for (v, t) in self.s.bindings(&sol) {
+            let inf = &mut self.inf;
+            for (v, t) in self.s.bindings_with(&sol, |class| inf.fresh_var(class as u8)) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);
                 let t = self.norm_open_aliases(bi, t);
                 self.unify(vt, t);
@@ -254,6 +257,13 @@ impl Chk<'_> {
                 Some(r) => r,
                 None => return,
             },
+            // Builtin `Fn` / `FnMut` / `FnOnce` / `AsyncFn*` impls (`FN_DEF`, `FN_PTR`, `CLOSURE`): bind const
+            // variables in the argument tuple from the callable's inputs (e.g. `self.read_array().map(u32::from_be_bytes)`
+            // binds `?N` from `u32::from_be_bytes: fn([u8; 4]) -> u32`).
+            CandKind::Builtin => match self.builtin_fn_trait_ref(goal.first().copied().unwrap_or(UNSET), trait_def) {
+                Some(r) => r,
+                None => return,
+            },
             _ => return,
         };
         // An impl parameter the selection left unbound stays a parameter in `tref`: then only a header free of
@@ -262,15 +272,19 @@ impl Chk<'_> {
         let bad = if unbound { tf::HAS_PARAM | tf::HAS_INFER } else { tf::HAS_INFER };
         for (j, &a) in goal.iter().enumerate() {
             let Some(&c) = tref.get(j) else { continue };
-            if !self.open_const(a) {
-                continue;
+            if self.open_const(a) {
+                if self.s.tcx.arg_flags(c) & bad == 0 {
+                    self.unify(a, c);
+                } else {
+                    // The candidate's side still holds type variables (`[?int; ?N]: PartialEq<[u8; 3]>` selects the
+                    // impl with `[?int; 3]`): only its consts at the positions of the goal's const variables are taken.
+                    self.bind_const_positions(a, c, bad);
+                }
             }
-            if self.s.tcx.arg_flags(c) & bad == 0 {
-                self.unify(a, c);
-            } else {
-                // The candidate's side still holds type variables (`[?int; ?N]: PartialEq<[u8; 3]>` selects the
-                // impl with `[?int; 3]`): only its consts at the positions of the goal's const variables are taken.
-                self.bind_const_positions(a, c, bad);
+            // For builtin `Fn*` impls, const variables can also live on the callable's input tuple (`tref[1]`, e.g.
+            // `ConcreteInt::U32<?N>: FnOnce(([?T; 1],))` where `tref[1] = ([u32; ?N],)`): bind them from `goal[j]`.
+            if sol.ans.cand == CandKind::Builtin && self.open_const(c) {
+                self.bind_const_positions(c, a, bad);
             }
         }
     }
@@ -300,6 +314,20 @@ impl Chk<'_> {
             i += 1;
         }
         None
+    }
+
+    /// The builtin trait ref `[me, (inputs..)]` for a callable `me` implementing `Fn` / `FnMut` / `FnOnce` / `AsyncFn*`.
+    fn builtin_fn_trait_ref(&mut self, me: u32, trait_def: u32) -> Option<Vec<u32>> {
+        use concorde_ty::solve_cpu::consts::lk;
+        if !matches!(
+            self.s.w.lk(trait_def),
+            lk::FN | lk::FN_MUT | lk::FN_ONCE | lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE
+        ) {
+            return None;
+        }
+        let (inputs, _) = self.s.fn_sig_io(me)?;
+        let tup = self.s.tcx.tuple(&inputs);
+        Some(vec![me, tup])
     }
 
     /// Unifies each const variable of `a` with the const at the same position of `c` when that one is free of
@@ -423,12 +451,337 @@ impl Chk<'_> {
         // A coroutine block's value is its return type (`a`), not the node's.
         let t = if p.a != crate::ast::NONE { p.a } else { self.ty[p.node as usize] };
         // A diverging block whose type the expected type decided already (an arm unified with a known target, a
-        // nested tail): its `!` coerces to that type (never-to-any), as rustc gives the block the expected type.
+        // nested tail), or a labeled block with a `break 'label` whose fallthrough diverges: its `!` coerces to
+        // that type (never-to-any), leaving the `break`s to decide the labeled block's type like `loop`.
         let st = self.shallow(t);
-        if diverges && !self.is_infer(st) {
+        if diverges && (self.has_break[p.node as usize] || !self.is_infer(st)) {
             return Fire::Done;
         }
         self.unify(t, if diverges { concorde_ty::consts::ty::NEVER } else { concorde_ty::consts::ty::UNIT });
         Fire::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k};
+    use crate::cx::{Chk, Lang};
+    use crate::exec::Verdict;
+    use crate::facts::Facts;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{CONST_TAG, ck, tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::consts::{LANG, lk};
+    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
+    use concorde_ty::solve_cpu::{Solver, Status, Tcx, World};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    /// Regression for `wgpu_core::pipeline_cache::read_u32` (`self.read_array().map(u32::from_be_bytes)`):
+    /// solving `FN_DEF(u32::from_be_bytes): FnOnce(([u8; ?N],))` via `CandKind::Builtin` must bind `?N = 4`
+    /// inside `bind_consts` instead of leaving `?N` unbound (which fell back to `{const-error}`).
+    #[test]
+    fn builtin_fn_once_binds_const_array_len() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u8_ty = ty::UINT0;
+        let u32_ty = ty::UINT0 + 2;
+        let usize_ty = ty::UINT0 + 5;
+        let c4_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 4, 0]);
+        let arr4 = tcx.mk(tk::ARRAY, u8_ty, c4_raw);
+        let from_be_list = tcx.intern_list(&[0, arr4, u32_ty]);
+        let from_be_sig = tcx.mk(tk::FN_PTR, from_be_list, 0);
+        let fn_def_ty = tcx.mk(tk::FN_DEF, 2, empty);
+        let test_list = tcx.intern_list(&[0, ty::UNIT]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=trait FnOnce<Args>, 2=fn from_be_bytes([u8; 4]) -> u32, 3=fn test()
+        let n_defs = 4usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 2;
+        w.lang[1] = lk::FN_ONCE as u8;
+        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
+        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[2] = from_be_sig;
+        w.defs[3] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[3] = test_sig;
+
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+
+        let b = Body { def: 3, ..Default::default() };
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+
+        let cn = chk.fresh_const();
+        let arr_n = chk.mk(tk::ARRAY, u8_ty, cn & !CONST_TAG);
+        let arg_tup = chk.tuple(&[arr_n]);
+        let st = chk.solve_trait(0, 1, &[fn_def_ty, arg_tup], true);
+        assert_eq!(st, Status::Ok);
+        chk.inf.drain(&mut chk.s.tcx);
+        assert_eq!(chk.resolve(cn), CONST_TAG | c4_raw, "builtin FnOnce must bind const array length `?N = 4`");
+    }
+
+    /// Regression for `naga::proc::constant_evaluator::math` (`Result::map(res, ConcreteInt::U32)`):
+    /// solving `FN_DEF(ConcreteInt::U32, [?N]): FnOnce(([?T; 1],))` via `CandKind::Builtin` must bind BOTH
+    /// `?T = u32` (from `fn_sig`) and `?N = 1` (const var on `tref[1]` bound from concrete `goal[1]`).
+    #[test]
+    fn builtin_fn_once_tuple_variant_binds_ctor_const_and_arg_ty() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let usize_ty = ty::UINT0 + 5;
+        let c1_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 1, 0]);
+        let cp0_raw = tcx.intern_list(&[ck::PARAM, 0, 0, 0]);
+        let field_ty = tcx.mk(tk::ARRAY, u32_ty, cp0_raw); // `[u32; N]`
+        let test_list = tcx.intern_list(&[0, ty::UNIT]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=trait FnOnce<Args>, 2=enum ConcreteInt<const N: usize>,
+        //       3=variant ConcreteInt::U32, 4=field U32.0 ([u32; N]), 5=fn test()
+        let n_defs = 6usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 2;
+        w.lang[1] = lk::FN_ONCE as u8;
+        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
+        w.defs[2] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        w.gen_total[2] = 1;
+        w.gen_own[2] = 1;
+        w.defs[3] = DefInfo { kind: dk::VARIANT, parent: 2, name: 0, node: 0 };
+        w.gen_total[3] = 1;
+        w.defs[4] = DefInfo { kind: dk::FIELD, parent: 3, name: 0, node: 0 };
+        w.ty_of[4] = field_ty;
+        w.fields.insert(3, vec![4]);
+        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[5] = test_sig;
+
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+
+        let b = Body { def: 5, ..Default::default() };
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+
+        let cn = chk.fresh_const();
+        let ctor_args = chk.s.tcx.intern_list(&[cn]);
+        let ctor_ty = chk.mk(tk::FN_DEF, 3, ctor_args);
+        let elem_v = chk.fresh();
+        let arr_1 = chk.mk(tk::ARRAY, elem_v, c1_raw);
+        let arg_tup = chk.tuple(&[arr_1]);
+
+        chk.use_eval = true;
+        let st = chk.solve_trait(0, 1, &[ctor_ty, arg_tup], true);
+        assert_eq!(st, Status::Ok);
+        chk.inf.drain(&mut chk.s.tcx);
+        assert_eq!(chk.resolve(elem_v), u32_ty, "tuple variant FnOnce must bind element type `?T = u32`");
+        assert_eq!(chk.resolve(cn), CONST_TAG | c1_raw, "tuple variant FnOnce must bind ctor const `?N = 1`");
+    }
+
+    /// Regression for `wgpu_core::device::resource::{impl#4}::create_render_pipeline_inner`:
+    /// a labeled block ending in a diverging `break 'error None;` statement (`tail = None`, `has_break = true`)
+    /// must NOT unify the block's type with `!` in `fire_block`, so the `break 'error` values (`Some(x)` and `None`)
+    /// merge to `Option<u32>` instead of leaving `None` as `Option<_>`.
+    #[test]
+    fn labeled_block_with_trailing_break_stmt_infers_from_breaks() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let param_t = tcx.mk(tk::PARAM, 0, 0);
+        let u32_list = tcx.intern_list(&[u32_ty]);
+        let opt_u32 = tcx.mk(tk::ADT, 1, u32_list);
+        let test_list = tcx.intern_list(&[0, ty::BOOL, u32_ty, ty::UNIT]);
+        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=enum Option<T>, 2=variant Some(T), 3=field Some.0, 4=variant None, 5=fn test(c: bool, x: u32)
+        let n_defs = 6usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        w.gen_total[1] = 1;
+        w.gen_own[1] = 1;
+        w.defs[2] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        w.gen_total[2] = 1;
+        w.defs[3] = DefInfo { kind: dk::FIELD, parent: 2, name: 0, node: 0 };
+        w.ty_of[3] = param_t;
+        w.fields.insert(2, vec![3]);
+        w.defs[4] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        w.gen_total[4] = 1;
+        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.ty_of[5] = test_sig;
+
+        let mut f = Facts {
+            syms: vec!["'error".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.ctor[2] = 1;
+        f.ctor[4] = 0;
+        f.fields.insert(2, vec![3]);
+        f.parents[2] = 1;
+        f.parents[4] = 1;
+
+        // `fn test(c: bool, x: u32) { let _error = 'error: { if c { break 'error Some(x); } break 'error None; }; }`
+        let mut b = Body { def: 5, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+
+        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
+        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
+        close(&mut b, p0_pat);
+        close(&mut b, p0);
+        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
+        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
+        close(&mut b, p1_pat);
+        close(&mut b, p1);
+        close(&mut b, params_n);
+
+        let fn_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let let_st = push(&mut b, k::STMT_LET, k::F_LET_INIT, 0, fn_blk);
+        let err_pat = push(&mut b, k::PAT_IDENT, 0, 0, let_st);
+        close(&mut b, err_pat);
+
+        let label_blk = push(&mut b, k::E_BLOCK, k::F_BLOCK_LABEL, 0, let_st);
+        let blk_lt = push(&mut b, k::LIFETIME, 0, 0, label_blk);
+        close(&mut b, blk_lt);
+
+        let if_st = push(&mut b, k::STMT_EXPR, 0, 0, label_blk);
+        let if_n = push(&mut b, k::E_IF, 0, 0, if_st);
+        let cond_n = push(&mut b, k::E_PATH, 0, 0, if_n);
+        b.res[cond_n as usize] = res::make(res::LOCAL, p0_pat);
+        close(&mut b, cond_n);
+        let then_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
+        let then_st = push(&mut b, k::STMT_SEMI, 0, 0, then_blk);
+        let brk1 = push(&mut b, k::E_BREAK, 0, 0, then_st);
+        let brk1_lt = push(&mut b, k::LIFETIME, 0, 0, brk1);
+        close(&mut b, brk1_lt);
+        let some_call = push(&mut b, k::E_CALL, 0, 0, brk1);
+        let some_path = push(&mut b, k::E_PATH, 0, 0, some_call);
+        b.res[some_path as usize] = res::make(res::DEF, 2);
+        close(&mut b, some_path);
+        let x_path = push(&mut b, k::E_PATH, 0, 0, some_call);
+        b.res[x_path as usize] = res::make(res::LOCAL, p1_pat);
+        close(&mut b, x_path);
+        close(&mut b, some_call);
+        close(&mut b, brk1);
+        close(&mut b, then_st);
+        close(&mut b, then_blk);
+        close(&mut b, if_n);
+        close(&mut b, if_st);
+
+        let brk2_st = push(&mut b, k::STMT_SEMI, 0, 0, label_blk);
+        let brk2 = push(&mut b, k::E_BREAK, 0, 0, brk2_st);
+        let brk2_lt = push(&mut b, k::LIFETIME, 0, 0, brk2);
+        close(&mut b, brk2_lt);
+        let none_path = push(&mut b, k::E_PATH, 0, 0, brk2);
+        b.res[none_path as usize] = res::make(res::DEF, 4);
+        close(&mut b, none_path);
+        close(&mut b, brk2);
+        close(&mut b, brk2_st);
+
+        close(&mut b, label_blk);
+        close(&mut b, let_st);
+        close(&mut b, fn_blk);
+        close(&mut b, fn_n);
+
+        let lang = Lang::new(&f);
+        let solver = Solver::new(&w, tcx);
+        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(typed[0].ty[label_blk as usize], opt_u32, "labeled block must infer `Option<u32>`, not `!`");
+        assert_eq!(typed[0].ty[none_path as usize], opt_u32, "`break 'error None;` must infer `Option<u32>`");
+        assert_eq!(typed[0].ty[err_pat as usize], opt_u32, "`let _error = 'error: {{ .. }}` must be `Option<u32>`");
     }
 }

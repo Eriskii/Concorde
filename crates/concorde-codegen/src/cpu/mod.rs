@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use concorde_cpu::{Pool, shared_pool};
 
-use crate::ir::ModuleBuf;
-use crate::macho::{Shape, build_image_with};
+use crate::ir::{FAR_CALL_WORDS, ModuleBuf, with_far_call};
+use crate::macho::{Shape, build_image_with_far};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
@@ -166,6 +166,7 @@ pub struct CpuBackend {
     tables: Tables,
     pool: &'static Pool,
     strip: bool,
+    far_threshold: u32,
 }
 
 impl Default for CpuBackend {
@@ -242,7 +243,7 @@ struct Placed {
 
 impl CpuBackend {
     /// Words and offset of every op, and the image's code words (every function kept).
-    fn place(&self, m: &ModuleBuf) -> (Vec<u32>, Vec<u32>, u32) {
+    fn place(&self, m: &ModuleBuf, far_calls: bool) -> (Vec<u32>, Vec<u32>, u32) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
         let mut sizes = vec![0u32; n];
@@ -254,7 +255,7 @@ impl CpuBackend {
             par_chunks(pool, n, CH, &|lo, hi| {
                 let mut sum = 0u32;
                 for (i, op) in ops[lo..hi].iter().enumerate() {
-                    let w = tab.op_words(op);
+                    let w = tab.op_words(&with_far_call(*op, far_calls));
                     unsafe { *sp.p().add(lo + i) = w };
                     sum += w;
                 }
@@ -285,26 +286,26 @@ impl CpuBackend {
 
     /// `place` for a stripped image, by function: each function's first word, from the words the frontend measured
     /// where it did (`Funcs::words`, `ModuleBuf::measured`); its ops' places are worked out where they are emitted.
-    /// Returns the image's code words.
-    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs) -> (u32, Placed) {
+    /// Returns `(kept_words, all_words, placed)`.
+    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs, far_calls: bool) -> (u32, u32, Placed) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
         let nf = fs.starts.len();
         let pre = fs.starts.first().map_or(n, |&s| s as usize);
         let range = |r: usize| (fs.starts[r] as usize, fs.end(r, n) as usize);
-        let mut words: Vec<u32> = fs.words.clone();
+        let mut words: Vec<u32> = if far_calls { vec![u32::MAX; nf] } else { fs.words.clone() };
         let todo: Vec<u32> = (0..nf as u32).filter(|&r| words[r as usize] == u32::MAX).collect();
         {
             let wp = Shared(words.as_mut_ptr());
             par_chunks(pool, todo.len(), 16, &|lo, hi| {
                 for &r in &todo[lo..hi] {
                     let (s, e) = range(r as usize);
-                    let w = ops[s..e].iter().map(|op| tab.op_words(op)).sum();
+                    let w = ops[s..e].iter().map(|op| tab.op_words(&with_far_call(*op, far_calls))).sum();
                     unsafe { *wp.p().add(r as usize) = w };
                 }
             });
         }
-        let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(op)).sum();
+        let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(&with_far_call(*op, far_calls))).sum();
         let mut base = Vec::with_capacity(nf);
         let mut reloc_base = Vec::with_capacity(nf);
         let (mut all, mut acc) = (pre_words, pre_words);
@@ -320,8 +321,11 @@ impl CpuBackend {
             .iter()
             .zip(&fs.of_id)
             .map(|(&o, &r)| match r as usize {
-                r if r == u32::MAX as usize => (0..(o as usize).min(pre)).map(|i| tab.op_words(&ops[i])).sum(),
-                r => (fs.starts[r] as usize..o as usize).fold(base[r], |b, i| b.wrapping_add(tab.op_words(&ops[i]))),
+                r if r == u32::MAX as usize => {
+                    (0..(o as usize).min(pre)).map(|i| tab.op_words(&with_far_call(ops[i], far_calls))).sum()
+                }
+                r => (fs.starts[r] as usize..o as usize)
+                    .fold(base[r], |b, i| b.wrapping_add(tab.op_words(&with_far_call(ops[i], far_calls)))),
             })
             .collect();
         let reloc_func_off: Vec<u32> = ffo
@@ -333,7 +337,7 @@ impl CpuBackend {
                 _ => func_off[id],
             })
             .collect();
-        (acc, Placed { base, func_off, reloc_func_off, pre })
+        (acc, all, Placed { base, func_off, reloc_func_off, pre })
     }
 
     pub fn new() -> Self {
@@ -341,7 +345,7 @@ impl CpuBackend {
     }
 
     pub fn with_pool(pool: &'static Pool) -> Self {
-        CpuBackend { tables: Tables::new(), pool, strip: false }
+        CpuBackend { tables: Tables::new(), pool, strip: false, far_threshold: FAR_CALL_WORDS }
     }
 
     /// Leave out of the written image every function nothing in it refers to (`strip.rs`, as `ld -dead_strip`). Every
@@ -349,6 +353,13 @@ impl CpuBackend {
     /// output is compared with it byte for byte.
     pub fn dead_strip(mut self, on: bool) -> Self {
         self.strip = on;
+        self
+    }
+
+    /// Code-size threshold (in 32-bit instruction words) at or above which near direct calls (`OP_CALL`/`OP_TAILCALL`
+    /// with `flags & 7 == 0`) are promoted to far `adrp`/`add`/`blr` (`sub = 1`). Defaults to `FAR_CALL_WORDS` (128 MiB).
+    pub fn far_call_threshold(mut self, words: u32) -> Self {
+        self.far_threshold = words.max(1);
         self
     }
 
@@ -403,6 +414,7 @@ impl CpuBackend {
         });
         let strip_ms = t.elapsed().as_secs_f64() * 1e3;
         let fr = if self.strip { funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
+        let may_be_far = m.bound_words >= self.far_threshold as u64;
         std::thread::scope(|s| {
             // The image template (host work, no pool) is built beside the measure pass and the emit, which needs only
             // its shape (`build_image_with`).
@@ -411,7 +423,7 @@ impl CpuBackend {
                 let mr = mr;
                 let t = Instant::now();
                 let _span = concorde_cpu::trace::span("codegen: image template");
-                let img = build_image_with(mr.0, ident, fr, &mut |shape, le| {
+                let img = build_image_with_far(mr.0, ident, fr, may_be_far, &mut |shape, le| {
                     let _ = tx.send((shape, le));
                 });
                 (img, t.elapsed().as_secs_f64() * 1e3)
@@ -446,16 +458,29 @@ impl CpuBackend {
         let ops = m.ops();
         let n = ops.len();
         let tab = &self.tables;
-        let (sizes, op_off, total, placed) = match funcs {
+        let (mut sizes, mut op_off, mut total, mut placed, mut all_words) = match funcs {
             Some(fs) => {
-                let (total, p) = self.place_by_function(m, fs);
-                (vec![], vec![], total, Some(p))
+                let (total, all, p) = self.place_by_function(m, fs, false);
+                (vec![], vec![], total, Some(p), all)
             }
             None => {
-                let (sizes, op_off, total) = self.place(m);
-                (sizes, op_off, total, None)
+                let (sizes, op_off, total) = self.place(m, false);
+                (sizes, op_off, total, None, total)
             }
         };
+        let far_calls = total >= self.far_threshold;
+        if far_calls {
+            (sizes, op_off, total, placed, all_words) = match funcs {
+                Some(fs) => {
+                    let (total, all, p) = self.place_by_function(m, fs, true);
+                    (vec![], vec![], total, Some(p), all)
+                }
+                None => {
+                    let (sizes, op_off, total) = self.place(m, true);
+                    (sizes, op_off, total, None, total)
+                }
+            };
+        }
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
         let join = |h: std::thread::ScopedJoinHandle<'_, (crate::macho::Image, f64)>| {
             h.join().map_err(|_| CompileError::Other("image template panicked".into()))
@@ -511,7 +536,8 @@ impl CpuBackend {
                 let (w0, nw) = (op_off[i] as usize, sizes[i] as usize);
                 debug_assert!(w0 + nw <= text_words);
                 let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
-                let st = emit::emit_op(&ctx, &ops[i], words, text_vm + 4 * w0 as u64);
+                let op_i = with_far_call(ops[i], far_calls);
+                let st = emit::emit_op(&ctx, &op_i, words, text_vm + 4 * w0 as u64);
                 if st.bad_id {
                     bad.push((i as u32, BAD_ID_MSG, true));
                 }
@@ -537,18 +563,21 @@ impl CpuBackend {
                             None => (0, p.pre, true, 0),
                             Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, fs.live[r], p.base[r]),
                         };
+                        let unit_far = far_calls || (!live && all_words >= self.far_threshold);
                         ids.clear();
                         offs.clear();
                         let mut b = b0;
                         for op in &ops[s..e] {
-                            let (id, w) = tab.op_id_words(op);
+                            let op = with_far_call(*op, unit_far);
+                            let (id, w) = tab.op_id_words(&op);
                             ids.push(id);
                             offs.push(b);
                             b = b.wrapping_add(w);
                         }
                         offs.push(b);
                         // (The frontend's measure of the function, which placed the functions after it, must agree.)
-                        if let Some(r) = u.checked_sub(1)
+                        if !unit_far
+                            && let Some(r) = u.checked_sub(1)
                             && fs.words[r] != u32::MAX
                             && b.wrapping_sub(b0) != fs.words[r]
                         {
@@ -575,7 +604,8 @@ impl CpuBackend {
                                 scratch.resize(nw.max(scratch.len()), 0);
                                 &mut scratch[..nw]
                             };
-                            let st = emit::emit_op_id(&lctx, &ops[i], ids[i - s], words, text_vm + 4 * w0 as u64);
+                            let op_i = with_far_call(ops[i], unit_far);
+                            let st = emit::emit_op_id(&lctx, &op_i, ids[i - s], words, text_vm + 4 * w0 as u64);
                             if st.bad_id {
                                 bad.push((i as u32, BAD_ID_MSG, live));
                             }

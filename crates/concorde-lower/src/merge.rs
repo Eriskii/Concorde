@@ -155,7 +155,7 @@ pub fn merge<T: Send>(
     import_check: Option<crate::worklist::ImportCheck>,
     beside: impl FnOnce(&[Shift], usize) -> T + Send,
 ) -> Result<(Merged, T), String> {
-    merge_inner(out, ctx.filter(|_| crate::gpu_merge::enabled()), base, shards, order, ro, import_check, beside)
+    merge_inner(out, ctx, crate::gpu_merge::enabled(), base, shards, order, ro, import_check, beside)
 }
 
 /// Like [`merge`], unconditionally using the bounded Metal GPU merge kernel on `ctx` (for tests and parity checks).
@@ -170,13 +170,14 @@ pub fn merge_gpu<T: Send>(
     import_check: Option<crate::worklist::ImportCheck>,
     beside: impl FnOnce(&[Shift], usize) -> T + Send,
 ) -> Result<(Merged, T), String> {
-    merge_inner(out, Some(ctx), base, shards, order, ro, import_check, beside)
+    merge_inner(out, Some(ctx), true, base, shards, order, ro, import_check, beside)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn merge_inner<T: Send>(
     out: &mut ModuleBuf,
-    gpu_ctx: Option<&concorde_gpu::MetalContext>,
+    ctx: Option<&concorde_gpu::MetalContext>,
+    use_gpu: bool,
     base: Base,
     shards: &[Appendix],
     order: &Order<'_>,
@@ -234,7 +235,27 @@ fn merge_inner<T: Send>(
     }
     let n_funcs = base.funcs + slots.len() + locals.len();
     if o as usize > out.ops.len() || n_funcs > out.func_first_op.len() || b as usize > out.block_first_op.len() {
-        return Err("merged module capacity exceeded".into());
+        let Some(ctx) = ctx else {
+            return Err("merged module capacity exceeded".into());
+        };
+        if o as usize > out.ops.len() {
+            let cap = (o as usize + (1 << 16)).next_power_of_two();
+            let mut buf = ctx.alloc_buffer::<Op>(cap)?;
+            buf.as_mut_slice()[..out.n_ops].copy_from_slice(&out.ops.as_slice()[..out.n_ops]);
+            out.ops = buf;
+        }
+        if n_funcs > out.func_first_op.len() {
+            let cap = (n_funcs + (1 << 12)).next_power_of_two();
+            let mut buf = ctx.alloc_buffer::<u32>(cap)?;
+            buf.as_mut_slice()[..out.n_funcs].copy_from_slice(&out.func_first_op.as_slice()[..out.n_funcs]);
+            out.func_first_op = buf;
+        }
+        if b as usize > out.block_first_op.len() {
+            let cap = (b as usize + (1 << 14)).next_power_of_two();
+            let mut buf = ctx.alloc_buffer::<u32>(cap)?;
+            buf.as_mut_slice()[..out.n_blocks].copy_from_slice(&out.block_first_op.as_slice()[..out.n_blocks]);
+            out.block_first_op = buf;
+        }
     }
     let root_id = |i: u32| order.roots.get(i as usize).filter(|&&p| p != u32::MAX).map(|&p| base.funcs as u32 + p);
     let claim_id = |g: u32| order.claims.get(g as usize).map(|&p| (base.funcs + order.n_roots) as u32 + p);
@@ -277,7 +298,7 @@ fn merge_inner<T: Send>(
     });
     // GPU fast-path: lay out data, commit one Rule-0 bounded Metal command buffer rewriting all shards' ops, blocks,
     // and function starts directly into `out`, overlapping `beside` (`refs::replay` + `Namer`) from the start.
-    if let Some(gpu_ctx) = gpu_ctx {
+    if let Some(gpu_ctx) = ctx.filter(|_| use_gpu) {
         let span = concorde_cpu::trace::span("merge: data and ops (gpu)");
         let (gpu_res, aside) = std::thread::scope(|sc| {
             let shifts_ref = &shifts;

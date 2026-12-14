@@ -51,8 +51,8 @@ pub enum Kind<T> {
     /// The types of the captures, in order.
     Closure(Vec<T>),
     /// A coroutine (`concorde_ty::consts::coro`): its captures in order, and what its body saves while suspended
-    /// (lowering measures it: `calc_coro`).
-    Coroutine(Vec<T>, std::rc::Rc<crate::calc_coro::CoroShape>),
+    /// (`None` before lowering measures it; pointers/references to it are still `Sized` without measuring).
+    Coroutine(Vec<T>, Option<std::rc::Rc<crate::calc_coro::CoroShape>>),
     Adt(Rc<Adt<T>>),
     /// A pattern type: the base type with its scalar's valid range replaced.
     Pat(T, WrappingRange),

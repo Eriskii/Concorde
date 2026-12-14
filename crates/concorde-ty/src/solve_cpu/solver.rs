@@ -138,6 +138,9 @@ pub struct Solver<'w> {
     dstack: Vec<u32>,
     /// `header_covers(general, specific)` by the pair (a function of the two impl headers).
     pub(crate) covers: FxMap<(u32, u32), bool>,
+    /// Optional crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in `World::crate_deps`;
+    /// `None` sees all impls, e.g. during monomorphizing lowering and standalone tests).
+    pub(crate) cur_krate: Option<u32>,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
 }
@@ -180,8 +183,24 @@ impl<'w> Solver<'w> {
             cur_root: 0,
             dstack: Vec::new(),
             covers: FxMap::default(),
+            cur_krate: None,
             last_taint: crate::consts::NONE,
         }
+    }
+
+    /// Sets the active crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in
+    /// `World::crate_deps`; `None` sees all impls). Clears the goal caches (`nodes`, `cache`, `raw`) when the active
+    /// crate changes so impl selection from one crate never leaks into another.
+    pub fn set_krate(&mut self, krate: Option<u32>) {
+        if self.cur_krate != krate {
+            self.cur_krate = krate;
+            self.cache_clear();
+        }
+    }
+
+    /// Currently active crate visibility filter (`None`: all impls visible).
+    pub fn cur_krate(&self) -> Option<u32> {
+        self.cur_krate
     }
 
     /// What the solver owns (its interner and caches), apart from the world and tables it borrows: to be freed on
@@ -450,16 +469,49 @@ impl<'w> Solver<'w> {
         Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
     }
 
-    /// The variables a solution binds: `(caller variable, type)` in the caller's variable numbering.
+    /// The variables a solution binds: `(caller variable, type)` in the caller's variable numbering. Bindings that
+    /// introduce fresh existential variables (e.g. `?0 = [?fresh; 3]`) are skipped here; use [`Self::bindings_with`] to
+    /// instantiate them in the caller's inference table.
     pub fn bindings(&mut self, s: &Solution) -> Vec<(u32, u32)> {
         if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
             return Vec::new();
         }
+        let ng = s.vars.len() as u32;
         let b = self.tcx.list(s.ans.binds).to_vec();
         let mut out = Vec::new();
         for (k, &t) in b.iter().enumerate() {
-            if t != UNSET && k < s.vars.len() {
+            if t != UNSET && k < s.vars.len() && !self.has_local_var(t, ng) {
                 out.push((s.vars[k], self.tcx.uncanon(t, &s.vars)));
+            }
+        }
+        out
+    }
+
+    /// Like [`Self::bindings`], instantiating any canonical existential response variables (`>= s.vars.len()`) via
+    /// `fresh(class)` so structural ambiguous bindings like `?0 = [?fresh; 3]` propagate into the caller's inference
+    /// table without colliding with existing variable indices.
+    pub fn bindings_with(&mut self, s: &Solution, mut fresh: impl FnMut(u32) -> u32) -> Vec<(u32, u32)> {
+        if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
+            return Vec::new();
+        }
+        let b = self.tcx.list(s.ans.binds).to_vec();
+        let ex = self.existential_classes(&b, s.vars.len() as u32);
+        let ext: Vec<u32>;
+        let map: &[u32] = if ex.is_empty() {
+            &s.vars
+        } else {
+            let mut v = Vec::with_capacity(s.vars.len() + ex.len());
+            v.extend_from_slice(&s.vars);
+            for class in ex {
+                v.push(fresh(class));
+            }
+            ext = v;
+            &ext
+        };
+        let mut out = Vec::new();
+        for (k, &t) in b.iter().enumerate() {
+            if t != UNSET && k < s.vars.len() {
+                out.push((s.vars[k], self.tcx.uncanon(t, map)));
             }
         }
         out

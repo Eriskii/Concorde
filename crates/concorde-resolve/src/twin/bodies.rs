@@ -393,7 +393,7 @@ pub fn body_paths(
             let p = if nested {
                 PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
             } else {
-                use_leaf_res(t, a, d0, i, d, mm, cr, ed, &mut o, m)
+                use_leaf_res(t, a, d0, i, &blocks[..nb], d, mm, cr, ed, &mut o, m)
             };
             emit(out, first_out + cnt_max as usize, i, p, &mut st);
             i += 1;

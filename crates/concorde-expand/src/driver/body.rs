@@ -271,8 +271,11 @@ impl Expander {
         syn: &mut dyn FragParser,
         mut st: BodyStats,
     ) -> Result<BodyStats, String> {
+        const MAX_BODY_ROUNDS: usize = 512;
         let mut stuck = 0;
-        loop {
+        let mut round = 0;
+        while round < MAX_BODY_ROUNDS {
+            round += 1;
             // Items in blocks and their derives go through the ordinary rounds.
             let t = std::time::Instant::now();
             let span = concorde_cpu::trace::span("bodies: item rounds of blocks");
@@ -295,6 +298,14 @@ impl Expander {
                     break;
                 }
             }
+        }
+        if round >= MAX_BODY_ROUNDS
+            && let Some(&node) = self.body_pending.iter().find(|&&n| n as usize >= first_seg)
+        {
+            self.diags.push(Diag {
+                node,
+                msg: format!("recursion limit reached while expanding macro in body ({MAX_BODY_ROUNDS} rounds)"),
+            });
         }
         Ok(st)
     }

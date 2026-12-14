@@ -73,6 +73,8 @@ struct Memo {
     lists: Vec<(u32, u32)>,
     /// Elements of the lists being exported (nested lists push above their parent's).
     stack: Vec<u32>,
+    /// Reusable sorted-key buffer for deterministic map walks in `Export::body`.
+    keys: Vec<u32>,
 }
 
 impl Memo {
@@ -240,7 +242,9 @@ impl<'a> Export<'a> {
     pub fn body(&mut self, tb: &mut TypedBody) {
         self.vars.clear();
         let s0 = self.seen.len();
-        rewrite(tb, &mut |t| self.ty(t));
+        let mut keys = std::mem::take(&mut self.memo.keys);
+        rewrite_ordered(tb, &mut keys, &mut |t| self.ty(t));
+        self.memo.keys = keys;
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
         for i in s0..self.seen.len() {
             let c = self.seen[i];
@@ -252,33 +256,73 @@ impl<'a> Export<'a> {
     }
 }
 
-/// Applies `f` to every type id a typed body holds.
-/// The maps are walked in node order: their own order follows the order the chunk's checker filled them in (by its
-/// chunk-wide node ids), and an export numbers new types by their first appearance in this walk, so the ids would
-/// depend on which bodies share the chunk.
-pub(crate) fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
+/// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
+fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u32) -> u32) {
     for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
         *t = f(*t);
     }
     tb.ret = f(tb.ret);
-    let mut keys: Vec<u32> = tb.callee.keys().copied().collect();
-    keys.sort_unstable();
-    for k in &keys {
-        for a in tb.callee.get_mut(k).map_or(&mut [][..], |c| &mut c.1[..]) {
-            *a = f(*a);
+    if tb.callee.len() <= 1 {
+        for c in tb.callee.values_mut() {
+            for a in &mut c.1 {
+                *a = f(*a);
+            }
+        }
+    } else {
+        keys.clear();
+        keys.extend(tb.callee.keys().copied());
+        keys.sort_unstable();
+        for k in keys.iter() {
+            for a in tb.callee.get_mut(k).map_or(&mut [][..], |c| &mut c.1[..]) {
+                *a = f(*a);
+            }
         }
     }
-    keys.clear();
-    keys.extend(tb.coerce_to.keys().copied());
-    keys.sort_unstable();
-    for k in &keys {
-        if let Some(t) = tb.coerce_to.get_mut(k) {
+    if tb.coerce_to.len() <= 1 {
+        for t in tb.coerce_to.values_mut() {
             *t = f(*t);
+        }
+    } else {
+        keys.clear();
+        keys.extend(tb.coerce_to.keys().copied());
+        keys.sort_unstable();
+        for k in keys.iter() {
+            if let Some(t) = tb.coerce_to.get_mut(k) {
+                *t = f(*t);
+            }
         }
     }
     for c in tb.closures.iter_mut() {
         closure(c, f);
     }
+}
+
+/// Applies a pure/order-independent `f` to every type id a typed body holds without sorting map keys.
+fn rewrite_unordered(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
+    for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
+        *t = f(*t);
+    }
+    tb.ret = f(tb.ret);
+    for c in tb.callee.values_mut() {
+        for a in &mut c.1 {
+            *a = f(*a);
+        }
+    }
+    for t in tb.coerce_to.values_mut() {
+        *t = f(*t);
+    }
+    for c in tb.closures.iter_mut() {
+        closure(c, f);
+    }
+}
+
+/// Applies `f` to every type id a typed body holds.
+/// The maps are walked in node order: their own order follows the order the chunk's checker filled them in (by its
+/// chunk-wide node ids), and an export numbers new types by their first appearance in this walk, so the ids would
+/// depend on which bodies share the chunk.
+pub(crate) fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
+    let mut keys = Vec::new();
+    rewrite_ordered(tb, &mut keys, f);
 }
 
 /// `rewrite`'s walk, reading only: every type id a typed body holds.
@@ -337,7 +381,7 @@ impl Map {
 
     /// Rewrites a typed body exported with this chunk's `Export` into destination ids.
     pub fn body(&self, tb: &mut TypedBody) {
-        rewrite(tb, &mut |t| self.fix(t));
+        rewrite_unordered(tb, &mut |t| self.fix(t));
         for c in tb.closures.iter_mut() {
             if let Some(&d) = self.closures.get(&c.def) {
                 c.def = d;

@@ -337,6 +337,9 @@ impl Infer {
     /// Processes `eqs` until empty (one "pass" per drain). Failures are counted and recorded, processing continues.
     pub fn drain(&mut self, tcx: &mut Tcx) -> bool {
         self.st.passes += 1;
+        if self.eqs.is_empty() {
+            return true;
+        }
         let mut ok = true;
         let (mut kp, mut kt) = std::mem::take(&mut self.kids);
         let mut n = 0u64;

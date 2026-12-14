@@ -74,7 +74,13 @@ pub fn define(g: &mut Gen) {
             g.def(OP_ARGF, ty, k as u8, a);
         }
     }
-    // Stack words: value of `ty` (zero-extended to 8 bytes; I128 = two words) <-> [sp, #b] / [x29, #a].
+    // Indirect C return pointer (`x8` / `sret`): `OP_ARGS` with `TY_PTR`, `flags = 0`.
+    let mut a = Asm::new();
+    ldv(&mut a, TY_PTR, Ext::Zero, 8, S_A);
+    g.def(OP_ARGS, TY_PTR, 0, a);
+
+    // Stack words (sub 0): value of `ty` (zero-extended to 8 bytes; I128 = two words) <-> [sp, #b] / [x29, #a].
+    // Packed Apple ARM64 C stack args (sub 1): natural-width store/load <-> [sp, #b] / [x29, #a].
     for &ty in &ALL_TYS {
         let mut a = Asm::new();
         ldv(&mut a, ty, Ext::Zero, 16, S_A);
@@ -84,12 +90,26 @@ pub fn define(g: &mut Gen) {
         }
         g.def(OP_ARGSTK, ty, 0, a);
         let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 16, S_A);
+        stv(&mut a, ty, 16, S_B);
+        g.def(OP_ARGSTK, ty, 1, a);
+        let mut a = Asm::new();
         a.ld(3, Ext::Zero, 16, FP, S_A);
         if ty == TY_I128 {
             a.ld(3, Ext::Zero, 17, FP, S_A | S_PLUS8);
         }
         stv(&mut a, ty, 16, S_D);
         g.def(OP_PARAMSTK, ty, 0, a);
+        let mut a = Asm::new();
+        let s = TY_LOG2[ty as usize] as u32;
+        if s == 4 {
+            a.ld(3, Ext::Zero, 16, FP, S_A);
+            a.ld(3, Ext::Zero, 17, FP, S_A | S_PLUS8);
+        } else {
+            a.ld(s, Ext::Zero, 16, FP, S_A);
+        }
+        stv(&mut a, ty, 16, S_D);
+        g.def(OP_PARAMSTK, ty, 1, a);
     }
     let mut a = Asm::new();
     a.bl_hole(S_FUNC_A);

@@ -1156,43 +1156,69 @@ impl Fx<'_, '_, '_> {
         // the ops that move them into registers touch only their own register (`IR.md`, "Machine instructions").
         // `(op, type, register or stack offset, slot, byte offset)`.
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
-        let (mut ni, mut nf) = (0u32, 0u32);
-        // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
-        // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`).
+        let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
+        let align_stk = |stk: u32, align: u32| (stk + align - 1) & !(align - 1);
         let fixed = self.variadic_fixed(def);
-        if let Some(n) = fixed {
-            self.variadic_args(&vals[n.min(vals.len())..], 0)?;
-        }
         for (i, &(v, t)) in vals.iter().enumerate() {
-            let tl = self.tl(t)?;
             if fixed.is_some_and(|n| i >= n) {
                 continue;
             }
+            let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
-                // An aggregate (`cabi.rs`).
+                // An aggregate (`cabi.rs`), following Apple `aarch64-apple-darwin` ABI: composites never split across
+                // registers and stack; non-HFA composites on the stack are 8-byte aligned and 8-byte multiples, while
+                // HFAs pack by element alignment (`4` for `f32`, `8` for `f64`).
                 match self.c_class(t)? {
                     CClass::Ignore => {}
                     CClass::Words(n) => {
                         let p = self.c_copy(v, t)?;
-                        for k in 0..n {
-                            let w = self.tmp(TY_I64);
-                            self.b.load(TY_I64, w, p, 8 * k);
-                            moves.push((OP_ARG, TY_I64, ni, w, 0));
-                            ni += 1;
+                        if ni + n <= 8 {
+                            for k in 0..n {
+                                let w = self.tmp(TY_I64);
+                                self.b.load(TY_I64, w, p, 8 * k);
+                                moves.push((OP_ARG, TY_I64, ni, w, 0));
+                                ni += 1;
+                            }
+                        } else {
+                            ni = 8;
+                            stk = align_stk(stk, 8);
+                            for k in 0..n {
+                                let w = self.tmp(TY_I64);
+                                self.b.load(TY_I64, w, p, 8 * k);
+                                moves.push((OP_ARGSTK, TY_I64, stk, w, 1));
+                                stk += 8;
+                            }
                         }
                     }
                     CClass::Hfa(fty, n) => {
                         let p = self.c_copy(v, t)?;
                         let w = if fty == TY_F32 { 4 } else { 8 };
-                        for k in 0..n {
-                            moves.push((OP_VLD, fty, nf, p, w * k));
-                            nf += 1;
+                        if nf + n <= 8 {
+                            for k in 0..n {
+                                moves.push((OP_VLD, fty, nf, p, w * k));
+                                nf += 1;
+                            }
+                        } else {
+                            nf = 8;
+                            stk = align_stk(stk, w);
+                            for k in 0..n {
+                                let f = self.tmp(fty);
+                                self.b.load(fty, f, p, w * k);
+                                moves.push((OP_ARGSTK, fty, stk, f, 1));
+                                stk += w;
+                            }
                         }
                     }
                     CClass::Indirect => {
                         let p = self.c_copy(v, t)?;
-                        moves.push((OP_ARG, TY_PTR, ni, p, 0));
-                        ni += 1;
+                        if ni < 8 {
+                            moves.push((OP_ARG, TY_PTR, ni, p, 0));
+                            ni += 1;
+                        } else {
+                            stk = align_stk(stk, 8);
+                            moves.push((OP_ARGSTK, TY_PTR, stk, p, 1));
+                            stk += 8;
+                        }
                     }
                 }
                 continue;
@@ -1200,25 +1226,78 @@ impl Fx<'_, '_, '_> {
             let s = self.sc(v, ty)?;
             match ty {
                 TY_F32 | TY_F64 => {
-                    moves.push((OP_ARGF, ty, nf, s, 0));
-                    nf += 1;
+                    if nf < 8 {
+                        moves.push((OP_ARGF, ty, nf, s, 0));
+                        nf += 1;
+                    } else {
+                        let sz = if ty == TY_F32 { 4 } else { 8 };
+                        stk = align_stk(stk, sz);
+                        moves.push((OP_ARGSTK, ty, stk, s, 1));
+                        stk += sz;
+                    }
                 }
                 TY_I8 | TY_I16 | TY_I32 => {
-                    let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
-                    moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
-                    ni += 1;
+                    if ni < 8 {
+                        let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
+                        moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
+                        ni += 1;
+                    } else {
+                        // On Apple `aarch64-apple-darwin`, plain scalars, C-like enums, and `#[repr(transparent)]`
+                        // wrappers pack to their natural width/alignment on the stack, whereas non-transparent
+                        // composite structs/tuples occupy an 8-byte-aligned 8-byte slot.
+                        let composite = match self.cx.kind_of(t) {
+                            concorde_layout::tycx::Kind::Adt(a) => {
+                                !a.repr.transparent && a.kind != concorde_layout::AdtKind::Enum
+                            }
+                            concorde_layout::tycx::Kind::Tuple(_) => true,
+                            _ => false,
+                        };
+                        if composite {
+                            stk = align_stk(stk, 8);
+                            moves.push((OP_ARGSTK, ty, stk, s, 0));
+                            stk += 8;
+                        } else {
+                            let sz = tsize(ty);
+                            stk = align_stk(stk, sz);
+                            moves.push((OP_ARGSTK, ty, stk, s, 1));
+                            stk += sz;
+                        }
+                    }
+                }
+                TY_I128 => {
+                    if ni + 2 <= 8 {
+                        moves.push((OP_ARG, ty, ni, s, 0));
+                        ni += 2;
+                    } else {
+                        ni = 8;
+                        stk = align_stk(stk, 16);
+                        moves.push((OP_ARGSTK, ty, stk, s, 1));
+                        stk += 16;
+                    }
                 }
                 _ => {
-                    moves.push((OP_ARG, ty, ni, s, 0));
-                    ni += 1;
-                    if ty == TY_I128 {
+                    if ni < 8 {
+                        moves.push((OP_ARG, ty, ni, s, 0));
                         ni += 1;
+                    } else {
+                        stk = align_stk(stk, 8);
+                        moves.push((OP_ARGSTK, ty, stk, s, 1));
+                        stk += 8;
                     }
                 }
             }
         }
+        if stk > crate::fx::OUT_ARGS {
+            return Err("C call with more stack arguments than reserved".into());
+        }
+        // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
+        // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`), starting at an 8-byte
+        // aligned offset after any named stack arguments.
+        if let Some(n) = fixed {
+            self.variadic_args(&vals[n.min(vals.len())..], align_stk(stk, 8))?;
+        }
         // An aggregate result: in registers, stored to a temporary after the call, or in memory the callee writes
-        // through `x8` (moved there from a free argument register).
+        // through `x8` (`OP_ARGS` with `(TY_PTR, flags = 0)` loads `x8` directly without taking a GP arg register).
         let rtl = self.tl(ret)?;
         let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.c_class(ret)?) } else { None };
         // (Its address is taken before the call: nothing may run between the call and the moves out of its registers.)
@@ -1230,22 +1309,14 @@ impl Fx<'_, '_, '_> {
             }
         };
         if let (Some(CClass::Indirect), Some((_, p))) = (rclass, rmem) {
-            moves.push((OP_ARG, TY_PTR, ni, p, 0));
-            ni += 1;
-        }
-        if ni > 8 || nf > 8 {
-            return Err("C call with more register arguments than registers".into());
+            moves.push((OP_ARGS, TY_PTR, 0, p, 0));
         }
         for (op, ty, at, s, off) in moves {
             match op {
-                OP_ARGSTK => self.b.op(OP_ARGSTK, ty, 0, 0, s, at),
+                OP_ARGSTK => self.b.op(OP_ARGSTK, ty, off as u16, 0, s, at),
                 OP_VLD => self.b.vld(ty, at as u8, s, off),
                 _ => self.b.op(op, ty, at as u16, 0, s, 0),
             }
-        }
-        if rclass == Some(CClass::Indirect) {
-            // `mov x8, x<ni-1>` (`orr x8, xzr, xN`).
-            self.b.insn(0xAA00_03E8 | ((ni - 1) << 16));
         }
         // A `C-unwind` callee may unwind into this frame (a foreign exception, `_Unwind_RaiseException`): it gets a pad.
         let pad = match self.cx.abi_name(def) {

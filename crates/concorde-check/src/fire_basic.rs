@@ -446,7 +446,10 @@ impl Chk<'_> {
                 && !self.is_infer(to)
                 && matches!(self.kind(to), tk::ADT | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
                 && matches!(self.node_kind(p.node), k::E_METHOD | k::E_CALL)
-                && self.pend.iter().any(|q| q.alive && q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL))
+                && self.by_body[bi].iter().any(|&j| {
+                    let q = &self.pend[j as usize];
+                    q.alive && q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL)
+                })
             {
                 return Fire::Wait;
             }
@@ -1088,7 +1091,10 @@ impl Chk<'_> {
                 // this source's.
                 if self.is_unresolved_var(fp)
                     && b.kind[x as usize] == k::E_CAST
-                    && self.pend.iter().any(|q| q.alive && q.node == base + x && q.kind == pk::CAST)
+                    && self.by_body[bi].iter().any(|&j| {
+                        let q = &self.pend[j as usize];
+                        q.alive && q.node == base + x && q.kind == pk::CAST
+                    })
                 {
                     return Fire::Wait;
                 }

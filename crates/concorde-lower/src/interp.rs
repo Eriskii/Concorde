@@ -557,7 +557,7 @@ impl<'m> Interp<'m> {
                 OP_RETVALF => self.wr(ty, d, self.s.f[0] as u128)?,
                 OP_ARGSTK => {
                     let v = self.rd(ty, a)?;
-                    let n = if ty == TY_I128 { 16 } else { 8 };
+                    let n = if sub == 1 { size(ty) } else if ty == TY_I128 { 16 } else { 8 };
                     self.write(self.s.sp + b as u64, n, v)?;
                 }
                 OP_PARAMSTK => {

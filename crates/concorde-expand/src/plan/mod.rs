@@ -63,6 +63,20 @@ impl PlanOut {
         self.defers.clear();
         self.stack.clear();
     }
+
+    /// Shifts every output context synthesized by this plan from `old_base + class` to `new_base + class` so a
+    /// pre-planned `macro_rules!` expansion stays valid when an earlier call in the same round changes `hyg.ctx.len()`.
+    pub fn rebase(&mut self, old_base: u32, new_base: u32) {
+        if old_base == new_base {
+            return;
+        }
+        let delta = new_base.wrapping_sub(old_base);
+        for o in &mut self.ops {
+            if o[0] & 0xFF != P_COPY_ARG && o[4] >= old_base {
+                o[4] = o[4].wrapping_add(delta);
+            }
+        }
+    }
 }
 
 struct P<'a> {

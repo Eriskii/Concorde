@@ -43,9 +43,9 @@ pub(crate) fn mode() -> Mode {
 
 struct Done {
     errors: Vec<BodyErrors>,
-    /// The typed bodies corresponding 1:1 with `errors`, so `list` (all ~15k `Arc<TypedBody>`s) drops off the critical
-    /// path on the borrowck thread instead of the main thread.
-    err_bodies: Vec<Arc<TypedBody>>,
+    /// All typed bodies returned intact so their `Arc` strong count stays `>= 2` while `lower_all` drops `Session`
+    /// (avoiding ~20 ms of serial main-thread teardown inside `lower_all`), then parallel-dropped beside codegen.
+    bodies: Vec<Arc<TypedBody>>,
     stats: Stats,
     snap_ms: f64,
     check_ms: f64,
@@ -63,7 +63,7 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Default` to
+    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Utility` to
     /// `Qos::UserInitiated`.
     pub(crate) fn promote(&self) {
         self.lower_done.store(true, Ordering::Release);
@@ -90,7 +90,8 @@ struct Refs {
 }
 
 /// Starts the borrow check of `ordered` (clean bodies; `verdicts` in matching order) beside lowering using a zero-copy
-/// `tyq::Snapshot::from_tcx(tcx)` snapshot.
+/// `tyq::Snapshot::from_tcx(tcx)` snapshot. Returns `(Some(running), vec![])` when started, or `(None, ordered)` when
+/// skipped so the caller can keep `ordered` alive across `lower_all` and parallel-drop it beside codegen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     cfg: &crate::pipeline::Cfg,
@@ -102,10 +103,10 @@ pub(crate) fn start(
     tcx: &concorde_ty::solve_cpu::Tcx,
     dump: &concorde_ty::dump::Dump<'_>,
     own: Vec<u32>,
-) -> Option<Running> {
+) -> (Option<Running>, Vec<Arc<TypedBody>>) {
     let mode = mode();
     if mode == Mode::Off {
-        return None;
+        return (None, ordered);
     }
     let t0 = Instant::now();
     let _s = trace::span("borrowck: start (zero-copy Tcx snapshot)");
@@ -134,7 +135,7 @@ pub(crate) fn start(
     let list = ordered;
     let lower_done = Arc::new(AtomicBool::new(false));
     let done_flag = lower_done.clone();
-    let handle = std::thread::Builder::new()
+    let Ok(handle) = std::thread::Builder::new()
         .name("borrowck".into())
         .spawn(move || {
             // Run at `Default` QoS while lowering shards are active (uses idle P-cores during single-threaded session
@@ -168,14 +169,6 @@ pub(crate) fn start(
             let show = std::env::var("CONCORDE_BORROWCK_SHOW").ok();
             let timing = timings || std::env::var_os("CONCORDE_BORROWCK_REPEAT").is_some();
             let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls: Cx::fn_calls(refs.facts), timing };
-            let finish_done = |errors: Vec<BodyErrors>,
-                               stats: Stats,
-                               gpu: Option<Result<concorde_borrowck::batch::GpuStats, String>>|
-             -> Done {
-                let err_bodies = errors.iter().map(|be| list[be.index].clone()).collect();
-                let check_ms = crate::pipeline::ms(t);
-                Done { errors, err_bodies, stats, snap_ms, check_ms, gpu }
-            };
             let gpu_mode = has_gpu.then(|| std::env::var("CONCORDE_BORROWCK_GPU").ok().filter(|v| v != "0")).flatten();
             if let Some(m) = gpu_mode {
                 let r = concorde_borrowck::batch::check_all_gpu(&cx, &list, &which, threads, m == "check");
@@ -191,11 +184,13 @@ pub(crate) fn start(
                             }
                         }
                         errors.sort_by_key(|b| b.index);
-                        return finish_done(errors, stats, Some(Ok(gs)));
+                        let check_ms = crate::pipeline::ms(t);
+                        return Done { errors, bodies: list, stats, snap_ms, check_ms, gpu: Some(Ok(gs)) };
                     }
                     Err(e) => {
                         let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-                        return finish_done(errors, stats, Some(Err(e)));
+                        let check_ms = crate::pipeline::ms(t);
+                        return Done { errors, bodies: list, stats, snap_ms, check_ms, gpu: Some(Err(e)) };
                     }
                 }
             }
@@ -213,14 +208,18 @@ pub(crate) fn start(
                 }
             }
             let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-            finish_done(errors, stats, None)
+            let check_ms = crate::pipeline::ms(t);
+            Done { errors, bodies: list, stats, snap_ms, check_ms, gpu: None }
         })
-        .ok()?;
-    Some(Running { handle: Some(handle), lower_done, own, mode, t0 })
+    else {
+        return (None, vec![]);
+    };
+    (Some(Running { handle: Some(handle), lower_done, own, mode, t0 }), vec![])
 }
 
 /// Runs `concorde_borrowck::check_body` across `threads` work-stealing workers (64-body chunks with reusable `Scratch`),
-/// starting at `Qos::Default` while lowering runs and promoting to `Qos::UserInitiated` as soon as `lower_done` is set.
+/// starting at `Qos::Utility` (E-cores, avoiding P-core contention against lowering shards) and promoting to
+/// `Qos::UserInitiated` as soon as `lower_done` is set.
 fn check_all_qos(
     cx: &Cx<'_>,
     bodies: &[Arc<TypedBody>],
@@ -236,7 +235,7 @@ fn check_all_qos(
         if promoted {
             Qos::UserInitiated.set_current();
         } else {
-            Qos::Default.set_current();
+            Qos::Utility.set_current();
         }
         let mut sc = Scratch::default();
         let mut st = Stats::default();
@@ -325,15 +324,16 @@ fn place_of(
     Some(format!("{shown}:{line}:{col}"))
 }
 
-/// Joins the parallel borrow check, records scoreboard notes/timings, and reports/fails according to `Mode`.
+/// Joins the parallel borrow check, records scoreboard notes/timings, reports/fails according to `Mode`, and returns
+/// the owned `TypedBody` vector so the caller can parallel-drop it beside codegen.
 pub(crate) fn finish(
     r: Option<Running>,
     sc: &mut crate::score::Score,
     ex: &concorde_expand::driver::Expander,
     facts: &Facts,
     user_file: &str,
-) -> Result<(), String> {
-    let Some(mut r) = r else { return Ok(()) };
+) -> Result<Vec<Arc<TypedBody>>, String> {
+    let Some(mut r) = r else { return Ok(vec![]) };
     r.promote();
     let waited = Instant::now();
     let span = trace::span("borrowck: join");
@@ -347,7 +347,8 @@ pub(crate) fn finish(
     let mut other: FxMap<u16, usize> = FxMap::default();
     let list_path = std::env::var_os("CONCORDE_BORROWCK_LIST");
     let mut lines = vec![];
-    for (be, tb) in done.errors.iter().zip(&done.err_bodies) {
+    for be in &done.errors {
+        let tb = &done.bodies[be.index];
         let k = krate(be.def);
         let item = facts.paths.get(be.def as usize).map_or("", |s| s.as_str());
         for e in &be.errors {
@@ -433,7 +434,7 @@ pub(crate) fn finish(
         None => {}
     }
     if own_errors.is_empty() || r.mode == Mode::Silent {
-        return Ok(());
+        return Ok(done.bodies);
     }
     for (msg, at, item) in &own_errors {
         eprintln!("{msg}");
@@ -447,7 +448,7 @@ pub(crate) fn finish(
             "concorde: warning: {} borrow check errors (CONCORDE_BORROWCK=report: not failing the build)",
             own_errors.len()
         );
-        return Ok(());
+        return Ok(done.bodies);
     }
     let s = if own_errors.len() == 1 { "" } else { "s" };
     Err(format!("could not compile: {} borrow check error{s}", own_errors.len()))

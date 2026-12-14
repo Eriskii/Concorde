@@ -1,11 +1,12 @@
 //! Three-tier fast allocator for Concorde's 16-thread compilation workloads:
 //!
 //! - **Tier 1 (Small, `1..=16_384` bytes, `align <= 16`)**: 36 thread-local size-class freelists carved from 8 MiB
-//!   `mmap` chunks (~3 ns fast path, zero atomics), with lock-guarded `DEPOT` handoff and untouched-tail `munmap`
-//!   when a thread exits.
+//!   `mmap` chunks (~3 ns fast path, zero atomics), with two-list hysteresis (`free` + `spare`, `<= 64 KiB` per class
+//!   per batch) flushing overflow batches to an intrusive linked-list `DEPOT` so live threads never hoard unbounded
+//!   cross-thread freed blocks, plus untouched-tail `munmap` when a thread exits.
 //! - **Tier 2 (Medium/Large, `16_385..=16 MiB`, `align <= 16 KiB`, plus `16 KiB` with `16 < align <= 16 KiB`)**:
-//!   16 cache-line-aligned stripes of power-of-two recycled `System` blocks (capped at 512 MiB) to avoid XNU
-//!   `vm_map_lock` contention across worker threads.
+//!   16 cache-line-aligned stripes of power-of-two recycled `System` blocks (capped at 256 MiB, with per-bucket slot
+//!   caps for multi-MiB blocks) to avoid XNU `vm_map_lock` contention across worker threads.
 //! - **Tier 3 (Everything else)**: direct passthrough to `std::alloc::System`.
 //!
 //! Set `CONCORDE_FAST_ALLOC=0` before first allocation to bypass Tiers 1 & 2 and delegate everything to `System`.
@@ -47,7 +48,6 @@ fn init_enabled() -> bool {
 const SMALL_MAX: usize = 16_384;
 const SMALL_CLASSES: usize = 36;
 const SMALL_CHUNK: usize = 8 << 20;
-const DEPOT_SLOTS: usize = 64;
 
 #[inline(always)]
 fn is_small(layout: Layout) -> bool {
@@ -79,8 +79,24 @@ const fn small_class_size(c: usize) -> usize {
     }
 }
 
+/// Target batch size (~64 KiB, clamped to `4..=512` blocks) for per-thread Tier-1 freelist hysteresis and `DEPOT`
+/// handoff. Caps dead small blocks trapped on a live thread at `<= 4.1 MiB` across all 36 classes.
+#[inline(always)]
+const fn small_batch(c: usize) -> u32 {
+    let n = 65_536 / small_class_size(c);
+    if n < 4 {
+        4
+    } else if n > 512 {
+        512
+    } else {
+        n as u32
+    }
+}
+
 struct Local {
     free: [Cell<usize>; SMALL_CLASSES],
+    spare: [Cell<usize>; SMALL_CLASSES],
+    count: [Cell<u32>; SMALL_CLASSES],
     bump: Cell<usize>,
     end: Cell<usize>,
     /// `0` = hook not registered, `1` = hook registered, `2` = thread exiting.
@@ -91,6 +107,8 @@ impl Local {
     const fn new() -> Self {
         Self {
             free: [const { Cell::new(0) }; SMALL_CLASSES],
+            spare: [const { Cell::new(0) }; SMALL_CLASSES],
+            count: [const { Cell::new(0) }; SMALL_CLASSES],
             bump: Cell::new(0),
             end: Cell::new(0),
             state: Cell::new(0),
@@ -105,9 +123,12 @@ thread_local! {
     static HOOK: Hook = const { Hook };
 }
 
+/// Intrusive singly-linked stack of freed small-block batches per size class.
+///
+/// Every Tier-1 block is 16-byte aligned and at least 16 bytes (`>= 2 * size_of::<usize>()`): word 0 links blocks
+/// within a batch and word 1 of a batch head links batches in `DEPOT` (zero fixed slot cap, zero leaks).
 struct Depot {
-    lists: [[usize; DEPOT_SLOTS]; SMALL_CLASSES],
-    len: [usize; SMALL_CLASSES],
+    heads: [usize; SMALL_CLASSES],
 }
 
 struct DepotCell(UnsafeCell<Depot>);
@@ -116,10 +137,7 @@ unsafe impl Sync for DepotCell {}
 
 static DEPOT_LOCK: AtomicBool = AtomicBool::new(false);
 static DEPOT_WAITING: [AtomicUsize; SMALL_CLASSES] = [const { AtomicUsize::new(0) }; SMALL_CLASSES];
-static DEPOT: DepotCell = DepotCell(UnsafeCell::new(Depot {
-    lists: [[0; DEPOT_SLOTS]; SMALL_CLASSES],
-    len: [0; SMALL_CLASSES],
-}));
+static DEPOT: DepotCell = DepotCell(UnsafeCell::new(Depot { heads: [0; SMALL_CLASSES] }));
 
 #[inline]
 fn with_depot<R>(f: impl FnOnce(&mut Depot) -> R) -> R {
@@ -132,27 +150,63 @@ fn with_depot<R>(f: impl FnOnce(&mut Depot) -> R) -> R {
     r
 }
 
+#[inline]
+fn depot_push_locked(d: &mut Depot, c: usize, head: usize) {
+    const { assert!(std::mem::size_of::<usize>() * 2 <= 16) };
+    let prev = d.heads[c];
+    // SAFETY: `head` is a 16-byte-aligned freed block of class `c` (`size >= 16`); word 1 links batches in `DEPOT`.
+    unsafe { *((head as *mut usize).add(1)) = prev };
+    d.heads[c] = head;
+    DEPOT_WAITING[c].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cold]
+fn depot_push(c: usize, head: usize) {
+    with_depot(|d| depot_push_locked(d, c, head));
+}
+
+#[cold]
+fn depot_pop(c: usize) -> usize {
+    with_depot(|d| {
+        let head = d.heads[c];
+        if head != 0 {
+            // SAFETY: `head` is a batch head pushed by `depot_push_locked`; word 1 stores the next batch head.
+            let next_batch = unsafe { *((head as *const usize).add(1)) };
+            d.heads[c] = next_batch;
+            DEPOT_WAITING[c].fetch_sub(1, Ordering::Relaxed);
+        }
+        head
+    })
+}
+
 impl Drop for Hook {
     fn drop(&mut self) {
         let _ = LOCAL.try_with(|l| {
             l.state.set(2);
-            let mut heads = [0usize; SMALL_CLASSES];
+            let mut free_heads = [0usize; SMALL_CLASSES];
+            let mut spare_heads = [0usize; SMALL_CLASSES];
             let mut any = false;
             for c in 0..SMALL_CLASSES {
                 let h = l.free[c].replace(0);
+                let s = l.spare[c].replace(0);
+                l.count[c].set(0);
                 if h != 0 {
-                    heads[c] = h;
+                    free_heads[c] = h;
+                    any = true;
+                }
+                if s != 0 {
+                    spare_heads[c] = s;
                     any = true;
                 }
             }
             if any {
                 with_depot(|d| {
                     for c in 0..SMALL_CLASSES {
-                        let h = heads[c];
-                        if h != 0 && d.len[c] < DEPOT_SLOTS {
-                            d.lists[c][d.len[c]] = h;
-                            d.len[c] += 1;
-                            DEPOT_WAITING[c].store(d.len[c], Ordering::Relaxed);
+                        if free_heads[c] != 0 {
+                            depot_push_locked(d, c, free_heads[c]);
+                        }
+                        if spare_heads[c] != 0 {
+                            depot_push_locked(d, c, spare_heads[c]);
                         }
                     }
                 });
@@ -182,24 +236,25 @@ fn ensure_hook(l: &Local) {
 #[cold]
 fn small_refill(l: &Local, c: usize) -> *mut u8 {
     ensure_hook(l);
+    let spare = l.spare[c].replace(0);
+    if spare != 0 {
+        // SAFETY: `spare` is a valid freed block of class `c` storing the next pointer in word 0.
+        let next = unsafe { *(spare as *const usize) };
+        l.free[c].set(next);
+        l.count[c].set(small_batch(c) - 1);
+        return spare as *mut u8;
+    }
     if DEPOT_WAITING[c].load(Ordering::Relaxed) != 0 {
-        let head = with_depot(|d| {
-            if d.len[c] > 0 {
-                d.len[c] -= 1;
-                let h = d.lists[c][d.len[c]];
-                DEPOT_WAITING[c].store(d.len[c], Ordering::Relaxed);
-                h
-            } else {
-                0
-            }
-        });
+        let head = depot_pop(c);
         if head != 0 {
-            // SAFETY: `head` is a valid freed block of class `c` storing the next pointer in its first word.
+            // SAFETY: `head` is a valid freed block of class `c` storing the next pointer in word 0.
             let next = unsafe { *(head as *const usize) };
             l.free[c].set(next);
+            l.count[c].set(small_batch(c) - 1);
             return head as *mut u8;
         }
     }
+    l.count[c].set(0);
     let sz = small_class_size(c);
     let mut bump = l.bump.get();
     if bump + sz > l.end.get() {
@@ -216,14 +271,36 @@ fn small_refill(l: &Local, c: usize) -> *mut u8 {
     bump as *mut u8
 }
 
+#[cold]
+fn small_flush(l: &Local, c: usize, head: usize) {
+    l.free[c].set(0);
+    l.count[c].set(0);
+    if l.state.get() == 2 {
+        let prev = l.spare[c].replace(0);
+        with_depot(|d| {
+            depot_push_locked(d, c, head);
+            if prev != 0 {
+                depot_push_locked(d, c, prev);
+            }
+        });
+        return;
+    }
+    // Keep the freshest batch in `spare` for hot alloc/free loops and send the older overflow batch to `DEPOT`.
+    let prev = l.spare[c].replace(head);
+    if prev != 0 {
+        depot_push(c, prev);
+    }
+}
+
 #[inline(always)]
 fn small_alloc(c: usize) -> *mut u8 {
     LOCAL.with(|l| {
         let h = l.free[c].get();
         if h != 0 {
-            // SAFETY: `h` is a valid freed block of class `c` storing the next pointer in its first word.
+            // SAFETY: `h` is a valid freed block of class `c` storing the next pointer in word 0.
             let next = unsafe { *(h as *const usize) };
             l.free[c].set(next);
+            l.count[c].set(l.count[c].get().saturating_sub(1));
             h as *mut u8
         } else {
             small_refill(l, c)
@@ -238,7 +315,13 @@ fn small_dealloc(ptr: *mut u8, c: usize) {
         let head = l.free[c].get();
         // SAFETY: `ptr` is a valid 16-byte-aligned block of size `>= 16 >= size_of::<usize>()`.
         unsafe { *(ptr as *mut usize) = head };
-        l.free[c].set(ptr as usize);
+        let cnt = l.count[c].get() + 1;
+        if cnt < small_batch(c) {
+            l.free[c].set(ptr as usize);
+            l.count[c].set(cnt);
+        } else {
+            small_flush(l, c, ptr as usize);
+        }
     });
 }
 
@@ -249,7 +332,17 @@ const MAX_POOL_SIZE: usize = 16 << 20; // 16 MiB (2^24)
 const BUCKETS: usize = 11; // 2^14 ..= 2^24
 const STRIPES: usize = 16;
 const SLOTS: usize = 32;
-const MAX_CACHED_BYTES: usize = 512 << 20;
+const MAX_CACHED_BYTES: usize = 256 << 20;
+
+#[inline(always)]
+const fn bucket_max_slots(bucket: usize) -> usize {
+    match bucket {
+        0..=5 => SLOTS, // 16 KiB ..= 512 KiB
+        6..=7 => 8,     // 1 MiB ..= 2 MiB
+        8..=9 => 4,     // 4 MiB ..= 8 MiB
+        _ => 2,         // 16 MiB
+    }
+}
 
 #[repr(align(128))]
 struct Stripe {
@@ -339,17 +432,22 @@ fn push_cached(bucket: usize, cap: usize, ptr: *mut u8) -> bool {
     if CACHED_BYTES.load(Ordering::Relaxed) + cap > MAX_CACHED_BYTES {
         return false;
     }
+    let limit = bucket_max_slots(bucket);
     let base = my_stripe();
     for probe in 0..3 {
         let s = &POOL[(base + probe) % STRIPES];
         if s.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             // SAFETY: exclusive access under `s.lock`.
             let d = unsafe { &mut *s.data.get() };
-            let stored = if d.len[bucket] < SLOTS {
-                d.slots[bucket][d.len[bucket]] = ptr;
-                d.len[bucket] += 1;
-                CACHED_BYTES.fetch_add(cap, Ordering::Relaxed);
-                true
+            let stored = if d.len[bucket] < limit {
+                if CACHED_BYTES.fetch_add(cap, Ordering::Relaxed) + cap <= MAX_CACHED_BYTES {
+                    d.slots[bucket][d.len[bucket]] = ptr;
+                    d.len[bucket] += 1;
+                    true
+                } else {
+                    CACHED_BYTES.fetch_sub(cap, Ordering::Relaxed);
+                    false
+                }
             } else {
                 false
             };
@@ -601,6 +699,59 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn live_cross_thread_small_dealloc_flushes_to_depot_and_reuses() {
+        // Producer allocates many 1024-byte blocks (batch = 64); consumer frees them while staying alive,
+        // forcing overflow batches (`> 2 * batch`) through `DEPOT` back to the producer with zero leaks.
+        let l = Layout::from_size_align(1024, 16).unwrap();
+        let c = small_class(1024);
+        let batch = small_batch(c) as usize;
+        let n = batch * 4;
+        let (tx_ptrs, rx_ptrs) = std::sync::mpsc::channel::<Vec<usize>>();
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+        let (tx_stop, rx_stop) = std::sync::mpsc::channel::<()>();
+        let consumer = std::thread::spawn(move || {
+            let a = FastAlloc;
+            while let Ok(ptrs) = rx_ptrs.recv() {
+                unsafe {
+                    for p in ptrs {
+                        a.dealloc(p as *mut u8, l);
+                    }
+                }
+                let _ = tx_done.send(());
+            }
+            let _ = rx_stop.recv();
+        });
+        let producer = std::thread::spawn(move || {
+            let a = FastAlloc;
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            let mut reused = 0usize;
+            for round in 0..4 {
+                let mut batch_ptrs = Vec::with_capacity(n);
+                unsafe {
+                    for _ in 0..n {
+                        let p = a.alloc(l);
+                        assert!(!p.is_null());
+                        std::ptr::write_bytes(p, (round + 1) as u8, 1024);
+                        if !seen.insert(p as usize) {
+                            reused += 1;
+                        }
+                        batch_ptrs.push(p as usize);
+                    }
+                }
+                tx_ptrs.send(batch_ptrs).unwrap();
+                rx_done.recv().unwrap();
+            }
+            drop(tx_ptrs);
+            if fast_enabled() {
+                assert!(reused >= batch, "expected live cross-thread depot reuse >= {batch}, got {reused}");
+            }
+        });
+        producer.join().unwrap();
+        let _ = tx_stop.send(());
+        consumer.join().unwrap();
     }
 
     #[test]

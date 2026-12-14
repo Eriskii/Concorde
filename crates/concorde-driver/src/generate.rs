@@ -6,7 +6,60 @@ use crate::pm::share::HostTyped;
 use crate::score::Score;
 use concorde_codegen::ir::ModuleBuf;
 use concorde_cpu::trace;
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Dead front/check structures handed to `generate` to be freed concurrently on scoped threads beside codegen + link +
+/// codesign (joined cleanly before `generate` returns: zero leaks, zero detached threads).
+pub(crate) struct Teardown {
+    pub bodies: Vec<Arc<concorde_check::typed::TypedBody>>,
+    pub leaf_rec: concorde_cpu::FxMap<u32, u32>,
+    pub fn_by_tok: concorde_cpu::FxMap<u32, u32>,
+    pub batch: concorde_check::prep::BodyBatch,
+}
+
+/// Wrapper sending `WorldRest` into a single scoped thread solely to run `WorldRest::free()` beside codegen.
+struct DropRest(concorde_front::WorldRest);
+
+// SAFETY: `WorldRest` is moved whole into one scoped thread solely to call `free()`, touched by no other thread, and
+// joined before `generate` returns (same invariant as `concorde_front::world::Part`).
+unsafe impl Send for DropRest {}
+
+impl DropRest {
+    fn free(self) {
+        self.0.free();
+    }
+}
+
+/// Splits `bodies` across up to 6 scoped threads via `split_off` (zero `Arc` refcount bumps) so ~55k `TypedBody`s drop
+/// in parallel in ~3-4 ms beside codegen instead of ~20 ms serially inside `lower_all`.
+fn drop_bodies_parallel<'s>(
+    mut bodies: Vec<Arc<concorde_check::typed::TypedBody>>,
+    threads: usize,
+    scope: &'s std::thread::Scope<'s, '_>,
+) {
+    let n = bodies.len();
+    if n == 0 {
+        return;
+    }
+    let workers = threads.clamp(1, 6);
+    if workers <= 1 || n < 1024 {
+        scope.spawn(move || drop(bodies));
+        return;
+    }
+    let chunk = n.div_ceil(workers);
+    let mut parts = Vec::with_capacity(workers);
+    while bodies.len() > chunk {
+        let tail = bodies.split_off(bodies.len() - chunk);
+        parts.push(tail);
+    }
+    if !bodies.is_empty() {
+        parts.push(bodies);
+    }
+    for part in parts {
+        scope.spawn(move || drop(part));
+    }
+}
 
 /// What lowering hands code generation: the merged module, lowering's stats, whether each root is a const or static
 /// initializer (by root in `Stats::root_fids` order, for the scoreboard), and the answer to which imports libSystem
@@ -32,19 +85,27 @@ pub(crate) fn generate(
     tables: (concorde_check::facts::Facts, concorde_ty::solve_cpu::World),
     mut typed_out: Option<HostTyped>,
     awake: Option<concorde_gpu::awake::Awake>,
+    teardown: Teardown,
 ) -> Result<(Option<concorde_front::run::HostBack>, Option<HostTyped>), String> {
     let keep = typed_out.is_some();
-    let (facts, _sworld) = tables;
+    let (facts, sworld) = tables;
     let prior = lowered.ls.prior.take().filter(|_| keep);
     let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
     let (mut gpu, rest) = world.into_parts();
-    let kept = if keep {
-        Some(rest.into_front())
+    let (kept, drop_rest) = if keep {
+        (Some(rest.into_front()), None)
     } else {
-        drop(rest);
-        None
+        (None, Some(DropRest(rest)))
     };
-    codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut(), awake)?;
+    let Teardown { bodies, leaf_rec, fn_by_tok, batch } = teardown;
+    std::thread::scope(|scope| {
+        drop_bodies_parallel(bodies, cfg.threads, scope);
+        if let Some(r) = drop_rest {
+            scope.spawn(move || r.free());
+        }
+        scope.spawn(move || drop((sworld, leaf_rec, fn_by_tok, batch)));
+        codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut(), awake)
+    })?;
     let Lowered { mut m, .. } = lowered;
     if let (Some(p), Some(t), Some(u)) = (prior, typed_out.as_mut(), undo) {
         u.apply(&mut m);

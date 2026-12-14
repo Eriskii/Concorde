@@ -42,6 +42,25 @@ impl BuiltinPlan {
         BuiltinPlan { base, ..Default::default() }
     }
 
+    /// Shifts this plan's synthesized expansion context from `self.base` to `new_base` so a pre-planned builtin stays
+    /// valid when an earlier call in the same round changes `hyg.ctx.len()` (tokens with context `0` or an older
+    /// `call_ctx < self.base` are untouched).
+    pub(crate) fn rebase(&mut self, new_base: u32) {
+        let old_base = self.base;
+        if old_base == new_base {
+            return;
+        }
+        self.base = new_base;
+        for t in &mut self.toks {
+            match t {
+                PTok::Tok(_, _, _, _, _, ctx) | PTok::Sym(_, _, _, _, _, ctx) if *ctx == old_base => {
+                    *ctx = new_base;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Text `k` (an index into `texts`) for `bytes`.
     fn text(&mut self, intern: bool, bytes: &[u8]) -> u32 {
         let lo = self.bytes.len() as u32;

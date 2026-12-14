@@ -140,6 +140,7 @@ impl Completer {
         self.has[i]
     }
 
+    #[inline]
     fn complete(&mut self, tcx: &mut Tcx, t: u32) -> u32 {
         if t == 0 || t == UNSET || self.map.is_empty() || (t & CONST_TAG == 0 && !self.holds(tcx, t)) {
             return t;
@@ -311,7 +312,7 @@ impl Chk<'_> {
             };
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
-            tb.bm = vec![255; len];
+            tb.bm = self.bm[base..base + len].to_vec();
             // The first expression or pattern with an error type and with a variable left.
             let (mut err, mut left) = (None, None);
             for l in 0..len {
@@ -346,10 +347,13 @@ impl Chk<'_> {
                     let t = self.norm_now(bi, t);
                     tb.pexp[l] = cc.complete(&mut self.s.tcx, t);
                 }
-                tb.bm[l] = self.bm[g];
             }
-            let ps = self.bi[bi].params.clone();
-            tb.params = ps.iter().map(|&t| cc.complete(&mut self.s.tcx, t)).collect();
+            tb.params = if cc.map.is_empty() {
+                std::mem::take(&mut self.bi[bi].params)
+            } else {
+                let ps = std::mem::take(&mut self.bi[bi].params);
+                ps.into_iter().map(|t| cc.complete(&mut self.s.tcx, t)).collect()
+            };
             let rr = self.resolve(self.bi[bi].ret);
             let rr = self.norm_now(bi, rr);
             tb.ret = cc.complete(&mut self.s.tcx, rr);

@@ -269,6 +269,8 @@ pub struct Chk<'w> {
     pub pexp: Vec<u32>,
     pub bm: Vec<u8>,
     pub pend: Vec<Pending>,
+    /// Indices of currently alive items in `pend`, kept in exact push order so `rounds()` is O(live).
+    pub alive: Vec<u32>,
     /// The pending items of each body (index in the wave), in push order: the scans for items of one body
     /// (`proj_decides`, `arm_sources`, `expected_of`, ..) read these instead of the whole wave's list.
     pub by_body: Vec<Vec<u32>>,
@@ -417,7 +419,9 @@ impl<'w> Chk<'w> {
         if self.by_body.len() <= bi {
             self.by_body.resize_with(bi + 1, Vec::new);
         }
-        self.by_body[bi].push(self.pend.len() as u32);
+        let idx = self.pend.len() as u32;
+        self.by_body[bi].push(idx);
+        self.alive.push(idx);
         self.pend.push(Pending { kind, alive: true, body: bi as u32, node, a, b, c, seen: 0 });
         self.pend_org.push(self.inf.cur_node);
         self.stats.created[kind as usize] += 1;

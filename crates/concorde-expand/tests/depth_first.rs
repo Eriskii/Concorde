@@ -695,3 +695,63 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
     assert_eq!(ex.inline_asms[12].insns, vec![0xD51B_42A0]); // msr dit, x0
     assert_eq!(ex.inline_asms[13].insns, vec![0xAA1D_03FD]); // mov fp, fp (objc2 ARC marker)
 }
+
+/// Eager builtins like `objc2`'s `concat!(__sel_data!(...), '\0')` interleaved with `macro_rules!` and regular
+/// builtins in body rounds must rebase subsequent pre-planned contexts in O(ops) instead of O(N^2) replanning.
+#[test]
+fn eager_builtins_interleaved_with_rules_never_replan() {
+    let mut code = String::from(
+        r#"
+#[rustc_builtin_macro]
+macro_rules! concat { () => {} }
+#[rustc_builtin_macro]
+macro_rules! stringify { () => {} }
+
+macro_rules! sel_data {
+    ($id:ident) => { concat!(stringify!($id), ":") };
+}
+macro_rules! wrap {
+    ($v:expr) => {{ let tmp = $v; tmp }};
+}
+"#,
+    );
+    for i in 0..80 {
+        code.push_str(&format!(
+            "fn m{i}() -> (&'static str, &'static str, usize) {{ \
+             (concat!(sel_data!(foo{i}), '\\0'), stringify!(bar{i}), wrap!({i})) }}\n"
+        ));
+    }
+    let (toks, src, syms) = support::lex(&code);
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src,
+        syms,
+        arena: p.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "eager_rebase_test".into(),
+            edition: 2021,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect();
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    // All 240 body macro calls (80 eager concat + 80 stringify + 80 wrap) must finish in 1 planning pass (no replan!).
+    assert_eq!(bs.planned_passes, 1, "expected 1 planning pass without replanning, got {}", bs.planned_passes);
+    assert_eq!(bs.invocations, 240);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    let n_ctx = ex.hyg.ctx.len() as u32;
+    assert!(ex.toks.ctx.iter().all(|&c| c < n_ctx), "rebased token context out of range");
+}

@@ -138,7 +138,8 @@ impl PhaseSched {
         (self.caps.cpu_threads / 4).clamp(2, 6).min(self.threads.max(1))
     }
 
-    /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds.
+    /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds, returning the
+    /// handle plus any `ordered` bodies kept alive by the caller when borrowck does not run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_borrowck(
         &self,
@@ -151,14 +152,15 @@ impl PhaseSched {
         tcx: &concorde_ty::solve_cpu::Tcx,
         dump: &concorde_ty::dump::Dump<'_>,
         own: Vec<u32>,
-    ) -> Option<crate::borrowck::Running> {
+    ) -> (Option<crate::borrowck::Running>, Vec<Arc<concorde_check::typed::TypedBody>>) {
         if !run {
-            return None;
+            return (None, ordered);
         }
         crate::borrowck::start(cfg, *self, ordered, verdicts, facts, sw, tcx, dump, own)
     }
 
-    /// Joins the parallel borrow check before `dump`/`world`/`facts` are dropped and before codegen starts.
+    /// Joins the parallel borrow check before `dump`/`world`/`facts` are dropped and before codegen starts, returning
+    /// the owned `TypedBody` vector so the caller can parallel-drop it beside codegen.
     pub(crate) fn finish_borrowck(
         &self,
         bck: Option<crate::borrowck::Running>,
@@ -166,7 +168,7 @@ impl PhaseSched {
         ex: &Expander,
         facts: &concorde_check::facts::Facts,
         user_file: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Arc<concorde_check::typed::TypedBody>>, String> {
         crate::borrowck::finish(bck, sc, ex, facts, user_file)
     }
 

@@ -26,7 +26,7 @@ use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, plan_rules_in_with};
 use crate::isa::PS_NEEDS_HOST;
 use crate::plan::{Cols, DeferRec, write_plan_raw_in};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Provisional contexts: this bit, the lane in the bits from `W_SHIFT`, a running number below.
 const PROV: u32 = 1 << 31;
@@ -139,8 +139,8 @@ impl Expander {
         kept.resize_with(threads + 1, Lane::default);
         kept.truncate(threads + 1);
         let lanes: Vec<Mutex<Lane>> = kept.into_iter().map(|mut l| (l.clear(), Mutex::new(l)).1).collect();
-        // Per call: the worker that took it and its index in that worker's lane.
-        let roots: Vec<Mutex<(usize, u32)>> = (0..n).map(|_| Mutex::new((0, 0))).collect();
+        // Per call: the worker that took it and its index in that worker's lane (packed `(id << 32) | s`).
+        let roots: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
         order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
@@ -160,7 +160,7 @@ impl Expander {
                     let job = &jobs[j];
                     let w = (&mut *lane, id, job.scope, defer);
                     let s = this.expand_spec(w, Parent::Root, job.m, job.call, job.ctx_base, 0);
-                    *roots[j].lock().unwrap() = (id, s);
+                    roots[j].store(((id as u64) << 32) | s as u64, Ordering::Relaxed);
                 }
             };
             if n >= DFS_PAR_MIN && threads > 1 {
@@ -175,7 +175,8 @@ impl Expander {
             Dfs::Waves
         } else {
             let _span = concorde_cpu::trace::span("rules: replay");
-            let roots: Vec<(usize, u32)> = roots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+            let roots: Vec<(usize, u32)> =
+                roots.into_iter().map(|a| { let v = a.into_inner(); ((v >> 32) as usize, v as u32) }).collect();
             self.replay(jobs, &mut lanes, &roots, outs, st)
         };
         self.lanes = lanes;
@@ -469,8 +470,12 @@ impl Expander {
                 cols.hi.slice_mut(to, to + n).copy_from_slice(&t.hi[from..from + n]);
                 cols.aux.slice_mut(to, to + n).copy_from_slice(&t.aux[from..from + n]);
                 let ctx = cols.ctx.slice_mut(to, to + n);
-                for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
-                    *d = map(real, c);
+                if real.is_empty() || lanes[w].prov_spec.is_empty() {
+                    ctx.copy_from_slice(&t.ctx[from..from + n]);
+                } else {
+                    for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
+                        *d = map(real, c);
+                    }
                 }
             }
         });

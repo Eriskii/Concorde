@@ -3,7 +3,7 @@
 
 use crate::bodies::{body_defs, is_const, linked_crates};
 use crate::devaids::*;
-use crate::generate::{Lowered, generate};
+use crate::generate::{Lowered, Teardown, generate};
 use crate::pipeline::*;
 use crate::pm::share::HostTyped;
 use crate::sched::{CoCheckOut, EnvPhase, Lowering, PhaseSched, backend_uses_gpu, co_check};
@@ -302,7 +302,7 @@ pub(crate) fn back(
         }
         sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
     }
-    let bck = sched.start_borrowck(
+    let (bck, mut keep_alive) = sched.start_borrowck(
         cfg,
         host.is_none() && !cfg.pm_host,
         ordered,
@@ -473,10 +473,19 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
+    let bck_bodies = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
+    if !bck_bodies.is_empty() {
+        keep_alive = bck_bodies;
+    }
     let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
-    let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake)?;
+    let teardown = Teardown {
+        bodies: keep_alive,
+        leaf_rec: std::mem::take(&mut src.leaf_rec),
+        fn_by_tok: std::mem::take(&mut src.fn_by_tok),
+        batch,
+    };
+    let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })
 }

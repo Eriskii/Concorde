@@ -27,9 +27,9 @@ use crate::parse::FragParser;
 use crate::plan::{Cols, PlanOut, write_plan_raw};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Calls planned in one pass: a failed prediction plans at most this many again. Predictions do not fail on the std
-/// graph (its first body round has 7,333 calls, the next 4,620): a round is one pass, one pool job.
-const PLAN_CHUNK: usize = 1 << 15;
+/// Calls planned in one pass: keeps peak transient `PlanOut` memory bounded on 380-crate graphs while still planning
+/// the entire std graph's first body round (7,333 calls) in a single pass.
+const PLAN_CHUNK: usize = 1 << 13;
 
 /// Outputs of fewer tokens than this are written on the calling thread (`flush`).
 const FLUSH_PAR_TOKENS: usize = 1 << 15;
@@ -182,9 +182,9 @@ impl Expander {
         // Builtins look symbols up while they are planned.
         self.syms.prepare(&self.src);
         let mut k = 0;
-        // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits them until a prediction fails; every pass
-        // commits at least one call. Outputs are placed at `end` and written by `flush` (before a call expanded in
-        // place, and at the end of the pass).
+        // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits all of them in order. When an earlier call
+        // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
+        // rebase their synthesized context base in O(ops) instead of throwing away and replanning the chunk.
         while k < calls.len() {
             let t = std::time::Instant::now();
             let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
@@ -201,10 +201,8 @@ impl Expander {
                 k += 1;
                 let start = end;
                 self.last_format = None;
-                let mut replan = false;
                 let r = if self.pm_is(c.m) {
                     // A proc macro: in place, after the outputs placed before it are written.
-                    replan = self.hyg.ctx.len() as u32 != bases[i];
                     self.flush(&mut placed, end);
                     let r = match c.attr {
                         NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
@@ -214,9 +212,10 @@ impl Expander {
                     r
                 } else if self.macros[c.m as usize].builtin != 0 {
                     match plans[i].take() {
-                        Some(CallPlan::Builtin(mut p, r))
-                            if (p.begin.is_none() || p.base == self.hyg.ctx.len() as u32) && !eager(&r) =>
-                        {
+                        Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
+                            if p.begin.is_some() {
+                                p.rebase(self.hyg.ctx.len() as u32);
+                            }
                             let res = self.apply_effects(&mut p);
                             // A failed call's tokens are dropped (as an expansion in place truncates them).
                             r.map(|()| {
@@ -225,10 +224,8 @@ impl Expander {
                                 0
                             })
                         }
-                        other => {
-                            // Planned for another context base (the calls after it are planned again), or not
-                            // planned (`cfg_select!`, `include!`, the `asm!`s): in place.
-                            replan = other.is_some();
+                        _ => {
+                            // Not planned (`cfg_select!`, `include!`, the `asm!`s) or eager macro arguments: in place.
                             self.flush(&mut placed, end);
                             let r = self.expand_call(c.m, &c.call, None, false);
                             end = self.toks.len();
@@ -238,13 +235,15 @@ impl Expander {
                 } else {
                     let base = self.begin_rules(c.m, &c.call);
                     match plans[i].take() {
-                        Some(CallPlan::Rules(Planned::Done { arm, plan })) if base == bases[i] => {
+                        Some(CallPlan::Rules(Planned::Done { arm, mut plan })) => {
+                            if base != bases[i] {
+                                plan.rebase(bases[i], base);
+                            }
                             end += plan.n_tok as usize;
                             placed.push((start, Placed::Rules(plan)));
                             Ok(arm)
                         }
                         _ => {
-                            replan = base != bases[i];
                             st.serial_rules += 1;
                             self.flush(&mut placed, end);
                             let r = self.expand_call(c.m, &c.call, Some(base), false);
@@ -269,10 +268,6 @@ impl Expander {
                         self.diags.push(Diag { node: c.node, msg });
                         st.failed += 1;
                     }
-                }
-                if replan {
-                    // The bases of the calls after this one are off: plan them again.
-                    break;
                 }
             }
             drop(span);
@@ -448,9 +443,10 @@ impl Expander {
         for (&(node, m, call), plan) in calls.iter().zip(plans) {
             let start = end;
             let r = match plan {
-                Some(CallPlan::Builtin(mut p, r))
-                    if (p.begin.is_none() || p.base == self.hyg.ctx.len() as u32) && !eager(&r) =>
-                {
+                Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
+                    if p.begin.is_some() {
+                        p.rebase(self.hyg.ctx.len() as u32);
+                    }
                     let res = self.apply_effects(&mut p);
                     r.map(|()| {
                         end += p.n_tok as usize;

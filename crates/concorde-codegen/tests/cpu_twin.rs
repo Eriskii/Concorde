@@ -702,3 +702,160 @@ fn export_trie_and_dylib_callback() {
         assert!(txt.contains(sym), "dyld_info missing {sym}:\n{txt}");
     }
 }
+
+/// Apple Darwin ARM64 packed C-ABI stack arguments (`OP_ARGSTK`/`OP_PARAMSTK` `flags = 1`) and direct `x8` indirect
+/// return (`OP_ARGS` `TY_PTR`, `flags = 0`) with >= 8 GP registers simultaneously in use, verified live against Apple
+/// clang and byte-identical between GPU and CPU back ends.
+#[test]
+fn apple_arm64_packed_c_stack_args() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let base = format!("{}/concorde-codegen-twin", env!("CARGO_TARGET_TMPDIR"));
+    let _ = dirs();
+    let c_src = format!("{base}/packed_cabi.c");
+    let dylib = format!("{base}/libpacked_cabi.dylib");
+    std::fs::write(
+        &c_src,
+        "#include <stdint.h>\n\
+         struct Big { uint64_t a, b, c; };\n\
+         extern uint64_t rust_packed_cb(\n\
+             uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3,\n\
+             uint64_t r4, uint64_t r5, uint64_t r6, uint64_t r7,\n\
+             uint8_t s0, uint16_t s1, uint32_t s2, uint64_t s3);\n\
+         uint64_t c_packed_args(\n\
+             uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3,\n\
+             uint64_t r4, uint64_t r5, uint64_t r6, uint64_t r7,\n\
+             uint8_t s0, int16_t s1, uint32_t s2, uint64_t s3) {\n\
+             uint64_t sum = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;\n\
+             uint64_t cb = rust_packed_cb(r0, r1, r2, r3, r4, r5, r6, r7, s0, (uint16_t)s1, s2, s3);\n\
+             return sum + (uint64_t)s0 * 10 + (uint64_t)(int64_t)s1 * 100 + (uint64_t)s2 * 1000 + s3 * 10000 + cb;\n\
+         }\n\
+         struct Big c_packed_sret(\n\
+             uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3,\n\
+             uint64_t r4, uint64_t r5, uint64_t r6, uint64_t r7,\n\
+             uint8_t s0) {\n\
+             struct Big out = { r0 + r7, r1 + r6, (uint64_t)s0 + r2 + r3 + r4 + r5 };\n\
+             return out;\n\
+         }\n",
+    )
+    .unwrap();
+    let cc = Command::new("/usr/bin/clang")
+        .args([
+            "-dynamiclib",
+            "-arch",
+            "arm64",
+            "-Wl,-undefined,dynamic_lookup",
+            "-install_name",
+            &dylib,
+            "-o",
+            &dylib,
+            &c_src,
+        ])
+        .output()
+        .unwrap();
+    assert!(cc.status.success(), "clang dylib failed: {}", String::from_utf8_lossy(&cc.stderr));
+
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 8, blocks: 16 }).unwrap();
+    m.dylibs.push(dylib);
+    m.import_lib.insert("_c_packed_args".into(), 2);
+    m.import_lib.insert("_c_packed_sret".into(), 2);
+    let c_packed_args = m.import("_c_packed_args");
+    let c_packed_sret = m.import("_c_packed_sret");
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+
+    let cb = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // Exported C callback receiving packed Apple ARM64 stack args via `OP_PARAMSTK` `flags = 1`.
+    {
+        let mut b = FuncBuilder::new(&mut m, cb, 0);
+        let r0 = b.param(TY_I64, 0);
+        let r7 = b.param(TY_I64, 7);
+        let (s0, s1, s2, s3) = (b.slot(TY_I8), b.slot(TY_I16), b.slot(TY_I32), b.slot(TY_I64));
+        b.op(OP_PARAMSTK, TY_I8, 1, s0, 16, 0);
+        b.op(OP_PARAMSTK, TY_I16, 1, s1, 18, 0);
+        b.op(OP_PARAMSTK, TY_I32, 1, s2, 20, 0);
+        b.op(OP_PARAMSTK, TY_I64, 1, s3, 24, 0);
+        let (z0, z1, z2) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, z0, s0, 0);
+        b.op(OP_ZEXT, TY_I64, TY_I16 as u16, z1, s1, 0);
+        b.op(OP_ZEXT, TY_I64, TY_I32 as u16, z2, s2, 0);
+        let acc = b.bin_new(OP_ADD, TY_I64, r0, r7);
+        let acc = b.bin_new(OP_ADD, TY_I64, acc, z0);
+        let acc = b.bin_new(OP_ADD, TY_I64, acc, z1);
+        let acc = b.bin_new(OP_ADD, TY_I64, acc, z2);
+        let acc = b.bin_new(OP_ADD, TY_I64, acc, s3);
+        b.ret_val(TY_I64, acc);
+        b.finish();
+    }
+
+    // `main`: calls `c_packed_args` (12 args) and `c_packed_sret` (9 args + `x8` indirect return).
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 32);
+        let regs: Vec<_> = (1..=8u64).map(|v| b.konst_new(TY_I64, v)).collect();
+        let s0 = b.konst_new(TY_I8, 0xAB);
+        let s1 = b.konst_new(TY_I16, (-3i16) as u16 as u64);
+        let s2 = b.konst_new(TY_I32, 0x0001_0002);
+        let s3 = b.konst_new(TY_I64, 7);
+        for (k, &r) in regs.iter().enumerate() {
+            b.op(OP_ARG, TY_I64, k as u16, 0, r, 0);
+        }
+        b.op(OP_ARGSTK, TY_I8, 1, 0, s0, 0);
+        b.op(OP_ARGSTK, TY_I16, 1, 0, s1, 2);
+        b.op(OP_ARGSTK, TY_I32, 1, 0, s2, 4);
+        b.op(OP_ARGSTK, TY_I64, 1, 0, s3, 8);
+        b.op(OP_CALLEXT, TY_I64, 0, 0, c_packed_args.0, 0);
+        let got1 = b.slot(TY_I64);
+        b.op(OP_RETVAL, TY_I64, 0, got1, 0, 0);
+        let want1 = b.konst_new(TY_I64, 65_740_704);
+        let ok1 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, got1, want1, ok1);
+        b.trap();
+        b.place(ok1);
+
+        let big = b.slot_bytes(24, 8);
+        let big_p = b.slot(TY_PTR);
+        b.frame_addr(big_p, big);
+        let s99 = b.konst_new(TY_I8, 99);
+        for (k, &r) in regs.iter().enumerate() {
+            b.op(OP_ARG, TY_I64, k as u16, 0, r, 0);
+        }
+        b.op(OP_ARGSTK, TY_I8, 1, 0, s99, 0);
+        b.op(OP_ARGS, TY_PTR, 0, 0, big_p, 0);
+        b.op(OP_CALLEXT, TY_I64, 0, 0, c_packed_sret.0, 0);
+        let (f0, f1, f2) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+        b.load(TY_I64, f0, big_p, 0);
+        b.load(TY_I64, f1, big_p, 8);
+        b.load(TY_I64, f2, big_p, 16);
+        let sum = b.bin_new(OP_ADD, TY_I64, f0, f1);
+        let sum = b.bin_new(OP_ADD, TY_I64, sum, f2);
+        let want2 = b.konst_new(TY_I64, 135);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, sum, want2, ok2);
+        b.trap();
+        b.place(ok2);
+
+        let fd = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+    m.add_export("_rust_packed_cb", cb);
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "packed_cabi").expect("packed_cabi compiles");
+    assert!(codesign_ok(&path), "packed_cabi: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "packed_cabi: ok={ok} out={out:?}");
+}

@@ -58,16 +58,29 @@ impl Expander {
             )
         };
         self.pool.for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
-            for i in c * CHUNK..((c + 1) * CHUNK).min(n) {
-                let is_tok = Arena::payload_is_token_of(seg.head[i], seg.payload[i]);
-                // SAFETY: node `i` of the destination belongs to this chunk only.
-                unsafe {
-                    head.set(i, seg.head[i]);
-                    parent.set(i, if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base as u32 });
-                    size.set(i, seg.size[i]);
-                    tok_lo.set(i, seg.tok_lo[i] + tok_base);
-                    tok_hi.set(i, seg.tok_hi[i] + tok_base);
-                    payload.set(i, if is_tok { seg.payload[i] + tok_base } else { seg.payload[i] });
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(n);
+            let base32 = base as u32;
+            // SAFETY: chunk `lo..hi` of each destination column belongs to this worker only.
+            unsafe {
+                head.slice_mut(lo, hi).copy_from_slice(&seg.head[lo..hi]);
+                size.slice_mut(lo, hi).copy_from_slice(&seg.size[lo..hi]);
+                for (d, &s) in tok_lo.slice_mut(lo, hi).iter_mut().zip(&seg.tok_lo[lo..hi]) {
+                    *d = s.wrapping_add(tok_base);
+                }
+                for (d, &s) in tok_hi.slice_mut(lo, hi).iter_mut().zip(&seg.tok_hi[lo..hi]) {
+                    *d = s.wrapping_add(tok_base);
+                }
+                for (d, &p) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]) {
+                    *d = if p == NONE { root_parent } else { p.wrapping_add(base32) };
+                }
+                let dp = payload.slice_mut(lo, hi);
+                if tok_base == 0 {
+                    dp.copy_from_slice(&seg.payload[lo..hi]);
+                } else {
+                    for ((&h, &pl), d) in seg.head[lo..hi].iter().zip(&seg.payload[lo..hi]).zip(dp.iter_mut()) {
+                        *d = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl };
+                    }
                 }
             }
         });

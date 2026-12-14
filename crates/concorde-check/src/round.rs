@@ -184,6 +184,7 @@ impl<'w> Chk<'w> {
             pexp: vec![UNSET; nn],
             bm: vec![255; nn],
             pend: vec![],
+            alive: vec![],
             by_body: vec![],
             pend_org: vec![],
             callee: FxMap::default(),
@@ -229,31 +230,38 @@ impl<'w> Chk<'w> {
         self.s
     }
 
-    fn live(&self) -> u32 {
-        self.pend.iter().filter(|p| p.alive).count() as u32
-    }
-
     /// Rounds until nothing fires. Returns the number of rounds run.
     fn rounds(&mut self) -> usize {
         let mut r = 0;
         while r < MAX_ROUNDS {
             self.inf.drain(&mut self.s.tcx);
-            let live = self.live();
+            let alive_len = self.alive.len();
+            let live = alive_len as u32;
             self.stats.max_pending = self.stats.max_pending.max(live);
-            let len = self.pend.len();
             let mut fired = 0u32;
-            for i in 0..len {
-                if !self.pend[i].alive {
-                    continue;
-                }
+            let mut w = 0usize;
+            for k in 0..alive_len {
+                let i = self.alive[k] as usize;
                 if self.fire(i) == Fire::Done {
                     self.pend[i].alive = false;
                     fired += 1;
+                } else {
+                    self.alive[w] = i as u32;
+                    w += 1;
                 }
             }
-            let new_items = self.pend.len() > len;
+            let total_alive = self.alive.len();
+            let new_items = total_alive > alive_len;
+            if w < alive_len {
+                if new_items {
+                    self.alive.copy_within(alive_len..total_alive, w);
+                }
+                self.alive.truncate(w + (total_alive - alive_len));
+            }
             self.inf.drain(&mut self.s.tcx);
-            self.deferred_aliases();
+            if !self.inf.deferred.is_empty() {
+                self.deferred_aliases();
+            }
             self.stats.pending_per_round.push(live);
             self.stats.fired_per_round.push(fired);
             r += 1;

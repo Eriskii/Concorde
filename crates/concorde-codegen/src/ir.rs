@@ -111,6 +111,13 @@ pub struct ModuleBuf {
     /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
     /// after that must drop it.
     pub strip_plan: Option<Box<crate::strip::Funcs>>,
+    /// Vtable method relocation entries `(data_reloc_off, trait_method_def)` for `tk::DYN` vtable method slots `>= 3`
+    /// only (never drop glue at slot 0, size/align, or supertrait vptrs). Consumed by whole-program VFE in `strip.rs`
+    /// and `macho_fixups.rs` whenever `virt_called` is non-empty.
+    pub vtable_method_relocs: Vec<(u32, u32)>,
+    /// Indexed by `trait_method_def`: whether any code in the closed program invokes or reifies that virtual trait
+    /// method. Empty when VFE is inactive.
+    pub virt_called: Vec<bool>,
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
@@ -188,6 +195,8 @@ impl ModuleBuf {
             names: Vec::new(),
             exports: Vec::new(),
             strip_plan: None,
+            vtable_method_relocs: Vec::new(),
+            virt_called: Vec::new(),
         })
     }
 

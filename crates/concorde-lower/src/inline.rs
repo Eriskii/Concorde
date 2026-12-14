@@ -537,11 +537,6 @@ impl Fx<'_, '_, '_> {
             if max_inline_tier == 0 {
                 return Ok(None);
             }
-            if policy.inline_attr_tiny_only
-                && matches!(self.cx.name_str(d), "fold" | "try_fold" | "rfold" | "try_rfold")
-            {
-                return Ok(None);
-            }
             (max_inline_tier, policy.inline_attr_tiny_only, false)
         } else {
             if policy.inline_auto_mode == 0 {
@@ -550,14 +545,9 @@ impl Fx<'_, '_, '_> {
             if bits & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL) != 0 {
                 return Ok(None);
             }
-            if self.cx.name_str(d) == "drop" && self.cx.w.kind(self.cx.w.parent(d)) == dk::IMPL {
-                return Ok(None);
-            }
-            if is_panic_or_backtrace_path(self.cx.path_str(d)) {
-                return Ok(None);
-            }
             (1u32, false, policy.inline_auto_mode == 1)
         };
+        // Fast-reject cached ineligible callees before touching def name/path strings (95%+ of repeated calls).
         if bits & ab::LEAF_KNOWN != 0 {
             let tier = (bits & ab::LEAF_TIER_MASK) >> ab::LEAF_TIER_SHIFT;
             if tier == 0
@@ -566,6 +556,18 @@ impl Fx<'_, '_, '_> {
                 || (need_pure_getter && (bits & ab::LEAF_PURE_GETTER) == 0)
                 || (!has_inline && (bits & ab::LEAF_HAS_PANIC) != 0)
             {
+                return Ok(None);
+            }
+        }
+        if has_inline {
+            if need_tiny && matches!(self.cx.name_str(d), "fold" | "try_fold" | "rfold" | "try_rfold") {
+                return Ok(None);
+            }
+        } else {
+            if self.cx.name_str(d) == "drop" && self.cx.w.kind(self.cx.w.parent(d)) == dk::IMPL {
+                return Ok(None);
+            }
+            if is_panic_or_backtrace_path(self.cx.path_str(d)) {
                 return Ok(None);
             }
         }

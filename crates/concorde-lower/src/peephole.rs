@@ -795,11 +795,7 @@ fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
 }
 
 /// Pure slice implementation of whole-program bottom-up `nounwind` LSDA pruning (unit-testable without `MetalContext`).
-///
-/// Marks any reachable live function executing `OP_CALLIND`, `OP_TAILCALLIND`, `OP_CALLEXT`, `OP_INSN`, or calling an
-/// unknown/non-live target as `may_unwind`, propagates `may_unwind` upward through direct `OP_CALL` / `OP_TAILCALL`
-/// edges via a linear CSR reverse call graph, strips `op.b = 0` on direct `OP_CALL` ops targeting provably
-/// `cannot_unwind` callees, and clears `plan.pads[r] = false` whenever zero call ops in `r` retain a landing pad.
+#[cfg(test)]
 pub(crate) fn prune_nounwind_lsdas_slice(ops: &mut [Op], plan: &mut Funcs) -> usize {
     let n_ops = ops.len();
     let nf = plan.starts.len();
@@ -914,62 +910,221 @@ pub(crate) fn prune_nounwind_lsdas_slice(ops: &mut [Op], plan: &mut Funcs) -> us
     pruned
 }
 
-/// Whole-program bottom-up `nounwind` LSDA pruning (`OptPolicy::nounwind_lsda`): strips landing pads from calls to
-/// provably non-unwinding callees, omits `__gcc_except_tab` LSDAs for pad-free functions, and unlocks more ICF.
-pub fn prune_nounwind_lsdas(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
-    let n_ops = m.n_ops;
-    let pruned = prune_nounwind_lsdas_slice(&mut m.ops.as_mut_slice()[..n_ops], plan);
-    if pruned > 0
-        && let Some(ms) = m.measured.as_mut()
-    {
-        for mf in &mut ms.funcs {
-            if mf.pads
-                && let Ok(r) = plan.starts.binary_search(&mf.first)
-                && !plan.pads[r]
-            {
-                mf.pads = false;
+/// Computes bottom-up `may_unwind[0..nf]` over reachable live functions in parallel (Phase 1 parallel op scan across
+/// `shared_pool()`, Phase 2 linear CSR reverse-call-graph worklist).
+fn compute_may_unwind(ops: &[Op], plan: &Funcs) -> Vec<bool> {
+    let n_ops = ops.len();
+    let nf = plan.starts.len();
+    let live_rs: Vec<usize> = (0..nf).filter(|&r| plan.live[r]).collect();
+    let scan_slice = |slice: &[usize], intr: &mut Vec<usize>, edges: &mut Vec<(u32, u32)>| {
+        let mut fn_callees: Vec<u32> = Vec::new();
+        for &r in slice {
+            let s = plan.starts[r] as usize;
+            let e = plan.end(r, n_ops) as usize;
+            fn_callees.clear();
+            let mut intrinsic = false;
+            for op in &ops[s..e] {
+                match op.code {
+                    OP_CALLIND | OP_TAILCALLIND | OP_CALLEXT | OP_INSN => {
+                        intrinsic = true;
+                        break;
+                    }
+                    OP_CALL | OP_TAILCALL => {
+                        let cr = plan.of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                        if cr == u32::MAX || (cr as usize) >= nf || !plan.live[cr as usize] {
+                            intrinsic = true;
+                            break;
+                        }
+                        if (cr as usize) != r {
+                            fn_callees.push(cr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if intrinsic {
+                intr.push(r);
+            } else if !fn_callees.is_empty() {
+                fn_callees.sort_unstable();
+                fn_callees.dedup();
+                for &cr in &fn_callees {
+                    edges.push((cr, r as u32));
+                }
+            }
+        }
+    };
+
+    const SCAN_CHUNK: usize = 128;
+    let pool = concorde_cpu::shared_pool();
+    let (intr, edge_chunks) = if live_rs.len() <= SCAN_CHUNK * 2 || pool.threads() <= 1 {
+        let mut intr = Vec::new();
+        let mut edges = Vec::new();
+        scan_slice(&live_rs, &mut intr, &mut edges);
+        (intr, vec![edges])
+    } else {
+        let next = AtomicUsize::new(0);
+        let acc = Mutex::new((Vec::<usize>::new(), Vec::<Vec<(u32, u32)>>::new()));
+        pool.run(&|_| {
+            let mut my_intr = Vec::new();
+            let mut my_edges = Vec::new();
+            loop {
+                let lo = next.fetch_add(SCAN_CHUNK, Ordering::Relaxed);
+                if lo >= live_rs.len() {
+                    break;
+                }
+                let hi = (lo + SCAN_CHUNK).min(live_rs.len());
+                scan_slice(&live_rs[lo..hi], &mut my_intr, &mut my_edges);
+            }
+            let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
+            g.0.extend(my_intr);
+            if !my_edges.is_empty() {
+                g.1.push(my_edges);
+            }
+        });
+        acc.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+
+    let mut may_unwind = vec![false; nf];
+    let mut worklist = Vec::with_capacity(intr.len());
+    for r in intr {
+        if !may_unwind[r] {
+            may_unwind[r] = true;
+            worklist.push(r);
+        }
+    }
+    let total_edges: usize = edge_chunks.iter().map(Vec::len).sum();
+    if total_edges == 0 || worklist.is_empty() {
+        return may_unwind;
+    }
+    let mut rev_off = vec![0u32; nf + 1];
+    for chunk in &edge_chunks {
+        for &(callee, _) in chunk {
+            rev_off[callee as usize + 1] += 1;
+        }
+    }
+    for i in 0..nf {
+        rev_off[i + 1] += rev_off[i];
+    }
+    let mut cur = rev_off[..nf].to_vec();
+    let mut rev_callers = vec![0u32; total_edges];
+    for chunk in &edge_chunks {
+        for &(callee, caller) in chunk {
+            let idx = cur[callee as usize] as usize;
+            rev_callers[idx] = caller;
+            cur[callee as usize] += 1;
+        }
+    }
+    while let Some(u) = worklist.pop() {
+        let lo = rev_off[u] as usize;
+        let hi = rev_off[u + 1] as usize;
+        for &caller in &rev_callers[lo..hi] {
+            let c = caller as usize;
+            if !may_unwind[c] {
+                may_unwind[c] = true;
+                worklist.push(c);
             }
         }
     }
-    pruned
+    may_unwind
 }
 
-/// Runs Passes A–G in parallel strictly over reachable live functions marked with `OP_PROLOGUE.d == 1` in `Fx::finish`,
-/// compacting each function into `ops[s..s+new_len]` with trailing `OP_NOP` padding (preserving `plan.starts` and
-/// `func_first_op`), remapping referenced `block_first_op` entries, invalidating `plan.words`/`m.measured`, and
-/// keeping `m.bound_words` exact.
-pub fn optimize_reachable(m: &mut ModuleBuf, plan: &mut Funcs, unlimited: bool) {
+/// Fused parallel post-reachability pass (`worklist/names.rs`):
+/// 1. When `do_prune_lsda`, computes `may_unwind` bottom-up in parallel (`compute_may_unwind`).
+/// 2. In ONE parallel L1-hot pass over reachable live functions needing LSDA stripping and/or deferred peephole:
+///    - strips `op.b = 0` on direct `OP_CALL` ops targeting provably `!may_unwind` callees,
+///    - runs peephole Passes A–G (`optimize_ops`) on functions marked `OP_PROLOGUE.d == 1` with trailing `OP_NOP` padding,
+///    - recomputes `(words, pads)` in-place via `concorde_codegen::unwind::measure_fn_words_and_pads` and updates
+///      `plan.words[r]`, `plan.pads[r]`, `m.measured`, and `m.bound_words` without `ms.forget`.
+pub fn optimize_and_prune_reachable(
+    m: &mut ModuleBuf,
+    plan: &mut Funcs,
+    do_prune_lsda: bool,
+    do_peephole: bool,
+    unlimited: bool,
+) {
     let n_ops = m.n_ops;
     let n_blocks = m.n_blocks;
-    let todo: Vec<usize> = {
+    let nf = plan.starts.len();
+    if nf == 0 || (!do_prune_lsda && !do_peephole) {
+        return;
+    }
+
+    let may_unwind: Vec<bool> =
+        if do_prune_lsda && plan.live.iter().zip(&plan.pads).any(|(&l, &p)| l && p) {
+            compute_may_unwind(&m.ops.as_slice()[..n_ops], plan)
+        } else {
+            Vec::new()
+        };
+    let has_may_unwind = !may_unwind.is_empty();
+
+    let todo: Vec<(usize, bool, bool)> = {
         let ops = &m.ops.as_slice()[..n_ops];
-        (0..plan.starts.len())
-            .filter(|&r| {
+        (0..nf)
+            .filter_map(|r| {
                 if !plan.live[r] {
-                    return false;
+                    return None;
                 }
                 let s = plan.starts[r] as usize;
                 let e = plan.end(r, n_ops) as usize;
-                s < e && ops[s].code == OP_PROLOGUE && ops[s].d == 1
+                let strip_pads = has_may_unwind && plan.pads[r];
+                let run_peep = do_peephole && s < e && ops[s].code == OP_PROLOGUE && ops[s].d == 1;
+                (strip_pads || run_peep).then_some((r, strip_pads, run_peep))
             })
             .collect()
     };
     if todo.is_empty() {
         return;
     }
+
     let ops_ptr = OpsPtr(m.ops.as_mut_slice().as_mut_ptr());
     let bfo: &[u32] = &m.block_first_op.as_slice()[..n_blocks];
     let starts: &[u32] = &plan.starts;
+    let of_id: &[u32] = &plan.of_id;
+    let may_unwind_ref: &[bool] = &may_unwind;
     let end_of = |r: usize| starts.get(r + 1).copied().unwrap_or(n_ops as u32) as usize;
 
-    let run_range = |sc: &mut Scratch, lo: usize, hi: usize, delta: &mut i64, b_updates: &mut Vec<(u32, u32)>| {
-        for &r in &todo[lo..hi] {
+    let run_range = |sc: &mut Scratch,
+                     lo: usize,
+                     hi: usize,
+                     delta: &mut i64,
+                     b_updates: &mut Vec<(u32, u32)>,
+                     meta_updates: &mut Vec<(usize, u32, bool)>| {
+        for &(r, strip_pads, run_peep) in &todo[lo..hi] {
             let s = starts[r] as usize;
             let e = end_of(r);
             // SAFETY: live functions' `[s, e)` ranges in `plan.starts` are strictly sorted and non-overlapping.
             let fops = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(s), e - s) };
+            let mut still_has_pad = false;
+            if strip_pads {
+                for op in fops.iter_mut() {
+                    if op.b & !LPAD_CATCH == 0 {
+                        continue;
+                    }
+                    match op.code {
+                        OP_CALL => {
+                            let cr = of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                            if cr != u32::MAX && (cr as usize) < nf && !may_unwind_ref[cr as usize] {
+                                op.b = 0;
+                            } else {
+                                still_has_pad = true;
+                            }
+                        }
+                        OP_CALLIND | OP_CALLEXT => still_has_pad = true,
+                        _ => {}
+                    }
+                }
+                if !run_peep {
+                    if !still_has_pad {
+                        meta_updates.push((r, u32::MAX, false));
+                    }
+                    continue;
+                }
+            }
             fops[0].d = 0;
             if fops.len() <= 2 {
+                if strip_pads && !still_has_pad {
+                    meta_updates.push((r, u32::MAX, false));
+                }
                 continue;
             }
             let old_b: i64 = fops.iter().map(|o| op_bound(o) as i64).sum();
@@ -983,8 +1138,8 @@ pub fn optimize_reachable(m: &mut ModuleBuf, plan: &mut Funcs, unlimited: bool) 
             if new_len < fops.len() {
                 fops[new_len..].fill(NOP);
             }
-            let new_b: i64 = fops[..new_len].iter().map(|o| op_bound(o) as i64).sum();
-            *delta += new_b - old_b;
+            let (new_words, new_pads) = concorde_codegen::unwind::measure_fn_words_and_pads(&fops[..new_len]);
+            *delta += new_words as i64 - old_b;
             for (&bid, &new_op) in sc.fn_blocks.iter().zip(&fn_block_ops) {
                 if let Some(&old_op) = bfo.get(bid as usize)
                     && new_op != old_op
@@ -993,36 +1148,42 @@ pub fn optimize_reachable(m: &mut ModuleBuf, plan: &mut Funcs, unlimited: bool) 
                 }
             }
             sc.fn_block_ops = fn_block_ops;
+            meta_updates.push((r, new_words, new_pads));
         }
     };
 
     const CHUNK: usize = 32;
     let pool = concorde_cpu::shared_pool();
-    let (total_delta, all_updates) = if todo.len() <= CHUNK || pool.threads() <= 1 {
+    let (total_delta, all_updates, all_meta) = if todo.len() <= CHUNK || pool.threads() <= 1 {
         let mut sc = Scratch::default();
         let mut d = 0i64;
         let mut u = Vec::new();
-        run_range(&mut sc, 0, todo.len(), &mut d, &mut u);
-        (d, vec![u])
+        let mut mu = Vec::new();
+        run_range(&mut sc, 0, todo.len(), &mut d, &mut u, &mut mu);
+        (d, vec![u], vec![mu])
     } else {
         let next = AtomicUsize::new(0);
-        let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new()));
+        let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()));
         pool.run(&|_| {
             let mut sc = Scratch::default();
             let mut my_delta = 0i64;
             let mut my_updates = Vec::new();
+            let mut my_meta = Vec::new();
             loop {
                 let lo = next.fetch_add(CHUNK, Ordering::Relaxed);
                 if lo >= todo.len() {
                     break;
                 }
                 let hi = (lo + CHUNK).min(todo.len());
-                run_range(&mut sc, lo, hi, &mut my_delta, &mut my_updates);
+                run_range(&mut sc, lo, hi, &mut my_delta, &mut my_updates, &mut my_meta);
             }
             let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
             g.0 += my_delta;
             if !my_updates.is_empty() {
                 g.1.push(my_updates);
+            }
+            if !my_meta.is_empty() {
+                g.2.push(my_meta);
             }
         });
         acc.into_inner().unwrap_or_else(|e| e.into_inner())
@@ -1034,10 +1195,26 @@ pub fn optimize_reachable(m: &mut ModuleBuf, plan: &mut Funcs, unlimited: bool) 
             bfo_mut[bid as usize] = new_op;
         }
     }
-    for &r in &todo {
-        plan.words[r] = u32::MAX;
-        if let Some(ms) = m.measured.as_mut() {
-            ms.forget(plan.starts[r]);
+    for chunk in &all_meta {
+        for &(r, new_words, new_pads) in chunk {
+            if new_words != u32::MAX {
+                plan.words[r] = new_words;
+            }
+            plan.pads[r] = new_pads;
+        }
+    }
+    if let Some(ms) = m.measured.as_mut() {
+        for chunk in &all_meta {
+            for &(r, new_words, new_pads) in chunk {
+                let first = plan.starts[r];
+                let i = ms.funcs.partition_point(|f| f.first < first);
+                if let Some(mf) = ms.funcs.get_mut(i).filter(|f| f.first == first) {
+                    if new_words != u32::MAX {
+                        mf.words = new_words;
+                    }
+                    mf.pads = new_pads;
+                }
+            }
         }
     }
     m.bound_words = m.bound_words.wrapping_add_signed(total_delta);
@@ -1196,6 +1373,17 @@ pub(crate) fn optimize_ops(
                         *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     } else if let Some(v) = get_const(op.a).filter(|&v| v < 65536) {
                         *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
+                    }
+                }
+                OP_SHL | OP_LSHR | OP_ASHR => {
+                    let bits = (sz as u64) * 8;
+                    if let Some(v) = get_const(op.b).filter(|&v| v < bits) {
+                        let code = match op.code {
+                            OP_SHL => OP_SHLI,
+                            OP_LSHR => OP_LSHRI,
+                            _ => OP_ASHRI,
+                        };
+                        *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     }
                 }
                 _ => {}
@@ -1858,5 +2046,42 @@ mod tests {
         assert_eq!(ops[15].b, 0, "r5's call to nounwind r1 must strip pad even though r5 still unwinds");
         assert_eq!(ops[16].b, 11, "r5's call to may-unwind r4 must preserve landing pad");
         assert!(plan.pads[5], "r5 must retain plan.pads[5] == true");
+        // Verify parallel `compute_may_unwind` matches exact bottom-up semantics.
+        assert_eq!(compute_may_unwind(&ops, &plan), vec![false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn peephole_folds_constant_shifts_within_bitwidth() {
+        let mut sc = Scratch::default();
+        for (src_code, dst_code, ty, amt) in [
+            (OP_SHL, OP_SHLI, TY_I64, 3u32),
+            (OP_LSHR, OP_LSHRI, TY_I32, 7u32),
+            (OP_ASHR, OP_ASHRI, TY_I64, 63u32),
+        ] {
+            let mut ops = vec![
+                op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+                op(OP_PARAM, ty, 16, 0, 0),
+                op(OP_CONST, ty, 24, amt, 0),
+                op(src_code, ty, 32, 16, 24),
+                op(OP_RETI, ty, 0, 32, 0),
+            ];
+            let mut blocks = vec![];
+            let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+            assert_eq!(n, 4, "constant shift must fold and DCE OP_CONST");
+            assert_eq!(ops[2].code, dst_code);
+            assert_eq!((ops[2].a, ops[2].b), (16, amt));
+        }
+        // Out-of-range shift amount (`>= 32` for `TY_I32`) must NOT fold to `OP_SHLI`.
+        let mut bad = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I32, 16, 0, 0),
+            op(OP_CONST, TY_I32, 24, 32, 0),
+            op(OP_SHL, TY_I32, 32, 16, 24),
+            op(OP_RETI, TY_I32, 0, 32, 0),
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut bad, &mut blocks, 0, false, true);
+        assert_eq!(n, 5);
+        assert_eq!(bad[3].code, OP_SHL);
     }
 }

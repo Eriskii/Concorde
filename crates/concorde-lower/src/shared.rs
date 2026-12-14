@@ -105,6 +105,8 @@ pub mod ab {
 pub struct Shared {
     /// Per def (`ab`); 0 until a shard asks.
     attrs: Box<[AtomicU32]>,
+    /// Per trait method def: `1` once any lowered function dispatches or reifies `Instance::Virtual` for it (VFE).
+    pub virt_called: Box<[AtomicU8]>,
     /// Per file of the corpus: its line starts, and its name in a `Location` (`Cx::file_name`).
     pub lines: Box<[OnceLock<Box<[u32]>>]>,
     pub names: Box<[OnceLock<Box<str>>]>,
@@ -274,6 +276,7 @@ impl Shared {
     pub fn new(n_defs: usize, n_files: usize) -> Shared {
         Shared {
             attrs: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
+            virt_called: (0..n_defs).map(|_| AtomicU8::new(0)).collect(),
             lines: (0..n_files).map(|_| OnceLock::new()).collect(),
             names: (0..n_files).map(|_| OnceLock::new()).collect(),
             eii: OnceLock::new(),
@@ -311,6 +314,22 @@ impl Shared {
     /// The bits of def `d` as they are.
     pub fn bits(&self, d: u32) -> u32 {
         self.attrs.get(d as usize).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    /// Marks trait method `method` as virtually called/reified in the closed program (guarded read-before-write to
+    /// avoid cross-core cache-line bouncing across lowering shards).
+    #[inline]
+    pub fn mark_virt_called(&self, method: u32) {
+        if let Some(a) = self.virt_called.get(method as usize)
+            && a.load(Ordering::Relaxed) == 0
+        {
+            a.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Materializes the closed-world `virt_called` table for `concorde_codegen::strip::Funcs::reachable` (VFE).
+    pub fn snapshot_virt_called(&self) -> Vec<bool> {
+        self.virt_called.iter().map(|a| a.load(Ordering::Relaxed) != 0).collect()
     }
 }
 

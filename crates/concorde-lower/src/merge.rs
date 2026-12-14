@@ -310,6 +310,7 @@ fn merge_inner<T: Send>(
                         &mut out.data,
                         &mut out.relocs,
                         &mut out.data_items,
+                        &mut out.vtable_method_relocs,
                         &base,
                         shards,
                         &shifts,
@@ -375,7 +376,8 @@ fn merge_inner<T: Send>(
         })
         .collect();
     let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
-    let (data, relocs, items) = (&mut out.data, &mut out.relocs, &mut out.data_items);
+    let (data, relocs, items, vtable_method_relocs) =
+        (&mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs);
     let (statics, misses, ext_calls, aside) = std::thread::scope(|sc| {
         let shifts = &shifts;
         let aside = sc.spawn(move || beside(shifts, n_funcs));
@@ -414,7 +416,7 @@ fn merge_inner<T: Send>(
             // (A panic here must still release the copy workers, which wait for the maps.)
             let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _span = concorde_cpu::trace::span("merge: data layout");
-                crate::merge_data::layout(data, relocs, items, &base, shards, shifts, ro)
+                crate::merge_data::layout(data, relocs, items, vtable_method_relocs, &base, shards, shifts, ro)
             }))
             .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
             let (laid, st) = match laid {

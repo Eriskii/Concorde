@@ -54,7 +54,7 @@ impl Cx<'_> {
             }
             i += 1;
         }
-        let mut entries: Vec<(u32, Option<Key>)> = vec![];
+        let mut entries: Vec<(u32, u32, Option<Key>)> = vec![];
         for (tr, dargs) in traits {
             let mut cargs = dargs.clone();
             cargs[0] = t;
@@ -85,7 +85,7 @@ impl Cx<'_> {
                     Instance::Shim { args, builtin: "coroutine", .. } => Some(self.coro_key(args[0], kind::CORO_SHIM)),
                     _ => None,
                 };
-                entries.push((slot, key));
+                entries.push((slot, meth, key));
             }
         }
         // The supertraits' vptrs (rustc's `TraitVPtr`, for upcasting): their vtables are made first (each is a data
@@ -111,10 +111,14 @@ impl Cx<'_> {
             let f = self.func_id(m, Key::new(kind::DROP, t, vec![]));
             m.add_reloc(off, RelocTarget::Func(f), 0);
         }
-        for (slot, key) in entries {
+        for (slot, meth, key) in entries {
             if let Some(key) = key {
                 let f = self.func_id(m, key);
-                m.add_reloc(off + slot * 8, RelocTarget::Func(f), 0);
+                let at = off + slot * 8;
+                m.add_reloc(at, RelocTarget::Func(f), 0);
+                if slot >= 3 {
+                    m.vtable_method_relocs.push((at, meth));
+                }
             }
         }
         for (slot, o) in vptrs {

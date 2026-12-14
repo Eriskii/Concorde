@@ -572,7 +572,10 @@ impl Fx<'_, '_, '_> {
                     self.note_box_contents_moved(callee, bp);
                 }
                 let slot = match self.cx.resolve_instance(def, &args) {
-                    Instance::Virtual { slot, .. } => slot,
+                    Instance::Virtual { method, slot } => {
+                        self.cx.sh.mark_virt_called(method);
+                        slot
+                    }
                     other => {
                         let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
                         return Err(format!(
@@ -839,7 +842,8 @@ impl Fx<'_, '_, '_> {
                 self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
-            Instance::Virtual { slot, .. } => {
+            Instance::Virtual { method, slot } => {
+                self.cx.sh.mark_virt_called(method);
                 let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
                 let (d, vt) = self.dyn_receiver(recv, rt)?;
                 let fp = self.vtable_fn(vt, slot);
@@ -1407,7 +1411,10 @@ impl Fx<'_, '_, '_> {
                 Instance::Item { def, args } if self.cx.track_caller(def) => Key::new(kind::TRACK, def, args),
                 Instance::Item { def, args } => Key::item(def, args),
                 // A method of a `dyn Tr` (`<dyn Tr>::m`, `Tr::m` with `Self = dyn Tr`): a shim that calls the slot.
-                Instance::Virtual { .. } => Key::new(kind::VIRT, def, args),
+                Instance::Virtual { method, .. } => {
+                    self.cx.sh.mark_virt_called(method);
+                    Key::new(kind::VIRT, def, args)
+                }
                 other => return Err(format!("fn pointer to {other:?}")),
             }
         };

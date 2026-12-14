@@ -471,3 +471,80 @@ fn fold_identical_dedups_monomorphs_and_preserves_funcaddr_identity() {
     assert!(Command::new("codesign").args(["-v", "--strict", &path]).output().unwrap().status.success());
     assert_eq!(run(&path), (0, "ok\n".into()));
 }
+
+/// Whole-program Virtual Function Elimination (VFE) + `unwind::measure_fn_words_and_pads`:
+/// uncalled `tk::DYN` vtable method slots (`>= 3`) are skipped in `strip::Funcs::reachable` and pruned from
+/// `macho_fixups` (leaving their 8-byte slot zeroed), while drop glue (slot 0) and live virtual methods remain intact.
+#[test]
+fn vfe_strips_uncalled_vtable_methods_and_keeps_live_and_drop() {
+    use concorde_codegen::ir::LPAD_CATCH;
+    use concorde_codegen::strip::Funcs;
+    use concorde_codegen::unwind::measure_fn_words_and_pads;
+
+    let ctx = MetalContext::empty().unwrap();
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+    let write = m.import("_write");
+    let msg_drop = m.add_rodata(b"d", 1);
+    let msg_live = m.add_rodata(b"l", 1);
+    let msg_dead = m.add_rodata(b"x", 1);
+    let main = m.declare_func();
+    let drop_fn = m.declare_func();
+    let live_meth = m.declare_func();
+    let dead_meth = m.declare_func();
+    m.entry_func = main.0;
+
+    // 5-slot vtable: [slot 0 = drop_fn, slot 1 = size, slot 2 = align, slot 3 = live_meth, slot 4 = dead_meth].
+    let vtable = m.add_data(&[0u8; 40], 8);
+    m.add_reloc(vtable, RelocTarget::Func(drop_fn), 0);
+    m.add_reloc(vtable + 24, RelocTarget::Func(live_meth), 0);
+    m.add_reloc(vtable + 32, RelocTarget::Func(dead_meth), 0);
+    m.data_items = vec![(vtable, 40)];
+    m.vtable_method_relocs = vec![(vtable + 24, 0), (vtable + 32, 1)];
+
+    for (f, msg) in [(drop_fn, msg_drop), (live_meth, msg_live), (dead_meth, msg_dead)] {
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        put(&mut b, write, msg);
+        b.ret();
+        b.finish();
+    }
+    let main_start = m.n_ops;
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let vt = b.slot(TY_PTR);
+        let fp = b.slot(TY_PTR);
+        b.global_addr(vt, false, vtable);
+        b.load(TY_PTR, fp, vt, 0);
+        b.call_ind(fp, &[], None);
+        b.load(TY_PTR, fp, vt, 24);
+        b.call_ind(fp, &[], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+    let main_end = m.n_ops;
+
+    // `measure_fn_words_and_pads` checks both non-pad and pad ops in one pass.
+    let (w, pads) = measure_fn_words_and_pads(&m.ops()[main_start..main_end]);
+    assert!(w > 0 && !pads, "expected positive word bound and no pads, got ({w}, {pads})");
+    let pad_op = concorde_codegen::ir::Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 0, b: 1 | LPAD_CATCH };
+    assert!(measure_fn_words_and_pads(&[pad_op]).1);
+
+    let kept = |m: &ModuleBuf| {
+        let fs = Funcs::reachable(m);
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        ffo.iter().map(|&o| fs.live[fs.holder(o).unwrap()]).collect::<Vec<bool>>()
+    };
+    // VFE inactive (`virt_called` empty): all 4 functions kept.
+    assert_eq!(kept(&m), vec![true, true, true, true]);
+
+    // VFE active: method 0 (`live_meth`) called, method 1 (`dead_meth`) never called -> `dead_meth` stripped!
+    m.virt_called = vec![true, false];
+    assert_eq!(kept(&m), vec![true, true, true, false]);
+
+    let strip = CpuBackend::new().dead_strip(true);
+    let path = format!("{}/vfe-strip", dir());
+    let tm = strip.compile(&m, &path).unwrap();
+    assert_eq!((tm.kept_funcs, tm.funcs), (3, 4));
+    assert!(Command::new("codesign").args(["-v", "--strict", &path]).output().unwrap().status.success());
+    assert_eq!(run(&path), (0, "dl".into()));
+}

@@ -53,6 +53,8 @@ pub struct OptPolicy {
     pub nounwind_lsda: bool,
     /// Parallel Safe IR Identical Code Folding (`concorde_codegen::strip::fold_identical`).
     pub icf: bool,
+    /// Whole-program Virtual Function Elimination (dead-strips uncalled `dyn` vtable method slots & relocs).
+    pub vfe: bool,
     /// Strip non-exported local function symbols (standalone proc-macro host binaries).
     pub strip_local_syms: bool,
     /// Max explicit `#[inline]` body tier (`0` = off, `1` = `<= 24`, `2` = `<= 64`, `3` = `<= 96` nodes).
@@ -82,6 +84,7 @@ impl OptPolicy {
                 peephole_unlimited: true,
                 nounwind_lsda: true,
                 icf: true,
+                vfe: true,
                 strip_local_syms: true,
                 inline_attr_tier: 3,
                 inline_attr_tiny_only: false,
@@ -98,6 +101,7 @@ impl OptPolicy {
                 peephole_unlimited: false,
                 nounwind_lsda: false,
                 icf: false,
+                vfe: false,
                 strip_local_syms: false,
                 inline_attr_tier: 0,
                 inline_attr_tiny_only: true,
@@ -112,6 +116,7 @@ impl OptPolicy {
                 peephole_unlimited: false,
                 nounwind_lsda: true,
                 icf: true,
+                vfe: true,
                 strip_local_syms: false,
                 inline_attr_tier: 1,
                 inline_attr_tiny_only: true,
@@ -126,6 +131,7 @@ impl OptPolicy {
                 peephole_unlimited: false,
                 nounwind_lsda: true,
                 icf: true,
+                vfe: true,
                 strip_local_syms: false,
                 inline_attr_tier: 1,
                 inline_attr_tiny_only: true,
@@ -140,6 +146,7 @@ impl OptPolicy {
                 peephole_unlimited: false,
                 nounwind_lsda: true,
                 icf: true,
+                vfe: true,
                 strip_local_syms: false,
                 inline_attr_tier: 2,
                 inline_attr_tiny_only: false,
@@ -155,6 +162,7 @@ impl OptPolicy {
                 peephole_unlimited: false,
                 nounwind_lsda: true,
                 icf: true,
+                vfe: true,
                 strip_local_syms: false,
                 inline_attr_tier: 3,
                 inline_attr_tiny_only: false,
@@ -665,10 +673,10 @@ mod tests {
     #[test]
     fn opt_policy_maps_full_mode_ladder_cleanly() {
         let fast = OptPolicy::for_mode(opt_mode::FAST, false);
-        assert!(!fast.peephole && !fast.nounwind_lsda && !fast.icf && fast.inline_max_depth == 0);
+        assert!(!fast.peephole && !fast.nounwind_lsda && !fast.icf && !fast.vfe && fast.inline_max_depth == 0);
 
         let def = OptPolicy::for_mode(opt_mode::DEFAULT, false);
-        assert!(def.peephole && def.nounwind_lsda && def.icf && !def.strip_local_syms);
+        assert!(def.peephole && def.nounwind_lsda && def.icf && def.vfe && !def.strip_local_syms);
         assert_eq!((def.inline_attr_tier, def.inline_attr_tiny_only, def.inline_auto_mode), (1, true, 1));
 
         let o1 = OptPolicy::for_mode(opt_mode::O1, false);

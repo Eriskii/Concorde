@@ -230,13 +230,43 @@ struct Uniq {
     at: (u32, u32),
 }
 
+/// Sorts, deduplicates, and drops any data offset `at` that maps to two or more distinct trait methods (rare
+/// content-deduplicated vtable collision), guaranteeing each remaining `(at, meth)` is uniquely attributable for VFE.
+pub(crate) fn finalize_vtable_method_relocs(v: &mut Vec<(u32, u32)>) {
+    if v.len() <= 1 {
+        return;
+    }
+    if !v.is_sorted() {
+        v.sort_unstable();
+    }
+    v.dedup();
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < v.len() {
+        let at = v[i].0;
+        let mut j = i + 1;
+        while j < v.len() && v[j].0 == at {
+            j += 1;
+        }
+        if j == i + 1 {
+            v[w] = v[i];
+            w += 1;
+        }
+        i = j;
+    }
+    v.truncate(w);
+}
+
 /// Lays out the shards' data and relocations after the base in `data` and `relocs` (which hold the base's), and lists
 /// the items placed in `items` (`ModuleBuf::data_items`); `ro` is where each shard's rodata strings went (`rodata`).
+/// Translates shard `vtable_method_relocs` into merged data offsets (`vtable_method_relocs`).
 /// Returns where each shard's items went and the merged offset of each static the shards gave room to.
+#[allow(clippy::too_many_arguments)]
 pub fn layout(
     data: &mut Vec<u8>,
     relocs: &mut Vec<Reloc>,
     items: &mut Vec<(u32, u32)>,
+    vtable_method_relocs: &mut Vec<(u32, u32)>,
     base: &Base,
     shards: &[Appendix],
     shifts: &[Shift],
@@ -457,6 +487,15 @@ pub fn layout(
     for ((mp, (its, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
         mp.data = its.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();
     }
+    for (sh, mp) in shards.iter().zip(&maps) {
+        for &(shard_at, meth) in &sh.m.vtable_method_relocs {
+            let at = mp.data(base, shard_at);
+            if at != u32::MAX {
+                vtable_method_relocs.push((at, meth));
+            }
+        }
+    }
+    finalize_vtable_method_relocs(vtable_method_relocs);
     new_relocs.sort_unstable_by_key(|r| r.at);
     relocs.extend(new_relocs);
     Ok((maps, statics))
@@ -494,4 +533,16 @@ pub fn imports(imports: &mut Vec<String>, base: &Base, shards: &[Appendix]) -> V
         .collect();
     imports.extend(added);
     maps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finalize_vtable_method_relocs;
+
+    #[test]
+    fn finalize_vtable_method_relocs_dedups_and_drops_collided_offsets() {
+        let mut v = vec![(48, 4), (16, 1), (32, 3), (16, 1), (32, 2), (64, 5)];
+        finalize_vtable_method_relocs(&mut v);
+        assert_eq!(v, vec![(16, 1), (48, 4), (64, 5)]);
+    }
 }

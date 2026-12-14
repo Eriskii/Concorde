@@ -105,13 +105,17 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
         };
         o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
     };
+    let vfe_dead = funcs.map_or(&[][..], |f| &f.vfe_dead[..]);
+    let vfe_pruned = |r: &Reloc| {
+        !vfe_dead.is_empty() && matches!(r.target, RelocTarget::Func(_)) && vfe_dead.binary_search(&r.at).is_ok()
+    };
     // (offset, is_rebase, index)
     // The template's pointers are rebases like the data image's (index past `m.relocs`).
     let all: Vec<Reloc> = m
         .relocs
         .iter()
         .copied()
-        .filter(|r| !item_dead(r.at))
+        .filter(|r| !item_dead(r.at) && !vfe_pruned(r))
         .chain(m.tdata_relocs.iter().filter(|r| !tlv_dead(r.at)).map(|r| Reloc { at: tdata_off + r.at, ..*r }))
         .collect();
     let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());

@@ -15,18 +15,27 @@ pub(super) fn symbols(
     prior: Option<Vec<Box<str>>>,
     keep: bool,
 ) {
+    let policy = cx.opt_policy();
+    if policy.vfe && !keep && cx.prior.is_none() {
+        crate::merge_data::finalize_vtable_method_relocs(&mut m.vtable_method_relocs);
+        m.virt_called = cx.sh.snapshot_virt_called();
+    } else {
+        m.virt_called.clear();
+    }
     let span = concorde_cpu::trace::span("lower: what the executable keeps");
     let mut plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
-    let policy = cx.opt_policy();
     if !keep && cx.prior.is_none() {
-        if policy.nounwind_lsda {
-            let _s = concorde_cpu::trace::span("lower: prune nounwind LSDAs");
-            crate::peephole::prune_nounwind_lsdas(m, &mut plan);
-        }
-        if policy.peephole && !cx.is_pm_host {
-            let _s = concorde_cpu::trace::span("lower: peephole (reachable)");
-            crate::peephole::optimize_reachable(m, &mut plan, policy.peephole_unlimited);
+        let do_peephole = policy.peephole && !cx.is_pm_host;
+        if policy.nounwind_lsda || do_peephole {
+            let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
+            crate::peephole::optimize_and_prune_reachable(
+                m,
+                &mut plan,
+                policy.nounwind_lsda,
+                do_peephole,
+                policy.peephole_unlimited,
+            );
         }
         if policy.icf {
             let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF)");

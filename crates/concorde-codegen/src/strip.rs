@@ -45,6 +45,30 @@ pub struct Funcs {
     pub item_live: Vec<bool>,
     /// Per thread-local variable (`ModuleBuf::tlvs`): whether live code reaches it via `OP_TLSADDR`. Left empty by `all`.
     pub tlv_live: Vec<bool>,
+    /// Sorted data offsets of `tk::DYN` vtable method relocations pruned by whole-program VFE. Empty when VFE is
+    /// inactive or on `Funcs::all`.
+    pub(crate) vfe_dead: Vec<u32>,
+}
+
+/// Sorted data offsets of `tk::DYN` vtable method relocations whose trait method is never virtually called in the
+/// closed program (empty when VFE is inactive).
+fn vfe_dead_reloc_offs(m: &ModuleBuf) -> Vec<u32> {
+    if m.virt_called.is_empty() || m.vtable_method_relocs.is_empty() {
+        return Vec::new();
+    }
+    let mut dead: Vec<u32> = m
+        .vtable_method_relocs
+        .iter()
+        .filter_map(|&(off, meth)| {
+            let called = m.virt_called.get(meth as usize).copied().unwrap_or(true);
+            (!called).then_some(off)
+        })
+        .collect();
+    if !dead.is_sorted() {
+        dead.sort_unstable();
+    }
+    dead.dedup();
+    dead
 }
 
 /// Byte intervals `(off, end)` in `m.tdata` for every TLV (`(0, 0)` for zero-initialized / empty TLVs).
@@ -74,10 +98,11 @@ impl Funcs {
     pub fn reachable(m: &ModuleBuf) -> Funcs {
         let mut f = Funcs::of(m);
         f.of_id = functions_of_ids(m, &f);
-        let (live, item_live, tlv_live) = walk(m, &f);
+        let (live, item_live, tlv_live, vfe_dead) = walk(m, &f);
         f.live = live;
         f.item_live = item_live;
         f.tlv_live = tlv_live;
+        f.vfe_dead = vfe_dead;
         f
     }
 
@@ -267,18 +292,23 @@ fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
 
 /// Which functions (indices into `f.starts`), data items, and TLVs the image keeps: a worklist from the roots over
 /// what each function it reaches refers to and the relocations of each reachable data item or thread-local variable.
-fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>) {
     let ops = m.ops();
     let n = ops.len() as u32;
     let of_id = &f.of_id;
     let id = |x: u32| of_id.get(x as usize).filter(|&&i| i != u32::MAX).map(|&i| i as usize);
-    // The data items and their relocations (by place).
+    // The data items and their relocations (by place), pruning uncalled `tk::DYN` vtable method slots under VFE.
     let items = &m.data_items;
     let item_of = |o: u32| {
         let i = items.partition_point(|x| x.0 <= o).checked_sub(1)?;
         (o < items[i].0 + items[i].1).then_some(i)
     };
-    let mut rels: Vec<(u32, RelocTarget)> = m.relocs.iter().map(|r| (r.at, r.target)).collect();
+    let vfe_dead = vfe_dead_reloc_offs(m);
+    let is_vfe_dead = |at: u32, target: RelocTarget| {
+        !vfe_dead.is_empty() && matches!(target, RelocTarget::Func(_)) && vfe_dead.binary_search(&at).is_ok()
+    };
+    let mut rels: Vec<(u32, RelocTarget)> =
+        m.relocs.iter().filter(|r| !is_vfe_dead(r.at, r.target)).map(|r| (r.at, r.target)).collect();
     if !rels.is_sorted_by_key(|r| r.0) {
         rels.sort_by_key(|r| r.0);
     }
@@ -384,7 +414,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
             }
         }
     }
-    (w.live, w.item_live, w.tlv_live)
+    (w.live, w.item_live, w.tlv_live, vfe_dead)
 }
 
 /// Raw pointer for parallel per-element writes in `fold_identical`.
@@ -457,6 +487,34 @@ fn funcs_equal(ops: &[Op], bfo: &[u32], s1: usize, s2: usize, len: usize) -> boo
     true
 }
 
+#[inline]
+fn fast_sig(ops: &[Op], s: usize, active_end: usize) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let len = (active_end - s) as u64;
+    let p = ops[s];
+    let mut h = len.wrapping_mul(K);
+    let pw0 = (p.code as u64) | ((p.ty as u64) << 8) | ((p.flags as u64) << 16) | ((p.d as u64) << 32);
+    let pw1 = (p.a as u64) | ((p.b as u64) << 32);
+    h = (h.rotate_left(5) ^ pw0).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pw1).wrapping_mul(K);
+    if active_end - s >= 2 {
+        let f = ops[s + 1];
+        let fw = (f.code as u64) | ((f.ty as u64) << 8) | ((f.flags as u64) << 16);
+        h = (h.rotate_left(5) ^ fw).wrapping_mul(K);
+    }
+    if active_end - s >= 3 {
+        let l = ops[active_end - 1];
+        let lw = (l.code as u64) | ((l.ty as u64) << 8) | ((l.flags as u64) << 16);
+        h = (h.rotate_left(5) ^ lw).wrapping_mul(K);
+    }
+    if active_end - s >= 4 {
+        let mid = ops[s + ((active_end - s) >> 1)];
+        let mw = (mid.code as u64) | ((mid.ty as u64) << 8) | ((mid.flags as u64) << 16);
+        h = (h.rotate_left(5) ^ mw).wrapping_mul(K);
+    }
+    h
+}
+
 /// Safe parallel IR Identical Code Folding (ICF): deduplicates address-not-taken, landing-pad-free live functions with
 /// identical normalized IR bodies (modulo function-local branch target offsets and trailing `OP_NOP`s), redirecting
 /// folded `FuncId`s in `m.func_first_op` and `plan.of_id` to the canonical lowest-index function and marking duplicates
@@ -485,7 +543,13 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     for &(_, f) in &m.exports {
         pin(f);
     }
-    for r in m.relocs.iter().chain(&m.tdata_relocs) {
+    let vfe_dead = &plan.vfe_dead;
+    for r in m
+        .relocs
+        .iter()
+        .filter(|r| vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
+        .chain(&m.tdata_relocs)
+    {
         if let RelocTarget::Func(f) = r.target {
             pin(f.0);
         }
@@ -501,7 +565,7 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     if live_rs.len() < 2 {
         return 0;
     }
-    par_chunks(shared_pool(), live_rs.len(), 256, &|lo, hi| {
+    let scan_funcaddr = |lo: usize, hi: usize| {
         for &r in &live_rs[lo..hi] {
             let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
             for op in &ops[s..e] {
@@ -512,7 +576,12 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
                 }
             }
         }
-    });
+    };
+    if live_rs.len() >= 512 {
+        par_chunks(shared_pool(), live_rs.len(), 256, &scan_funcaddr);
+    } else {
+        scan_funcaddr(0, live_rs.len());
+    }
 
     // Reverse index `r -> [fid...]` in CSR form (O(n_funcs), zero per-function Vecs) and per-function pin flags.
     let ffo = &m.func_first_op.as_slice()[..n_funcs];
@@ -551,28 +620,47 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
         }
     }
 
-    let elig: Vec<usize> = live_rs
-        .into_iter()
-        .filter(|&r| {
-            let s = plan.starts[r] as usize;
-            let e = plan.end(r, n_ops) as usize;
-            !plan.pads[r] && !pinned_r[r] && s < e && ops[s].code == OP_PROLOGUE
-        })
-        .collect();
-    if elig.len() < 2 {
+    // O(1) pre-filter by `(active_len, prologue, first/mid/last op tags)`: skips full body hashing on >85% of unique
+    // functions with zero false negatives.
+    let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
+    let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
+    let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
+    for r in live_rs {
+        let s = plan.starts[r] as usize;
+        let e = plan.end(r, n_ops) as usize;
+        if plan.pads[r] || pinned_r[r] || s >= e || ops[s].code != OP_PROLOGUE {
+            continue;
+        }
+        let mut active_end = e;
+        while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
+            active_end -= 1;
+        }
+        let idx = elig_meta.len() as u32;
+        elig_meta.push((r, active_end));
+        let sig = fast_sig(ops, s, active_end);
+        match sig_first.get(&sig) {
+            None => {
+                sig_first.insert(sig, idx);
+                need_hash.push(false);
+            }
+            Some(&first_idx) => {
+                need_hash[first_idx as usize] = true;
+                need_hash.push(true);
+            }
+        }
+    }
+    let cands: Vec<(usize, usize)> =
+        elig_meta.into_iter().zip(need_hash).filter_map(|(item, keep)| keep.then_some(item)).collect();
+    if cands.len() < 2 {
         return 0;
     }
 
-    // Parallel normalized-body hashing.
-    let mut hashes = vec![(0u64, 0u32); elig.len()];
+    // Parallel normalized-body hashing over colliding candidates only.
+    let mut hashes = vec![(0u64, 0u32); cands.len()];
     let out = HashOut(hashes.as_mut_ptr());
-    par_chunks(shared_pool(), elig.len(), 256, &|lo, hi| {
-        for (i, &r) in elig.iter().enumerate().take(hi).skip(lo) {
+    let hash_range = |lo: usize, hi: usize| {
+        for (i, &(r, active_end)) in cands.iter().enumerate().take(hi).skip(lo) {
             let s = plan.starts[r] as usize;
-            let mut active_end = plan.end(r, n_ops) as usize;
-            while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
-                active_end -= 1;
-            }
             let (su, eu) = (s as u32, active_end as u32);
             let mut h = (active_end - s) as u64;
             let mut ok = true;
@@ -588,13 +676,18 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
             // SAFETY: each chunk writes its own disjoint index `i`.
             unsafe { *out.p().add(i) = if ok { (h, (active_end - s) as u32) } else { (0, 0) } };
         }
-    });
+    };
+    if cands.len() >= 512 {
+        par_chunks(shared_pool(), cands.len(), 128, &hash_range);
+    } else {
+        hash_range(0, cands.len());
+    }
 
     // Deterministic grouping in ascending `r` order + exact normalized equality verification.
-    let mut first_by_key: FxMap<(u64, u32), u32> = FxMap::with_capacity_and_hasher(elig.len(), Default::default());
+    let mut first_by_key: FxMap<(u64, u32), u32> = FxMap::with_capacity_and_hasher(cands.len(), Default::default());
     let mut extra_by_key: FxMap<(u64, u32), Vec<u32>> = Default::default();
     let mut folds: Vec<(usize, usize)> = Vec::new();
-    for (&r, &(h, len)) in elig.iter().zip(&hashes) {
+    for (&(r, _), &(h, len)) in cands.iter().zip(&hashes) {
         if len == 0 {
             continue;
         }

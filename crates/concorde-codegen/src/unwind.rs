@@ -87,6 +87,21 @@ fn is_call(code: u8) -> bool {
     matches!(code, OP_CALL | OP_CALLIND | OP_CALLEXT)
 }
 
+/// Computes a single function's upper-bound word count (sum of `op_bound`) and whether any call in `ops` carries a
+/// landing pad (`op.b & !LPAD_CATCH != 0`), in one L1-hot linear pass.
+#[inline]
+pub fn measure_fn_words_and_pads(ops: &[Op]) -> (u32, bool) {
+    let mut words = 0u32;
+    let mut pads = false;
+    for op in ops {
+        words = words.saturating_add(op_bound(op));
+        if is_call(op.code) && (op.b & !LPAD_CATCH) != 0 {
+            pads = true;
+        }
+    }
+    (words, pads)
+}
+
 /// Ops per piece of the parallel scans.
 const CHUNK: usize = 1 << 15;
 

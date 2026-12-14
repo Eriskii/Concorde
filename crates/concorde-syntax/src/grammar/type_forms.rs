@@ -98,7 +98,7 @@ fn ty_fn(a: &mut Asm, g: &G) {
     a.when(s.arrow, |a| {
         a.flag(k::F_HAS_RET);
         a.adv();
-        a.call(g.r.ty);
+        a.call(g.r.ty_no_plus);
     });
     a.close();
 }
@@ -106,13 +106,62 @@ fn ty_fn(a: &mut Asm, g: &G) {
 pub fn define(a: &mut Asm, g: &G) {
     let s = &g.s;
     let r = &g.r;
-    a.def(r.ty, "ty");
     let ls: Vec<Label> = (0..16).map(|_| a.label()).collect();
     let [paren, brack, refl, ptr, never, infer, fnl, forl, dynl, impll, qpath_l, typeof_l, path, err, ..] = ls[..]
     else {
         unreachable!()
     };
     let path_cls: Vec<u8> = crate::program::path_segment_classes().into_iter().chain([c::COLONCOLON]).collect();
+    let (dyn15, bound15) = (a.s(&[c::DYN_2015]), a.s(&crate::program::dyn_2015_bound_classes()));
+    let open_delim = a.s(&[c::LPAREN, c::LBRACK, c::LBRACE]);
+    let macro_l = a.label();
+
+    // `ty`: full type position, where a bare trait object `Path + Bound (+ Bound)*` is unambiguous (e.g. generic args
+    // `Box<Any + 'static>`, `Box<error::Error + Send + Sync>`, type aliases, parens). Non-path types dispatch straight
+    // to `ty_no_plus`.
+    a.def(r.ty, "ty");
+    let (path_plus, dyn15_plus, try_fast, check_cc_plus, full_plus, macro_check_plus, plain_plus, plus_after) =
+        (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label());
+    a.switch(&[(&path_cls, path_plus), (&[c::DYN_2015], dyn15_plus)], r.ty_no_plus);
+    a.bind(dyn15_plus);
+    a.if_((dyn15, bound15), dynl);
+    a.bind(path_plus);
+    a.if_((s.pathseg, s.plus), full_plus);
+    a.if_((s.pathseg, s.cc), check_cc_plus);
+    a.if_(s.cc, check_cc_plus);
+    a.jmp(try_fast);
+    a.bind(check_cc_plus);
+    a.ifx(Look::AfterPath, s.plus, false, full_plus);
+    a.bind(try_fast);
+    a.path(k::TY_PATH, 1, full_plus);
+    a.ret();
+    a.bind(full_plus);
+    a.if_((s.pathseg, s.bang, open_delim), macro_l);
+    a.if_((s.pathseg, s.cc), macro_check_plus);
+    a.if_(s.cc, macro_check_plus);
+    a.bind(plain_plus);
+    a.open(k::TY_PATH);
+    a.call(r.path_segs_ty);
+    a.if_(s.plus, plus_after);
+    a.close();
+    a.ret();
+    a.bind(plus_after);
+    // Re-tag the open path as the first `TRAIT_BOUND` and wrap it in a bare `TY_DYN`, then parse the remaining bounds.
+    a.setk(k::TRAIT_BOUND);
+    a.close();
+    a.wrap(k::TY_DYN);
+    a.flag(k::F_BARE);
+    a.adv();
+    a.call(r.bounds);
+    a.close();
+    a.ret();
+    a.bind(macro_check_plus);
+    a.ifx(Look::MacroPath, 0, true, plain_plus);
+    a.jmp(macro_l);
+
+    // `ty_no_plus`: type position where a trailing `+` belongs to an enclosing construct (`x as T + 1`, `&T`, `*const T`,
+    // `fn() -> T`, `Fn() -> T + Send`).
+    a.def(r.ty_no_plus, "ty");
     a.switch(
         &[
             (&[c::LPAREN], paren),
@@ -134,7 +183,6 @@ pub fn define(a: &mut Asm, g: &G) {
     );
     // `dyn` in 2015: a trait object when a bound follows, else a path segment.
     a.bind(ls[15]);
-    let (dyn15, bound15) = (a.s(&[c::DYN_2015]), a.s(&crate::program::dyn_2015_bound_classes()));
     a.if_((dyn15, bound15), dynl);
     a.jmp(path);
     a.bind(paren);
@@ -158,7 +206,7 @@ pub fn define(a: &mut Asm, g: &G) {
         a.flag(k::F_PTR_MUT);
         a.adv();
     });
-    a.call(r.ty);
+    a.call(r.ty_no_plus);
     a.close();
     a.ret();
     a.bind(ptr);
@@ -173,7 +221,7 @@ pub fn define(a: &mut Asm, g: &G) {
     a.flag(k::F_PTR_MUT);
     a.bind(ok);
     a.adv();
-    a.call(r.ty);
+    a.call(r.ty_no_plus);
     a.close();
     a.ret();
     a.bind(never);
@@ -217,12 +265,10 @@ pub fn define(a: &mut Asm, g: &G) {
     a.close();
     a.ret();
     a.bind(path);
-    let (macro_l, maybe_macro, full) = (a.label(), a.label(), a.label());
-    let _ = maybe_macro;
+    let full = a.label();
     a.path(k::TY_PATH, 1, full);
     a.ret();
     a.bind(full);
-    let open_delim = a.s(&[c::LPAREN, c::LBRACK, c::LBRACE]);
     a.if_((s.pathseg, s.bang, open_delim), macro_l);
     a.if_((s.pathseg, s.cc), ls[14]);
     a.if_(s.cc, ls[14]);

@@ -82,6 +82,11 @@ pub struct Scratch {
     /// Per move path: it and its descendants.
     pub desc: Vec<u64>,
     pub stack: Vec<u32>,
+    /// Reusable per-body scratch buffers for `check::loans_of` and `check::loan_transfer`.
+    pub slot_tmp: Vec<u64>,
+    pub cur: Vec<u64>,
+    pub kq: Vec<u64>,
+    pub rev: Vec<(u32, u32)>,
 }
 
 #[inline]

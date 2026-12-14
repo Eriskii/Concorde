@@ -32,6 +32,18 @@ pub(super) struct Stats {
     pub ns: [u64; 32],
 }
 
+/// Immutable compiler answers cached across expansions in one host process (`span_info` and `span_parent`).
+pub(super) struct Cache {
+    pub info: HashMap<Sp, SpanInfo>,
+    pub parents: HashMap<u32, Option<Sp>>,
+}
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache { info: HashMap::new(), parents: HashMap::new() }
+    }
+}
+
 pub(super) struct Server<'a> {
     pub io: &'a mut Io,
     pub env: &'a [(String, String)],
@@ -40,14 +52,14 @@ pub(super) struct Server<'a> {
     pub saved: Vec<Sp>,
     pub diags: Vec<Diag>,
     pub call_site: Sp,
-    info: HashMap<Sp, SpanInfo>,
+    cache: &'a mut Cache,
     pub stats: Option<Box<Stats>>,
     /// The answer to the client's last request (`bridge::Dispatch`).
     pub reply: W,
 }
 
 impl<'a> Server<'a> {
-    pub fn new(io: &'a mut Io, env: &'a [(String, String)], call_site: Sp) -> Server<'a> {
+    pub fn new(io: &'a mut Io, env: &'a [(String, String)], cache: &'a mut Cache, call_site: Sp) -> Server<'a> {
         Server {
             io,
             env,
@@ -56,7 +68,7 @@ impl<'a> Server<'a> {
             saved: vec![],
             diags: vec![],
             call_site,
-            info: HashMap::new(),
+            cache,
             stats: std::env::var_os("CONCORDE_PM_LOG").map(|_| Box::default()),
             reply: W::with_capacity(1 << 12),
         }
@@ -96,32 +108,30 @@ impl<'a> Server<'a> {
 
     /// A request to the compiler, answered at once (the compiler serves it from its own state).
     pub fn ask(&mut self, w: &W) -> Vec<u8> {
-        let mut m = W::with_capacity(w.len() + 1);
-        m.u8(b'C');
-        m.raw(w.as_slice());
-        self.io.send(&m);
+        self.io.send_tagged(b'C', w);
         self.io.recv()
     }
 
-    /// `Span::parent`, asked of the compiler (which knows the expansions).
+    /// `Span::parent`, asked of the compiler once per syntax context (immutable across expansions).
     pub fn parent(&mut self, s: Sp) -> Option<Sp> {
         if s.ctx == 0 {
             return None;
+        }
+        if let Some(&p) = self.cache.parents.get(&s.ctx) {
+            return p;
         }
         let mut w = W::new();
         w.u8(4);
         put_sp(&mut w, s);
         let b = self.ask(&w);
         let mut r = R::new(&b);
-        if r.u8() == 0 {
-            Some(get_sp(&mut r))
-        } else {
-            None
-        }
+        let p = if r.u8() == 0 { Some(get_sp(&mut r)) } else { None };
+        self.cache.parents.insert(s.ctx, p);
+        p
     }
 
     pub fn span_info(&mut self, s: Sp) -> SpanInfo {
-        if let Some(i) = self.info.get(&s) {
+        if let Some(i) = self.cache.info.get(&s) {
             return i.clone();
         }
         let mut w = W::new();
@@ -138,7 +148,7 @@ impl<'a> Server<'a> {
             byte_hi: r.u32(),
             text: r.opt_str().map(str::to_string),
         };
-        self.info.insert(s, i.clone());
+        self.cache.info.insert(s, i.clone());
         i
     }
 }

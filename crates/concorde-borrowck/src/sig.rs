@@ -65,6 +65,10 @@ impl Arena<'_> {
     fn payload(&self, n: u32) -> u32 {
         self.payload.get(n as usize).copied().unwrap_or(u32::MAX)
     }
+    /// Whether item `node` has a direct `k::ATTR` child whose payload symbol equals `sym`.
+    pub fn has_attr(&self, node: u32, sym: u32) -> bool {
+        self.kids(node).any(|c| self.kind(c) == k::ATTR && self.payload(c) == sym)
+    }
     fn kids(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
         let end = n.saturating_add(self.size.get(n as usize).copied().unwrap_or(1));
         let mut c = n + 1;
@@ -410,6 +414,9 @@ fn reaches(sc: &Scope, from: u64, to: u64) -> bool {
     if from == to || to == A_ANY {
         return true;
     }
+    if sc.outlives.is_empty() {
+        return false;
+    }
     // Outlives edges, a few steps.
     let mut cur = vec![from];
     for _ in 0..4 {
@@ -513,11 +520,32 @@ fn output_atoms(
     // An `impl Trait` output captures every input in edition 2024 (all lifetimes in scope); before, the type
     // parameters in scope and the lifetimes its bounds name.
     let opaque = |wk: &mut W<'_, '_>, x: u32| -> Vec<u64> {
-        // With a lifetime bound (`impl Tr + 'a`), only that lifetime is what the value needs live (rustc's liveness
-        // of opaque types by their item bounds).
-        let lts: Vec<u32> = ar.kids(x).filter(|&b| ar.kind(b) == k::LIFETIME_BOUND).collect();
-        if ar.kind(x) == k::TY_IMPL && !lts.is_empty() {
-            return lts.into_iter().map(|b| wk.lifetime(Some(b))).collect();
+        if ar.kind(x) == k::TY_IMPL {
+            // Precise capturing `impl Tr + use<'a, T>`: only the listed lifetimes and type parameters are captured.
+            if let Some(ub) = ar.kids(x).find(|&b| ar.kind(b) == k::USE_BOUND) {
+                let mut v = vec![];
+                for c in ar.kids(ub) {
+                    match ar.kind(c) {
+                        k::LIFETIME => v.push(wk.lifetime(Some(c))),
+                        k::PATH_SEG => {
+                            let s = ar.payload(c);
+                            if s == ar.sym_self {
+                                v.extend_from_slice(&sc.self_atoms);
+                            } else if sc.params.contains(&s) {
+                                v.push(A_PARAM | s as u64);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return v;
+            }
+            // With a lifetime bound (`impl Tr + 'a`), only that lifetime is what the value needs live (rustc's liveness
+            // of opaque types by their item bounds).
+            let lts: Vec<u32> = ar.kids(x).filter(|&b| ar.kind(b) == k::LIFETIME_BOUND).collect();
+            if !lts.is_empty() {
+                return lts.into_iter().map(|b| wk.lifetime(Some(b))).collect();
+            }
         }
         if edition_2024 {
             return vec![A_ANY];

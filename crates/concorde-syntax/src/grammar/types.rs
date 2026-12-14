@@ -101,12 +101,12 @@ pub fn define(a: &mut Asm, g: &G) {
     a.skipg();
     a.jmp(done);
     a.bind(args);
-    let ty = r.ty;
+    let (ty, ty_no_plus) = (r.ty, r.ty_no_plus);
     a.comma_group(s.eof, s.comma, |a| a.call(ty));
     a.when(s.arrow, |a| {
         a.flag(k::F_HAS_RET);
         a.adv();
-        a.call(ty);
+        a.call(ty_no_plus);
     });
     a.bind(done);
     a.close();

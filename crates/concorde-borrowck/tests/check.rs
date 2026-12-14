@@ -17,7 +17,16 @@ impl T {
         ir.ret_val = NONE;
         for l in 0..n_locals {
             ir.paths.push(Place::local(l));
-            ir.locals.push(Local { node: 100 + l, mutable: true, val: l, path: l, ty: 0, param: false, moved: false });
+            ir.locals.push(Local {
+                node: 100 + l,
+                mutable: true,
+                val: l,
+                path: l,
+                ty: 0,
+                param: false,
+                moved: false,
+                temp: false,
+            });
         }
         ir.n_vals = n_locals;
         T { ir }
@@ -161,4 +170,522 @@ fn reborrow_behind_shared_is_not_killed_by_shallow_write() {
     t.access(Place::local(0), acc::WRITE, 11);
     t.pt(op::USE, 1, 0, 12);
     assert_eq!(t.codes(), vec![]);
+}
+
+#[test]
+fn temp_local_reports_e0515_on_return_only() {
+    // Non-escaping temporary loan (`temp: true`, not in `ret_val`) does not emit E0597.
+    let mut t = T::new(3);
+    t.ir.locals[0].temp = true;
+    t.borrow(Place::local(0), false, false, 2, 10);
+    t.pt(op::DEF, 1, 0, 11);
+    t.pt(op::USE, 2, 0, 11);
+    t.ir.edges.push((Ir::slot(2, 0), Ir::slot(1, 0)));
+    t.pt(op::DEAD, 0, 0, 12);
+    t.pt(op::USE, 1, 0, 13);
+    assert_eq!(t.codes(), vec![]);
+    // Escaping temporary loan (`ret_val = 1`) emits E0515.
+    let mut t = T::new(3);
+    t.ir.locals[0].temp = true;
+    t.ir.ret_val = 1;
+    t.borrow(Place::local(0), false, false, 2, 10);
+    t.pt(op::DEF, 1, 0, 11);
+    t.pt(op::USE, 2, 0, 11);
+    t.ir.edges.push((Ir::slot(2, 0), Ir::slot(1, 0)));
+    t.pt(op::DEAD, 0, 0, 12);
+    t.pt(op::USE, 1, 0, 13);
+    assert_eq!(t.codes(), vec![(515, 10)]);
+}
+
+#[test]
+fn array_elem_move_paths_disjoint_from_subslice() {
+    // Moving element 0 of `[T; 2]` allows accessing element 1 or `Sub { from: 1, to: 0 }`,
+    // while accessing whole `arr` or element 0 reports E0382.
+    let mut t = T::new(1);
+    let e0 = Place::local(0).with(Proj::Elem { i: 0, j: 1 });
+    let e1 = Place::local(0).with(Proj::Elem { i: 1, j: 0 });
+    let rest = Place::local(0).with(Proj::Sub { from: 1, to: 0 });
+    let p_e0 = t.ir.paths.len() as u32;
+    t.ir.paths.push(e0);
+    t.access(e0, acc::MOVE, 10);
+    t.pt(op::MOVE, p_e0, 0, 10);
+    t.access(e1, acc::READ, 11);
+    t.access(rest, acc::BORROW, 12);
+    assert_eq!(t.codes(), vec![]);
+
+    let mut t = T::new(1);
+    let p_e0 = t.ir.paths.len() as u32;
+    t.ir.paths.push(e0);
+    t.access(e0, acc::MOVE, 10);
+    t.pt(op::MOVE, p_e0, 0, 10);
+    t.access(Place::local(0), acc::READ, 11);
+    assert_eq!(t.codes(), vec![(382, 11)]);
+}
+
+// ---- End-to-end build + check_body tests for E0508, E0509, and temporary E0515 ----
+
+mod e2e {
+    use concorde_borrowck::{Cx, Scratch, Stats, check_body, sig, tyq};
+    use concorde_check::ast::k;
+    use concorde_check::facts::Facts;
+    use concorde_check::typed::TypedBody;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{ck, tk};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::tcx::FxMap;
+    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, World};
+    use concorde_ty::solve_cpu::Tcx;
+
+    struct Env {
+        w: World,
+        f: Facts,
+        snap: tyq::Snapshot,
+        lifetimes: FxMap<u32, u8>,
+        copy_impls: FxMap<u32, Vec<u32>>,
+        drop_adts: FxMap<u32, ()>,
+        // Common defs & types.
+        fn_body: u32,
+        fn_make_noncopy: u32,
+        d_box: u32,
+        d_copy: u32,
+        d_none: u32,
+        ty_unit: u32,
+        ty_i32: u32,
+        ty_usize: u32,
+        ty_ref_i32: u32,
+        ty_ref_mut_i32: u32,
+        ty_noncopy: u32,
+        ty_ref_noncopy: u32,
+        ty_drop_adt: u32,
+        ty_box_noncopy: u32,
+        ty_box_drop_adt: u32,
+        ty_manually_drop_noncopy: u32,
+        ty_arr_noncopy_2: u32,
+        ty_arr_i32_2: u32,
+        ty_arr_i32_0: u32,
+        ty_ref_arr_i32_0: u32,
+        ty_ref_mut_arr_i32_0: u32,
+        ty_raw_arr_noncopy_2: u32,
+        ty_option_noncopy: u32,
+        ty_ref_option_noncopy: u32,
+    }
+
+    impl Env {
+        fn new() -> Env {
+            let mut w = World::default();
+            let mut f = Facts::default();
+            let mut tcx = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+
+            let add_def = |w: &mut World, kind: u32, parent: u32| -> u32 {
+                let d = w.defs.len() as u32;
+                w.defs.push(DefInfo { kind, parent, name: d, node: u32::MAX });
+                w.ty_of.push(0);
+                w.pred_first.push(0);
+                w.pred_count.push(0);
+                d
+            };
+
+            let _d0 = add_def(&mut w, dk::MOD, 0);
+            let fn_body = add_def(&mut w, dk::FN, 0);
+            let fn_make_noncopy = add_def(&mut w, dk::FN, 0);
+            let d_drop = add_def(&mut w, dk::TRAIT, 0);
+            let d_copy = add_def(&mut w, dk::TRAIT, 0);
+            let d_box = add_def(&mut w, dk::STRUCT, 0);
+            let d_noncopy = add_def(&mut w, dk::STRUCT, 0);
+            let d_drop_adt = add_def(&mut w, dk::STRUCT, 0);
+            let d_drop_adt_f0 = add_def(&mut w, dk::FIELD, d_drop_adt);
+            let d_drop_adt_f1 = add_def(&mut w, dk::FIELD, d_drop_adt);
+            let d_md = add_def(&mut w, dk::STRUCT, 0);
+            let d_md_f0 = add_def(&mut w, dk::FIELD, d_md);
+            let d_option = add_def(&mut w, dk::ENUM, 0);
+            let d_none = add_def(&mut w, dk::VARIANT, d_option);
+            let d_impl_drop_adt = add_def(&mut w, dk::IMPL, 0);
+            let d_impl_drop_box = add_def(&mut w, dk::IMPL, 0);
+
+            w.lang_def.0[lk::DROP as usize - 1] = d_drop;
+            w.lang_def.0[lk::COPY as usize - 1] = d_copy;
+
+            let empty_list = tcx.intern_list(&[]);
+            let ty_unit = tcx.mk(tk::TUPLE, empty_list, 0);
+            let ty_i32 = tcx.mk(tk::INT, 32, 0);
+            let ty_usize = tcx.mk(tk::UINT, 64, 0);
+            let ty_ref_i32 = tcx.mk(tk::REF, ty_i32, 0);
+            let ty_ref_mut_i32 = tcx.mk(tk::REF_MUT, ty_i32, 0);
+            let ty_noncopy = tcx.mk(tk::ADT, d_noncopy, empty_list);
+            let ty_ref_noncopy = tcx.mk(tk::REF, ty_noncopy, 0);
+            let ty_drop_adt = tcx.mk(tk::ADT, d_drop_adt, empty_list);
+            let box_nc_args = tcx.intern_list(&[ty_noncopy]);
+            let ty_box_noncopy = tcx.mk(tk::ADT, d_box, box_nc_args);
+            let box_da_args = tcx.intern_list(&[ty_drop_adt]);
+            let ty_box_drop_adt = tcx.mk(tk::ADT, d_box, box_da_args);
+            let md_nc_args = tcx.intern_list(&[ty_noncopy]);
+            let ty_manually_drop_noncopy = tcx.mk(tk::ADT, d_md, md_nc_args);
+            let c2 = tcx.intern_list(&[ck::VALUE, ty_usize, 2, 0]);
+            let c0 = tcx.intern_list(&[ck::VALUE, ty_usize, 0, 0]);
+            let ty_arr_noncopy_2 = tcx.mk(tk::ARRAY, ty_noncopy, c2);
+            let ty_arr_i32_2 = tcx.mk(tk::ARRAY, ty_i32, c2);
+            let ty_arr_i32_0 = tcx.mk(tk::ARRAY, ty_i32, c0);
+            let ty_ref_arr_i32_0 = tcx.mk(tk::REF, ty_arr_i32_0, 0);
+            let ty_ref_mut_arr_i32_0 = tcx.mk(tk::REF_MUT, ty_arr_i32_0, 0);
+            let ty_raw_arr_noncopy_2 = tcx.mk(tk::PTR_CONST, ty_arr_noncopy_2, 0);
+            let opt_args = tcx.intern_list(&[ty_noncopy]);
+            let ty_option_noncopy = tcx.mk(tk::ADT, d_option, opt_args);
+            let ty_ref_option_noncopy = tcx.mk(tk::REF, ty_option_noncopy, 0);
+
+            w.ty_of[d_drop_adt_f0 as usize] = ty_noncopy;
+            w.ty_of[d_drop_adt_f1 as usize] = ty_i32;
+            f.fields.insert(d_drop_adt, vec![d_drop_adt_f0, d_drop_adt_f1]);
+            w.ty_of[d_md_f0 as usize] = ty_noncopy;
+            f.fields.insert(d_md, vec![d_md_f0]);
+
+            // `impl Drop for DropAdt` and `impl Drop for Box<T>`.
+            w.impls.push(ImplRec {
+                def: d_impl_drop_adt,
+                trait_def: d_drop,
+                self_ty: ty_drop_adt,
+                flags: 0,
+                simp: 0,
+                tref: 0,
+                node: u32::MAX,
+                reservation: false,
+            });
+            w.impls.push(ImplRec {
+                def: d_impl_drop_box,
+                trait_def: d_drop,
+                self_ty: ty_box_noncopy,
+                flags: 0,
+                simp: 0,
+                tref: 0,
+                node: u32::MAX,
+                reservation: false,
+            });
+
+            tcx.freeze();
+            let snap = tyq::Snapshot::from_tcx(&tcx);
+            let lifetimes = FxMap::default();
+            let copy_impls = tyq::copy_impls(&w, snap.ents());
+            let drop_adts = tyq::drop_adts(&w, snap.ents(), &lifetimes);
+            Env {
+                w,
+                f,
+                snap,
+                lifetimes,
+                copy_impls,
+                drop_adts,
+                fn_body,
+                fn_make_noncopy,
+                d_box,
+                d_copy,
+                d_none,
+                ty_unit,
+                ty_i32,
+                ty_usize,
+                ty_ref_i32,
+                ty_ref_mut_i32,
+                ty_noncopy,
+                ty_ref_noncopy,
+                ty_drop_adt,
+                ty_box_noncopy,
+                ty_box_drop_adt,
+                ty_manually_drop_noncopy,
+                ty_arr_noncopy_2,
+                ty_arr_i32_2,
+                ty_arr_i32_0,
+                ty_ref_arr_i32_0,
+                ty_ref_mut_arr_i32_0,
+                ty_raw_arr_noncopy_2,
+                ty_option_noncopy,
+                ty_ref_option_noncopy,
+            }
+        }
+
+        fn cx(&self) -> Cx<'_> {
+            let tys = tyq::Tys {
+                ents: self.snap.ents(),
+                pool: self.snap.pool(),
+                w: &self.w,
+                lifetimes: &self.lifetimes,
+                boxed: self.d_box,
+                copy_trait: self.d_copy,
+                copy_impls: &self.copy_impls,
+                drop_adts: &self.drop_adts,
+            };
+            let ar = sig::Arena { head: &[], size: &[], payload: &[], sym_static: 0, sym_anon: 1, sym_self: 2 };
+            Cx { tys, f: &self.f, w: &self.w, ar, show: None, fn_calls: [u32::MAX; 3], timing: false }
+        }
+
+        fn run(&self, tb: &TypedBody, sc: &mut Scratch) -> Vec<u16> {
+            let cx = self.cx();
+            let mut st = Stats::default();
+            check_body(&cx, tb, sc, &mut st).into_iter().map(|e| e.code).collect()
+        }
+    }
+
+    /// Tiny builder for synthetic pre-order `TypedBody` ASTs.
+    struct Ast {
+        tb: TypedBody,
+    }
+
+    impl Ast {
+        fn new(def: u32, ret: u32) -> Ast {
+            let mut tb = TypedBody::default();
+            tb.def = def;
+            tb.ret = ret;
+            tb.body.def = def;
+            let mut a = Ast { tb };
+            a.push(k::FN, 0, 0, concorde_check::ast::NONE, ret);
+            a
+        }
+        fn push(&mut self, kind: u16, flags: u32, payload: u32, parent: u32, ty: u32) -> u32 {
+            let n = self.tb.body.push(kind, flags, payload, parent, [0, 0]);
+            self.tb.ty.push(ty);
+            self.tb.pexp.push(0);
+            self.tb.bm.push(255);
+            n
+        }
+        fn close(&mut self, n: u32) {
+            self.tb.body.size[n as usize] = self.tb.body.len() as u32 - n;
+        }
+        fn finish(mut self) -> TypedBody {
+            self.close(0);
+            self.tb
+        }
+        /// Adds `PARAMS` with single binding `PAT_IDENT` of type `param_ty`; returns binding node id.
+        fn add_param(&mut self, param_ty: u32) -> u32 {
+            let ps = self.push(k::PARAMS, 0, 0, 0, 0);
+            let p = self.push(k::PARAM, 0, 0, ps, 0);
+            let pat = self.push(k::PAT_IDENT, 0, 1, p, param_ty);
+            self.tb.pexp[pat as usize] = param_ty;
+            self.tb.bm[pat as usize] = 0;
+            self.close(p);
+            self.close(ps);
+            pat
+        }
+        fn local_path(&mut self, parent: u32, binding: u32, ty: u32) -> u32 {
+            let n = self.push(k::E_PATH, 0, 1, parent, ty);
+            self.tb.body.res[n as usize] = res::make(res::LOCAL, binding);
+            n
+        }
+    }
+
+    #[test]
+    fn e0508_array_index_moves_and_valid_cases() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. Positive: `fn(arr: [NonCopy; 2]) -> NonCopy { arr[0] }` -> E0508.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let arr = a.add_param(env.ty_arr_noncopy_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let idx = a.push(k::E_INDEX, 0, 0, blk, env.ty_noncopy);
+        a.local_path(idx, arr, env.ty_arr_noncopy_2);
+        a.push(k::E_LIT, 0, 0, idx, env.ty_usize);
+        a.close(idx);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![508]);
+
+        // 2. Negative (Copy): `fn(arr: [i32; 2]) -> i32 { arr[0] }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let arr = a.add_param(env.ty_arr_i32_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let idx = a.push(k::E_INDEX, 0, 0, blk, env.ty_i32);
+        a.local_path(idx, arr, env.ty_arr_i32_2);
+        a.push(k::E_LIT, 0, 0, idx, env.ty_usize);
+        a.close(idx);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 3. Negative (raw ptr): `fn(p: *const [NonCopy; 2]) -> NonCopy { (*p)[0] }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let ptr = a.add_param(env.ty_raw_arr_noncopy_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let idx = a.push(k::E_INDEX, 0, 0, blk, env.ty_noncopy);
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, idx, env.ty_arr_noncopy_2);
+        a.local_path(deref, ptr, env.ty_raw_arr_noncopy_2);
+        a.close(deref);
+        a.push(k::E_LIT, 0, 0, idx, env.ty_usize);
+        a.close(idx);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 4. Negative (by-value slice pattern): `fn(arr: [NonCopy; 2]) { let [x, y] = arr; }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_unit);
+        let arr = a.add_param(env.ty_arr_noncopy_2);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_unit);
+        let st = a.push(k::STMT_LET, k::F_LET_INIT, 0, blk, 0);
+        let ps = a.push(k::PAT_SLICE, 0, 0, st, env.ty_arr_noncopy_2);
+        a.tb.pexp[ps as usize] = env.ty_arr_noncopy_2;
+        let x = a.push(k::PAT_IDENT, 0, 2, ps, env.ty_noncopy);
+        a.tb.pexp[x as usize] = env.ty_noncopy;
+        a.tb.bm[x as usize] = 0;
+        let y = a.push(k::PAT_IDENT, 0, 3, ps, env.ty_noncopy);
+        a.tb.pexp[y as usize] = env.ty_noncopy;
+        a.tb.bm[y as usize] = 0;
+        a.close(ps);
+        a.local_path(st, arr, env.ty_arr_noncopy_2);
+        a.close(st);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn e0509_drop_type_moves_and_box_manually_drop_exemptions() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. Positive: `fn(d: DropAdt) -> NonCopy { d.0 }` -> E0509.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let d = a.add_param(env.ty_drop_adt);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let fld = a.push(k::E_TUPLE_FIELD, 0, 0, blk, env.ty_noncopy);
+        a.tb.body.litval[fld as usize] = 0;
+        a.local_path(fld, d, env.ty_drop_adt);
+        a.close(fld);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![509]);
+
+        // 2. Positive: `fn(b: Box<DropAdt>) -> NonCopy { (*b).0 }` -> E0509.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let b = a.add_param(env.ty_box_drop_adt);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let fld = a.push(k::E_TUPLE_FIELD, 0, 0, blk, env.ty_noncopy);
+        a.tb.body.litval[fld as usize] = 0;
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, fld, env.ty_drop_adt);
+        a.local_path(deref, b, env.ty_box_drop_adt);
+        a.close(deref);
+        a.close(fld);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![509]);
+
+        // 3. Negative (whole DropAdt move): `fn(d: DropAdt) -> DropAdt { d }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_drop_adt);
+        let d = a.add_param(env.ty_drop_adt);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_drop_adt);
+        a.local_path(blk, d, env.ty_drop_adt);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 4. Negative (Copy field of DropAdt): `fn(d: DropAdt) -> i32 { d.1 }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_i32);
+        let d = a.add_param(env.ty_drop_adt);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_i32);
+        let fld = a.push(k::E_TUPLE_FIELD, 0, 0, blk, env.ty_i32);
+        a.tb.body.litval[fld as usize] = 1;
+        a.local_path(fld, d, env.ty_drop_adt);
+        a.close(fld);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 5. Negative (Box deref move): `fn(b: Box<NonCopy>) -> NonCopy { *b }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let b = a.add_param(env.ty_box_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let deref = a.push(k::E_UNARY, k::U_DEREF, 0, blk, env.ty_noncopy);
+        a.local_path(deref, b, env.ty_box_noncopy);
+        a.close(deref);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 6. Negative (ManuallyDrop field move): `fn(m: ManuallyDrop<NonCopy>) -> NonCopy { m.0 }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_noncopy);
+        let m = a.add_param(env.ty_manually_drop_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_noncopy);
+        let fld = a.push(k::E_TUPLE_FIELD, 0, 0, blk, env.ty_noncopy);
+        a.tb.body.litval[fld as usize] = 0;
+        a.local_path(fld, m, env.ty_manually_drop_noncopy);
+        a.close(fld);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn e0515_temporaries_and_rvalue_static_promotion() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. Positive: `fn() -> &NonCopy { &make_noncopy() }` -> E0515.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_noncopy);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_noncopy);
+        let call = a.push(k::E_CALL, 0, 0, rf, env.ty_noncopy);
+        let callee = a.push(k::E_PATH, 0, 1, call, 0);
+        a.tb.body.res[callee as usize] = res::def(env.fn_make_noncopy);
+        a.close(call);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![515]);
+
+        // 2. Positive: `fn(x: i32) -> &i32 { &(x + 1) }` -> E0515.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let x = a.add_param(env.ty_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        let add = a.push(k::E_BINARY, k::B_ADD, 0, rf, env.ty_i32);
+        a.local_path(add, x, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, add, env.ty_i32);
+        a.close(add);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![515]);
+
+        // 3. Positive: `fn() -> &mut i32 { &mut 42 }` -> E0515 (mutable non-ZST is not promoted).
+        let mut a = Ast::new(env.fn_body, env.ty_ref_mut_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_mut_i32);
+        let rf = a.push(k::E_REF, k::F_REF_MUT, 0, blk, env.ty_ref_mut_i32);
+        a.push(k::E_LIT, 0, 0, rf, env.ty_i32);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), vec![515]);
+
+        // 4. Negative (promoted literal): `fn() -> &i32 { &42 }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        a.push(k::E_LIT, 0, 0, rf, env.ty_i32);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 5. Negative (promoted constant arithmetic): `fn() -> &i32 { &(1 + 2) }` -> ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_i32);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_i32);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_i32);
+        let add = a.push(k::E_BINARY, k::B_ADD, 0, rf, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, add, env.ty_i32);
+        a.push(k::E_LIT, 0, 0, add, env.ty_i32);
+        a.close(add);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 6. Negative (promoted empty `&[]` and `&mut []`): ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_arr_i32_0);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_arr_i32_0);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_arr_i32_0);
+        let arr = a.push(k::E_ARRAY, 0, 0, rf, env.ty_arr_i32_0);
+        a.close(arr);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        let mut a = Ast::new(env.fn_body, env.ty_ref_mut_arr_i32_0);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_mut_arr_i32_0);
+        let rf = a.push(k::E_REF, k::F_REF_MUT, 0, blk, env.ty_ref_mut_arr_i32_0);
+        let arr = a.push(k::E_ARRAY, 0, 0, rf, env.ty_arr_i32_0);
+        a.close(arr);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+
+        // 7. Negative (promoted unit variant `&None` of `Option<NonCopy>`): ok.
+        let mut a = Ast::new(env.fn_body, env.ty_ref_option_noncopy);
+        let blk = a.push(k::E_BLOCK, 0, 0, 0, env.ty_ref_option_noncopy);
+        let rf = a.push(k::E_REF, 0, 0, blk, env.ty_ref_option_noncopy);
+        let none = a.push(k::E_PATH, 0, 1, rf, env.ty_option_noncopy);
+        a.tb.body.res[none as usize] = res::def(env.d_none);
+        a.close(rf);
+        a.close(blk);
+        assert_eq!(env.run(&a.finish(), &mut sc), Vec::<u16>::new());
+    }
 }

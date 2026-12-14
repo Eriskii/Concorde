@@ -423,8 +423,12 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
         }
     }
 
-    pk.pairs.push((pk.v_ty[root_block as usize], ret, 0));
-    pk.tail_coerce[root_block as usize] = true;
+    if block_has_tail(b, root_block) {
+        pk.pairs.push((pk.v_ty[root_block as usize], ret, 0));
+        pk.tail_coerce[root_block as usize] = true;
+    } else {
+        pk.coercions.push((root_block, ret, CoerceMode::Exact { allow_ref: false }));
+    }
 
     for n in 0..len as u32 {
         pk.pack_node(n)?;

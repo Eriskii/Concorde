@@ -1,6 +1,6 @@
 //! Expressions: places, adjustments, calls and their signatures' flows, operators, aggregates, closures' captures.
 
-use crate::build::{B, Gave, Op, OpK};
+use crate::build::{B, Gave, Op, OpK, SmallU32};
 use crate::ir::*;
 use crate::sig::{ALL, INNER, OUT, TOP};
 use concorde_check::ast::k;
@@ -62,12 +62,12 @@ impl B<'_, '_> {
                     let later_mut = adjs[i + 1..].iter().any(|x| matches!(x, Adj::Borrow { mutable: true }));
                     let mutable = later_mut
                         || (!adjs[i + 1..].iter().any(|x| matches!(x, Adj::Borrow { .. })) && self.mut_ctx(n));
-                    self.deref_overloaded(cur, mutable, n)
+                    self.deref_overloaded(Some(n), cur, mutable, n)
                 }
                 Adj::Borrow { mutable } => {
                     let last = i + 1 == adjs.len();
                     let two_phase = if mutable && last { receiver_of } else { None };
-                    let t = self.borrow(cur, mutable, two_phase, n, true);
+                    let t = self.borrow_expr(Some(n), cur, mutable, two_phase, n, true);
                     Op::val(t, 0)
                 }
                 Adj::NeverToAny => Op::none(),
@@ -123,7 +123,8 @@ impl B<'_, '_> {
     pub fn mut_ctx(&self, n: u32) -> bool {
         let mut n = n;
         for _ in 0..64 {
-            if let Some(a) = self.tb.adj.get(&n)
+            if self.has_adj.get(n as usize).copied().unwrap_or(false)
+                && let Some(a) = self.tb.adj.get(&n)
                 && let Some(Adj::Borrow { mutable }) = a.iter().rev().find(|x| matches!(x, Adj::Borrow { .. }))
             {
                 return *mutable;
@@ -162,21 +163,21 @@ impl B<'_, '_> {
     fn deref_builtin(&mut self, o: Op, n: u32) -> Op {
         let ptr = self.ptr_of(o.ty).unwrap_or(Ptr::Shared);
         let ty = self.cx.tys.pointee(o.ty).unwrap_or(0);
-        let place = match o.k {
-            OpK::P(p) => p.with(Proj::Deref(ptr)),
-            OpK::V(v) => Place::temp(v, Proj::Deref(ptr)),
+        let (place, root_ty) = match o.k {
+            OpK::P(p) => (p.with(Proj::Deref(ptr)), o.root_ty),
+            OpK::V(v) => (Place::temp(v, Proj::Deref(ptr)), o.ty),
         };
         let _ = n;
-        Op { k: OpK::P(place), ty }
+        Op::place_root(place, ty, root_ty)
     }
 
     /// `*Deref::deref(&o)` / `*DerefMut::deref_mut(&mut o)`: a place behind the call's reference, which holds the
     /// borrow of `o`.
-    fn deref_overloaded(&mut self, o: Op, mutable: bool, n: u32) -> Op {
-        let t = self.borrow(o, mutable, None, n, true);
+    fn deref_overloaded(&mut self, expr_node: Option<u32>, o: Op, mutable: bool, n: u32) -> Op {
+        let t = self.borrow_expr(expr_node, o, mutable, None, n, true);
         self.use_val(t, n);
         let ptr = if mutable { Ptr::Mut } else { Ptr::Shared };
-        Op { k: OpK::P(Place::temp(t, Proj::Deref(ptr))), ty: 0 }
+        Op::place(Place::temp(t, Proj::Deref(ptr)), 0)
     }
 
     /// The field key of field `sym` of a value of type `t`.
@@ -209,10 +210,10 @@ impl B<'_, '_> {
                 match res::class(r) {
                     res::LOCAL => {
                         let l = self.local(res::payload(r));
-                        Op { k: OpK::P(Place::local(l)), ty }
+                        Op::place(Place::local(l), ty)
                     }
                     res::DEF if self.cx.w.kind(res::payload(r)) == dk::STATIC => {
-                        Op { k: OpK::P(Place { root: Root::Other, projs: Projs::new() }), ty }
+                        Op::place(Place { root: Root::Other, projs: Projs::new() }, ty)
                     }
                     _ => Op::val(NONE, ty),
                 }
@@ -230,11 +231,11 @@ impl B<'_, '_> {
                 } else {
                     self.field_key(b.ty, self.tb.body.payload[n as usize])
                 };
-                let place = match b.k {
-                    OpK::P(p) => p.with(Proj::Field(key)),
-                    OpK::V(v) => Place::temp(v, Proj::Field(key)),
+                let (place, root_ty) = match b.k {
+                    OpK::P(p) => (p.with(Proj::Field(key)), b.root_ty),
+                    OpK::V(v) => (Place::temp(v, Proj::Field(key)), b.ty),
                 };
-                Op { k: OpK::P(place), ty }
+                Op::place_root(place, ty, root_ty)
             }
             k::E_INDEX => self.index(n, ty)?,
             k::E_UNARY => {
@@ -247,7 +248,7 @@ impl B<'_, '_> {
                         d
                     } else {
                         let mutable = self.mut_ctx(n);
-                        let mut d = self.deref_overloaded(o, mutable, n);
+                        let mut d = self.deref_overloaded(Some(c), o, mutable, n);
                         d.ty = ty;
                         d
                     }
@@ -279,7 +280,7 @@ impl B<'_, '_> {
                     }
                     Op::val(NONE, ty)
                 } else {
-                    let t = self.borrow(o, self.fl(n) & k::F_REF_MUT != 0, None, n, true);
+                    let t = self.borrow_expr(Some(c), o, self.fl(n) & k::F_REF_MUT != 0, None, n, true);
                     Op::val(t, ty)
                 }
             }
@@ -340,14 +341,14 @@ impl B<'_, '_> {
             k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_RANGE | k::E_REPEAT => self.aggregate(n, ty)?,
             k::E_FORMAT_ARGS => {
                 let r = self.val_for(ty);
-                let mut ts = vec![];
+                let mut ts = SmallU32::default();
                 for c in self.kids(n) {
                     let o = self.adj(c)?;
                     let t = self.borrow(o, false, None, c, false);
                     ts.push(t);
                 }
                 self.def_val(r, n);
-                for t in ts {
+                for &t in ts.as_slice() {
                     self.use_val(t, n);
                     self.flow(t, ALL, r, ALL);
                 }
@@ -387,20 +388,20 @@ impl B<'_, '_> {
         if builtin {
             let i = self.val_node(kids[1])?;
             self.use_val(i, n);
-            let place = match base.k {
-                OpK::P(p) => p.with(Proj::Index),
-                OpK::V(v) => Place::temp(v, Proj::Index),
+            let (place, root_ty) = match base.k {
+                OpK::P(p) => (p.with(Proj::Index), base.root_ty),
+                OpK::V(v) => (Place::temp(v, Proj::Index), base.ty),
             };
-            return Ok(Op { k: OpK::P(place), ty });
+            return Ok(Op::place_root(place, ty, root_ty));
         }
         // `*Index::index(&base, i)` / `*IndexMut::index_mut(&mut base, i)`.
         let mutable = self.mut_ctx(n);
-        let t = self.borrow(base, mutable, None, n, true);
+        let t = self.borrow_expr(Some(kids[0]), base, mutable, None, n, true);
         let i = self.val_node(kids[1])?;
         self.use_val(t, n);
         self.use_val(i, n);
         let ptr = if mutable { Ptr::Mut } else { Ptr::Shared };
-        Ok(Op { k: OpK::P(Place::temp(t, Proj::Deref(ptr))), ty })
+        Ok(Op::place(Place::temp(t, Proj::Deref(ptr)), ty))
     }
 
     /// The result of call `n` to `def` (None: unknown callee) with input values `inputs`.
@@ -501,13 +502,13 @@ impl B<'_, '_> {
         let ctor = (res::class(r) == res::SELF_CTOR && chosen.is_none())
             || callee_def.is_some_and(|d| matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT));
         if ctor {
-            let mut vs = vec![];
+            let mut vs = SmallU32::default();
             for &a in &kids[1..] {
                 vs.push(self.val_node(a)?);
             }
             let rv = self.val_for(ty);
             self.def_val(rv, n);
-            for v in vs {
+            for &v in vs.as_slice() {
                 self.use_val(v, n);
                 self.flow_same(v, rv);
             }
@@ -515,11 +516,11 @@ impl B<'_, '_> {
         }
         if let Some(_d) = callee_def {
             let def = callee_def;
-            let mut vs = vec![];
+            let mut vs = SmallU32::default();
             for &a in &kids[1..] {
                 vs.push(self.arg_node(a)?);
             }
-            let rv = self.finish_call(n, ty, def, &vs, &[]);
+            let rv = self.finish_call(n, ty, def, vs.as_slice(), &[]);
             return Ok(Op::val(rv, ty));
         }
         // A call of a value: a closure by its kind, else the value itself (a fn pointer, `&dyn Fn`, a parameter).
@@ -552,11 +553,11 @@ impl B<'_, '_> {
         } else {
             (self.consume(c, callee), ALL)
         };
-        let mut vs = vec![];
+        let mut vs = SmallU32::default();
         for &a in &kids[1..] {
             vs.push(self.arg_node(a)?);
         }
-        let rv = self.finish_call(n, ty, None, &vs, &[(cv, bucket)]);
+        let rv = self.finish_call(n, ty, None, vs.as_slice(), &[(cv, bucket)]);
         Ok(Op::val(rv, ty))
     }
 
@@ -588,15 +589,16 @@ impl B<'_, '_> {
             _ => None,
         };
         let rv = match by_ref {
-            Some(m) => self.borrow(recv, m, m.then_some(n), kids[0], true),
+            Some(m) => self.borrow_expr(Some(kids[0]), recv, m, m.then_some(n), kids[0], true),
             None => self.consume(recv, kids[0]),
         };
-        let mut vs = vec![rv];
+        let mut vs = SmallU32::default();
+        vs.push(rv);
         for &a in &kids[2..] {
             vs.push(self.arg_node(a)?);
         }
         let def = self.tb.callee.get(&n).map(|c| c.0);
-        let r = self.finish_call(n, ty, def, &vs, &[]);
+        let r = self.finish_call(n, ty, def, vs.as_slice(), &[]);
         Ok(Op::val(r, ty))
     }
 
@@ -768,7 +770,7 @@ impl B<'_, '_> {
 
     fn aggregate(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let kd = self.kind(n);
-        let mut vs = vec![];
+        let mut vs = SmallU32::default();
         for (i, c) in self.kids(n).into_iter().enumerate() {
             match self.kind(c) {
                 // A struct literal's path.
@@ -785,11 +787,11 @@ impl B<'_, '_> {
                         }
                         self.use_root(p, c);
                         let r = self.val_for(o.ty);
-                        let (tops, inners) = self.place_slots(p);
-                        for s in tops {
+                        let slots = self.place_slots(p);
+                        for &s in slots.tops() {
                             self.edge(s, Ir::slot(r, TOP));
                         }
-                        for s in inners {
+                        for &s in slots.inners() {
                             self.edge(s, Ir::slot(r, INNER));
                         }
                         vs.push(r);
@@ -804,7 +806,7 @@ impl B<'_, '_> {
         }
         let r = self.val_for(ty);
         self.def_val(r, n);
-        for v in vs {
+        for &v in vs.as_slice() {
             self.use_val(v, n);
             self.flow_same(v, r);
         }
@@ -828,11 +830,14 @@ impl B<'_, '_> {
     pub fn closure(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let r = self.val_for(ty);
         self.def_val(r, n);
+        if self.closures.is_empty() {
+            return Ok(Op::val(r, ty));
+        }
         let Some(&ci) = self.closures.get(&n) else { return Ok(Op::val(r, ty)) };
         let tb = self.tb;
         for cap in &tb.closures[ci].caps {
             let Some((place, pty)) = self.cap_place(cap.var, &cap.projs) else { continue };
-            let o = Op { k: OpK::P(place), ty: if cap.place_ty != 0 { cap.place_ty } else { pty } };
+            let o = Op::place(place, if cap.place_ty != 0 { cap.place_ty } else { pty });
             let v = match cap.kind {
                 IMM => self.borrow(o, false, None, n, false),
                 UNIQUE => self.borrow(o, true, None, n, false),
@@ -844,6 +849,197 @@ impl B<'_, '_> {
             self.flow_same(v, r);
         }
         Ok(Op::val(r, ty))
+    }
+
+    /// Whether borrowing expression `n` (`&n` or `&mut n`, of type `ty`) is rvalue-promoted to `'static` by rustc.
+    pub fn is_promotable(&mut self, n: u32, mutable: bool, ty: u32) -> bool {
+        let mut c = n;
+        while self.kind(c) == k::E_PAREN {
+            match self.kids(c).first() {
+                Some(&x) => c = x,
+                None => return false,
+            }
+        }
+        if mutable {
+            // `&mut` is only promoted for empty arrays (`&mut []`, `&mut [_; 0]`) or explicit `const { .. }`.
+            return match self.kind(c) {
+                k::E_ARRAY => self.kids(c).is_empty(),
+                k::E_REPEAT => self.cx.tys.array_len(ty) == Some(0),
+                k::E_BLOCK => self.fl(c) & k::F_CONST != 0,
+                k::E_MACRO | k::E_BUILTIN | k::E_INFER => true,
+                _ => false,
+            };
+        }
+        self.promotable_expr(c, true, 0)
+    }
+
+    /// Whether `t` is an ADT that directly implements `Drop` (including `Box`) or is `UnsafeCell`.
+    fn adt_blocks_promotion(&self, t: u32) -> bool {
+        let e = self.cx.tys.ent(t);
+        e[0] == tk::ADT
+            && (e[1] == self.cx.tys.boxed
+                || self.drop_cache.all_drop_adts.contains_key(&e[1])
+                || self.drop_cache.unsafe_cell == Some(e[1]))
+    }
+
+    fn is_promotable_fn(&mut self, d: u32) -> bool {
+        if let Some(&b) = self.drop_cache.promotable_fn.get(&d) {
+            return b;
+        }
+        let b = self.drop_cache.sym_promotable.is_some_and(|sym| {
+            let node = self.cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+            node != u32::MAX && self.cx.ar.has_attr(node, sym)
+        });
+        self.drop_cache.promotable_fn.insert(d, b);
+        b
+    }
+
+    fn promotable_expr(&mut self, n: u32, top: bool, depth: u32) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        if !top
+            && self.has_adj.get(n as usize).copied().unwrap_or(false)
+            && let Some(a) = self.tb.adj.get(&n)
+        {
+            let shared = self.cx.tys.kind(self.nty(n)) == tk::REF;
+            let mut derefs = 0u32;
+            for x in a {
+                match x {
+                    Adj::Reify | Adj::Unsize => {}
+                    Adj::Deref { overloaded: false } if shared => derefs += 1,
+                    Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
+                    _ => return false,
+                }
+            }
+            if derefs != 0 {
+                return false;
+            }
+        }
+        let kd = self.kind(n);
+        let fl = self.fl(n);
+        let kids = self.kids(n);
+        match kd {
+            k::E_LIT | k::E_INFER | k::E_MACRO | k::E_BUILTIN => true,
+            k::E_BLOCK => fl & k::F_CONST != 0,
+            k::E_PAREN => kids.first().is_some_and(|&c| self.promotable_expr(c, top, depth + 1)),
+            k::E_REF => {
+                if fl & k::F_REF_RAW != 0 {
+                    return false;
+                }
+                let Some(&c) = kids.first() else { return false };
+                if fl & k::F_REF_MUT != 0 {
+                    self.is_promotable(c, true, self.nty(c))
+                } else {
+                    self.promotable_expr(c, false, depth + 1)
+                }
+            }
+            k::E_PATH => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) == res::LOCAL {
+                    return false;
+                }
+                if self.adt_blocks_promotion(self.nty(n)) {
+                    return false;
+                }
+                if let Some(&(d, _)) = self.tb.callee.get(&n) {
+                    return matches!(
+                        self.cx.w.kind(d),
+                        dk::CONST
+                            | dk::ASSOC_CONST
+                            | dk::CONST_PARAM
+                            | dk::STRUCT
+                            | dk::VARIANT
+                            | dk::FN
+                            | dk::ASSOC_FN
+                    );
+                }
+                match res::class(r) {
+                    res::DEF => {
+                        let d = res::payload(r);
+                        matches!(
+                            self.cx.w.kind(d),
+                            dk::CONST
+                                | dk::ASSOC_CONST
+                                | dk::CONST_PARAM
+                                | dk::STRUCT
+                                | dk::VARIANT
+                                | dk::FN
+                                | dk::ASSOC_FN
+                        ) || self.tb.body.rest[n as usize] != 0
+                    }
+                    res::SELF_CTOR => true,
+                    res::PRIM | res::SELF_TY_PARAM | res::SELF_TY_ALIAS => self.tb.body.rest[n as usize] != 0,
+                    _ => false,
+                }
+            }
+            k::E_ARRAY => kids.is_empty() || kids.iter().all(|&c| self.promotable_expr(c, false, depth + 1)),
+            k::E_REPEAT => {
+                self.cx.tys.array_len(self.nty(n)) == Some(0)
+                    || kids.first().is_some_and(|&c| self.promotable_expr(c, false, depth + 1))
+            }
+            k::E_TUPLE | k::E_RANGE => kids.iter().all(|&c| self.promotable_expr(c, false, depth + 1)),
+            k::E_FIELD_INIT => {
+                if let Some(&c) = kids.first() {
+                    self.promotable_expr(c, false, depth + 1)
+                } else {
+                    res::class(self.tb.body.res[n as usize]) != res::LOCAL
+                }
+            }
+            k::E_STRUCT => {
+                !self.adt_blocks_promotion(self.nty(n))
+                    && kids[1..].iter().all(|&c| self.promotable_expr(c, false, depth + 1))
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD => kids.first().is_some_and(|&c| {
+                !self.adt_blocks_promotion(self.nty(c)) && self.promotable_expr(c, false, depth + 1)
+            }),
+            k::E_INDEX => {
+                kids.len() >= 2
+                    && self.promotable_expr(kids[0], false, depth + 1)
+                    && self.promotable_expr(kids[1], false, depth + 1)
+            }
+            k::E_CAST => kids.first().is_some_and(|&c| self.promotable_expr(c, false, depth + 1)),
+            k::E_UNARY => {
+                fl & 3 != k::U_DEREF && kids.first().is_some_and(|&c| self.promotable_expr(c, false, depth + 1))
+            }
+            k::E_BINARY => {
+                let op = fl & k::F_OP_MASK;
+                !matches!(op, k::B_DIV | k::B_REM | k::B_AND | k::B_OR)
+                    && kids.iter().all(|&c| {
+                        matches!(
+                            self.cx.tys.kind(self.nty(c)),
+                            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR
+                        ) && self.promotable_expr(c, false, depth + 1)
+                    })
+            }
+            k::E_CALL => {
+                let Some(&callee) = kids.first() else { return false };
+                if self.adt_blocks_promotion(self.nty(n)) {
+                    return false;
+                }
+                let r = self.tb.body.res[callee as usize];
+                let chosen = self.tb.callee.get(&callee).or_else(|| self.tb.callee.get(&n)).map(|c| c.0);
+                let def = chosen.or_else(|| {
+                    (res::class(r) == res::DEF && self.tb.body.rest[callee as usize] == 0).then(|| res::payload(r))
+                });
+                let ok_callee = (res::class(r) == res::SELF_CTOR && chosen.is_none())
+                    || def.is_some_and(|d| {
+                        matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
+                            || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN) && self.is_promotable_fn(d))
+                    });
+                ok_callee && kids[1..].iter().all(|&c| self.promotable_expr(c, false, depth + 1))
+            }
+            k::E_METHOD => {
+                if self.adt_blocks_promotion(self.nty(n)) {
+                    return false;
+                }
+                let ok_callee = self.tb.callee.get(&n).is_some_and(|&(d, _)| self.is_promotable_fn(d));
+                ok_callee
+                    && kids.first().is_some_and(|&c| self.promotable_expr(c, false, depth + 1))
+                    && kids.get(2..).is_none_or(|a| a.iter().all(|&c| self.promotable_expr(c, false, depth + 1)))
+            }
+            _ => false,
+        }
     }
 
     /// The place a capture names: the local `var` and the projections, derefs typed along the way.

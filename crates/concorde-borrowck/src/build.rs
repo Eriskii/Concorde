@@ -12,8 +12,94 @@ use crate::sig::{ALL, INNER, TOP};
 use crate::tyq::Copyness;
 use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
+
+/// Small inline-up-to-8 `u32` list (zero heap allocation for typical calls, blocks, match arms, patterns).
+#[derive(Default)]
+pub(crate) struct SmallU32 {
+    n: u32,
+    inline: [u32; 8],
+    more: Vec<u32>,
+}
+
+impl SmallU32 {
+    #[inline]
+    pub fn push(&mut self, x: u32) {
+        let n = self.n as usize;
+        if n < 8 {
+            self.inline[n] = x;
+        } else {
+            if n == 8 {
+                self.more.reserve(16);
+                self.more.extend_from_slice(&self.inline);
+            }
+            self.more.push(x);
+        }
+        self.n += 1;
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        let n = self.n as usize;
+        if n <= 8 { &self.inline[..n] } else { &self.more }
+    }
+}
+
+impl std::ops::Deref for SmallU32 {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+/// Inline loan source slots for a place (at most 2 per bucket; zero heap allocation).
+#[derive(Clone, Copy)]
+pub(crate) struct Slots {
+    pub top: [u32; 2],
+    pub n_top: u8,
+    pub inner: [u32; 2],
+    pub n_inner: u8,
+}
+
+impl Slots {
+    #[inline]
+    pub fn tops(&self) -> &[u32] {
+        &self.top[..self.n_top as usize]
+    }
+    #[inline]
+    pub fn inners(&self) -> &[u32] {
+        &self.inner[..self.n_inner as usize]
+    }
+}
+
+/// Per-worker cached facts for `E0509` and temporary `E0515` promotion checks (populated once per worker).
+#[derive(Default)]
+pub struct DropCache {
+    pub ready: bool,
+    /// Every ADT def with a `Drop` impl (excluding `Box`).
+    pub all_drop_adts: FxMap<u32, ()>,
+    /// `core::cell::UnsafeCell` def if present (interior mutability blocks rvalue promotion).
+    pub unsafe_cell: Option<u32>,
+    /// Symbol id of `"rustc_promotable"` in `Facts::syms` if present.
+    pub sym_promotable: Option<u32>,
+    /// Memoized `fn def -> has #[rustc_promotable]`.
+    pub promotable_fn: FxMap<u32, bool>,
+}
+
+impl DropCache {
+    pub fn ensure(&mut self, cx: &Cx<'_>) {
+        if self.ready {
+            return;
+        }
+        self.all_drop_adts = crate::tyq::all_drop_adts(cx.w, cx.tys.ents, cx.tys.boxed);
+        self.unsafe_cell = cx.f.def("core::cell::UnsafeCell");
+        self.sym_promotable = cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32);
+        self.ready = true;
+    }
+}
 
 /// An evaluated expression before it is consumed: a place, a value (its value id, or NONE when it carries no loans),
 /// or nothing; with its type (0 when not known).
@@ -27,14 +113,22 @@ pub enum OpK {
 pub struct Op {
     pub k: OpK,
     pub ty: u32,
+    /// For a `Place` rooted at `Root::Temp`, the type of the temporary root (0 if none / local).
+    pub root_ty: u32,
 }
 
 impl Op {
     pub fn none() -> Op {
-        Op { k: OpK::V(NONE), ty: 0 }
+        Op { k: OpK::V(NONE), ty: 0, root_ty: 0 }
     }
     pub fn val(v: u32, ty: u32) -> Op {
-        Op { k: OpK::V(v), ty }
+        Op { k: OpK::V(v), ty, root_ty: 0 }
+    }
+    pub fn place(p: Place, ty: u32) -> Op {
+        Op { k: OpK::P(p), ty, root_ty: 0 }
+    }
+    pub fn place_root(p: Place, ty: u32, root_ty: u32) -> Op {
+        Op { k: OpK::P(p), ty, root_ty }
     }
 }
 
@@ -59,11 +153,13 @@ pub(crate) struct B<'a, 'c> {
     /// By type id, across bodies: 0 not known, 1 no, 2 yes (`carries`; `is_copy` of types without parameters).
     pub carry_dense: &'c mut Vec<u8>,
     pub copy_dense: &'c mut Vec<u8>,
+    pub drop_cache: &'c mut DropCache,
     pub env: &'a [Clause],
+    /// Whether this body is a function or method (temporary `E0515` applies; not `const`/`static` items).
+    pub is_fn_body: bool,
     /// The current block (a block without predecessors once the code is unreachable).
     pub cur: u32,
     pub reachable: bool,
-    /// Body node of a binding -> its local.
     /// Body node of a binding -> its local (NONE: none yet).
     pub local_of: Vec<u32>,
     /// Per body node: it has adjustments (a lookup in `TypedBody::adj` only then).
@@ -87,29 +183,43 @@ pub type Gave = &'static str;
 
 pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec<crate::Error>, Gave> {
     sc.ir.clear();
+    sc.drop_cache.ensure(cx);
     let env: &[Clause] = match cx.w.env_of.get(&tb.def) {
         Some(&i) => cx.w.envs.get(i as usize).map_or(&[], |v| v.as_slice()),
         None => &[],
     };
     let krate = cx.f.krate.get(tb.def as usize).copied().unwrap_or(0);
     let edition_2024 = cx.f.crate_edition.get(krate as usize).is_some_and(|&e| e >= 2024);
+    let is_fn_body = matches!(cx.w.kind(tb.def), dk::FN | dk::ASSOC_FN);
     // (The `carries` memo holds across bodies: it does not depend on the param env.)
-    sc.copy.clear();
+    if !sc.copy.is_empty() {
+        sc.copy.clear();
+    }
     let mut keep = std::mem::take(&mut sc.keep);
     keep.local_of.clear();
     keep.local_of.resize(tb.body.len(), NONE);
     keep.scope_locals.clear();
     keep.scope_marks.clear();
+    keep.exits.clear();
+    keep.pending.clear();
     keep.has_adj.clear();
-    keep.has_adj.resize(tb.body.len(), false);
-    for &n in tb.adj.keys() {
-        if let Some(x) = keep.has_adj.get_mut(n as usize) {
-            *x = true;
+    if !tb.adj.is_empty() {
+        keep.has_adj.resize(tb.body.len(), false);
+        for &n in tb.adj.keys() {
+            if let Some(x) = keep.has_adj.get_mut(n as usize) {
+                *x = true;
+            }
         }
     }
-    keep.path_ix.clear();
-    keep.closures.clear();
-    keep.closures.extend(tb.closures.iter().enumerate().map(|(i, c)| (c.node, i)));
+    if !keep.path_ix.is_empty() {
+        keep.path_ix.clear();
+    }
+    if !keep.closures.is_empty() {
+        keep.closures.clear();
+    }
+    if !tb.closures.is_empty() {
+        keep.closures.extend(tb.closures.iter().enumerate().map(|(i, c)| (c.node, i)));
+    }
     let mut b = B {
         cx,
         tb,
@@ -119,16 +229,18 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         copy_memo: &mut sc.copy,
         carry_dense: &mut sc.carry_dense,
         copy_dense: &mut sc.copy_dense,
+        drop_cache: &mut sc.drop_cache,
         env,
+        is_fn_body,
         cur: 0,
         reachable: true,
         local_of: std::mem::take(&mut keep.local_of),
         has_adj: std::mem::take(&mut keep.has_adj),
         scope_locals: std::mem::take(&mut keep.scope_locals),
         scope_marks: std::mem::take(&mut keep.scope_marks),
-        exits: vec![],
+        exits: std::mem::take(&mut keep.exits),
         path_ix: std::mem::take(&mut keep.path_ix),
-        pending: vec![],
+        pending: std::mem::take(&mut keep.pending),
         errors: vec![],
         closures: std::mem::take(&mut keep.closures),
         edition_2024,
@@ -140,7 +252,9 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
     keep.has_adj = std::mem::take(&mut b.has_adj);
     keep.scope_locals = std::mem::take(&mut b.scope_locals);
     keep.scope_marks = std::mem::take(&mut b.scope_marks);
+    keep.exits = std::mem::take(&mut b.exits);
     keep.path_ix = std::mem::take(&mut b.path_ix);
+    keep.pending = std::mem::take(&mut b.pending);
     keep.closures = std::mem::take(&mut b.closures);
     sc.keep = keep;
     r.map(|_| errors)
@@ -151,6 +265,8 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
 pub struct Keep {
     pub scope_locals: Vec<u32>,
     pub scope_marks: Vec<usize>,
+    pub(crate) exits: Vec<Exit>,
+    pub pending: Vec<(u32, u32)>,
     pub local_of: Vec<u32>,
     pub has_adj: Vec<bool>,
     pub path_ix: FxMap<Place, u32>,
@@ -324,10 +440,17 @@ impl B<'_, '_> {
         let l = self.ir.locals.len() as u32;
         let path = self.ir.paths.len() as u32;
         self.ir.paths.push(Place::local(l));
-        self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false });
+        self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false, temp: false });
         if (node as usize) < self.local_of.len() {
             self.local_of[node as usize] = l;
         }
+        l
+    }
+
+    /// Temporary local for a non-promoted rvalue borrow (no value/move-path overhead; checked for E0515 only).
+    pub fn add_temp_local(&mut self, ty: u32) -> u32 {
+        let l = self.ir.locals.len() as u32;
+        self.ir.locals.push(Local { node: NONE, mutable: true, val: NONE, path: NONE, ty, param: false, moved: false, temp: true });
         l
     }
 
@@ -349,12 +472,12 @@ impl B<'_, '_> {
         i
     }
 
-    /// The move path of `p` when it is one (a local through fields and box derefs).
+    /// The move path of `p` when it is one (a local through fields, box derefs, and constant-index array elements).
     pub fn path_of(&mut self, p: &Place) -> Option<u32> {
         if !matches!(p.root, Root::Local(_)) {
             return None;
         }
-        if !p.projs.iter().all(|x| matches!(x, Proj::Field(_) | Proj::Deref(Ptr::Box))) {
+        if !p.projs.iter().all(|x| x.in_move_path()) {
             return None;
         }
         if p.projs.is_empty()
@@ -366,8 +489,8 @@ impl B<'_, '_> {
             return Some(i);
         }
         let i = self.ir.paths.len() as u32;
-        self.ir.paths.push(p.clone());
-        self.path_ix.insert(p.clone(), i);
+        self.ir.paths.push(*p);
+        self.path_ix.insert(*p, i);
         Some(i)
     }
 
@@ -381,16 +504,16 @@ impl B<'_, '_> {
     }
 
     /// The slots the value at place `p` holds its loans in: `(top sources, inner sources)`.
-    pub fn place_slots(&self, p: &Place) -> (Vec<u32>, Vec<u32>) {
+    pub(crate) fn place_slots(&self, p: &Place) -> Slots {
         let v = self.root_val(p);
         if v == NONE {
-            return (vec![], vec![]);
+            return Slots { top: [0; 2], n_top: 0, inner: [0; 2], n_inner: 0 };
         }
         let (t, i) = (Ir::slot(v, TOP), Ir::slot(v, INNER));
         match p.projs.iter().position(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. }))) {
-            None => (vec![t], vec![i]),
-            Some(0) => (vec![i], vec![i]),
-            Some(_) => (vec![t, i], vec![t, i]),
+            None => Slots { top: [t, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
+            Some(0) => Slots { top: [i, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
+            Some(_) => Slots { top: [t, i], n_top: 2, inner: [t, i], n_inner: 2 },
         }
     }
 
@@ -406,12 +529,12 @@ impl B<'_, '_> {
     pub fn consume(&mut self, o: Op, node: u32) -> u32 {
         match o.k {
             OpK::V(v) => v,
-            OpK::P(p) => self.read_place(&p, o.ty, node, true),
+            OpK::P(p) => self.read_place(&p, o.ty, o.root_ty, node, true),
         }
     }
 
     /// Reads place `p` of type `ty` into a new value (moving it out when `ty` is not `Copy` and `may_move`).
-    pub fn read_place(&mut self, p: &Place, ty: u32, node: u32, may_move: bool) -> u32 {
+    pub fn read_place(&mut self, p: &Place, ty: u32, root_ty: u32, node: u32, may_move: bool) -> u32 {
         let moves = may_move && ty != 0 && !self.is_copy(ty);
         let v = self.val_for(ty);
         self.def_val(v, node);
@@ -425,52 +548,155 @@ impl B<'_, '_> {
                 }
             }
         }
-        if moves && (p.through_ptr() || matches!(p.root, Root::Temp(_)) && !p.projs.is_empty()) {
-            self.move_out_of_ref(p, node);
+        if moves && !p.projs.is_empty() {
+            self.check_illegal_move(p, root_ty, node);
         }
         self.use_root(p, node);
         if v != NONE {
-            let (tops, inners) = self.place_slots(p);
-            for s in tops {
+            let slots = self.place_slots(p);
+            for &s in slots.tops() {
                 self.edge(s, Ir::slot(v, TOP));
             }
-            for s in inners {
+            for &s in slots.inners() {
                 self.edge(s, Ir::slot(v, INNER));
             }
         }
         v
     }
 
-    /// E0507: a move out of data behind a reference (or a smart pointer's deref) is an error; reported only when
-    /// the place is plainly behind a reference the walk saw.
-    fn move_out_of_ref(&mut self, p: &Place, node: u32) {
-        if p.projs.iter().any(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut))) {
-            // Out of an element of a slice or array (behind the reference): E0508; else E0507.
+    /// E0507 / E0508 / E0509: illegal non-`Copy` move out of a reference, array/slice by index, or `Drop` type.
+    fn check_illegal_move(&mut self, p: &Place, root_ty: u32, node: u32) {
+        let last_ptr = p.projs.iter().rev().find_map(|x| match x {
+            Proj::Deref(Ptr::Raw { .. }) => Some(Ptr::Raw { mutable: false }),
+            Proj::Deref(Ptr::Shared) => Some(Ptr::Shared),
+            Proj::Deref(Ptr::Mut) => Some(Ptr::Mut),
+            _ => None,
+        });
+        if matches!(last_ptr, Some(Ptr::Raw { .. })) {
+            return;
+        }
+        let subject = match p.root {
+            Root::Local(l) => self.ir.locals[l as usize].node,
+            _ => NONE,
+        };
+        if matches!(last_ptr, Some(Ptr::Shared | Ptr::Mut)) {
             let elem = p.projs.iter().rev().find(|x| !matches!(x, Proj::Field(_)));
-            let code = if matches!(elem, Some(Proj::Index | Proj::Elem { .. } | Proj::Sub { .. })) { 508 } else { 507 };
-            let subject = match p.root {
-                Root::Local(l) => self.ir.locals[l as usize].node,
-                _ => NONE,
+            let (code, msg) = if matches!(elem, Some(Proj::Index | Proj::Elem { .. } | Proj::Sub { .. })) {
+                (508, "cannot move out of type, a non-copy array")
+            } else {
+                (507, "cannot move out of a value which is behind a reference")
             };
+            self.errors.push(crate::Error { code, node, msg: msg.into(), subject });
+            return;
+        }
+        // Moving out of an owned array/slice (or `Box<[T]>`) via runtime index `arr[i]`: E0508.
+        if p.projs.iter().any(|x| matches!(x, Proj::Index)) {
             self.errors.push(crate::Error {
-                code,
+                code: 508,
                 node,
-                msg: "cannot move out of a value which is behind a reference".into(),
+                msg: "cannot move out of type, a non-copy array".into(),
                 subject,
             });
+            return;
+        }
+        // Moving a projected field/element out of an ADT implementing `Drop` (excluding `Box<T>`): E0509.
+        self.check_move_out_of_drop(p, root_ty, node, subject);
+    }
+
+    fn check_move_out_of_drop(&mut self, p: &Place, root_ty: u32, node: u32, subject: u32) {
+        let mut t = match p.root {
+            Root::Local(l) => self.ir.locals[l as usize].ty,
+            Root::Temp(_) => root_ty,
+            Root::Other => return,
+        };
+        let mut last_adt_args: u32 = 0;
+        for &proj in p.projs.iter() {
+            if !self.cx.tys.ok(t) {
+                return;
+            }
+            let mut e = self.cx.tys.ent(t);
+            if e[0] == tk::PARAM && last_adt_args != 0 {
+                let args = self.cx.tys.list(last_adt_args);
+                if let Some(&sub) = args.get(e[1] as usize)
+                    && sub & concorde_ty::consts::CONST_TAG == 0
+                    && self.cx.tys.ok(sub)
+                {
+                    t = sub;
+                    e = self.cx.tys.ent(t);
+                } else {
+                    return;
+                }
+            }
+            if e[0] == tk::ADT && self.drop_cache.all_drop_adts.contains_key(&e[1]) {
+                self.errors.push(crate::Error {
+                    code: 509,
+                    node,
+                    msg: "cannot move out of type which implements the `Drop` trait".into(),
+                    subject,
+                });
+                return;
+            }
+            match proj {
+                Proj::Deref(Ptr::Box) => {
+                    t = self.cx.tys.pointee(t).unwrap_or(0);
+                    last_adt_args = 0;
+                }
+                Proj::Deref(_) => return,
+                Proj::Field(idx) => match e[0] {
+                    tk::TUPLE => {
+                        t = self.cx.tys.list(e[1]).get(idx as usize).copied().unwrap_or(0);
+                        last_adt_args = 0;
+                    }
+                    tk::ADT if self.cx.w.kind(e[1]) == dk::STRUCT && idx < 0x3FFF_FFFF => {
+                        last_adt_args = e[2];
+                        t = self
+                            .cx
+                            .f
+                            .fields
+                            .get(&e[1])
+                            .and_then(|fs| fs.get(idx as usize))
+                            .and_then(|&fd| self.cx.w.ty_of.get(fd as usize).copied())
+                            .unwrap_or(0);
+                    }
+                    _ => return,
+                },
+                Proj::Elem { .. } => {
+                    t = if matches!(e[0], tk::ARRAY | tk::SLICE) { e[1] } else { 0 };
+                    last_adt_args = 0;
+                }
+                Proj::Index | Proj::Sub { .. } => return,
+            }
         }
     }
 
     /// Borrows `o` (shared or mutable; `two_phase` reserves until the call `call` activates it). Returns the
     /// reference's value.
     pub fn borrow(&mut self, o: Op, mutable: bool, two_phase: Option<u32>, node: u32, check_mut: bool) -> u32 {
+        self.borrow_expr(None, o, mutable, two_phase, node, check_mut)
+    }
+
+    /// Borrows `o` coming from AST expression `expr_node`: like `borrow`, and for non-promoted temporaries in a
+    /// function returning a loan-carrying type, creates a scoped temporary local so returning it reports `E0515`.
+    pub fn borrow_expr(
+        &mut self,
+        expr_node: Option<u32>,
+        o: Op,
+        mutable: bool,
+        two_phase: Option<u32>,
+        node: u32,
+        check_mut: bool,
+    ) -> u32 {
         let t = self.new_val();
         // The reference is made before the loan comes into scope, so the loan's region starts with it.
         self.def_val(t, node);
+        let track_temp = self.is_fn_body && self.ir.ret_val != NONE;
         match o.k {
             OpK::V(v) => {
                 // A borrow of a temporary: the reference holds what the value holds.
                 self.flow(v, ALL, t, INNER);
+                if track_temp && let Some(c) = expr_node && !self.is_promotable(c, mutable, o.ty) {
+                    self.add_temp_loan(o.ty, mutable, two_phase, node, t);
+                }
             }
             OpK::P(p) => {
                 // A borrow of data behind a shared reference or a raw pointer takes no loan (rustc's
@@ -507,6 +733,13 @@ impl B<'_, '_> {
                     if let Some(call) = two_phase {
                         self.pending.push((loan, call));
                     }
+                } else if track_temp
+                    && matches!(p.root, Root::Temp(_))
+                    && !p.through_ptr()
+                    && let Some(c) = expr_node
+                    && !self.is_promotable(c, mutable, o.ty)
+                {
+                    self.add_temp_loan(o.ty, mutable, two_phase, node, t);
                 }
                 // A borrow uses the local (its regions must be live where the reference is made).
                 self.use_root(&p, node);
@@ -516,43 +749,62 @@ impl B<'_, '_> {
         t
     }
 
+    fn add_temp_loan(&mut self, ty: u32, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
+        let tmp = self.add_temp_local(ty);
+        self.declare(tmp);
+        let id = self.place_id(&Place::local(tmp));
+        let loan = self.ir.loans.len() as u32;
+        self.ir.loans.push(Loan {
+            place: id,
+            mutable,
+            two_phase: two_phase.is_some(),
+            node,
+            slot: Ir::slot(t, TOP),
+        });
+        self.pt(op::LOAN, loan, 0, node);
+        if let Some(call) = two_phase {
+            self.pending.push((loan, call));
+        }
+    }
+
     /// What a new reference `t` to place `p` holds: a borrow of owned data holds the data's loans; a reborrow
     /// through references holds the regions of its supporting prefixes (NLL): the references dereferenced, from the
     /// last one back, stopping after the first shared one. A mutable borrow writes back into where the data's regions
     /// live (invariance).
     fn reborrow_flows(&mut self, p: &Place, t: u32, mutable: bool) {
-        let derefs: Vec<usize> = p
-            .projs
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })))
-            .map(|(i, _)| i)
-            .collect();
-        let Some(&last) = derefs.last() else {
+        let mut derefs = [0usize; MAX_PROJS];
+        let mut n_derefs = 0usize;
+        for (i, x) in p.projs.iter().enumerate() {
+            if matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })) {
+                derefs[n_derefs] = i;
+                n_derefs += 1;
+            }
+        }
+        if n_derefs == 0 {
             let v = self.root_val(p);
             self.flow(v, ALL, t, INNER);
             if mutable {
                 self.flow(t, INNER, v, ALL);
             }
             return;
-        };
-        let at = |d: usize| p.prefix(d);
-        let (tops, inners) = self.place_slots(&at(last));
-        for &s in &tops {
+        }
+        let last = derefs[n_derefs - 1];
+        let slots = self.place_slots(&p.prefix(last));
+        for &s in slots.tops() {
             self.edge(s, Ir::slot(t, TOP));
         }
-        for &s in &inners {
+        for &s in slots.inners() {
             self.edge(s, Ir::slot(t, INNER));
             if mutable {
                 self.edge(Ir::slot(t, INNER), s);
             }
         }
-        for &d in derefs.iter().rev() {
+        for &d in derefs[..n_derefs].iter().rev() {
             if matches!(p.projs[d], Proj::Deref(Ptr::Shared)) {
                 break;
             }
-            let (tops, _) = self.place_slots(&at(d));
-            for s in tops {
+            let slots = self.place_slots(&p.prefix(d));
+            for &s in slots.tops() {
                 self.edge(s, Ir::slot(t, TOP));
             }
         }
@@ -722,7 +974,7 @@ impl B<'_, '_> {
         let path = self.ir.locals[tmp as usize].path;
         self.pt(op::INIT, path, 0, p);
         let place = Place::local(tmp);
-        self.bind_pat(pat, Op { k: OpK::P(place), ty }, true)?;
+        self.bind_pat(pat, Op::place(place, ty), true)?;
         Ok(())
     }
 }

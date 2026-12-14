@@ -206,8 +206,10 @@ fn begin_run(
     it.set_run(lim.wide, n);
     let mut b = sub.begin(ctx, it)?;
     let g = Prep { input, l: &l, lim, pp, dead };
-    sub.fit(ctx, it, &mut b, &fuel::PREP_A)?;
-    g.prep_a(ctx, &b)?;
+    sub.fit(ctx, it, &mut b, &fuel::PREP_INIT)?;
+    g.prep_init(ctx, &b)?;
+    sub.fit(ctx, it, &mut b, &fuel::PREP_CLASSIFY)?;
+    g.prep_classify(ctx, &b)?;
     sub.fit(ctx, it, &mut b, &fuel::PREP_B)?;
     g.prep_b(ctx, &b)?;
     for round in 0..INST_ROUNDS {
@@ -236,10 +238,10 @@ struct Prep<'a> {
 }
 
 impl Prep<'_> {
-    /// The preparation (`fuel::PREP_A`): the interner's tables, the maps of paths and defs, attributes, generics
-    /// info, and the W, parameter and owner nodes.
-    fn prep_a(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
-        let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
+    /// The preparation init (`fuel::PREP_INIT`): the interner's tables, the maps of paths and defs, attributes, and
+    /// generics info.
+    fn prep_init(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, pp) = (self.input, self.l, self.pp);
         let (r, a, n, it) = (input.res, input.arena, input.n_nodes, &l.interner);
         l.interner.encode_init(ctx, b)?;
         ops::encode_fill_u32(ctx, b, &l.wpos, n, NONE)?;
@@ -282,7 +284,15 @@ impl Prep<'_> {
             b.set_bytes(5, &pp);
             it.bind_fuel(b, "ty_gen_info");
         });
-        // ---- W nodes, parameter nodes, owner nodes ----
+        Ok(())
+    }
+
+    /// Node classification (`fuel::PREP_CLASSIFY`): the W, parameter and owner nodes (split from `PREP_INIT` so a wide
+    /// run does not combine `ty_classify`'s `WALK + FLAT` cap with `ty_insert`/`ty_attrs`/`ty_gen_info`'s `FLAT` caps
+    /// in one command buffer).
+    fn prep_classify(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
+        let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
+        let (a, n, it) = (input.arena, input.n_nodes, &l.interner);
         let wflag = ctx.scratch::<u32>(b, n)?;
         let pflag = ctx.scratch::<u32>(b, n)?;
         let oflag = ctx.scratch::<u32>(b, n)?;

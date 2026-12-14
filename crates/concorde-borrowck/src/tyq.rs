@@ -97,12 +97,35 @@ pub struct Tys<'a> {
 pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> FxMap<u32, ()> {
     let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
     let mut m: FxMap<u32, ()> = FxMap::default();
+    if drop == 0 || drop == u32::MAX {
+        return m;
+    }
     for r in &w.impls {
         if r.trait_def != drop || r.self_ty as usize >= ents.len() {
             continue;
         }
         let e = ents[r.self_ty as usize];
         if e[0] == tk::ADT && lifetimes.contains_key(&e[1]) {
+            m.insert(e[1], ());
+        }
+    }
+    m
+}
+
+/// All ADTs with a `Drop` impl (excluding `boxed` = `Box<T, A>`, whose contents may be moved out): moving a projection
+/// out of a value of one of these is `E0509`, and values of these types are not implicitly rvalue-promoted.
+pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()> {
+    let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
+    let mut m: FxMap<u32, ()> = FxMap::default();
+    if drop == 0 || drop == u32::MAX {
+        return m;
+    }
+    for r in &w.impls {
+        if r.trait_def != drop || r.self_ty as usize >= ents.len() {
+            continue;
+        }
+        let e = ents[r.self_ty as usize];
+        if e[0] == tk::ADT && e[1] != boxed {
             m.insert(e[1], ());
         }
     }
@@ -308,8 +331,9 @@ impl Tys<'_> {
         for &i in impls {
             let r = &self.w.impls[i as usize];
             let self_args = self.list(self.ents[r.self_ty as usize][2]);
-            // Impl parameter index -> the self type's argument position it stands at.
-            let mut at: FxMap<u32, usize> = FxMap::default();
+            // Impl parameter index -> the self type's argument position it stands at (inline for <= 16 params).
+            let mut at_inline = [(0u32, 0usize); 16];
+            let mut n_at = 0usize;
             let mut fits = self_args.len() == args.len();
             for (j, &a) in self_args.iter().enumerate() {
                 if !fits {
@@ -320,7 +344,13 @@ impl Tys<'_> {
                 }
                 match self.ents.get(a as usize).map(|x| x[0]) {
                     Some(tk::PARAM) => {
-                        at.insert(self.ents[a as usize][1], j);
+                        let p = self.ents[a as usize][1];
+                        if let Some(slot) = at_inline[..n_at].iter_mut().find(|x| x.0 == p) {
+                            slot.1 = j;
+                        } else if n_at < at_inline.len() {
+                            at_inline[n_at] = (p, j);
+                            n_at += 1;
+                        }
                     }
                     // A concrete argument must be the type's own (`impl Copy for Foo<u8>`).
                     Some(_) => fits = args[j] == a,
@@ -342,7 +372,15 @@ impl Tys<'_> {
                 if se[0] != tk::PARAM {
                     continue;
                 }
-                if let Some(&j) = at.get(&se[1])
+                let pos = at_inline[..n_at].iter().find(|x| x.0 == se[1]).map(|x| x.1).or_else(|| {
+                    (self_args.len() > at_inline.len()).then(|| {
+                        self_args.iter().rposition(|&a| {
+                            a & CONST_TAG == 0
+                                && self.ents.get(a as usize).is_some_and(|x| x[0] == tk::PARAM && x[1] == se[1])
+                        })
+                    })?
+                });
+                if let Some(j) = pos
                     && let Some(&a) = args.get(j)
                     && a & CONST_TAG == 0
                     && self.copy_d(a, env, memo, depth + 1) == Copyness::No

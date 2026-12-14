@@ -333,7 +333,23 @@ impl Expander {
         if a.payload[i] != NONE {
             r.map.entry((cr, a.payload[i])).or_default().push(i as u32);
         } else if let Some(seg) = a.children(i).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
-            r.plain.entry((cr, a.payload[seg])).or_default().push(i as u32);
+            let mut name = a.payload[seg];
+            // `use ext::submod::{self, ..}` imports `submod` (the parent `USE_TREE`'s last segment), not `self`.
+            if name == concorde_lex::sym::KW_SELF_LOWER {
+                let mut p = a.parent[i];
+                let mut steps = 0;
+                while p != NONE && a.kind(p as usize) == USE_TREE && steps < 64 {
+                    if let Some(ps) = a.children(p as usize).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
+                        name = a.payload[ps];
+                        break;
+                    }
+                    p = a.parent[p as usize];
+                    steps += 1;
+                }
+            }
+            if name != concorde_lex::sym::KW_SELF_LOWER {
+                r.plain.entry((cr, name)).or_default().push(i as u32);
+            }
         }
     }
 
@@ -388,9 +404,14 @@ impl Expander {
     }
 
     /// The crate a path of several segments starts in: `$crate`'s (by hygiene), this crate for `crate`, `self`,
-    /// `super`, a dependency or a crate of that name; `None` for a module path.
+    /// `super`, a dependency or a crate of that name, an `extern crate` alias, or a module imported from another crate
+    /// via `use ext::submod::{self, ..}` / `use ext::submod;` / `use ext::submod as alias;`; `None` for a local module.
     fn path_crate(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>) -> Option<u16> {
-        let first = segs[0].0;
+        self.path_crate_in(at, segs, dollar, 0)
+    }
+
+    fn path_crate_in(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>, depth: u32) -> Option<u16> {
+        let first = segs.first()?.0;
         if first == DOLLAR_CRATE {
             if dollar.is_some() {
                 return dollar;
@@ -408,12 +429,48 @@ impl Expander {
                 .map(|&(_, c)| c)
                 .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16))
         };
-        match self.sym_text(first).as_str() {
+        let direct = match self.sym_text(first).as_str() {
             "crate" | "self" | "super" => Some(own),
             // An `extern crate` alias (`_serde::__require_serde_not_serde_core!()` after `extern crate serde as
             // _serde;`: serde's no-op, not serde_core's `compile_error!` that ron's dependency on serde_core gave).
-            name => by_name(name).or_else(|| by_name(&self.sym_text(self.extern_alias(own, first)?))),
+            name => by_name(name).or_else(|| self.extern_alias(own, first).and_then(|a| by_name(&self.sym_text(a)))),
+        };
+        if direct.is_some() || depth >= 4 {
+            return direct;
         }
+        // Follow `use` imports of the leading module segment in the calling module (or an enclosing module of the same
+        // crate) into an external crate (`use powerfmt::smart_display::{self, ..};` -> `smart_display::padded_width_of!`).
+        let (renamed, plain, _) = self.renamed(own, first);
+        let module = self.module_node(at);
+        let mut outer = vec![];
+        for t in renamed.into_iter().chain(plain) {
+            let tm = self.module_node(t);
+            let same = tm == module;
+            if !same && tm != NONE && !self.is_descendant(at, tm) {
+                continue;
+            }
+            let (path, _) = self.use_path(t);
+            if path.is_empty() || (path.len() == 1 && path[0].0 == first) {
+                continue;
+            }
+            if same {
+                if let Some(c) = self.path_crate_in(t, &path, None, depth + 1)
+                    && c != own
+                {
+                    return Some(c);
+                }
+            } else {
+                outer.push((t, path));
+            }
+        }
+        for (t, path) in outer {
+            if let Some(c) = self.path_crate_in(t, &path, None, depth + 1)
+                && c != own
+            {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn resolve_direct(&self, at: u32, segs: &[(u32, u32)], global: bool, dollar: Option<u16>) -> Option<u32> {

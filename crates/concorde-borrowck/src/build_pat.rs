@@ -1,13 +1,13 @@
 //! Patterns: bindings by move, copy, `ref` and `ref mut` out of the matched place, through default binding modes'
 //! derefs, tuple, struct, slice, reference and box patterns; alternatives as branches.
 
-use crate::build::{B, Gave, Op, OpK};
+use crate::build::{B, Gave, Op, OpK, SmallU32};
 use crate::ir::*;
 use concorde_check::ast::k;
 use concorde_resolve::consts::res;
 use concorde_ty::consts::tk;
 
-impl B<'_, '_> {
+impl<'a> B<'a, '_> {
     /// The binding nodes of pattern `p` (an or-pattern's first alternative's).
     pub fn bindings(&self, p: u32) -> Vec<u32> {
         let end = self.tb.body.end(p);
@@ -32,36 +32,36 @@ impl B<'_, '_> {
             _ => Ptr::Shared,
         };
         let ty = self.cx.tys.pointee(o.ty).unwrap_or(0);
-        let place = match o.k {
-            OpK::P(p) => p.with(Proj::Deref(ptr)),
-            OpK::V(v) => Place::temp(v, Proj::Deref(ptr)),
+        let (place, root_ty) = match o.k {
+            OpK::P(p) => (p.with(Proj::Deref(ptr)), o.root_ty),
+            OpK::V(v) => (Place::temp(v, Proj::Deref(ptr)), o.ty),
         };
-        Op { k: OpK::P(place), ty }
+        Op::place_root(place, ty, root_ty)
     }
 
     fn project(&self, o: &Op, pr: Proj, ty: u32) -> Op {
-        let place = match &o.k {
-            OpK::P(p) => p.with(pr),
-            OpK::V(v) => Place::temp(*v, pr),
+        let (place, root_ty) = match &o.k {
+            OpK::P(p) => (p.with(pr), o.root_ty),
+            OpK::V(v) => (Place::temp(*v, pr), o.ty),
         };
-        Op { k: OpK::P(place), ty }
+        Op::place_root(place, ty, root_ty)
     }
 
     /// The fields of the struct or variant a struct-like pattern names (by its resolution).
-    fn pat_fields(&self, p: u32) -> Option<Vec<u32>> {
+    fn pat_fields(&self, p: u32) -> Option<&'a [u32]> {
         let cands = std::iter::once(p).chain(self.kids(p).into_iter().take(1));
         for x in cands {
             let r = self.tb.body.res[x as usize];
             if res::class(r) == res::DEF
                 && let Some(f) = self.cx.f.fields.get(&res::payload(r))
             {
-                return Some(f.clone());
+                return Some(f.as_slice());
             }
         }
         // `Self { .. }` / a struct pattern of the matched ADT.
         let e = self.cx.tys.ent(self.tb.pexp.get(p as usize).copied().unwrap_or(0));
         if e[0] == tk::ADT {
-            return self.cx.f.fields.get(&e[1]).cloned();
+            return self.cx.f.fields.get(&e[1]).map(|f| f.as_slice());
         }
         None
     }
@@ -108,14 +108,13 @@ impl B<'_, '_> {
             }
             k::PAT_TUPLE | k::PAT_TUPLE_STRUCT | k::PAT_SLICE => {
                 let kd = self.kind(p);
-                let pats: Vec<u32> = self
-                    .kids(p)
-                    .into_iter()
-                    .filter(|&c| {
-                        crate::build::is_pat(self.kind(c))
-                            && !(kd == k::PAT_TUPLE_STRUCT && self.kind(c) == k::PAT_PATH)
-                    })
-                    .collect();
+                let mut pats = SmallU32::default();
+                for c in self.kids(p) {
+                    if crate::build::is_pat(self.kind(c)) && !(kd == k::PAT_TUPLE_STRUCT && self.kind(c) == k::PAT_PATH)
+                    {
+                        pats.push(c);
+                    }
+                }
                 let arity = match kd {
                     k::PAT_TUPLE => {
                         let e = self.cx.tys.ent(o.ty);
@@ -164,7 +163,6 @@ impl B<'_, '_> {
                     }
                     let name = self.tb.body.payload[f as usize];
                     let idx = fields
-                        .as_ref()
                         .and_then(|fs| self.tb.body.field_pos(f, fs, |d| self.cx.w.defs[d as usize].name))
                         .map_or(0x4000_0000 | (name & 0x3FFF_FFFF), |i| i as u32);
                     let fty = self.tb.pexp.get(f as usize).copied().unwrap_or(0);
@@ -190,7 +188,12 @@ impl B<'_, '_> {
                 }
             }
             k::PAT_OR => {
-                let alts: Vec<u32> = self.kids(p).into_iter().filter(|&c| crate::build::is_pat(self.kind(c))).collect();
+                let mut alts = SmallU32::default();
+                for c in self.kids(p) {
+                    if crate::build::is_pat(self.kind(c)) {
+                        alts.push(c);
+                    }
+                }
                 let join = self.new_block();
                 let head = self.cur;
                 let reach = self.reachable;

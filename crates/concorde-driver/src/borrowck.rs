@@ -8,18 +8,20 @@
 //! - `on` / `1`: prints user-crate errors and fails the build;
 //! - `off` / `0`: skips borrowck.
 //!
-//! Other knobs: `CONCORDE_BORROWCK_THREADS` (default 2), `CONCORDE_BORROWCK_GPU` (`1` or `check`),
-//! `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`, `CONCORDE_BORROWCK_REPEAT=N`.
+//! Other knobs: `CONCORDE_BORROWCK_THREADS` (default `cpu_threads / 4` clamped to `2..=6`), `CONCORDE_BORROWCK_GPU`
+//! (`1` or `check`), `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`,
+//! `CONCORDE_BORROWCK_REPEAT=N`.
 
 use crate::sched::PhaseSched;
-use concorde_borrowck::{BodyErrors, Cx, Stats, sig, tyq};
+use concorde_borrowck::{BodyErrors, Cx, Scratch, Stats, sig, tyq};
 use concorde_check::exec::Verdict;
 use concorde_check::facts::Facts;
 use concorde_check::typed::TypedBody;
-use concorde_cpu::trace;
+use concorde_cpu::{Qos, trace};
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,7 @@ struct Done {
 /// A borrow check running concurrently beside session setup and lowering.
 pub(crate) struct Running {
     handle: Option<std::thread::JoinHandle<Done>>,
+    lower_done: Arc<AtomicBool>,
     bodies: Vec<Arc<TypedBody>>,
     /// Crates whose borrow errors count as user errors.
     own: Vec<u32>,
@@ -57,9 +60,18 @@ pub(crate) struct Running {
     t0: Instant,
 }
 
+impl Running {
+    /// Signals that lowering has finished so any still-running borrowck workers promote from `Qos::Utility` to
+    /// `Qos::UserInitiated`.
+    pub(crate) fn promote(&self) {
+        self.lower_done.store(true, Ordering::Release);
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
-        // The worker reads the world by reference: join before the world drops on any early return/unwind.
+        // The worker reads the world by reference: promote and join before the world drops on any early return/unwind.
+        self.promote();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -114,14 +126,18 @@ pub(crate) fn start(
     let threads = std::env::var("CONCORDE_BORROWCK_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2usize)
+        .unwrap_or_else(|| sched.borrowck_threads())
         .clamp(1, sched.threads.max(1));
     let has_gpu = sched.caps.has_gpu();
     let timings = cfg.timings;
     let list = bodies.clone();
+    let lower_done = Arc::new(AtomicBool::new(false));
+    let done_flag = lower_done.clone();
     let handle = std::thread::Builder::new()
         .name("borrowck".into())
         .spawn(move || {
+            // Run at utility QoS while lowering shards are active, promoting to `UserInitiated` once lowering finishes.
+            Qos::Utility.set_current();
             let t = Instant::now();
             let _s = trace::span("borrowck");
             let (ents, pool) = (snap.ents(), snap.pool());
@@ -155,7 +171,7 @@ pub(crate) fn start(
                 match r {
                     Ok((mut errors, stats, mut gs)) => {
                         if m == "check" {
-                            let (cpu, _) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+                            let (cpu, _) = check_all_qos(&cx, &list, &which, threads, &done_flag);
                             let key = |v: &[BodyErrors]| -> Vec<(usize, u16, u32)> {
                                 v.iter().flat_map(|b| b.errors.iter().map(move |e| (b.index, e.code, e.node))).collect()
                             };
@@ -167,7 +183,7 @@ pub(crate) fn start(
                         return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Ok(gs)) };
                     }
                     Err(e) => {
-                        let (errors, stats) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+                        let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
                         return Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: Some(Err(e)) };
                     }
                 }
@@ -185,11 +201,80 @@ pub(crate) fn start(
                     );
                 }
             }
-            let (errors, stats) = concorde_borrowck::check_all(&cx, &list, &which, threads);
+            let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
             Done { errors, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu: None }
         })
         .ok()?;
-    Some(Running { handle: Some(handle), bodies, own, mode, t0 })
+    Some(Running { handle: Some(handle), lower_done, bodies, own, mode, t0 })
+}
+
+/// Runs `concorde_borrowck::check_body` across `threads` work-stealing workers (64-body chunks with reusable `Scratch`),
+/// starting at `Qos::Utility` while lowering runs and promoting to `Qos::UserInitiated` as soon as `lower_done` is set.
+fn check_all_qos(
+    cx: &Cx<'_>,
+    bodies: &[Arc<TypedBody>],
+    which: &[bool],
+    threads: usize,
+    lower_done: &AtomicBool,
+) -> (Vec<BodyErrors>, Stats) {
+    let threads = threads.max(1);
+    const CHUNK: usize = 64;
+    let next = AtomicUsize::new(0);
+    let run_worker = || {
+        let mut promoted = lower_done.load(Ordering::Acquire);
+        if promoted {
+            Qos::UserInitiated.set_current();
+        } else {
+            Qos::Utility.set_current();
+        }
+        let mut sc = Scratch::default();
+        let mut st = Stats::default();
+        let mut out = vec![];
+        loop {
+            if !promoted && lower_done.load(Ordering::Acquire) {
+                Qos::UserInitiated.set_current();
+                promoted = true;
+            }
+            let c = next.fetch_add(1, Ordering::Relaxed);
+            let lo = c * CHUNK;
+            if lo >= bodies.len() {
+                break;
+            }
+            for i in lo..(lo + CHUNK).min(bodies.len()) {
+                if !which.get(i).copied().unwrap_or(false) {
+                    st.skipped += 1;
+                    continue;
+                }
+                let tb = &bodies[i];
+                let errors = concorde_borrowck::check_body(cx, tb, &mut sc, &mut st);
+                if !errors.is_empty() {
+                    out.push(BodyErrors { index: i, def: tb.def, errors });
+                }
+            }
+        }
+        (out, st)
+    };
+    let parts: Vec<(Vec<BodyErrors>, Stats)> = if threads == 1 {
+        vec![run_worker()]
+    } else {
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (1..threads).map(|_| s.spawn(&run_worker)).collect();
+            let mut out = Vec::with_capacity(threads);
+            out.push(run_worker());
+            for h in hs {
+                out.push(h.join().expect("borrowck worker"));
+            }
+            out
+        })
+    };
+    let mut all = vec![];
+    let mut st = Stats::default();
+    for (o, s) in parts {
+        all.extend(o);
+        st.add(&s);
+    }
+    all.sort_by_key(|b| b.index);
+    (all, st)
 }
 
 /// Source location for a borrow error: nearest node with a token, walked out through macro expansions.
@@ -238,6 +323,7 @@ pub(crate) fn finish(
     user_file: &str,
 ) -> Result<(), String> {
     let Some(mut r) = r else { return Ok(()) };
+    r.promote();
     let waited = Instant::now();
     let span = trace::span("borrowck: join");
     let done = r.handle.take().and_then(|h| h.join().ok());

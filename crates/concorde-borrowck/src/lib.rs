@@ -118,6 +118,7 @@ pub struct Scratch {
     pub copy_dense: Vec<u8>,
     pub flow: flow::Scratch,
     pub keep: build::Keep,
+    pub drop_cache: build::DropCache,
 }
 
 /// Checks body `tb` (its index `index` in the run).
@@ -265,6 +266,8 @@ pub fn code_name(code: u16) -> &'static str {
         505 => "cannot move out because it is borrowed",
         506 => "cannot assign because it is borrowed",
         507 => "cannot move out of a reference",
+        508 => "cannot move out of type, a non-copy array",
+        509 => "cannot move out of type which implements the Drop trait",
         515 => "cannot return value referencing local data",
         594 => "cannot assign: the place is not mutable",
         596 => "cannot borrow as mutable: the place is not mutable",

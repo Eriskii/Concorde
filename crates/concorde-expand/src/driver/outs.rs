@@ -173,7 +173,7 @@ impl Expander {
                     continue;
                 }
                 let Some(m) = self.resolve_path(o.scope, &c.segs, false) else { continue };
-                if self.macros[m as usize].builtin != 0 {
+                if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
                     continue;
                 }
                 let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };

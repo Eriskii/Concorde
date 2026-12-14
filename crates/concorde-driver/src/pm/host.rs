@@ -142,6 +142,12 @@ pub struct Host {
     stdin: ChildStdin,
     /// The host's answers (read on this thread, each wait bounded by `poll`).
     out: std::fs::File,
+    /// Reused framing buffer for `send`.
+    tx: Vec<u8>,
+    /// Read buffer for `out` so a message's 4-byte length header and payload share one `poll` + `read`.
+    rx: Vec<u8>,
+    rx_pos: usize,
+    rx_len: usize,
     timeout: Duration,
     /// `(proc-macro crate index, decl)` in the host's numbering.
     pub decls: Vec<(u32, PmDecl)>,
@@ -171,7 +177,17 @@ impl Host {
         // SAFETY: the read end of the pipe, owned here from now on.
         let out = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let secs = std::env::var("CONCORDE_PROC_MACRO_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
-        Ok(Host { child, stdin, out, timeout: Duration::from_secs(secs), decls: vec![] })
+        Ok(Host {
+            child,
+            stdin,
+            out,
+            tx: Vec::with_capacity(1 << 12),
+            rx: vec![0u8; 8192],
+            rx_pos: 0,
+            rx_len: 0,
+            timeout: Duration::from_secs(secs),
+            decls: vec![],
+        })
     }
 
     /// Reads the macros the started host lists, and sends it `env` (what `proc_macro::tracked::env_var` sees first:
@@ -265,10 +281,15 @@ impl Host {
         self.send(&reply)
     }
 
+    pub(super) fn has_buffered(&self) -> bool {
+        self.rx_pos < self.rx_len
+    }
+
     pub(super) fn send(&mut self, b: &[u8]) -> Result<(), String> {
-        let mut m = (b.len() as u32).to_le_bytes().to_vec();
-        m.extend_from_slice(b);
-        self.stdin.write_all(&m).map_err(|_| self.died())
+        self.tx.clear();
+        self.tx.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        self.tx.extend_from_slice(b);
+        self.stdin.write_all(&self.tx).map_err(|_| self.died())
     }
 
     fn died(&mut self) -> String {
@@ -288,6 +309,13 @@ impl Host {
     fn read_exact(&mut self, buf: &mut [u8], deadline: Instant, what: &str) -> Result<(), String> {
         let mut got = 0;
         while got < buf.len() {
+            if self.rx_pos < self.rx_len {
+                let take = (self.rx_len - self.rx_pos).min(buf.len() - got);
+                buf[got..got + take].copy_from_slice(&self.rx[self.rx_pos..self.rx_pos + take]);
+                self.rx_pos += take;
+                got += take;
+                continue;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let mut p = libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
@@ -307,11 +335,23 @@ impl Host {
                 }
                 return Err(self.died());
             }
-            match self.out.read(&mut buf[got..]) {
-                Ok(0) => return Err(self.died()),
-                Ok(k) => got += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(self.died()),
+            if buf.len() - got >= self.rx.len() {
+                match self.out.read(&mut buf[got..]) {
+                    Ok(0) => return Err(self.died()),
+                    Ok(k) => got += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Err(self.died()),
+                }
+            } else {
+                match self.out.read(&mut self.rx) {
+                    Ok(0) => return Err(self.died()),
+                    Ok(k) => {
+                        self.rx_pos = 0;
+                        self.rx_len = k;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Err(self.died()),
+                }
             }
         }
         Ok(())

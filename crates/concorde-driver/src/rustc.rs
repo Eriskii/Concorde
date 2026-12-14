@@ -467,7 +467,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
                 report.artifact(p, kind);
             }
             if let Some(d) = &dep_info {
-                let files = crate_files(&m).map_err(fail)?;
+                let files = crate_files(&m, &src).map_err(fail)?;
                 let targets: Vec<PathBuf> = written.iter().map(|w| w.0.clone()).collect();
                 write_dep_info(d, &targets, &files.0, &files.1).map_err(fail)?;
                 report.artifact(d, "dep-info");
@@ -573,7 +573,11 @@ fn inner_attrs(src: &str) -> Vec<String> {
 
 /// The source files of the crate `m` describes, as the loader finds them (its modules with its cfgs, `include!`s
 /// with a literal path), and its `include_str!` / `include_bytes!` data, without the std graph.
-fn crate_files(m: &libs::Manifest) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    // Fast path for single-file crates: without `mod` or `include`, the crate has only its root file.
+    if !root_src.contains("mod") && !root_src.contains("include") {
+        return Ok((vec![m.root.clone()], vec![]));
+    }
     let library = format!("{}/lib/rustlib/src/rust/library", sysroot());
     let mut opts = concorde_load::LoadOptions::new(library);
     opts.std = false;
@@ -585,7 +589,7 @@ fn crate_files(m: &libs::Manifest) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Strin
         features: vec![],
         cfgs: m.cfgs.clone(),
     });
-    let loader = concorde_load::Loader::new(4)?;
+    let loader = concorde_load::Loader::new(if root_src.len() < 4096 { 1 } else { 2 })?;
     let ld = loader.load(opts)?;
     let files = ld.files.iter().map(|f| f.path.clone()).collect();
     let data = ld.data.iter().map(|d| d.path.clone()).collect();
@@ -597,7 +601,7 @@ fn crate_files(m: &libs::Manifest) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Strin
 pub fn write_dep_info(path: &Path, targets: &[PathBuf], files: &[PathBuf], data: &[PathBuf]) -> Result<(), String> {
     let esc = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
     let mut deps: Vec<String> = files.iter().chain(data).map(|p| esc(p)).collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
     deps.retain(|d| seen.insert(d.clone()));
     let all = deps.join(" ");
     let mut s = String::new();

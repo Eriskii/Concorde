@@ -148,6 +148,19 @@ pub struct Place {
     pub projs: Projs,
 }
 
+impl Proj {
+    /// Whether a move path may go through this projection: a field, a box's contents, or an array element a pattern
+    /// names by its position from both ends (rustc's constant-index move paths).
+    #[inline]
+    pub fn in_move_path(&self) -> bool {
+        match *self {
+            Proj::Field(_) | Proj::Deref(Ptr::Box) => true,
+            Proj::Elem { i, j } => i != ELEM_NONE && j != ELEM_NONE,
+            _ => false,
+        }
+    }
+}
+
 impl Place {
     pub fn local(l: u32) -> Place {
         Place { root: Root::Local(l), projs: Projs::new() }
@@ -199,6 +212,8 @@ pub struct Local {
     pub param: bool,
     /// Moved out somewhere (then its drop at the scope's end is not counted as a use).
     pub moved: bool,
+    /// Temporary local for a non-promoted rvalue borrow (checked for E0515 only, not E0597).
+    pub temp: bool,
 }
 
 /// A point: `op`, operands, the body node it comes from.

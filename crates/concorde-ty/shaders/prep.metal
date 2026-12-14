@@ -71,7 +71,8 @@ kernel void ty_classify(
     thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
     bool maybe = is_ty_kind(k) || k == K_ARRAY_LEN || k == K_CONST_ARG || k == K_PARAMS || k == K_SELF_PARAM ||
-                 k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND || k == K_PATH_SEG;
+                 k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND ||
+                 (k == K_PATH_SEG && (flags_of(head[i]) & A_F_PAREN_ARGS) != 0u);
     bool alive = maybe && node_alive(dead, parent, i, p.has_dead, fu);
     wflag[i] = (alive && w_op(head, parent, size, i, fu) != 0u) ? 1u : 0u;
     pflag[i] = (alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 1u : 0u;

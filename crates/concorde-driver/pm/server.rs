@@ -12,7 +12,7 @@ mod stream;
 mod tokens;
 mod wire;
 
-use state::Server;
+use state::{Cache, Server};
 use std::io::{Read, Write};
 use stream::{get_sp, get_stream, put_sp, put_stream};
 use tokens::*;
@@ -45,14 +45,24 @@ pub fn add(
 struct Io {
     input: std::io::Stdin,
     out: std::fs::File,
+    /// Reused framing buffer for `send` / `send_tagged` (avoids allocating a fresh buffer per IPC message).
+    tx: W,
 }
 
 impl Io {
     fn send(&mut self, w: &W) {
-        let mut m = W::with_capacity(w.len() + 4);
-        m.u32(w.len() as u32);
-        m.raw(w.as_slice());
-        self.out.write_all(m.as_slice()).expect("proc-macro host: the compiler went away");
+        self.tx.clear();
+        self.tx.u32(w.len() as u32);
+        self.tx.raw(w.as_slice());
+        self.out.write_all(self.tx.as_slice()).expect("proc-macro host: the compiler went away");
+    }
+
+    fn send_tagged(&mut self, tag: u8, w: &W) {
+        self.tx.clear();
+        self.tx.u32((w.len() + 1) as u32);
+        self.tx.u8(tag);
+        self.tx.raw(w.as_slice());
+        self.out.write_all(self.tx.as_slice()).expect("proc-macro host: the compiler went away");
     }
 
     fn recv(&mut self) -> Vec<u8> {
@@ -72,7 +82,8 @@ pub fn serve(decls: Vec<Decl>) {
     let fd: i32 = std::env::var("CONCORDE_PM_OUT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     // SAFETY: the compiler opened `fd` for this process to write its answers to.
     let out = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
-    let mut io = Io { input: std::io::stdin(), out };
+    let mut io = Io { input: std::io::stdin(), out, tx: W::with_capacity(1 << 12) };
+    let mut cache = Cache::new();
     let mut w = W::new();
     w.u8(b'D');
     w.u32(decls.len() as u32);
@@ -104,7 +115,7 @@ pub fn serve(decls: Vec<Decl>) {
                 let attr = if r.bool() { Some(get_stream(&mut r)) } else { None };
                 let input = get_stream(&mut r);
                 let decode = t.elapsed();
-                let reply = expand(&mut io, &env, d.run, [def, call, mixed], attr, input);
+                let reply = expand(&mut io, &env, &mut cache, d.run, [def, call, mixed], attr, input);
                 let t = std::time::Instant::now();
                 io.send(&reply);
                 if log {
@@ -123,8 +134,16 @@ pub fn serve(decls: Vec<Decl>) {
 
 /// One expansion: the client run on the inputs, its answer for the compiler (`O`: the output stream or the panic's
 /// message, then the diagnostics).
-fn expand(io: &mut Io, env: &[(String, String)], run: bridge::RunFn, g: [Sp; 3], attr: Option<Ts>, input: Ts) -> W {
-    let mut s = Server::new(io, env, g[1]);
+fn expand(
+    io: &mut Io,
+    env: &[(String, String)],
+    cache: &mut Cache,
+    run: bridge::RunFn,
+    g: [Sp; 3],
+    attr: Option<Ts>,
+    input: Ts,
+) -> W {
+    let mut s = Server::new(io, env, cache, g[1]);
     let t0 = std::time::Instant::now();
     let mut w = W::new();
     for x in g {

@@ -50,8 +50,7 @@ impl Buffer {
             let r = b.reserve;
             self = r(b, bytes.len());
         }
-        // SAFETY: `capacity >= bytes.len()` now.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data, bytes.len()) };
+        super::wire::copy(bytes.as_ptr() as usize, self.data as usize, bytes.len());
         self.len = bytes.len();
         self
     }

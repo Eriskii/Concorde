@@ -64,7 +64,7 @@ fn is_prefix(pre: &Place, p: &Place) -> bool {
     pre.root == p.root && pre.projs.len() <= p.projs.len() && p.projs[..pre.projs.len()] == pre.projs[..]
 }
 
-/// The loans' tables of a body.
+/// The loans' tables of a body (all vectors kept across bodies on the worker and cleared in place).
 #[derive(Default)]
 struct Loans {
     nl: usize,
@@ -78,10 +78,12 @@ struct Loans {
     /// Value -> live fact (NONE if it carries no loan).
     live_fact: Vec<u32>,
     lw: usize,
-    /// Live fact -> the loans it carries.
-    fact_loans: Vec<Vec<u32>>,
-    /// Local -> the loans of places rooted at it.
-    of_local: Vec<Vec<u32>>,
+    /// Live fact -> the loans it carries (CSR).
+    fact_loans_off: Vec<u32>,
+    fact_loans_data: Vec<u32>,
+    /// Local -> the loans of places rooted at it (CSR).
+    of_local_off: Vec<u32>,
+    of_local_data: Vec<u32>,
     /// Loans the return place carries (`nw` words).
     ret_loans: Vec<u64>,
 }
@@ -95,6 +97,14 @@ impl Loans {
     fn loan_of_bit(&self, f: usize) -> usize {
         if f < self.nl { f } else { self.of_active[f - self.nl] as usize }
     }
+    #[inline]
+    fn fact_loans(&self, f: usize) -> &[u32] {
+        &self.fact_loans_data[self.fact_loans_off[f] as usize..self.fact_loans_off[f + 1] as usize]
+    }
+    #[inline]
+    fn of_local(&self, l: usize) -> &[u32] {
+        &self.of_local_data[self.of_local_off[l] as usize..self.of_local_off[l + 1] as usize]
+    }
     fn kill_loan(&self, k: &mut [u64], l: usize) {
         set(k, l);
         if self.active_bit[l] != NONE {
@@ -103,21 +113,24 @@ impl Loans {
     }
 }
 
-fn loans_of(ir: &Ir) -> Loans {
+fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
     let nl = ir.loans.len();
-    let mut active_bit = vec![NONE; nl];
-    let mut of_active = vec![];
+    lo.nl = nl;
+    lo.active_bit.clear();
+    lo.active_bit.resize(nl, NONE);
+    lo.of_active.clear();
     for (i, l) in ir.loans.iter().enumerate() {
         if l.two_phase {
-            active_bit[i] = (nl + of_active.len()) as u32;
-            of_active.push(i as u32);
+            lo.active_bit[i] = (nl + lo.of_active.len()) as u32;
+            lo.of_active.push(i as u32);
         }
     }
-    let lfw = words(nl + of_active.len());
+    lo.lfw = words(nl + lo.of_active.len());
     // Loans per slot: the flow graph's closure.
     let nw = words(nl);
     let nslots = 2 * ir.n_vals as usize;
-    let mut slot = vec![0u64; nslots * nw];
+    reset(&mut fs.slot_tmp, nslots * nw);
+    let slot = &mut fs.slot_tmp;
     for (i, l) in ir.loans.iter().enumerate() {
         if (l.slot as usize) < nslots {
             set(&mut slot[l.slot as usize * nw..(l.slot as usize + 1) * nw], i);
@@ -142,45 +155,69 @@ fn loans_of(ir: &Ir) -> Loans {
             break;
         }
     }
-    // The carrying values are the live facts.
-    let mut live_fact = vec![NONE; ir.n_vals as usize];
-    let mut fact_loans: Vec<Vec<u32>> = vec![];
+    // The carrying values are the live facts (CSR).
+    lo.live_fact.clear();
+    lo.live_fact.resize(ir.n_vals as usize, NONE);
+    lo.fact_loans_off.clear();
+    lo.fact_loans_data.clear();
+    lo.fact_loans_off.push(0);
+    let mut n_facts = 0usize;
     for v in 0..ir.n_vals as usize {
-        let mut ls = vec![];
+        let start = lo.fact_loans_data.len();
         for w in 0..nw {
-            let x = slot[2 * v * nw + w] | slot[(2 * v + 1) * nw + w];
-            let mut y = x;
+            let mut y = slot[2 * v * nw + w] | slot[(2 * v + 1) * nw + w];
             while y != 0 {
-                ls.push((w * 64 + y.trailing_zeros() as usize) as u32);
+                lo.fact_loans_data.push((w * 64 + y.trailing_zeros() as usize) as u32);
                 y &= y - 1;
             }
         }
-        if !ls.is_empty() {
-            live_fact[v] = fact_loans.len() as u32;
-            fact_loans.push(ls);
+        if lo.fact_loans_data.len() > start {
+            lo.live_fact[v] = n_facts as u32;
+            n_facts += 1;
+            lo.fact_loans_off.push(lo.fact_loans_data.len() as u32);
         }
     }
-    let lw = words(fact_loans.len());
-    let mut carriers = vec![0u64; nl * lw];
-    for (f, ls) in fact_loans.iter().enumerate() {
-        for &l in ls {
-            set(&mut carriers[l as usize * lw..(l as usize + 1) * lw], f);
+    let lw = words(n_facts);
+    lo.lw = lw;
+    reset(&mut lo.carriers, nl * lw);
+    for f in 0..n_facts {
+        let (a, b) = (lo.fact_loans_off[f] as usize, lo.fact_loans_off[f + 1] as usize);
+        for k in a..b {
+            let l = lo.fact_loans_data[k] as usize;
+            set(&mut lo.carriers[l * lw..(l + 1) * lw], f);
         }
     }
-    let mut ret_loans = vec![0u64; nw];
+    reset(&mut lo.ret_loans, nw);
     if ir.ret_val != NONE && (ir.ret_val as usize) < ir.n_vals as usize {
         let r = ir.ret_val as usize;
         for w in 0..nw {
-            ret_loans[w] = slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
+            lo.ret_loans[w] = slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
         }
     }
-    let mut of_local = vec![vec![]; ir.locals.len()];
+    // Loans rooted at each local (CSR).
+    let nloc = ir.locals.len();
+    lo.of_local_off.clear();
+    lo.of_local_off.resize(nloc + 1, 0);
+    for l in &ir.loans {
+        if let Root::Local(x) = ir.places[l.place as usize].root {
+            lo.of_local_off[x as usize + 1] += 1;
+        }
+    }
+    for i in 0..nloc {
+        lo.of_local_off[i + 1] += lo.of_local_off[i];
+    }
+    let total = lo.of_local_off[nloc] as usize;
+    lo.of_local_data.clear();
+    lo.of_local_data.resize(total, 0);
+    fs.stack.clear();
+    fs.stack.extend_from_slice(&lo.of_local_off[..nloc]);
     for (i, l) in ir.loans.iter().enumerate() {
         if let Root::Local(x) = ir.places[l.place as usize].root {
-            of_local[x as usize].push(i as u32);
+            let at = &mut fs.stack[x as usize];
+            lo.of_local_data[*at as usize] = i as u32;
+            *at += 1;
         }
     }
-    Loans { nl, lfw, active_bit, of_active, carriers, live_fact, lw, fact_loans, of_local, ret_loans }
 }
 
 /// A point's liveness effect: `(fact, true)` a use, `(fact, false)` an overwrite.
@@ -271,7 +308,13 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
         return false;
     }
     graph(ir, fs);
-    s.lo = if s.needs.loans { loans_of(ir) } else { Loans::default() };
+    if s.needs.loans {
+        fill_loans(ir, fs, &mut s.lo);
+    } else {
+        s.lo.nl = 0;
+        s.lo.lw = 0;
+        s.lo.lfw = 0;
+    }
     s.lw = s.lo.lw;
     s.lfw = s.lo.lfw;
     if s.needs.loans {
@@ -302,11 +345,17 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
     if s.needs.moves {
         let (np, mpw, mfw) = (s.np, s.mpw, s.mfw);
         reset(&mut fs.desc, np * mpw);
-        for (i, p) in ir.paths.iter().enumerate() {
-            for (j, q) in ir.paths.iter().enumerate() {
-                if is_prefix(p, q) {
-                    set(&mut fs.desc[i * mpw..(i + 1) * mpw], j);
+        if ir.paths.iter().any(|p| !p.projs.is_empty()) {
+            for (i, p) in ir.paths.iter().enumerate() {
+                for (j, q) in ir.paths.iter().enumerate() {
+                    if is_prefix(p, q) {
+                        set(&mut fs.desc[i * mpw..(i + 1) * mpw], j);
+                    }
                 }
+            }
+        } else {
+            for i in 0..np {
+                set(&mut fs.desc[i * mpw..(i + 1) * mpw], i);
             }
         }
         reset(&mut s.move_gen, nb * mfw);
@@ -473,19 +522,40 @@ pub fn solve_loans(fs: &mut flow::Scratch, s: &mut State, st: &mut Stats) {
     st.max_passes[1] = st.max_passes[1].max(passes.unwrap_or(u32::MAX));
 }
 
+/// Small stack-backed bitset word buffer (inline for <= 4 words = 256 facts, heap fallback for larger bodies).
+enum Words {
+    Inline([u64; 4], usize),
+    Heap(Vec<u64>),
+}
+
+impl Words {
+    #[inline]
+    fn zeroed(n: usize) -> Words {
+        if n <= 4 { Words::Inline([0; 4], n) } else { Words::Heap(vec![0; n]) }
+    }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Words::Inline(a, n) => &mut a[..*n],
+            Words::Heap(v) => v,
+        }
+    }
+}
+
 /// The walk: every point against the state before it.
 pub fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
     let (lo, need) = (&st.lo, st.needs);
     let (lfw, mfw, iw, np, mpw) = (st.lfw, st.mfw, st.iw, st.np, st.mpw);
     let mut errors = vec![];
-    let mut s = vec![0u64; lfw];
-    let mut m = vec![0u64; mfw];
-    let mut e = vec![0u64; iw];
+    let mut s_buf = Words::zeroed(lfw);
+    let mut m_buf = Words::zeroed(mfw);
+    let mut e_buf = Words::zeroed(iw);
     let mut acc_path = Place { root: Root::Other, projs: Projs::new() };
     for (b, pts) in ir.blocks.iter().enumerate() {
         if !fs.reach[b] {
             continue;
         }
+        let (s, m, e) = (s_buf.as_mut_slice(), m_buf.as_mut_slice(), e_buf.as_mut_slice());
         if need.loans {
             s.copy_from_slice(&st.loan_in[b * lfw..(b + 1) * lfw]);
         }
@@ -499,41 +569,41 @@ pub fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
         let mut ev = ev_lo;
         // Entry kills first (`(NONE, bit)`).
         while ev < ev_hi && fs.events[ev].0 == NONE {
-            clr(&mut s, fs.events[ev].1 as usize);
+            clr(s, fs.events[ev].1 as usize);
             ev += 1;
         }
         for (i, pt) in pts.iter().enumerate() {
-            check_point(ir, lo, pt, &s, &m, &e, np, &mut acc_path, &mut errors);
+            check_point(ir, lo, pt, s, m, e, np, &mut acc_path, &mut errors);
             match pt.op {
-                op::LOAN if need.loans => set(&mut s, pt.a as usize),
+                op::LOAN if need.loans => set(s, pt.a as usize),
                 op::ACTIVATE if need.loans => {
                     let l = pt.a as usize;
                     if lo.active_bit[l] != NONE {
-                        clr(&mut s, l);
-                        set(&mut s, lo.active_bit[l] as usize);
+                        clr(s, l);
+                        set(s, lo.active_bit[l] as usize);
                     }
                 }
-                op::MOVE if need.moves => set(&mut m, pt.a as usize),
-                op::DECL if need.moves => set(&mut m, np + pt.a as usize),
+                op::MOVE if need.moves => set(m, pt.a as usize),
+                op::DECL if need.moves => set(m, np + pt.a as usize),
                 op::INIT => {
                     if need.moves {
                         for j in bits(&fs.desc[pt.a as usize * mpw..(pt.a as usize + 1) * mpw]) {
-                            clr(&mut m, j);
-                            clr(&mut m, np + j);
+                            clr(m, j);
+                            clr(m, np + j);
                         }
                     }
                     if need.inits
                         && let Root::Local(l) = ir.paths[pt.a as usize].root
                         && ir.paths[pt.a as usize].projs.is_empty()
                     {
-                        set(&mut e, l as usize);
+                        set(e, l as usize);
                     }
                 }
-                op::DEAD if need.inits => clr(&mut e, pt.a as usize),
+                op::DEAD if need.inits => clr(e, pt.a as usize),
                 _ => {}
             }
             while ev < ev_hi && fs.events[ev].0 == i as u32 {
-                clr(&mut s, fs.events[ev].1 as usize);
+                clr(s, fs.events[ev].1 as usize);
                 ev += 1;
             }
         }
@@ -597,9 +667,11 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
     reset(&mut st.loan_kill, nb * lfw);
     fs.events.clear();
     fs.event_off.clear();
-    let mut cur = vec![0u64; lw];
-    let mut kq = vec![0u64; lfw];
-    let mut rev: Vec<(u32, u32)> = vec![];
+    let mut cur = std::mem::take(&mut fs.cur);
+    let mut kq = std::mem::take(&mut fs.kq);
+    let mut rev = std::mem::take(&mut fs.rev);
+    reset(&mut cur, lw);
+    reset(&mut kq, lfw);
     fs.event_off.push(0);
     for (b, pts) in ir.blocks.iter().enumerate() {
         if !fs.reach[b] {
@@ -635,14 +707,14 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
                     }
                 }
                 op::DEAD => {
-                    for &l in &lo.of_local[pt.a as usize] {
+                    for &l in lo.of_local(pt.a as usize) {
                         lo.kill_loan(&mut kq, l as usize);
                     }
                 }
                 op::ACCESS if pt.b == acc::WRITE => {
                     let p = &ir.places[pt.a as usize];
                     if let Root::Local(x) = p.root {
-                        for &l in &lo.of_local[x as usize] {
+                        for &l in lo.of_local(x as usize) {
                             if is_prefix(p, &ir.places[ir.loans[l as usize].place as usize]) {
                                 lo.kill_loan(&mut kq, l as usize);
                             }
@@ -655,7 +727,7 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
                         && f != NONE
                         && !get(&cur, f as usize)
                     {
-                        for &l in &lo.fact_loans[f as usize] {
+                        for &l in lo.fact_loans(f as usize) {
                             if !lo.carried(l as usize, &cur) {
                                 lo.kill_loan(&mut kq, l as usize);
                             }
@@ -689,7 +761,6 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
             }
         }
         // `cur` is the block's live-in: loans with no live carrier leave scope at its entry.
-        let entry = fs.events.len();
         for l in 0..lo.nl {
             if !lo.carried(l, &cur) {
                 for bit in [l, lo.active_bit[l] as usize] {
@@ -702,10 +773,12 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
                 }
             }
         }
-        let _ = entry;
         fs.events.extend(rev.iter().rev().copied());
         fs.event_off.push(fs.events.len() as u32);
     }
+    fs.cur = cur;
+    fs.kq = kq;
+    fs.rev = rev;
     let lfw = st.lfw;
     let reach = std::mem::take(&mut fs.reach);
     unreachable_blocks(&reach, lfw, &mut st.loan_gen, &mut st.loan_kill);
@@ -835,14 +908,18 @@ fn check_point(
             }
         }
         op::DEAD => {
+            let loc = &ir.locals[pt.a as usize];
             for f in bits(s) {
                 let l = lo.loan_of_bit(f);
                 let loan = &ir.loans[l];
                 let lp = &ir.places[loan.place as usize];
                 if lp.root == Root::Local(pt.a) && conflict(&Place::local(pt.a), lp, Depth::Shallow) {
                     let to_ret = l < lo.ret_loans.len() * 64 && get(&lo.ret_loans, l);
+                    if loc.temp && !to_ret {
+                        continue;
+                    }
                     let code = if to_ret { 515 } else { 597 };
-                    out.push(err(code, loan.node, ir.locals[pt.a as usize].node));
+                    out.push(err(code, loan.node, loc.node));
                     break;
                 }
             }
@@ -871,12 +948,18 @@ fn check_moved(
     out: &mut Vec<Error>,
 ) {
     // The access's longest prefix that is a move path.
-    let cut =
-        p.projs.iter().position(|x| !matches!(x, Proj::Field(_) | Proj::Deref(Ptr::Box))).unwrap_or(p.projs.len());
+    let cut = p.projs.iter().position(|x| !x.in_move_path()).unwrap_or(p.projs.len());
     *acc_path = p.prefix(cut);
     for f in bits(m) {
         let (pi, declared) = if f < np { (f, false) } else { (f - np, true) };
         let q = &ir.paths[pi];
+        if p.root != q.root {
+            continue;
+        }
+        let n = p.projs.len().min(q.projs.len());
+        if (0..n).any(|i| disjoint(p.projs[i], q.projs[i])) {
+            continue;
+        }
         let hit = match kind {
             // An assignment re-initializes the place; assigning into a part of a moved whole is an error.
             acc::WRITE => is_prefix(q, acc_path) && q.projs.len() < acc_path.projs.len(),

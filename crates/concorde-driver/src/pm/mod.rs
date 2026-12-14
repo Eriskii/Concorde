@@ -282,8 +282,8 @@ fn host_sources(
         file: root.to_string_lossy().into_owned(),
         out: dir.join("host").to_string_lossy().into_owned(),
         timings: std::env::var_os("CONCORDE_PM_TIMINGS").is_some(),
-        debug_assertions: true,
-        ub_checks: true,
+        debug_assertions: false,
+        ub_checks: false,
         overflow_checks: pm_overflow_checks(graph, pms),
         // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
         // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not

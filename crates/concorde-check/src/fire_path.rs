@@ -155,7 +155,7 @@ impl Chk<'_> {
                             Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
                             _ => vec![],
                         };
-                        let args = self.complete_args_infer(d, &given);
+                        let args = self.complete_args(d, &given, true);
                         self.adt(d, &args)
                     }
                     dk::TY_PARAM => {

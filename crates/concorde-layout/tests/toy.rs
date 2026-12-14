@@ -2,7 +2,7 @@
 
 use concorde_layout::abi::{Integer, IntegerType};
 use concorde_layout::data::{BackendRepr, FieldsShape, TagEncoding, Variants};
-use concorde_layout::{Adt, AdtKind, Kind, LayoutCx, Repr, TyCx};
+use concorde_layout::{Adt, AdtKind, Kind, LayoutCx, LayoutError, Repr, TyCx};
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -24,6 +24,17 @@ impl Toy {
     }
     fn structure(&mut self, repr: Repr, fields: Vec<usize>) -> usize {
         self.adt(AdtKind::Struct, repr, vec![fields], vec![])
+    }
+    fn dst_structure(&mut self, repr: Repr, fields: Vec<usize>) -> usize {
+        let a = Adt {
+            kind: AdtKind::Struct,
+            repr,
+            variants: vec![fields],
+            discrs: vec![],
+            maybe_unsized: true,
+            special_no_niche: false,
+        };
+        self.add(Kind::Adt(Rc::new(a)))
     }
 }
 
@@ -116,4 +127,44 @@ fn pointers_arrays_unions_and_zsts() {
     assert!(cx.layout_of(uninh).unwrap().uninhabited);
     assert!(cx.layout_of(never).unwrap().uninhabited);
     assert!(cx.layout_of(slice).is_ok_and(|l| l.is_unsized()));
+}
+
+#[test]
+fn struct_dst_layouts() {
+    let mut t = Toy::default();
+    let (u8_, u32_) = (t.int(Integer::I8), t.int(Integer::I32));
+    let unit = t.add(Kind::Tuple(vec![]));
+    let slice_u8 = t.add(Kind::Slice(u8_));
+    let dyn_t = t.add(Kind::Dyn);
+    let md_slice = t.dst_structure(Repr { transparent: true, ..Repr::default() }, vec![slice_u8]);
+    let wrap_rust = t.dst_structure(Repr::default(), vec![u8_, u32_, md_slice]);
+    let wrap_c = t.dst_structure(Repr { c: true, ..Repr::default() }, vec![u8_, u32_, md_slice]);
+    let wrap_dyn = t.dst_structure(Repr::default(), vec![u32_, dyn_t]);
+    let ref_wrap_slice = t.add(Kind::Ref(wrap_rust));
+    let ref_wrap_dyn = t.add(Kind::Ref(wrap_dyn));
+    // Unsized field not in tail position (even followed only by a ZST) and unsized field in a Sized struct both error.
+    let non_tail = t.dst_structure(Repr::default(), vec![md_slice, unit]);
+    let always_sized = t.structure(Repr::default(), vec![u32_, md_slice]);
+
+    let mut cx = LayoutCx::new(t);
+    let l = cx.layout_of(md_slice).unwrap();
+    assert!(l.is_unsized());
+    assert_eq!((l.size, l.align, offsets(&l)), (0, 1, vec![0]));
+
+    let l = cx.layout_of(wrap_rust).unwrap();
+    assert!(l.is_unsized());
+    assert_eq!((l.size, l.align, offsets(&l)), (8, 4, vec![4, 0, 5]));
+
+    let l = cx.layout_of(wrap_c).unwrap();
+    assert!(l.is_unsized());
+    assert_eq!((l.size, l.align, offsets(&l)), (8, 4, vec![0, 4, 8]));
+
+    for r in [ref_wrap_slice, ref_wrap_dyn] {
+        let l = cx.layout_of(r).unwrap();
+        assert_eq!((l.size, l.align), (16, 8));
+        assert!(matches!(l.backend_repr, BackendRepr::ScalarPair { .. }));
+    }
+
+    assert_eq!(cx.layout_of(non_tail).unwrap_err(), LayoutError::UnexpectedUnsized);
+    assert_eq!(cx.layout_of(always_sized).unwrap_err(), LayoutError::UnexpectedUnsized);
 }

@@ -110,9 +110,9 @@ fn define_expr(a: &mut Asm, g: &G, x: &ExprSets) {
     a.bind(close);
     a.close();
     a.jmp(top);
-    // `x as T`
+    // `x as T` (`ty_no_plus` so `x as usize + 1` stays `(x as usize) + 1`, while `x as Box<Any + 'static>` still parses)
     a.bind(cast);
-    a.call(r.ty);
+    a.call(r.ty_no_plus);
     a.jmp(close);
     // `lo..`, `lo..hi`, `lo..=hi`: the right side binds above ranges.
     a.bind(range);

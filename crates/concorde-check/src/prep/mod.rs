@@ -181,9 +181,10 @@ impl Tables {
 
     /// `add_body_records` with the block `use`s of the records made already (`block_uses_beside`, which needs neither
     /// the tables nor the solver world: a caller makes them while the tables are built).
-    pub fn add_block_uses(&mut self, dump: &Dump<'_>, sworld: &SWorld, uses: BlockUses) {
+    pub fn add_block_uses(&mut self, dump: &Dump<'_>, sworld: &SWorld, mut uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
+        ix.resolve_block_uses(&mut uses, dump);
         let globbed: Vec<u32> = uses.globs.iter().map(|g| g.2).collect();
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
@@ -271,7 +272,10 @@ fn tables<
             let _s = span("prepare_world: scopes (beside)");
             let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
             let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes(dump.0));
-            let uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
+            let mut uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
+            if let Some(u) = uses.as_mut() {
+                ix.resolve_block_uses(u, dump.0);
+            }
             let exported = uses.as_ref().map(|u| ix.exported(&globbed(u)));
             (scopes, ix, uses, exported)
         });

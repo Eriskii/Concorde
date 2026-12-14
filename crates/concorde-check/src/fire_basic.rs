@@ -1051,7 +1051,7 @@ impl Chk<'_> {
         loop {
             match b.kind[x as usize] {
                 k::E_PAREN => x = b.kid_list(x)[0],
-                k::E_UNARY if b.fl(x) & 3 == k::U_NEG => x = b.kid_list(x)[0],
+                k::E_UNARY if matches!(b.fl(x) & 3, k::U_NEG | k::U_NOT) => x = b.kid_list(x)[0],
                 _ => break,
             }
         }

@@ -85,3 +85,134 @@ fn depth_first_on_the_pool_equals_the_waves() {
     }
     assert!(same(&code) > 600);
 }
+
+/// Multi-crate helper: lex and parse two crate roots (`c0` with no deps, `c1` depending on `c0`).
+fn two_crates(name0: &str, code0: &str, name1: &str, code1: &str) -> (Expander, Syn) {
+    let mut bytes = code0.as_bytes().to_vec();
+    let split = bytes.len() as u32;
+    bytes.extend_from_slice(code1.as_bytes());
+    let fs = [0u32, split, bytes.len() as u32];
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let f1_tok = out.file_token_start[1];
+    let mut syn = Syn::new(2).unwrap();
+    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok]).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let root1 = arena.end(0) as u32;
+    let ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: name0.into(),
+                edition: 2021,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+            CrateInfo {
+                name: name1.into(),
+                edition: 2021,
+                root: root1,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![(name0.into(), 0)],
+            },
+        ],
+    });
+    (ex, syn)
+}
+
+/// Cross-crate module `use powerfmt::smart_display::{self, ..};` followed by `smart_display::padded_width_of!(..)`
+/// resolves into `powerfmt`'s `pub use __not_public_at_root__padded_width_of as padded_width_of;` (regression: `c64_time`).
+#[test]
+fn cross_crate_use_self_module_macro() {
+    let powerfmt = r#"
+        pub mod smart_display {
+            pub struct Metadata;
+            #[macro_export]
+            macro_rules! __not_public_at_root__padded_width_of {
+                ($x:expr) => { $x + 1 };
+            }
+            pub use __not_public_at_root__padded_width_of as padded_width_of;
+        }
+    "#;
+    let time = r#"
+        use powerfmt::smart_display::{self, Metadata};
+        pub fn width() -> usize {
+            let _ = Metadata;
+            smart_display::padded_width_of!(41)
+        }
+    "#;
+    let (mut ex, mut syn) = two_crates("powerfmt", powerfmt, "time", time);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let root1 = ex.crates[1].root;
+    let leaves = ex.body_leaves(root1);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 1, "expected smart_display::padded_width_of! to expand; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+}
+
+/// A `macro_rules!` expansion emitting a function-like proc macro (`paste::paste! { struct $name; }`) must NOT expand
+/// the proc-macro stub as a chained `macro_rules!` in DFS or wave mode (regression: `p07_paste`).
+#[test]
+fn macro_rules_chain_defers_proc_macro_stub() {
+    use concorde_expand::procmacro::{BANG, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct PasteHost(Arc<AtomicUsize>);
+    impl PmHost for PasteHost {
+        fn expand(
+            &mut self,
+            _index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            _input: &[PmTok],
+            _cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let span = globals[1];
+            Ok(PmOut {
+                tokens: Ok(vec![
+                    PmTok { tag: tag::IDENT, text: "struct".into(), span, ..Default::default() },
+                    PmTok { tag: tag::IDENT, text: "Point".into(), span, ..Default::default() },
+                    PmTok { tag: tag::OP, text: ";".into(), span, ..Default::default() },
+                ]),
+                diags: vec![],
+            })
+        }
+    }
+
+    let paste_stub = "#[macro_export] macro_rules! paste { ($($t:tt)*) => {} }";
+    let user = r#"
+        macro_rules! make_getters {
+            ($name:ident) => {
+                paste::paste! { struct $name; }
+            };
+        }
+        make_getters!(Point);
+    "#;
+    for depth_first in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mut ex, mut syn) = two_crates("paste", paste_stub, "user", user);
+        ex.opts.depth_first = depth_first;
+        let mut crates = concorde_cpu::FxMap::default();
+        crates.insert(0u16, vec![PmDecl { name: "paste".into(), kind: BANG, index: 0, attrs: vec![] }]);
+        ex.pm_setup(Arc::new(Mutex::new(Box::new(PasteHost(calls.clone())))), crates);
+        ex.start();
+        ex.run(&mut syn, 16).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "depth_first={depth_first}: proc-macro host must run paste!");
+        let has_point = (0..ex.arena.len()).any(|i| {
+            ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == "Point"
+        });
+        assert!(has_point, "depth_first={depth_first}: struct Point must be present in the expanded arena");
+    }
+}

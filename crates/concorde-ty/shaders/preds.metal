@@ -122,9 +122,10 @@ inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, u
 // Sizedness among a trait's supertrait bounds (including `where Self: ..`).
 inline uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
     bool relaxed = false, explicit_ = false;
-    for (uint k = 0u, f = 0u;; k++) {
+    SuperIter it = super_iter(c.size, trait_node);
+    for (uint f = 0u;;) {
         FUEL_STEP(c.nt.fu, f, SUPERS);
-        uint b = nth_super_bound(c.head, c.size, c.ppos, c.pres, trait_node, k, c.nt.fu);
+        uint b = next_super_bound(c.head, c.size, c.ppos, c.pres, it, c.nt.fu);
         if (b == NONE) break;
         uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, b);
         if (is_sizedness(c, t)) {

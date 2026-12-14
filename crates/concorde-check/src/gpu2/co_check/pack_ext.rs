@@ -3,7 +3,9 @@
 
 use super::known::{block_diverges_exact, block_has_tail, can_allow_ref_reborrow, expr_known_ty, has_angle_seg};
 use super::pack::Packer;
-use super::ty::{field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, no_preds, suffix_ty};
+use super::ty::{
+    field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, lower_simple_ty, no_preds, suffix_ty,
+};
 use super::{CoerceMode, PostCheck};
 use crate::ast::{NONE, k, lit};
 use crate::cx::is_pat_kind;
@@ -125,6 +127,42 @@ impl Packer<'_> {
             }
             _ => return None,
         }
+        Some(())
+    }
+
+    /// Packs simple scalar/pointer `as` casts (`E_CAST`), matching `Chk::fire_cast` including `U_NEG`/`U_NOT` literal peeling.
+    pub(super) fn pack_cast(&mut self, n: u32, t: u32) -> Option<()> {
+        let kids = self.b.kid_list(n);
+        if kids.len() != 2 {
+            return None;
+        }
+        let target_ty = lower_simple_ty(self.f, self.w, self.tcx, self.b, kids[1])?;
+        self.mark_lowered_ty(kids[1]);
+        let tk_ = self.tcx.kind(target_ty);
+        if !matches!(tk_, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT) {
+            return None;
+        }
+        if matches!(tk_, tk::PTR_CONST | tk::PTR_MUT) && self.b.kind[kids[0] as usize] == k::E_REF {
+            return None;
+        }
+        self.pairs.push((t, target_ty, 0));
+        let mut x = kids[0];
+        loop {
+            match self.b.kind[x as usize] {
+                k::E_PAREN => x = *self.b.kid_list(x).first()?,
+                k::E_UNARY if matches!(self.b.fl(x) & 3, k::U_NEG | k::U_NOT) => x = *self.b.kid_list(x).first()?,
+                _ => break,
+            }
+        }
+        if self.b.kind[x as usize] == k::E_LIT && self.b.suffix[x as usize] == NONE {
+            match (self.b.lit[x as usize], tk_) {
+                (lit::INT, tk::INT | tk::UINT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
+                (lit::FLOAT, tk::FLOAT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
+                (lit::INT, tk::CHAR) => self.pairs.push((self.v_ty[x as usize], ty::UINT0, 0)),
+                _ => {}
+            }
+        }
+        self.checks.push(PostCheck::Cast { from_node: kids[0], target: target_ty });
         Some(())
     }
 

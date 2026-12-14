@@ -7,6 +7,60 @@ use super::tokens::*;
 use super::wire::{R, W};
 use super::{bridge, print};
 
+/// Whether `s` is a plain ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`): guaranteed to lex as a single non-raw
+/// `Ident` token without Unicode normalization or a pipe round-trip to the compiler.
+fn is_ascii_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let c0 = b[0];
+    if !((c0 >= b'a' && c0 <= b'z') || (c0 >= b'A' && c0 <= b'Z') || c0 == b'_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `s` is empty or ASCII whitespace only (` `, `\t`, `\n`, `\x0b`, `\x0c`, `\r`).
+fn is_ascii_ws(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c != b' ' && (c < 9 || c > 13) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `s` is a plain unsuffixed ASCII decimal integer literal (`-?[0-9][0-9_]*`).
+fn is_ascii_dec_int(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = if !b.is_empty() && b[0] == b'-' { 1 } else { 0 };
+    if i >= b.len() || b[i] < b'0' || b[i] > b'9' {
+        return false;
+    }
+    i += 1;
+    while i < b.len() {
+        let c = b[i];
+        if !((c >= b'0' && c <= b'9') || c == b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl Server<'_> {
     /// A concatenation's base: the stream of the handle that follows (which ends), or a new one.
     fn base(&mut self, r: &mut R) -> Ts {
@@ -81,20 +135,26 @@ impl Server<'_> {
             // literal_from_str
             3 => {
                 let s = r.str();
-                let mut q = W::new();
-                q.u8(1);
-                q.str(s);
-                let b = self.ask(&q);
-                let mut a = R::new(&b);
-                if a.u8() == 0 {
-                    let (kind, hashes, sym) = (a.u8(), a.u8(), a.str());
-                    let suffix = a.opt_str();
+                if is_ascii_dec_int(s) {
                     w.u8(0);
                     let cs = self.call_site;
-                    self.put_lit(w, kind, hashes, sym, suffix, cs);
+                    self.put_lit(w, lit::INTEGER, 0, s, None, cs);
                 } else {
-                    w.u8(1);
-                    w.str(a.str());
+                    let mut q = W::new();
+                    q.u8(1);
+                    q.str(s);
+                    let b = self.ask(&q);
+                    let mut a = R::new(&b);
+                    if a.u8() == 0 {
+                        let (kind, hashes, sym) = (a.u8(), a.u8(), a.str());
+                        let suffix = a.opt_str();
+                        w.u8(0);
+                        let cs = self.call_site;
+                        self.put_lit(w, kind, hashes, sym, suffix, cs);
+                    } else {
+                        w.u8(1);
+                        w.str(a.str());
+                    }
                 }
             }
             // emit_diagnostic
@@ -132,20 +192,32 @@ impl Server<'_> {
             // ts_from_str
             9 => {
                 let s = r.str();
-                let mut q = W::new();
-                q.u8(0);
-                q.str(s);
-                put_sp(&mut q, self.call_site);
-                let b = self.ask(&q);
-                let mut a = R::new(&b);
-                if a.u8() == 0 {
-                    let ts = get_stream(&mut a);
+                if is_ascii_ws(s) {
                     w.u8(0);
+                    let h = self.ts(empty());
+                    w.u32(h);
+                } else if is_ascii_ident(s) {
+                    w.u8(0);
+                    let cs = self.call_site;
+                    let ts = std::rc::Rc::new(vec![Tree::Token(Tok::Ident { sym: Txt::new(s), raw: false }, ALONE, cs)]);
                     let h = self.ts(ts);
                     w.u32(h);
                 } else {
-                    w.u8(1);
-                    w.str(a.str());
+                    let mut q = W::new();
+                    q.u8(0);
+                    q.str(s);
+                    put_sp(&mut q, self.call_site);
+                    let b = self.ask(&q);
+                    let mut a = R::new(&b);
+                    if a.u8() == 0 {
+                        let ts = get_stream(&mut a);
+                        w.u8(0);
+                        let h = self.ts(ts);
+                        w.u32(h);
+                    } else {
+                        w.u8(1);
+                        w.str(a.str());
+                    }
                 }
             }
             // ts_to_string
@@ -163,6 +235,7 @@ impl Server<'_> {
                 let mut ts = self.base(&mut r);
                 let v = std::rc::Rc::make_mut(&mut ts);
                 let n = r.usize();
+                v.reserve(n);
                 for _ in 0..n {
                     let t = self.get_tree(&mut r);
                     push_internal(v, t);
@@ -316,16 +389,21 @@ impl Server<'_> {
             // symbol_normalize_and_validate_ident
             _ => {
                 let s = r.str();
-                let mut q = W::new();
-                q.u8(3);
-                q.str(s);
-                let b = self.ask(&q);
-                let mut a = R::new(&b);
-                if a.u8() == 0 {
+                if is_ascii_ident(s) {
                     w.u8(0);
-                    w.str(a.str());
+                    w.str(s);
                 } else {
-                    w.u8(1);
+                    let mut q = W::new();
+                    q.u8(3);
+                    q.str(s);
+                    let b = self.ask(&q);
+                    let mut a = R::new(&b);
+                    if a.u8() == 0 {
+                        w.u8(0);
+                        w.str(a.str());
+                    } else {
+                        w.u8(1);
+                    }
                 }
             }
         }

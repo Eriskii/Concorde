@@ -32,6 +32,10 @@ pub fn fcm<const M: usize>(x: Fc<M>) {}
 pub fn fcx(x: Fc<3, u16>) {}
 pub trait Sup: Rd + Fr {}
 impl Fr for E {}
+pub struct Table<const L: usize> {}
+pub type DefaultImpl = Table<1>;
+pub struct Crc<W, I = DefaultImpl>(W, I);
+pub fn crc_default(x: Crc<u32>) {}
 "#;
 
 #[test]
@@ -63,6 +67,7 @@ fn defaults_read_the_use_sites_arguments() {
         ("fc4", "fn(defaults::Fc<4, [u8; 4]>)"),
         ("fcm", "fn(defaults::Fc<M, [u8; M]>)"),
         ("fcx", "fn(defaults::Fc<3, u16>)"),
+        ("crc_default", "fn(defaults::Crc<u32, defaults::Table<1>>)"),
     ];
     for (name, ty) in want {
         let line = sig(name);

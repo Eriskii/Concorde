@@ -90,6 +90,36 @@ fn small_items() {
 }
 
 #[test]
+fn bare_trait_objects_with_plus() {
+    let (ctx, parser) = setup();
+    let src = "\
+        type Result<T> = result::Result<T, Box<error::Error + Send + Sync>>;\n\
+        fn f(x: Box<Any + 'static>, g: Box<Fn(i32) -> i32 + Send + 'static>) -> Box<Iterator<Item = u8> + Send> {\n\
+            let _ = (x as Box<Any + 'static>);\n\
+            let _ = 1 as usize + 2;\n\
+            let _ = Box::<error::Error + Send + Sync>::from(0);\n\
+            todo!()\n\
+        }\n\
+        fn g(a: &(Any + 'static), b: Box<::std::error::Error + Send>, c: &dyn Fn() -> i32 + Send) {}\n\
+    ";
+    let (corpus, res) = parse_src(&ctx, &parser, src);
+    assert!(res.errors.is_empty(), "errors parsing bare trait objects: {:?}", res.errors);
+    let f = Flat::new(&res.ast);
+    f.check();
+    let k = concorde_syntax::ast::TY_DYN;
+    let bare_dyns: Vec<usize> =
+        (0..f.head.len()).filter(|&i| f.kind(i) == k && (f.flags(i) & concorde_syntax::ast::F_BARE) != 0).collect();
+    // Header bare trait objects: `error::Error + Send + Sync`, `Any + 'static`, `Fn(i32) -> i32 + Send + 'static`,
+    // `Iterator<Item = u8> + Send`, `Any + 'static` (in `&(Any + 'static)`), `::std::error::Error + Send`.
+    assert_eq!(bare_dyns.len(), 6, "expected 6 header bare TY_DYN nodes, got {}: {}", bare_dyns.len(), dump_all(&f, &corpus));
+    for d in bare_dyns {
+        let kids = f.children(d);
+        assert!(kids.len() >= 2, "bare TY_DYN must have >= 2 bounds");
+        assert_eq!(f.kind(kids[0]), concorde_syntax::ast::TRAIT_BOUND, "first child of bare TY_DYN must be TRAIT_BOUND");
+    }
+}
+
+#[test]
 fn program_size() {
     let p = concorde_syntax::grammar::build().unwrap();
     println!(

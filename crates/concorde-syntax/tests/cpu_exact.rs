@@ -39,6 +39,27 @@ fn tiny_sources_match() {
 }
 
 #[test]
+fn bare_trait_objects_match_gpu_and_cpu() {
+    let gpu = Gpu::new();
+    let program = grammar::build().unwrap();
+    let parser = CpuParser::new(&program).unwrap();
+    let pool = Pool::new(4);
+    let srcs: [&[u8]; 2] = [
+        b"type Result<T> = result::Result<T, Box<error::Error + Send + Sync>>;\n\
+          fn f(a: Box<Any + 'static>, b: &(Fn(u8) -> u8 + Send)) -> Box<::std::error::Error + Send> { let _ = (a as Box<Any + 'static>); let _ = 1 as usize + 2; }",
+        b"fn g() { let _ = Box::<error::Error + Send + Sync>::from(0); }",
+    ];
+    let host = gpu.lex_sources(&srcs);
+    let g = gpu.parse(&host, None);
+    assert!(g.errors.is_empty(), "GPU errors: {:?}", g.errors);
+    for (opts, exact) in [(CpuOptions::exact(), true), (CpuOptions::coarse(), false)] {
+        let c = cpu_run(&parser, &pool, &host, &opts);
+        compare(&g, &c, exact).unwrap();
+        assert!(c.errors.is_empty(), "CPU errors: {:?}", c.errors);
+    }
+}
+
+#[test]
 fn core_alloc_std_batch_matches() {
     let gpu = Gpu::new();
     let program = grammar::build().unwrap();

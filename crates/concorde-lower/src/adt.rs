@@ -193,17 +193,21 @@ impl Fx<'_, '_, '_> {
             && !tl.l.is_sized()
             && let Ok(tys) = self.field_tys(t, vi)
             && fi + 1 == tys.len()
-            && self.cx.dyn_tail(tys[fi])
         {
-            let (_, mut a) = self.size_align_of_val(tys[fi], m)?;
-            if let Some(p) = self.pack_of(t) {
-                a = self.umin(a, p);
+            if self.cx.dyn_tail(tys[fi]) {
+                let (_, mut a) = self.size_align_of_val(tys[fi], m)?;
+                if let Some(p) = self.pack_of(t) {
+                    a = self.umin(a, p);
+                }
+                let base = self.addr(pl);
+                let o = self.konst(TY_I64, off as u64);
+                let o = self.align_up(o, a);
+                let p = self.b.bin_new(OP_ADD, TY_I64, base, o);
+                return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: Some(m) });
             }
-            let base = self.addr(pl);
-            let o = self.konst(TY_I64, off as u64);
-            let o = self.align_up(o, a);
-            let p = self.b.bin_new(OP_ADD, TY_I64, base, o);
-            return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
+            if self.cx.is_unsized(tys[fi]) {
+                return Ok(Pl { meta: Some(m), ..pl.at(off) });
+            }
         }
         Ok(pl.at(off))
     }

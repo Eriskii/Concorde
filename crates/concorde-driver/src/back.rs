@@ -433,6 +433,9 @@ pub(crate) fn back(
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    if let Some(b) = bck.as_ref() {
+        b.promote();
+    }
     let missing = ls.missing_imports.take();
     drop(span);
     module_fingerprint("lower", &m);

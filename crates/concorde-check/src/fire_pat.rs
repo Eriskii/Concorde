@@ -90,7 +90,11 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if never || (self.phase >= 1 && !self.pat_hold) => {
+                    None if never
+                        || (self.phase >= 1
+                            && !self.pat_hold
+                            && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))) =>
+                    {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -142,7 +146,13 @@ impl Chk<'_> {
         // (The diverging variable of a `!` scrutinee is the patterns' to decide: they do not wait for it.)
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if never || (self.phase > u8::from(dp) && !self.pat_hold) => self.shallow(x),
+            None if never
+                || (self.phase > u8::from(dp)
+                    && !self.pat_hold
+                    && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))) =>
+            {
+                self.shallow(x)
+            }
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -760,6 +770,77 @@ impl Chk<'_> {
 }
 
 impl Chk<'_> {
+    /// Whether pattern `n` (local) is inside a parameter of a closure passed as an argument to a call or method call
+    /// whose call item, closure coercion, `Fn*` obligation or parameter projection is still pending: its parameter type
+    /// comes from that call (`let DeriveInput { attrs, .. } = syn::parse(input)?; attrs.iter().map(|Attribute { meta,
+    /// .. }| meta)` must peel `&Attribute` once `.map` fires rather than unifying `?P = Attribute` in the same phase-1
+    /// round as `DeriveInput`).
+    fn closure_param_call_pending(&mut self, bi: usize, n: u32, x: u32) -> bool {
+        let b = self.bodies[bi];
+        let mut cur = n;
+        let mut cl = NONE;
+        for _ in 0..64 {
+            let p = b.parent[cur as usize];
+            if p == NONE {
+                return false;
+            }
+            match b.kind[p as usize] {
+                k::PARAM => {
+                    let gp = b.parent[p as usize];
+                    if gp != NONE && b.kind[gp as usize] == k::E_CLOSURE {
+                        cl = gp;
+                    }
+                    break;
+                }
+                kd if crate::cx::is_pat_kind(kd) => cur = p,
+                _ => return false,
+            }
+        }
+        if cl == NONE {
+            return false;
+        }
+        let mut c = cl;
+        let mut p = b.parent[cl as usize];
+        while p != NONE && b.kind[p as usize] == k::E_PAREN {
+            c = p;
+            p = b.parent[p as usize];
+        }
+        if p == NONE || !matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) || b.kid_list(p).first() == Some(&c) {
+            return false;
+        }
+        let base = self.bi[bi].base;
+        let (gp, gcl) = (base + p, base + cl);
+        let cl_ty = self.shallow(self.ty[gcl as usize]);
+        let sx = self.shallow(x);
+        let mut k = 0;
+        while let Some(j) = self.body_item(bi as u32, k) {
+            k += 1;
+            let q = self.pend[j];
+            if !q.alive {
+                continue;
+            }
+            if q.node == gp && matches!(q.kind, crate::cx::pk::CALL | crate::cx::pk::METHOD) {
+                return true;
+            }
+            if q.node == gcl && q.kind == crate::cx::pk::COERCE {
+                return true;
+            }
+            if q.kind == crate::cx::pk::OBLIG
+                && (q.a == self.lang.fn_once
+                    || q.a == self.lang.fn_mut
+                    || q.a == self.lang.fn_
+                    || self.lang.async_fns.contains(&q.a))
+                && self.list(q.b).first().is_some_and(|&s| self.shallow(s) == cl_ty)
+            {
+                return true;
+            }
+            if q.kind == crate::cx::pk::PROJ && self.shallow(q.b) == sx {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The generic arguments written in the path of the pattern `n` naming `d`: a struct's from its last segment, a
     /// variant's from the last segment or the enum's before it.
     fn pat_path_args(&mut self, bi: usize, kids: &[u32], n: u32, d: u32) -> Vec<Option<u32>> {

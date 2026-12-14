@@ -128,11 +128,22 @@ impl Chk<'_> {
         }
         let ret = self.bi[bi].ret;
         if let Some(body) = b.children(0).find(|&c| b.kind[c as usize] == k::E_BLOCK) {
-            // The body's expected type is the return type: its tail is coerced to it, the block has that type.
             let bt = self.ty[(base + body) as usize];
             self.inf.cur_node = base + body;
-            self.unify(bt, ret);
-            self.tail_coerce[(base + body) as usize] = true;
+            let has_tail = b
+                .children(body)
+                .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
+                .last()
+                .is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR);
+            if has_tail || crate::coroutine::is_closure_like(b, body) || b.fl(body) & (k::F_TRY | k::F_CONST) != 0 {
+                // The body's expected type is the return type: its tail is coerced to it, the block has that type.
+                self.unify(bt, ret);
+                self.tail_coerce[(base + body) as usize] = true;
+            } else {
+                // A plain fn body without a tail expression (`fn f() -> T { return x; }`): its own type is `!` or `()`
+                // (`fire_block`), coerced to `ret`.
+                self.coerce_site(bi, base + body, bt, ret);
+            }
         }
         for n in 0..b.len() as u32 {
             self.inf.cur_node = base + n;

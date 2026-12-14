@@ -1,6 +1,6 @@
 //! Control flow: blocks and statements, `if` and `let` chains, `match`, loops, `break` / `continue` / `return`.
 
-use crate::build::{B, Exit, Gave, Op, OpK};
+use crate::build::{B, Exit, Gave, Op, SmallU32};
 use crate::ir::*;
 use concorde_check::ast::k;
 
@@ -42,8 +42,12 @@ impl B<'_, '_> {
             self.exits.push(Exit { label, brk, cont: NONE, val: r, scope_depth: self.depth() });
         }
         self.push_scope();
-        let stmts: Vec<u32> =
-            self.kids_all(n).into_iter().filter(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR)).collect();
+        let mut stmts = SmallU32::default();
+        for c in self.kids_all(n) {
+            if !matches!(self.kind(c), k::LIFETIME | k::ATTR) {
+                stmts.push(c);
+            }
+        }
         let mut tail = None;
         for (i, &s) in stmts.iter().enumerate() {
             let last = i + 1 == stmts.len();
@@ -125,9 +129,12 @@ impl B<'_, '_> {
     fn let_stmt_in(&mut self, s: u32) -> Result<(), Gave> {
         let fl = self.fl(s);
         let kids = self.kids(s);
-        let Some(&pat) = kids.iter().find(|&&c| crate::build::is_pat(self.kind(c))) else { return Ok(()) };
-        let rest: Vec<u32> = kids.iter().copied().skip_while(|&c| c != pat).skip(1).collect();
-        let mut rest = rest.into_iter().filter(|&c| !(k::TY_PATH..=k::TY_TYPEOF).contains(&self.kind(c)));
+        let Some(pi) = kids.iter().position(|&c| crate::build::is_pat(self.kind(c))) else { return Ok(()) };
+        let pat = kids[pi];
+        let mut rest = kids[pi + 1..]
+            .iter()
+            .copied()
+            .filter(|&c| !(k::TY_PATH..=k::TY_TYPEOF).contains(&self.kind(c)));
         let init = if fl & k::F_LET_INIT != 0 { rest.next() } else { None };
         let els = if fl & k::F_LET_ELSE != 0 { rest.next() } else { None };
         let Some(init) = init else {
@@ -157,7 +164,7 @@ impl B<'_, '_> {
 
     /// A shallow read of a scrutinee place (its discriminant).
     pub fn inspect(&mut self, o: &Op, node: u32) {
-        if let OpK::P(p) = &o.k
+        if let crate::build::OpK::P(p) = &o.k
             && let Root::Local(_) = p.root
         {
             let id = self.place_id(p);
@@ -264,15 +271,23 @@ impl B<'_, '_> {
         let kids = self.kids(n);
         let o = self.adj(kids[0])?;
         self.inspect(&o, n);
-        let arms: Vec<u32> = kids[1..].iter().copied().filter(|&c| self.kind(c) == k::ARM).collect();
+        let mut arms = SmallU32::default();
+        for &c in &kids[1..] {
+            if self.kind(c) == k::ARM {
+                arms.push(c);
+            }
+        }
         let r = self.val_for(ty);
         if arms.is_empty() {
             self.unreachable();
             return Ok(Op::val(r, ty));
         }
         let join = self.new_block();
-        let blocks: Vec<u32> = arms.iter().map(|_| self.new_block()).collect();
-        for &b in &blocks {
+        let mut blocks = SmallU32::default();
+        for _ in arms.iter() {
+            blocks.push(self.new_block());
+        }
+        for &b in blocks.iter() {
             self.goto(b);
         }
         for (i, &arm) in arms.iter().enumerate() {
@@ -306,7 +321,12 @@ impl B<'_, '_> {
     pub fn loop_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let kd = self.kind(n);
         let label = if self.fl(n) & k::F_LABEL != 0 { self.label_of(n) } else { NONE };
-        let kids: Vec<u32> = self.kids(n).into_iter().filter(|&c| self.kind(c) != k::LIFETIME).collect();
+        let mut kids = SmallU32::default();
+        for c in self.kids(n) {
+            if self.kind(c) != k::LIFETIME {
+                kids.push(c);
+            }
+        }
         let r = self.val_for(ty);
         let brk = self.new_block();
         let header = self.new_block();
@@ -370,11 +390,11 @@ impl B<'_, '_> {
 
     pub fn jump_expr(&mut self, n: u32) -> Result<(), Gave> {
         let kd = self.kind(n);
-        let kids: Vec<u32> = self.kids(n).into_iter().filter(|&c| self.kind(c) != k::LIFETIME).collect();
+        let expr = self.kids(n).into_iter().find(|&c| self.kind(c) != k::LIFETIME);
         match kd {
             k::E_RETURN | k::E_BECOME | k::E_YEET => {
-                let v = match kids.first() {
-                    Some(&c) => self.val_node(c)?,
+                let v = match expr {
+                    Some(c) => self.val_node(c)?,
                     None => NONE,
                 };
                 if kd == k::E_RETURN {
@@ -395,8 +415,8 @@ impl B<'_, '_> {
                 let (brk, cont, val, depth) =
                     (self.exits[t].brk, self.exits[t].cont, self.exits[t].val, self.exits[t].scope_depth);
                 if kd == k::E_BREAK {
-                    let v = match kids.first() {
-                        Some(&c) => self.val_node(c)?,
+                    let v = match expr {
+                        Some(c) => self.val_node(c)?,
                         None => NONE,
                     };
                     self.merge_into(v, val, n);

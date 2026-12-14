@@ -9,7 +9,7 @@
 //! `env!` reads the environment its own build saw (recorded in the manifest), as rustc's does.
 
 use crate::pipeline::Cfg;
-use std::collections::HashMap;
+use concorde_cpu::FxMap;
 use std::path::{Path, PathBuf};
 
 /// The first line of a manifest.
@@ -185,12 +185,17 @@ pub fn crate_type(src: &str, given: Option<&str>) -> String {
 /// The names of `extern crate NAME` items in `src` (by words: comments and dead code included, which only loads a
 /// crate the program does not use).
 pub fn extern_crates(src: &str) -> Vec<String> {
-    let words: Vec<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
     let mut v: Vec<String> = vec![];
-    for w in words.windows(3) {
-        if w[0] == "extern" && w[1] == "crate" && w[2] != "self" && !v.iter().any(|x| x == w[2]) {
-            v.push(w[2].to_string());
+    if !src.contains("extern") {
+        return v;
+    }
+    let (mut prev2, mut prev1) = ("", "");
+    for w in src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()) {
+        if prev2 == "extern" && prev1 == "crate" && w != "self" && !v.iter().any(|x| x == w) {
+            v.push(w.to_string());
         }
+        prev2 = prev1;
+        prev1 = w;
     }
     v
 }
@@ -251,7 +256,7 @@ struct Walk<'a> {
     cfg: &'a Cfg,
     g: Graph,
     /// A manifest's (or source's) canonical path -> its index.
-    seen: HashMap<PathBuf, usize>,
+    seen: FxMap<PathBuf, usize>,
 }
 
 impl Walk<'_> {
@@ -325,16 +330,19 @@ impl Walk<'_> {
             };
             wanted.push((n.clone(), path));
         }
-        let files = match search.is_empty() || cargo {
-            true => vec![(root.to_path_buf(), std::fs::read_to_string(root).unwrap_or_default())],
-            false => crate::modwalk::crate_files(root),
-        };
-        for n in files.iter().flat_map(|f| extern_crates(&f.1)) {
-            if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
-                continue;
-            }
-            if let Some(p) = Self::find(search, &n) {
-                wanted.push((n, p));
+        if !search.is_empty() {
+            let files = if cargo {
+                vec![(root.to_path_buf(), std::fs::read_to_string(root).unwrap_or_default())]
+            } else {
+                crate::modwalk::crate_files(root)
+            };
+            for n in files.iter().flat_map(|f| extern_crates(&f.1)) {
+                if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
+                    continue;
+                }
+                if let Some(p) = Self::find(search, &n) {
+                    wanted.push((n, p));
+                }
             }
         }
         let mut out = vec![];
@@ -370,7 +378,7 @@ impl Walk<'_> {
 
 /// The library graph of a build of `root` (the user crate's root file) with `cfg`'s `--extern`s and `-L`s.
 pub fn graph(root: &Path, cfg: &Cfg) -> Result<Graph, String> {
-    let mut w = Walk { cfg, g: Graph::default(), seen: HashMap::new() };
+    let mut w = Walk { cfg, g: Graph::default(), seen: FxMap::default() };
     let search: Vec<String> = cfg.lib_dirs.iter().map(|d| abs(d)).collect();
     let cargo = std::env::var_os("CARGO_PKG_NAME").is_some();
     w.g.user = w.deps(root, &cfg.externs, &search, cargo, 0)?;

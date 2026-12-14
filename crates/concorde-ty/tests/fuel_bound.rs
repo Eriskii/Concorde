@@ -78,6 +78,35 @@ fn tiny_crate_out_of_fuel_fails_fast() {
 }
 
 #[test]
+fn many_supertraits_fit_tight_and_wide_fuel() {
+    let mut src = String::from("pub trait Root { type Out; }\n");
+    for i in 0..160 {
+        src.push_str(&format!("pub trait B{i} {{}}\n"));
+    }
+    src.push_str("pub trait Big: B0");
+    for i in 1..150 {
+        src.push_str(&format!(" + B{i}"));
+    }
+    src.push_str(" where Self: B150");
+    for i in 151..160 {
+        src.push_str(&format!(" + B{i}"));
+    }
+    src.push_str(" + Root {}\n");
+    src.push_str("pub trait Sub: Big {}\n");
+    src.push_str("pub fn f<T: Sub>(x: T::Out) -> T::Out { x }\n");
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("concorde-ty-fuel-supers");
+    let spec = write_crate(&dir, "supers", &[("lib.rs", &src)], 2021, &[]);
+    let w = World::new_with(vec![spec], &FuelOpts::default()).unwrap();
+    let input = w.input();
+    let (lim, caps) = (Limits::for_nodes(input.n_nodes), Caps::for_nodes(input.n_nodes));
+    for run_lim in [lim, lim.widened()] {
+        let l = concorde_ty::lower_once(&w.stack.ctx, &input, run_lim, caps).unwrap();
+        fuel::check(l.interner.fuel.as_slice()).unwrap();
+        assert!(l.stats.bound_ms.iter().all(|&b| b <= concorde_gpu::safety::TARGET_MS));
+    }
+}
+
+#[test]
 #[ignore = "the std graph: run after the tiny case passes"]
 fn std_graph_out_of_fuel_fails_fast() {
     let opts = FuelOpts { kernel_cap: Some(1), ..Default::default() };

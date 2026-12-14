@@ -130,6 +130,12 @@ impl PhaseSched {
         }
     }
 
+    /// Default worker count for parallel NLL borrow checking beside lowering: `cpu_threads / 4` clamped to `2..=6`
+    /// (4 workers on 16–18 core chips), capped by `self.threads.max(1)` so single-thread overrides stay 1.
+    pub(crate) fn borrowck_threads(&self) -> usize {
+        (self.caps.cpu_threads / 4).clamp(2, 6).min(self.threads.max(1))
+    }
+
     /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_borrowck(

@@ -43,48 +43,74 @@ inline uint bound_trait(
     return (k == DK_TRAIT || k == DK_TRAIT_ALIAS) ? d : NONE;
 }
 
-// The k-th supertrait bound node of a trait: its direct bounds, then the bounds of `where Self: ..` clauses.
-inline uint nth_super_bound(
+// Cursor over the supertrait bound nodes of a trait: its direct bounds, then the bounds of `where Self: ..` clauses.
+struct SuperIter {
+    uint c;
+    uint end;
+    uint w;
+    uint wend;
+    uint x;
+    uint xend;
+};
+
+inline SuperIter super_iter(device const uint* size, uint trait_node) {
+    SuperIter it = {trait_node + 1u, trait_node + size[trait_node], 0u, 0u, 0u, 0u};
+    return it;
+}
+
+// The next supertrait bound node of a trait, or NONE when exhausted (or out of fuel).
+inline uint next_super_bound(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
-    uint trait_node, uint k, thread TyFuel* fu
+    thread SuperIter& it, thread TyFuel* fu
 ) {
-    uint n = 0u, f = 0u;
-    uint c = trait_node + 1u, end = trait_node + size[trait_node];
-    while (c < end) {
-        FUEL_STEP(fu, f, SUPER_KIDS);
-        uint ck = kind_of(head[c]);
-        if (ck == K_TRAIT_BOUND) {
-            if (n == k) return c;
-            n++;
-        } else if (ck == K_WHERE) {
-            uint w = c + 1u, wend = c + size[c], fw = 0u;
-            while (w < wend) {
+    for (uint fc = 0u;;) {
+        FUEL_STEP(fu, fc, SUPER_KIDS);
+        if (it.x < it.xend) {
+            uint fx = 0u;
+            while (it.x < it.xend) {
+                FUEL_STEP(fu, fx, SUPER_WHERE_BOUND);
+                uint cur = it.x;
+                it.x += size[cur];
+                if (kind_of(head[cur]) == K_TRAIT_BOUND) return cur;
+            }
+            if (it.x < it.xend) return NONE;
+        }
+        if (it.w < it.wend) {
+            uint fw = 0u;
+            while (it.w < it.wend) {
                 FUEL_STEP(fu, fw, SUPER_WHERE);
-                if (kind_of(head[w]) == K_WHERE_TYPE) {
-                    uint bt = NONE, x = w + 1u, xend = w + size[w], fx = 0u;
-                    while (x < xend && bt == NONE) {
-                        FUEL_STEP(fu, fx, SUPER_WHERE_TY);
-                        if (is_ty_kind(kind_of(head[x]))) bt = x;
-                        x += size[x];
+                uint cur_w = it.w;
+                uint w_end = cur_w + size[cur_w];
+                it.w = w_end;
+                if (kind_of(head[cur_w]) == K_WHERE_TYPE) {
+                    uint bt = NONE, y = cur_w + 1u, fy = 0u;
+                    while (y < w_end && bt == NONE) {
+                        FUEL_STEP(fu, fy, SUPER_WHERE_TY);
+                        if (is_ty_kind(kind_of(head[y]))) bt = y;
+                        y += size[y];
                     }
+                    if (bt == NONE && y < w_end) return NONE;
                     uint p = (bt == NONE) ? NONE : ppos[bt];
                     if (p != NONE && res_class(pres[p]) == RC_SELF_TY_PARAM) {
-                        x = w + 1u;
-                        fx = 0u;
-                        while (x < xend) {
-                            FUEL_STEP(fu, fx, SUPER_WHERE_BOUND);
-                            if (kind_of(head[x]) == K_TRAIT_BOUND) {
-                                if (n == k) return x;
-                                n++;
-                            }
-                            x += size[x];
-                        }
+                        it.x = cur_w + 1u;
+                        it.xend = w_end;
+                        break;
                     }
                 }
-                w += size[w];
             }
+            if (it.x < it.xend) continue;
+            if (it.w < it.wend) return NONE;
         }
-        c += size[c];
+        if (it.c >= it.end) return NONE;
+        uint cur_c = it.c;
+        uint c_end = cur_c + size[cur_c];
+        it.c = c_end;
+        uint ck = kind_of(head[cur_c]);
+        if (ck == K_TRAIT_BOUND) return cur_c;
+        if (ck == K_WHERE) {
+            it.w = cur_c + 1u;
+            it.wend = c_end;
+        }
     }
     return NONE;
 }
@@ -98,14 +124,14 @@ inline uint find_assoc(
     nh = 0u;
     uint a = lookup_assoc_ty(t, t0, name);
     if (a != NONE) return a;
-    uint ts[3], ks[3];
+    SuperIter it[3];
     uint depth = 0u;
-    ts[0] = t0;
-    ks[0] = 0u;
+    it[0] = super_iter(size, t.d0[t0].x);
     for (uint f = 0u;;) {
         FUEL_STEP(t.fu, f, ASSOC_SEARCH);
-        uint b = nth_super_bound(head, size, ppos, pres, t.d0[ts[depth]].x, ks[depth], t.fu);
-        ks[depth]++;
+        SuperIter cur = it[depth];
+        uint b = next_super_bound(head, size, ppos, pres, cur, t.fu);
+        it[depth] = cur;
         if (b == NONE) {
             if (depth == 0u) return NONE;
             depth--;
@@ -118,8 +144,7 @@ inline uint find_assoc(
         if (a != NONE) { nh = depth + 1u; return a; }
         if (depth < 2u) {
             depth++;
-            ts[depth] = t1;
-            ks[depth] = 0u;
+            it[depth] = super_iter(size, t.d0[t1].x);
         }
     }
     return NONE;

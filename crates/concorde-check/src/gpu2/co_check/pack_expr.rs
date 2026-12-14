@@ -8,7 +8,7 @@ use super::known::{
 use super::pack::Packer;
 use super::ty::{field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, lower_simple_ty, no_preds};
 use super::{CoerceMode, PostCheck};
-use crate::ast::{NONE, k, lit};
+use crate::ast::{NONE, k};
 use crate::cx::is_pat_kind;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{fnh, tk, ty};
@@ -38,19 +38,28 @@ impl Packer<'_> {
         }
         if let Some(s) = tail {
             let &e = self.b.kid_list(s).first()?;
+            let ek = self.b.kind[e as usize];
+            // Diverging tails (`{ return }`, `{ break }`, `{ continue }`, `{ unsafe { return; } }`) stay on CPU `Chk`
+            // so `co_check` matches `gen_block`'s diverging arm/tail rules bit-for-bit.
+            if matches!(ek, k::E_RETURN | k::E_BREAK | k::E_CONTINUE)
+                || (ek == k::E_BLOCK && !block_has_tail(self.b, e) && block_diverges_exact(self.b, e) != Some(false))
+            {
+                return None;
+            }
             self.pairs.push((t, self.v_ty[e as usize], 0));
             if self.tail_coerce[n as usize] {
-                if self.b.kind[e as usize] == k::E_BLOCK {
+                if ek == k::E_BLOCK && block_has_tail(self.b, e) {
                     self.tail_coerce[e as usize] = true;
-                } else if !matches!(self.b.kind[e as usize], k::E_IF | k::E_MATCH) {
+                } else if ek == k::E_IF && self.b.fl(e) & k::F_HAS_ELSE == 0 {
+                    self.coercions.push((e, t, CoerceMode::Trivial));
+                } else if !matches!(ek, k::E_IF | k::E_MATCH) {
                     self.coercions.push((e, t, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, e) }));
                 }
             }
         } else if block_diverges_exact(self.b, n)? {
             let p = self.b.parent[n as usize];
-            if n == self.root_block {
-                // Already unified with closed `ret`: matches `Chk::fire_block` early return.
-            } else if self.div_if_arm[n as usize]
+            if n == self.root_block
+                || self.div_if_arm[n as usize]
                 || (p != NONE && matches!(self.b.kind[p as usize], k::E_LOOP | k::E_WHILE))
             {
                 self.pairs.push((t, ty::NEVER, 0));
@@ -346,41 +355,6 @@ impl Packer<'_> {
         } else {
             self.pairs.push((t, ty::UNIT, 0));
         }
-        Some(())
-    }
-
-    pub(super) fn pack_cast(&mut self, n: u32, t: u32) -> Option<()> {
-        let kids = self.b.kid_list(n);
-        if kids.len() != 2 {
-            return None;
-        }
-        let target_ty = lower_simple_ty(self.f, self.w, self.tcx, self.b, kids[1])?;
-        self.mark_lowered_ty(kids[1]);
-        let tk_ = self.tcx.kind(target_ty);
-        if !matches!(tk_, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT) {
-            return None;
-        }
-        if matches!(tk_, tk::PTR_CONST | tk::PTR_MUT) && self.b.kind[kids[0] as usize] == k::E_REF {
-            return None;
-        }
-        self.pairs.push((t, target_ty, 0));
-        let mut x = kids[0];
-        loop {
-            match self.b.kind[x as usize] {
-                k::E_PAREN => x = *self.b.kid_list(x).first()?,
-                k::E_UNARY if self.b.fl(x) & 3 == k::U_NEG => x = *self.b.kid_list(x).first()?,
-                _ => break,
-            }
-        }
-        if self.b.kind[x as usize] == k::E_LIT && self.b.suffix[x as usize] == NONE {
-            match (self.b.lit[x as usize], tk_) {
-                (lit::INT, tk::INT | tk::UINT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
-                (lit::FLOAT, tk::FLOAT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
-                (lit::INT, tk::CHAR) => self.pairs.push((self.v_ty[x as usize], ty::UINT0, 0)),
-                _ => {}
-            }
-        }
-        self.checks.push(PostCheck::Cast { from_node: kids[0], target: target_ty });
         Some(())
     }
 

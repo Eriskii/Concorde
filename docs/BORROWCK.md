@@ -43,9 +43,10 @@ buckets (the regions of its outermost reference, the rest), and the flow graph's
 - a mutable borrow writes back into the borrowed data's buckets (invariance);
 - a call passes loans as the callee's signature says (`sig.rs`): lifetimes by name, elided ones by rustc's elision
   rules, type parameters and `Self` by name, outlives bounds, `impl Trait` outputs capturing all inputs in edition 2024
-  (only their lifetime bound when they have one), only the output of `Fn(..) -> R` sugar, nothing through raw
-  pointers; a flow that goes only through type parameters is dropped when the call's arguments instantiate them with
-  types that hold no region; arguments that flow into a `&mut` input's contents write back through it;
+  (only their `use<..>` precise-capturing list or lifetime bound when present), only the output of `Fn(..) -> R` sugar,
+  nothing through raw pointers; a flow that goes only through type parameters is dropped when the call's arguments
+  instantiate them with types that hold no region; arguments that flow into a `&mut` input's contents write back through
+  it;
 - constructors, aggregates, operators and casts hold their operands' loans.
 
 Moves follow the type: a value of a type that is not `Copy` (decided structurally and from the `Copy` impls and their
@@ -75,13 +76,15 @@ fuel (`flow::solve`), each 64-fact word an independent problem: the shape of the
 
 ## Error codes
 
-E0499, E0502, E0503, E0505, E0506 (conflicting accesses), E0382 / E0381 (use of a moved or uninitialized value),
-E0384 (an immutable local assigned twice), E0596 / E0594 (a mutable borrow of or an assignment to an immutable place),
-E0597 (a local dead while borrowed), E0515 (a returned value holding a loan of a local), E0507 (a move out of data
-behind a reference). Primary spans are rustc's: the conflicting access, the use after the move, the borrow of a value
-that does not live long enough. Not modelled: closure and coroutine bodies, temporaries' lifetimes (E0716), regions
-of the signature against the body (E0521, E0621, lifetime errors), E0373, E0508/E0509 (moves out of arrays and `Drop`
-types), match guards' fake borrows, union field overlap.
+E0499, E0502, E0503, E0505, E0506 (conflicting accesses), E0382 / E0381 (use of a moved or uninitialized value,
+including constant-index array element move paths), E0384 (an immutable local assigned twice), E0596 / E0594 (a mutable
+borrow of or an assignment to an immutable place), E0597 (a local dead while borrowed), E0515 (a returned value holding
+a loan of a local or a non-promoted temporary, respecting rvalue static promotion), E0507 (a move out of data behind a
+reference), E0508 (a non-`Copy` move out of an array or slice by index), E0509 (a non-`Copy` move out of a type
+implementing `Drop`, exempting `Box<T>`). Primary spans are rustc's: the conflicting access, the use after the move, the
+borrow of a value that does not live long enough. Not modelled: closure and coroutine bodies, temporary statement drop
+scopes (E0716), regions of the signature against the body (E0521, E0621, lifetime errors), E0373, match guards' fake
+borrows, union field overlap.
 
 ## The GPU (`gpu.rs`, `shaders/bck.metal`, `batch.rs`)
 

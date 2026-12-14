@@ -662,6 +662,8 @@ pub fn fn_modules(d: &Dump<'_>) -> FxSet<u32> {
 /// traits that the glob `use`s of blocks bring (`exported`) are read from it once they do.
 pub struct ScopeIndex {
     explicit: FxMap<u32, Vec<u32>>,
+    /// `(container, name) -> def` for `NS_TYPE` entries naming modules or traits (resolving block-local `use` aliases).
+    type_entries: FxMap<(u32, u32), u32>,
     globs: FxMap<u32, Vec<u32>>,
     prelude: FxMap<u32, u32>,
     crate_of_module: FxMap<u32, u32>,
@@ -670,12 +672,18 @@ pub struct ScopeIndex {
 impl ScopeIndex {
     pub fn new(r: &Resolved, d: &Dump<'_>) -> ScopeIndex {
         let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
-        for (c, ns, _name, rs, _vis) in r.entries() {
+        let mut type_entries: FxMap<(u32, u32), u32> = FxMap::default();
+        for (c, ns, name, rs, _vis) in r.entries() {
             if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
                 let dd = res::payload(rs);
                 // A trait alias brings the traits it names (`Chk::new` puts them in scope).
-                if d.defs.get(dd as usize).is_some_and(|x| matches!(x.kind, dk::TRAIT | dk::TRAIT_ALIAS)) {
-                    explicit.entry(c).or_default().push(dd);
+                if let Some(def) = d.defs.get(dd as usize) {
+                    if matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS) {
+                        explicit.entry(c).or_default().push(dd);
+                    }
+                    if matches!(def.kind, dk::MOD | dk::TRAIT | dk::TRAIT_ALIAS) {
+                        type_entries.insert((c, name), dd);
+                    }
                 }
             }
         }
@@ -694,7 +702,118 @@ impl ScopeIndex {
         }
         let crate_of_module: FxMap<u32, u32> =
             d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
-        ScopeIndex { explicit, globs, prelude, crate_of_module }
+        ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module }
+    }
+
+    /// Looks up `name` in container `c` (and transitively through its glob imports) in the type namespace.
+    fn lookup_type(&self, c: u32, name: u32, seen: &mut FxSet<u32>) -> Option<u32> {
+        if !seen.insert(c) {
+            return None;
+        }
+        if let Some(&dd) = self.type_entries.get(&(c, name)) {
+            return Some(dd);
+        }
+        for &g in self.globs.get(&c).into_iter().flatten() {
+            if let Some(dd) = self.lookup_type(g, name, seen) {
+                return Some(dd);
+            }
+        }
+        None
+    }
+
+    /// Resolves block-local `use` leaves that `use_leaf_res` left unresolved because their leading segment names a
+    /// `use` alias declared in an enclosing block (e.g. darling's `const _: () = { use ::darling as _darling; impl ..
+    /// { fn .. { use _darling::autoref_specialization::{SpecFromMeta as _, SpecFromMetaAll as _}; .. } } }`).
+    pub fn resolve_block_uses(&self, uses: &mut BlockUses, d: &Dump<'_>) {
+        use concorde_syntax::ast::{E_BLOCK, F_GLOB, flags_of, kind_of};
+        if uses.unresolved.is_empty() {
+            return;
+        }
+        let (head, parent, size, payload) = (
+            d.c.parsed.ast.head.as_slice(),
+            d.c.parsed.ast.parent.as_slice(),
+            d.c.parsed.ast.size.as_slice(),
+            d.c.parsed.ast.payload.as_slice(),
+        );
+        let defs = d.defs.as_slice();
+        let mut alias_map: FxMap<(u32, u32), u32> =
+            FxMap::with_capacity_and_hasher(uses.aliases.len(), Default::default());
+        for &(blk, sym, cidx) in &uses.aliases {
+            alias_map.entry((blk, sym)).or_insert(cidx);
+        }
+        let mut unresolved = std::mem::take(&mut uses.unresolved);
+        // Outer blocks first so chained block-local aliases resolve in order.
+        unresolved.sort_unstable_by_key(|x| x.1);
+        let mut seen = FxSet::default();
+        for (o, blk, leaf) in unresolved {
+            let (segs, global) = use_tree_segs(leaf, head, parent, size, payload);
+            if global || segs.is_empty() {
+                continue;
+            }
+            let mut start_cidx = NONE;
+            let mut q = blk;
+            for _ in 0..128 {
+                if q == NONE {
+                    break;
+                }
+                if kind_of(head[q as usize]) == E_BLOCK
+                    && let Some(&cidx) = alias_map.get(&(q, segs[0]))
+                {
+                    start_cidx = cidx;
+                    break;
+                }
+                q = parent[q as usize];
+            }
+            if start_cidx == NONE {
+                continue;
+            }
+            let h = head[leaf as usize];
+            let is_glob = flags_of(h) & F_GLOB != 0;
+            if segs.len() == 1 {
+                if is_glob {
+                    uses.globs.push((o, blk, start_cidx));
+                }
+                continue;
+            }
+            let mut cur_cidx = start_cidx;
+            let mut target_def = NONE;
+            for (idx, &seg) in segs[1..].iter().enumerate() {
+                seen.clear();
+                let Some(dd) = self.lookup_type(cur_cidx, seg, &mut seen) else {
+                    target_def = NONE;
+                    break;
+                };
+                if idx + 1 == segs.len() - 1 {
+                    target_def = dd;
+                } else {
+                    cur_cidx = defs[dd as usize].cidx;
+                    if cur_cidx == NONE {
+                        target_def = NONE;
+                        break;
+                    }
+                }
+            }
+            if target_def == NONE {
+                continue;
+            }
+            let target = &defs[target_def as usize];
+            if is_glob {
+                if target.cidx != NONE {
+                    uses.globs.push((o, blk, target.cidx));
+                }
+            } else {
+                if matches!(target.kind, dk::TRAIT | dk::TRAIT_ALIAS) {
+                    uses.traits.push((o, blk, target.id));
+                }
+                if target.cidx != NONE {
+                    let alias = payload[leaf as usize];
+                    if alias != concorde_lex::sym::UNDERSCORE {
+                        let bound = if alias != NONE { alias } else { *segs.last().unwrap() };
+                        alias_map.entry((blk, bound)).or_insert(target.cidx);
+                    }
+                }
+            }
+        }
     }
 
     /// Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
@@ -768,6 +887,38 @@ impl ScopeIndex {
     }
 }
 
+/// Segment symbols of a `USE_TREE` leaf from its root tree down, and whether the root starts with `::`.
+fn use_tree_segs(leaf: u32, head: &[u32], parent: &[u32], size: &[u32], payload: &[u32]) -> (Vec<u32>, bool) {
+    use concorde_syntax::ast::{F_GLOB, F_GLOBAL, PATH_SEG, USE_TREE, flags_of, kind_of};
+    let mut chain = Vec::with_capacity(4);
+    let mut t = leaf;
+    for _ in 0..16 {
+        chain.push(t);
+        let p = parent[t as usize];
+        if p == NONE || kind_of(head[p as usize]) != USE_TREE {
+            break;
+        }
+        t = p;
+    }
+    let global = flags_of(head[*chain.last().unwrap() as usize]) & F_GLOBAL != 0;
+    let mut segs = Vec::with_capacity(4);
+    for &tn in chain.iter().rev() {
+        let end = tn + size[tn as usize];
+        let mut c = tn + 1;
+        while c < end && kind_of(head[c as usize]) == PATH_SEG {
+            segs.push(payload[c as usize]);
+            c += size[c as usize].max(1);
+        }
+    }
+    if segs.len() >= 2
+        && *segs.last().unwrap() == concorde_lex::sym::KW_SELF_LOWER
+        && flags_of(head[leaf as usize]) & F_GLOB == 0
+    {
+        segs.pop();
+    }
+    (segs, global)
+}
+
 /// The traits that the `use`s of blocks bring into scope, by the def whose body holds the block and the block (its
 /// arena node, the innermost `E_BLOCK` around the `use`): `(def, block, trait)` for a leaf that names a trait (also `as
 /// _`), `(def, block, container)` for a glob. From the body resolver's records of `use` leaves (`World::bodies`).
@@ -775,13 +926,22 @@ impl ScopeIndex {
 pub struct BlockUses {
     pub traits: Vec<(u32, u32, u32)>,
     pub globs: Vec<(u32, u32, u32)>,
+    /// `(block, bound_sym, target_cidx)` for resolved block `use`s naming containers (`use ::darling as _darling;`).
+    pub aliases: Vec<(u32, u32, u32)>,
+    /// `(owner_def, block, leaf_node)` for block `use` leaves unresolved by the body kernel (resolved via `ScopeIndex`).
+    pub unresolved: Vec<(u32, u32, u32)>,
 }
 
 pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
     use concorde_resolve::consts::pf;
     use concorde_syntax::ast::{E_BLOCK, F_GLOB, USE_TREE, flags_of, kind_of};
     let Some(br) = br else { return BlockUses::default() };
-    let (head, parent) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.parent.as_slice());
+    let (head, parent, size, payload) = (
+        d.c.parsed.ast.head.as_slice(),
+        d.c.parsed.ast.parent.as_slice(),
+        d.c.parsed.ast.size.as_slice(),
+        d.c.parsed.ast.payload.as_slice(),
+    );
     let defs = d.defs.as_slice();
     let br_ro = super::Ro(br);
     let def_of = |n: u32| {
@@ -809,21 +969,41 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
             let mut owner = None;
             for r in br.of(t) {
                 let h = head[r[0] as usize];
-                if kind_of(h) != USE_TREE
-                    || res::class(r[1]) != res::DEF
-                    || r[2] & (pf::REST_MASK | pf::UNRESOLVED) != 0
-                {
+                if kind_of(h) != USE_TREE {
                     continue;
                 }
-                let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { break };
                 let Some(blk) = block_of(r[0], leaf) else { continue };
+                if res::class(r[1]) != res::DEF || r[2] & (pf::REST_MASK | pf::UNRESOLVED) != 0 {
+                    let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { continue };
+                    out.unresolved.push((o, blk, r[0]));
+                    continue;
+                }
                 let target = &defs[res::payload(r[1]) as usize];
                 if flags_of(h) & F_GLOB != 0 {
-                    if target.cidx != NONE {
+                    if target.cidx != NONE
+                        && let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize]))
+                    {
                         out.globs.push((o, blk, target.cidx));
                     }
-                } else if target.kind == dk::TRAIT {
-                    out.traits.push((o, blk, target.id));
+                } else {
+                    if matches!(target.kind, dk::TRAIT | dk::TRAIT_ALIAS)
+                        && let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize]))
+                    {
+                        out.traits.push((o, blk, target.id));
+                    }
+                    if target.cidx != NONE {
+                        let alias = payload[r[0] as usize];
+                        if alias != concorde_lex::sym::UNDERSCORE {
+                            let bound = if alias != NONE {
+                                Some(alias)
+                            } else {
+                                use_tree_segs(r[0], head, parent, size, payload).0.last().copied()
+                            };
+                            if let Some(b) = bound {
+                                out.aliases.push((blk, b, target.cidx));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -853,6 +1033,8 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
     for p in parts {
         out.traits.extend(p.traits);
         out.globs.extend(p.globs);
+        out.aliases.extend(p.aliases);
+        out.unresolved.extend(p.unresolved);
     }
     out
 }

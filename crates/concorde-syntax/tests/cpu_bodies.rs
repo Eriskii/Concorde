@@ -44,7 +44,7 @@ fn cfg() -> Config {
 }
 
 /// The body snippets of `tests/oracle.rs`: every expression and statement form, several files in one corpus.
-const SNIPPETS: [&str; 20] = [
+const SNIPPETS: [&str; 21] = [
     "fn f(a: u8) -> u8 { let x = a + 1 * 2; x.foo(1, 2).bar }",
     "fn g() { let y: Vec<u8> = vec![1, 2]; if y.len() > 1 && y[0] == 1 { return; } else if let Some(z) = y.get(0) { drop(z) } else { loop { break } } }",
     "fn h(x: Option<u8>) -> u8 { match x { Some(n) if n > 3 => n, Some(0) | None => 0, Some(n) => { n + 1 } } }",
@@ -63,6 +63,7 @@ const SNIPPETS: [&str; 20] = [
     "fn blk() { { 1 } { 2 } if a { 1 } else { 2 }.to_string(); match a { _ => 1 }.foo(); unsafe { f() } - 1; let _ = 1; }",
     "fn attrs() { #[allow(unused)] let x = 1; #[cfg(a)] foo(); let s = S { #[cfg(b)] a: 1, c }; let t = [#[cfg(x)] 1, 2]; }",
     "fn py() { let c = #[coroutine] || { 1.yield; x.f().yield; }; } unsafe extern \"C\" { unsafe static A: u8; }",
+    "fn bare_dyn(boxed: Box<Any + 'static>) { let _ = (boxed as Box<Any + 'static>); let _ = Box::<error::Error + Send + Sync>::from(0); let _ = 1 as usize + 2; }",
     "fn pm() { let v = 1.match { 2 => Some(0), _ => None }.match { None => Ok(true), Some(_) => Err(1) }; x.y.match { _ => {} } }",
     "fn pr() { if let ::A ... ::m::B = 1 {} match x { ::A ..= ::m::B => {}, ::A.. => {}, <T>::MIN ..= <T as Tr>::MAX => {}, _ => {} } }",
 ];

@@ -247,7 +247,11 @@ impl<'a> Turn<'a> {
                 who.iter().map(|&h| libc::pollfd { fd: all.hosts[h].fd(), events: libc::POLLIN, revents: 0 }).collect();
             let deadline = |t: &Turn, h: usize| t.cur[h].as_ref().map_or(start_by, |r| r.deadline);
             let soonest = who.iter().map(|&h| deadline(&self, h)).min().unwrap();
-            let mut wait = soonest.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+            let mut wait = if who.iter().any(|&h| all.hosts[h].has_buffered()) {
+                0
+            } else {
+                soonest.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32
+            };
             if coming {
                 // Hosts still to come: look for them every millisecond.
                 wait = wait.min(1);
@@ -265,7 +269,7 @@ impl<'a> Turn<'a> {
             }
             for (k, &h) in who.iter().enumerate() {
                 let late = deadline(&self, h) <= Instant::now();
-                if fds[k].revents == 0 && !late {
+                if fds[k].revents == 0 && !late && !all.hosts[h].has_buffered() {
                     continue;
                 }
                 if !all.ready[h] {

@@ -25,7 +25,11 @@ const DEPTH: u32 = 64;
 impl Chk<'_> {
     /// The merged type of the `cm::ARM` sites of the variable pending coercion `i` coerces into.
     pub fn coerce_many(&mut self, i: usize) -> Many {
-        let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
+        let srcs: Vec<u32> = self
+            .arm_sources(i)
+            .into_iter()
+            .filter(|&s| self.kind(s) != tk::NEVER && !self.is_diverging_var(s))
+            .collect();
         if srcs.is_empty() {
             return Many::Open;
         }
@@ -109,17 +113,43 @@ impl Chk<'_> {
         p != UNSET && b.kind[p as usize] == crate::ast::k::E_ARRAY
     }
 
+    /// Whether shallow-resolved type `s` is an unresolved diverging type variable (`self.diverging`).
+    fn is_diverging_var(&mut self, s: u32) -> bool {
+        if !self.is_unresolved_var(s) {
+            return false;
+        }
+        for k in 0..self.diverging.len() {
+            let v = self.diverging[k].0;
+            if self.shallow(v) == s {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The expected type of the variable item `i` coerces into: the known target of a live coercion of that variable
     /// (`let s: &[_] = loop { .. }`, an argument), when it is a pointer or an ADT (where a coercion differs from a
-    /// unification).
+    /// unification). Only an enclosing coercion (an ancestor of `p.node`) counts, not a coercion of a local on a later
+    /// statement (`let src = if c { left } else { right }; ptr::copy_nonoverlapping(src, ..)` keeps `src: *mut T`).
     fn expected_of(&mut self, i: usize) -> Option<u32> {
         let p = self.pend[i];
+        let bi = p.body as usize;
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let pn = (p.node != UNSET && p.node >= base).then(|| p.node - base)?;
         let to = self.shallow(p.b);
         let mut k = 0;
         while let Some(j) = self.body_item(p.body, k) {
             k += 1;
             let q = self.pend[j];
             if j == i || !q.alive || q.kind != pk::COERCE || q.c == p.c {
+                continue;
+            }
+            if q.node == UNSET || q.node < base {
+                continue;
+            }
+            let qn = q.node - base;
+            if qn > pn || pn >= b.end(qn) {
                 continue;
             }
             if self.shallow(q.a) != to {

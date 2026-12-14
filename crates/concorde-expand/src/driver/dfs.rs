@@ -200,7 +200,9 @@ impl Expander {
             _ => None,
         };
         let m = self.resolve_path_with(scope, &c.segs, dollar)?;
-        if self.macros[m as usize].builtin != 0 {
+        // Builtins and proc-macro stubs (`pm_is`) cannot be expanded as `macro_rules!` in a DFS chain: leave them in
+        // the parsed output so the round's builtin / proc-macro turn runs them.
+        if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
             return None;
         }
         let prov = lane.prov_spec.len() as u32;

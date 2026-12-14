@@ -236,8 +236,10 @@ pub struct Group {
     pub steps: u64,
 }
 
-pub const PREP_A: Group =
-    Group { name: "preparation", kernels: &["ty_insert", "ty_attrs", "ty_gen_info", "ty_classify"], steps: 7_174_416 };
+pub const PREP_INIT: Group =
+    Group { name: "preparation init", kernels: &["ty_insert", "ty_attrs", "ty_gen_info"], steps: 1_500_000 };
+pub const PREP_CLASSIFY: Group =
+    Group { name: "preparation classify", kernels: &["ty_classify"], steps: 5_674_416 };
 pub const PREP_B: Group = Group {
     name: "W nodes and kids",
     kernels: &["ty_wscatter", "ty_kids_count", "ty_kids_emit", "ty_leaf_info"],
@@ -290,8 +292,9 @@ pub const PREDS: Group = Group {
 pub const IMPL_FLAGS: Group = Group { name: "impls", kernels: &["ix_flag"], steps: 62_619 };
 pub const INDEX: Group = Group { name: "impl index", kernels: &["ix_rec", "ix_spec"], steps: 460_417 };
 /// Every group, in the order a run encodes them.
-pub const GROUPS: [&Group; 12] = [
-    &PREP_A,
+pub const GROUPS: [&Group; 13] = [
+    &PREP_INIT,
+    &PREP_CLASSIFY,
     &PREP_B,
     &INST,
     &INST_LATER,

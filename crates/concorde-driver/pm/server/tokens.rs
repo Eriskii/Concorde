@@ -323,6 +323,7 @@ pub fn push_tree(v: &mut Vec<Tree>, t: Tree) {
 
 /// `TokenStream::push_stream`.
 pub fn push_stream(v: &mut Vec<Tree>, s: &Ts) {
+    v.reserve(s.len());
     let mut it = s.iter();
     if let Some(first) = it.next() {
         push_tree(v, first.clone());
@@ -332,6 +333,7 @@ pub fn push_stream(v: &mut Vec<Tree>, s: &Ts) {
 
 /// `TokenStream::push_stream` of a stream nothing else may hold: its trees moved, not copied, when nothing does.
 pub fn push_owned(v: &mut Vec<Tree>, s: Ts) {
+    v.reserve(s.len());
     match Rc::try_unwrap(s) {
         Ok(s) => {
             let mut it = s.into_iter();
